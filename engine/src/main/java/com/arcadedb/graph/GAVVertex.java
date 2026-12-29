@@ -75,6 +75,20 @@ public final class GAVVertex implements Vertex {
     return nodeId;
   }
 
+  /**
+   * The dense node id of {@code vertex} in {@code provider}'s numbering, or -1 when it has none. The id a {@link GAVVertex}
+   * carries is reused only when it was read off that very provider: ids are numbered per snapshot, so one read off another
+   * view, or another pin of the same view, names another vertex there (issue #10415), and the vertex is looked up by its RID
+   * instead.
+   */
+  public static int nodeIdIn(final Object vertex, final GraphTraversalProvider provider) {
+    if (vertex instanceof GAVVertex gavVertex)
+      return gavVertex.provider == provider ? gavVertex.nodeId : provider.getNodeId(gavVertex.getIdentity());
+    if (vertex instanceof Vertex v)
+      return provider.getNodeId(v.getIdentity());
+    return -1;
+  }
+
   public GraphTraversalProvider getProvider() {
     return provider;
   }
@@ -220,7 +234,38 @@ public final class GAVVertex implements Vertex {
 
   @Override
   public long countEdges(final DIRECTION direction, final String... edgeTypes) {
+    if (!providerAnswers(edgeTypes))
+      return resolve().countEdges(direction, edgeTypes);
     return provider.countEdges(nodeId, direction, edgeTypes);
+  }
+
+  /**
+   * Whether the adjacency of this vertex can be read from the view: it holds every edge type asked for, and the calling thread's
+   * transaction has no uncommitted changes. The view serves the committed graph only, so an edge the transaction created or
+   * deleted is in the records alone, which is why {@link GraphTraversalProviderRegistry#findProvider} hands out no view in that
+   * state either. A vertex bound before the statement wrote lives on past the write (issue #15816).
+   */
+  private boolean providerAnswers(final String[] edgeTypes) {
+    return !GraphTraversalProviderRegistry.isWithheld(database) && providerCovers(edgeTypes);
+  }
+
+  /**
+   * Whether the view holds every edge type asked for: a view answers only for the edge types it lists, and an unlisted
+   * one has no edges in it, so the record is the one to ask (issue #9377). An empty list means every edge type of the
+   * schema, which the view covers only when it lists them all. That check walks the schema's types, O(types) and only for an
+   * unfiltered call, which the operators do not issue per vertex: the record fallback it can avoid costs far more.
+   */
+  private boolean providerCovers(final String[] edgeTypes) {
+    if (edgeTypes == null || edgeTypes.length == 0) {
+      for (final DocumentType type : getDatabase().getSchema().getTypes())
+        if (type.getType() == Edge.RECORD_TYPE && !provider.coversEdgeType(type.getName()))
+          return false;
+      return true;
+    }
+    for (final String edgeType : edgeTypes)
+      if (!provider.coversEdgeType(edgeType))
+        return false;
+    return true;
   }
 
   @Override
@@ -235,6 +280,8 @@ public final class GAVVertex implements Vertex {
 
   @Override
   public Iterable<RID> getConnectedVertexRIDs(final DIRECTION direction, final String... edgeTypes) {
+    if (!providerAnswers(edgeTypes))
+      return resolve().getConnectedVertexRIDs(direction, edgeTypes);
     // Use CSR for RID-only traversal — no OLTP
     final int[] neighborIds = provider.getNeighborIds(nodeId, direction, edgeTypes);
     return () -> new Iterator<>() {
@@ -264,8 +311,10 @@ public final class GAVVertex implements Vertex {
 
   @Override
   public boolean isConnectedTo(final Identifiable toVertex, final DIRECTION direction, final String edgeType) {
+    if (GraphTraversalProviderRegistry.isWithheld(database))
+      return resolve().isConnectedTo(toVertex, direction, edgeType);
     final int targetNodeId = provider.getNodeId(toVertex.getIdentity());
-    if (targetNodeId >= 0)
+    if (targetNodeId >= 0 && edgeType != null && provider.coversEdgeType(edgeType))
       return provider.isConnectedTo(nodeId, targetNodeId, direction, edgeType);
     return resolve().isConnectedTo(toVertex, direction, edgeType);
   }
@@ -399,9 +448,11 @@ public final class GAVVertex implements Vertex {
   public boolean equals(final Object obj) {
     if (this == obj)
       return true;
-    if (obj instanceof Identifiable other)
-      return rid.getBucketId() == other.getIdentity().getBucketId()
-          && rid.getPosition() == other.getIdentity().getPosition();
+    if (obj instanceof Identifiable other) {
+      // A RECORD THAT WAS NOT SAVED YET IS AN Identifiable WITH NO RID (ISSUE #14363)
+      final RID otherRid = other.getIdentity();
+      return otherRid != null && rid.getBucketId() == otherRid.getBucketId() && rid.getPosition() == otherRid.getPosition();
+    }
     return false;
   }
 

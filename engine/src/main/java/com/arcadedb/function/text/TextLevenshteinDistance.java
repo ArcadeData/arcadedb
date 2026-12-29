@@ -56,32 +56,58 @@ public class TextLevenshteinDistance extends AbstractTextFunction {
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
-    final String str1 = asString(args[0]);
-    final String str2 = asString(args[1]);
+    final String str1 = requireString(args[0]);
+    final String str2 = requireString(args[1]);
 
     if (str1 == null || str2 == null)
       return null;
 
-    // Validate string lengths to prevent excessive computation
-    if (str1.length() > MAX_STRING_LENGTH) {
-      throw new IllegalArgumentException(
-          "String length exceeds maximum allowed for Levenshtein distance (" + MAX_STRING_LENGTH + "): " + str1.length());
-    }
-    if (str2.length() > MAX_STRING_LENGTH) {
-      throw new IllegalArgumentException(
-          "String length exceeds maximum allowed for Levenshtein distance (" + MAX_STRING_LENGTH + "): " + str2.length());
-    }
+    requireWithinMaxLength("Levenshtein distance", str1, str2);
 
     return (long) levenshteinDistance(str1, str2);
   }
 
   /**
-   * Calculate Levenshtein distance using dynamic programming.
+   * Validates the length, in characters, of the two strings a function compares character by character in O(n*m) time, so that the
+   * work stays bounded. Shared by every such function ({@code levenshteinDistance}, {@code levenshteinSimilarity},
+   * {@code jaroWinklerDistance}). The count comes before the strings are copied and allocates nothing, so a huge string is refused
+   * without being copied.
+   *
+   * @param comparison what the function computes, for the message
+   *
+   * @throws IllegalArgumentException when either string is longer than {@link #MAX_STRING_LENGTH} characters
+   */
+  static void requireWithinMaxLength(final String comparison, final String str1, final String str2) {
+    requireWithinMaxLength(comparison, str1);
+    requireWithinMaxLength(comparison, str2);
+  }
+
+  private static void requireWithinMaxLength(final String comparison, final String str) {
+    final int units = str.length();
+    // a character takes one or two UTF-16 units: a string with no more units than the limit has no more characters either
+    if (units <= MAX_STRING_LENGTH)
+      return;
+
+    final int length = str.codePointCount(0, units);
+    if (length > MAX_STRING_LENGTH)
+      throw new IllegalArgumentException("String length exceeds maximum allowed for " + comparison + " (" + MAX_STRING_LENGTH + "): " + length);
+  }
+
+  /**
+   * Calculate Levenshtein distance, over the characters of the strings, using dynamic programming.
    * Time complexity: O(n*m), Space complexity: O(m) where n,m are string lengths.
    */
   public static int levenshteinDistance(final String s1, final String s2) {
-    final int len1 = s1.length();
-    final int len2 = s2.length();
+    return levenshteinDistance(codePointsOf(s1), codePointsOf(s2));
+  }
+
+  /**
+   * Calculate Levenshtein distance between two strings given as their characters (see {@link #codePointsOf}).
+   * Time complexity: O(n*m), Space complexity: O(m) where n,m are string lengths.
+   */
+  public static int levenshteinDistance(final int[] s1, final int[] s2) {
+    final int len1 = s1.length;
+    final int len2 = s2.length;
 
     // Use space-optimized approach with two rows
     int[] prev = new int[len2 + 1];
@@ -96,7 +122,7 @@ public class TextLevenshteinDistance extends AbstractTextFunction {
     for (int i = 1; i <= len1; i++) {
       curr[0] = i;
       for (int j = 1; j <= len2; j++) {
-        final int cost = s1.charAt(i - 1) == s2.charAt(j - 1) ? 0 : 1;
+        final int cost = s1[i - 1] == s2[j - 1] ? 0 : 1;
         curr[j] = Math.min(Math.min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
       }
       // Swap rows

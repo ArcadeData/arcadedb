@@ -20,21 +20,32 @@ package com.arcadedb.query.polyglot;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.CommandScriptException;
+import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityUser;
 import org.graalvm.polyglot.PolyglotException;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.fail;
 
 class PolyglotQueryTest extends TestHelper {
@@ -58,6 +69,41 @@ class PolyglotQueryTest extends TestHelper {
     final Vertex vertex = result.next().getRecord().get().asVertex();
     assertThat(vertex.get("name")).isEqualTo("Amiga 1200");
     assertThat(vertex.get("price")).isEqualTo(900);
+  }
+
+  /** Issue #14073: what the guest itself raised is the caller's script failing, on every protocol. */
+  @Test
+  void aFailureTheScriptRaisedIsTheCallersMistake() {
+    for (final String script : List.of("x = = 1", "nosuchfunction()", "throw new Error('boom')"))
+      assertThatThrownBy(() -> database.command("js", script)).as(script).isInstanceOf(CommandScriptException.class)
+          .hasCauseInstanceOf(PolyglotException.class)
+          .satisfies(e -> assertThat(ErrorCategory.of(e)).as(script).isEqualTo(ErrorCategory.VALIDATION));
+  }
+
+  /**
+   * Issue #14073: a failure of what the script CALLED is not a mistake in the script. GraalVM does not chain the host
+   * exception under the polyglot one, so the engine has to carry it, or no protocol can tell a duplicated key from a typo.
+   */
+  @Test
+  void aFailureOfWhatTheScriptCalledKeepsItsOwnCategory() {
+    database.transaction(() -> {
+      database.getSchema().createDocumentType("ScriptUnique").createProperty("id", Integer.class);
+      database.getSchema().getType("ScriptUnique").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "id");
+      database.newDocument("ScriptUnique").set("id", 1).save();
+    });
+
+    assertThatThrownBy(() -> database.command("js",
+        "database.begin(); database.command('sql', 'INSERT INTO ScriptUnique SET id = 1'); database.commit();"))
+        .isInstanceOf(CommandExecutionException.class).isNotInstanceOf(CommandScriptException.class)
+        .hasRootCauseInstanceOf(DuplicatedKeyException.class)
+        .satisfies(e -> assertThat(ErrorCategory.of(e)).isEqualTo(ErrorCategory.DUPLICATED_KEY))
+        .satisfies(e -> assertThat(e.getSuppressed()).as("the guest stack rides along").hasSize(1)
+            .allSatisfy(s -> assertThat(s).isInstanceOf(PolyglotException.class)));
+
+    assertThatThrownBy(() -> database.command("js", "database.command('sql', 'SELEKT 1')"))
+        .isInstanceOf(CommandExecutionException.class).isNotInstanceOf(CommandScriptException.class)
+        .hasCauseInstanceOf(CommandSQLParsingException.class)
+        .satisfies(e -> assertThat(ErrorCategory.of(e)).isEqualTo(ErrorCategory.PARSING));
   }
 
   @Test
@@ -203,5 +249,75 @@ class PolyglotQueryTest extends TestHelper {
     final QueryEngine.AnalyzedQuery analyzed = database.getQueryEngine("js").analyze("3 + 5");
     assertThat(analyzed.isDDL()).isFalse();
     assertThat(analyzed.isIdempotent()).isFalse();
+  }
+
+
+  /**
+   * Regression for #8420: host code must not reach or replace the live security state through the bound database object.
+   * A {@code LANGUAGE js} function runs on the caller's thread, inside the request it was called from - the path on
+   * which {@code database.getContext()} is the request's own context and a replaced user outlives the script.
+   */
+  @Test
+  void functionCannotReplaceOrReadTheCurrentUser() {
+    database.command("sql", "DEFINE FUNCTION sec.dropUser 'database.getContext().setCurrentUser(null); return 1;' LANGUAGE js");
+    database.command("sql", "DEFINE FUNCTION sec.readUser 'return database.getContext().getCurrentUser().getName();' LANGUAGE js");
+
+    final DatabaseContext.DatabaseContextTL context = ((DatabaseInternal) database).getContext();
+    final SecurityDatabaseUser user = proxy(SecurityDatabaseUser.class, new AtomicInteger());
+    context.setCurrentUser(user);
+    try {
+      assertThatThrownBy(() -> {
+        try (final ResultSet rs = database.query("sql", "SELECT `sec.dropUser`() AS r")) {
+          rs.next();
+        }
+      }).as("a function must not be able to replace the user of the request it runs in").isNotNull();
+      assertThat(context.getCurrentUser()).isSameAs(user);
+
+      // WITHOUT THE SANDBOX THIS ANSWERS THE USER'S NAME: THE SCRIPT HOLDS THE LIVE USER OBJECT AND ITS MUTATORS
+      assertThatThrownBy(() -> {
+        try (final ResultSet rs = database.query("sql", "SELECT `sec.readUser`() AS r")) {
+          rs.next();
+        }
+      }).as("a function must not be able to reach the user of the request it runs in").isNotNull();
+    } finally {
+      context.setCurrentUser(null);
+    }
+  }
+
+  @Test
+  void scriptCannotCallAUserMutatorWhateverPathHandsTheUserOut() {
+    final AtomicInteger calls = new AtomicInteger();
+    final SecurityDatabaseUser databaseUser = proxy(SecurityDatabaseUser.class, calls);
+    final SecurityUser serverUser = proxy(SecurityUser.class, calls);
+
+    assertDenied("user.getName();", Map.of("user", databaseUser));
+    assertDenied("user.getName();", Map.of("user", serverUser));
+
+    assertThat(calls.get()).as("no user method may have been invoked by the script").isZero();
+  }
+
+  @Test
+  void theRestOfTheDatabaseApiIsStillReachable() {
+    // POSITIVE CONTROL: ONLY THE SECURITY STATE IS WALLED OFF, NOT THE BOUND DATABASE OBJECT
+    try (final ResultSet rs = database.command("js", "database.getName();")) {
+      assertThat(rs.next().<String>getProperty("value")).isEqualTo(database.getName());
+    }
+  }
+
+  private void assertDenied(final String script, final Map<String, Object> parameters) {
+    assertThatThrownBy(() -> database.command("js", script, parameters))
+        .isInstanceOf(CommandExecutionException.class)
+        .hasCauseInstanceOf(PolyglotException.class);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static <T> T proxy(final Class<T> type, final AtomicInteger calls) {
+    return (T) Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] { type }, (proxy, method, args) -> {
+      // COUNTED ONLY FOR THE CALLS A SCRIPT MAKES: THE ENGINE'S OWN PERMISSION CHECKS ARE ANSWERED "ALLOWED"
+      if (method.getReturnType() == boolean.class)
+        return true;
+      calls.incrementAndGet();
+      return method.getReturnType() == String.class ? "someone" : null;
+    });
   }
 }

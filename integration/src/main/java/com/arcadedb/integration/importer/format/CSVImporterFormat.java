@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexCursor;
@@ -31,6 +32,7 @@ import com.arcadedb.integration.importer.AnalyzedSchema;
 import com.arcadedb.integration.importer.ImportException;
 import com.arcadedb.integration.importer.ImporterContext;
 import com.arcadedb.integration.importer.ImporterSettings;
+import com.arcadedb.integration.importer.ImporterTransactions;
 import com.arcadedb.integration.importer.Parser;
 import com.arcadedb.integration.importer.SourceSchema;
 import com.arcadedb.log.LogManager;
@@ -114,12 +116,54 @@ public class CSVImporterFormat extends AbstractImporterFormat {
    * back as a {@code StringIndexOutOfBoundsException} out of the middle of the analysis, naming neither the option
    * nor the value (issue #7867).
    */
-  private String delimiterFor(final ImporterSettings settings) {
+  protected String delimiterFor(final ImporterSettings settings) {
     final String resolved = delimiter != null ? delimiter : settings.getValue("delimiter", ",");
     if (resolved != null && resolved.isEmpty())
       throw new IllegalArgumentException("The CSV delimiter is set to an empty value: a field separator is at least "
           + "one character, such as \",\" or \";\". Set it with -delimiter (or WITH delimiter = '...')");
     return resolved;
+  }
+
+  /**
+   * Switches off univocity's comment handling. Its default comment character is '#', so every row whose first value is
+   * not quoted and starts with '#' (a hex colour, a "#1" ticket id, a hashtag) was dropped without a word, anywhere
+   * below the header, in the analysis and in the load alike (issue #14238). The only comment block the importer
+   * supports is the leading one, which {@code Parser} removes before any format reads the source.
+   * <p>
+   * Both switches on purpose. {@code setCommentProcessingEnabled(false)} is the one the row loop obeys: it lives on the
+   * settings rather than on the format, so a later {@code setFormat()} cannot undo it, and it does not depend on a NUL
+   * never opening a row. The comment character is cleared too because the format detector reads it straight from the
+   * format and would otherwise still leave '#' rows out of its sample.
+   */
+  private static void disableComments(final CommonParserSettings<?> parserSettings) {
+    parserSettings.setCommentProcessingEnabled(false);
+    parserSettings.getFormat().setComment('\0');
+  }
+
+  /**
+   * A quoted value keeps the line break it was written with (RFC 4180): univocity replaces every CRLF and CR inside
+   * quotes by its own normalized line separator ("\n") unless told not to, so a value written with CRLF came back
+   * different from the file (issue #15121). CSV only: the TSV format has no quoted values, hence no such switch.
+   * <p>
+   * The switch lives on the settings rather than on the format, so the {@code setFormat()} in
+   * {@link #createCSVParser} cannot undo it.
+   */
+  private static void keepLineBreaksInQuotes(final CsvParserSettings parserSettings) {
+    parserSettings.setNormalizeLineEndingsWithinQuotes(false);
+  }
+
+  /**
+   * A quoted value keeps its NUL characters. For a quote escaped by itself univocity leaves the character escaping the
+   * escape undefined, that is {@code '\0'}, and then drops every NUL of a value that also holds an escaped quote or crosses
+   * the end of its read buffer (issue #15964). Set to the quote, such a value reads the same and nothing is dropped. With
+   * another escape character it is already defined.
+   * <p>
+   * Only for the load, which knows the quote in force by then: the analysis sets its parser up before detecting it.
+   */
+  private static void keepNulCharacters(final CsvParserSettings parserSettings) {
+    final CsvFormat format = parserSettings.getFormat();
+    if (format.getQuote() == format.getQuoteEscape())
+      format.setCharToEscapeQuoteEscaping(format.getQuote());
   }
 
   /**
@@ -213,13 +257,28 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     final TransactionOwnership ownership = computeTransactionOwnership(database, context);
     final boolean transactionActiveOnEntry = ownership.transactionActiveOnEntry();
     final boolean ownsTransaction = ownership.ownsTransaction();
+    // The loop's own transaction, resolved only through ImporterTransactions (issue #11271); never set for the caller's
+    final boolean[] txOpen = { false };
+    final TransactionContext[] ownTx = { null };
+
+    // In "abort" mode, the documents saved into the transaction the import owns and not yet committed. They are credited to
+    // context.createdDocuments only once a commit made them durable (the same rule "skip" mode follows per row), so a
+    // transaction that fails or is refused never leaves them counted. When the caller owns the transaction nothing is ever
+    // committed here, so they accumulate until the end of the file: whether they become durable is the caller's decision, not
+    // this import's to report on (see csvDocumentImportAbortsWithoutDiscardingCallersPendingWorkInExternallyManagedTransaction).
+    // "skip" mode doesn't use it: each row is counted directly, gated on its own commit() succeeding.
+    long pendingDocuments = 0;
+    // The documents the periodic commits below made durable. Already in context.createdDocuments, and the part of a failed
+    // import that stays on the disk.
+    long committedDocuments = 0;
+    boolean completed = false;
 
     try (final Reader inputFileReader = sourceReader(parser)) {
       csvParser.beginParsing(inputFileReader);
 
       // Unlike loadVertices(), called unconditionally regardless of skipOnError: loadDocuments() needs an active
       // transaction to save() into in both modes (it never goes through database.async()).
-      beginRowTransaction(database, transactionActiveOnEntry, ownsTransaction);
+      beginRowTransaction(database, transactionActiveOnEntry, ownsTransaction, txOpen, ownTx);
 
       final AnalyzedEntity entity = sourceSchema.getSchema().getEntity(settings.documentTypeName);
       checkAnalysisFoundUsableRows(entity, entityType, settings);
@@ -232,16 +291,12 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       // (issue #7782).
       final List<AnalyzedProperty> properties = new ArrayList<>();
       if (entity != null) {
-        if (!"*".equalsIgnoreCase(settings.documentPropertiesInclude)) {
-          final String[] includes = settings.documentPropertiesInclude.split(",");
-
-          final Set<String> propertiesSet = new HashSet<>(Arrays.asList(includes));
-
-          for (final AnalyzedProperty p : entity.getProperties()) {
-            if (propertiesSet.contains(p.getName())) {
+        // PARSED BY THE SAME HELPER AS THE JSON AND XML IMPORTERS, SO " a, b" KEEPS b HERE TOO (ISSUE #14277)
+        final Set<String> propertiesSet = ImporterSettings.includedProperties(settings.documentPropertiesInclude);
+        if (propertiesSet != null) {
+          for (final AnalyzedProperty p : entity.getProperties())
+            if (propertiesSet.contains(p.getName()))
               properties.add(p);
-            }
-          }
         } else {
           // INCLUDE ALL THE PROPERTIES
           properties.addAll(entity.getProperties());
@@ -255,14 +310,6 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       // NO RAGGEDNESS TO CATCH - THE TWO READ AS INDEPENDENT CONDITIONS BUT ARE NOT. A FUTURE CHANGE THAT POPULATES
       // 'properties' FROM ANYTHING OTHER THAN 'entity' HAS TO GIVE THIS ONE A HEADER WIDTH TOO (issue #7782).
       final int headerColumns = headerColumnsOf(entity);
-
-      // In "abort" mode, rows accumulate here instead of directly in context.createdDocuments, merged in below only
-      // once the whole file has parsed without a mid-loop failure. On failure this is deliberate even when
-      // ownsTransaction is false: rows saved before the failing one are left staged, uncommitted, in the caller's
-      // own still-open transaction (see csvDocumentImportAbortsWithoutDiscardingCallersPendingWorkInExternallyManagedTransaction)
-      // - whether they ultimately become durable is the caller's own commit/rollback decision, not this import's to
-      // report on. "skip" mode doesn't use this: each row is counted directly, gated on its own commit() succeeding.
-      long documentsCreatedThisFile = 0;
 
       String[] row;
       for (long line = 0; (row = csvParser.parseNext()) != null; ++line) {
@@ -304,20 +351,40 @@ public class CSVImporterFormat extends AbstractImporterFormat {
           if (skipOnError) {
             // Count only after commit() succeeds: a duplicate-key violation is only detected at commit time, so
             // incrementing right after save() would overcount a row that commit() then rolls back.
-            database.commit();
+            ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
             context.createdDocuments.incrementAndGet();
-            database.begin();
+            ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
           } else
-            ++documentsCreatedThisFile;
+            ++pendingDocuments;
         } catch (final RuntimeException e) {
-          rollbackIfOwned(database, ownsTransaction);
+          ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
 
           if (!skipOnError)
             throw e;
 
           logSkippedRow("document", line, e);
           context.errors.incrementAndGet();
-          database.begin();
+          ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
+        }
+
+        // The -commitEvery boundary (issue #12637). Without it every row, its dirty pages and its pending index entries
+        // stayed in the heap of one transaction until the end of the file, and a large file ran out of memory: loadEdges(),
+        // the JSONL and RDF imports and the async vertex path all commit every -commitEvery rows already. Only "abort" mode
+        // gets here with rows pending: "skip" mode commits per row above, so pendingDocuments stays 0 for it. Gated on
+        // ownership: a transaction that predates the import is the caller's, who decides when, and whether, its rows become
+        // durable, so there the whole file stays in it.
+        //
+        // Deliberately outside the per-row catch above, as loadEdges() has it: a commit failure is not a row error, and
+        // inside that try it would be handled as the failure of the row that happened to trip the boundary. Left to escape
+        // it reaches the catch below, which rolls back the batch and lets the real cause propagate, with the batches
+        // committed before it counted and kept.
+        if (ownsTransaction && pendingDocuments > 0 && (pendingDocuments >= settings.commitEvery
+            || ImporterTransactions.isBatchLarge(ownTx[0]))) {
+          ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
+          context.createdDocuments.addAndGet(pendingDocuments);
+          committedDocuments += pendingDocuments;
+          pendingDocuments = 0;
+          ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
         }
 
         // SAME CAP AND SAME '>=' AS XMLImporterFormat.load() (ISSUE #7341): context.parsed IS INCREMENTED ONCE PER
@@ -328,21 +395,31 @@ public class CSVImporterFormat extends AbstractImporterFormat {
           break;
       }
 
-      // Same ownsTransaction gate as the rollback paths below: don't commit the caller's unrelated pending work as
-      // a side effect of this import succeeding.
-      if (ownsTransaction)
-        database.commit();
+      // The flag is never set for the caller's transaction, so this does not commit the caller's unrelated pending work
+      // as a side effect of this import succeeding. A refusal reaches the catch below with the flag restored.
+      ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
 
-      context.createdDocuments.addAndGet(documentsCreatedThisFile);
+      context.createdDocuments.addAndGet(pendingDocuments);
+      completed = true;
 
     } catch (final IOException e) {
-      rollbackIfOwned(database, ownsTransaction);
+      ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
       throw new ImportException("Error on importing CSV", e);
     } catch (final RuntimeException e) {
-      // A source-level failure (parseNext()) escaped the loop and never went through the per-row catch above.
-      rollbackIfOwned(database, ownsTransaction);
+      // A source-level failure (parseNext()) or a refused commit escaped the loop and never went through the per-row catch
+      // above.
+      ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
       throw e;
     } finally {
+      // Not "completed" and with a batch already committed: what the caller is left with is a part of the file, which a
+      // failure used to be unable to leave behind (the one transaction was rolled back whole). Said here because the
+      // exception that propagates names the cause, not the rows that stay (issue #12637).
+      if (!completed && committedDocuments > 0)
+        LogManager.instance().log(this, Level.WARNING,
+            "Document import failed: the import is PARTIAL - %,d documents were made durable by earlier batch commits and stay "
+                + "on the disk, the other %,d saved since the last commit were rolled back", null, committedDocuments,
+            pendingDocuments);
+
       final long elapsedInSecs = (System.currentTimeMillis() - beginTime) / 1000;
       LogManager.instance()
           .log(this, Level.INFO, "Importing of documents from CSV source completed in %d seconds (%d/sec)", null, elapsedInSecs,
@@ -400,6 +477,50 @@ public class CSVImporterFormat extends AbstractImporterFormat {
           "Row at line " + line + " has " + columns + " column(s) while the header has " + headerColumns
               + ": the extra value(s) have no field name to be stored under (use -onRowError skip to skip such rows"
               + " and continue)");
+  }
+
+  /**
+   * Refuses a header that has no name for one of its columns, which the parser reads as {@code null} (an empty or blank cell: a
+   * trailing comma, a spreadsheet column with no title, the unnamed index column of a pandas export). It used to reach the schema
+   * as a null property name and die with a bare {@code NullPointerException} out of {@code existsProperty} (issue #12781). The column
+   * cannot be dropped or named on the user's behalf without changing what the data means, so the message names it and the way out.
+   * <p>
+   * The way out depends on where the header came from, so the message does too: a header read from the file can be fixed in the
+   * file or replaced with the one setting this route reads, while a header that already came from that setting can only be fixed
+   * there - telling its author to "supply the column names" would describe what they just did.
+   * <p>
+   * It also refuses a header that names a column twice (issue #14230). The comparison is case-sensitive, like property names, so
+   * {@code a} and {@code A} are two distinct columns.
+   *
+   * @param names          the header's column names, in order
+   * @param headerSetting  the route's own header setting ({@code documentsHeader}, {@code verticesHeader} or
+   *                       {@code edgesHeader})
+   * @param fromTheSetting true when the names came from that setting, false when they are the first line of the file
+   */
+  private static void checkHeaderNames(final List<String> names, final String headerSetting, final boolean fromTheSetting) {
+    final Set<String> seen = new HashSet<>();
+    for (int i = 0; i < names.size(); i++) {
+      final String name = names.get(i);
+      if (name == null || name.isBlank()) {
+        final String column = "column " + (i + 1) + " of " + names.size();
+        throw new ImportException(fromTheSetting ?
+            "The header supplied with the -" + headerSetting + " setting has no name for " + column + ": give every column a name" :
+            "The header on the first line of the file has no name for " + column
+                + ": name it in the file, or supply the column names with the -" + headerSetting + " setting together with -"
+                // A SUPPLIED HEADER TURNS THE DEFAULT ONE-ROW SKIP OFF (ISSUE #7499), SO WITHOUT THIS THE FILE'S OWN HEADER
+                // LINE WOULD BE IMPORTED AS THE FIRST RECORD
+                + headerSetting.replace("Header", "SkipEntries") + " 1, so that the header line of the file is not read as data");
+      }
+
+      // A NAME TWICE IS ONE PROPERTY, SO ONE OF THE TWO COLUMNS WOULD BE DROPPED WITHOUT A WORD (BEFORE ISSUE #14230 THE ANALYSIS
+      // ALSO INDEXED A NEW PROPERTY BY HOW MANY EXISTED, SO EVERY LATER COLUMN WAS STORED UNDER THE NEXT NAME). WHICH OF THE TWO
+      // COLUMNS KEEPS THE NAME IS THE USER'S CALL
+      if (!seen.add(name))
+        throw new ImportException((fromTheSetting ?
+            "The header supplied with the -" + headerSetting + " setting" :
+            "The header on the first line of the file") + " names '" + name + "' more than once (column " + (i + 1) + " of "
+            + names.size() + " repeats an earlier column): give every column a distinct name");
+    }
   }
 
   /**
@@ -517,15 +638,6 @@ public class CSVImporterFormat extends AbstractImporterFormat {
   }
 
   /**
-   * Only roll back if we own this transaction - an externally-managed database's pre-existing transaction is left
-   * for the caller to reconcile instead of discarding their unrelated pending work.
-   */
-  private void rollbackIfOwned(final Database database, final boolean ownsTransaction) {
-    if (ownsTransaction && database.isTransactionActive())
-      database.rollback();
-  }
-
-  /**
    * Begins the transaction the per-row loop below will commit/roll back, reusing one that's already active - except
    * when this method owns the transaction (see {@link ImporterContext#callerTransactionActiveOnEntry}) and one is
    * nonetheless already active, in which case it's committed first, then a fresh one begun. That's the routine path
@@ -534,17 +646,24 @@ public class CSVImporterFormat extends AbstractImporterFormat {
    * creation leaving a transaction open on an externally-managed database: committing it here first means a row-1
    * failure in "skip" mode can't undo the type/property it just created
    * (see {@code Issue5968ImporterSkipOnRowErrorTest#csvVertexImportSkipModeSurvivesFirstRowFailureWhenSchemaAutoCreatedViaEmbeddingConstructor}).
+   * <p>
+   * The transaction the loop commits and rolls back is recorded in {@code txOpen}/{@code ownTx}, and only then, so a caller's
+   * transaction reused here is never the loop's to resolve. The ambient one is committed through the same protocol, as the
+   * loop's own: a refusal leaves the flag set, and the loop's catch rolls it back instead of stranding it (issue #11271).
    */
-  private void beginRowTransaction(final Database database, final boolean transactionActiveOnEntry, final boolean ownsTransaction) {
+  private void beginRowTransaction(final Database database, final boolean transactionActiveOnEntry, final boolean ownsTransaction,
+      final boolean[] txOpen, final TransactionContext[] ownTx) {
     if (transactionActiveOnEntry) {
       if (ownsTransaction) {
         LogManager.instance()
             .log(this, Level.FINE, "Committing a transaction already active on entry before starting the per-row loop");
-        database.commit();
-        database.begin();
+        txOpen[0] = true;
+        ownTx[0] = ImporterTransactions.currentTransaction(database);
+        ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
+        ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
       }
     } else
-      database.begin();
+      ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
   }
 
   /**
@@ -641,6 +760,10 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     final TransactionOwnership ownership = computeTransactionOwnership(database, context);
     final boolean transactionActiveOnEntry = ownership.transactionActiveOnEntry();
     final boolean ownsTransaction = ownership.ownsTransaction();
+    // The loop's own transaction, resolved only through ImporterTransactions (issue #11271). Never set in "abort" mode, which
+    // has no foreground transaction of its own, nor for the caller's
+    final boolean[] txOpen = { false };
+    final TransactionContext[] ownTx = { null };
 
     try (final Reader inputFileReader = sourceReader(parser)) {
       csvParser.beginParsing(inputFileReader);
@@ -648,12 +771,19 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       // Unlike loadDocuments(), gated on skipOnError: in "abort" mode vertices persist via database.async() instead
       // of this foreground transaction, so there is no per-row commit/rollback cycle here to protect.
       if (skipOnError)
-        beginRowTransaction(database, transactionActiveOnEntry, ownsTransaction);
+        beginRowTransaction(database, transactionActiveOnEntry, ownsTransaction, txOpen, ownTx);
+      else if (transactionActiveOnEntry && ownsTransaction) {
+        // The import's own transaction already active on entry - the lazy schema creation leaves one on an externally-managed
+        // database - is the loop's to discard when the import fails, as it always was: adopted, so the catches below roll it
+        // back instead of stranding it on the caller's thread. Not committed on success, which the importer does once every
+        // source is loaded
+        txOpen[0] = true;
+        ownTx[0] = ImporterTransactions.currentTransaction(database);
+      }
 
       final List<AnalyzedProperty> properties = new ArrayList<>();
-      if (!settings.vertexPropertiesInclude.isEmpty() && !"*".equalsIgnoreCase(settings.vertexPropertiesInclude)) {
-        final String[] includes = settings.vertexPropertiesInclude.split(",");
-        final Set<String> propertiesSet = new HashSet<>(Arrays.asList(includes));
+      final Set<String> propertiesSet = ImporterSettings.includedProperties(settings.vertexPropertiesInclude);
+      if (propertiesSet != null) {
         for (final AnalyzedProperty p : entity.getProperties())
           if (propertiesSet.contains(p.getName()))
             properties.add(p);
@@ -712,20 +842,20 @@ public class CSVImporterFormat extends AbstractImporterFormat {
           if (skipOnError) {
             // Each vertex commits in its own transaction; count only after commit() succeeds (see loadDocuments()).
             v.save();
-            database.commit();
+            ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
             context.createdVertices.incrementAndGet();
-            database.begin();
+            ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
           } else
             database.async().createRecord(v, doc -> context.createdVertices.incrementAndGet());
         } catch (final RuntimeException e) {
-          rollbackIfOwned(database, ownsTransaction);
+          ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
 
           if (!skipOnError)
             throw e;
 
           logSkippedRow("vertex", line, e);
           context.errors.incrementAndGet();
-          database.begin();
+          ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
         }
 
         // SAME CAP AND SAME '>=' AS XMLImporterFormat.load() (ISSUE #7341): context.parsed IS INCREMENTED ONCE PER
@@ -736,10 +866,9 @@ public class CSVImporterFormat extends AbstractImporterFormat {
           break;
       }
 
-      if (skipOnError) {
-        if (ownsTransaction)
-          database.commit();
-      } else {
+      if (skipOnError)
+        ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
+      else {
         database.async().waitCompletion();
 
         // A vertex can also fail at persist time on the async worker thread (mandatory property, unique index, ...),
@@ -753,7 +882,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       // failure propagates.
       if (!skipOnError)
         database.async().waitCompletion();
-      rollbackIfOwned(database, ownsTransaction);
+      ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
       final ImportException importException = new ImportException("Error on importing CSV", e);
       if (!skipOnError)
         attachConcurrentAsyncError(importException, firstAsyncError);
@@ -765,7 +894,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
         database.async().waitCompletion();
         attachConcurrentAsyncError(e, firstAsyncError);
       }
-      rollbackIfOwned(database, ownsTransaction);
+      ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
       throw e;
     } finally {
       // Every path above that can reach here already called database.async().waitCompletion(), so this import's own
@@ -806,7 +935,13 @@ public class CSVImporterFormat extends AbstractImporterFormat {
 
     final AnalyzedProperty to = entity.getProperty(settings.edgeToField);
     if (to == null)
-      throw new IllegalArgumentException("Specify -edgeToField <from-field-name>");
+      throw new IllegalArgumentException("Specify -edgeToField <to-field-name>");
+
+    // THE FROM / TO VALUES ARE MATCHED AGAINST THE VERTICES' typeIdProperty: WITHOUT ONE EVERY ROW DIED ON A NullPointerException THAT
+    // THE LOOP BELOW LOGS AND SKIPS, SO THE IMPORT ANSWERED OK WITH NO EDGE AND NO ERROR COUNTED
+    if (settings.typeIdProperty == null)
+      throw new IllegalArgumentException(
+          "Specify -typeIdProperty <vertex-id-property>: the values of -edgeFromField and -edgeToField are looked up in it");
 
     long expectedEdges = settings.expectedEdges;
     // GATED ON A MEASURED AVERAGE, NOT JUST ON A MISSING -expectedEdges: getAverageRowLength() ANSWERS 0 WHEN THE
@@ -845,16 +980,11 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       csvParser.beginParsing(inputFileReader);
 
       final List<AnalyzedProperty> properties = new ArrayList<>();
-      if (!settings.edgePropertiesInclude.isEmpty() && !"*".equalsIgnoreCase(settings.edgePropertiesInclude)) {
-        final String[] includes = settings.edgePropertiesInclude.split(",");
-
-        final Set<String> propertiesSet = new HashSet<>(Arrays.asList(includes));
-
-        for (final AnalyzedProperty p : entity.getProperties()) {
-          if (propertiesSet.contains(p.getName())) {
+      final Set<String> propertiesSet = ImporterSettings.includedProperties(settings.edgePropertiesInclude);
+      if (propertiesSet != null) {
+        for (final AnalyzedProperty p : entity.getProperties())
+          if (propertiesSet.contains(p.getName()))
             properties.add(p);
-          }
-        }
       } else {
         // INCLUDE ALL THE PROPERTIES
         properties.addAll(entity.getProperties());
@@ -867,19 +997,16 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       String[] row;
       // No ownsTransaction guard needed here, unlike loadDocuments()/loadVertices(): database.begin() nests
       // rather than reusing an already-active transaction (see LocalDatabase#begin()), so a caller's own
-      // pre-existing transaction is never touched by this method's own commits below. Captured before begin()
-      // purely for the commit-failure restoration below (issue #8122 review): DatabaseContext
-      // #popIfNotLastTransaction() pops UNCONDITIONALLY - success or failure - whenever more than one
-      // transaction is on the stack, so a failed commit here already pops this method's own level when a
-      // caller transaction predates it, the same as a successful one would. Restoring txOpen from
-      // isTransactionActive() in that case would read the CALLER's surviving transaction as if it were this
-      // method's own still-open one, and roll it back out from under them.
-      final boolean callerTransactionActiveOnEntry = database.isTransactionActive();
+      // pre-existing transaction is never touched by this method's own commits below.
       database.begin();
       // Whether the transaction just opened (or the one begun after a periodic commit below) is still the current
-      // one. Cleared right before every commit - which pops it in a finally even if it throws - so a rollback below
-      // can never pop a transaction this method has already committed away, let alone the caller's own (issue #7272).
-      boolean txOpen = true;
+      // one, so a rollback below can never pop a transaction this method has already committed away, let alone the
+      // caller's own (issue #7272). Resolved through ImporterTransactions, the protocol every importer row loop shares
+      // (issue #11208): cleared before a commit, restored when the commit is refused without popping the transaction
+      // (#8122), and restored only when identity proves the live one is still this method's own - a failed commit pops
+      // a nested level unconditionally, and the caller's transaction it uncovers must not be rolled back from under it.
+      final boolean[] txOpen = { true };
+      final TransactionContext[] ownTx = { ImporterTransactions.currentTransaction(database) };
       // Edges an intermediate commit already made durable. context.createdEdges counts every edge
       // createEdgeFromRow() creates, the ones still inside the transaction a failure rolls back included.
       long committedEdges = context.createdEdges.get();
@@ -932,10 +1059,14 @@ public class CSVImporterFormat extends AbstractImporterFormat {
               createEdgeFromRow(database, row, properties, from, to, context, settings);
               txCount++;
             } catch (final Exception e) {
-              // Unlike loadDocuments/loadVertices, edge rows are always skipped-and-logged regardless of -onRowError:
-              // a "bad" edge row here is typically just an unresolved from/to vertex reference, expected during graph
-              // imports rather than a data-corruption case.
+              // Unlike loadDocuments/loadVertices, edge rows are always skipped-and-logged regardless of -onRowError.
+              // An unresolved from/to vertex reference never reaches this catch: createEdgeFromRow() counts it in
+              // skippedEdges and returns. What lands here is a row that could not be turned into an edge at all, such
+              // as a from/to value that does not parse under -typeIdType.
               LogManager.instance().log(this, Level.SEVERE, "Error on parsing line %d", e, line);
+              // A ROW THAT FAILED IS AN ERROR OF THE IMPORT, NOT A SILENT ONE: THE REPORT COUNTS IT LIKE THE FAILED ROWS OF DOCUMENTS
+              // AND VERTICES, SO "createdEdges" SHORT OF THE ROWS COMES WITH AN "errors" THAT SAYS WHY
+              context.errors.incrementAndGet();
             }
 
             // INSIDE THE else, SO A REFUSED ROW DOES NOT REACH IT. NO BEHAVIOUR CHANGE - txCount IS ONLY INCREMENTED
@@ -947,27 +1078,12 @@ public class CSVImporterFormat extends AbstractImporterFormat {
             // active - LocalDatabase#commit() pops in its own finally and the begin() below never runs - turning
             // one failure into one more for every remaining row. Left to escape, it reaches the finally below,
             // which corrects the counter and lets the real cause propagate.
-            if (txCount >= settings.commitEvery) {
-              // txOpen cleared before the call, but DatabaseContext#popIfNotLastTransaction() does NOT pop the
-              // outermost transaction off the stack, only a nested one, so a commit() that fails on THIS
-              // transaction - the common case: no caller transaction predates it - can leave it still active
-              // rather than popped. Restored from the live state on failure so the finally below still rolls
-              // it back instead of leaking it (issue #8122). Gated on !callerTransactionActiveOnEntry: when a
-              // caller transaction DOES predate this one, popIfNotLastTransaction() pops this level
-              // unconditionally on failure just like it would on success, so isTransactionActive() here would
-              // read the caller's own surviving transaction, not a leaked one of this method's - restoring
-              // from it would roll back work that belongs to the caller to resolve.
-              txOpen = false;
-              try {
-                database.commit();
-              } catch (final RuntimeException | Error commitFailure) {
-                if (!callerTransactionActiveOnEntry)
-                  txOpen = database.isTransactionActive();
-                throw commitFailure;
-              }
+            if (txCount >= settings.commitEvery || ImporterTransactions.isBatchLarge(ownTx[0])) {
+              ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
               committedEdges = context.createdEdges.get();
               database.begin();
-              txOpen = true;
+              txOpen[0] = true;
+              ownTx[0] = ImporterTransactions.currentTransaction(database);
               txCount = 0;
             }
           }
@@ -979,22 +1095,15 @@ public class CSVImporterFormat extends AbstractImporterFormat {
           if (settings.parsingLimitEntries > 0 && context.parsed.get() >= settings.parsingLimitEntries)
             break;
         }
-        // Same restore-on-failure as the periodic commit above, gated the same way and for the same reason
-        // (issue #8122).
-        txOpen = false;
-        try {
-          database.commit();
-        } catch (final RuntimeException | Error commitFailure) {
-          if (!callerTransactionActiveOnEntry)
-            txOpen = database.isTransactionActive();
-          throw commitFailure;
-        }
+        // Same protocol as the periodic commit above (issues #8122, #11208)
+        ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
         completed = true;
       } finally {
         // A row-content failure is already caught and logged above without escaping; what reaches here is a
         // source-level failure - typically csvParser.parseNext() itself throwing on a malformed row - that the loop
-        // never had a chance to catch.
-        if (txOpen && database.isTransactionActive()) {
+        // never had a chance to catch - or a refused commit, whose transaction is still this method's own.
+        if (ImporterTransactions.isOwnTransactionLive(database, txOpen[0], ownTx[0])) {
+          txOpen[0] = false;
           try {
             database.rollback();
           } catch (final Exception rollbackFailure) {
@@ -1280,6 +1389,11 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     }
 
     parserSettings.setReadInputOnSeparateThread(false);
+    applyTrimText(parserSettings, settings);
+
+    disableComments(parserSettings);
+    if (csvParserSettings != null)
+      keepLineBreaksInQuotes(csvParserSettings);
 
     final int maxProperties = settings.getIntValue("maxProperties", 0);
     if (maxProperties > 0)
@@ -1315,13 +1429,23 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       case DOCUMENT, DATABASE -> settings.documentsHeader;
     };
 
+    // THE ONE HEADER SETTING THIS ROUTE READS, WHICH IS THE ONE A MESSAGE ABOUT ITS HEADER HAS TO NAME
+    final String headerSetting = switch (entityType) {
+      case VERTEX -> "verticesHeader";
+      case EDGE -> "edgesHeader";
+      case DOCUMENT, DATABASE -> "documentsHeader";
+    };
+
     if (header != null) {
       if (delimiter == null)
         fieldNames.add(header);
-      else {
-        final String[] headerColumns = header.split(Pattern.quote(headerSeparator(delimiter)));
-        fieldNames.addAll(Arrays.asList(headerColumns));
-      }
+      else
+        // LIMIT -1 KEEPS THE TRAILING EMPTY NAMES split() WOULD OTHERWISE DROP, SO "a,b," IS THE THREE COLUMNS THE SAME
+        // LINE IS WHEN IT IS READ FROM THE FILE, AND IS REFUSED BELOW THE SAME WAY (ISSUE #12781)
+        fieldNames.addAll(Arrays.asList(header.split(Pattern.quote(headerSeparator(delimiter)), -1)));
+
+      // AFTER BOTH BRANCHES: A BLANK HEADER TAKEN WHOLE AS THE ONE COLUMN NAME IS AS NAMELESS AS A BLANK CELL
+      checkHeaderNames(fieldNames, headerSetting, true);
       LogManager.instance().log(this, Level.INFO, "Parsing with custom header: %s", null, fieldNames);
     }
 
@@ -1353,8 +1477,15 @@ public class CSVImporterFormat extends AbstractImporterFormat {
           break;
 
         if (line == 0 && header == null) {
-          // READ THE HEADER FROM FILE
-          fieldNames.addAll(Arrays.asList(row));
+          // READ THE HEADER FROM FILE. trimText GOVERNS VALUES, NOT COLUMN NAMES: WITH trimText = false THE PARSER KEEPS THE
+          // WHITESPACE OF "c0, c1" TOO, WHICH WOULD NAME THE PROPERTY " c1" AND BREAK EVERY LOOKUP BY NAME (-edgeFromField,
+          // -typeIdProperty, ...), SO THE NAMES ARE TRIMMED HERE AS THE PARSER DOES BY DEFAULT (ISSUE #14172)
+          if (settings.trimText)
+            fieldNames.addAll(Arrays.asList(row));
+          else
+            for (final String name : row)
+              fieldNames.add(name != null ? name.trim() : null);
+          checkHeaderNames(fieldNames, headerSetting, false);
           LogManager.instance().log(this, Level.INFO, "Reading header from 1st line in data file: %s", null, Arrays.toString(row));
         } else {
           // DATA LINE
@@ -1381,7 +1512,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
 
           entity.setRowSize(row);
           for (int i = 0; i < row.length; ++i) {
-            entity.getOrCreateProperty(fieldNames.get(i), row[i]);
+            entity.getOrCreateProperty(fieldNames.get(i), row[i], i);
           }
         }
       }
@@ -1391,6 +1522,9 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     } catch (final IOException e) {
       throw new ImportException("Error on importing CSV", e);
     }
+
+    if (!fieldNames.isEmpty())
+      analyzedSchema.setHeaderNames(entityName, fieldNames);
 
     // END OF PARSING. THIS DETERMINES THE TYPE
     analyzedSchema.endParsing();
@@ -1403,6 +1537,16 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     return "CSV";
   }
 
+  /**
+   * {@code -trimText} (default true) decides whether the whitespace around an unquoted value is dropped. It was only read by the XML
+   * importer: for a CSV or TSV source the parser's own default (always trim) applied, so {@code trimText = false} was accepted and
+   * ignored and the whitespace of {@code " a "} could not be imported.
+   */
+  private static void applyTrimText(final CommonParserSettings<?> parserSettings, final ImporterSettings settings) {
+    parserSettings.setIgnoreLeadingWhitespaces(settings.trimText);
+    parserSettings.setIgnoreTrailingWhitespaces(settings.trimText);
+  }
+
   protected AbstractParser createCSVParser(final ImporterSettings settings) {
     final String delimiter = delimiterFor(settings);
 
@@ -1410,6 +1554,8 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       final TsvParserSettings tsvParserSettings = new TsvParserSettings();
       tsvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", tsvParserSettings.getMaxColumns()));
       tsvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", tsvParserSettings.getMaxCharsPerColumn()));
+      applyTrimText(tsvParserSettings, settings);
+      disableComments(tsvParserSettings);
       return new TsvParser(tsvParserSettings);
     } else {
       final CsvParserSettings csvParserSettings = new CsvParserSettings();
@@ -1426,6 +1572,11 @@ public class CSVImporterFormat extends AbstractImporterFormat {
         applyDelimiter(csvParserSettings, delimiter);
       csvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", csvParserSettings.getMaxColumns()));
       csvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", csvParserSettings.getMaxCharsPerColumn()));
+      applyTrimText(csvParserSettings, settings);
+      // After setFormat() above, which brings the comment character of the detected format along.
+      disableComments(csvParserSettings);
+      keepLineBreaksInQuotes(csvParserSettings);
+      keepNulCharacters(csvParserSettings);
       return new CsvParser(csvParserSettings);
     }
 

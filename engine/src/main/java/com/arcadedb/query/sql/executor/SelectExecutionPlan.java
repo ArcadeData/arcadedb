@@ -18,6 +18,9 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.database.Database;
+import com.arcadedb.query.facet.FacetResults;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -31,6 +34,8 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
   private final CommandContext              context;
   protected     List<ExecutionStepInternal> steps    = new ArrayList<>();
   private       ExecutionStepInternal       lastStep = null;
+  // the types read from their sub types alone because they had no record of their own at planning time (issue #14905)
+  private       String[]                    typesWithoutOwnRecords;
 
   public SelectExecutionPlan(final CommandContext context, final int limit) {
     this.context = context;
@@ -44,7 +49,14 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
 
   @Override
   public ResultSet fetchNext(final int n) {
-    return lastStep.syncPull(context, n);
+    final StatementDeadlineScope.Scope outer = StatementDeadlineScope.enter(context);
+    final ResultSet rows;
+    try {
+      rows = lastStep.syncPull(context, n);
+    } finally {
+      StatementDeadlineScope.exit(outer);
+    }
+    return StatementDeadlineScope.bind(context, rows);
   }
 
   @Override
@@ -124,6 +136,52 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
     }
     copy.lastStep = copy.steps.isEmpty() ? null : copy.steps.getLast();
     copy.statementAsString = this.statementAsString;
+    copy.typesWithoutOwnRecords = this.typesWithoutOwnRecords;
+  }
+
+  /**
+   * @param typeNames the types the plan reads from their sub types alone, because they had no record of their own when it was
+   *                  planned: a copy taken from the cache is valid while that still holds
+   */
+  public void setTypesWithoutOwnRecords(final String[] typeNames) {
+    this.typesWithoutOwnRecords = typeNames;
+  }
+
+  @Override
+  public boolean isStillValid(final CommandContext context) {
+    if (typesWithoutOwnRecords == null)
+      return true;
+    final Database database = context.getDatabase();
+    for (final String typeName : typesWithoutOwnRecords)
+      // O(1) per bucket, and it counts the records of the current transaction too
+      if (!database.getSchema().existsType(typeName) || database.countType(typeName, false) > 0)
+        return false;
+    return true;
+  }
+
+  /** The facets of the plan's {@link FacetCollectStep}, which drains the matches not read yet; null when it has none. */
+  @Override
+  public FacetResults getFacets() {
+    for (final ExecutionStepInternal step : steps)
+      if (step instanceof FacetCollectStep collect) {
+        // The drain reads records outside any pull of the plan
+        final StatementDeadlineScope.Scope outer = StatementDeadlineScope.enter(context);
+        try {
+          return collect.facets();
+        } finally {
+          StatementDeadlineScope.exit(outer);
+        }
+      }
+    return null;
+  }
+
+  @Override
+  public void applyRowCap(final int rowCap) {
+    // ONLY THE STEPS OF THIS PLAN: A STEP THAT RUNS A SUB-PLAN OF ITS OWN (A SUBQUERY, A LET) KEEPS IT UNBOUNDED, IT FEEDS THE STATEMENT
+    // AND IS NOT AN ANSWER TO ITS CALLER
+    for (final ExecutionStepInternal step : steps)
+      if (step instanceof RowCapAwareStep aware)
+        aware.applyRowCap(rowCap);
   }
 
   @Override

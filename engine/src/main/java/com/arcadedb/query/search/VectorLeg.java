@@ -28,9 +28,13 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.sparsevector.LSMSparseVectorIndex;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.schema.LSMSparseVectorIndexMetadata;
+import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -63,7 +67,16 @@ public final class VectorLeg {
   public static final int MAX_FILTER_CANDIDATES = 8_000;
   public static final int MAX_FILTER_EXPRESSION = 4_096;
 
-  public record ResolvedVectorIndex(TypeIndex typeIndex, int dimensions, String scoring) {
+  /**
+   * @param typeIndex  the index, or the first of the per-type indexes a logical index spans
+   * @param name       the name the search addresses and reports: the index's own, or the logical name of a vector index over several
+   *                   labels (issue #11137), which {@code vector.neighbors} resolves itself
+   * @param members    every per-type index the name designates, one for a plain index
+   */
+  public record ResolvedVectorIndex(TypeIndex typeIndex, int dimensions, String scoring, String name, List<TypeIndex> members) {
+    public ResolvedVectorIndex(final TypeIndex typeIndex, final int dimensions, final String scoring) {
+      this(typeIndex, dimensions, scoring, typeIndex.getName(), List.of(typeIndex));
+    }
   }
 
   public record VectorLegQuery(ResolvedVectorIndex index, boolean sparse, int candidateLimit, String sql,
@@ -92,6 +105,47 @@ public final class VectorLeg {
     if (!sparse && args.has("queryIndices"))
       throw new IllegalArgumentException("'queryIndices' requires sparse=true");
     normalizeFilter(args.getString("filter", null));
+
+    // The shape of the query vector (and of the sparse indices) needs no schema either, so it is reported here with the
+    // other argument faults and not after the index has resolved. What needs the index - the dimension count - stays in build.
+    // A dimension count of 0 turns the checks against the index off in buildSparseQuery.
+    final float[] queryVector = readFloatArray(args.getJSONArray("queryVector", null), "queryVector");
+    // A dense query of all zeros is refused where the index is known (validateQueryAgainstIndex, build): only COSINE cannot score it
+    if (sparse)
+      buildSparseQuery(args, queryVector, 0);
+  }
+
+  /**
+   * The one fault of the request that {@link #validateArguments} cannot report, because it takes the index to see it: a dense
+   * query of all zeros against an index that measures COSINE (issue #14151). {@link #build} refuses it too, so a caller needs
+   * this only to tell the refusal from the ones the schema raises - the MCP tools answer a fault of the request in every server
+   * mode and conceal the engine's text in production mode (issue #15496).
+   * <p>
+   * It raises that refusal and nothing else, on purpose: the message names no schema object. An index that does not resolve, is
+   * of another kind or has another dimension count is left to {@link #build}, which reports them in its own order and wording.
+   * The index is looked up only for a query of all zeros, so every other request pays nothing here.
+   *
+   * @throws IllegalArgumentException when the dense query vector is all zeros and the index measures COSINE
+   */
+  public static void validateQueryAgainstIndex(final Database database, final JSONObject args, final String indexNameField) {
+    if (args.getBoolean("sparse", false))
+      return;
+    final float[] queryVector = readFloatArray(args.getJSONArray("queryVector", null), "queryVector");
+    if (!isAllZeros(queryVector))
+      return;
+
+    final ResolvedVectorIndex resolved;
+    try {
+      resolved = resolveIndex(database, VectorArgs.requireString(args, indexNameField), false);
+    } catch (final IllegalArgumentException | SchemaException e) {
+      // the build's to report
+      return;
+    }
+    // the build reports the dimension count first
+    if (resolved.dimensions() > 0 && queryVector.length != resolved.dimensions())
+      return;
+    if (usesCosine(resolved))
+      requireNonZeroDenseVector(queryVector);
   }
 
   /**
@@ -114,7 +168,7 @@ public final class VectorLeg {
     final float[] queryVector = readFloatArray(args.getJSONArray("queryVector", null), "queryVector");
 
     final Map<String, Object> parameters = new LinkedHashMap<>();
-    parameters.put("indexName", resolved.typeIndex().getName());
+    parameters.put("indexName", resolved.name());
     parameters.put("legLimit", limit);
 
     final Map<String, Object> options = new LinkedHashMap<>();
@@ -129,11 +183,15 @@ public final class VectorLeg {
       parameters.put("queryVector", sparseQuery.values());
       functionCall = "`vector.sparseNeighbors`(:indexName, :queryIndices, :queryVector, :candidateLimit, :options)";
     } else {
-      if (queryVector.length != resolved.dimensions())
+      // an index created to take its dimensions from its first vector lists none until it has one (issue #10915)
+      if (resolved.dimensions() > 0 && queryVector.length != resolved.dimensions())
         throw new IllegalArgumentException(
             "'queryVector' has " + queryVector.length + " dimensions, but index '" + indexName + "' requires "
                 + resolved.dimensions());
-      requireNonZeroDenseVector(queryVector);
+      // The all-zero vector has no direction, so COSINE cannot score it (vector.neighbors refuses it too). Under EUCLIDEAN it is the
+      // origin, a regular point, and DOT_PRODUCT scores it
+      if (usesCosine(resolved))
+        requireNonZeroDenseVector(queryVector);
       parameters.put("queryVector", queryVector);
       functionCall = "`vector.neighbors`(:indexName, :queryVector, :candidateLimit, :options)";
     }
@@ -178,13 +236,26 @@ public final class VectorLeg {
 
   private static ResolvedVectorIndex resolveIndex(final Database database, final String indexName,
       final boolean sparse) {
+    final Schema schema = database.getSchema();
+    // The name of a vector index over several labels (issue #11137) designates the per-type indexes it spans. An index name is unique
+    // across the database, so a name that is an index is not a logical one, and the walk of the types is paid only by a name that
+    // is not. Logical indexes are dense: Cypher DDL builds no sparse one
+    if (!sparse && !schema.existsIndex(indexName)) {
+      final MultiTypeIndexes.Entry entry = MultiTypeIndexes.find(schema, indexName);
+      if (entry != null && entry.kind() == MultiTypeIndexes.Kind.VECTOR)
+        return resolveLogical(database, entry);
+    }
+
     final Index rawIndex;
     try {
       rawIndex = database.getSchema().getIndexByName(indexName);
     } catch (final SchemaException e) {
-      throw new IllegalArgumentException(
-          "Vector index '" + indexName + "' does not exist. " + describeAvailableIndexes(database, sparse), e);
+      throw missingIndex(database, indexName, sparse);
     }
+
+    // an index of a type the caller may not read is answered as one that does not exist, whatever its kind
+    if (!SecurityHelper.isReadable(database, rawIndex))
+      throw missingIndex(database, indexName, sparse);
 
     if (!(rawIndex instanceof final TypeIndex typeIndex))
       throw new IllegalArgumentException(
@@ -206,6 +277,27 @@ public final class VectorLeg {
     if (resolved == null)
       throw new IllegalArgumentException("Vector index '" + indexName + "' has no searchable bucket indexes");
     return resolved;
+  }
+
+  private static ResolvedVectorIndex resolveLogical(final Database database, final MultiTypeIndexes.Entry entry) {
+    final List<TypeIndex> members = MultiTypeIndexes.resolve(database.getSchema(), entry.name());
+    // an index over several types none of which the caller may read is answered as one that does not exist
+    if (!SecurityHelper.isAnyReadable(database, members))
+      throw missingIndex(database, entry.name(), false);
+
+    ResolvedVectorIndex first = null;
+    final List<TypeIndex> searchable = new ArrayList<>(members.size());
+    for (final TypeIndex member : members) {
+      final ResolvedVectorIndex described = describe(member);
+      if (described == null)
+        continue;
+      searchable.add(member);
+      if (first == null)
+        first = described;
+    }
+    if (first == null)
+      throw new IllegalArgumentException("Vector index '" + entry.name() + "' has no searchable bucket indexes");
+    return new ResolvedVectorIndex(first.typeIndex(), first.dimensions(), first.scoring(), entry.name(), searchable);
   }
 
   /**
@@ -236,12 +328,22 @@ public final class VectorLeg {
     return null;
   }
 
+  /**
+   * Still a schema refusal, with the indexes the caller can pick from (issue #11633). No cause: a SchemaException carrying one is
+   * answered as a server fault (HTTP 500), and this one is the same refusal, re-worded.
+   */
+  private static SchemaException missingIndex(final Database database, final String indexName, final boolean sparse) {
+    return new SchemaException("Vector index '" + indexName + "' does not exist. " + describeAvailableIndexes(database, sparse));
+  }
+
   private static String describeAvailableIndexes(final Database database, final boolean sparse) {
     final Schema.INDEX_TYPE expectedType =
         sparse ? Schema.INDEX_TYPE.LSM_SPARSE_VECTOR : Schema.INDEX_TYPE.LSM_VECTOR;
+    final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
     final Set<String> names = new TreeSet<>();
+    // only the indexes of the types the caller may read
     for (final Index index : database.getSchema().getIndexes())
-      if (index instanceof TypeIndex && index.getType() == expectedType)
+      if (index instanceof TypeIndex && index.getType() == expectedType && SecurityHelper.canAccessIndex(database, user, index))
         names.add(index.getName());
     return "Available " + expectedType + " indexes: " + names;
   }
@@ -263,11 +365,32 @@ public final class VectorLeg {
     return result;
   }
 
+  /**
+   * True when any index the search reaches measures COSINE. A logical index over several labels (issue #11137) is searched member by
+   * member, and one COSINE member is enough for {@code vector.neighbors} to refuse the zero query, so every member is asked, not only
+   * the first one {@code typeIndex} names.
+   */
+  private static boolean usesCosine(final ResolvedVectorIndex resolved) {
+    for (final TypeIndex member : resolved.members())
+      for (final IndexInternal bucketIndex : member.getIndexesOnBuckets())
+        if (bucketIndex instanceof final LSMVectorIndex denseIndex) {
+          if (denseIndex.getSimilarityFunction() == VectorSimilarityFunction.COSINE)
+            return true;
+          break;
+        }
+    return false;
+  }
+
   private static void requireNonZeroDenseVector(final float[] queryVector) {
+    if (isAllZeros(queryVector))
+      throw new IllegalArgumentException("Dense 'queryVector' must contain at least one non-zero value");
+  }
+
+  private static boolean isAllZeros(final float[] queryVector) {
     for (final float value : queryVector)
       if (value != 0.0f)
-        return;
-    throw new IllegalArgumentException("Dense 'queryVector' must contain at least one non-zero value");
+        return false;
+    return true;
   }
 
   private static SparseQuery buildSparseQuery(final JSONObject args, final float[] queryVector, final int dimensions) {

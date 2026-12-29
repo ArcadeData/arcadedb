@@ -40,16 +40,19 @@ import asyncpg
 import pytest
 import pytest_asyncio
 import requests
-import time
 from time import sleep
 from testcontainers.core.container import DockerContainer
 
-arcadedb = (DockerContainer("arcadedata/arcadedb:latest")
-            .with_exposed_ports(2480, 2424, 5432)
-            .with_env("JAVA_OPTS",
-                      "-Darcadedb.server.rootPassword=playwithdata "
-                      "-Darcadedb.server.defaultDatabases=beer[root]{import:https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz} "
-                      "-Darcadedb.server.plugins=PostgresProtocolPlugin,GremlinServerPlugin,PrometheusMetricsPlugin"))
+from beer_dataset import BEER_DATASET_URL, with_beer_dataset
+from container_startup import wait_until_ready
+
+arcadedb = with_beer_dataset(
+    DockerContainer("arcadedata/arcadedb:latest")
+        .with_exposed_ports(2480, 2424, 5432)
+        .with_env("JAVA_OPTS",
+                  "-Darcadedb.server.rootPassword=playwithdata "
+                  "-Darcadedb.server.defaultDatabases=beer[root]{import:" + BEER_DATASET_URL + "} "
+                  "-Darcadedb.server.plugins=PostgresProtocolPlugin,GremlinServerPlugin,PrometheusMetricsPlugin"))
 
 
 def get_connection_params(container):
@@ -65,32 +68,13 @@ def get_connection_params(container):
     }
 
 
-def wait_for_http_endpoint(container, path, port, expected_status, timeout=60):
-    """Wait for HTTP endpoint to become available."""
-    start = time.time()
-    host = container.get_container_host_ip()
-    mapped_port = int(container.get_exposed_port(port))
-    url = f"http://{host}:{mapped_port}{path}"
-
-    while time.time() - start < timeout:
-        try:
-            response = requests.get(url, timeout=2)
-            if response.status_code == expected_status:
-                return True
-        except (requests.ConnectionError, requests.Timeout):
-            pass
-        sleep(1)
-
-    raise TimeoutError(f"HTTP endpoint {url} did not become ready in {timeout}s")
-
-
 @pytest.fixture(scope="module", autouse=True)
 def setup(request):
     """Start container and wait for readiness."""
     arcadedb.start()
     try:
         # Wait for HTTP API to be ready (returns 204 No Content when ready)
-        wait_for_http_endpoint(arcadedb, "/api/v1/ready", 2480, 204)
+        wait_until_ready(arcadedb)
 
         # Create the database via HTTP API
         host = arcadedb.get_container_host_ip()
@@ -246,33 +230,23 @@ async def test_multiple_parameters(connection, test_type_setup):
 
 @pytest.mark.asyncio
 async def test_parameterized_insert(connection, test_type_setup):
-    """Test 6: INSERT with parameters"""
+    """Test 6: INSERT with parameters (Issue #1630, #11650)
+
+    The parameterized INSERT must succeed on its own: a protocol error (older servers sent result rows for a
+    write with no RETURN after describing it as returning none, which asyncpg rejects; #11017 settled it on
+    every protocol path) or a row that is not persisted has to fail this test. There is deliberately no
+    fallback that inserts the row another way, which would make the closing SELECT pass whatever the
+    parameterized path did.
+    """
     # Note: Using strings for all params since ArcadeDB declares VARCHAR for all param types
-    # Known issue: ArcadeDB PostgreSQL protocol has a bug where parameterized INSERT
-    # returns data but doesn't properly describe the columns, causing a protocol error.
-    # We test the functionality with a workaround using string interpolation for now.
+    status = await connection.execute(
+        "INSERT INTO AsyncpgTest SET id = $1, name = $2, value = $3",
+        "test_param_insert", "Charlie", "300"
+    )
+    # A write with no RETURN is tagged with the affected count, as PostgreSQL tags an INSERT (#11017)
+    assert status == "INSERT 0 1"  # nosec B101
 
-    try:
-        # Try the ideal approach first (parameterized query)
-        await connection.execute(
-            "INSERT INTO AsyncpgTest SET id = $1, name = $2, value = $3",
-            "test_param_insert", "Charlie", "300"
-        )
-        inserted = True
-    except asyncpg.exceptions._base.ProtocolError as e:
-        # The insert may have succeeded but the response parsing failed
-        # Check if the record was actually inserted
-        check_rows = await connection.fetch(
-            "SELECT FROM AsyncpgTest WHERE id = $1",
-            "test_param_insert"
-        )
-        if len(check_rows) == 0:
-            # Record wasn't inserted, use workaround
-            await connection.execute(
-                "INSERT INTO AsyncpgTest SET id = 'test_param_insert', name = 'Charlie', value = '300'"
-            )
-
-    # Verify insertion using parameterized SELECT (which works correctly)
+    # Verify the row the parameterized INSERT wrote
     rows = await connection.fetch(
         "SELECT FROM AsyncpgTest WHERE id = $1",
         "test_param_insert"
@@ -300,6 +274,23 @@ async def test_transaction(connection, test_type_setup):
     assert len(rows) == 1
     row = rows[0]
     assert row['name'] == 'TxTest'
-    # Without a schema-typed property, ArcadeDB stores the integer literal as Long; it is now
-    # advertised as INT8 on the wire (#4201) so asyncpg returns it as a native int.
-    assert row['value'] == 999  # nosec B101
+    # `value` is not declared on AsyncpgTest. asyncpg runs every query as a described named statement, and
+    # such a statement sends an undeclared property as text (#9009): the rows of a schemaless type need not
+    # share one Java type per property, and a binary int8 column would misread a row holding a double.
+    assert str(row['value']) == '999'  # nosec B101
+
+
+@pytest.mark.asyncio
+async def test_declared_long_property_is_native_int(connection):
+    """A property declared LONG keeps its INT8 wire type (#4201) through a described named statement."""
+    try:
+        await connection.execute("CREATE DOCUMENT TYPE AsyncpgTyped")
+        await connection.execute("CREATE PROPERTY AsyncpgTyped.value LONG")
+    except Exception:
+        pass  # Type may already exist from previous run
+    await connection.execute("INSERT INTO AsyncpgTyped SET id = 'typed', value = 3000000000")
+
+    rows = await connection.fetch("SELECT FROM AsyncpgTyped WHERE id = $1", "typed")
+
+    assert len(rows) == 1
+    assert rows[0]['value'] == 3000000000  # nosec B101

@@ -21,6 +21,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -72,6 +73,8 @@ public class TraverseStatement extends Statement {
     if (parentcontext != null) {
       context.setParentWithoutOverridingChild(parentcontext);
     }
+    // ONE SNAPSHOT OF EACH GRAPH VIEW FOR THE WHOLE STATEMENT, ITS SUB-QUERIES INCLUDED (issue #10415)
+    context.openGraphViewPins();
     context.setDatabase(db);
     context.setInputParameters(args);
     final InternalExecutionPlan executionPlan = createExecutionPlan(context);
@@ -86,6 +89,8 @@ public class TraverseStatement extends Statement {
     if (parentcontext != null) {
       context.setParentWithoutOverridingChild(parentcontext);
     }
+    // ONE SNAPSHOT OF EACH GRAPH VIEW FOR THE WHOLE STATEMENT, ITS SUB-QUERIES INCLUDED (issue #10415)
+    context.openGraphViewPins();
     context.setDatabase(db);
     context.setInputParameters(params);
     final InternalExecutionPlan executionPlan = createExecutionPlan(context);
@@ -157,6 +162,12 @@ public class TraverseStatement extends Statement {
     return this.whileClause != null && this.whileClause.refersToParent();
   }
 
+  /** Its plan reads the LIMIT, and it is planned on every execution, so the copy reaches no plan cache. */
+  @Override
+  public Statement withProfiledResultSetLimit(final DatabaseInternal database, final Map<String, Object> params) {
+    return copyWithTighterProfiledLimit(database, params);
+  }
+
   @Override
   public Statement copy() {
     final TraverseStatement result = new TraverseStatement();
@@ -217,7 +228,7 @@ public class TraverseStatement extends Statement {
   }
 
   @Override
-  public boolean isIdempotent() {
+  protected boolean isIdempotentItself() {
     return true;
   }
 

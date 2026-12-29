@@ -23,9 +23,11 @@ import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.RecordEventsRegistry;
+import com.arcadedb.database.RecordFactory;
 import com.arcadedb.database.RecordInternal;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.BrokenChunkChainException;
@@ -37,21 +39,30 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.EdgeSegment;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalEdgeType;
 import com.arcadedb.schema.LocalVertexType;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IntIntHashMap;
 import com.arcadedb.utility.LockManager;
 import com.arcadedb.utility.LongHashSet;
 
 import java.io.IOException;
+import java.nio.BufferUnderflowException;
+import java.nio.ByteBuffer;
 import java.util.*;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Function;
+import java.util.function.LongConsumer;
 import java.util.logging.Level;
 
 import static com.arcadedb.database.Binary.INT_SERIALIZED_SIZE;
@@ -90,6 +101,14 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   public static final    long                      RECORD_PLACEHOLDER_POINTER       = -1L;    // USE -1 AS SIZE TO STORE A PLACEHOLDER (THAT POINTS TO A RECORD ON ANOTHER PAGE)
   public static final    long                      FIRST_CHUNK                      = -2L;    // USE -2 TO MARK THE FIRST CHUNK OF A BIG RECORD. FOLLOWS THE CHUNK SIZE AND THE POINTER TO THE NEXT CHUNK
   public static final    long                      NEXT_CHUNK                       = -3L;    // USE -3 TO MARK THE SECOND AND FURTHER CHUNK THAT IS PART OF A BIG RECORD THAT DOES NOT FIT A PAGE. FOLLOWS THE CHUNK SIZE AND THE POINTER TO THE NEXT CHUNK OR 0 IF THE CURRENT CHUNK IS THE LAST (NO FURTHER CHUNKS)
+  /** The reason a chain walk gives when a continuation slot was freed; the chunk index it left follows it (#10987). */
+  private static final   String                    CHUNK_SLOT_CLEANED_REASON        = "chunk slot cleaned at chunk ";
+  private static final   long                      HEAD_FREE_RECHECK_NANOS          = 50_000L;
+  /**
+   * What {@link #decodeNextChunkLink} answers for a chunk that is the last of its chain. Not a value the next-chunk field
+   * stores (that is 0): the decoded link is a bucket position, where 0 is a real chunk (#10853).
+   */
+  static final           long                      NO_NEXT_CHUNK                    = -1L;
   /**
    * The head chunk of a placeholder CONTENT record - same on-page layout as {@link #FIRST_CHUNK}, and reached through a
    * {@link #RECORD_PLACEHOLDER_POINTER} on another page instead of standing for a record of its own (#6196).
@@ -152,6 +171,41 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    */
   private static final   int                       MINIMUM_SPACE_FOR_FIRST_CHUNK    = chunkFootprint(CHUNK_MARKER_BUDGET, 0);
   /**
+   * Bytes of record area a page must keep after its header and its slot table, so that the minimum page size is not a degenerate
+   * one. The slot table does not shrink with the page, so at the bare minimum of one head chunk (14 bytes) a record of a few
+   * hundred bytes spans dozens of pages, and a batch of 500 records dirties hundreds of thousands of them: the transaction buffer
+   * overflowed 2GB (issue #11286) or the JVM ran out of memory.
+   */
+  private static final   int                       MINIMUM_RECORD_AREA_IN_PAGE      = 4096;
+  /**
+   * The largest page a bucket can be created with, and the largest value of the default page size settings: 16 times the default
+   * page of a bucket and 4 times the one of an external-property bucket. Enforced where a size is chosen only: a bucket that
+   * already has larger pages is opened, read and written as before.
+   */
+  public static final    int                       MAXIMUM_PAGE_SIZE                = 1024 * 1024;
+  /**
+   * Bytes a {@link #RECORD_PLACEHOLDER_POINTER} takes in its slot: the marker plus the 8-byte position of the content
+   * record. The same 1 + 8 every page walk charges a pointer slot ({@code getPageOccupiedInBytes}), and more than the
+   * smallest slot holds, which is why the spill that writes one has to make room for it first (#10617).
+   */
+  private static final   int                       PLACEHOLDER_POINTER_FOOTPRINT    =
+          Binary.getNumberSpace(RECORD_PLACEHOLDER_POINTER) + LONG_SERIALIZED_SIZE;
+  /**
+   * The content size every record of its own is padded to when it is written (#10859): with its one-byte size marker
+   * it takes exactly a {@link #PLACEHOLDER_POINTER_FOOTPRINT}, so the day it outgrows its page the slot turns into a
+   * pointer IN PLACE, without asking any other record of the page for the bytes it misses (#10617, #10637, #10669).
+   * Padding is what the reader already tolerates below {@link #MINIMUM_RECORD_SIZE}: a record's deserializer stops at
+   * the property count it reads, not at the end of the slot. A placeholder's CONTENT record is not padded to it: its
+   * slot is referenced from another page and never becomes a pointer itself.
+   */
+  private static final   int                       MINIMUM_PADDED_RECORD_SIZE       = PLACEHOLDER_POINTER_FOOTPRINT - 1;
+  /**
+   * Bytes the smallest head chunk of a placeholder's content takes: its marker, the chunk header and one byte of
+   * content. A content record holding more than this can give the rest to its page by becoming one (#10859).
+   */
+  private static final   int                       PLACEHOLDER_CONTENT_HEAD_MINIMUM_FOOTPRINT =
+          chunkFootprint(Binary.getNumberSpace(FIRST_CHUNK_PLACEHOLDER_CONTENT), 1);
+  /**
    * No fingerprint could be taken of the part of a record that lives off its own page: see
    * {@link #offPageContentFingerprint(RID, BasePage, boolean)}.
    */
@@ -167,28 +221,49 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   /**
    * Layout of the trace {@link #loadMultiPageRecord} keeps of the chain it walked, one stride per chunk consumed, so
    * the read can be validated against what it actually READ instead of against the version of the pages that read
-   * happened to touch (#6217). Four longs in one flat array rather than an object per chunk: this is the read path of
-   * every record too big for its page, and the trace is thrown away at the end of the read.
+   * happened to touch (#6217). Five longs in one flat array rather than an object per chunk: this is the read path of
+   * every record too big for its page, and the trace is thrown away at the end of the read. The fifth says whether a
+   * retry reads that chunk's page afresh (#9070): under {@code REPEATABLE_READ} only a page this read pinned itself can
+   * be released and re-pinned, a page the transaction held before keeps answering with the image it already has.
    * <p>
    * The two things NOT in it are the ones that are derivable: a chunk's content offset inside the assembled record is
    * the sum of the sizes before it, and the pointer a chunk carries to the next one is that chunk's own
    * (page, slot) - which is why the validation can check the chain's SHAPE, and not only its bytes, without storing
    * anything more.
    */
-  private static final   int                       CHAIN_TRACE_STRIDE               = 4;
+  private static final   int                       CHAIN_TRACE_STRIDE               = 5;
+  /** Chunks of a chain the walk of {@link #loadMultiPageRecord} keeps as views of their pages instead of copying them out. */
+  private static final   int                       UNCOPIED_CHUNK_VIEWS             = 4;
   private static final   int                       CHAIN_TRACE_PAGE_NUMBER          = 0;
   private static final   int                       CHAIN_TRACE_PAGE_VERSION         = 1;
   private static final   int                       CHAIN_TRACE_SLOT                 = 2;
   private static final   int                       CHAIN_TRACE_CHUNK_SIZE           = 3;
+  private static final   int                       CHAIN_TRACE_REFRESHABLE          = 4;
   /** No page the read walked has moved since: the chain is trivially the one that was read. */
   private static final   int                       CHAIN_READ_UNCHANGED             = 0;
+  // #9620: the snapshot chain of a record read from pages not all pinned. Matches no traced chain, and still says the record
+  // was read in the transaction
+  private static final   long[]                    NO_SNAPSHOT_CHAIN                = new long[0];
   /** A page the read walked has moved, but not one byte this record owns on it: the read stands (#6217). */
   private static final   int                       CHAIN_READ_REVALIDATED           = 1;
   /** The record itself moved under the read: what was assembled may be a mix of two commits, so it is thrown away. */
   private static final   int                       CHAIN_READ_CHANGED               = 2;
   private static final   long                      MINIMUM_SPACE_LEFT_IN_PAGE       = 50L;
   private static final   int                       MAX_PAGES_GATHER_STATS           = 100;
+  /** Pages an insert tries before opening a new one when running transactions have taken the room it found (#9694). */
+  private static final   int                       MAX_INSERT_PAGE_ATTEMPTS         = 3;
+  /** What a slot claim answers when the committed page moved after it was measured, so the measure has to be taken again (#15832). */
+  private static final   int                       INSERT_PAGE_MOVED                = -2;
+  /** Queued pages one allocation measures and lists again at most (#9694). */
+  private static final   int                       MAX_RELISTS_PER_ALLOCATION       = 4;
   private static final   long                      MAX_TIMEOUT_GATHER_STATS         = 5000L;
+  /**
+   * Pages one gather scan reads at most (#9575). A scan that has not visited the whole file picks up where it stopped the next
+   * time it runs, so a gather costs the same whatever the size of the bucket: about 0.3 s of reads every
+   * {@value #MAX_TIMEOUT_GATHER_STATS} ms on a disk that serves 300 us per uncached page, where reading every page of a 3M-page
+   * bucket stopped the writer for 20 minutes.
+   */
+  private static final   int                       GATHER_STATS_MAX_PAGES_PER_SCAN  = 1024;
   private static final   int                       GATHER_STATS_MIN_SPACE_PERC      = 10;
   /**
    * Whether the free-space claims the write paths make are held against the commit-time measurement (#6396). On
@@ -205,15 +280,50 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   private static final   int                       SPARE_SPACE_FOR_GROWTH           = 32;
   /** Test-only seam run by a {@link #count()} recompute after it read its stamp, before its scan (#8640). */
   static volatile        Runnable                  recountScanHookForTesting;
+  /**
+   * Test-only seam run by every walk of {@link #assembleFromNewestCommitted} once it has read the head chunk, before it follows the
+   * chain (Task 14 of #10662): where a test lands a commit, a replicated apply or a delete in the middle of a walk. Null in production.
+   * Package-private; tests of other packages set it through the test-scope {@code LocalBucketTestAccess}.
+   */
+  static volatile        Runnable                  committedWalkHookForTesting;
+  /**
+   * Test-only seam run by {@link #claimInsertSlot} between the measurement of the page and the reservation of the slot (#15832): where
+   * a test lands the commit of another transaction. Null in production.
+   */
+  static volatile        Runnable                  insertClaimHookForTesting;
   protected final        int                       contentHeaderSize;
   private final          int                       maxRecordsInPage;
+  /** The first position past the last page an {@code int} can number: see {@link #namesNoSlot(long)}. */
+  private final          long                      positionsLimit;
   private final          AtomicLong                cachedRecordCount                = new AtomicLong(-1);
+  // Task 14 of #10662: walks of a newest committed chain redone because a publication overlapped them, and redos under the lock
+  private final          AtomicLong                committedWalkRedos               = new AtomicLong();
+  private final          AtomicLong                committedWalkLockRedos           = new AtomicLong();
   // #8640: bumped under this bucket's monitor by every replicated apply that writes its pages WITHOUT the file lock
   // while the counter is unknown; a count() recompute publishes only if it did not move since its scan started
   private                long                      unlockedApplyStamp;
   // #8640: set when a replicated apply timed out on this bucket's lock, so the following ones do not wait again for the
   // same long recompute; cleared by the first apply that gets the lock
   private volatile       boolean                   applyLockContended;
+  // #8649: set once recomputes keep being refused: the applies then wait for a running recompute again, bounded by the
+  // length of the last scan, so the next recompute gets the quiet window it needs to publish. Cleared by a publish (or
+  // any known counter), or by a patient wait that still timed out, which also starts a back-off (below)
+  private volatile       boolean                   applyLockPatient;
+  // #8649: System.nanoTime() before which the applies do not turn patient again, set when a patient wait timed out so
+  // the apply thread is not stalled behind every scan of a bucket whose scans outgrew the bound. 0 = no back-off
+  private volatile       long                      applyLockPatientBackoffUntilNanos;
+  // #8649: wall time of the last count() recompute scan that ran under the bucket lock, in ms. Sizes the patient wait.
+  // A lock-free recompute (lock timeout) leaves it alone; while it is still 0 a patient wait is just the commit timeout,
+  // and a timed-out one is corrected by the back-off, which the next locked scan sizes
+  private volatile       long                      lastRecountScanMs;
+  // #8649: recomputes refused because an unlocked apply overlapped their scan, in total and since the last publish.
+  // Written under this bucket's monitor, like unlockedApplyStamp; the run is volatile so the applies read it lock-free
+  private                long                      recountPublishesRefused;
+  private volatile       long                      consecutiveRecountPublishesRefused;
+  // Number of count() recomputes running while HOLDING this bucket's file lock. A replicated apply waits for the lock
+  // only while one does: any other holder is a commit, and on a replica that commit holds the lock until this node
+  // applies its own entry, so waiting for it stalls the apply thread for the whole commit lock timeout
+  private final          AtomicInteger             recountsHoldingLock              = new AtomicInteger();
 
   /**
    * Bucket purpose tag. Declared up here (next to the {@link #purpose} field that uses it) so the enum is the
@@ -242,7 +352,22 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   // ConcurrentModificationException, even though two inserts of DIFFERENT records always commute. An entry exists
   // only while at least one transaction is inserting into that page, so the map is as small as the write
   // concurrency; see reserveInsertSlot().
-  private final          Map<Integer, PageInsertReservation> insertReservations     = new ConcurrentHashMap<>();
+  // Not final, like the two maps below: a replacement built by a schema reload adopts them (issue #9835, see
+  // carryOverFrom()).
+  private                Map<Integer, PageInsertReservation> insertReservations     = new ConcurrentHashMap<>();
+  // #9694: pageNumber → the transaction that created that page and has not ended yet. The creator lists its page in
+  // freeSpaceInPages, and page numbers are committed out of order, so other transactions could otherwise read it as an
+  // empty page below their horizon and claim the slots its creator already wrote. Released when the creator ends.
+  private                Map<Integer, TransactionContext> inFlightNewPages          = new ConcurrentHashMap<>();
+  // #9694: pages whose reservations are gone and that wait to be measured and listed in freeSpaceInPages again by the
+  // next allocation; filled from transaction teardown, which must not read pages (see relistPage()).
+  private                Set<Integer>              pagesToRelist                    = ConcurrentHashMap.newKeySet();
+  // #12336: position -> how many running statements hold it, for a record deleted while a statement may still refer to it by
+  // RID (a Cypher label write replaces the record and keeps a statement-wide map keyed by the original RID). A freed slot is
+  // handed to the next insert once the delete commits, which made the RID name two records; a held position is never handed
+  // out until every statement holding it released it (two concurrent statements can both hold one before either commits).
+  // Adopted by a schema reload like the reservations, since the statement releases into the instance it held on.
+  private                Map<Long, Integer>        heldPositions                    = new ConcurrentHashMap<>();
   private final          REUSE_SPACE_MODE          reuseSpaceMode;
   // #4958: both fields are read/written outside the freeSpaceInPages monitor on some paths (delete,
   // updatePageStatistics), so they must be safe on their own: volatile timestamp + atomic counter.
@@ -252,7 +377,28 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   // `freeSpaceInPages` monitor (gatherTruncated is also read outside it, hence volatile).
   private                int                       gatherResumePage                 = 0;
   private volatile       boolean                   gatherTruncated                  = false;
+  // #9575: the gather goes round the file in slices of at most gatherPagesPerScan pages, starting at gatherResumePage. This
+  // is what is left of the lap the last change asked for: while it is above 0 the next slice is due once the timeout is over,
+  // with or without a new change. A change restarts a whole lap from the cursor, because the page it touched may be one this
+  // lap has already passed: under a steady trickle of changes the lap never ends, and the scan keeps going round the file at
+  // one slice per timeout, which is the bound it is held to either way. Guarded by the `freeSpaceInPages` monitor (also read
+  // outside it, hence volatile).
+  private volatile       int                       gatherPagesLeftInLap             = 0;
+  // #10709: the lowest page whose room the full map turned away since the last gather, -1 for none. That room is known to exist
+  // and known to nothing else, so like a scan cut short by the full map (#8660) it makes the next gather due whatever the clock
+  // says, and the gather starts there. It takes a full map to set it, so it cannot ask for a scan per allocation. Guarded by the
+  // `freeSpaceInPages` monitor (also read outside it, hence volatile).
+  private volatile       int                       unlistedRoomFrom                 = -1;
+  // GATHER_STATS_MAX_PAGES_PER_SCAN, changed only by setGatherPagesPerScanForTesting (volatile: from the test's thread)
+  private volatile       int                       gatherPagesPerScan               = GATHER_STATS_MAX_PAGES_PER_SCAN;
   private final          AtomicLong                changesFromLastStats             = new AtomicLong();
+  // how many gather scans ran (not how many were asked for): lets a test pin that a bulk write does not rescan the bucket per record
+  private final          AtomicLong                gatherScans                      = new AtomicLong();
+  // how many pages those scans read: what a scan costs is the pages it reads, which a count of scans cannot show (#9575)
+  private final          AtomicLong                gatherPagesRead                  = new AtomicLong();
+  // how many slots of a page's record table the inserts read to find where the next record goes: what an insert costs is the slots it
+  // reads, which lets a test pin that a page with holes is not walked slot by slot for every record (#10612)
+  private final          AtomicLong                insertSlotsRead                  = new AtomicLong();
 
   private enum REUSE_SPACE_MODE {
     LOW, MEDIUM, HIGH
@@ -298,6 +444,21 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     private volatile Object soleOwner;
     /** Set when the entry was taken out of the map, so a claim that raced with the removal retries on a fresh one. */
     private boolean         removed;
+    /**
+     * Set when an insert was turned away from this page and the page was taken out of freeSpaceInPages (#9694): the
+     * room its committed image shows was promised to the running transactions. The last release lists it again, so
+     * room those transactions give back by rolling back is not left unlisted until the next gather.
+     */
+    private boolean         delisted;
+    /**
+     * The layout of the committed page as last measured for a claim made with an older image (#15721), or {@code null}. Immutable
+     * and checked against the committed version on every use, so it is read and replaced without the entry's monitor.
+     */
+    private volatile CommittedLayout committedLayout;
+  }
+
+  /** The record count and the content insertion offset of one committed version of a page (#11498). */
+  private record CommittedLayout(long version, int recordCount, int contentEnd) {
   }
 
   private static final Function<Integer, PageInsertReservation> NEW_INSERT_RESERVATION = k -> new PageInsertReservation();
@@ -397,24 +558,25 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     private boolean incomplete;
     /**
      * Where the walk broke: the index of the chunk whose continuation pointer could not be resolved, and the value
-     * of that pointer. {@code -1}/{@code 0} while the walk has proved nothing.
+     * of that pointer, decoded ({@link #decodeNextChunkLink}). {@code -1}/{@link #NO_NEXT_CHUNK} while the walk has
+     * proved nothing.
      * <p>
      * This is what lets a SECOND walk be compared against a first one rather than merely agreed with (#6282): the
      * delete path meets a break in the transaction's view and asks the newest committed image whether the same hop,
      * to the same target, still fails. A committed image that breaks somewhere else is a record that MOVED under the
      * delete, which is contention and must keep its retry - not the permanent corruption verdict.
      * <p>
-     * Set exactly when {@link #findBrokenChunkChain} returns a reason, and back to {@code -1}/{@code 0} on every exit
-     * that proves nothing - the clean walk included.
+     * Set exactly when {@link #findBrokenChunkChain} returns a reason, and back to {@code -1}/{@link #NO_NEXT_CHUNK} on
+     * every exit that proves nothing - the clean walk included.
      */
-    private int  brokenAtChunk = -1;
-    private long brokenAtPointer;
+    private int  brokenAtChunk   = -1;
+    private long brokenAtPointer = NO_NEXT_CHUNK;
 
     private void reset() {
       chunks.clear();
       incomplete = false;
       brokenAtChunk = -1;
-      brokenAtPointer = 0;
+      brokenAtPointer = NO_NEXT_CHUNK;
     }
   }
 
@@ -457,7 +619,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                      final int pageSize, final int version) throws IOException {
     super(database, name, filePath, BUCKET_EXT, mode, pageSize, version);
     this.maxRecordsInPage = maxRecordsInPageForVersion(version);
-    this.contentHeaderSize = PAGE_RECORD_TABLE_OFFSET + (maxRecordsInPage * INT_SERIALIZED_SIZE);
+    this.positionsLimit = (Integer.MAX_VALUE + 1L) * maxRecordsInPage;
+    this.contentHeaderSize = contentHeaderSizeForVersion(version);
     this.cachedRecordCount.set(0);
     this.reuseSpaceMode = reuseSpaceModeOf(database);
     this.purpose = purposeForVersion(version);
@@ -478,7 +641,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                      final ComponentFile.MODE mode, final int pageSize, final int version) throws IOException {
     super(database, name, filePath, id, mode, pageSize, version);
     this.maxRecordsInPage = maxRecordsInPageForVersion(version);
-    contentHeaderSize = PAGE_RECORD_TABLE_OFFSET + (maxRecordsInPage * INT_SERIALIZED_SIZE);
+    this.positionsLimit = (Integer.MAX_VALUE + 1L) * maxRecordsInPage;
+    contentHeaderSize = contentHeaderSizeForVersion(version);
     this.reuseSpaceMode = reuseSpaceModeOf(database);
     // Derive purpose from the bucket file version - the version itself is persisted in the on-disk file name
     // (e.g. Doc_0_ext.<id>.<pageSize>.v1.bucket), so this assignment is reliable as soon as the LocalBucket
@@ -493,22 +657,123 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     return version >= EXTERNAL_BUCKET_VERSION ? Purpose.EXTERNAL_PROPERTY : Purpose.PRIMARY;
   }
 
+  /**
+   * Besides the reservation counter (see {@link PaginatedComponent#carryOverFrom}), a bucket keeps who owns what
+   * until their transaction ends: the pages running transactions created ({@link #inFlightNewPages}, #9694), the
+   * slots they reserved on existing pages ({@link #insertReservations}, #5279) and the pages waiting to be listed
+   * again ({@link #pagesToRelist}). All three are ADOPTED, not copied, for the reason the counter is: a transaction
+   * that resolved the retired instance keeps reserving into it, and releases into it when it ends - its teardown
+   * holds the instance it reserved on, not the one the schema publishes by then. With the maps shared, that release
+   * reaches the live instance too, so nothing is left owned forever.
+   * <p>
+   * The free-space statistics are a hint the next gather rebuilds, and are not carried.
+   * <p>
+   * The same contract as the counter's: call it only before this instance is published (the schema swap does, under
+   * the file-table lock, ahead of the volatile publication). The adopted fields are not final, and that publication is
+   * what makes them visible to every other thread.
+   */
+  @Override
+  public void carryOverFrom(final PaginatedComponent previous) {
+    super.carryOverFrom(previous);
+    if (previous instanceof LocalBucket previousBucket && previousBucket != this) {
+      insertReservations = previousBucket.insertReservations;
+      inFlightNewPages = previousBucket.inFlightNewPages;
+      pagesToRelist = previousBucket.pagesToRelist;
+      heldPositions = previousBucket.heldPositions;
+    }
+  }
+
+  /**
+   * Clears the reservation maps, which after a schema reload are SHARED with the instance that replaced this one (see
+   * {@link #carryOverFrom}, issue #9835). Only the instance the schema currently publishes may be closed, which is what
+   * every caller does today: a reload retires the previous instance without closing it. Closing a retired instance is
+   * a bug well beyond these maps - {@code super.close()} closes the {@link PaginatedComponentFile} both instances hold,
+   * permanently - so the maps get no guard of their own that would make such a call look survivable.
+   */
   @Override
   public void close() {
     super.close();
     freeSpaceInPages.clear();
     gatherTruncated = false;
     gatherResumePage = 0;
+    gatherPagesLeftInLap = 0;
+    unlistedRoomFrom = -1;
     insertReservations.clear();
+    inFlightNewPages.clear();
+    pagesToRelist.clear();
+    heldPositions.clear();
+  }
+
+  /**
+   * Keeps the slot at {@code position} from being handed to a new record, by any transaction, until
+   * {@link #releaseHeldPosition(long)} (issue #12336). For a caller that deleted the record there and may still meet bindings
+   * that name it by RID: once the delete commits, the allocator would otherwise give the slot - and so the RID - to the next
+   * insert, and a binding could no longer tell the deleted record from the new one. A slot freed inside a transaction is
+   * never reused by that transaction anyway; the hold is what spans its commit.
+   * <p>
+   * Held positions live in memory only: a restart releases them, which is right, since no statement survives it.
+   */
+  public void holdPosition(final long position) {
+    heldPositions.merge(position, 1, Integer::sum);
+  }
+
+  /**
+   * Gives back one hold {@link #holdPosition(long)} took: the position is reusable again once every holder released it, so a
+   * statement that ends (or rolls back) never frees a slot another running statement still refers to.
+   */
+  public void releaseHeldPosition(final long position) {
+    heldPositions.computeIfPresent(position, (key, holders) -> holders > 1 ? holders - 1 : null);
+  }
+
+  /** Whether {@link #holdPosition(long)} keeps {@code position} from reuse. */
+  public boolean isPositionHeld(final long position) {
+    return !heldPositions.isEmpty() && heldPositions.containsKey(position);
+  }
+
+  /**
+   * Whether a free slot may not be handed to a new record: its record was deleted by the calling transaction (a position
+   * deleted in the current transaction is not reused by it), or a running statement holds it ({@link #holdPosition(long)}).
+   */
+  private boolean isFreeSlotKeptFromReuse(final TransactionContext tx, final int bucketId, final long position) {
+    return tx.isDeletedInTransaction(bucketId, position) || isPositionHeld(position);
   }
 
   public int getMaxRecordsInPage() {
     return maxRecordsInPage;
   }
 
+  /**
+   * Whether {@code position} can name no slot of this bucket, so it must be refused BEFORE it is split into a page and a slot
+   * (#14518). A negative position (the temporary identity of a record not saved yet, or anything a client typed) divides into
+   * page 0 and a NEGATIVE slot, which is read and written in the page header: the delete of {@code #N:-1} zeroed the record
+   * count of the first page. A position past the last page an {@code int} can number wraps on the cast: page 2^32 is page 0,
+   * so such a position named the live record {@code #N:0}. Every entry point that takes a position from a caller asks this
+   * first; a pointer read from a page (a chunk link, a placeholder's content) is the bucket's own and is not checked here.
+   */
+  private boolean namesNoSlot(final long position) {
+    return position < 0 || position >= positionsLimit;
+  }
+
   /** Slot-table sizing for the bucket file format version. v0=2048 (legacy), v1=256 (paired external buckets). */
   private static int maxRecordsInPageForVersion(final int version) {
     return version >= EXTERNAL_BUCKET_VERSION ? DEF_MAX_RECORDS_IN_PAGE_V1 : DEF_MAX_RECORDS_IN_PAGE;
+  }
+
+  /** The content header of a page of the bucket file format version: the record count and the slot table. */
+  private static int contentHeaderSizeForVersion(final int version) {
+    return PAGE_RECORD_TABLE_OFFSET + maxRecordsInPageForVersion(version) * INT_SERIALIZED_SIZE;
+  }
+
+  /**
+   * The smallest page a bucket of the file format {@code version} can write a record into: the page header, the content header
+   * (whose slot table does not shrink with the page) and {@link #MINIMUM_RECORD_AREA_IN_PAGE} bytes of record area. The head chunk of a record
+   * ({@link #MINIMUM_SPACE_FOR_FIRST_CHUNK}) is the bare floor under which an insert fails (issue #10876), but a page that small
+   * makes every record a chain of one-chunk pages (issue #11286). 12298 bytes at {@link #CURRENT_VERSION}, 5130 at
+   * {@link #EXTERNAL_BUCKET_VERSION}. A bucket created with a smaller page accepted the creation and then failed every
+   * insert inside the page writer (issue #10876).
+   */
+  public static int minimumPageSize(final int version) {
+    return BasePage.PAGE_HEADER_SIZE + contentHeaderSizeForVersion(version) + MINIMUM_RECORD_AREA_IN_PAGE;
   }
 
   public Purpose getPurpose() {
@@ -550,18 +815,43 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   @Override
   public boolean existsRecord(final RID rid) {
     database.checkPermissionsOnFile(fileId, SecurityDatabaseUser.ACCESS.READ_RECORD);
+    return isRecordPresent(rid);
+  }
+
+  /**
+   * {@link #existsRecord(RID)} without the READ_RECORD check, for the engine's own integrity checks that never hand the record
+   * out: the endpoint of a unidirectional edge is not read to create the edge (issue #10325), so asking whether it exists must
+   * not need a grant the creation itself never needed. Reads the slot through the transaction, so a record this transaction
+   * created is found.
+   * <p>
+   * Internal: the answer is an existence oracle for any RID of the bucket. A caller must never hand it to a user who has not been
+   * checked for READ_RECORD on the bucket, except as the refusal of an operation on a RID that user named.
+   */
+  public boolean isRecordPresent(final RID rid) {
+    if (namesNoSlot(rid.getPosition()))
+      return false;
 
     try {
       // #6196: FIRST_CHUNK and not isChunkHead(), deliberately. A record EXISTS at this RID when the slot holds one of
       // its own; the head chunk of a placeholder's CONTENT holds somebody else's bytes and answers false here exactly
       // as the negated size marker of a content record that fitted its page always has.
-      final long[] recordSize = readRecordSizeMarker(rid);
-      return recordSize != null && (recordSize[0] > 0 || recordSize[0] == RECORD_PLACEHOLDER_POINTER
-          || recordSize[0] == FIRST_CHUNK);
+      // committedWhenHidden = true: a record only the committed page has (see isRecordHiddenByOwnPageImage) is a record that is there
+      final long recordSize = readRecordSizeMarker(rid, true);
+      return recordSize > 0 || recordSize == RECORD_PLACEHOLDER_POINTER || recordSize == FIRST_CHUNK;
 
     } catch (final IOException e) {
       throw new DatabaseOperationException("Error on checking record existence for " + rid, e);
     }
+  }
+
+  /**
+   * {@link #isRecordHiddenByOwnPageImage} for a transaction that reads what is committed: under {@code READ_COMMITTED} the image of a
+   * page the transaction wrote is an artifact of the write, so the committed record is the one it reads. {@code REPEATABLE_READ} asked
+   * for a snapshot, and a record committed after it was taken is not in it, until the commit ends the snapshot to check the unique
+   * keys (#14899, {@link TransactionContext#isRepeatableRead()}).
+   */
+  private boolean isHiddenFromReadCommittedByOwnPageImage(final RID rid) {
+    return !database.getTransaction().isRepeatableRead() && isRecordHiddenByOwnPageImage(rid);
   }
 
   /**
@@ -575,12 +865,12 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * Reads the CURRENT state through the transaction (the caller holds the file's commit lock).
    */
   public boolean isRecordStoredInSinglePage(final RID rid) {
-    if (rid == null || rid.getPosition() < 0)
+    if (rid == null || namesNoSlot(rid.getPosition()))
       return false;
 
     try {
-      final long[] recordSize = readRecordSizeMarker(rid);
-      return recordSize != null && recordSize[0] > 0;
+      // committedWhenHidden = false: the slot of the transaction's own image, as the commit-time rebase has to see it
+      return readRecordSizeMarker(rid, false) > 0;
 
     } catch (final IOException e) {
       throw new DatabaseOperationException("Error on checking record layout for " + rid, e);
@@ -590,30 +880,42 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   /**
    * Reads the raw size marker of the record's slot on its page through the transaction (positive = in-place
    * record, {@link #RECORD_PLACEHOLDER_POINTER}, {@link #FIRST_CHUNK}, {@link #NEXT_CHUNK}, negative =
-   * placeholder content), or {@code null} when the page or slot does not exist or the record was deleted.
+   * placeholder content), or {@code 0} (the deleted marker) when the page or slot does not exist or the record was
+   * deleted. A plain long rather than the {size, bytes} pair: no caller needs the size of the marker (#10656).
+   *
+   * @param committedWhenHidden for a caller that only asks whether a record is there (#12644): a slot the transaction's own image of
+   *                            the page has no record in, while a commit put one there after the image was taken, answers {@code 1},
+   *                            a record of its own, as {@link #getRecordInternal} serves that record from the committed page, and
+   *                            no read of the image is recorded. The marker of the committed record is not read. {@code false}
+   *                            for a caller that wants the slot of the image itself, as the commit-time rebase does
    */
-  private long[] readRecordSizeMarker(final RID rid) throws IOException {
+  private long readRecordSizeMarker(final RID rid, final boolean committedWhenHidden) throws IOException {
     final int pageId = (int) (rid.getPosition() / maxRecordsInPage);
     final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
 
     if (pageId >= pageCount.get()) {
       final int txPageCount = getTotalPages();
       if (pageId >= txPageCount)
-        return null;
+        return 0L;
     }
 
-    final BasePage page = database.getTransaction().getPage(new PageId(database, file.getFileId(), pageId), pageSize);
+    final TransactionContext transaction = database.getTransaction();
+    final BasePage page = transaction.getPage(new PageId(database, file.getFileId(), pageId), pageSize);
 
     final short recordCountInPage = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
-    if (positionInPage >= recordCountInPage)
-      return null;
+    final int recordPositionInPage = positionInPage < recordCountInPage ? getRecordPositionInPage(page, positionInPage) : 0;
 
-    final int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
+    if (recordPositionInPage == 0 && committedWhenHidden && isHiddenFromReadCommittedByOwnPageImage(rid))
+      return 1L;
+
+    // #11590: an answer read from the transaction's own image of the page may be stale, which its commit has to know
+    transaction.trackReadFromPage(page, positionInPage);
+
     if (recordPositionInPage == 0)
-      // DELETED RECORD (>= 24.1.1, IT WAS CLEANED CORRUPTED RECORD BEFORE)
-      return null;
+      // BEYOND THE RECORD COUNT, OR A DELETED RECORD (>= 24.1.1, IT WAS CLEANED CORRUPTED RECORD BEFORE)
+      return 0L;
 
-    return page.readNumberAndSize(recordPositionInPage);
+    return page.readNumber(recordPositionInPage);
   }
 
   /**
@@ -712,51 +1014,368 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     // BrokenChunkChainException the arm above handles.
   }
 
+  /**
+   * Receives the slots of a committed page from {@link #visitCommittedPage}.
+   */
+  public interface CommittedSlotVisitor {
+    /** A free or deleted slot. */
+    int EMPTY    = 0;
+    /** A record of its own: stored in place, behind a placeholder pointer, or as a chunk chain. */
+    int RECORD   = 1;
+    /** Not a record of its own: the content of a placeholder (negated size or chunk head) or a continuation chunk. */
+    int CONTENT  = 2;
+
+    /**
+     * @param position       the RID position of the slot
+     * @param kind           {@link #EMPTY}, {@link #RECORD} or {@link #CONTENT}
+     * @param content        the record bytes for a {@link #RECORD} (a view valid only for the committed image it was read from),
+     *                       fully resolved through a placeholder or a chunk chain; null for the other kinds, and for a RECORD whose
+     *                       bytes cannot be read (a broken pointer or chain, a corrupted slot, a record in motion): the caller
+     *                       keeps what it knew and retries on a later pass. A chunk chain deleted between the read of the page
+     *                       and the walk of its chain is reported {@link #EMPTY}
+     * @param offPagePages   the pages holding the placeholder target, or every chunk after the head of a chunk chain; only the
+     *                       first {@code offPageCount} entries are valid, and the array is reused across calls of the same visit
+     * @param offPageCount   number of valid entries in {@code offPagePages}, 0 when the record is stored in place
+     */
+    void onSlot(long position, int kind, Binary content, int[] offPagePages, int offPageCount);
+
+    /**
+     * A {@link #RECORD} whose bytes could not be read because the publications of the page manager stayed open through every attempt of
+     * the read (#11364): nothing is known to be wrong with it, unlike a null-content {@link #onSlot}, and it reads on a later pass.
+     * Reported as an unreadable record by default.
+     */
+    default void onRecordInMotion(final long position) {
+      onSlot(position, RECORD, null, NO_PAGES, 0);
+    }
+
+    /**
+     * Called by {@link #visitCommittedPage} once the page is read, before its first slot, with the version of that committed image;
+     * nothing by default.
+     */
+    default void onPageVersion(final int pageNumber, final long version) {
+    }
+  }
+
+  /**
+   * Enumerates the slots of a COMMITTED page without a transaction: the page is read at its newest committed version through
+   * the page manager, nothing is pinned and no transaction state is consulted, so it is safe to call from a background thread
+   * while writers commit. Slots past the page's record count are not reported. Records behind a placeholder pointer or in a
+   * chunk chain are resolved from the committed pages only, validated against one commit ({@link #getRecordFromCommittedPage}).
+   * No permission check and no read event: this is the engine's own projection reader.
+   * <p>
+   * A placeholder owner is re-read when it is resolved, so one deleted or reshaped by a commit between the page read and that
+   * re-read comes back as a RECORD with null content; this is transient, because that commit re-marks the page. A database
+   * written before #6196 can hold a placeholder content head stored as a plain FIRST_CHUNK: it is reported as a RECORD at the
+   * content position, consistent with {@code scan()} and {@code count()} ({@code CHECK DATABASE FIX} repairs it). A slot whose
+   * header cannot be decoded is an unreadable RECORD (null content), never a failure of the page.
+   *
+   * @return the version of the page that was read, or -1 when the page is not committed yet (past the committed page count)
+   */
+  public long visitCommittedPage(final int pageNumber, final CommittedSlotVisitor visitor) {
+    return visitCommitted(pageNumber, null, visitor);
+  }
+
+  /**
+   * {@link #visitCommittedPage} for the slots set in {@code slots} only (bit {@code slot & 63} of word {@code slot >>> 6}), ascending:
+   * the same committed read and the same report, for a caller that knows which records of the page changed (the columnar apply pass
+   * re-reading the records a commit marked, Task 15 of #10662). Slots past the page's record count are not reported.
+   *
+   * @return the version of the page that was read, or -1 when the page is not committed yet (past the committed page count)
+   */
+  public long visitCommittedSlots(final int pageNumber, final long[] slots, final CommittedSlotVisitor visitor) {
+    return visitCommitted(pageNumber, slots, visitor);
+  }
+
+  /**
+   * The committed read of {@link #visitCommittedPage} and {@link #visitCommittedSlots}: every slot of the page when {@code slots} is
+   * null, otherwise the slots set in it, ascending; slots past the page's record count are not reported.
+   */
+  private long visitCommitted(final int pageNumber, final long[] slots, final CommittedSlotVisitor visitor) {
+    if (pageNumber < 0 || pageNumber >= pageCount.get())
+      return -1L;
+
+    try {
+      final BasePage page = database.getPageManager()
+              .getImmutablePage(new PageId(database, file.getFileId(), pageNumber), pageSize, false, false);
+      if (page == null)
+        return -1L;
+
+      final long version = page.getVersion();
+      // clamped: a corrupted count must not send the loop past the slot table
+      final int recordCountInPage = Math.min(page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET), maxRecordsInPage);
+      OffPagePages offPages = null;
+      visitor.onPageVersion(pageNumber, version);
+      if (slots == null)
+        for (int slot = 0; slot < recordCountInPage; ++slot)
+          offPages = visitCommittedSlot(page, pageNumber, slot, offPages, visitor);
+      else
+        for (int word = 0; word < slots.length; word++)
+          for (long bits = slots[word]; bits != 0; bits &= bits - 1) {
+            final int slot = (word << 6) + Long.numberOfTrailingZeros(bits);
+            if (slot >= recordCountInPage)
+              return version;
+            offPages = visitCommittedSlot(page, pageNumber, slot, offPages, visitor);
+          }
+      return version;
+    } catch (final IOException e) {
+      throw new DatabaseOperationException("Error on reading the committed page " + pageNumber + " of bucket '" + componentName + "'", e);
+    }
+  }
+
+  /**
+   * The positions of the slots of a COMMITTED page that hold a record of their own (in place, behind a placeholder pointer, or the head
+   * of a chunk chain), in ascending order: the slots {@link #visitCommittedPage} reports as RECORD, read the same way (newest committed
+   * version through the page manager, no transaction, no permission check) but without resolving any record: only the record count,
+   * the slot table and each slot's size marker are read. A slot whose marker cannot be decoded is reported, so a caller that confirms
+   * each position by reading it never misses one.
+   *
+   * @return the version of the page that was read, or -1 when the page is not committed yet (nothing is reported)
+   */
+  public long forEachCommittedRecordSlot(final int pageNumber, final LongConsumer position) {
+    if (pageNumber < 0 || pageNumber >= pageCount.get())
+      return -1L;
+
+    try {
+      final BasePage page = database.getPageManager()
+              .getImmutablePage(new PageId(database, file.getFileId(), pageNumber), pageSize, false, false);
+      if (page == null)
+        return -1L;
+
+      // clamped: a corrupted count must not send the loop past the slot table
+      final int recordCountInPage = Math.min(page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET), maxRecordsInPage);
+      for (int slot = 0; slot < recordCountInPage; ++slot) {
+        boolean record;
+        try {
+          final int recordPositionInPage = getRecordPositionInPage(page, slot);
+          if (recordPositionInPage == 0)
+            continue;
+          final long marker = page.readNumberAndSize(recordPositionInPage)[0];
+          record = marker > 0 || marker == RECORD_PLACEHOLDER_POINTER || marker == FIRST_CHUNK;
+        } catch (final PageCorruptionException | IllegalArgumentException | IndexOutOfBoundsException | BufferUnderflowException e) {
+          record = true;
+        }
+        if (record)
+          position.accept(recordPosition(pageNumber, maxRecordsInPage, slot));
+      }
+      return page.getVersion();
+    } catch (final IOException e) {
+      throw new DatabaseOperationException("Error on reading the committed page " + pageNumber + " of bucket '" + componentName + "'", e);
+    }
+  }
+
+  /**
+   * The version of a COMMITTED page without loading it, for the columnar projection's page check after an unclean open: the copy the
+   * page manager still has to write to the file when there is one, otherwise the version in the page's header, read from the file
+   * with one positional read of {@code header} (nothing goes through the read cache). A version read from the file can be older than
+   * the committed one only for a page written meanwhile, which re-marks it: the caller may over-mark, never miss.
+   *
+   * @param header a buffer of {@link Binary#INT_SERIALIZED_SIZE} bytes, reused across calls
+   *
+   * @return the version, or -1 when the page is not committed or not in the file yet
+   */
+  public long getPageVersionWithoutLoading(final int pageNumber, final ByteBuffer header) {
+    if (pageNumber < 0 || pageNumber >= pageCount.get())
+      return -1L;
+    final long pending = database.getPageManager().getPendingVersionOfPage(new PageId(database, file.getFileId(), pageNumber));
+    if (pending >= 0)
+      return pending;
+    if (pageNumber >= file.getTotalPages())
+      return -1L;
+    try {
+      file.readPage(pageNumber, header);
+      return header.getInt(BasePage.PAGE_VERSION_OFFSET);
+    } catch (final IOException e) {
+      throw new DatabaseOperationException("Error on reading the header of page " + pageNumber + " of bucket '" + componentName + "'", e);
+    }
+  }
+
+  /**
+   * {@link #visitCommittedPage} for the one slot of the position: the same committed read, the same resolution and the same report,
+   * for a caller that needs one record of a page it does not otherwise read (the columnar apply pass re-reading the owner of a content
+   * page). Nothing is reported when the slot is past the page's record count, or the page is not committed.
+   *
+   * @return the version of the page that was read, or -1 when the page is not committed yet (past the committed page count)
+   */
+  public long visitCommittedRecord(final long position, final CommittedSlotVisitor visitor) {
+    if (position < 0)
+      return -1L;
+    final long pageNumber = position / maxRecordsInPage;
+    if (pageNumber >= pageCount.get())
+      return -1L;
+
+    try {
+      final BasePage page = database.getPageManager()
+              .getImmutablePage(new PageId(database, file.getFileId(), (int) pageNumber), pageSize, false, false);
+      if (page == null)
+        return -1L;
+
+      final long version = page.getVersion();
+      final int slot = (int) (position % maxRecordsInPage);
+      if (slot < Math.min(page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET), maxRecordsInPage))
+        visitCommittedSlot(page, (int) pageNumber, slot, null, visitor);
+      return version;
+    } catch (final IOException e) {
+      throw new DatabaseOperationException("Error on reading the committed page " + pageNumber + " of bucket '" + componentName + "'", e);
+    }
+  }
+
+  /**
+   * Reports one slot of a committed page; returns the collector of off-page pages, allocated on the first slot that needs one and
+   * reused by the next slots.
+   */
+  private OffPagePages visitCommittedSlot(final BasePage page, final int pageNumber, final int slot, OffPagePages offPages,
+          final CommittedSlotVisitor visitor) throws IOException {
+    final long position = recordPosition(pageNumber, maxRecordsInPage, slot);
+    int kind = CommittedSlotVisitor.RECORD;
+    Binary content = null;
+    int offPageCount = 0;
+    boolean inMotion = false;
+
+    try {
+      final int recordPositionInPage = getRecordPositionInPage(page, slot);
+      if (recordPositionInPage == 0) {
+        visitor.onSlot(position, CommittedSlotVisitor.EMPTY, null, NO_PAGES, 0);
+        return offPages;
+      }
+
+      final long[] recordSize = page.readNumberAndSize(recordPositionInPage);
+      if (recordSize[0] == 0)
+        kind = CommittedSlotVisitor.EMPTY;
+      else if (recordSize[0] > 0)
+        content = page.getImmutableView((int) (recordPositionInPage + recordSize[1]), (int) recordSize[0]);
+      else if (recordSize[0] == RECORD_PLACEHOLDER_POINTER) {
+        if (offPages == null)
+          offPages = new OffPagePages();
+        offPages.clear();
+        content = committedPlaceholderContent(RID.create(database, fileId, position), offPages);
+        offPageCount = offPages.count;
+      } else if (recordSize[0] == FIRST_CHUNK) {
+        if (offPages == null)
+          offPages = new OffPagePages();
+        offPages.clear();
+        content = committedMultiPageRecord(RID.create(database, fileId, position), page.getPageId(), slot, FIRST_CHUNK,
+                offPages);
+        offPageCount = offPages.count;
+        if (content == null)
+          // NULL ONLY FOR A HEAD GONE SINCE THE PAGE WAS READ, A DELETE (Task 14 of #10662); A CHAIN IT CANNOT READ IS A CONFLICT
+          kind = CommittedSlotVisitor.EMPTY;
+      } else
+        // NEXT_CHUNK, FIRST_CHUNK_PLACEHOLDER_CONTENT, a negated size: somebody else's bytes
+        kind = CommittedSlotVisitor.CONTENT;
+    } catch (final CommittedReadInMotionException e) {
+      LogManager.instance().log(this, Level.FINE, "Slot %d of committed page %d of bucket '%s' stayed in motion", e, slot, pageNumber,
+              componentName);
+      content = null;
+      offPageCount = 0;
+      inMotion = true;
+    } catch (final PageCorruptionException | ConcurrentModificationException | IllegalArgumentException
+                   | IndexOutOfBoundsException | BufferUnderflowException e) {
+      // A slot that cannot be decoded, or a record in motion: reported as an unreadable RECORD, never as a failure of the page
+      LogManager.instance().log(this, Level.FINE, "Unreadable slot %d of committed page %d of bucket '%s'", e, slot, pageNumber,
+              componentName);
+      content = null;
+      offPageCount = 0;
+    }
+
+    if (content == null)
+      // the resolution may have collected pages before it failed validation
+      offPageCount = 0;
+    if (inMotion)
+      visitor.onRecordInMotion(position);
+    else
+      visitor.onSlot(position, kind, content, offPages != null ? offPages.pages : NO_PAGES, offPageCount);
+    return offPages;
+  }
+
+  /** Distinct page numbers collected while a committed record is resolved; reused across the slots of one visit. */
+  private static final class OffPagePages {
+    int[] pages = new int[4];
+    int   count;
+
+    void clear() {
+      count = 0;
+    }
+
+    void add(final int page) {
+      for (int i = 0; i < count; ++i)
+        if (pages[i] == page)
+          return;
+      if (count == pages.length)
+        pages = Arrays.copyOf(pages, count * 2);
+      pages[count++] = page;
+    }
+  }
+
+  private static final int[] NO_PAGES = new int[0];
+
   @Override
   public void scan(final RawRecordCallback callback, final ErrorRecordCallback errorRecordCallback) {
     database.checkPermissionsOnFile(fileId, SecurityDatabaseUser.ACCESS.READ_RECORD);
 
-    final int txPageCount = getTotalPages();
+    final int txPageCount = getReadablePageCount();
 
     try {
       for (int pageId = 0; pageId < txPageCount; ++pageId) {
-        final BasePage page = database.getTransaction().getPage(new PageId(database, file.getFileId(), pageId), pageSize);
-        final short recordCountInPage = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+        final TransactionContext transaction = database.getTransaction();
+        final BasePage page = transaction.getPage(new PageId(database, file.getFileId(), pageId), pageSize);
+        // #15892: BEFORE the scan is recorded, see trackScanOfPage
+        final BasePage committedPage = committedPageHiddenByImage(page);
+        final boolean ownImage = transaction.trackScanOfPage(page);
+        // #12575: THE TRANSACTION THAT READ THE PAGE, HANDED TO EVERY RECORD OF IT AS ITS READ MARKER. A CALLBACK THAT COMMITS
+        // MID-PAGE LEAVES THE REST OF THE PAGE MARKED WITH THE TRANSACTION THAT READ IT, WHICH IS WHAT THE MARKER SAYS
+        final long readInTransaction = transaction.getBeginSequence();
+        final int recordCountInPage = getSlotCountToScan(page, committedPage);
 
         if (recordCountInPage > 0) {
           for (int recordIdInPage = 0; recordIdInPage < recordCountInPage; ++recordIdInPage) {
             final RID rid = new RID(fileId, recordPosition(pageId, maxRecordsInPage, recordIdInPage));
 
             try {
+              if (committedPage != null && isSlotUnused(page, recordIdInPage)) {
+                // #15892: NOT A RECORD OF THE TRANSACTION'S OWN IMAGE: THE COMMITTED PAGE MAY HAVE ONE THE IMAGE HIDES
+                final int hiddenPosition = hiddenRecordPosition(committedPage, recordIdInPage);
+                if (hiddenPosition != 0) {
+                  final long hiddenSize = committedPage.readNumber(hiddenPosition);
+                  final Binary view = hiddenSize > 0 ?
+                      committedPage.getImmutableView(hiddenPosition + committedPage.readNumberSize(hiddenPosition), (int) hiddenSize) :
+                      getRecordFromCommittedPage(rid);
+                  if (view != null && !callback.onRecord(rid, view, false, readInTransaction))
+                    return;
+                }
+                continue;
+              }
+
               final int recordPositionInPage = getRecordPositionInPage(page, recordIdInPage);
               if (recordPositionInPage == 0)
                 // DELETED RECORD (>= 24.1.1, IT WAS CLEANED CORRUPTED RECORD BEFORE)
                 continue;
 
-              final long[] recordSize = page.readNumberAndSize(recordPositionInPage);
+              // ALLOCATION-FREE: ONCE PER SLOT OF THE SCAN (#10656)
+              final long recordSize = page.readNumber(recordPositionInPage);
+              final int recordHeaderSize = page.readNumberSize(recordPositionInPage);
 
-              if (recordSize[0] > 0) {
+              if (recordSize > 0) {
                 // NOT DELETED
-                final int recordContentPositionInPage = recordPositionInPage + (int) recordSize[1];
+                final int recordContentPositionInPage = recordPositionInPage + recordHeaderSize;
 
-                final Binary view = page.getImmutableView(recordContentPositionInPage, (int) recordSize[0]);
+                final Binary view = page.getImmutableView(recordContentPositionInPage, (int) recordSize);
 
-                if (!callback.onRecord(rid, view))
+                if (!callback.onRecord(rid, view, ownImage, readInTransaction))
                   return;
 
-              } else if (recordSize[0] == RECORD_PLACEHOLDER_POINTER) {
+              } else if (recordSize == RECORD_PLACEHOLDER_POINTER) {
                 // LOAD PLACEHOLDER CONTENT
                 final RID placeHolderPointer = new RID(fileId,
-                        page.readLong((int) (recordPositionInPage + recordSize[1])));
+                        page.readLong(recordPositionInPage + recordHeaderSize));
                 final Binary view = getRecordInternal(placeHolderPointer, true, false);
-                if (view != null && !callback.onRecord(rid, view))
+                if (view != null && !callback.onRecord(rid, view, ownImage, readInTransaction))
                   return;
-              } else if (recordSize[0] == FIRST_CHUNK) {
+              } else if (recordSize == FIRST_CHUNK) {
                 // LOAD THE ENTIRE RECORD IN CHUNKS. #6196: FIRST_CHUNK and not isChunkHead() - a scan hands out
                 // records, and the head chunk of a placeholder's CONTENT is not one. Its bytes reach the caller
                 // through the pointer branch above, under the RID the user knows, and exactly once.
-                final Binary view = loadMultiPageRecord(rid, page, recordPositionInPage, recordSize);
-                if (!callback.onRecord(rid, view))
+                final Binary view = loadMultiPageRecord(rid, page, recordPositionInPage, recordSize, recordHeaderSize);
+                if (!callback.onRecord(rid, view, ownImage, readInTransaction))
                   return;
               }
 
@@ -845,16 +1464,17 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       if (recordPositionInPage == 0)
         return NO_OFF_PAGE_FINGERPRINT;
 
-      final long[] recordSize = recordPage.readNumberAndSize(recordPositionInPage);
-      if (recordSize[0] == RECORD_PLACEHOLDER_POINTER)
-        return placeholderContentFingerprint(
-                new RID(fileId, recordPage.readLong((int) (recordPositionInPage + recordSize[1]))));
+      // ALLOCATION-FREE: ONCE PER RECORD TAKEN FOR UPDATE (#10656)
+      final long recordSize = recordPage.readNumber(recordPositionInPage);
+      final int recordHeaderSize = recordPage.readNumberSize(recordPositionInPage);
+      if (recordSize == RECORD_PLACEHOLDER_POINTER)
+        return placeholderContentFingerprint(new RID(fileId, recordPage.readLong(recordPositionInPage + recordHeaderSize)));
 
-      if (!isChunkHead(recordSize[0]) || !withChunkChainTail)
+      if (!isChunkHead(recordSize) || !withChunkChainTail)
         // An ordinary record: the whole of it is in its own slot, nothing left to cover.
         return NO_OFF_PAGE_FINGERPRINT;
 
-      return chunkChainTailFingerprint(recordPage, (int) (recordPositionInPage + recordSize[1]));
+      return chunkChainTailFingerprint(recordPage, recordPositionInPage + recordHeaderSize);
     } catch (final Exception e) {
       // A record whose off-page part cannot be read (a page that is gone, a broken pointer) cannot be vouched for.
       return unwalkableChunkChain(e, rid);
@@ -880,7 +1500,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   private long placeholderContentFingerprint(final RID contentRID) {
     try {
       final int contentPageId = (int) (contentRID.getPosition() / maxRecordsInPage);
-      if (contentPageId >= getTotalPages())
+      if (contentPageId >= getReadablePageCount())
         return NO_OFF_PAGE_FINGERPRINT;
 
       final BasePage contentPage = database.getTransaction()
@@ -969,13 +1589,13 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   private long walkChunkChainTail(final BasePage headChunkPage, final int headChunkHeaderPos) throws IOException {
-    long pointer = headChunkPage.readLong(headChunkHeaderPos + INT_SERIALIZED_SIZE);
-    if (pointer == 0)
+    long pointer = decodeNextChunkLink(headChunkPage.readLong(headChunkHeaderPos + INT_SERIALIZED_SIZE));
+    if (pointer == NO_NEXT_CHUNK)
       // A single-chunk record: its whole content is in the head chunk, which the pre-image check already covers.
       return EMPTY_OFF_PAGE_FINGERPRINT;
 
     long fingerprint = FNV_OFFSET_BASIS;
-    final int totalPages = getTotalPages();
+    final int totalPages = getReadablePageCount();
     // Exact loop detection, as in findBrokenChunkChain and for the same reason: a chain can legitimately hold more
     // chunks than the bucket has pages (chunks share pages after reuse), so any count-based bound either bails on a
     // valid chain or lets a corrupted one walk for a very long time first. Revisiting a pointer is the only certain
@@ -984,7 +1604,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     // this walk allocates nothing at all.
     LongHashSet visitedChunks = null;
 
-    for (int chunk = 0; pointer > 0; ++chunk) {
+    for (int chunk = 0; pointer != NO_NEXT_CHUNK; ++chunk) {
       if (chunk >= CHUNKS_BEFORE_LOOP_DETECTION) {
         if (visitedChunks == null)
           visitedChunks = new LongHashSet();
@@ -1020,7 +1640,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       fingerprint = fnv1a(fingerprint, chunkSize);
       fingerprint = fnv1a(fingerprint, chunkPage, headerPos + INT_SERIALIZED_SIZE + LONG_SERIALIZED_SIZE, chunkSize);
 
-      pointer = chunkPage.readLong(headerPos + INT_SERIALIZED_SIZE);
+      pointer = decodeNextChunkLink(chunkPage.readLong(headerPos + INT_SERIALIZED_SIZE));
     }
 
     // A hash that lands on the "unknown" sentinel is moved onto the "no tail" one rather than being handed back as
@@ -1063,7 +1683,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * to read the record right after does not have to resolve the very same page a second time (#6129).
    */
   public MutablePage fetchPageInTransaction(final RID rid) throws IOException {
-    if (rid.getPosition() < 0L) {
+    if (namesNoSlot(rid.getPosition())) {
       LogManager.instance().log(this, Level.WARNING, "Cannot load a page from a record with invalid RID (" + rid + ")");
       return null;
     }
@@ -1081,6 +1701,112 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   /**
+   * Pins, for the delete about to remove {@code rid}, the pages a concurrent change of the record has to write, so that the
+   * commit-time version check refuses the delete when such a change commits after the delete chose the image it cleans the
+   * index entries up with (#11733).
+   * <p>
+   * The record's own page covers a plain record and a multi-page one: a rewrite of the chain goes through its head chunk. It
+   * does not cover a placeholder: the slot holds a pointer that an update absorbed by the content record never touches, and
+   * the delete pins the content's page only when it frees it, after the cleanup. A content-only update committed in between
+   * was deleted with the record while the index entries removed were those of the content read before it. Pinning the
+   * content's page here, before the comparison, leaves no such window: the delete of a placeholder poisons its pages for the
+   * slot merge, so a newer version of either is a retryable conflict. It is the page the delete is about to modify anyway.
+   *
+   * @return the page of the record, as {@link #fetchPageInTransaction(RID)}
+   */
+  public MutablePage pinRecordForDelete(final RID rid) throws IOException {
+    final MutablePage page = fetchPageInTransaction(rid);
+    if (page == null)
+      return null;
+
+    try {
+      final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
+      if (positionInPage >= page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
+        return page;
+      final int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
+      if (recordPositionInPage == 0)
+        return page;
+
+      if (page.readNumber(recordPositionInPage) == RECORD_PLACEHOLDER_POINTER) {
+        final long contentPosition = page.readLong(recordPositionInPage + page.readNumberSize(recordPositionInPage));
+        if (contentPosition >= 0 && contentPosition / maxRecordsInPage < getTotalPages())
+          fetchPageInTransaction(new RID(fileId, contentPosition));
+      }
+    } catch (final IOException e) {
+      throw e;
+    } catch (final Exception e) {
+      // A SLOT THAT CANNOT BE READ IS THE DELETE'S TO REPORT (OR TO FORCE THROUGH), NOT THIS PIN'S
+      LogManager.instance().log(this, Level.FINE, "Unable to read the slot of record %s while pinning it for delete", e, rid);
+    }
+    return page;
+  }
+
+  /**
+   * Whether {@code page}, the page of {@code rid} that {@link #pinRecordForDelete} just pinned, holds no record in the slot of
+   * {@code rid}: the slot is past the record count of the page, free, or deleted (issue #13190). Lets a delete through a handle
+   * to a record that is gone be refused before it writes anything, instead of by the physical delete, after the index entries,
+   * the EXTERNAL values and the edge lists of the image the handle carries were already cleaned up.
+   * <p>
+   * A slot the transaction's own image of the page has no record in, while the committed page has one (#12644), is not
+   * reported: the record is there, and the delete of it is refused further on as the retryable conflict it is. A slot whose
+   * content cannot be read is not reported either: what to do with a corrupted record is the delete's decision.
+   * <p>
+   * Reads the slot table and the size marker of a page already in hand: no allocation, no read recorded. The answer refuses
+   * the operation, so no write of the transaction can rest on it.
+   */
+  public boolean holdsNoRecordAt(final RID rid, final BasePage page) {
+    try {
+      final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
+      if (positionInPage < page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET)) {
+        final int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
+        if (recordPositionInPage != 0 && (recordPositionInPage >= page.getContentSize() || page.readNumber(recordPositionInPage) != 0))
+          return false;
+      }
+    } catch (final Exception e) {
+      return false;
+    }
+    return !isRecordHiddenByOwnPageImage(rid);
+  }
+
+  /**
+   * The {@link #hasRecordChangedSinceRead} answer for a record whose body is not in its own slot (#8985): a multi-page
+   * record's head chunk, or a placeholder pointer. The record is assembled the way a read does, from the page just
+   * pinned and the rest of it as the transaction sees it, and compared with the image the update started from.
+   * <p>
+   * Without this a commit landing between the read and the pin went unnoticed for these shapes: the pin takes the
+   * newer head page, the off-page fingerprint is taken from it too, and the commit-time checks then compare the newer
+   * state with itself, so a read-modify-write computed from the older read overwrote the other transaction's change
+   * without any error. The off-page fingerprint is taken BEFORE this comparison (see
+   * {@code TransactionContext.addUpdatedRecord}), so a change that lands after the comparison is still caught at commit.
+   * <p>
+   * A record that moves while it is read is a changed record, not an I/O failure: the read reports it as a
+   * {@link ConcurrentModificationException}, which is the answer here too.
+   */
+  private boolean hasOffPageRecordChangedSinceRead(final RID rid, final BasePage page, final int recordPositionInPage,
+      final long recordMarker, final int recordHeaderSize, final Binary readImage) {
+    try {
+      final Binary current;
+      if (recordMarker == FIRST_CHUNK)
+        current = loadMultiPageRecord(rid, page, recordPositionInPage, recordMarker, recordHeaderSize);
+      else
+        current = getRecordInternal(new RID(fileId, page.readLong(recordPositionInPage + recordHeaderSize)), true, false);
+
+      if (current == null)
+        // CANNOT BE RECONSTRUCTED: IT CANNOT BE VOUCHED FOR EITHER
+        return true;
+      final int size = current.size();
+      return size != readImage.size() || !readImage.isSameRegionAs(0, current, 0, size);
+    } catch (final ConcurrentModificationException | RecordNotFoundException e) {
+      // #10944: A RECORD DELETED UNDER THE RE-READ IS A CHANGED RECORD TOO
+      return true;
+    } catch (final Exception e) {
+      // FAIL CLOSED: A RECORD THAT CANNOT BE RE-READ IS NOT ONE THE UPDATE MAY BE LAID OVER
+      LogManager.instance().log(this, Level.WARNING, "Unable to re-read the off-page record %s while taking it for update", e, rid);
+      return true;
+    }
+  }
+
+  /**
    * Whether the slot of {@code rid} on {@code page} no longer holds, byte for byte, the record image an update was
    * computed from (#6950).
    * <p>
@@ -1092,13 +1818,14 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * update started from against the slot the pin just loaded is what tells the two apart, and it does so at RECORD
    * granularity, so a concurrent write to another slot of the same page stays the false conflict it is.
    * <p>
-   * Answers only for a plain record stored inside this very slot. A placeholder pointer, a multi-page record's head
-   * chunk and a placeholder's content keep their body elsewhere, so this page cannot see whether it changed: they
-   * return {@code false} here and stay covered by the off-page fingerprint
-   * ({@link #offPageContentFingerprint(RID, BasePage, boolean)}) exactly as before. A freed or deleted slot also
-   * returns {@code false}: the commit's own vanished-record check (#4959) is what reports that one.
+   * A plain record stored inside this very slot is compared in place. A placeholder pointer and a multi-page record's
+   * head chunk keep their body elsewhere, so it is assembled and compared whole (#8985), and the off-page fingerprint
+   * ({@link #offPageContentFingerprint(RID, BasePage, boolean)}) covers what changes AFTER that. A placeholder's
+   * content returns {@code false}: it is not a record of its own. A freed or deleted slot also returns {@code false}:
+   * {@link #holdsRecordAt} tells that one.
    * <p>
-   * Never throws. A page that cannot be read where a record was is not a reason to fail a write that would otherwise
+   * Throws only the retryable {@link ConcurrentModificationException} of a multi-page record found moving while it was
+   * assembled. A page that cannot be read where a record was is not a reason to fail a write that would otherwise
    * succeed, and the commit-time version check is still behind it.
    *
    * @param readImage the image the update is diffed against - the record's own buffer, the same one
@@ -1115,24 +1842,53 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         // FREE SLOT (NEVER USED OR DELETED)
         return false;
 
-      final long[] recordSize = page.readNumberAndSize(recordPositionInPage);
-      if (recordSize[0] <= 0)
+      // ALLOCATION-FREE: ONCE PER RECORD TAKEN FOR UPDATE (#10656)
+      final long recordSize = page.readNumber(recordPositionInPage);
+      final int recordHeaderSize = page.readNumberSize(recordPositionInPage);
+      if (recordSize == FIRST_CHUNK || recordSize == RECORD_PLACEHOLDER_POINTER)
+        // #8985: THE BODY IS ELSEWHERE, SO IT IS ASSEMBLED AND COMPARED WHOLE
+        return hasOffPageRecordChangedSinceRead(rid, page, recordPositionInPage, recordSize, recordHeaderSize, readImage);
+
+      if (recordSize <= 0)
         // DELETED, OR A SHAPE WHOSE BODY IS NOT (ENTIRELY) IN THIS SLOT: SEE THE JAVADOC
         return false;
 
-      final int size = (int) recordSize[0];
+      final int size = (int) recordSize;
       if (size != readImage.size())
         return true;
 
       // One intrinsified Arrays.equals over the two heap arrays, stopping at the first difference, rather than a
       // byte loop through the page accessors: this runs on the write path, once per record taken for update.
-      return !page.isSameContentAs((int) (recordPositionInPage + recordSize[1]), readImage, 0, size);
+      return !page.isSameContentAs(recordPositionInPage + recordHeaderSize, readImage, 0, size);
 
+    } catch (final ConcurrentModificationException e) {
+      // #8982: assembling a multi-page record found it moving under the read - the conflict this check exists to report
+      throw e;
     } catch (final Exception e) {
       LogManager.instance()
           .log(this, Level.FINE, "Unable to re-read record %s on page %s while taking it for update", e, rid,
               page.getPageId());
       return false;
+    }
+  }
+
+  /**
+   * Whether the slot of {@code rid} on {@code page} holds a record of its own: in place, in parts, or behind a placeholder pointer. A free
+   * slot does not, and neither does one that a part or the moved content of another record has taken. A slot that cannot be read answers
+   * true: that is left to whoever reads the record.
+   */
+  public boolean holdsRecordAt(final RID rid, final BasePage page) {
+    try {
+      final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
+      if (positionInPage >= page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
+        return false;
+      final int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
+      if (recordPositionInPage == 0)
+        return false;
+      final long marker = page.readNumber(recordPositionInPage);
+      return marker > 0 || marker == RECORD_PLACEHOLDER_POINTER || marker == FIRST_CHUNK;
+    } catch (final Exception e) {
+      return true;
     }
   }
 
@@ -1199,8 +1955,11 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     if (cached > -1)
       // O(1) fast path: the counter is kept up to date on every commit, so return it directly. With an active
       // transaction add its uncommitted delta; without one there is nothing pending, so the cached value is the
-      // committed count. Only a still-unknown (-1) counter falls through to the full recompute below.
-      return cached + (transaction != null ? transaction.getBucketRecordDelta(fileId) : 0);
+      // committed count. Only a still-unknown (-1) counter falls through to the full recompute below. Under
+      // REPEATABLE_READ the committed part is the one the transaction first counted, so the count repeats (#10712)
+      return transaction != null ?
+          transaction.getRepeatableCommittedCount(fileId, cached) + transaction.getBucketRecordDelta(fileId) :
+          cached;
 
     // #5152: the recompute below (scan + publish of cachedRecordCount) must be mutually exclusive with a
     // commit's publishPages + record-count fold on this bucket. A commit holds this bucket's file lock across
@@ -1219,17 +1978,27 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     final long lockTimeout = database.getConfiguration().getValueAsLong(GlobalConfiguration.COMMIT_LOCK_TIMEOUT);
 
     LockManager.LOCK_STATUS lockStatus = LockManager.LOCK_STATUS.NO;
+    boolean holdingLock = false;
     try {
       lockStatus = txManager.tryLockFile(fileId, lockTimeout, requester);
+      // Only once the lock is held: a recompute still queued behind a commit must not make the applies wait for that
+      // commit (see recountsHoldingLock)
+      if (lockStatus != LockManager.LOCK_STATUS.NO) {
+        recountTookLock();
+        holdingLock = true;
+      }
 
       // Another thread may have recomputed the counter while we were queued on the lock. Re-check now that we
       // hold it (or timed out) and skip the duplicate O(N) scan, which also shortens how long we hold the lock.
       final long recomputed = cachedRecordCount.get();
       if (recomputed > -1)
-        return recomputed + (transaction != null ? transaction.getBucketRecordDelta(fileId) : 0);
+        return transaction != null ?
+            transaction.getRepeatableCommittedCount(fileId, recomputed) + transaction.getBucketRecordDelta(fileId) :
+            recomputed;
 
       // #8640: read before the scan, so an apply that wrote pages without the lock while the scan ran is detected
       final long stampAtScanStart = getUnlockedApplyStamp();
+      final long scanStartNanos = System.nanoTime();
 
       final Runnable scanHook = recountScanHookForTesting;
       if (scanHook != null)
@@ -1238,26 +2007,27 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       long total = 0;
       int undecodableSlots = 0;
 
-      final int txPageCount = getTotalPages();
+      // #15892: THE COMMITTED PAGES, NOT THE TRANSACTION'S OWN IMAGES OF THEM: AN IMAGE MISSES WHAT OTHERS COMMITTED TO THE PAGE SINCE IT
+      // WAS TAKEN, AND THE BASE DERIVED FROM IT WAS CACHED WITHOUT THOSE RECORDS, FOR EVERYBODY. THE TRANSACTION'S OWN WRITES ARE ITS DELTA,
+      // AS ON THE CACHED PATH ABOVE
+      final int committedPageCount = pageCount.get();
 
-      for (int pageId = 0; pageId < txPageCount; ++pageId) {
-        final PageId pageIdToLoad = new PageId(database, file.getFileId(), pageId);
-        final BasePage page = transaction != null ?
-                transaction.getPage(pageIdToLoad, pageSize) :
-                database.getPageManager().getImmutablePage(pageIdToLoad, pageSize, false, false);
+      for (int pageId = 0; pageId < committedPageCount; ++pageId) {
+        final BasePage page = database.getPageManager()
+            .getSharedImmutablePage(new PageId(database, file.getFileId(), pageId), pageSize);
 
         final short recordCountInPage = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
 
         if (recordCountInPage > 0) {
           for (int recordIdInPage = 0; recordIdInPage < recordCountInPage; ++recordIdInPage) {
-            final long[] recordSize;
+            final long recordSize;
             try {
               final int recordPositionInPage = getRecordPositionInPage(page, recordIdInPage);
               if (recordPositionInPage == 0)
                 // DELETED RECORD (>= 24.1.1, IT WAS CLEANED CORRUPTED RECORD BEFORE)
                 continue;
 
-              recordSize = page.readNumberAndSize(recordPositionInPage);
+              recordSize = page.readNumber(recordPositionInPage);
             } catch (final PageCorruptionException | IllegalArgumentException e) {
               // A slot whose offset or size marker cannot be decoded is not a record a scan would hand out either, so
               // it is not counted - and it must not fail the count: count(*) answers from here once the counter is
@@ -1269,7 +2039,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
             // #6196: the same three shapes a scan hands out, and for the same reason - FIRST_CHUNK and not
             // isChunkHead(), because the head chunk of a placeholder's CONTENT is counted through its pointer.
-            if (recordSize[0] > 0 || recordSize[0] == RECORD_PLACEHOLDER_POINTER || recordSize[0] == FIRST_CHUNK)
+            if (recordSize > 0 || recordSize == RECORD_PLACEHOLDER_POINTER || recordSize == FIRST_CHUNK)
               total++;
           }
         }
@@ -1284,23 +2054,33 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       // an enclosing transaction). On a lock-acquisition timeout (NO) the scan ran lock-free and may be drifted,
       // so leave the counter at -1 and return a best-effort value: a later call recomputes cleanly.
       if (lockStatus != LockManager.LOCK_STATUS.NO) {
-        // The scan reads the transaction's view (getPage returns its uncommitted pages first), so `total`
-        // already includes this transaction's pending delta. Cache the COMMITTED base (total - pending) so the
-        // commit-time fold adds the delta exactly once instead of double-counting it; the caller still gets the
-        // transaction-visible `total` below.
-        if (!publishRecomputedCount(transaction != null ? total - transaction.getBucketRecordDelta(fileId) : total, stampAtScanStart))
-          LogManager.instance().log(this, Level.FINE,
-              "count() recompute on bucket '%s' overlapped a replicated apply that could not take the bucket lock; result not cached",
-              componentName);
+        // The scan reads the committed pages, so `total` is the COMMITTED base: the commit-time fold adds this
+        // transaction's pending delta to it exactly once, and the caller gets base plus delta below.
+        // #8649: the scan ran under the lock, so its length is what a replicated apply has to wait out to leave it alone
+        lastRecountScanMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - scanStartNanos);
+        final long refusedInARow = publishRecomputedCountOrRefusalRun(total, stampAtScanStart);
+        if (refusedInARow > 0) {
+          // #8649: one refusal is the expected cost of a catch-up, so it stays at FINE. A run of them means the
+          // replication never leaves this bucket a quiet window and every count(*) is a full scan: WARNING on 4, 8,
+          // 16... refusals in a row, so the condition is visible without one line per count()
+          LogManager.instance().log(this, isRefusalRunWorthAWarning(refusedInARow) ? Level.WARNING : Level.FINE,
+              "count() recompute on bucket '%s' overlapped a replicated apply that could not take the bucket lock; result not"
+                  + " cached (%d refused in a row, %d in total, last scan %dms)", null, componentName, refusedInARow,
+              getRecountPublishesRefused(), lastRecountScanMs);
+        }
       } else
         LogManager.instance().log(this, Level.FINE,
                 "count() recompute on bucket '%s' ran lock-free after a %dms lock-acquisition timeout; result not cached", componentName,
                 lockTimeout);
-      return total;
+      return transaction != null ?
+          transaction.getRepeatableCommittedCount(fileId, total) + transaction.getBucketRecordDelta(fileId) :
+          total;
 
     } catch (final IOException e) {
       throw new DatabaseOperationException("Cannot count bucket '" + componentName + "'", e);
     } finally {
+      if (holdingLock)
+        recountReleasedLock();
       // Release only if WE acquired it. ALREADY_ACQUIRED means an enclosing transaction owns the lock and is
       // responsible for releasing it; NO means the acquisition timed out and we ran the scan lock-free.
       if (lockStatus == LockManager.LOCK_STATUS.YES)
@@ -1942,7 +2722,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         return;
 
       // THE CONTENT AS IT READS TODAY, SHARED REMAINDER INCLUDED
-      final Binary content = loadMultiPageRecord(rid, headPage, recordPositionInPage, recordSize);
+      final Binary content = loadMultiPageRecord(rid, headPage, recordPositionInPage, recordSize[0], (int) recordSize[1]);
 
       // FIND THE POINTER THAT LEADS INTO THE FIRST SHARED CHUNK, IN CHAIN ORDER. Cutting anywhere later would write
       // into a chunk the other record reads too.
@@ -1951,10 +2731,10 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         shared.add(chunk);
       MutablePage pointerPage = headPage;
       int pointerOffset = (int) (recordPositionInPage + recordSize[1] + INT_SERIALIZED_SIZE);
-      long pointer = pointerPage.readLong(pointerOffset);
+      long pointer = decodeNextChunkLink(pointerPage.readLong(pointerOffset));
       final LongHashSet visited = new LongHashSet();
       while (!shared.contains(pointer)) {
-        if (pointer <= 0 || !visited.add(pointer))
+        if (pointer == NO_NEXT_CHUNK || !visited.add(pointer))
           return;
         pointerPage = tx.getPageToModify(new PageId(database, file.getFileId(), (int) (pointer / maxRecordsInPage)), pageSize,
                 false);
@@ -1965,7 +2745,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         if (marker[0] != NEXT_CHUNK)
           return;
         pointerOffset = (int) (chunkPosition + marker[1] + INT_SERIALIZED_SIZE);
-        pointer = pointerPage.readLong(pointerOffset);
+        pointer = decodeNextChunkLink(pointerPage.readLong(pointerOffset));
       }
 
       // Writes no commit-time merge can replay: keep both pages out of it
@@ -2116,11 +2896,10 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       if (recordPositionInPage == 0)
         return -1L;
 
-      final long[] recordSize = page.readNumberAndSize(recordPositionInPage);
-      if (recordSize[0] != RECORD_PLACEHOLDER_POINTER)
+      if (page.readNumber(recordPositionInPage) != RECORD_PLACEHOLDER_POINTER)
         return -1L;
 
-      return page.readLong((int) (recordPositionInPage + recordSize[1]));
+      return page.readLong(recordPositionInPage + page.readNumberSize(recordPositionInPage));
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.FINE, "Unable to re-read the placeholder pointer at position %d of bucket '%s'", e,
               pointerPosition, componentName);
@@ -2210,7 +2989,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       if (recordPositionInPage == 0)
         return PlaceholderTarget.DANGLING;
 
-      final long marker = contentPage.readNumberAndSize(recordPositionInPage)[0];
+      final long marker = contentPage.readNumber(recordPositionInPage);
       if (marker == FIRST_CHUNK)
         return PlaceholderTarget.LEGACY_AMBIGUOUS;
       // <= and not the < every other classification site uses, and deliberately so: this is the ONE site whose answer
@@ -2294,16 +3073,22 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * {@code SELECT FROM SameType} is a reasonable thing to write in one.
    * <p>
    * The rule the guard implements is the ordinary one: a listener's own reads do not fire listeners. It costs
-   * nothing when nobody is listening - the two {@code hasBeforeReadListeners()} probes are field reads, and the
-   * thread-local is not touched at all in that case, which is every read on a database with no read listener.
+   * one volatile read when nobody is listening - the database's count of the BEFORE READ listeners registered on it and
+   * on all its types (#9997) - and neither the record's type nor the thread-local is looked up in that case, which is
+   * every read on a database with no read listener.
    * <p>
    * The flag lives on {@code DatabaseContextTL} rather than in a thread-local of its own so that it is scoped per
    * DATABASE as well as per thread; see the field's javadoc for why that distinction matters.
    */
-  boolean fireBeforeReadEvents(final RID rid) {
+  public boolean fireBeforeReadEvents(final RID rid) {
     final RecordEventsRegistry databaseEvents = (RecordEventsRegistry) database.getEvents();
-    final DocumentType type = database.getSchema().getTypeByBucketId(rid.getBucketId());
-    final RecordEventsRegistry typeEvents = type != null ? (RecordEventsRegistry) type.getEvents() : null;
+    if (!databaseEvents.hasBeforeReadListenersInDatabase())
+      // NOBODY LISTENS ON THIS DATABASE OR ON ANY OF ITS TYPES: NO NEED TO FIND THE TYPE OF THE RECORD TO FIND ITS
+      // REGISTRY, A CHECKED getSchema() AND A BUCKET-TO-TYPE LOOKUP FOR EVERY RECORD A SCAN HANDS OUT (#9997)
+      return true;
+
+    // The type's own listeners and the triggers of its lineage, a trigger on a super type included (issue #10207)
+    final LocalDocumentType typeEvents = (LocalDocumentType) database.getSchema().getTypeByBucketId(rid.getBucketId());
 
     if (!databaseEvents.hasBeforeReadListeners() && (typeEvents == null || !typeEvents.hasBeforeReadListeners()))
       return true;
@@ -2320,6 +3105,10 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       // query, and firing again is the recursion this exists to stop.
       return true;
 
+    if (context.getDeferredReadEvents() != null)
+      // Asked once the lookup has settled on the records it returns
+      return true;
+
     context.setFiringReadEvents(true);
     try {
       return dispatchBeforeRead(rid, databaseEvents, typeEvents);
@@ -2328,11 +3117,50 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     }
   }
 
+  /**
+   * {@link #fireBeforeReadEvents(RID)} for a caller that has the content of the record in hand: the listeners are not asked about the
+   * records of an edge list, which the engine keeps to link the graph (issue #14358). They are asked about the value of an EXTERNAL
+   * property, so a listener can hide it.
+   */
+  boolean fireBeforeReadEvents(final RID rid, final Binary content) {
+    if (!hasBeforeReadListenersInDatabase())
+      return true;
+    return isEdgeListRecordOfUnownedBucket(content) || fireBeforeReadEvents(rid);
+  }
+
+  /**
+   * Whether the content is a segment or the stripe directory of an edge list. Told by the type byte of the record and not by its bucket:
+   * a bucket that was the application's can be adopted for the edge lists with its records in it, and the edge lists of a detached
+   * vertex bucket belong to no type any more. A bucket a type owns holds none of them, so its records are not looked at.
+   */
+  private boolean isEdgeListRecordOfUnownedBucket(final Binary content) {
+    return database.getSchema().getTypeByBucketId(fileId) == null && content.size() > 0
+        && RecordFactory.isEdgeListRecordType(content.getByte(0));
+  }
+
+  /** Whether a BEFORE READ listener exists and no type owns this bucket: only the content tells whose its records are. */
+  boolean firesBeforeReadEventsByContent() {
+    return hasBeforeReadListenersInDatabase() && database.getSchema().getTypeByBucketId(fileId) == null;
+  }
+
+  private boolean hasBeforeReadListenersInDatabase() {
+    return ((RecordEventsRegistry) database.getEvents()).hasBeforeReadListenersInDatabase();
+  }
+
   private boolean dispatchBeforeRead(final RID rid, final RecordEventsRegistry databaseEvents,
-      final RecordEventsRegistry typeEvents) {
-    if (!databaseEvents.onBeforeRead(rid))
-      return false;
-    return typeEvents == null || typeEvents.onBeforeRead(rid);
+      final LocalDocumentType typeEvents) {
+    // #11590: only reached when a before-read listener is registered. The listener is the application, so its reads inside an
+    // edge-append window are recorded as the application's (see TransactionContext#suspendEdgeAppend())
+    final TransactionContext tx = database.getTransactionIfExists();
+    final int edgeAppend = tx != null ? tx.suspendEdgeAppend() : 0;
+    try {
+      if (!databaseEvents.onBeforeRead(rid))
+        return false;
+      return typeEvents == null || typeEvents.fireBeforeRead(rid);
+    } finally {
+      if (edgeAppend > 0)
+        tx.resumeEdgeAppend(edgeAppend);
+    }
   }
 
   /**
@@ -2342,16 +3170,46 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     return getRecordInternal(rid, readPlaceHolderContent, true);
   }
 
+  /** Whether the transaction reads the record from a page of its own: one it modified, or pinned under {@code REPEATABLE_READ}. */
+  public boolean isPageHeldInTransaction(final TransactionContext tx, final long position) {
+    return tx.getPinnedPage(new PageId(database, file.getFileId(), (int) (position / maxRecordsInPage))) != null;
+  }
+
+  /**
+   * The record as its slot holds it now, for the delete that is about to remove it and has to know which index entries and
+   * EXTERNAL values go with it (#11733). Read without the before-read events: the delete was granted, the image is handed
+   * to no caller and to no listener, and a listener hiding the record from users must not decide which entries the delete
+   * removes. And for the MongoDB plugin, to correct the keys it derives from the content (#12592). Not a way to read a record:
+   * {@link #getRecord(RID)} is, and this one asks for no permission.
+   *
+   * @return {@code null} when the slot holds no record
+   */
+  public Binary getRecordWithoutEvents(final RID rid) {
+    return getRecordInternal(rid, false, false);
+  }
+
   /**
    * @param fireEvents {@code false} to read the content a placeholder points to: the before-read events are about the
    *                   record the caller asked for, under the RID it knows, and already ran for it. Firing them again for
    *                   the internal position of its content notified a listener twice, the second time with a RID no
-   *                   user ever sees (#8312)
+   *                   user ever sees (#8312). And for {@link #getRecordWithoutEvents(RID)}
    */
   Binary getRecordInternal(final RID rid, final boolean readPlaceHolderContent, final boolean fireEvents) {
+    // A position that names no slot names no record: read as a slot, a negative one lands in the page header. Before the
+    // events: a listener is not asked about the read of a record that cannot exist
+    if (namesNoSlot(rid.getPosition()))
+      throw new RecordNotFoundException("Record " + rid + " not found", rid);
+
     // INVOKE EVENT CALLBACKS
-    if (fireEvents && !fireBeforeReadEvents(rid))
-      return null;
+    if (fireEvents && hasBeforeReadListenersInDatabase()) {
+      if (firesBeforeReadEventsByContent()) {
+        // Loaded first, and handed out only if the listeners agree
+        final Binary content = getRecordInternal(rid, readPlaceHolderContent, false);
+        return content != null && fireBeforeReadEvents(rid, content) ? content : null;
+      }
+      if (!fireBeforeReadEvents(rid))
+        return null;
+    }
 
     final int pageId = (int) (rid.getPosition() / maxRecordsInPage);
     final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
@@ -2363,20 +3221,47 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     }
 
     try {
-      final BasePage page = database.getTransaction().getPage(new PageId(database, file.getFileId(), pageId), pageSize);
+      final TransactionContext readTransaction = database.getTransaction();
+      final PageId headPageId = new PageId(database, file.getFileId(), pageId);
+      // #9070: BEFORE the read pins it - only a head this very read pinned can be released and re-pinned by a retry of
+      // the chain walk, one the transaction already held has been read by others in the image it has
+      final BasePage heldPage = readTransaction.getPinnedPage(headPageId);
+      final boolean headPrePinned = heldPage != null;
+      // ONE LOOKUP OF THE TRANSACTION'S PAGES PER RECORD, NOT TWO: getPage() WOULD ASK THEM AGAIN (#11007). EVERY READ OF THE
+      // PAGE BELOW IS AT AN ABSOLUTE POSITION, THE CONTENT IS HANDED OUT AS A VIEW OF ITS OWN: THE SHARED VIEW SERVES IT (#10820)
+      final BasePage page = heldPage != null ? heldPage : readTransaction.getPageNotHeldForAbsoluteReads(headPageId, pageSize);
 
       final short recordCountInPage = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+      final int recordPositionInPage = positionInPage < recordCountInPage ? getRecordPositionInPage(page, positionInPage) : 0;
+
+      // #12644: a slot the transaction's own image of the page has no record in is read from the committed page when a commit put
+      // the record there after the image was taken, which only a transaction that holds the page can be told apart from. Under
+      // READ_COMMITTED the image is an artifact of the transaction having written the page, not a snapshot it asked for. No read of
+      // the image is recorded: the record read is the committed one
+      if (recordPositionInPage == 0 && heldPage != null && !readPlaceHolderContent && isHiddenFromReadCommittedByOwnPageImage(rid)) {
+        final Binary committed = getRecordFromCommittedPage(rid);
+        if (committed != null)
+          return committed;
+      }
+
+      // #11590: a record read from the transaction's own image of the page, which misses what others committed there after its
+      // first write, is recorded so the commit does not merge the page when this read may have been stale. A slot found empty
+      // too: the record may have been committed there since
+      if (heldPage != null)
+        readTransaction.trackReadFromPage(heldPage, positionInPage);
+
       if (positionInPage >= recordCountInPage)
         throw new RecordNotFoundException("Record " + rid + " not found", rid);
 
-      final int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
       if (recordPositionInPage == 0)
         // DELETED RECORD (>= 24.1.1, IT WAS CLEANED CORRUPTED RECORD BEFORE)
         return null;
 
-      final long[] recordSize = page.readNumberAndSize(recordPositionInPage);
+      // ALLOCATION-FREE: ONCE PER RECORD LOOKUP (#10656)
+      long recordSize = page.readNumber(recordPositionInPage);
+      final int recordHeaderSize = page.readNumberSize(recordPositionInPage);
 
-      if (recordSize[0] == 0)
+      if (recordSize == 0)
         // DELETED
         return null;
 
@@ -2384,31 +3269,140 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       // be stored in - a negated size when a page could host it whole, and a chunk head when none could. The two are
       // separated below only because the negated one has to be turned back into a size, while the chunk head is read
       // by the chain walk exactly as a record's own head chunk is.
-      if (isPlaceholderContent(recordSize[0]) && !readPlaceHolderContent)
+      if (isPlaceholderContent(recordSize) && !readPlaceHolderContent)
         // PLACEHOLDER CONTENT: NOT A RECORD OF ITS OWN
         return null;
 
-      if (recordSize[0] < RECORD_PLACEHOLDER_CONTENT)
-        recordSize[0] *= -1;
+      if (recordSize < RECORD_PLACEHOLDER_CONTENT)
+        recordSize *= -1;
 
-      if (recordSize[0] == RECORD_PLACEHOLDER_POINTER) {
+      if (recordSize == RECORD_PLACEHOLDER_POINTER) {
         // FOUND PLACEHOLDER, LOAD THE REAL RECORD
         final RID placeHolderPointer = new RID(rid.getBucketId(),
-                page.readLong((int) (recordPositionInPage + recordSize[1])));
+                page.readLong(recordPositionInPage + recordHeaderSize));
         return getRecordInternal(placeHolderPointer, true, false);
-      } else if (isChunkHead(recordSize[0])) {
+      } else if (isChunkHead(recordSize)) {
         // FOUND 1ST CHUNK, LOAD THE ENTIRE MULTI-PAGE RECORD
-        return loadMultiPageRecord(rid, page, recordPositionInPage, recordSize);
-      } else if (recordSize[0] == NEXT_CHUNK)
+        return loadMultiPageRecord(rid, page, recordPositionInPage, recordSize, recordHeaderSize, !headPrePinned);
+      } else if (recordSize == NEXT_CHUNK)
         // CANNOT LOAD PARTIAL CHUNK
         return null;
 
-      final int recordContentPositionInPage = (int) (recordPositionInPage + recordSize[1]);
+      final int recordContentPositionInPage = recordPositionInPage + recordHeaderSize;
 
-      return page.getImmutableView(recordContentPositionInPage, (int) recordSize[0]);
+      return page.getImmutableView(recordContentPositionInPage, (int) recordSize);
 
     } catch (final IOException e) {
       throw new DatabaseOperationException("Error on lookup of record " + rid, e);
+    }
+  }
+
+  /**
+   * Locates the content of the record at {@code position} for a reader that reads it in place, at absolute positions of its
+   * page, instead of through a {@link Binary} view and a record object per read (issue #11012: a full scan of the edge lists
+   * read every segment that way). The page is the one {@link TransactionContext#getPageForAbsoluteReads} answers, so the read
+   * sees what {@link #getRecord(RID)} would: the transaction's own copy of the page, its pinned image under
+   * {@code REPEATABLE_READ}, the page cache's shared view otherwise. No read event is fired: a caller checks there is no read
+   * listener first, or reads through the database.
+   * <p>
+   * Only a record that lies whole in its own slot is located. A placeholder pointer, a chunk chain, placeholder content, a
+   * deleted slot or a position past the bucket answer {@code null}, and the caller reads the record through the database,
+   * which knows every shape and raises what a missing record raises.
+   *
+   * @param location receives the offset of the content in the page at [0] and its length at [1]: reused by the caller across
+   *                 reads, so the location costs no allocation
+   *
+   * @return the page holding the content, or {@code null} when the slot holds no plain record
+   */
+  public BasePage getPlainRecordForAbsoluteReads(final long position, final int[] location) throws IOException {
+    return getPlainRecordForAbsoluteReads(position, location, null);
+  }
+
+  /**
+   * {@link #getPlainRecordForAbsoluteReads(long, int[])} reusing {@code recentPageId}, the identifier of a page read before,
+   * when the record is on that page: a scan reading records one after the other on the same page builds no identifier per
+   * record (issue #11012).
+   */
+  public BasePage getPlainRecordForAbsoluteReads(final long position, final int[] location, final PageId recentPageId)
+      throws IOException {
+    database.checkPermissionsOnFile(fileId, SecurityDatabaseUser.ACCESS.READ_RECORD);
+
+    if (namesNoSlot(position))
+      return null;
+    final int pageId = (int) (position / maxRecordsInPage);
+    final int positionInPage = (int) (position % maxRecordsInPage);
+    if (pageId >= getReadablePageCount())
+      return null;
+
+    final PageId id = recentPageId != null && recentPageId.getPageNumber() == pageId && recentPageId.getFileId() == file.getFileId()
+        && recentPageId.getDatabase() == database ? recentPageId : new PageId(database, file.getFileId(), pageId);
+    final TransactionContext transaction = database.getTransaction();
+    final BasePage page = transaction.getPageForAbsoluteReads(id, pageSize);
+    if (page instanceof MutablePage && isSlotUnused(page, positionInPage) && isHiddenFromReadCommittedByOwnPageImage(new RID(fileId, position)))
+      // #15892: the record is on the committed page only, where the read through the database finds it. No read of the image
+      return null;
+    // #11590: see getRecordInternal
+    transaction.trackReadFromPage(page, positionInPage);
+    if (positionInPage >= page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
+      return null;
+
+    final int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
+    if (recordPositionInPage == 0)
+      return null;
+
+    final long recordSize = page.readNumber(recordPositionInPage);
+    // A PLAIN RECORD HAS A POSITIVE SIZE: EVERY OTHER SHAPE (DELETED, PLACEHOLDER POINTER OR CONTENT, CHUNK) IS ZERO OR A MARKER
+    if (recordSize <= 0 || isChunkHead(recordSize) || recordSize == NEXT_CHUNK)
+      return null;
+
+    location[0] = recordPositionInPage + page.readNumberSize(recordPositionInPage);
+    location[1] = (int) recordSize;
+    return page;
+  }
+
+  /**
+   * Calls {@code consumer} with the position of every record of this bucket, the RIDs a scan of it would hand out, in the same
+   * order, without reading any of them (issue #11012: collecting the vertices of a Graph Analytical View materialized each one
+   * only to take its position). Fires no read event: a caller that must honour read listeners scans the records instead.
+   */
+  public void forEachRecordPosition(final LongConsumer consumer) {
+    database.checkPermissionsOnFile(fileId, SecurityDatabaseUser.ACCESS.READ_RECORD);
+
+    final int txPageCount = getReadablePageCount();
+    try {
+      for (int pageId = 0; pageId < txPageCount; ++pageId) {
+        final TransactionContext transaction = database.getTransaction();
+        final BasePage page = transaction.getPageForAbsoluteReads(new PageId(database, file.getFileId(), pageId), pageSize);
+        // #15892: see scan()
+        final BasePage committedPage = committedPageHiddenByImage(page);
+        transaction.trackScanOfPage(page);
+        final int recordCountInPage = getSlotCountToScan(page, committedPage);
+        for (int recordIdInPage = 0; recordIdInPage < recordCountInPage; ++recordIdInPage) {
+          final long recordSize;
+          try {
+            if (committedPage != null && isSlotUnused(page, recordIdInPage)) {
+              if (hiddenRecordPosition(committedPage, recordIdInPage) != 0)
+                consumer.accept(recordPosition(pageId, maxRecordsInPage, recordIdInPage));
+              continue;
+            }
+            final int recordPositionInPage = getRecordPositionInPage(page, recordIdInPage);
+            if (recordPositionInPage == 0)
+              continue;
+            recordSize = page.readNumber(recordPositionInPage);
+          } catch (final RuntimeException e) {
+            // A CORRUPTED SLOT-TABLE ENTRY OR RECORD HEADER: SKIPPED AND LOGGED, AS BucketIterator SKIPS IT, SO THE POSITIONS
+            // STAY THE RECORDS A SCAN HANDS OUT
+            LogManager.instance().log(this, Level.SEVERE, "Error on reading record #%d:%d (error: %s)", fileId,
+                recordPosition(pageId, maxRecordsInPage, recordIdInPage), e.getMessage());
+            continue;
+          }
+          // THE RECORDS scan() HANDS OUT: A PLAIN ONE, A PLACEHOLDER POINTER, THE HEAD OF A CHUNK CHAIN
+          if (recordSize > 0 || recordSize == RECORD_PLACEHOLDER_POINTER || recordSize == FIRST_CHUNK)
+            consumer.accept(recordPosition(pageId, maxRecordsInPage, recordIdInPage));
+        }
+      }
+    } catch (final IOException e) {
+      throw new DatabaseOperationException("Cannot scan bucket '" + componentName + "'", e);
     }
   }
 
@@ -2418,6 +3412,10 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
   public void setCachedRecordCount(final long count) {
     cachedRecordCount.set(count);
+    // #8649: a counter made known some other way (statistics load, CHECK DATABASE) ends the episode too, or the next -1
+    // would start out patient. Three volatile reads on the commit fold, and the reset itself only once per episode
+    if (count > -1 && (applyLockPatient || applyLockContended || consecutiveRecountPublishesRefused != 0))
+      resetApplyLockState();
   }
 
   /**
@@ -2435,6 +3433,21 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     return unlockedApplyStamp;
   }
 
+  /** Whether a {@link #count()} recompute holds this bucket's file lock right now, see {@code recountsHoldingLock}. */
+  boolean isRecountHoldingLock() {
+    return recountsHoldingLock.get() > 0;
+  }
+
+  /** Called by a {@link #count()} recompute once it holds the bucket's file lock; package-private for the tests. */
+  void recountTookLock() {
+    recountsHoldingLock.incrementAndGet();
+  }
+
+  /** Called by a {@link #count()} recompute before it lets go of the bucket's file lock. */
+  void recountReleasedLock() {
+    recountsHoldingLock.decrementAndGet();
+  }
+
   boolean isApplyLockContended() {
     return applyLockContended;
   }
@@ -2443,30 +3456,145 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     applyLockContended = contended;
   }
 
+  boolean isApplyLockPatient() {
+    return applyLockPatient;
+  }
+
+  void setApplyLockPatient(final boolean patient) {
+    applyLockPatient = patient;
+  }
+
+  /**
+   * Turns the applies patient if {@code minRefusals} recomputes in a row were refused, in one step with the publish
+   * that would reset the run, so a recompute publishing in between cannot leave a known counter with a patient flag
+   * that the next unknown-counter episode would inherit (issue #8649).
+   *
+   * @return the refusal run that made the bucket patient, or 0 when it did not
+   */
+  synchronized long turnApplyLockPatientIfRefused(final long minRefusals) {
+    final long run = consecutiveRecountPublishesRefused;
+    if (applyLockPatient || run < minRefusals)
+      return 0;
+    applyLockPatient = true;
+    return run;
+  }
+
+  /**
+   * Whether a patient wait timed out less than a back-off ago, so the applies must not turn patient yet (issue #8649).
+   */
+  boolean isApplyLockPatientBackingOff(final long nowNanos) {
+    final long until = applyLockPatientBackoffUntilNanos;
+    return until != 0L && nowNanos - until < 0;
+  }
+
+  /** Starts the back-off after a patient wait that timed out: no patient wait for {@code backoffMs} (issue #8649). */
+  void startApplyLockPatientBackoff(final long backoffMs) {
+    final long until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(backoffMs);
+    // 0 is the "no back-off" sentinel, and nanoTime() may legitimately land on it
+    applyLockPatientBackoffUntilNanos = until != 0L ? until : 1L;
+  }
+
+  /** Wall time of the last {@code count()} recompute scan that ran under the bucket lock, in ms (issue #8649). */
+  long getLastRecountScanMs() {
+    return lastRecountScanMs;
+  }
+
+  /** Test seam: plants the length of the last recompute scan, which sizes the waits of the applies (#8649). */
+  void setLastRecountScanMs(final long scanMs) {
+    lastRecountScanMs = scanMs;
+  }
+
+  /**
+   * How many {@code count()} recomputes of this bucket were not cached because a replicated apply wrote the bucket
+   * without its lock while they scanned (issue #8649). A number that keeps growing means every {@code count(*)} on this
+   * bucket is a full scan.
+   */
+  public synchronized long getRecountPublishesRefused() {
+    return recountPublishesRefused;
+  }
+
+  /** The refused recomputes since the last one that published; 0 once a recompute is cached (issue #8649). */
+  public long getConsecutiveRecountPublishesRefused() {
+    return consecutiveRecountPublishesRefused;
+  }
+
+  /**
+   * Whether a run of refused recomputes is long enough to log at WARNING: 4, 8, 16... in a row (issue #8649). One or two
+   * are the expected cost of a catch-up; logging every one past that would add a line per {@code count()}.
+   */
+  static boolean isRefusalRunWorthAWarning(final long refusedInARow) {
+    return refusedInARow >= 4 && Long.bitCount(refusedInARow) == 1;
+  }
+
+  /**
+   * Forgets the apply-lock state of the last unknown-counter episode (issue #8649), so a later one starts clean.
+   * Synchronized with the refusal counting in {@link #publishRecomputedCount}.
+   */
+  private synchronized void resetApplyLockState() {
+    consecutiveRecountPublishesRefused = 0;
+    applyLockContended = false;
+    applyLockPatient = false;
+    applyLockPatientBackoffUntilNanos = 0L;
+  }
+
   /**
    * Publishes a recomputed counter unless an unlocked apply ran since {@code stampAtScanStart} was read (issue #8640).
    * Synchronized with {@link #invalidateCachedRecordCountForUnlockedApply()} so the check and the publish are one step.
    */
-  synchronized boolean publishRecomputedCount(final long count, final long stampAtScanStart) {
-    if (unlockedApplyStamp != stampAtScanStart)
-      return false;
+  boolean publishRecomputedCount(final long count, final long stampAtScanStart) {
+    return publishRecomputedCountOrRefusalRun(count, stampAtScanStart) == 0;
+  }
+
+  /**
+   * {@link #publishRecomputedCount} that tells a refusal by the run of refusals it brought the bucket to, read in the
+   * same step as the increment, so the log of a concurrent recompute cannot report this one's run (issue #8649).
+   *
+   * @return 0 when published, otherwise the refused recomputes in a row including this one
+   */
+  synchronized long publishRecomputedCountOrRefusalRun(final long count, final long stampAtScanStart) {
+    if (unlockedApplyStamp != stampAtScanStart) {
+      ++recountPublishesRefused;
+      if (database.getEmbedded() instanceof LocalDatabase local)
+        local.recountPublishesRefused.incrementAndGet();
+      return ++consecutiveRecountPublishesRefused;
+    }
     cachedRecordCount.set(count);
-    // A known counter makes the applies skip the lock, so nothing else would clear the mark before the next -1
-    applyLockContended = false;
-    return true;
+    // A known counter makes the applies skip the lock, so nothing else would clear the marks before the next -1
+    resetApplyLockState();
+    return 0;
+  }
+
+  /** Appends blanks to {@code buffer} until it holds {@code size} bytes: see {@link #MINIMUM_PADDED_RECORD_SIZE}. */
+  private static void padRecord(final Binary buffer, final int size) {
+    while (buffer.size() < size)
+      buffer.append((byte) 0);
   }
 
   private RID createRecordInternal(final Record record, final boolean isPlaceHolder, final boolean discardRecordAfter) {
     final Binary buffer = database.getSerializer().serialize(database, record);
+    final RID rid = createRecordInternal(buffer, isPlaceHolder);
+    if (!discardRecordAfter)
+      ((RecordInternal) record).setBuffer(buffer.getNotReusable());
+    return rid;
+  }
 
+  /**
+   * Writes an already serialized record into the first page that can host it, padding {@code buffer} in place as
+   * described below. Split from {@link #createRecordInternal(Record, boolean, boolean)} so a record that already lives
+   * on a page can be moved behind a placeholder pointer from its raw bytes, without a {@link Record} to serialize
+   * (#10637, {@link #relocateANeighbourOffPage}).
+   */
+  private RID createRecordInternal(final Binary buffer, final boolean isPlaceHolder) {
+    // a placeholder's content is the engine moving the bytes of an existing record, not a record created
+    if (!isPlaceHolder)
+      FailPoints.hit(FailPoints.BUCKET_CREATE_RECORD);
     // A CONTENT record stores its size NEGATED, so its body may not be short enough to write a marker: not < 5 (which
     // would write a -1..-4 the marker namespace owns) and not exactly 5 either (which would write the -5 BOUNDARY that
     // every reader excludes with a strict `<`). A record of its own has no such constraint - its size is positive -
-    // but it is padded to the same floor, as it always has been. Fill the difference with blanks, which the
-    // deserializer stops before: it reads the property count, not the slot length.
-    while (buffer.size() < MINIMUM_RECORD_SIZE || (isPlaceHolder && buffer.size() == MINIMUM_RECORD_SIZE)) {
-      buffer.append((byte) 0);
-    }
+    // but it is padded to MINIMUM_PADDED_RECORD_SIZE, so its slot can always become a placeholder pointer in place
+    // (#10859). Fill the difference with blanks, which the deserializer stops before: it reads the property count, not
+    // the slot length.
+    padRecord(buffer, isPlaceHolder ? MINIMUM_RECORD_SIZE + 1 : MINIMUM_PADDED_RECORD_SIZE);
 
     final int bufferSize = buffer.size();
 
@@ -2481,39 +3609,60 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       final int spaceNeeded = Binary.getNumberSpace(isPlaceHolder ? (-1L * bufferSize) : bufferSize) + bufferSize;
 
       if (txPageCounter > 0) {
-        final PageAnalysis pageAnalysis = findAvailableSpace(-1, spaceNeeded, txPageCounter, false, -1);
-        foundPage = pageAnalysis.page;
-        newRecordPositionInPage = pageAnalysis.newRecordPositionInPage;
-        availablePositionIndex = pageAnalysis.availablePositionIndex;
-        createNewPage = pageAnalysis.createNewPage;
+        int avoidPageNumber = -1;
+        for (int attempt = 0; ; ++attempt) {
+          final PageAnalysis pageAnalysis = findAvailableSpace(-1, spaceNeeded, txPageCounter, false, avoidPageNumber);
+          foundPage = pageAnalysis.page;
+          newRecordPositionInPage = pageAnalysis.newRecordPositionInPage;
+          availablePositionIndex = pageAnalysis.availablePositionIndex;
+          createNewPage = pageAnalysis.createNewPage;
+          if (createNewPage)
+            break;
 
-        if (!createNewPage) {
+          // A record bigger than any page is written as a chain whose head chunk takes the whole free tail of its page
+          // (writeMultiPageRecord), so the tail is what the page has to promise: the size of the whole record is more than a
+          // page can ever promise, and claiming it refused every page, dropped it from the free-space map and opened a new one.
+          final int claimedSpace = spaceNeeded > foundPage.getMaxContentSize() - contentHeaderSize ?
+                  Math.min(spaceNeeded, foundPage.getMaxContentSize() - newRecordPositionInPage) :
+                  spaceNeeded;
           final int reservedSlot = claimInsertSlot(foundPage, pageAnalysis, availablePositionIndex,
-                  newRecordPositionInPage, spaceNeeded);
-          if (reservedSlot < 0)
-            // ONCE THE IN-FLIGHT RESERVATIONS ARE COUNTED THE PAGE CANNOT HOST THE RECORD ANYMORE: USE A NEW PAGE
-            createNewPage = true;
-          else
+                  newRecordPositionInPage, claimedSpace);
+          if (reservedSlot >= 0) {
             availablePositionIndex = reservedSlot;
+            break;
+          }
+
+          // ONCE THE IN-FLIGHT RESERVATIONS ARE COUNTED THE PAGE CANNOT HOST THE RECORD ANYMORE. #9694: going straight to
+          // a new page here made a transaction open one page PER RECORD while the free-space map kept offering it the
+          // same page, whose room the committed image shows but running transactions have already been promised (4
+          // async workers on one bucket spread 9,742 small records over ~100 pages instead of 5). The page is dropped
+          // from the map - the commits that fill it re-list whatever room is really left - and the allocator is asked
+          // once more with that page excluded, which also reaches the caller's own tail page.
+          final int rejectedPage = foundPage.getPageId().getPageNumber();
+          if (!isNewPageOfAnotherTransaction(rejectedPage, database.getTransaction()))
+            // Another transaction's page is skipped by the allocator already, and its creator's entry stays valid
+            delistReservedPage(rejectedPage);
+          if (attempt == MAX_INSERT_PAGE_ATTEMPTS - 1) {
+            createNewPage = true;
+            break;
+          }
+          avoidPageNumber = rejectedPage;
         }
       } else
         createNewPage = true;
 
       final MutablePage selectedPage;
       if (createNewPage) {
-        // Atomically reserve the next page number to prevent two concurrent transactions
-        // from allocating the same page number (which would cause silent data corruption
-        // when their commits both succeed and overwrite each other's chunks).
-        final int reservedPageNumber = reservedPageCounter.getAndIncrement();
-        selectedPage = database.getTransaction().addPage(new PageId(database, file.getFileId(), reservedPageNumber), pageSize);
+        selectedPage = addNewPage();
         newRecordPositionInPage = contentHeaderSize;
         availablePositionIndex = 0;
       } else
         selectedPage = database.getTransaction().getPageToModify(foundPage);
 
-      LogManager.instance()
-              .log(this, Level.FINE, "Creating record (%s records=%d threadId=%d)", selectedPage, availablePositionIndex,
-                      Thread.currentThread().threadId());
+      if (LogManager.instance().isLoggable(this, Level.FINE))
+        LogManager.instance()
+                .log(this, Level.FINE, "Creating record (%s records=%d threadId=%d)", selectedPage, availablePositionIndex,
+                        Thread.currentThread().threadId());
       final RID rid = new RID(file.getFileId(),
               ((long) selectedPage.getPageId().getPageNumber()) * maxRecordsInPage + availablePositionIndex);
 
@@ -2525,7 +3674,20 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       // so declare those bytes covered by it. Everything else here - a multi-page record, a placeholder, a record on
       // a brand-new page - stays undeclared, which is what makes a forgotten poison call harmless.
       final int previousCoverage = selectedPage.beginCoveredWrite(singleSlotInsert ? MutablePage.COVERAGE_SLOT_MERGE : 0);
+      // #9483: a record that fits is appended at the end of the page's content, which leaves no hole. The multi-page
+      // branch writes through paths that do not make that promise, so only the plain append is declared.
+      final boolean packedAppend = spaceNeeded <= spaceAvailableInCurrentPage;
+      final boolean previousPackedWrite = packedAppend && selectedPage.beginPackedWrite();
       final short recordCountInPage;
+      // The record table summary of the page (see getFreeSpaceInPage) stays true across a plain insert into a page it described,
+      // or into a brand-new page: the table writes below drop it, the insert re-states it. The slot taken is the one the summary
+      // pointed at, be it a hole or the end of the table, or one past it when other transactions insert into the page too: the
+      // slots skipped for them are holes of this image, so the first free slot stays where it was. Dropping the summary there
+      // made every insert of a transaction walk the whole table as soon as it shared the page (#15721).
+      final int recordCountBefore = packedAppend ? selectedPage.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET) : 0;
+      final int firstFreeSlotBefore = createNewPage ? 0 : selectedPage.getSlotScanFirstFreeSlot();
+      final boolean keepsSlotScan = packedAppend && (createNewPage ? recordCountBefore == 0 && availablePositionIndex == 0
+              : selectedPage.hasSlotScan(recordCountBefore) && availablePositionIndex >= firstFreeSlotBefore);
       try {
         // RESERVE A SPOT IMMEDIATELY TO AVOID USAGE FOR MULTI PAGE RECORD
         selectedPage.writeUnsignedInt(PAGE_RECORD_TABLE_OFFSET + availablePositionIndex * INT_SERIALIZED_SIZE,
@@ -2562,14 +3724,25 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           selectedPage.writeByteArray(newRecordPositionInPage + byteWritten, buffer.getContent(), buffer.getContentBeginOffset(),
                   bufferSize);
           updatePageStatistics(selectedPage, spaceAvailableInCurrentPage, -spaceNeeded);
+          if (keepsSlotScan) {
+            // the record sits at the end of the content, so it is the highest one; the slots below the first free one are taken,
+            // its own included when it took that one
+            final int recordCountAfter = Math.max(recordCountBefore, availablePositionIndex + 1);
+            selectedPage.rememberSlotScan(recordCountAfter, newRecordPositionInPage,
+                    availablePositionIndex == firstFreeSlotBefore ? availablePositionIndex + 1 : firstFreeSlotBefore,
+                    PAGE_RECORD_TABLE_OFFSET + recordCountAfter * INT_SERIALIZED_SIZE);
+          }
         }
       } finally {
+        if (packedAppend)
+          selectedPage.endPackedWrite(previousPackedWrite);
         selectedPage.endCoveredWrite(previousCoverage);
       }
 
-      LogManager.instance()
-              .log(this, Level.FINE, "Created record %s (%s records=%d threadId=%d)", rid, selectedPage, recordCountInPage,
-                      Thread.currentThread().threadId());
+      if (LogManager.instance().isLoggable(this, Level.FINE))
+        LogManager.instance()
+                .log(this, Level.FINE, "Created record %s (%s records=%d threadId=%d)", rid, selectedPage, recordCountInPage,
+                        Thread.currentThread().threadId());
 
       // DISJOINT-SLOT MERGE (#5381): a brand-new record inserted into a FREE slot of an EXISTING (reused) page
       // commutes with concurrent writes to other slots of that page. Track it so a commit-time page-version
@@ -2587,12 +3760,9 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           slotTx.poisonSlotRebasePage(fileId, slotPageNumber);
         // Skip the record-image copy on a page that is already poisoned (it would be discarded anyway).
         else if (!slotTx.isSlotRebasePagePoisoned(fileId, slotPageNumber))
-          slotTx.trackRebasableInsert(fileId, slotPageNumber, availablePositionIndex,
-                  Arrays.copyOfRange(buffer.getContent(), buffer.getContentBeginOffset(), buffer.getContentBeginOffset() + bufferSize));
+          // #10661: no copy of the record: the replay reads it back from this page, which already holds it
+          slotTx.trackRebasableInsert(fileId, slotPageNumber, availablePositionIndex);
       }
-
-      if (!discardRecordAfter)
-        ((RecordInternal) record).setBuffer(buffer.getNotReusable());
 
       return rid;
 
@@ -2639,8 +3809,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       final MutablePage selectedPage = checkRestoreTargetIsFree(position);
 
       final Binary buffer = database.getSerializer().serialize(database, record);
-      while (buffer.size() < MINIMUM_RECORD_SIZE)
-        buffer.append((byte) 0);
+      padRecord(buffer, MINIMUM_PADDED_RECORD_SIZE);
       final int bufferSize = buffer.size();
       final int spaceNeeded = Binary.getNumberSpace(bufferSize) + bufferSize;
 
@@ -2712,6 +3881,12 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     // Gated on the same permission the write is: this runs BEFORE the record's own validation, so without it a
     // caller with no CREATE_RECORD on the bucket could use the two error messages to probe which slots are live.
     database.checkPermissionsOnFile(fileId, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+
+    // #14518: before the position is split. A negative one names page 0 and a slot in the page header, which the restore
+    // would write as if it were the slot table
+    if (namesNoSlot(position))
+      throw new DatabaseOperationException(
+          "Cannot restore record at position " + position + " in bucket '" + componentName + "': it is not a valid record position");
 
     final int pageId = (int) (position / maxRecordsInPage);
     final int positionInPage = (int) (position % maxRecordsInPage);
@@ -2785,23 +3960,25 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           "Invalid record position " + lastRecordPositionInPage + " in page " + page.getPageId() + " of bucket '" + componentName
               + "'");
 
-    final long[] lastRecordSize = page.readNumberAndSize(lastRecordPositionInPage);
-    if (lastRecordSize[0] == 0)
+    // ALLOCATION-FREE: ONCE PER RECORD CREATED (#10656)
+    final long lastRecordSize = page.readNumber(lastRecordPositionInPage);
+    final int lastRecordHeaderSize = page.readNumberSize(lastRecordPositionInPage);
+    if (lastRecordSize == 0)
       // DELETED (V<24.1.1)
-      return lastRecordPositionInPage + (int) lastRecordSize[1];
-    else if (lastRecordSize[0] > 0)
+      return lastRecordPositionInPage + lastRecordHeaderSize;
+    else if (lastRecordSize > 0)
       // RECORD PRESENT, CONSIDER THE RECORD SIZE + VARINT SIZE
-      return lastRecordPositionInPage + (int) lastRecordSize[0] + (int) lastRecordSize[1];
-    else if (lastRecordSize[0] == RECORD_PLACEHOLDER_POINTER)
+      return lastRecordPositionInPage + (int) lastRecordSize + lastRecordHeaderSize;
+    else if (lastRecordSize == RECORD_PLACEHOLDER_POINTER)
       // PLACEHOLDER, CONSIDER NEXT 9 BYTES
-      return lastRecordPositionInPage + LONG_SERIALIZED_SIZE + (int) lastRecordSize[1];
-    else if (isChunkHead(lastRecordSize[0]) || lastRecordSize[0] == NEXT_CHUNK) {
+      return lastRecordPositionInPage + LONG_SERIALIZED_SIZE + lastRecordHeaderSize;
+    else if (isChunkHead(lastRecordSize) || lastRecordSize == NEXT_CHUNK) {
       // CHUNK (of a record, or of a placeholder's content - the footprint is the same either way)
-      final int chunkSize = page.readInt((int) (lastRecordPositionInPage + lastRecordSize[1]));
-      return lastRecordPositionInPage + chunkFootprint((int) lastRecordSize[1], chunkSize);
+      final int chunkSize = page.readInt(lastRecordPositionInPage + lastRecordHeaderSize);
+      return lastRecordPositionInPage + chunkFootprint(lastRecordHeaderSize, chunkSize);
     } else
       // PLACEHOLDER CONTENT, CONSIDER THE RECORD SIZE (CONVERTED FROM NEGATIVE NUMBER) + VARINT SIZE
-      return lastRecordPositionInPage + (int) (-1 * lastRecordSize[0]) + (int) lastRecordSize[1];
+      return lastRecordPositionInPage + (int) (-1 * lastRecordSize) + lastRecordHeaderSize;
   }
 
   /**
@@ -2815,19 +3992,67 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                               final int candidateOffset, final int spaceNeeded) {
     final int reusedPageNumber = foundPage.getPageId().getPageNumber();
     final TransactionContext tx = database.getTransaction();
+    if (isNewPageOfAnotherTransaction(reusedPageNumber, tx))
+      // #9694: the allocator keeps off these pages already; this covers any path that still reaches one
+      return -1;
+    // Measured again when another transaction committed into the page after it was measured (#15832): each new round is owed to a
+    // commit that went through, so the loop cannot spin on its own
+    int reservedSlot;
+    do {
+      reservedSlot = measureAndReserveInsertSlot(tx, foundPage, pageAnalysis, candidateSlot, candidateOffset, spaceNeeded);
+    } while (reservedSlot == INSERT_PAGE_MOVED);
+
+    if (reservedSlot >= 0) {
+      tx.trackInsertSlotReservation(this, reusedPageNumber, reservedSlot);
+      // #11788: a transaction took the page for its continuation chunks between the check above and the reservation. It
+      // looked for reservations after registering, so one of the two sees the other: this one steps back, and the
+      // reservation it tracked is given back when the transaction ends.
+      if (isNewPageOfAnotherTransaction(reusedPageNumber, tx))
+        return -1;
+    }
+    return reservedSlot;
+  }
+
+  /**
+   * One round of {@link #claimInsertSlot}: measures what the committed page holds that this transaction's image does not, and
+   * reserves a slot by that measure.
+   *
+   * @return the slot, -1 when the page cannot host the record, or {@link #INSERT_PAGE_MOVED} when the measure was outdated by the time
+   * the slot was to be reserved
+   */
+  private int measureAndReserveInsertSlot(final TransactionContext tx, final BasePage foundPage, final PageAnalysis pageAnalysis,
+                                          final int candidateSlot, final int candidateOffset, final int spaceNeeded) {
+    final int reusedPageNumber = foundPage.getPageId().getPageNumber();
     // A slot BELOW the record count is a hole left by a delete. The page image the allocator walked may be this
     // transaction's own - dirty, and therefore older than the committed page - so on a page somebody ELSE is
     // inserting into, the hole is confirmed against the committed page with a single O(1) record-table read. On an
     // uncontended page the caller's image is the truth and the extra lookup would just cost a page read per insert.
-    final boolean holeCandidate = candidateSlot < pageAnalysis.totalRecordsInPage;
+    boolean holeCandidate = candidateSlot < pageAnalysis.totalRecordsInPage;
+    int appendBase = pageAnalysis.totalRecordsInPage;
+    int offset = candidateOffset;
+    // #11498: the reservations only tell apart the transactions inserting into the page RIGHT NOW. One that is alone there
+    // measures the page with its own image of it, and that image is older than the committed page when the transaction
+    // pinned it before a concurrent commit into it: the slot it offers can be one that commit used, and the room it sees
+    // can be gone. The insert then failed its replay at commit, as a conflict on a record nobody else wrote. The committed
+    // page is asked only when the image is older, so the common case pays a version read and nothing else.
+    final long committedVersion = committedVersionOf(foundPage.getPageId());
+    final CommittedLayout committedLayout = committedLayoutIfNewer(foundPage, committedVersion);
+    if (committedLayout != null) {
+      if (holeCandidate && !isSlotFreeInCommittedPage(reusedPageNumber, candidateSlot))
+        holeCandidate = false;
+      appendBase = Math.max(appendBase, committedLayout.recordCount());
+      offset = Math.max(offset, committedLayout.contentEnd());
+    }
     final PageInsertReservation probe = insertReservations.get(reusedPageNumber);
-    final boolean holeVerified = holeCandidate && probe != null && probe.soleOwner != tx//
-            && isSlotFreeInCommittedPage(reusedPageNumber, candidateSlot);
-    final int reservedSlot = reserveInsertSlot(tx, reusedPageNumber, holeCandidate ? candidateSlot : -1, holeVerified,
-            pageAnalysis.totalRecordsInPage, candidateOffset, spaceNeeded, foundPage.getMaxContentSize());
-    if (reservedSlot >= 0)
-      tx.trackInsertSlotReservation(this, reusedPageNumber, reservedSlot);
-    return reservedSlot;
+    final boolean holeVerified = holeCandidate && (committedLayout != null || probe != null && probe.soleOwner != tx//
+            && isSlotFreeInCommittedPage(reusedPageNumber, candidateSlot));
+
+    final Runnable claimHook = insertClaimHookForTesting;
+    if (claimHook != null)
+      claimHook.run();
+
+    return reserveInsertSlot(tx, foundPage.getPageId(), committedLayout != null ? committedLayout.version() : committedVersion,
+            holeCandidate ? candidateSlot : -1, holeVerified, appendBase, offset, spaceNeeded, foundPage.getMaxContentSize());
   }
 
   /**
@@ -2853,12 +4078,15 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * records into the same page is never charged twice for the records it already wrote there - and while the page
    * is uncontended the snapshot is used alone, since then it is the whole truth about the page.
    *
-   * @return the reserved slot, or -1 when the page can no longer host the record and the caller must allocate a new
-   * page.
+   * @param measuredVersion the committed version of the page the other arguments account for
+   *
+   * @return the reserved slot, -1 when the page can no longer host the record and the caller must allocate a new
+   * page, or {@link #INSERT_PAGE_MOVED} when the page has to be measured again.
    */
-  private int reserveInsertSlot(final Object owner, final int pageNumber, final int holeSlot, final boolean holeVerified,
-                                final int appendBase, final int candidateOffset, final int spaceNeeded,
-                                final int maxContentSize) {
+  private int reserveInsertSlot(final Object owner, final PageId pageId, final long measuredVersion, final int holeSlot,
+                                final boolean holeVerified, final int appendBase, final int candidateOffset,
+                                final int spaceNeeded, final int maxContentSize) {
+    final int pageNumber = pageId.getPageNumber();
     for (;;) {
       PageInsertReservation res = insertReservations.get(pageNumber);
       if (res == null)
@@ -2869,6 +4097,16 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         // longer the page's entry, so claiming on it would not be visible to anybody. Take a fresh one.
         if (res.removed)
           continue;
+
+        // #15832: a transaction that committed into the page after it was measured and gave its reservations back is in
+        // neither: it is not in the measure, and nothing here remembers its slots. Its pages were published before the
+        // release, so the version read here, under the monitor every release takes, shows it. An owner that has been alone on
+        // the page since its last claim has nobody to miss, which keeps the inserts of a transaction at one version read.
+        if ((res.outstanding == 0 || res.soleOwner != owner) && committedVersionOf(pageId) != measuredVersion) {
+          dropReservationIfUnused(pageNumber, res);
+          return INSERT_PAGE_MOVED;
+        }
+
         if (res.outstanding == 0)
           res.soleOwner = owner;
         else if (res.soleOwner != owner)
@@ -2893,11 +4131,11 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         // preference there, not a requirement (findAvailableSpace deliberately retries with half the size to
         // squeeze a record into the tail of an almost full page), so turning it into a hard limit here would
         // send every record landing in that tail to a brand-new page.
-        if (slot >= maxRecordsInPage || offset + spaceNeeded > maxContentSize) {
-          if (res.outstanding == 0) {
-            res.removed = true;
-            insertReservations.remove(pageNumber, res);
-          }
+        // A held slot (#12336) is never handed out: reached here only by an append past the table, which the caller's walk
+        // could not see because the reservations of other transactions moved it there
+        if (slot >= maxRecordsInPage || offset + spaceNeeded > maxContentSize
+                || isPositionHeld(((long) pageNumber) * maxRecordsInPage + slot)) {
+          dropReservationIfUnused(pageNumber, res);
           return -1;
         }
 
@@ -2909,6 +4147,102 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         ++res.outstanding;
         return slot;
       }
+    }
+  }
+
+  /** Takes an entry a claim left without any reservation out of the map. The caller holds its monitor. */
+  private void dropReservationIfUnused(final int pageNumber, final PageInsertReservation res) {
+    if (res.outstanding == 0) {
+      res.removed = true;
+      insertReservations.remove(pageNumber, res);
+    }
+  }
+
+  /**
+   * Asks the page for {@code additionalSpace} more bytes on behalf of a record the calling transaction INSERTED there and
+   * is now growing in place (issue #11788), and promises them when the page has them.
+   * <p>
+   * The insert claimed its footprint through {@link #reserveInsertSlot}, which is what lets the transactions inserting
+   * into one page all fit it at commit. A growth of that record is more of the same page, taken after the claim: the
+   * transaction's own image has the room, because it holds none of the other transactions' records, and the commit-time
+   * replay then finds a page that cannot host the grown record. So the growth is charged to the same space high-water
+   * mark the claims use, measured like a claim: from this transaction's own content end while it is alone on the page,
+   * from the mark once somebody else joined, and in both cases no lower than the committed page when that is newer than
+   * the image this transaction holds (#11498).
+   *
+   * @param ownContentEnd the content end of the page as this transaction wrote it, before the growth
+   *
+   * @return true when the bytes are promised (or the page keeps no reservation to charge them to, and the caller's image
+   * is the whole truth); false when the page cannot promise them and the record has to spill
+   */
+  private boolean reserveGrowthOfInsert(final Object owner, final BasePage page, final int ownContentEnd,
+                                        final int additionalSpace) {
+    final PageInsertReservation res = insertReservations.get(page.getPageId().getPageNumber());
+    if (res == null)
+      return true;
+
+    // Unlike a claim, not checked again under the monitor (#15832): the reservation this transaction holds keeps the entry alive, so
+    // whoever inserted since is in the high-water mark, released or not
+    final CommittedLayout committedLayout = committedLayoutIfNewer(page, committedVersionOf(page.getPageId()));
+    int contentEnd = committedLayout != null ? Math.max(ownContentEnd, committedLayout.contentEnd()) : ownContentEnd;
+    synchronized (res) {
+      if (res.removed)
+        return true;
+      final boolean uncontended = res.soleOwner == owner;
+      // Alone on the page with an image as new as the committed one, the image is the whole truth and the mark is not
+      // read: it only grows, so a transaction rewriting its own records would find the page full. With an OLDER image the
+      // inserts of this transaction were claimed past the committed content the image does not hold, and the mark is
+      // where they end.
+      if (!uncontended || committedLayout != null)
+        contentEnd = Math.max(contentEnd, res.nextFreeOffset);
+      if (contentEnd + additionalSpace > page.getMaxContentSize())
+        return false;
+      if (uncontended || contentEnd + additionalSpace > res.nextFreeOffset)
+        res.nextFreeOffset = contentEnd + additionalSpace;
+      return true;
+    }
+  }
+
+  /** The version of the committed page, or -1 when it cannot be read. */
+  private long committedVersionOf(final PageId pageId) {
+    try {
+      return database.getPageManager().getMostRecentVersionOfPage(pageId, pageSize);
+    } catch (final Exception e) {
+      return -1L;
+    }
+  }
+
+  /**
+   * The record count and the content insertion offset of the committed version of {@code page}, when it is newer than
+   * {@code page} (issue #11498), or {@code null} when it is not, or cannot be read.
+   * <p>
+   * Measuring it walks the whole record table, and the image of a transaction stays older until it ends, so the layout is
+   * remembered with the reservations of the page and measured again only once the committed version moved (#15721).
+   */
+  private CommittedLayout committedLayoutIfNewer(final BasePage page, final long committedVersion) {
+    if (committedVersion == -1L || committedVersion == page.getVersion())
+      return null;
+
+    try {
+      final PageId pageId = page.getPageId();
+      final PageInsertReservation res = insertReservations.get(pageId.getPageNumber());
+      final CommittedLayout known = res != null ? res.committedLayout : null;
+      if (known != null && known.version() == committedVersion)
+        return known;
+
+      final BasePage committed = database.getPageManager().getImmutablePage(pageId, pageSize, false, false);
+      if (committed == null)
+        return null;
+      final int recordCount = committed.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+      insertSlotsRead.addAndGet(recordCount);
+      final CommittedLayout measured = new CommittedLayout(committed.getVersion(), recordCount,
+              findContentInsertionOffset(committed, recordCount));
+      if (res != null)
+        res.committedLayout = measured;
+      return measured;
+    } catch (final Exception e) {
+      // not being able to read the committed page leaves the claim as it was before #11498
+      return null;
     }
   }
 
@@ -2943,9 +4277,19 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * a page THIS transaction has also modified (#5279).
    */
   public boolean existsRecordInCommittedPage(final RID rid) {
+    // A ZERO SIZE MARKS A RECORD DELETED BEFORE v24.1.1; ANY OTHER VALUE (INCLUDING PLACEHOLDERS AND CHUNKS) IS A RECORD
+    return committedSizeMarker(rid) != 0L;
+  }
+
+  /**
+   * The size marker of the slot of {@code rid} in the CURRENT COMMITTED state of its page, ignoring the calling transaction's own
+   * image of that page, or {@code 0} when no record is committed there (a free slot, a page that is not there or not readable).
+   * See {@link #readRecordSizeMarker} for the values.
+   */
+  private long committedSizeMarker(final RID rid) {
     final long position = rid.getPosition();
-    if (position < 0)
-      return false;
+    if (namesNoSlot(position))
+      return 0L;
 
     final int pageNumber = (int) (position / maxRecordsInPage);
     final int positionInPage = (int) (position % maxRecordsInPage);
@@ -2953,19 +4297,279 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       final BasePage committed = database.getPageManager()
               .getImmutablePage(new PageId(database, file.getFileId(), pageNumber), pageSize, false, false);
       if (committed == null || positionInPage >= committed.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
-        return false;
+        return 0L;
 
       final int recordPositionInPage = getRecordPositionInPage(committed, positionInPage);
       if (recordPositionInPage == 0)
         // FREE SLOT (NEVER USED OR DELETED)
-        return false;
+        return 0L;
 
-      // A ZERO SIZE MARKS A RECORD DELETED BEFORE v24.1.1; ANY OTHER VALUE (INCLUDING PLACEHOLDERS AND CHUNKS) IS A RECORD
-      return committed.readNumberAndSize(recordPositionInPage)[0] != 0L;
+      return committed.readNumber(recordPositionInPage);
 
     } catch (final Exception e) {
       // The page is not there (or not readable): the record is certainly not committed at that position.
+      return 0L;
+    }
+  }
+
+  /**
+   * Tells whether the calling transaction holds an image of the page of {@code rid} that cannot contain the record, while the
+   * committed page has it (#12644). The image is older than a commit that created the record there: the transaction pinned or
+   * wrote the page first, so every read of the page goes through that image, which stops at the record count the page had then,
+   * and no wait makes the record visible to it. It is not a publication in flight, which a retry outlasts.
+   * <p>
+   * The slot is beyond the record count of the image, or a hole below it: the transaction's own insert past the committed
+   * count leaves the slots it skipped as holes of its image, which is where a concurrent commit put its record. A hole the
+   * transaction made itself, by deleting the record, is not hidden: the committed page still holds it, and for the transaction
+   * it is gone.
+   * <p>
+   * Cheap on the common path: a transaction that holds no page of the record answers without reading any page.
+   */
+  public boolean isRecordHiddenByOwnPageImage(final RID rid) {
+    final long position = rid.getPosition();
+    if (namesNoSlot(position))
       return false;
+
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx == null)
+      return false;
+
+    final int pageNumber = (int) (position / maxRecordsInPage);
+    if (pageNumber >= pageCount.get())
+      // A page no commit has published yet: the transaction's image of it is the only one there is
+      return false;
+
+    final BasePage held = tx.getPinnedPage(new PageId(database, file.getFileId(), pageNumber));
+    if (held == null)
+      return false;
+
+    final int slot = (int) (position % maxRecordsInPage);
+    if (slot < held.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
+      try {
+        if (getRecordPositionInPage(held, slot) != 0 || tx.isDeletedInTransaction(rid))
+          return false;
+      } catch (final IOException e) {
+        // not being able to read the image does not make the record hidden
+        return false;
+      }
+
+    // A record of its own, the shapes isRecordPresent accepts and getRecordFromCommittedPage serves: the continuation chunk of a
+    // multi-page record or the content behind a placeholder pointer, which a concurrent commit can put there as well, is not one
+    final long committedMarker = committedSizeMarker(rid);
+    return committedMarker > 0 || committedMarker == RECORD_PLACEHOLDER_POINTER || committedMarker == FIRST_CHUNK;
+  }
+
+  /**
+   * The content of the record at {@code rid} in the CURRENT COMMITTED state of its page, ignoring the calling
+   * transaction's own image of that page and its record caches, or null when no record is committed there. The
+   * companion of {@link #existsRecordInCommittedPage} for a caller that needs the bytes too.
+   * <p>
+   * Every shape is answered from the committed pages (#10304): a record stored in place from its own page, a placeholder
+   * pointer from its page and the content record's, read with no commit published in between, and a multi-page record
+   * assembled from its chain and validated against one commit as {@link #assembleFromNewestCommitted} does. A
+   * multi-page record that cannot be assembled whole raises a retryable {@link ConcurrentModificationException} rather
+   * than answering "no record".
+   * <p>
+   * Used by the edge removal (#10263) to tell an entry that is genuinely missing from a vertex's edge list from one
+   * this transaction cannot see because the list it read is older than the edge being deleted.
+   */
+  public Binary getRecordFromCommittedPage(final RID rid) {
+    final long position = rid.getPosition();
+    if (namesNoSlot(position))
+      return null;
+
+    final int pageNumber = (int) (position / maxRecordsInPage);
+    if (pageNumber >= pageCount.get())
+      // A page no commit has published yet: reading it would load it from the file ahead of its commit
+      return null;
+    final int positionInPage = (int) (position % maxRecordsInPage);
+    final long recordSize;
+    final int recordHeaderSize;
+    final int recordPositionInPage;
+    final BasePage committed;
+    try {
+      committed = database.getPageManager()
+              .getImmutablePage(new PageId(database, file.getFileId(), pageNumber), pageSize, false, false);
+      if (committed == null || positionInPage >= committed.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
+        return null;
+
+      recordPositionInPage = getRecordPositionInPage(committed, positionInPage);
+      if (recordPositionInPage == 0)
+        // FREE SLOT (NEVER USED OR DELETED)
+        return null;
+
+      recordSize = committed.readNumber(recordPositionInPage);
+      recordHeaderSize = committed.readNumberSize(recordPositionInPage);
+    } catch (final IOException e) {
+      // NOT "NO RECORD": THE CALLER WOULD TAKE AN UNREADABLE PAGE FOR AN ABSENT ENTRY AND COMMIT THE DELETE IT GUARDS
+      throw new DatabaseOperationException("Error on reading the committed page of record " + rid, e);
+    }
+
+    if (recordSize == 0 || recordSize == NEXT_CHUNK || isPlaceholderContent(recordSize))
+      // DELETED, OR NOT A RECORD OF ITS OWN
+      return null;
+
+    try {
+      if (recordSize == RECORD_PLACEHOLDER_POINTER)
+        return committedPlaceholderContent(rid);
+
+      if (recordSize == FIRST_CHUNK)
+        // #10304: ASSEMBLED FROM THE COMMITTED PAGES ONLY, VALIDATED AGAINST ONE COMMIT, NOT THROUGH THE TRANSACTION
+        return committedMultiPageRecord(rid, new PageId(database, file.getFileId(), pageNumber), positionInPage, FIRST_CHUNK);
+    } catch (final IOException e) {
+      throw new DatabaseOperationException("Error on reading the committed pages of record " + rid, e);
+    }
+
+    return committed.getImmutableView(recordPositionInPage + recordHeaderSize, (int) recordSize);
+  }
+
+  /**
+   * The committed content behind the placeholder POINTER at {@code rid} (#10304). The pointer and the content record
+   * live on two pages, which a commit publishes one at a time, so the two are read with no publication in between: once no
+   * publication is open (waiting up to {@link #PUBLICATION_WAIT_NANOS} for one to end), and again with the publications held off
+   * ({@link #callAgainstOneCommit}) when one overlapped the read. The page-manager lock the redo took before did not exclude the
+   * replicated apply of a replica (#11283), which on a busy replica was open again on every attempt (#11505).
+   */
+  private Binary committedPlaceholderContent(final RID rid) throws IOException {
+    return committedPlaceholderContent(rid, null);
+  }
+
+  private Binary committedPlaceholderContent(final RID rid, final OffPagePages offPages) throws IOException {
+    final PageManager pageManager = database.getPageManager();
+    // #11505: WAIT OUT A PUBLICATION IN FLIGHT, AS validateChainReadAgainstOneCommit DOES (#11455): A REPLICA UNDER WRITE LOAD ALWAYS
+    // HAS ONE OPEN
+    final long sequence = pageManager.awaitPublicationEnd(PUBLICATION_WAIT_NANOS);
+    if ((sequence & 1) == 0) {
+      final Binary content = readCommittedPlaceholderContent(rid, offPages);
+      if (pageManager.getPublicationSequence() == sequence)
+        return content;
+    }
+    // The content can be null (the pointer no longer leads to a record), so whether the redo ran is told apart from what it read
+    final boolean[] ran = new boolean[1];
+    final Binary content = callAgainstOneCommit(() -> {
+      // A hold is granted only with no publication open and none can start under it: a move here is a publisher that bypassed it
+      final long held = pageManager.getPublicationSequence();
+      if ((held & 1) != 0)
+        return null;
+      final Binary heldContent = readCommittedPlaceholderContent(rid, offPages);
+      ran[0] = pageManager.getPublicationSequence() == held;
+      return heldContent;
+    });
+    if (ran[0])
+      return content;
+    final String message = "Record " + rid
+            + " was being replicated while it was read: the pointer and its content may belong to different commits";
+    if (offPages != null)
+      // see committedMultiPageRecord (#11364)
+      throw new CommittedReadInMotionException(message);
+    throw new ConcurrentModificationException(message);
+  }
+
+  private Binary readCommittedPlaceholderContent(final RID rid, final OffPagePages offPages) throws IOException {
+    if (offPages != null)
+      // A RE-READ (a publication overlapped the first one) starts from nothing
+      offPages.clear();
+    final int pageNumber = (int) (rid.getPosition() / maxRecordsInPage);
+    final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
+    final BasePage pointerPage = database.getPageManager()
+            .getImmutablePage(new PageId(database, file.getFileId(), pageNumber), pageSize, false, false);
+    if (pointerPage == null || positionInPage >= pointerPage.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
+      return null;
+    final int pointerPosition = getRecordPositionInPage(pointerPage, positionInPage);
+    if (pointerPosition == 0)
+      return null;
+    final long[] pointerSize = pointerPage.readNumberAndSize(pointerPosition);
+    if (pointerSize[0] != RECORD_PLACEHOLDER_POINTER) {
+      // A CONCURRENT COMMIT TURNED THE SLOT INTO ANOTHER SHAPE SINCE THE CALLER READ IT
+      if (pointerSize[0] > 0)
+        return pointerPage.getImmutableView((int) (pointerPosition + pointerSize[1]), (int) pointerSize[0]);
+      if (pointerSize[0] == FIRST_CHUNK)
+        return committedMultiPageRecord(rid, pointerPage.getPageId(), positionInPage, FIRST_CHUNK, offPages);
+      return null;
+    }
+
+    final RID contentRID = new RID(fileId, pointerPage.readLong((int) (pointerPosition + pointerSize[1])));
+    final int contentPageNumber = (int) (contentRID.getPosition() / maxRecordsInPage);
+    if (contentRID.getPosition() < 0 || contentPageNumber >= pageCount.get())
+      return null;
+    final int contentSlot = (int) (contentRID.getPosition() % maxRecordsInPage);
+    final PageId contentPageId = new PageId(database, file.getFileId(), contentPageNumber);
+    final BasePage contentPage = database.getPageManager().getImmutablePage(contentPageId, pageSize, false, false);
+    if (contentPage == null || contentSlot >= contentPage.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
+      return null;
+    final int contentPosition = getRecordPositionInPage(contentPage, contentSlot);
+    if (contentPosition == 0)
+      return null;
+    final long[] contentSize = contentPage.readNumberAndSize(contentPosition);
+    if (offPages != null)
+      offPages.add(contentPageNumber);
+
+    if (contentSize[0] < RECORD_PLACEHOLDER_CONTENT) {
+      // A PLACEHOLDER CONTENT RECORD STORES ITS SIZE NEGATED
+      final int size = (int) -contentSize[0];
+      final int offset = (int) (contentPosition + contentSize[1]);
+      if ((long) offset + size > contentPage.getMaxContentSize())
+        return null;
+      return contentPage.getImmutableView(offset, size);
+    }
+
+    if (isChunkHead(contentSize[0]))
+      // A CONTENT RECORD NO PAGE COULD HOST WHOLE, WRITTEN WITH ITS OWN MARKER (#6196) OR WITH THE LEGACY FIRST_CHUNK
+      return committedMultiPageRecord(contentRID, contentPageId, contentSlot, contentSize[0], offPages);
+
+    // THE POINTER DOES NOT LEAD TO A CONTENT RECORD
+    return null;
+  }
+
+  /**
+   * How many times a read of a multi-page record walks its chain again after the first walk: {@code arcadedb.txRetries}, read as the
+   * retries after the first run, so a negative value is no retry and the chain is always walked once. Bounded by the raw value, the
+   * read loops ran zero times for a negative one: a read through the transaction failed with "Failed to load multi-page record" and
+   * a read of the committed pages with a conflict, on every record larger than a page (#15574).
+   */
+  private int chainReadRetries() {
+    return Math.max(0, database.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRIES));
+  }
+
+  /**
+   * The committed content of the multi-page record whose head chunk sits at {@code headSlot} of {@code headPageId},
+   * assembled from the committed pages only and validated against one commit ({@link #assembleFromNewestCommitted}).
+   * A record no attempt could assemble whole is in motion or broken: it is not reported as missing, which a caller
+   * deciding on its absence would act on, but as a retryable conflict.
+   */
+  private Binary committedMultiPageRecord(final RID rid, final PageId headPageId, final int headSlot, final long headMarker)
+          throws IOException {
+    return committedMultiPageRecord(rid, headPageId, headSlot, headMarker, null);
+  }
+
+  private Binary committedMultiPageRecord(final RID rid, final PageId headPageId, final int headSlot, final long headMarker,
+                                          final OffPagePages offPages) throws IOException {
+    final Binary content = assembleCommitted(headPageId, headSlot, headMarker, chainReadRetries(), offPages);
+    if (content != null && content != GAVE_UP_IN_MOTION)
+      return content;
+
+    final BasePage head = database.getPageManager().getImmutablePage(headPageId, pageSize, false, false);
+    if (head == null || headSlot >= head.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
+      return null;
+    final int headPosition = getRecordPositionInPage(head, headSlot);
+    if (headPosition == 0 || head.readNumber(headPosition) == 0)
+      // DELETED MEANWHILE
+      return null;
+
+    final String message = "Multi-page record " + rid + " could not be read as one committed state. Please retry the operation";
+    if (content == GAVE_UP_IN_MOTION && offPages != null)
+      // only the visit of a committed page passes a collector, and it catches this: the conflict never leaves the bucket (#11364)
+      throw new CommittedReadInMotionException(message);
+    throw new ConcurrentModificationException(message);
+  }
+
+  /**
+   * A committed read given up because publications stayed open through every attempt (#11364), as opposed to a record that is broken.
+   * Thrown only to {@link #visitCommittedSlot}, which reports it through {@link CommittedSlotVisitor#onRecordInMotion}.
+   */
+  private static final class CommittedReadInMotionException extends ConcurrentModificationException {
+    CommittedReadInMotionException(final String message) {
+      super(message);
     }
   }
 
@@ -2977,12 +4581,208 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     final PageInsertReservation res = insertReservations.get(pageNumber);
     if (res == null)
       return;
+    final boolean relist;
     synchronized (res) {
       res.reservedSlots.clear(slot);
-      if (--res.outstanding <= 0) {
+      relist = --res.outstanding <= 0 && res.delisted;
+      if (res.outstanding <= 0) {
         res.removed = true;
         insertReservations.remove(pageNumber, res);
       }
+    }
+    if (relist)
+      relistPage(pageNumber);
+  }
+
+  /**
+   * Takes a page out of freeSpaceInPages because the room its committed image shows is promised to running
+   * transactions (#9694), and marks its reservations so the last release lists it again (see
+   * {@link PageInsertReservation#delisted}). Package-private: tests drive it directly.
+   */
+  void delistReservedPage(final int pageNumber) {
+    synchronized (freeSpaceInPages) {
+      freeSpaceInPages.remove(pageNumber, -1);
+    }
+    final PageInsertReservation res = insertReservations.get(pageNumber);
+    if (res == null) {
+      // Nobody holds the page any more (or never did): whatever room it has is free now
+      relistPage(pageNumber);
+      return;
+    }
+    final boolean releasedMeanwhile;
+    synchronized (res) {
+      releasedMeanwhile = res.removed;
+      if (!releasedMeanwhile)
+        res.delisted = true;
+    }
+    if (releasedMeanwhile)
+      relistPage(pageNumber);
+  }
+
+  /**
+   * Queues a page to be listed in freeSpaceInPages again after the reservations that hid its room are gone (#9694).
+   * Called from transaction teardown, so it only records the page number: the next allocation, which reads pages
+   * anyway, measures it (see {@link #relistQueuedPages}).
+   */
+  private void relistPage(final int pageNumber) {
+    // Same mode the allocator reads freeSpaceInPages from, so a page delisted there is listed again there too
+    if (reuseSpaceMode.ordinal() >= REUSE_SPACE_MODE.MEDIUM.ordinal())
+      pagesToRelist.add(pageNumber);
+  }
+
+  /**
+   * Lists the pages {@link #relistPage} queued, each with the free tail measured on the page and under the same
+   * thresholds {@link #updatePageStatistics} applies: a page that is still full stays out, and the statistics never
+   * advertise room the page does not have. Runs inside an allocation, holding the freeSpaceInPages monitor.
+   */
+  private void relistQueuedPages() {
+    if (pagesToRelist.isEmpty())
+      return;
+    final TransactionContext tx = database.getTransaction();
+    final int usableSpaceInPage = getPageSize() - BasePage.PAGE_HEADER_SIZE - contentHeaderSize;
+    // Bounded per allocation, which holds the monitor every other allocation of this bucket waits on: the rest stays
+    // queued for the next one
+    int measured = 0;
+    for (final Iterator<Integer> it = pagesToRelist.iterator(); it.hasNext() && measured < MAX_RELISTS_PER_ALLOCATION; ) {
+      final int pageNumber = it.next();
+      it.remove();
+      // Dropped rather than kept queued when there is nothing to do now - already listed, the map full, or the page
+      // still being created by another transaction (whose own writes list it): it is a hint, and the next gather
+      // measures every page anyway
+      if (freeSpaceInPages.containsKey(pageNumber) || isNewPageOfAnotherTransaction(pageNumber, tx))
+        continue;
+      if (freeSpaceInPages.size() >= MAX_PAGES_GATHER_STATS) {
+        // the room it hid is known to nothing else now: a measurement no longer arms a gather by itself (#9575)
+        changesFromLastStats.incrementAndGet();
+        roomTurnedAway(pageNumber);
+        continue;
+      }
+      ++measured;
+      try {
+        final BasePage page = tx.getPage(new PageId(database, file.getFileId(), pageNumber), pageSize);
+        final short recordCountInPage = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+        if (recordCountInPage >= maxRecordsInPage)
+          continue;
+        final int freeSpace = page.getMaxContentSize() - findContentInsertionOffset(page, recordCountInPage);
+        if (freeSpace > MINIMUM_SPACE_LEFT_IN_PAGE && freeSpace * 100 / usableSpaceInPage > GATHER_STATS_MIN_SPACE_PERC)
+          freeSpaceInPages.put(pageNumber, freeSpace);
+      } catch (final Exception e) {
+        // Only a hint: the next gather measures the page anyway
+        LogManager.instance().log(this, Level.FINE, "Unable to measure page %d of bucket '%s' to list it again", e, pageNumber,
+                componentName);
+      }
+    }
+  }
+
+  /**
+   * Reserves the next page number of this bucket and adds it to the current transaction as a brand-new page, owned by
+   * that transaction until it ends (issue #9694): see {@link #inFlightNewPages}. Every page this bucket creates goes
+   * through here.
+   */
+  private MutablePage addNewPage() {
+    final TransactionContext tx = database.getTransaction();
+    // The page number is reserved atomically, so two concurrent transactions can never create the same page (both
+    // commits would succeed and overwrite each other's records).
+    final int pageNumber = reservedPageCounter.getAndIncrement();
+    final MutablePage page = tx.addPage(new PageId(database, file.getFileId(), pageNumber), pageSize);
+    // Registered before anything is written on the page, so before its creator can list it in freeSpaceInPages. Tracked
+    // first: an entry the transaction does not track would never be released
+    tx.trackNewPageReservation(this, pageNumber);
+    inFlightNewPages.put(pageNumber, tx);
+    tx.setLastAppendedPage(file.getFileId(), pageNumber);
+    return page;
+  }
+
+  /**
+   * Whether {@code pageNumber} is a page another transaction created and has not committed (or rolled back) yet
+   * (issue #9694). Such a page reads as empty to everybody else, but it is not free: its creator is writing into it.
+   */
+  private boolean isNewPageOfAnotherTransaction(final int pageNumber, final TransactionContext tx) {
+    if (inFlightNewPages.isEmpty())
+      return false;
+    final TransactionContext creator = inFlightNewPages.get(pageNumber);
+    return creator != null && creator != tx;
+  }
+
+  /**
+   * Gives back a page created by {@link #addNewPage()} when its transaction ends, whatever the outcome (issue #9694).
+   * After a commit the page is published and is an ordinary page; after a rollback it was never written and is an
+   * empty page any transaction may fill. Between the commit's publish and this call the page is still skipped, which
+   * only costs the others that one short window.
+   */
+  public void releaseNewPage(final int pageNumber, final TransactionContext owner) {
+    // Only the owner's own entry: a transaction that asked for a page somebody else owned tracked the attempt before it
+    // knew (see claimPageForChunks), and must not take the page from its owner when it ends
+    inFlightNewPages.remove(pageNumber, owner);
+  }
+
+  /**
+   * Takes an EXISTING page for the continuation chunks of the calling transaction, which owns it from then on like a page
+   * it created (issue #11788), or answers false when the page is not the transaction's to take.
+   * <p>
+   * A continuation chunk is written into a free slot through record-table writes no merge replays, so the page that
+   * receives one is poisoned for its writer: any other transaction committing to it first refuses the writer's commit.
+   * And the slot it takes is one the insert reservations know nothing about: on a page other transactions were inserting
+   * into, the chunk took the very slot one of them had been promised, whose replay then found it taken. Transactions that
+   * insert records and grow them past a page in the same transaction did both to each other, on every page with room.
+   * So a chunk lands on an existing page only when no OTHER transaction holds an insert reservation on it, and the page
+   * is then closed to every other transaction's allocator until its owner ends, as a page it created is.
+   * <p>
+   * The page is registered BEFORE the reservations are looked at, and an inserter looks at the registration AFTER it
+   * reserved (see {@link #claimInsertSlot}): whichever of the two comes second sees the other and steps back.
+   */
+  private boolean claimPageForChunks(final int pageNumber, final TransactionContext tx) {
+    final TransactionContext owner = inFlightNewPages.get(pageNumber);
+    if (owner != null)
+      return owner == tx;
+    // Tracked first: an entry the transaction does not track would never be released
+    tx.trackNewPageReservation(this, pageNumber);
+    if (inFlightNewPages.putIfAbsent(pageNumber, tx) != null)
+      return false;
+    if (isReservedByAnotherTransaction(pageNumber, tx)) {
+      inFlightNewPages.remove(pageNumber, tx);
+      return false;
+    }
+    return true;
+  }
+
+  /** Whether a transaction other than {@code tx} holds an insert reservation on the page (issue #11788). */
+  private boolean isReservedByAnotherTransaction(final int pageNumber, final TransactionContext tx) {
+    final PageInsertReservation res = insertReservations.get(pageNumber);
+    if (res == null)
+      return false;
+    synchronized (res) {
+      return !res.removed && res.outstanding > 0 && res.soleOwner != tx;
+    }
+  }
+
+  /**
+   * Walks of {@link #assembleFromNewestCommitted} redone because the chain changed or a publication overlapped their validation, the
+   * lock redo excluded.
+   */
+  long getCommittedWalkRedosForTesting() {
+    return committedWalkRedos.get();
+  }
+
+  /** Walks of {@link #assembleFromNewestCommitted} redone under the page-manager lock once the optimistic ones were spent. */
+  long getCommittedWalkLockRedosForTesting() {
+    return committedWalkLockRedos.get();
+  }
+
+  /** How many pages of this bucket are owned by a running transaction (issue #9694). Package-private: for tests only. */
+  int getInFlightNewPagesForTesting() {
+    return inFlightNewPages.size();
+  }
+
+  /** The pages queued by {@link #relistPage}, not measured yet (issue #9694). Package-private: for tests only. */
+  Set<Integer> getPagesToRelistForTesting() {
+    return Set.copyOf(pagesToRelist);
+  }
+
+  /** Runs what the next allocation would: measures and lists the queued pages (issue #9694). For tests only. */
+  void relistQueuedPagesForTesting() {
+    synchronized (freeSpaceInPages) {
+      relistQueuedPages();
     }
   }
 
@@ -2995,6 +4795,120 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    */
   private static boolean isSlotMergeCandidate(final Record record) {
     return record.getRecordType() != EdgeSegment.RECORD_TYPE;
+  }
+
+  /**
+   * The bytes past the end of the page's last record, the room a record of the page can grow into by shifting the ones that follow
+   * it ({@code growRecordInPage}). Holes left by shrinks and deletes are not in it. {@code 0} when it cannot be read.
+   */
+  public int getFreeTailInPage(final BasePage page) {
+    try {
+      return Math.max(0, page.getMaxContentSize() - findContentInsertionOffset(page, page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET)));
+    } catch (final IOException | DatabaseOperationException e) {
+      return 0;
+    }
+  }
+
+  /**
+   * Reads the body (no size prefix) of the plain record held by {@code positionInPage}. The disjoint-slot merge uses it
+   * to take the final image of a slot this transaction INSERTED from the page the transaction wrote, instead of
+   * keeping a copy of every inserted record until commit (#10661).
+   *
+   * @return the body, or {@code null} when the slot is free or does not hold a plain record that fits the page (a
+   * placeholder, a chunk, a corrupted entry), which the caller turns into a refusal to merge.
+   */
+  public byte[] readPlainRecordBody(final BasePage page, final int positionInPage) {
+    try {
+      final short recordCountInPage = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+      if (positionInPage >= recordCountInPage)
+        return null;
+      final int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
+      if (recordPositionInPage == 0)
+        return null;
+      // ALLOCATION-FREE: ONCE PER RECORD THE SLOT MERGE REPLAYS (#10656)
+      final long recordSize = page.readNumber(recordPositionInPage);
+      if (recordSize <= 0)
+        return null;
+      final long contentPos = recordPositionInPage + page.readNumberSize(recordPositionInPage);
+      if (contentPos + recordSize > page.getMaxContentSize())
+        return null;
+      // both bounded by the page size checked above
+      final byte[] body = new byte[(int) recordSize];
+      page.readByteArray((int) contentPos, body, 0, body.length);
+      return body;
+    } catch (final IOException e) {
+      // a page that cannot be read back cannot be replayed: the caller refuses the merge and the transaction retries
+      LogManager.instance()
+          .log(this, Level.FINE, "Cannot read back the record in slot %d of page %s for the slot merge", e, positionInPage,
+              page.getPageId());
+      return null;
+    }
+  }
+
+  /**
+   * The committed page a scan reads the slots without a record of {@code page} from, when {@code page} is the image this transaction took
+   * at its first write to it and another transaction committed to the page since (#15892): the image has no room for the records of that
+   * commit, which {@link #getRecordInternal} serves from the committed page one by one (#12644, {@link #isRecordHiddenByOwnPageImage}).
+   * {@code null} when the image hides nothing: not an image of the transaction's own, nobody committed to the page since, a page no commit
+   * has published yet, or a {@code REPEATABLE_READ} transaction, which asked for a snapshot. One look at the page cache per page of the
+   * transaction's own, none for any other page. The page answered is read at absolute positions only.
+   */
+  BasePage committedPageHiddenByImage(final BasePage page) throws IOException {
+    if (!(page instanceof MutablePage) || page.getPageId().getPageNumber() >= pageCount.get() || database.getTransaction()
+        .isRepeatableRead())
+      return null;
+    final BasePage committed = database.getPageManager().getSharedImmutablePage(page.getPageId(), pageSize);
+    return committed != null && committed.getVersion() > page.getVersion() ? committed : null;
+  }
+
+  /** The slots a scan of {@code page} goes through, the ones only {@code committedPage} has included, null when it hides none (#15892). */
+  int getSlotCountToScan(final BasePage page, final BasePage committedPage) {
+    final int slots = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+    return committedPage == null ? slots : Math.max(slots, committedPage.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET));
+  }
+
+  /** Whether the record table of {@code page} has no entry for {@code slot}: past its end, or a hole in it (#15892). */
+  public boolean isSlotUnused(final BasePage page, final int slot) {
+    return slot >= page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET)
+        || page.readUnsignedInt(PAGE_RECORD_TABLE_OFFSET + slot * INT_SERIALIZED_SIZE) == 0;
+  }
+
+  /**
+   * Where {@code committedPage}, a page {@link #committedPageHiddenByImage} answered, holds the record of a slot that is
+   * {@link #isSlotUnused unused} in the transaction's own image, 0 when there is none to read: the rules of
+   * {@link #isRecordHiddenByOwnPageImage}, for a scan that has both pages in hand. A record the transaction deleted itself is gone for it,
+   * and a continuation chunk or the content behind a placeholder pointer is not a record of its own.
+   */
+  int hiddenRecordPosition(final BasePage committedPage, final int slot) throws IOException {
+    if (isSlotUnused(committedPage, slot) || database.getTransaction()
+        .isDeletedInTransaction(fileId, recordPosition(committedPage.getPageId().getPageNumber(), maxRecordsInPage, slot)))
+      return 0;
+    final int recordPositionInPage = getRecordPositionInPage(committedPage, slot);
+    if (recordPositionInPage == 0)
+      return 0;
+    final long marker = committedPage.readNumber(recordPositionInPage);
+    return marker > 0 || marker == RECORD_PLACEHOLDER_POINTER || marker == FIRST_CHUNK ? recordPositionInPage : 0;
+  }
+
+  /** The number of slots in the record table of {@code page}, free ones included (#11590). */
+  public int getSlotCountInPage(final BasePage page) {
+    return page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+  }
+
+  /**
+   * Whether {@code positionInPage} of {@code page} holds no record: past the record table, a freed entry or a deleted record. A
+   * slot that cannot be read answers false. The commit compares a slot a transaction read from its own image of a page with the
+   * committed page through it (#11590).
+   */
+  public boolean isSlotFree(final BasePage page, final int positionInPage) {
+    try {
+      if (positionInPage >= page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
+        return true;
+      final int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
+      return recordPositionInPage == 0 || page.readNumber(recordPositionInPage) == 0;
+    } catch (final IOException e) {
+      return false;
+    }
   }
 
   /**
@@ -3020,7 +4934,6 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   public boolean rebaseRecordOnPage(final MutablePage page, final int positionInPage, final byte[] body, final byte[] baseBody,
                                     final byte kind) {
     try {
-      final int pageNumber = page.getPageId().getPageNumber();
       final short recordCountInPage = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
       final int existingPos = positionInPage < recordCountInPage ? getRecordPositionInPage(page, positionInPage) : 0;
 
@@ -3028,7 +4941,11 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         // INSERT: the slot must still be free on the committed page (else a concurrent commit used it).
         if (existingPos != 0)
           return false;
-        return writeRecordAtSlot(page, pageNumber, positionInPage, recordCountInPage, body);
+        // #11788: an insert this transaction then grew past its page is the insert of a chunk HEAD, whose chain it
+        // wrote on other pages. No other shape is ever inserted through the merge.
+        if (kind != TransactionContext.SLOT_KIND_RECORD && kind != TransactionContext.SLOT_KIND_FIRST_CHUNK)
+          return false;
+        return writeRecordAtSlot(page, positionInPage, recordCountInPage, body, kind == TransactionContext.SLOT_KIND_FIRST_CHUNK);
       }
 
       // UPDATE: the slot must still hold the record this transaction started from, byte-for-byte, so we never
@@ -3317,7 +5234,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         //
         // Kept rather than left to the compressPage the commit runs on this page a moment later (which measures the
         // same thing), because the walk is already done here and dropping the call would also drop the
-        // changesFromLastStats increment that schedules the next full statistics gather.
+        // changesFromLastStats increment it makes when the map is full (#9575), the one case a later gather has to
+        // find this page.
         //
         // #8401: measured with findContentInsertionOffset, NOT with the allocator's getFreeSpaceInPage. That one
         // answers a different question - "can a NEW record go here?" - and on a page whose slot table is full it gives
@@ -3337,38 +5255,74 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     }
   }
 
-  private boolean writeRecordAtSlot(final MutablePage page, final int pageNumber, final int positionInPage,
-                                    final short recordCountInPage, final byte[] body) throws IOException {
-    final int spaceNeeded = Binary.getNumberSpace(body.length) + body.length;
+  /**
+   * @param chunkHead whether {@code body} is the image of a chunk head (chunk size, next-chunk pointer, content), written
+   *                  behind the {@link #FIRST_CHUNK} marker, rather than the body of a plain record, written behind its size
+   */
+  private boolean writeRecordAtSlot(final MutablePage page, final int positionInPage, final short recordCountInPage,
+                                    final byte[] body, final boolean chunkHead) throws IOException {
+    final long marker = chunkHead ? FIRST_CHUNK : body.length;
+    final int spaceNeeded = Binary.getNumberSpace(marker) + body.length;
 
-    // Find where free content begins on the CURRENT committed page (reuses the tested free-space walker). Only the
-    // HARD verdicts are honoured here: an unusable slot table or a page with no room left leaves
-    // newRecordPositionInPage negative, while a plain createNewPage also fires on the SOFT
-    // SPARE_SPACE_FOR_GROWTH preference - which would refuse to replay a record the allocator had deliberately
-    // squeezed into the tail of an almost full page (#5279).
-    final PageAnalysis analysis = getAvailableSpaceInPage(pageNumber, spaceNeeded, false);
-    if (analysis.newRecordPositionInPage < 0//
-            || spaceNeeded > page.getMaxContentSize() - analysis.newRecordPositionInPage)
+    // Measured on the committed page itself. #9694: NOT with the allocator's getAvailableSpaceInPage, which gives up
+    // without measuring once the record count reaches maxRecordsInPage (the trap #8401 removed from the delete replay):
+    // when the transaction holding a page's last slot committed first, every other insert into a free slot of that page
+    // was refused. Nor with the SOFT SPARE_SPACE_FOR_GROWTH preference: the allocator may have squeezed this record
+    // into the tail of an almost full page (#5279), so only a page with no room left refuses the replay.
+    final int contentPos = findContentInsertionOffset(page, recordCountInPage);
+    if (spaceNeeded > page.getMaxContentSize() - contentPos)
       // The page filled up under concurrency: fall back to a full retry (which will pick a new page/slot).
       return false;
-
-    final int contentPos = analysis.newRecordPositionInPage;
 
     page.writeUnsignedInt(PAGE_RECORD_TABLE_OFFSET + positionInPage * INT_SERIALIZED_SIZE, contentPos);
     if (positionInPage + 1 > recordCountInPage)
       page.writeShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET, (short) (positionInPage + 1));
 
-    final int sizeLen = page.writeNumber(contentPos, body.length);
+    final int sizeLen = page.writeNumber(contentPos, marker);
     page.writeByteArray(contentPos + sizeLen, body, 0, body.length);
     updatePageStatistics(page, page.getMaxContentSize() - contentPos, -spaceNeeded);
     return true;
   }
 
   /**
+   * Reads the image (chunk size, next-chunk pointer, content: what follows the marker) of the chunk HEAD held by
+   * {@code positionInPage}. The disjoint-slot merge uses it to take the final image of a slot this transaction inserted and
+   * then grew past its page from the page the transaction wrote, as {@link #readPlainRecordBody} does for a plain record
+   * (issue #11788).
+   *
+   * @return the image, or {@code null} when the slot is free or does not hold the head chunk of a record of its own, which
+   * the caller turns into a refusal to merge.
+   */
+  public byte[] readHeadChunkImage(final BasePage page, final int positionInPage) {
+    try {
+      if (positionInPage >= page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
+        return null;
+      final int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
+      if (recordPositionInPage == 0 || page.readNumber(recordPositionInPage) != FIRST_CHUNK)
+        return null;
+      return readChunkImage(page, recordPositionInPage + page.readNumberSize(recordPositionInPage));
+    } catch (final IOException e) {
+      // a page that cannot be read back cannot be replayed: the caller refuses the merge and the transaction retries
+      LogManager.instance()
+          .log(this, Level.FINE, "Cannot read back the head chunk in slot %d of page %s for the slot merge", e, positionInPage,
+              page.getPageId());
+      return null;
+    }
+  }
+
+  /**
    * Creates multiple records from pre-serialized Binary buffers in a single operation.
-   * Always appends to new pages to avoid complexity with existing page layouts, deletions,
-   * and multi-page records. This avoids the per-record findAvailableSpace overhead and is
-   * designed for bulk import scenarios where sequential page writes are optimal.
+   * <p>
+   * #10746: a record goes where {@link #createRecord} would put it as long as that is a page that already exists - a free slot
+   * a delete left on an older page, the room left on the last one - and through the same code, so the slot reservation, the
+   * disjoint-slot merge and the free-space statistics see it like any other insert. From the first record that needs a new page
+   * on, the rest is appended sequentially to pages this call opens, without the per-record search: once the allocator found no
+   * room for one record it would find none for the next, so a bulk import into a bucket with no free space pays one search,
+   * not one per record. This used to start on a brand-new page whatever the bucket held, so under an insert/delete churn of
+   * small flushes the bucket grew by one page per flush while the room of the deleted records stayed empty.
+   * <p>
+   * A record larger than a page is written as a chunk chain by {@link #createRecordInternal(Binary, boolean)}: it cannot be
+   * appended in one piece (the writer failed with "Cannot write outside the page space").
    *
    * @param buffers    array of pre-serialized record content (NOT including the size prefix)
    * @param from       start index in buffers array (inclusive)
@@ -3376,56 +5330,70 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * @param ridsOut    output array for assigned RIDs (must have length >= to - from)
    */
   public void createRecordsBulk(final Binary[] buffers, final int from, final int to, final RID[] ridsOut) {
-      // Enforce the per-type CREATE_RECORD ACL once for the whole bulk (a no-op when no principal is bound,
-      // e.g. internal import or HA apply). The single-record createRecord() path checks this per record; the
-      // bulk edge path (GraphBatch flush) previously skipped it, so an authenticated user with no createRecord
-      // grant on this type could still write edges here once the request thread bound the principal
-      // (defense-in-depth for GHSA-c23x-pqcj-7hfm).
-      database.checkPermissionsOnFile(fileId, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+    // Enforce the per-type CREATE_RECORD ACL once for the whole bulk (a no-op when no principal is bound,
+    // e.g. internal import or HA apply). The single-record createRecord() path checks this per record; the
+    // bulk edge path (GraphBatch flush) previously skipped it, so an authenticated user with no createRecord
+    // grant on this type could still write edges here once the request thread bound the principal
+    // (defense-in-depth for GHSA-c23x-pqcj-7hfm).
+    database.checkPermissionsOnFile(fileId, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
 
-      // Always start from a fresh new page for bulk writes.
-      // Atomically reserve the next page number to prevent two concurrent transactions
-      // from allocating the same page number (which would cause silent data corruption).
-      MutablePage currentPage = database.getTransaction()
-          .addPage(new PageId(database, file.getFileId(), reservedPageCounter.getAndIncrement()), pageSize);
-      int recordPositionInPage = contentHeaderSize;
-      int availablePositionIndex = 0;
-      final int maxContent = currentPage.getMaxContentSize();
+    final TransactionContext tx = database.getTransaction();
+    // the most an empty page holds: a record that needs more is a chunk chain
+    final int maxRecordSpaceInPage = getPageSize() - BasePage.PAGE_HEADER_SIZE - contentHeaderSize;
+    // The page the sequential append writes to: null while the records still go where createRecord puts them
+    MutablePage currentPage = null;
+    int recordPositionInPage = 0;
+    int availablePositionIndex = 0;
+    // where the append started on currentPage: what it took from the page is reported to the statistics once, when it leaves it
+    int appendStartInPage = 0;
 
+    try {
       for (int i = from; i < to; i++) {
         final Binary buffer = buffers[i];
-
-        // Pad to minimum record size
-        while (buffer.size() < MINIMUM_RECORD_SIZE)
-          buffer.append((byte) 0);
+        padRecord(buffer, MINIMUM_PADDED_RECORD_SIZE);
 
         final int actualSize = buffer.size();
         final int spaceNeeded = Binary.getNumberSpace(actualSize) + actualSize;
 
-        // Check if current page has room
-        if (availablePositionIndex >= maxRecordsInPage
-            || recordPositionInPage + spaceNeeded > maxContent) {
-          // Finalize current page record count
-          currentPage.writeShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET, (short) availablePositionIndex);
+        if (currentPage != null && spaceNeeded > maxRecordSpaceInPage) {
+          // A record no page holds in one piece goes to the allocator, which reads the record count of the page being appended
+          // to (it is the last page of the file): the append writes it only when it leaves the page, so it leaves it first
+          leaveAppendedPage(currentPage, availablePositionIndex, appendStartInPage, recordPositionInPage);
+          currentPage = null;
+        }
 
-          // Create a new page
-          currentPage = database.getTransaction()
-              .addPage(new PageId(database, file.getFileId(), reservedPageCounter.getAndIncrement()), pageSize);
+        if (currentPage == null) {
+          final int pagesBefore = getTotalPages();
+          final RID rid = createRecordInternal(buffer, false);
+          ridsOut[i - from] = rid;
+
+          final int pageNumber = (int) (rid.getPosition() / maxRecordsInPage);
+          if (pageNumber >= pagesBefore && spaceNeeded <= maxRecordSpaceInPage && inFlightNewPages.get(pageNumber) == tx) {
+            // THE ALLOCATOR HAD TO OPEN A PAGE: THE REST IS APPENDED, STARTING ON THAT ONE, WHICH NO OTHER TRANSACTION CAN USE
+            currentPage = tx.getPageToModify(new PageId(database, file.getFileId(), pageNumber), pageSize, false);
+            availablePositionIndex = currentPage.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+            recordPositionInPage = findContentInsertionOffset(currentPage, availablePositionIndex);
+            appendStartInPage = recordPositionInPage;
+          }
+          continue;
+        }
+
+        // a record the allocator placed reached the point in createRecordInternal, one appended here reaches it now
+        FailPoints.hit(FailPoints.BUCKET_CREATE_RECORD);
+
+        if (availablePositionIndex >= maxRecordsInPage || recordPositionInPage + spaceNeeded > currentPage.getMaxContentSize()) {
+          leaveAppendedPage(currentPage, availablePositionIndex, appendStartInPage, recordPositionInPage);
+          currentPage = addNewPage();
           recordPositionInPage = contentHeaderSize;
+          appendStartInPage = recordPositionInPage;
           availablePositionIndex = 0;
         }
 
-        // Write the record offset in the record table
-        currentPage.writeUnsignedInt(
-            PAGE_RECORD_TABLE_OFFSET + availablePositionIndex * INT_SERIALIZED_SIZE,
-            recordPositionInPage);
-
-        // Write record size + content
+        // Write the record offset in the record table, then the record size and content
+        currentPage.writeUnsignedInt(PAGE_RECORD_TABLE_OFFSET + availablePositionIndex * INT_SERIALIZED_SIZE, recordPositionInPage);
         final int sizeBytes = currentPage.writeNumber(recordPositionInPage, actualSize);
-        currentPage.writeByteArray(recordPositionInPage + sizeBytes,
-            buffer.getContent(), buffer.getContentBeginOffset(), actualSize);
+        currentPage.writeByteArray(recordPositionInPage + sizeBytes, buffer.getContent(), buffer.getContentBeginOffset(), actualSize);
 
-        // Assign RID
         ridsOut[i - from] = new RID(file.getFileId(),
             ((long) currentPage.getPageId().getPageNumber()) * maxRecordsInPage + availablePositionIndex);
 
@@ -3433,14 +5401,31 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         availablePositionIndex++;
       }
 
-    // Finalize last page record count
-    if (availablePositionIndex > 0)
-      currentPage.writeShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET, (short) availablePositionIndex);
+      if (currentPage != null)
+        leaveAppendedPage(currentPage, availablePositionIndex, appendStartInPage, recordPositionInPage);
+
+    } catch (final IOException e) {
+      throw new DatabaseOperationException("Cannot add new records to the bucket '" + componentName + "'", e);
+    }
+  }
+
+  /**
+   * Closes the sequential append of {@link #createRecordsBulk} on a page: writes its record count, and tells the free-space
+   * statistics what the append took from it, as one write that takes space (so it arms no gather, #9575). The room left on the
+   * page is then listed like the room any other insert leaves (#10746): the next flush fills it before it opens a page.
+   */
+  private void leaveAppendedPage(final MutablePage page, final int recordCount, final int appendStart, final int appendEnd) {
+    page.writeShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET, (short) recordCount);
+    if (appendEnd > appendStart)
+      updatePageStatistics(page, page.getMaxContentSize() - appendStart, appendStart - appendEnd);
   }
 
   private boolean updateRecordInternal(final Record record, final RID rid, final boolean updatePlaceholderContent,
                                        final boolean discardRecordAfter) {
-    if (rid.getPosition() < 0)
+    // the content behind a placeholder pointer is rewritten by the update that already reached the point
+    if (!updatePlaceholderContent)
+      FailPoints.hit(FailPoints.BUCKET_UPDATE_RECORD);
+    if (namesNoSlot(rid.getPosition()))
       throw new IllegalArgumentException("Cannot update a record with invalid RID");
 
     final Binary buffer = database.getSerializer().serialize(database, record);
@@ -3451,8 +5436,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     // record it creates behind a new pointer. It matters on every write that gives such a slot its size back - the
     // in-place overwrite far below, and since #6286 the collapse of a content chain into this very shape.
     if (updatePlaceholderContent)
-      while (buffer.size() <= MINIMUM_RECORD_SIZE)
-        buffer.append((byte) 0);
+      padRecord(buffer, MINIMUM_RECORD_SIZE + 1);
 
     final int pageId = (int) (rid.getPosition() / maxRecordsInPage);
     final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
@@ -3470,7 +5454,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       if (positionInPage >= recordCountInPage)
         throw new RecordNotFoundException("Record " + rid + " not found", rid);
 
-      final int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
+      int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
       if (recordPositionInPage == 0)
         // DELETED RECORD (>= 24.1.1, IT WAS CLEANED CORRUPTED RECORD BEFORE)
         throw new RecordNotFoundException("Record " + rid + " not found", rid);
@@ -3495,7 +5479,13 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       // cannot replay it and deliberately poisoned its page. The slot merge owns it instead: the whole chunk
       // content is ours, so re-applying the final image at the same free slot reproduces it exactly.
       final boolean slotInsertedHere = slotMergeOn && slotTx.isSlotTrackedAsInsert(fileId, pageId, positionInPage);
-      final boolean slotCandidate = slotMergeOn && (isSlotMergeCandidate(record) || slotInsertedHere);
+      // #9208: an edge-list segment rewritten on a page this transaction already EXCLUDED from the edge-append merge (an
+      // edge removal, a relink) is no append any more, so that merge will never replay it. It is an in-place rewrite
+      // of one slot like any other record's, whose replay is guarded by the pre-image comparison of that very slot:
+      // a concurrent commit that changed the same segment is a true conflict, one that changed another slot is not.
+      final boolean edgeSegmentRewrite = slotMergeOn && record.getRecordType() == EdgeSegment.RECORD_TYPE//
+              && slotTx.isEdgeAppendPagePoisoned(fileId, pageId);
+      final boolean slotCandidate = slotMergeOn && (isSlotMergeCandidate(record) || slotInsertedHere || edgeSegmentRewrite);
       // A NON-candidate update (an edge-list segment, owned by the edge-append merge) still modifies this page:
       // it must POISON the slot map, not stay invisible to it. Since super-node striping (#5156) a segments page
       // can also host a StripeDirectory - a slot-merge candidate - and a page carrying a tracked directory write
@@ -3507,8 +5497,11 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       // #5596: an in-chunk edge append is invisible to the slot map on purpose - the commutative edge-append merge
       // owns it - so the in-place rewrite of the segment below is declared covered by THAT merge instead. Only when
       // the append was really registered (TransactionContext.trackEdgeAppend) and the page is not already
-      // excluded: a segment write nobody tracked (an edge removal, addAll, a bulk load) stays undeclared and can
-      // therefore never be rebased away, whether or not its writer remembered to poison the page.
+      // excluded: a write to a segment nobody appended to (addAll, a bulk load) stays undeclared and can therefore
+      // never be rebased away. A segment that DID receive tracked appends is declared as a whole, whatever else this
+      // transaction changed in it: an append-plus-removal buffer looks exactly like an append-only one, so a removal
+      // from such a segment is safe only because its writer excluded the page (EdgeLinkedList.updateRewrittenSegment,
+      // #10375).
       final boolean edgeAppendReplayable = !slotCandidate && slotTx != null && slotTx.isEdgeAppendMergeEnabled()//
               && slotTx.isEdgeAppendTracked(rid) && !slotTx.isEdgeAppendPagePoisoned(fileId, pageId);
 
@@ -3611,6 +5604,11 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         // by the tracking further down, and poisoning it up front would have cost it that for nothing (PR review).
         final boolean legacyAmbiguousContentHead = updatePlaceholderContent && !placeholderContentHead;
 
+        if (!updatePlaceholderContent)
+          // #10859: a record collapsing back into its slot is written as a record created now is. The region is at
+          // least a chunk header plus a byte, so the padding always fits it.
+          padRecord(buffer, MINIMUM_PADDED_RECORD_SIZE);
+
         if (collapseChunkChainToRecord(rid, buffer, page, pageId, positionInPage, recordPositionInPage, chunkHeaderPos,
                 chunkRegionEnd, legacyAmbiguousContentHead ? null : chunkBaseImage, updatePlaceholderContent, slotTx)) {
           // The slot changed and no tracked image accounts for it: a page rebased from some OTHER slot's write would
@@ -3659,10 +5657,35 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         recordSize[0] *= -1L;
       }
 
+      if (!isPlaceHolder)
+        // #10859: a record of its own keeps the slot it has, up to a pointer's footprint, however short its new content:
+        // padded to that, an in-place overwrite never turns a slot that could host a pointer into one that cannot, and
+        // a slot that already holds less (written before #10859) is never asked to grow for padding's sake alone.
+        padRecord(buffer, (int) Math.min(MINIMUM_PADDED_RECORD_SIZE, recordSize[0]));
+
       final int bufferSize = buffer.size();
       if (bufferSize > recordSize[0]) {
         // UPDATED RECORD IS LARGER THAN THE PREVIOUS VERSION: MAKE ROOM IN THE PAGE IF POSSIBLE
-        final int lastRecordPositionInPage = getLastRecordPositionInPage(page, recordCountInPage);
+        int lastRecordPositionInPage = getLastRecordPositionInPage(page, recordCountInPage);
+
+        // #10700: the room a growth (and every rung of the spill below) is judged against is the page's free TAIL. The
+        // bytes a shrink or a delete of this same transaction gave back are not in it: they are holes, packed only by
+        // the compression the commit runs on the page afterwards. A page whose tail is gone (a spill sealed it) then
+        // refused a 9-byte pointer while holding tens of KB of dead bytes, and every retry rebuilt the same page. So a
+        // growth the tail cannot host packs the holes first. Only a page some write left unpacked can have any, which
+        // keeps the walk off every other growth.
+        if (!page.hasOnlyPackedWrites() && !growthFitsFreeTail(page, lastRecordPositionInPage, recordPositionInPage,
+                recordSize, isPlaceHolder, buffer.size()) && packPageHoles(page, recordCountInPage)) {
+          // Every offset past the first hole moved, and no tracked image of this page describes the move: the merges
+          // re-derive a page from its committed image plus what was tracked, which would bring the holes back under
+          // the growth that relied on them being gone.
+          if (slotMergeOn)
+            slotTx.poisonSlotRebasePage(fileId, pageId);
+          if (slotTx != null)
+            slotTx.poisonEdgeAppendPage(fileId, pageId);
+          recordPositionInPage = getRecordPositionInPage(page, positionInPage);
+          lastRecordPositionInPage = getLastRecordPositionInPage(page, recordCountInPage);
+        }
 
         // DISJOINT-SLOT MERGE (#5279): growing a record INSIDE its own page changes only this record's content - the
         // records that follow merely move, and their new offsets are recomputed from the page itself - so the write
@@ -3691,10 +5714,19 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         final int growCoverage = page.beginCoveredWrite(growRebasable ?
                 MutablePage.COVERAGE_SLOT_MERGE :
                 (edgeAppendReplayable ? MutablePage.COVERAGE_EDGE_APPEND_MERGE : 0));
+        // #11788: a record this transaction inserted into a page it shares grows there only inside what the page still has
+        // once the room promised to the other in-flight inserters is counted. The image the growth is measured against is
+        // this transaction's own, which shows none of their records: grown by that measure, the replay found the committed
+        // page full and the commit was refused, by transactions that had written no record of this one. A growth the page
+        // cannot promise spills instead, and the head chunk it leaves keeps the footprint the insert reserved.
+        final boolean growthPromised = !growRebasable || !slotInsertedHere//
+                || !growthFitsFreeTail(page, lastRecordPositionInPage, recordPositionInPage, recordSize, isPlaceHolder, bufferSize)//
+                || reserveGrowthOfInsert(slotTx, page, getPageOccupiedInBytes(page, lastRecordPositionInPage, recordPositionInPage,
+                recordSize), growthAdditionalSpace(recordSize, isPlaceHolder, bufferSize));
         final boolean grown;
         try {
-          grown = growRecordInPage(page, recordCountInPage, recordPositionInPage, lastRecordPositionInPage, recordSize,
-                  isPlaceHolder, buffer.getContent(), buffer.getContentBeginOffset(), bufferSize);
+          grown = growthPromised && growRecordInPage(page, recordCountInPage, recordPositionInPage, lastRecordPositionInPage,
+                  recordSize, isPlaceHolder, buffer.getContent(), buffer.getContentBeginOffset(), bufferSize);
         } finally {
           page.endCoveredWrite(growCoverage);
         }
@@ -3702,22 +5734,24 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         if (grown) {
           if (slotCandidate) {
             if (growRebasable) {
-              final byte[] finalBody = Arrays.copyOfRange(buffer.getContent(), buffer.getContentBeginOffset(),
-                      buffer.getContentBeginOffset() + bufferSize);
               if (growBaseBody != null)
-                slotTx.trackRebasableUpdate(fileId, pageId, positionInPage, growBaseBody, finalBody,
+                slotTx.trackRebasableUpdate(fileId, pageId, positionInPage, growBaseBody,
+                        Arrays.copyOfRange(buffer.getContent(), buffer.getContentBeginOffset(),
+                                buffer.getContentBeginOffset() + bufferSize),
                         isPlaceHolder ? TransactionContext.SLOT_KIND_PLACEHOLDER_CONTENT : TransactionContext.SLOT_KIND_RECORD);
               else
                 // The slot holds a record CREATED by this transaction: there is no committed pre-image to diff
-                // against, so it stays an insert whose final image the merge re-writes at the same free slot.
-                slotTx.trackRebasableInsert(fileId, pageId, positionInPage, finalBody);
+                // against, so it stays an insert whose final image the merge reads back from this page and re-writes
+                // at the same free slot (#10661: no copy is kept).
+                slotTx.trackRebasableInsert(fileId, pageId, positionInPage);
             } else
               slotTx.poisonSlotRebasePage(fileId, pageId);
           }
 
-          LogManager.instance()
-                  .log(this, Level.FINE, "Updated record %s by allocating new space on the same page (%s threadId=%d)", null, rid, page,
-                          Thread.currentThread().threadId());
+          if (LogManager.instance().isLoggable(this, Level.FINE))
+            LogManager.instance()
+                    .log(this, Level.FINE, "Updated record %s by allocating new space on the same page (%s threadId=%d)", null, rid, page,
+                            Thread.currentThread().threadId());
 
         } else {
           // THE RECORD MUST SPILL OUT OF THE PAGE.
@@ -3732,10 +5766,32 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                   recordSize);
           final int slotFootprint = (int) (recordSize[0] + recordSize[1]);
           final int freeTailInPage = page.getMaxContentSize() - pageOccupiedInBytes;
+          // #11788: a record this transaction INSERTED into a page it shares and then grew past it, the shape of "insert
+          // the row, then set its large property" in one transaction. It has no committed pre-image, so it stays an
+          // insert, one whose final image is a chunk head: the replay writes that head into the same free slot of the
+          // newer committed page, at the end of its content, as it does for a plain record.
+          // A slot smaller than a chunk header takes the bytes it misses, from the tail or through the shift: more of the page
+          // than the insert claimed, so they are promised like a growth in place, or the spill is not replayable and the
+          // page is poisoned as it was before.
+          final boolean insertSpill = growRebasable && slotInsertedHere && (slotFootprint >= MINIMUM_SPACE_FOR_FIRST_CHUNK
+                  || reserveGrowthOfInsert(slotTx, page, pageOccupiedInBytes, MINIMUM_SPACE_FOR_FIRST_CHUNK - slotFootprint));
           int availableSpaceInCurrentPage = slotFootprint;
-          if (lastRecordPositionInPage == recordPositionInPage)
-            // SINCE IT'S THE LAST RECORD IN THE PAGE, GET ALSO THE REST OF THE SPACE AVAILABLE IN THE PAGE
-            availableSpaceInCurrentPage += freeTailInPage;
+          // what the head chunk is given that the free-space statistics already count as the slot's
+          int headChunkBytesOwned = slotFootprint;
+          if (lastRecordPositionInPage == recordPositionInPage) {
+            if (!insertSpill)
+              // SINCE IT'S THE LAST RECORD IN THE PAGE, GET ALSO THE REST OF THE SPACE AVAILABLE IN THE PAGE
+              availableSpaceInCurrentPage += freeTailInPage;
+            else if (slotFootprint < MINIMUM_SPACE_FOR_FIRST_CHUNK && MINIMUM_SPACE_FOR_FIRST_CHUNK - slotFootprint < freeTailInPage) {
+              // The head keeps the footprint the insert had, so the replay needs on the committed page exactly the room the
+              // insert would have needed there, whatever concurrent commits appended meanwhile: a head that took this
+              // page's tail would fit no page another transaction had written to, and the tail stays for other inserts.
+              // Only a slot too small for a chunk header takes the bytes it misses.
+              updatePageStatistics(page, freeTailInPage, slotFootprint - MINIMUM_SPACE_FOR_FIRST_CHUNK);
+              availableSpaceInCurrentPage = MINIMUM_SPACE_FOR_FIRST_CHUNK;
+              headChunkBytesOwned = MINIMUM_SPACE_FOR_FIRST_CHUNK;
+            }
+          }
 
           // #6149: the slot is too small to host a chunk header, which is the ONLY thing that still makes a record
           // spill into a placeholder - the pre-chunk mechanism, the one shape the disjoint-slot merge cannot replay
@@ -3751,19 +5807,79 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
           // TODO: LOOK FOR 1/2 OF THE RECORD SIZE
           if (availableSpaceInCurrentPage < MINIMUM_SPACE_FOR_FIRST_CHUNK) {
+            // #10617: the pointer is a marker plus an 8-byte position, more than the smallest slot holds (a record is
+            // padded to MINIMUM_RECORD_SIZE only). Writing it into a smaller slot overwrote the start of the next
+            // record, or ran past the content area when the slot was the page's last. Ask the page for the missing
+            // bytes through the same in-page shift the chunk head uses.
+            int pointerPositionInPage = recordPositionInPage;
+            int pointerRoom = availableSpaceInCurrentPage;
+            int pointerPageOccupiedInBytes = pageOccupiedInBytes;
+            int pointerFreeTailInPage = freeTailInPage;
+            int pointerEnlargement = slotEnlargementForChunkHead(PLACEHOLDER_POINTER_FOOTPRINT, pointerRoom,
+                    pointerFreeTailInPage, lastRecordPositionInPage == recordPositionInPage);
+
+            if (pointerEnlargement < 0) {
+              // #10637: the page cannot spare the missing bytes as it stands, and it will not on a retry either - the
+              // shape is a 6-8 byte slot on a page whose free tail is gone (typically taken by the head chunk of a
+              // record that spilled). Have ANOTHER record of the page give them: a plain record big enough is moved
+              // behind a placeholder pointer of its own, which releases its footprint minus the pointer's into the
+              // free tail. One byte more than missing, so the arithmetic below holds whether this slot is the last
+              // record of the page (the tail is part of its room) or not (the shift must leave a byte spare).
+              // #10669: a page with no such plain record - its tail taken by the head chunk of a record that spilled -
+              // has a CHUNK give them instead: its trailing content moves into a new continuation chunk.
+              final int bytesNeeded = PLACEHOLDER_POINTER_FOOTPRINT - pointerRoom + 1;
+              // #10859: and a page with neither has a placeholder's CONTENT record give them, or several records a part each.
+              if (releaseBytesFromOtherRecords(page, recordCountInPage, positionInPage, bytesNeeded, recordSize)) {
+                if (slotCandidate)
+                  slotTx.poisonSlotRebasePage(fileId, pageId);
+
+                // The records after the donor moved left, possibly this one too: re-derive the page from itself.
+                pointerPositionInPage = getRecordPositionInPage(page, positionInPage);
+                final int newLastRecordPositionInPage = getLastRecordPositionInPage(page, recordCountInPage);
+                pointerPageOccupiedInBytes = getPageOccupiedInBytes(page, newLastRecordPositionInPage, pointerPositionInPage,
+                        recordSize);
+                pointerFreeTailInPage = page.getMaxContentSize() - pointerPageOccupiedInBytes;
+                final boolean isLast = newLastRecordPositionInPage == pointerPositionInPage;
+                pointerRoom = slotFootprint + (isLast ? pointerFreeTailInPage : 0);
+                pointerEnlargement = slotEnlargementForChunkHead(PLACEHOLDER_POINTER_FOOTPRINT, pointerRoom,
+                        pointerFreeTailInPage, isLast);
+              }
+            }
+
+            // When no record of the page can give the bytes either, nothing at all is written.
+            if (pointerEnlargement < 0)
+              throw new DatabaseOperationException(
+                      "Cannot update record " + rid + ": it no longer fits page " + pageId + " of bucket '" + componentName
+                              + "', and its slot of " + pointerRoom + " bytes cannot host a placeholder pointer ("
+                              + PLACEHOLDER_POINTER_FOOTPRINT + " bytes) with only " + pointerFreeTailInPage
+                              + " bytes left free in the page and no other record of the page able to release them");
+
             // The slot becomes a placeholder POINTER to a record created on another page: two pages change together
             // and the slot stops holding record content at all, so no merge can replay it from this page alone.
             if (slotCandidate)
               slotTx.poisonSlotRebasePage(fileId, pageId);
 
-            final int bytesWritten = page.writeNumber(recordPositionInPage, RECORD_PLACEHOLDER_POINTER);
+            if (pointerEnlargement > 0) {
+              // Declared under no coverage span: the poison above already keeps every merge off this page, shift
+              // included, so unlike the chunk-head enlargement below there is no replay to reproduce it.
+              shiftFollowingRecordsRight(page, recordCountInPage, pointerPositionInPage + slotFootprint,
+                      pointerPageOccupiedInBytes, pointerEnlargement);
+              updatePageStatistics(page, pointerFreeTailInPage, -pointerEnlargement);
+            } else if (pointerRoom > slotFootprint && slotFootprint != PLACEHOLDER_POINTER_FOOTPRINT)
+              // The LAST record of the page: the pointer ends where the page's content now ends, so the free tail moves
+              // by the difference between the pointer and the slot it replaces - into the tail for a slot smaller than
+              // a pointer, back out of it for a bigger one. Reported, so the free-space claim keeps describing the page.
+              updatePageStatistics(page, pointerFreeTailInPage, slotFootprint - PLACEHOLDER_POINTER_FOOTPRINT);
+
+            final int bytesWritten = page.writeNumber(pointerPositionInPage, RECORD_PLACEHOLDER_POINTER);
 
             final RID realRID = createRecordInternal(record, true, false);
-            page.writeLong(recordPositionInPage + bytesWritten, realRID.getPosition());
+            page.writeLong(pointerPositionInPage + bytesWritten, realRID.getPosition());
 
-            LogManager.instance()
-                    .log(this, Level.FINE, "Updated record %s by allocating new space with a placeholder (%s threadId=%d)", null, rid,
-                            page, Thread.currentThread().threadId());
+            if (LogManager.instance().isLoggable(this, Level.FINE))
+              LogManager.instance()
+                      .log(this, Level.FINE, "Updated record %s by allocating new space with a placeholder (%s threadId=%d)", null, rid,
+                              page, Thread.currentThread().threadId());
           } else {
             // SPLIT THE RECORD IN CHUNKS AS LINKED LIST AND STORE THE FIRST PART ON CURRENT PAGE ISSUE https://github.com/ArcadeData/arcadedb/issues/332
             //
@@ -3774,7 +5890,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
             // chunks land on other pages, which writeMultiPageRecord poisons. Leaving this shape out was not a
             // one-off cost: a transaction whose spill loses the race retries and spills again, so on a contended page
             // the records that have to spill can starve instead of converging.
-            final boolean spillRebasable = growBaseBody != null && !slotTx.isSlotRebasePagePoisoned(fileId, pageId);
+            final boolean spillRebasable = (growBaseBody != null || insertSpill) && !slotTx.isSlotRebasePagePoisoned(fileId, pageId);
 
             if (slotEnlargement > 0) {
               // #6149: make the slot reach the chunk-header minimum. Declared under the same coverage as the head
@@ -3802,7 +5918,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
             // above returns first and has the caller delete and recreate it, which is where its chain is written.
             writeMultiPageRecord(rid, buffer, page, recordPositionInPage, availableSpaceInCurrentPage,
                     spillRebasable ? MutablePage.COVERAGE_SLOT_MERGE : 0,
-                    slotFootprint + Math.max(slotEnlargement, 0), false);
+                    headChunkBytesOwned + Math.max(slotEnlargement, 0), false);
 
             if (!spillRebasable) {
               if (slotMergeOn)
@@ -3810,19 +5926,29 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
             } else if (!slotTx.isSlotRebasePagePoisoned(fileId, pageId)) {
               // writeMultiPageRecord may have poisoned this very page meanwhile (a continuation chunk landed on it).
               final long[] chunkMarker = page.readNumberAndSize(recordPositionInPage);
-              final byte[] spillImage = chunkMarker[0] == FIRST_CHUNK ?
-                      readChunkImage(page, (int) (recordPositionInPage + chunkMarker[1])) :
-                      null;
-              if (spillImage != null)
-                slotTx.trackRebasableUpdate(fileId, pageId, positionInPage, growBaseBody, spillImage,
-                        TransactionContext.SLOT_KIND_RECORD_SPILLED_TO_CHUNK);
-              else
-                slotTx.poisonSlotRebasePage(fileId, pageId);
+              if (insertSpill) {
+                // #11788: still an insert, and as for every insert no image is kept: the replay reads the head back from
+                // this page (#10661)
+                if (chunkMarker[0] == FIRST_CHUNK)
+                  slotTx.trackRebasableInsertSpilledToChunk(fileId, pageId, positionInPage);
+                else
+                  slotTx.poisonSlotRebasePage(fileId, pageId);
+              } else {
+                final byte[] spillImage = chunkMarker[0] == FIRST_CHUNK ?
+                        readChunkImage(page, (int) (recordPositionInPage + chunkMarker[1])) :
+                        null;
+                if (spillImage != null)
+                  slotTx.trackRebasableUpdate(fileId, pageId, positionInPage, growBaseBody, spillImage,
+                          TransactionContext.SLOT_KIND_RECORD_SPILLED_TO_CHUNK);
+                else
+                  slotTx.poisonSlotRebasePage(fileId, pageId);
+              }
             }
 
-            LogManager.instance().log(this, Level.FINE,
-                    "Updated record %s by splitting it in multiple chunks to be saved in multiple pages (%s threadId=%d)", null, rid,
-                    page, Thread.currentThread().threadId());
+            if (LogManager.instance().isLoggable(this, Level.FINE))
+              LogManager.instance().log(this, Level.FINE,
+                      "Updated record %s by splitting it in multiple chunks to be saved in multiple pages (%s threadId=%d)", null, rid,
+                      page, Thread.currentThread().threadId());
           }
         }
       } else {
@@ -3837,18 +5963,22 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         // replay writes the negative size marker back.
         final boolean slotTracked = slotCandidate && !(isPlaceHolder && slotInsertedHere)//
                 && !slotTx.isSlotRebasePagePoisoned(fileId, pageId);
+        // The bytes the slot held, when the pre-image below copied them: what a same-size overwrite is diffed against
+        byte[] storedBody = null;
         if (slotCandidate) {
           // Skip the pre-image + final-image copies on a page that is already poisoned (they would be discarded).
           if (slotTracked) {
-            final byte[] finalBody = Arrays.copyOfRange(buffer.getContent(), buffer.getContentBeginOffset(),
-                    buffer.getContentBeginOffset() + bufferSize);
             if (slotInsertedHere)
               // The slot holds a record CREATED by this transaction: it stays an insert (there is no committed
-              // pre-image to diff against), so only refresh its final image - and skip copying one altogether.
-              slotTx.trackRebasableInsert(fileId, pageId, positionInPage, finalBody);
+              // pre-image to diff against), and its final image is the one this write leaves on the page, read back
+              // by the merge only if the page conflicts (#10661) - so no image is copied at all.
+              slotTx.trackRebasableInsert(fileId, pageId, positionInPage);
             else {
+              final byte[] finalBody = Arrays.copyOfRange(buffer.getContent(), buffer.getContentBeginOffset(),
+                      buffer.getContentBeginOffset() + bufferSize);
               final byte[] baseBody = new byte[(int) recordSize[0]];
               page.readByteArray((int) (recordPositionInPage + recordSize[1]), baseBody, 0, baseBody.length);
+              storedBody = baseBody;
               slotTx.trackRebasableUpdate(fileId, pageId, positionInPage, baseBody, finalBody,
                       isPlaceHolder ? TransactionContext.SLOT_KIND_PLACEHOLDER_CONTENT : TransactionContext.SLOT_KIND_RECORD);
             }
@@ -3862,11 +5992,43 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                 MutablePage.COVERAGE_SLOT_MERGE :
                 (edgeAppendReplayable ? MutablePage.COVERAGE_EDGE_APPEND_MERGE : 0));
         final long footprintBefore = recordSize[0] + recordSize[1];
+        // #9483: an overwrite of the same footprint moves nothing and frees nothing, so it cannot leave a hole. A
+        // shorter one does, and stays undeclared. footprintBefore is what the read side calls a footprint (content plus
+        // size marker, see recordFootprint), which is what the comparison below must keep meaning. The declaration spans
+        // exactly the two writes below - the size marker and the content - and nothing that could move bytes may ever
+        // be added between begin and end.
+        final long sizeMarker = isPlaceHolder ? -1L * bufferSize : bufferSize;
+        final boolean packedOverwrite = bufferSize + Binary.getNumberSpace(sizeMarker) == footprintBefore;
+        final boolean previousPackedWrite = packedOverwrite && page.beginPackedWrite();
         try {
-          recordSize[1] = page.writeNumber(recordPositionInPage, isPlaceHolder ? -1L * bufferSize : bufferSize);
+          // An overwrite of the same footprint that the pre-image above can be compared with writes only the bytes that differ: the
+          // first edge of a vertex changes the 12 bytes of one head pointer of a 4.5 KB record, and the page, the write-ahead log and
+          // the replicas had all been handed the whole record. The size marker is the same value (equal footprints mean equal sizes),
+          // so it is not written either. The page ends up byte for byte what the whole write left, and a record that differs nowhere
+          // is written whole as before.
+          int writeFrom = 0;
+          int writeTo = bufferSize;
+          final byte[] bodyBytes = buffer.getContent();
+          final int bodyBegin = buffer.getContentBeginOffset();
+          if (packedOverwrite && storedBody != null && storedBody.length == bufferSize) {
+            final int first = Arrays.mismatch(storedBody, 0, bufferSize, bodyBytes, bodyBegin, bodyBegin + bufferSize);
+            if (first >= 0) {
+              int last = bufferSize - 1;
+              while (storedBody[last] == bodyBytes[bodyBegin + last])
+                --last;
+              writeFrom = first;
+              writeTo = last + 1;
+            }
+          }
+          if (writeFrom > 0 || writeTo < bufferSize)
+            recordSize[1] = Binary.getNumberSpace(sizeMarker);
+          else
+            recordSize[1] = page.writeNumber(recordPositionInPage, sizeMarker);
           final int recordContentPositionInPage = (int) (recordPositionInPage + recordSize[1]);
-          page.writeByteArray(recordContentPositionInPage, buffer.getContent(), buffer.getContentBeginOffset(), bufferSize);
+          page.writeByteArray(recordContentPositionInPage + writeFrom, bodyBytes, bodyBegin + writeFrom, writeTo - writeFrom);
         } finally {
+          if (packedOverwrite)
+            page.endPackedWrite(previousPackedWrite);
           page.endCoveredWrite(previousCoverage);
         }
 
@@ -3879,9 +6041,10 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         if (bufferSize + recordSize[1] < footprintBefore)
           freedWithoutClaiming(page);
 
-        LogManager.instance()
-                .log(this, Level.FINE, "Updated record %s with the same size or less as before (%s threadId=%d)", null, rid, page,
-                        Thread.currentThread().threadId());
+        if (LogManager.instance().isLoggable(this, Level.FINE))
+          LogManager.instance()
+                  .log(this, Level.FINE, "Updated record %s with the same size or less as before (%s threadId=%d)", null, rid, page,
+                          Thread.currentThread().threadId());
       }
 
       if (!discardRecordAfter)
@@ -3935,7 +6098,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       BasePage chunkPage = firstPage;
       int chunkPositionInPage = firstRecordPositionInPage;
       long[] chunkHeader = firstPage.readNumberAndSize(firstRecordPositionInPage); // [FIRST_CHUNK, headerBytes]
-      final int totalPages = getTotalPages();
+      final int totalPages = getReadablePageCount();
 
       // Exact loop detection: a chain can legitimately hold more chunks than the bucket has pages (chunk slots can
       // share pages after chain reuse/fragmentation), so any count-based heuristic risks a false positive - fatal
@@ -3958,7 +6121,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           // for this scope to be stated rather than left implicit): the size field sits BESIDE the continuation
           // pointer, not in front of it, so a chain whose only fault is a declared size still walks perfectly - the
           // delete finds every chunk, frees every slot and simply succeeds. There is nothing there to name and
-          // nothing to retry, which is what Issue6282BrokenChainDeleteAndProbeTest pins from the other side.
+          // nothing to retry, which is what BucketChunkChainTest.BrokenChainDeleteAndProbe pins from the other side.
           //
           // The one shape where the two walks disagree is a bad size AND a bad pointer: this walk stops at the size,
           // the delete stops at the pointer, the hops do not match and the confirmation declines. That fails SAFE -
@@ -3966,17 +6129,17 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           // which does read sizes. Aligning the two indices would buy that shape a permanent verdict at the cost of
           // more index bookkeeping in the code that has already been the source of most of this issue's mistakes.
           walk.brokenAtChunk = chunkId;
-          walk.brokenAtPointer = 0;
+          walk.brokenAtPointer = NO_NEXT_CHUNK;
           return "invalid chunk size at chunk " + chunkId;
         }
 
-        final long nextChunkPointer = chunkPage.readLong(chunkHeaderPosition + INT_SERIALIZED_SIZE);
-        if (nextChunkPointer == 0) {
+        final long nextChunkPointer = decodeNextChunkLink(chunkPage.readLong(chunkHeaderPosition + INT_SERIALIZED_SIZE));
+        if (nextChunkPointer == NO_NEXT_CHUNK) {
           // REACHED THE LAST CHUNK CLEANLY. The break location is cleared rather than left pointing at the last
           // SUCCESSFUL hop: both current consumers read it only after a reason came back, but a documented invariant
           // that the code does not keep is a trap for the next one (PR review).
           walk.brokenAtChunk = -1;
-          walk.brokenAtPointer = 0;
+          walk.brokenAtPointer = NO_NEXT_CHUNK;
           return null;
         }
 
@@ -4099,6 +6262,14 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
   private void deleteRecordInternal(final RID rid, final boolean deletePlaceholderContent, final boolean deleteChunks,
       final boolean force) {
+    // once per record deleted: not again for the placeholder content or the chunks the delete frees, nor for a corrupted slot
+    // CHECK DATABASE FIX clears (it passes both flags)
+    if (!deletePlaceholderContent && !deleteChunks)
+      FailPoints.hit(FailPoints.BUCKET_DELETE_RECORD);
+    // A negative position names no record: its slot index falls in the page header, and zeroing it wiped the record count of
+    // the page, so every record of the page was gone while the delete reported success
+    if (namesNoSlot(rid.getPosition()))
+      throw new RecordNotFoundException("Record " + rid + " not found", rid);
     final int pageId = (int) (rid.getPosition() / maxRecordsInPage);
     final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
 
@@ -4144,26 +6315,28 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
       // AVOID DELETION OF CONTENT IN CORRUPTED RECORD
       if (recordPositionInPage < page.getContentSize()) {
-        long[] recordSize = page.readNumberAndSize(recordPositionInPage);
-        if (recordSize[0] == 0)
+        // ALLOCATION-FREE: ONCE PER DELETED RECORD AND PER CHUNK OF ITS CHAIN (#10656)
+        long recordSize = page.readNumber(recordPositionInPage);
+        int recordHeaderSize = page.readNumberSize(recordPositionInPage);
+        if (recordSize == 0)
           // ALREADY DELETED
           throw new RecordNotFoundException("Record " + rid + " not found", rid);
 
-        if (recordSize[0] == RECORD_PLACEHOLDER_POINTER) {
+        if (recordSize == RECORD_PLACEHOLDER_POINTER) {
           // The slot holds an 8-byte pointer, and the content record it points to lives on ANOTHER page: not a
           // single-slot change, so the page can never be slot-rebased from this transaction's writes alone.
           if (slotMergeOn)
             slotTx.poisonSlotRebasePage(fileId, pageId);
 
           // FOUND PLACEHOLDER POINTER: DELETE THE PLACEHOLDER CONTENT FIRST
-          final RID placeHolderContentRID = new RID(fileId, page.readLong((int) (recordPositionInPage + recordSize[1])));
+          final RID placeHolderContentRID = new RID(fileId, page.readLong((int) (recordPositionInPage + recordHeaderSize)));
           try {
             deleteRecordInternal(placeHolderContentRID, true, false, force);
           } catch (RecordNotFoundException e) {
             // PARTIAL RECORD NOT FOUND
           }
 
-        } else if (isChunkHead(recordSize[0])) {
+        } else if (isChunkHead(recordSize)) {
           // The record continues on other pages through a chunk chain: freeing it touches more than this slot.
           if (slotMergeOn)
             slotTx.poisonSlotRebasePage(fileId, pageId);
@@ -4171,17 +6344,17 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           // #6196: the head of a placeholder's CONTENT is freed by the same chain walk, but only on behalf of the
           // pointer that references it - a direct delete of it is refused exactly as it is for the negated-size shape
           // further down, which is what keeps a caller from leaving a pointer dangling.
-          if (recordSize[0] == FIRST_CHUNK_PLACEHOLDER_CONTENT && !deletePlaceholderContent)
+          if (recordSize == FIRST_CHUNK_PLACEHOLDER_CONTENT && !deletePlaceholderContent)
             throw new RecordNotFoundException("Record " + rid + " not found", rid);
 
           // 1ST CHUNK: DELETE ALL THE CHUNKS
           MutablePage chunkPage = page;
           int chunkRecordPositionInPage = recordPositionInPage;
           for (int chunkId = 0; ; ++chunkId) {
-            final long nextChunkPointer = chunkPage.readLong(
-                    (int) (chunkRecordPositionInPage + recordSize[1] + INT_SERIALIZED_SIZE));
+            final long nextChunkPointer = decodeNextChunkLink(chunkPage.readLong(
+                    (int) (chunkRecordPositionInPage + recordHeaderSize + INT_SERIALIZED_SIZE)));
 
-            if (nextChunkPointer == 0)
+            if (nextChunkPointer == NO_NEXT_CHUNK)
               // LAST CHUNK
               break;
 
@@ -4198,7 +6371,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
             // still has one.
             String chainProblem = null;
             try {
-              if (chunkPageId >= getTotalPages())
+              if (chunkPageId >= getReadablePageCount())
                 chainProblem = "next chunk pointer out of range";
               else {
                 chunkPage = database.getTransaction()
@@ -4207,8 +6380,9 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                 if (chunkRecordPositionInPage == 0)
                   chainProblem = "chunk slot was cleaned";
                 else {
-                  recordSize = chunkPage.readNumberAndSize(chunkRecordPositionInPage);
-                  if (recordSize[0] != NEXT_CHUNK)
+                  recordSize = chunkPage.readNumber(chunkRecordPositionInPage);
+                  recordHeaderSize = chunkPage.readNumberSize(chunkRecordPositionInPage);
+                  if (recordSize != NEXT_CHUNK)
                     chainProblem = "chunk marker is not NEXT_CHUNK";
                 }
               }
@@ -4258,7 +6432,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
             }
           }
 
-        } else if (recordSize[0] == NEXT_CHUNK) {
+        } else if (recordSize == NEXT_CHUNK) {
           // A continuation chunk of a record whose head lives elsewhere: part of a multi-page structure.
           if (slotMergeOn)
             slotTx.poisonSlotRebasePage(fileId, pageId);
@@ -4267,7 +6441,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
             // CANNOT DELETE A CHUNK DIRECTLY
             throw new RecordNotFoundException("Record " + rid + " not found", rid);
 
-        } else if (recordSize[0] < RECORD_PLACEHOLDER_CONTENT) {
+        } else if (recordSize < RECORD_PLACEHOLDER_CONTENT) {
           // Placeholder CONTENT: it is reachable only through a pointer on another page, so rebasing this page in
           // isolation would leave that pointer dangling.
           if (slotMergeOn)
@@ -4276,19 +6450,20 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           if (!deletePlaceholderContent)
             // CANNOT DELETE A PLACEHOLDER DIRECTLY
             throw new RecordNotFoundException("Record " + rid + " not found", rid);
-        } else if (recordSize[0] > 0) {
+        } else if (recordSize > 0) {
           // PLAIN IN-PLACE RECORD: the delete is a single-slot change (zero the slot-table entry, optionally wipe the
           // content), so it commutes with concurrent writes to the other slots of the page and can be replayed on the
           // newer committed version at commit time (#5569). The pre-image must be captured BEFORE the wipe-out below,
           // and lets the replay tell a false page conflict from a concurrent write to THIS record.
           if (slotMergeOn) {
-            if (page.readByte((int) (recordPositionInPage + recordSize[1])) == EdgeSegment.RECORD_TYPE)
-              // An edge-list segment is owned by the commutative edge-append merge, not by this one: keep the two
-              // mechanisms from ever rebasing the same page (mirrors isSlotMergeCandidate on the update path).
-              slotTx.poisonSlotRebasePage(fileId, pageId);
-            else if (!slotTx.isSlotRebasePagePoisoned(fileId, pageId)) {
-              final byte[] baseBody = new byte[(int) recordSize[0]];
-              page.readByteArray((int) (recordPositionInPage + recordSize[1]), baseBody, 0, baseBody.length);
+            // #9208: an edge-list segment is no exception. Appends to it are owned by the edge-append merge, but this
+            // delete has just excluded the page from that merge (see the top of the method), so the two mechanisms
+            // cannot rebase the same page, and a segment freed in place is the same single-slot change as any
+            // other plain record's. What an earlier append of this transaction wrote on the page stays undeclared
+            // for the slot merge (and poisons it), so a page mixing both is still never rebased.
+            if (!slotTx.isSlotRebasePagePoisoned(fileId, pageId)) {
+              final byte[] baseBody = new byte[(int) recordSize];
+              page.readByteArray((int) (recordPositionInPage + recordHeaderSize), baseBody, 0, baseBody.length);
               slotTx.trackRebasableDelete(fileId, pageId, positionInPage, baseBody);
               // #5596: from here on the two writes this delete makes - the content wipe-out and the slot-pointer
               // zeroing below - are exactly what rebaseRecordDeleteOnPage re-applies, so declare them covered.
@@ -4300,7 +6475,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
             // WIPE OUT RECORD CONTENT
             final int previousCoverage = page.beginCoveredWrite(deleteCoverage);
             try {
-              page.writeZeros(recordPositionInPage + 1, (int) (recordSize[0] + recordSize[1] - 1));
+              page.writeZeros(recordPositionInPage + 1, (int) (recordSize + recordHeaderSize - 1));
             } catch (Exception e) {
               // IGNORE IT
               LogManager.instance().log(this, Level.SEVERE, "Error on wiping out page content", e);
@@ -4344,8 +6519,9 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         freedWithoutClaiming(page);
       }
 
-      LogManager.instance()
-              .log(this, Level.FINE, "Deleted record %s (%s threadId=%d)", null, rid, page, Thread.currentThread().threadId());
+      if (LogManager.instance().isLoggable(this, Level.FINE))
+        LogManager.instance()
+                .log(this, Level.FINE, "Deleted record %s (%s threadId=%d)", null, rid, page, Thread.currentThread().threadId());
 
     } catch (final RecordNotFoundException e) {
       throw e;
@@ -4391,7 +6567,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * #5608: that re-run is the load-bearing half of the declaration, so it lives INSIDE the two methods that produce a
    * rebased page ({@code TransactionContext.rebaseEdgeAppends} and {@code rebaseSlots}) rather than in the commit loop
    * that calls them - where reordering or dropping it would have invalidated the declaration with no test failing.
-   * {@code Issue5608RebasedPageCompressionTest} pins the invariant from the outside.
+   * {@code PageWriteCommitTest} pins the invariant from the outside.
    */
   public void compressPage(final MutablePage page, final boolean forceWipeOut) throws IOException {
     final int previousCoverage = page.beginCoveredWrite(forceWipeOut ? 0 : MutablePage.COVERAGE_ALL_MERGES);
@@ -4400,6 +6576,88 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     } finally {
       page.endCoveredWrite(previousCoverage);
     }
+  }
+
+  /**
+   * What the commit runs on every bucket page the transaction modified or created (#9483). A page every write of
+   * which was declared hole-free ({@link MutablePage#beginPackedWrite()}: records appended at the end of the content,
+   * records overwritten in place by the same footprint, records grown inside the page) was packed when the
+   * transaction found it and still is, so the proof of that ({@link #packedContentEnd}) - a walk of the whole slot
+   * table, the largest single part of the commit of a small-record transaction - is not paid again. The accounting
+   * {@link #compressPageInternal} does for a page it proves is not needed either: each of those writes already told
+   * the free-space statistics the exact free tail it left, and an overwrite of the same footprint changes none.
+   * <p>
+   * "Packed when the transaction found it" holds by induction: every committed page went through this method or
+   * through {@link #compressPage}, and the rebased pages of the commit-time merges are compressed in full by the two
+   * rebase methods themselves (#5608), so they never arrive here already skipped. The one exception is a page an old
+   * engine left a hole in: appended to now, it keeps the hole until a write that can free bytes lands on it, which
+   * costs the space it always cost - nothing reads through a hole.
+   * <p>
+   * Under assertions (surefire's default) the skip is held to its word: the proof is run anyway, a page that fails
+   * it is an assertion error unless the hole came in with the committed image ({@link #failedProofIsExplained}), and
+   * the free-space claim check keeps confronting every write with the page.
+   *
+   * @return true when the full compression was skipped: the same answer with and without assertions, but on a page
+   * that brought a hole in from an old engine, which the assertions send through the full compression.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  public boolean compressPageAtCommit(final MutablePage page) throws IOException {
+    if (page.hasOnlyPackedWrites()) {
+      if (!CHECK_FREE_SPACE_CLAIMS)
+        return true;
+
+      final short recordCountInPage = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+      final int contentEndInPage = packedContentEnd(page, recordCountInPage);
+      if (contentEndInPage > 0) {
+        verifyFreeSpaceClaim(page, page.getMaxContentSize() - contentEndInPage, recordCountInPage);
+        // The other half of the contract: a declared write reports the exact free tail it leaves, because nothing
+        // re-measures this page. A claim demoted to a floor means a write gave bytes back unreported, which only the
+        // full compression would have accounted for - even when the floor itself is honest.
+        assert page.getFreeSpaceClaim() == MutablePage.FREE_SPACE_CLAIM_UNKNOWN || page.isFreeSpaceClaimExact() :
+            "page " + page.getPageId() + " of bucket '" + componentName
+                + "' skips the commit-time compression, but a write on it gave bytes back without reporting them";
+        return true;
+      }
+
+      assert failedProofIsExplained(page, recordCountInPage) :
+          "page " + page.getPageId() + " of bucket '" + componentName + "' (" + recordCountInPage + " record slots) was "
+              + "written only by writes declared hole-free (MutablePage.beginPackedWrite) and found packed, but has a "
+              + "hole now: one of those writes broke its promise. Fix the write, or stop declaring it";
+    }
+    compressPage(page, false);
+    return false;
+  }
+
+  /**
+   * Under assertions only: whether a page every write of which was declared hole-free may fail the proof that it is
+   * packed without any of those writes being at fault (#9483). It may when it holds no live record - there is
+   * nothing to pack, which the proof reports the same way - and when the hole came in with the committed image the
+   * transaction started from, i.e. a page an old engine wrote. A brand-new page is born empty and a committed page is
+   * packed by the commit that wrote it, so anything else is a declared write that left a hole.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  private boolean failedProofIsExplained(final MutablePage page, final short recordCountInPage) throws IOException {
+    if (getOrderedRecordsInPage(page, recordCountInPage).isEmpty())
+      return true;
+
+    // The commit holds this file's lock, so the committed image cannot move between the two reads below
+    final PageManager pageManager = database.getPageManager();
+    final int committedVersion = pageManager.getMostRecentVersionOfPage(page.getPageId(), pageSize);
+    if (committedVersion != page.getVersion())
+      // THE TRANSACTION STARTED FROM AN OLDER IMAGE, WHICH IS NOT HERE TO ASK: THE VERSION CHECK REFUSES OR REBASES IT
+      return true;
+    if (committedVersion == 0)
+      // A BRAND-NEW PAGE: NOTHING CAN HAVE COME IN WITH IT
+      return false;
+
+    final ImmutablePage committed = pageManager.getImmutablePage(page.getPageId(), pageSize, false, false);
+    if (committed == null)
+      return true;
+    final short committedRecordCount = committed.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+    return !getOrderedRecordsInPage(committed, committedRecordCount).isEmpty()
+        && packedContentEnd(committed, committedRecordCount) < 0;
   }
 
   private void compressPageInternal(final MutablePage page, final boolean forceWipeOut) throws IOException {
@@ -4431,7 +6689,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       if (recordCountInPage > 0) {
         // RESET RECORD COUNTER TO 0
         page.writeShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET, (short) 0);
-        LogManager.instance().log(this, Level.FINE, "Update record count from %d to 0 in page %s", recordCountInPage, page.pageId);
+        if (LogManager.instance().isLoggable(this, Level.FINE))
+          LogManager.instance().log(this, Level.FINE, "Update record count from %d to 0 in page %s", recordCountInPage, page.pageId);
         wipeOutFreeSpace(page, (short) 0);
       }
       accountCompressedPage(page, contentHeaderSize);
@@ -4443,14 +6702,15 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     defragPage(page, holes, recordCountInPage);
 
     if (!holes.isEmpty()) {
-      LogManager.instance().log(this, Level.FINE, "Compressed page %s removed %d holes", page.pageId, holes.size());
+      if (LogManager.instance().isLoggable(this, Level.FINE))
+        LogManager.instance().log(this, Level.FINE, "Compressed page %s removed %d holes", page.pageId, holes.size());
 
       // UPDATE THE RECORD COUNT
       // LAST POSITION IN THE PAGE, UPDATE THE TOTAL RECORDS IN THE PAGE GOING BACK FROM THE CURRENT RECORD
       int newRecordCount = -1;
       for (int i = recordCountInPage - 1; i > -1; i--) {
         final int pos = getRecordPositionInPage(page, i);
-        if (pos == 0 || page.readNumberAndSize(pos)[0] == 0)
+        if (pos == 0 || page.readNumber(pos) == 0)
           // DELETED RECORD
           newRecordCount = i;
         else
@@ -4459,8 +6719,9 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
       if (newRecordCount > -1) {
         // UPDATE TOTAL RECORDS IN THE PAGE
-        LogManager.instance()
-                .log(this, Level.FINE, "Update record count from %d to %d in page %s", recordCountInPage, newRecordCount, page.pageId);
+        if (LogManager.instance().isLoggable(this, Level.FINE))
+          LogManager.instance()
+                  .log(this, Level.FINE, "Update record count from %d to %d in page %s", recordCountInPage, newRecordCount, page.pageId);
         page.writeShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET, (short) newRecordCount);
       }
 
@@ -4491,7 +6752,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    *
    * @author Luca Garulli (l.garulli@arcadedata.com)
    */
-  int packedContentEnd(final MutablePage page, final short recordCountInPage) {
+  int packedContentEnd(final BasePage page, final short recordCountInPage) {
     final int pageContentSize = page.getContentSize();
     final int maxFootprint = getPageSize() - contentHeaderSize;
     int footprints = 0;
@@ -4503,12 +6764,13 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           // DELETED (OR CORRUPTED, WHICH THE FULL WALK SKIPS AS WELL)
           continue;
 
-        final long[] recordSize = page.readNumberAndSize(recordPositionInPage);
-        if (recordSize[0] == 0)
+        // ALLOCATION-FREE: ONCE PER SLOT OF EVERY PAGE A COMMIT COMPRESSES (#10656)
+        final long recordSize = page.readNumber(recordPositionInPage);
+        if (recordSize == 0)
           // DELETED BY A PRE-24.1.1 ENGINE: A SLOT THE FULL WALK FREES
           return -1;
 
-        final int footprint = recordFootprint(page, recordPositionInPage, recordSize);
+        final int footprint = recordFootprint(page, recordPositionInPage, recordSize, page.readNumberSize(recordPositionInPage));
         if (footprint < 0 || footprint > maxFootprint)
           // AN INVALID SIZE: THE FULL WALK REPORTS AND FREES IT
           return -1;
@@ -4563,12 +6825,14 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * Holds what a transaction's writes SAID this page's free tail would be against what the page, read here, actually
    * has (#6396).
    * <p>
-   * Everything the free-space statistics are told by a write is a delta that write computes about its own bytes,
-   * and nothing observable after a commit depends on it being right: every page a transaction touches is compressed
-   * at commit, {@link #compressPageInternal} MEASURES its free tail there and {@link #accountCompressedPage}
-   * overwrites whatever the deltas had accumulated. So a writer could be - and, until #6154, #6339 and #6358 were
+   * Everything the free-space statistics are told by a write is a delta that write computes about its own bytes.
+   * Until #9483 nothing observable after a commit depended on it being right: every page a transaction touched was
+   * compressed at commit, {@link #compressPageInternal} MEASURED its free tail there and {@link #accountCompressedPage}
+   * overwrote whatever the deltas had accumulated. So a writer could be - and, until #6154, #6339 and #6358 were
    * each opened for one, repeatedly was - thousands of bytes wrong without a single red test. Two independent
-   * descriptions of one quantity, and no mechanism keeping them honest.
+   * descriptions of one quantity, and no mechanism keeping them honest. Since #9483 a page written only by writes
+   * declared hole-free skips that compression ({@link #compressPageAtCommit}), so for such a page the deltas ARE what
+   * the statistics keep, and this check is what holds them to it.
    * <p>
    * This is that mechanism, and it needs no fixture: every commit in every test becomes a check of the write-path
    * arithmetic. The comparison is an EQUALITY, against the tail the page has BEFORE the defrag - which is exactly
@@ -4617,12 +6881,43 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * only thing that could close that window, moved 4 pages out of 239 on a transaction that deletes two thirds of
    * 4000 records and re-inserts as many, and cost a slot-table scan per freed slot to do it.
    *
+   * <p>
+   * A page a commit packs is stated in the map only once the commit has PUBLISHED it (#15287): the transaction keeps the
+   * measurement ({@link TransactionContext#deferFreeSpaceAccounting}) and hands it back through
+   * {@link #accountPublishedPage} after the publication, while it still holds the file lock. Stated in the first phase, the
+   * room a delete or a shrink gives back was advertised while every other transaction still read the page as it was
+   * before the commit: an allocation that probed it then found the records still there and lowered or dropped the entry
+   * as an over-statement ({@link #findAvailableSpaceFromStatistics}), a gather did the same, and nothing listed the page
+   * again once the commit published it, so under concurrent writers the pages a commit emptied stayed empty while the
+   * bucket kept growing. Stated after the publication, the entry describes what every other transaction reads, and a
+   * commit that fails between the two phases leaves no room in the map that the page never had.
+   *
    * @param contentEndInPage first free byte of the packed page, i.e. where its free tail starts.
    *
    * @author Luca Garulli (l.garulli@arcadedata.com)
    */
   private void accountCompressedPage(final MutablePage page, final int contentEndInPage) {
-    updatePageStatistics(page, page.getMaxContentSize() - contentEndInPage, 0);
+    final int freeSpace = page.getMaxContentSize() - contentEndInPage;
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null && tx.deferFreeSpaceAccounting(this, page, freeSpace)) {
+      // The claim of #6396 is about the page image, which is settled now: kept on it right away, as the immediate path does
+      if (CHECK_FREE_SPACE_CLAIMS && reuseSpaceMode.ordinal() >= REUSE_SPACE_MODE.HIGH.ordinal())
+        page.claimFreeSpace(freeSpace);
+      return;
+    }
+    updatePageStatistics(page, freeSpace, 0);
+  }
+
+  /**
+   * States in the free-space statistics the free tail a commit measured on a page it packed, once that commit has published
+   * the page (#15287, see {@link #accountCompressedPage}). Called by the committing transaction while it still holds the
+   * file lock, so no other commit can have changed the page since it was measured.
+   *
+   * @param page      the published image the commit measured.
+   * @param freeSpace the free tail measured on it.
+   */
+  public void accountPublishedPage(final MutablePage page, final int freeSpace) {
+    updatePageStatistics(page, freeSpace, 0);
   }
 
   private void wipeOutFreeSpace(final MutablePage page, final short recordCountInPage) throws IOException {
@@ -4642,6 +6937,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   private void defragPage(final MutablePage page, final List<int[]> holes, final short recordCountInPage) {
+    final boolean fine = LogManager.instance().isLoggable(this, Level.FINE);
     int gap = 0;
     for (int i = 0; i < holes.size(); i++) {
       final int[] hole = holes.get(i);
@@ -4653,7 +6949,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       if (length < 1)
         LogManager.instance().log(this, Level.SEVERE, "Error on reusing hole in page %s, invalid length %d", page.pageId, length);
 
-      LogManager.instance().log(this, Level.FINE, "Moving segment page %s %d-(%d)->%d...", page.pageId, from, length, to);
+      if (fine)
+        LogManager.instance().log(this, Level.FINE, "Moving segment page %s %d-(%d)->%d...", page.pageId, from, length, to);
       page.move(from, to, length);
 
       // SHIFT ALL THE POINTERS FROM THE HOLE TO THE LAST
@@ -4667,8 +6964,9 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         if (recordPositionInPage >= from && recordPositionInPage <= from + length) {
           page.writeUnsignedInt(PAGE_RECORD_TABLE_OFFSET + positionInPage * INT_SERIALIZED_SIZE,
                   recordPositionInPage - hole[1] - gap);
-          LogManager.instance().log(this, Level.FINE, "- record %d %d->%d", positionInPage, recordPositionInPage,
-                  recordPositionInPage - hole[1] - gap);
+          if (fine)
+            LogManager.instance().log(this, Level.FINE, "- record %d %d->%d", positionInPage, recordPositionInPage,
+                    recordPositionInPage - hole[1] - gap);
         }
       }
 
@@ -4748,8 +7046,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
       final int size;
       try {
-        final long[] recordSize = page.readNumberAndSize(recordPositionInPage);
-        if (recordSize[0] == 0) {
+        final long recordSize = page.readNumber(recordPositionInPage);
+        if (recordSize == 0) {
           // DELETED <24.1.1
           if (repairOn != null)
             // SET 0 IN THE RECORD TABLE
@@ -4757,7 +7055,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           continue;
         }
 
-        size = recordFootprint(page, recordPositionInPage, recordSize);
+        size = recordFootprint(page, recordPositionInPage, recordSize, page.readNumberSize(recordPositionInPage));
 
         if (size < 0 || size > getPageSize() - contentHeaderSize) {
           // INVALID SIZE. Say what was actually done with it: a read-only walk skips it and leaves it for the next
@@ -4793,17 +7091,19 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * marker says follows it. One derivation shared by the ordered walk and the compression's fast path, so the two can
    * never measure a page differently.
    *
-   * @param recordSize the marker read at {@code recordPositionInPage}, as {@link BasePage#readNumberAndSize} returns it
+   * @param recordSize       the marker read at {@code recordPositionInPage}, as {@link BasePage#readNumber} returns it
+   * @param recordHeaderSize the bytes that marker takes, {@link BasePage#readNumberSize(int)} at the same position
    */
-  private static int recordFootprint(final BasePage page, final int recordPositionInPage, final long[] recordSize) {
-    if (recordSize[0] == RECORD_PLACEHOLDER_POINTER)
-      return LONG_SERIALIZED_SIZE + (int) recordSize[1];
-    if (isChunkHead(recordSize[0]) || recordSize[0] == NEXT_CHUNK)
-      return chunkFootprint((int) recordSize[1], page.readInt(recordPositionInPage + (int) recordSize[1]));
-    if (recordSize[0] < RECORD_PLACEHOLDER_CONTENT)
+  private static int recordFootprint(final BasePage page, final int recordPositionInPage, final long recordSize,
+      final int recordHeaderSize) {
+    if (recordSize == RECORD_PLACEHOLDER_POINTER)
+      return LONG_SERIALIZED_SIZE + recordHeaderSize;
+    if (isChunkHead(recordSize) || recordSize == NEXT_CHUNK)
+      return chunkFootprint(recordHeaderSize, page.readInt(recordPositionInPage + recordHeaderSize));
+    if (recordSize < RECORD_PLACEHOLDER_CONTENT)
       // PLACEHOLDER CONTENT, CONSIDER THE RECORD SIZE (CONVERTED FROM NEGATIVE NUMBER) + VARINT SIZE
-      return (int) (-1 * recordSize[0]) + (int) recordSize[1];
-    return (int) recordSize[0] + (int) recordSize[1];
+      return (int) (-1 * recordSize) + recordHeaderSize;
+    return (int) recordSize + recordHeaderSize;
   }
 
   /**
@@ -4821,6 +7121,24 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   private void freeCorruptedSlot(final MutablePage repairOn, final int positionInPage) {
     repairOn.writeUnsignedInt(PAGE_RECORD_TABLE_OFFSET + positionInPage * INT_SERIALIZED_SIZE, 0L);
     cachedRecordCount.set(-1);
+  }
+
+  private Binary loadMultiPageRecord(final RID originalRID, final BasePage firstPage, final int recordPositionInPage,
+                                     final long recordMarker, final int recordHeaderSize) throws IOException {
+    return loadMultiPageRecord(originalRID, firstPage, recordPositionInPage, recordMarker, recordHeaderSize, false);
+  }
+
+  /**
+   * What the walk of a multi-page record keeps of a chunk past the first {@link #UNCOPIED_CHUNK_VIEWS} of its chain, until it
+   * assembles the record (issue #12370): the chunk's view as it is, or a copy of its bytes when the view holds an array more than
+   * twice the chunk's size. A view of an {@link ImmutablePage} shares the whole page array, which the walk would keep reachable
+   * until it ends, even once the page cache has evicted the page: a chain of small chunks on many pages would hold far more
+   * memory than the record itself. A chunk filling at least half of its page is kept as a view and copied only once, into the
+   * record. The first chunks of a chain skip this copy (issue #13244): a chain that short pins few pages, and a small tail copied
+   * here would be copied a second time into the record.
+   */
+  static Binary keptChunk(final Binary view) {
+    return view.getContent().length > 2L * view.size() ? view.copyOfContent() : view;
   }
 
   /**
@@ -4852,23 +7170,56 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * A byte comparison rather than the 64-bit fold {@code offPageContentFingerprint} uses on the commit side: it costs
    * the same walk, is paid only on a page that actually moved, and unlike a hash it cannot be wrong. The commit side
    * has to compare two points in TIME and can only carry a number across them; a read holds both images at once.
+   * <p>
+   * <b>Under {@code REPEATABLE_READ} the record must also read the same at every read of the transaction (#8987,
+   * #9070).</b> Every page the walk fetches is pinned, but pins are taken one at a time and by different reads, so a head
+   * pinned by the read of a neighbour on its page can sit on tails a later commit rewrote. Two rules keep a read from
+   * pairing them. A chain read from images that differ from the newest commit is the transaction's snapshot only when
+   * this very record was validated on exactly those images before ({@link TransactionContext#getSnapshotChunkChain}):
+   * pages that merely happen to all be pinned prove nothing. And a chain that fails the validation is retried by
+   * releasing and re-pinning only the pages THIS read pinned, never by reading a head the transaction does not hold: a
+   * record assembled from an unpinned head is not the one the next read finds. A chunk on a page the transaction held
+   * before the read that no longer matches the newest commit reads the same at every attempt, and the record its pages
+   * belonged to is no longer there to complete, so the read fails with a {@link ConcurrentModificationException}.
+   *
+   * @param recordMarker         the marker read at {@code recordPositionInPage}
+   * @param recordHeaderSize     the bytes that marker takes on the page, so the walk reads the chunk header past it
+   * @param headPinnedByThisRead whether the head page was pinned by the very read that asks for the record (#9070), so
+   *                             that a retry may release it and pin the newest copy. False when the caller already
+   *                             held it - a neighbour's read, a scan reading the rest of the page, an update that took
+   *                             it for modification - since releasing it would change what those already read.
    *
    * @author Luca Garulli (l.garulli@arcadedata.com)
    */
   private Binary loadMultiPageRecord(final RID originalRID, BasePage firstPage, int recordPositionInPage,
-                                     long[] recordSize) throws IOException {
-    final int maxRetries = database.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRIES);
+                                     long recordMarker, int recordHeaderSize, final boolean headPinnedByThisRead) throws IOException {
+    final int maxRetries = chainReadRetries();
     final PageId firstPageId = firstPage.pageId;
     final int firstChunkSlot = (int) (originalRID.getPosition() % maxRecordsInPage);
+    final TransactionContext walkTransaction = database.getTransactionIfExists();
+    final boolean repeatableRead = walkTransaction != null && walkTransaction.isRepeatableRead();
+    // Whether a retry can read the head chunk from a newer image: under READ_COMMITTED it re-reads it from the page
+    // manager, under REPEATABLE_READ only a head this read pinned itself can be released and pinned again.
+    final boolean headRefreshable = !repeatableRead || headPinnedByThisRead;
 
+    if (repeatableRead) {
+      // #9620: a record first served from the newest committed images, because the pages the transaction holds could not
+      // assemble it, reads the same at every later read of the transaction
+      final byte[] servedContent = walkTransaction.getSnapshotRecordContent(originalRID);
+      if (servedContent != null)
+        return new Binary(servedContent.clone());
+    }
+
+    // The head the caller found and asked to read: a retry that re-reads the slot must find that one again
+    final long requestedHeadMarker = recordMarker;
     for (int retry = 0; retry <= maxRetries; retry++) {
       // Trace of the chunks this attempt consumed, in chain order: where each one was, at which version of its page,
       // and how long it was. Sized for the chains that exist in practice and grown only by a record that has more.
-      long[] chainTrace = new long[CHAIN_TRACE_STRIDE * 8];
+      long[] chainTrace = new long[CHAIN_TRACE_STRIDE * 2];
       int chunks = 0;
       // The continuation pointer the LAST traced chunk carried, so a chain the walk could not finish can be validated
-      // too: for a chain walked to its end this is 0, which is what the last chunk really holds.
-      long lastNextChunkPointer = 0L;
+      // too: for a chain walked to its end this is NO_NEXT_CHUNK, which is what the last chunk really holds.
+      long lastNextChunkPointer = NO_NEXT_CHUNK;
 
       // Set ONLY by the branches that could not PARSE the chain, never by the read-vs-write validation below: the two
       // have opposite answers and used to share one flag (#6258).
@@ -4877,7 +7228,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
       // Which kind of head this attempt started from - a record's own, or a placeholder's CONTENT (#6196). Read here
       // rather than assumed, because a retry re-reads the slot and could find the other one.
-      final long headMarker = recordSize[0];
+      final long headMarker = recordMarker;
 
       // Exact cycle detection, on the same terms as offPageContentFingerprint's walk: revisiting a continuation
       // pointer is the only certain loop signal, and a chain that never revisits one is finite by construction. The
@@ -4886,22 +7237,44 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       // for the chain that doubles back on its very first hop, long before this threshold (code review on #6258).
       LongHashSet visitedChunks = null;
 
+      // #9070: whether the chunk about to be consumed is on a page a retry reads afresh, and how many such chunks the walk
+      // met - the count only spares the backward look-up of isPageReadAfreshByARetry to a chain read from held pages.
+      boolean currentRefreshable = headRefreshable;
+      int refreshableChunks = 0;
+      // The page fetched by a hop that then broke: not in the trace, but pinned by this read like the chunks that are.
+      int brokenHopPage = -1;
+      boolean brokenHopRefreshable = false;
+
       boolean chainInconsistent = false;
-      final Binary record = new Binary();
+      // The chunks are kept as views of their pages and copied once, into a buffer of the record's exact size, when the walk
+      // is over (issue #12370). Appended one at a time, the buffer grew half again at each overflow, so a record of a few
+      // pages was allocated and copied about three times over.
+      Binary[] chunkViews = new Binary[2];
+      long recordSize = 0;
       try {
         BasePage page = firstPage;
         int currentSlot = firstChunkSlot;
         int currentRecordPositionInPage = recordPositionInPage;
-        long[] currentRecordSize = recordSize;
+        int currentRecordHeaderSize = recordHeaderSize;
 
         while (true) {
-          final int chunkSize = page.readInt((int) (currentRecordPositionInPage + currentRecordSize[1]));
-          final long nextChunkPointer = page.readLong(
-                  (int) (currentRecordPositionInPage + currentRecordSize[1] + INT_SERIALIZED_SIZE));
+          final int chunkSize = page.readInt((int) (currentRecordPositionInPage + currentRecordHeaderSize));
+          final long nextChunkPointer = decodeNextChunkLink(page.readLong(
+                  (int) (currentRecordPositionInPage + currentRecordHeaderSize + INT_SERIALIZED_SIZE)));
           final Binary chunk = page.getImmutableView(
-                  (int) (currentRecordPositionInPage + currentRecordSize[1] + INT_SERIALIZED_SIZE + LONG_SERIALIZED_SIZE),
+                  (int) (currentRecordPositionInPage + currentRecordHeaderSize + INT_SERIALIZED_SIZE + LONG_SERIALIZED_SIZE),
                   chunkSize);
-          record.append(chunk);
+          // Refused BEFORE the chunk is counted, so the record assembled after the walk holds exactly the chunks it registered:
+          // the partial record a broken chain is confirmed against, and never a size past 2GB cast to a negative int
+          if (recordSize + chunkSize > Integer.MAX_VALUE)
+            throw new IllegalArgumentException("Binary objects cannot be larger than 2GB");
+          if (chunks == chunkViews.length)
+            chunkViews = Arrays.copyOf(chunkViews, chunks * 2);
+          // The first UNCOPIED_CHUNK_VIEWS chunks stay views: they are copied once, into the record, when the walk is over, and the
+          // pages they pin are those of a chain this short. keptChunk copies each chunk past them, which a long chain needs (#12370)
+          // and a chain of a head and a tail, the shape a record that outgrew its page takes, does not: it was copied twice
+          chunkViews[chunks] = chunks < UNCOPIED_CHUNK_VIEWS ? chunk : keptChunk(chunk);
+          recordSize += chunkSize;
 
           if (chunks * CHAIN_TRACE_STRIDE == chainTrace.length)
             chainTrace = Arrays.copyOf(chainTrace, chainTrace.length * 2);
@@ -4910,10 +7283,13 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           chainTrace[trace + CHAIN_TRACE_PAGE_VERSION] = page.getVersion();
           chainTrace[trace + CHAIN_TRACE_SLOT] = currentSlot;
           chainTrace[trace + CHAIN_TRACE_CHUNK_SIZE] = chunkSize;
+          chainTrace[trace + CHAIN_TRACE_REFRESHABLE] = currentRefreshable ? 1L : 0L;
+          if (currentRefreshable)
+            ++refreshableChunks;
           ++chunks;
           lastNextChunkPointer = nextChunkPointer;
 
-          if (nextChunkPointer == 0)
+          if (nextChunkPointer == NO_NEXT_CHUNK)
             break;
 
           final int chunkPageId = (int) (nextChunkPointer / maxRecordsInPage);
@@ -4921,21 +7297,29 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
           // Every reason below names the chunk the failing HOP LEFT, which is the numbering findBrokenChunkChain
           // already uses - the two walks report the same break in the same words.
-          if (chunkPageId >= getTotalPages()) {
+          if (chunkPageId >= getReadablePageCount()) {
             brokenChainReason = "next chunk pointer out of range at chunk " + (chunks - 1);
             break;
           }
 
-          final BasePage nextPage = database.getTransaction()
-                  .getPage(new PageId(database, file.getFileId(), chunkPageId), pageSize);
+          final PageId nextPageId = new PageId(database, file.getFileId(), chunkPageId);
+          final boolean nextRefreshable = isPageReadAfreshByARetry(walkTransaction, repeatableRead, nextPageId, chainTrace,
+                  chunks, refreshableChunks);
+
+          // A getPage that throws pins nothing: the transaction caches a page only once it has loaded it
+          final BasePage nextPage = database.getTransaction().getPage(nextPageId, pageSize);
+          brokenHopPage = chunkPageId;
+          brokenHopRefreshable = nextRefreshable;
 
           final int nextRecordPositionInPage = getRecordPositionInPage(nextPage, chunkPositionInPage);
           if (nextRecordPositionInPage == 0) {
-            brokenChainReason = "chunk slot cleaned at chunk " + (chunks - 1);
+            brokenChainReason = CHUNK_SLOT_CLEANED_REASON + (chunks - 1);
             break;
           }
 
-          if (nextPage.equals(page) && currentRecordPositionInPage == nextRecordPositionInPage) {
+          // BY PAGE ID: BasePage.equals() ALSO COMPARES THE CLASS, AND A HEAD READ THROUGH THE SHARED VIEW IS NOT THE CLASS OF THE
+          // PER-CALL VIEW THE HOP READS (#10820)
+          if (nextPage.getPageId().equals(page.getPageId()) && currentRecordPositionInPage == nextRecordPositionInPage) {
             brokenChainReason = "chain loop detected at chunk " + (chunks - 1) + " (" + chunkPageId + "/"
                     + chunkPositionInPage + ")";
             break;
@@ -4955,17 +7339,26 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           currentSlot = chunkPositionInPage;
           currentRecordPositionInPage = nextRecordPositionInPage;
 
-          currentRecordSize = page.readNumberAndSize(currentRecordPositionInPage);
+          // ALLOCATION-FREE, ONCE PER CHUNK OF THE CHAIN (#10656)
+          final long currentMarker = page.readNumber(currentRecordPositionInPage);
+          currentRecordHeaderSize = page.readNumberSize(currentRecordPositionInPage);
 
-          if (currentRecordSize[0] != NEXT_CHUNK) {
+          if (currentMarker != NEXT_CHUNK) {
             brokenChainReason = "unexpected marker at chunk " + (chunks - 1);
             break;
           }
+          // The hop landed on a chunk: the next iteration traces it, with the page it was read from
+          brokenHopPage = -1;
+          currentRefreshable = nextRefreshable;
         }
       } catch (final Exception e) {
         brokenChainReason = "error walking the chain: " + e.getMessage();
         brokenChainCause = e;
       }
+
+      final Binary record = new Binary((int) recordSize);
+      for (int i = 0; i < chunks; i++)
+        record.append(chunkViews[i]);
 
       if (brokenChainReason != null) {
         // A CHAIN THAT DOES NOT PARSE IS NOT CONTENTION (#6258). Retrying can only change the answer if the chain the
@@ -4975,6 +7368,12 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         // problem that does not exist.
         final String confirmed = confirmBrokenChunkChain(originalRID, chainTrace, chunks, record, lastNextChunkPointer,
                 headMarker);
+        if (confirmed != null && brokenChainReason.startsWith(CHUNK_SLOT_CLEANED_REASON) && isHeadFreedAfterItsTails(firstPageId,
+                firstChunkSlot, maxRetries))
+          // #10987: A DELETE PUBLISHES ITS PAGES ONE AT A TIME, AND A TAIL CAN BE PUBLISHED BEFORE THE HEAD. THE CHAIN THAT LOOKED
+          // CORRUPTED WAS A RECORD BEING DELETED, AND THE HEAD IS GONE NOW: A DELETED RECORD, WHICH THE SCAN SKIPS
+          throw new RecordNotFoundException("Multi-page record " + originalRID + " was deleted during read", originalRID);
+
         if (confirmed != null)
           // Both reasons when they differ, and they can: this walk carries a loop detector the confirmation walk
           // answers as the wrong marker it finds where the chain doubles back. The first is what the READ hit, the
@@ -4993,7 +7392,20 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         // chunk it cannot make sense of as a chunk that changed. What is left to come out of here is the failure to
         // LOAD a page at all, which is an I/O error and not a conflict - absorbing it would spend the retry budget
         // on a broken disk and then report it as "the record was modified during read".
-        final int verdict = validateChainRead(chainTrace, chunks, record, lastNextChunkPointer, headMarker);
+        final int verdict;
+        if (repeatableRead && isSnapshotOfThisTransaction(walkTransaction, originalRID, chainTrace, chunks))
+          // #9070: exactly the images this record was validated on earlier in the transaction, so its snapshot, whatever
+          // committed since. A commit made after that read is not a change made during this one.
+          verdict = CHAIN_READ_UNCHANGED;
+        else {
+          verdict = validateChainReadAgainstOneCommit(chainTrace, chunks, record, lastNextChunkPointer, headMarker);
+          if (verdict != CHAIN_READ_CHANGED && repeatableRead)
+            // #9620: a chain read from pages not all pinned (a page past the component's page count is never pinned) is no
+            // snapshot to compare against, but it is a read: the record is no longer one the transaction owes no image of
+            walkTransaction.setSnapshotChunkChain(originalRID, isChainPinnedWhole(walkTransaction, chainTrace, chunks) ?
+                    pagesAndVersions(chainTrace, chunks) :
+                    NO_SNAPSHOT_CHAIN);
+        }
         if (verdict == CHAIN_READ_REVALIDATED)
           database.getPageManager().incrementChunkChainReadRevalidations();
         chainInconsistent = verdict == CHAIN_READ_CHANGED;
@@ -5006,28 +7418,70 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
       database.getPageManager().incrementChunkChainReadRetries();
 
-      // Retry by re-fetching the first page with fresh data
+      // Decided BEFORE the pins are released: which chunks the next attempt reads from the same image is what the trace says
+      final boolean worthRetrying = aRetryWouldReadSomethingElse(chainTrace, chunks, record, lastNextChunkPointer, headMarker,
+              refreshableChunks > 0 || (brokenHopPage >= 0 && brokenHopRefreshable));
+
+      if (repeatableRead)
+        // #9070: a failed read leaves no pin behind. The pages it pinned itself may hold images of a commit the rest of
+        // the chain predates, and kept pinned they would be taken by the retry, or by a later read, as images this
+        // transaction already relied on.
+        unpinPagesPinnedByThisRead(walkTransaction, chainTrace, chunks, brokenHopPage >= 0 && brokenHopRefreshable ?
+                brokenHopPage :
+                -1);
+
+      if (!worthRetrying) {
+        if (repeatableRead && walkTransaction.getSnapshotChunkChain(originalRID) == null
+                && walkTransaction.getWrittenRecord(originalRID) == null) {
+          // #9620: the transaction never read this record, so it owes no image of it: what refuses the read is only that
+          // a page of its chain was pinned, before a concurrent rewrite, by the read of ANOTHER record living on it. The
+          // newest committed state is the one complete image there is, exactly what a first read of a record on pages
+          // the transaction does not hold returns. It is assembled without touching a pin (the reads that took them stay
+          // repeatable) and kept, so every later read of the record in the transaction answers the same.
+          final Binary newest = assembleFromNewestCommitted(firstPageId, firstChunkSlot, headMarker, maxRetries);
+          if (newest != null) {
+            walkTransaction.setSnapshotRecordContent(originalRID, newest.toByteArray());
+            newest.position(0);
+            return newest;
+          }
+        }
+        throw new ConcurrentModificationException(
+                "Multi-page record " + originalRID + " was modified during read and cannot be re-read in this "
+                        + "transaction: its chunks are pinned by the transaction's own snapshot, so no retry can "
+                        + "assemble a different one. Please retry the operation in a new transaction");
+      }
+
       if (retry < maxRetries) {
-        final BasePage refreshedFirstPage = database.getPageManager().getImmutablePage(firstPageId, pageSize, false, true);
-        if (refreshedFirstPage == null)
-          throw new ConcurrentModificationException(
-                  "First page of multi-page record " + originalRID + " was removed during read");
-
-        if (!aRetryWouldReadSomethingElse(refreshedFirstPage, chainTrace, chunks))
-          throw new ConcurrentModificationException(
-                  "Multi-page record " + originalRID + " was modified during read and cannot be re-read in this "
-                          + "transaction: its chunks are pinned by the transaction's own snapshot, so no retry can "
-                          + "assemble a different one. Please retry the operation in a new transaction");
-
         LogManager.instance().log(this, Level.FINE,
                 "Multi-page record %s read inconsistent (attempt %d/%d), retrying...", originalRID,
                 retry + 1, maxRetries);
-        firstPage = refreshedFirstPage;
-        recordPositionInPage = getRecordPositionInPage(firstPage, firstChunkSlot);
-        if (recordPositionInPage == 0)
-          throw new ConcurrentModificationException(
-                  "Multi-page record " + originalRID + " was deleted during read");
-        recordSize = firstPage.readNumberAndSize(recordPositionInPage);
+
+        if (headRefreshable) {
+          // Retry by re-fetching the first page with fresh data. Under REPEATABLE_READ through the transaction, which
+          // pins it again: a head read from the page manager alone is not the one the next read of the record finds.
+          final BasePage refreshedFirstPage = repeatableRead ?
+                  walkTransaction.getPage(firstPageId, pageSize) :
+                  database.getPageManager().getImmutablePage(firstPageId, pageSize, false, true);
+          if (refreshedFirstPage == null)
+            // #10944: THE PAGE THE RECORD LIVED ON IS GONE, SO IS THE RECORD: A DELETED RECORD, NOT A CONFLICT TO RETRY
+            throw new RecordNotFoundException("First page of multi-page record " + originalRID + " was removed during read",
+                    originalRID);
+
+          firstPage = refreshedFirstPage;
+          recordPositionInPage = getRecordPositionInPage(firstPage, firstChunkSlot);
+          if (recordPositionInPage == 0)
+            // #10944: THE HEAD SLOT WAS ZEROED UNDER THE READ, WHICH IS A DELETE. A RECORD THAT IS GONE IS NOT ONE A RETRY CAN
+            // READ, AND THE SCAN SKIPS IT (BucketIterator) AS IT DOES A SINGLE-PAGE RECORD DELETED BETWEEN SLOT AND LOAD
+            throw new RecordNotFoundException("Multi-page record " + originalRID + " was deleted during read", originalRID);
+          recordMarker = firstPage.readNumber(recordPositionInPage);
+          recordHeaderSize = firstPage.readNumberSize(recordPositionInPage);
+          if (recordMarker != requestedHeadMarker)
+            // THE SLOT NO LONGER HOLDS THE HEAD THIS READ WAS ASKED FOR. WALKING IT AS ONE HANDED OUT THE CONTENT OF ANOTHER
+            // RECORD'S CONTINUATION CHUNK, TAKEN INTO THE SLOT OF A RECORD DELETED UNDER THE READ, AS THIS RECORD
+            return readChangedHeadSlot(originalRID, firstPage, recordPositionInPage, recordMarker, recordHeaderSize,
+                    requestedHeadMarker);
+        }
+        // Otherwise the head the transaction holds, which is the only one it can read: the tails are what can change
       } else
         throw new ConcurrentModificationException(
                 "Multi-page record " + originalRID + " was modified during read after " + maxRetries
@@ -5038,6 +7492,55 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   /**
+   * What a retry of {@link #loadMultiPageRecord} answers when the head slot it re-read no longer holds the head the read was
+   * asked for. The slot is resolved on the page the retry just read, as a first read of the RID resolves it in
+   * {@link #getRecordInternal(RID, boolean, boolean)}, and NOT by asking that method again: under {@code READ_COMMITTED} it
+   * would start from the page the transaction holds, find the old head there and come back here for good.
+   * <ul>
+   *   <li>a plain record: the chain collapsed back into one (#6178), which is still this record;</li>
+   *   <li>a placeholder pointer: the content is read where it points;</li>
+   *   <li>anything else - a continuation chunk or the content of a placeholder taken into a slot the delete freed, or a head
+   *   of the other kind - is not this record any more, which was deleted during the read.</li>
+   * </ul>
+   */
+  private Binary readChangedHeadSlot(final RID originalRID, final BasePage headPage, final int recordPositionInPage,
+                                     final long recordMarker, final int recordHeaderSize, final long requestedHeadMarker) {
+    final boolean placeholderContentAsked = requestedHeadMarker == FIRST_CHUNK_PLACEHOLDER_CONTENT;
+    final int contentPosition = recordPositionInPage + recordHeaderSize;
+
+    if (recordMarker > 0)
+      return headPage.getImmutableView(contentPosition, (int) recordMarker);
+    if (placeholderContentAsked && recordMarker < RECORD_PLACEHOLDER_CONTENT)
+      return headPage.getImmutableView(contentPosition, (int) -recordMarker);
+    if (recordMarker == RECORD_PLACEHOLDER_POINTER)
+      return getRecordInternal(new RID(originalRID.getBucketId(), headPage.readLong(contentPosition)), true, false);
+
+    throw new RecordNotFoundException("Multi-page record " + originalRID + " was deleted during read", originalRID);
+  }
+
+  /**
+   * Whether a chain broken by a freed chunk slot is a record whose delete is still being published (#10987). A delete frees
+   * the chunks and the head in pages of their own, readers take no lock, and the pages are published in an order the
+   * reader does not control: a tail page can be visible while the head still is, which is a chain indistinguishable from a
+   * corrupted one for as long as the window lasts. Waits for the head to follow, a few microseconds at a time and for at most
+   * {@code maxRetries} re-reads, and answers whether it did. A chain whose head never goes away is corrupted, and pays
+   * only this bounded wait for its diagnosis.
+   */
+  private boolean isHeadFreedAfterItsTails(final PageId firstPageId, final int firstChunkSlot, final int maxRetries)
+          throws IOException {
+    for (int attempt = 0; attempt < maxRetries; attempt++) {
+      LockSupport.parkNanos(HEAD_FREE_RECHECK_NANOS << Math.min(attempt, 6));
+      database.getPageManager().incrementChunkChainReadRetries();
+
+      // The page manager, not the transaction: this only looks, and must not pin an image the read does not rely on
+      final BasePage head = database.getPageManager().getImmutablePage(firstPageId, pageSize, false, true);
+      if (head == null || getRecordPositionInPage(head, firstChunkSlot) == 0)
+        return true;
+    }
+    return false;
+  }
+
+  /**
    * Decides whether the chain {@link #loadMultiPageRecord} just walked is still the one it read (#6217).
    * <p>
    * Every chunk is checked against the NEWEST committed image of its page: unchanged page version means unchanged
@@ -5045,7 +7548,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * that cannot be read at all is left alone, exactly as the version check that preceded this did - there is nothing
    * to compare against, and failing a read on it would be inventing a conflict.
    *
-   * @param lastNextChunkPointer the continuation pointer the last traced chunk carried: 0 for a chain walked to its
+   * @param lastNextChunkPointer the continuation pointer the last traced chunk carried, decoded
+   *                             ({@link #decodeNextChunkLink}): {@link #NO_NEXT_CHUNK} for a chain walked to its
    *                             end, and the pointer that could not be followed for a walk the chain broke (#6258) -
    *                             which is what lets a broken chain be validated by the same comparison as a whole one.
    * @param headMarker           the marker the head chunk carried when the walk started, {@link #FIRST_CHUNK} or
@@ -5053,18 +7557,28 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    *                             it is part of what the comparison checks: a head whose marker changed under the read
    *                             is a slot that stopped being what it was, exactly like one whose size or pointer did.
    *
+   * @param onlyChunksReadAgain  checks only the chunks a retry would read from the very same image, the ones not flagged
+   *                             {@link #CHAIN_TRACE_REFRESHABLE} (#9070): whether one of them moved is whether a retry
+   *                             is futile.
+   *
    * @return {@link #CHAIN_READ_UNCHANGED}, {@link #CHAIN_READ_REVALIDATED} or {@link #CHAIN_READ_CHANGED}.
    *
    * @author Luca Garulli (l.garulli@arcadedata.com)
    */
   private int validateChainRead(final long[] chainTrace, final int chunks, final Binary record,
-                                final long lastNextChunkPointer, final long headMarker) throws IOException {
+                                final long lastNextChunkPointer, final long headMarker, final boolean onlyChunksReadAgain)
+          throws IOException {
     int verdict = CHAIN_READ_UNCHANGED;
     int contentOffset = 0;
 
     for (int chunk = 0; chunk < chunks; ++chunk) {
       final int trace = chunk * CHAIN_TRACE_STRIDE;
       final int chunkSize = (int) chainTrace[trace + CHAIN_TRACE_CHUNK_SIZE];
+
+      if (onlyChunksReadAgain && chainTrace[trace + CHAIN_TRACE_REFRESHABLE] != 0) {
+        contentOffset += chunkSize;
+        continue;
+      }
 
       final BasePage currentPage = database.getPageManager()
               .getImmutablePage(new PageId(database, file.getFileId(), (int) chainTrace[trace + CHAIN_TRACE_PAGE_NUMBER]),
@@ -5094,49 +7608,472 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   /**
+   * Assembles a record from the newest committed images of its pages, through the page manager alone: no page is pinned
+   * or released, so nothing any other read of the transaction relied on moves (#9620). The chain is validated like any
+   * read ({@link #validateChainRead}) and walked again when a commit landed under the walk.
+   * <p>
+   * The validation is what makes the chain one commit's (Task 14 of #10662). A commit or a replicated apply puts its pages in the read
+   * cache one at a time, so a walk can read the head chunk at one commit and the rest at another, and a validation running while that
+   * publication is still open can find both equal to what the walk read. So the validation runs only once no publication is open,
+   * waiting for an open one to end ({@link PageManager#awaitPublicationEnd}), and counts only when the publication sequence did not
+   * move under it ({@link PageManager#getPublicationSequence()}): every chunk is then compared with the newest committed images of one
+   * state, and a chunk a publication changed since the walk read it fails the comparison. A publication that touched none of the
+   * chain's pages costs nothing but the wait. A walk that failed, or whose validation a publication overlapped, is walked again, up
+   * to {@code maxRetries} times. When the last attempt was still in motion, the walk is redone once with the publications held off
+   * ({@link PageManager#callWithPublicationsHeld}), which excludes both the local commits and the replicated apply of a replica
+   * (#10941, #11455); it gives up only when no moment without a publication came within its wait. A head that is no chain any more is one page, so one commit, and is
+   * answered at once.
+   * <p>
+   * Cost and liveness: a read waits at most {@code (maxRetries + 1)} x 20 ms, about 80 ms with the default {@code txRetries} of 3, and
+   * only while publications stay open that long, plus the 100 ms the last redo can wait for one. The publication sequence is shared by
+   * every database of the JVM, so a replica applying one entry for longer than that can keep it odd through all the attempts: the read
+   * then fails with a retryable conflict (the apply pass retries the page), never with wrong data.
+   * <p>
+   * The walk mirrors the one in {@link #loadMultiPageRecord(RID, BasePage, int, long, int, boolean)}, chunk layout and trace
+   * included, and must change with it. It is kept apart because that one reads through the transaction, which pins every
+   * page it fetches, and diagnoses a chain it cannot follow, while this one may pin nothing and only gives up.
+   *
+   * @param headMarker the marker the head chunk carried in the image the caller read. A newest head of the same kind is
+   *                   walked as a chain; a head that collapsed back into a plain record (#6178) is that record's content.
+   *
+   * @return the content, or null when the newest committed state is not one this read can serve: the record was
+   * deleted, its slot now holds something else, or no attempt read the chain whole as one commit
+   */
+  private Binary assembleFromNewestCommitted(final PageId headPageId, final int headSlot, final long headMarker,
+                                             final int maxRetries) throws IOException {
+    return assembleFromNewestCommitted(headPageId, headSlot, headMarker, maxRetries, null);
+  }
+
+  /**
+   * @param offPages when not null, receives the pages of every chunk AFTER the head of the chain that was served (nothing
+   *                 is added for a head that collapsed into a plain record, or when null is returned)
+   */
+  private Binary assembleFromNewestCommitted(final PageId headPageId, final int headSlot, final long headMarker,
+                                             final int maxRetries, final OffPagePages offPages) throws IOException {
+    final Binary content = assembleCommitted(headPageId, headSlot, headMarker, maxRetries, offPages);
+    return content == GAVE_UP_IN_MOTION ? null : content;
+  }
+
+  /** {@link #assembleCommitted}: the walk gave up with publications still open, not because the record is broken (#11364). */
+  private static final Binary GAVE_UP_IN_MOTION = new Binary(0);
+
+  /**
+   * {@link #assembleFromNewestCommitted} that tells apart a give-up on a publication that never closed from a record no attempt could
+   * assemble: the former is {@link #GAVE_UP_IN_MOTION}, which a caller must not return.
+   */
+  private Binary assembleCommitted(final PageId headPageId, final int headSlot, final long headMarker, final int maxRetries,
+                                   final OffPagePages offPages) throws IOException {
+    final PageManager pageManager = database.getPageManager();
+    final CommittedWalk walk = new CommittedWalk();
+    boolean inMotion = false;
+    for (int retry = 0; retry <= maxRetries; retry++) {
+      final long walkSequence = pageManager.getPublicationSequence();
+      final int outcome = walkNewestCommitted(headPageId, headSlot, headMarker, walk);
+      if (outcome == WALK_NOT_SERVABLE)
+        return null;
+      if (outcome == WALK_PLAIN)
+        return walk.served(null);
+      if (outcome == WALK_CHAIN) {
+        if (validateAgainstOneCommit(pageManager, walk, headMarker) != CHAIN_READ_CHANGED)
+          return walk.served(offPages);
+        // CHANGED SINCE THE WALK, OR NO VALIDATION COULD RUN AGAINST ONE STATE
+        inMotion = true;
+      } else
+        // NOT WALKED WHOLE: IN MOTION WHEN A PUBLICATION MOVED SINCE THE WALK STARTED, OTHERWISE A BROKEN CHAIN, WALKED AGAIN AS IT
+        // ALWAYS WAS
+        inMotion = (walkSequence & 1) != 0 || pageManager.getPublicationSequence() != walkSequence;
+      if (inMotion)
+        committedWalkRedos.incrementAndGet();
+    }
+
+    if (!inMotion)
+      // A broken chain
+      return null;
+
+    committedWalkLockRedos.incrementAndGet();
+    // The last redo holds the publications off (PageManager.callWithPublicationsHeld): the page-manager lock it took before excluded a
+    // local commit but not the replicated apply of a replica (#10941), so a replica under write load gave up here on every busy read
+    // Three answers besides a served record: NOT_SERVABLE_COMMITTED when the redo read one committed state and that state is no record
+    // it can serve (a broken chain, or a head deleted or turned into another kind of slot), which the quiet path answers null;
+    // GAVE_UP_IN_MOTION when it could not read one committed state; null from callAgainstOneCommit when the hold was not granted in
+    // time. A broken chain reported as in motion was neither counted nor escalated by the COLUMNAR apply of a busy replica (#11784)
+    final Binary served = callAgainstOneCommit(() -> {
+      final long sequence = pageManager.getPublicationSequence();
+      final int outcome = walkNewestCommitted(headPageId, headSlot, headMarker, walk);
+      if (outcome == WALK_PLAIN)
+        return walk.served(null);
+      if ((sequence & 1) != 0)
+        // A hold is granted only with no publication open and none can start under it: an odd sequence is a publisher that bypassed it
+        return GAVE_UP_IN_MOTION;
+      if (outcome == WALK_CHAIN) {
+        if (validateChainRead(walk.chainTrace, walk.chunks, walk.record, NO_NEXT_CHUNK, headMarker, false) != CHAIN_READ_CHANGED
+                && pageManager.getPublicationSequence() == sequence)
+          return walk.served(offPages);
+        return GAVE_UP_IN_MOTION;
+      }
+      // NOT WALKED WHOLE, OR NOT A RECORD THIS READ CAN SERVE, AGAINST ONE COMMITTED STATE: THE STATE ITSELF ANSWERS
+      return pageManager.getPublicationSequence() == sequence ? NOT_SERVABLE_COMMITTED : GAVE_UP_IN_MOTION;
+    });
+    if (served == NOT_SERVABLE_COMMITTED)
+      return null;
+    return served != null ? served : GAVE_UP_IN_MOTION;
+  }
+
+  /**
+   * What the redo of {@link #assembleCommitted} under the held publications answers for a committed state it read whole and could not
+   * serve: a broken chain, or a head gone or turned into another kind of slot. Mapped to null before {@link #assembleCommitted} returns,
+   * so it never leaves the method (#11784).
+   */
+  private static final Binary NOT_SERVABLE_COMMITTED = new Binary(0);
+
+  /**
+   * How long the redo of a read against one committed state waits for the publications in flight to end
+   * ({@link PageManager#callWithPublicationsHeld}): longer than {@link #PUBLICATION_WAIT_NANOS}, since it is the last attempt and the
+   * one that holds the next publication off.
+   */
+  private static final long PUBLICATION_HOLD_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
+
+  /**
+   * Runs {@code redo} with no publication open and the next one held off, so it reads one committed state whatever is being committed
+   * or applied (#11455).
+   *
+   * @return what {@code redo} returned, or null when the publications in flight did not end in {@link #PUBLICATION_HOLD_WAIT_NANOS}
+   */
+  private <T> T callAgainstOneCommit(final Callable<T> redo) throws IOException {
+    try {
+      return database.getPageManager().callWithPublicationsHeld(PUBLICATION_HOLD_WAIT_NANOS, redo);
+    } catch (final IOException | RuntimeException e) {
+      throw e;
+    } catch (final Exception e) {
+      throw new DatabaseOperationException("Error reading a multi-page record against one committed state", e);
+    }
+  }
+
+  /** How long a read or proof against one committed state waits for an open publication to end before it gives the attempt up. */
+  private static final long PUBLICATION_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(20);
+
+  /**
+   * {@link #validateChainRead} of a complete walk against the newest images of ONE committed state: run once no publication is open
+   * (waiting up to {@link #PUBLICATION_WAIT_NANOS} for one to end), and taken only when the publication sequence did not move under it.
+   *
+   * @return the verdict, {@link #CHAIN_READ_CHANGED} also when no validation could run against one state
+   */
+  private int validateAgainstOneCommit(final PageManager pageManager, final CommittedWalk walk, final long headMarker)
+          throws IOException {
+    final long sequence = pageManager.awaitPublicationEnd(PUBLICATION_WAIT_NANOS);
+    if ((sequence & 1) != 0)
+      return CHAIN_READ_CHANGED;
+    final int verdict = validateChainRead(walk.chainTrace, walk.chunks, walk.record, NO_NEXT_CHUNK, headMarker, false);
+    return pageManager.getPublicationSequence() == sequence ? verdict : CHAIN_READ_CHANGED;
+  }
+
+  /** {@link #walkNewestCommitted}: the newest head is no record this read can serve (deleted, or now another kind of slot). */
+  private static final int WALK_NOT_SERVABLE = 0;
+  /** {@link #walkNewestCommitted}: the head collapsed back into a plain record, in {@link CommittedWalk#record}. */
+  private static final int WALK_PLAIN        = 1;
+  /** {@link #walkNewestCommitted}: the chain was walked to its end, in {@link CommittedWalk#record}; the caller validates it. */
+  private static final int WALK_CHAIN        = 2;
+  /** {@link #walkNewestCommitted}: the chain was not walked whole. */
+  private static final int WALK_INCOMPLETE   = 3;
+
+  /** The state of the walks of one {@link #assembleFromNewestCommitted}: the trace is reused by its attempts. */
+  private static final class CommittedWalk {
+    private long[] chainTrace = new long[CHAIN_TRACE_STRIDE * 8];
+    private int    chunks;
+    private Binary record;
+
+    private Binary served(final OffPagePages offPages) {
+      if (offPages != null)
+        for (int chunk = 1; chunk < chunks; ++chunk)
+          offPages.add((int) chainTrace[chunk * CHAIN_TRACE_STRIDE + CHAIN_TRACE_PAGE_NUMBER]);
+      record.position(0);
+      return record;
+    }
+  }
+
+  /**
+   * One walk of {@link #assembleFromNewestCommitted} over the newest committed images, tracing every chunk it read for the validation.
+   *
+   * @return {@link #WALK_NOT_SERVABLE}, {@link #WALK_PLAIN}, {@link #WALK_CHAIN} or {@link #WALK_INCOMPLETE}
+   */
+  private int walkNewestCommitted(final PageId headPageId, final int headSlot, final long headMarker, final CommittedWalk walk)
+          throws IOException {
+    walk.chunks = 0;
+    walk.record = null;
+    final BasePage head = database.getPageManager().getImmutablePage(headPageId, pageSize, false, true);
+    if (head == null || headSlot >= head.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
+      return WALK_NOT_SERVABLE;
+    final int headPosition = getRecordPositionInPage(head, headSlot);
+    if (headPosition == 0)
+      return WALK_NOT_SERVABLE;
+    final long[] headSize = head.readNumberAndSize(headPosition);
+
+    if (headSize[0] != headMarker) {
+      // NO LONGER A CHAIN OF THE SAME KIND: SERVED ONLY WHEN IT IS NOW THE PLAIN SHAPE OF THE SAME KIND OF RECORD
+      final long plainSize;
+      if (headMarker == FIRST_CHUNK && headSize[0] > 0)
+        plainSize = headSize[0];
+      else if (headMarker == FIRST_CHUNK_PLACEHOLDER_CONTENT && headSize[0] < RECORD_PLACEHOLDER_CONTENT)
+        plainSize = -headSize[0];
+      else
+        return WALK_NOT_SERVABLE;
+      // A single page image is one commit by itself. A size that does not fit the page is not a record to serve
+      final int contentPosition = (int) (headPosition + headSize[1]);
+      if ((long) contentPosition + plainSize > head.getMaxContentSize())
+        return WALK_NOT_SERVABLE;
+      final Binary plain = new Binary((int) plainSize);
+      plain.append(head.getImmutableView(contentPosition, (int) plainSize));
+      walk.record = plain;
+      return WALK_PLAIN;
+    }
+
+    long[] chainTrace = walk.chainTrace;
+    int chunks = 0;
+    boolean complete = false;
+    LongHashSet visitedChunks = null;
+    final Binary record = new Binary();
+    try {
+      BasePage page = head;
+      int slot = headSlot;
+      int position = headPosition;
+      long[] size = headSize;
+      while (true) {
+        final int chunkSize = page.readInt((int) (position + size[1]));
+        final long nextChunkPointer = decodeNextChunkLink(page.readLong((int) (position + size[1] + INT_SERIALIZED_SIZE)));
+        record.append(page.getImmutableView((int) (position + size[1] + INT_SERIALIZED_SIZE + LONG_SERIALIZED_SIZE), chunkSize));
+
+        if (chunks * CHAIN_TRACE_STRIDE == chainTrace.length)
+          walk.chainTrace = chainTrace = Arrays.copyOf(chainTrace, chainTrace.length * 2);
+        final int trace = chunks * CHAIN_TRACE_STRIDE;
+        chainTrace[trace + CHAIN_TRACE_PAGE_NUMBER] = page.pageId.getPageNumber();
+        chainTrace[trace + CHAIN_TRACE_PAGE_VERSION] = page.getVersion();
+        chainTrace[trace + CHAIN_TRACE_SLOT] = slot;
+        chainTrace[trace + CHAIN_TRACE_CHUNK_SIZE] = chunkSize;
+        ++chunks;
+        if (chunks == 1) {
+          final Runnable walkHook = committedWalkHookForTesting;
+          if (walkHook != null)
+            walkHook.run();
+        }
+
+        if (nextChunkPointer == NO_NEXT_CHUNK) {
+          complete = true;
+          break;
+        }
+
+        final int chunkPageId = (int) (nextChunkPointer / maxRecordsInPage);
+        if (chunkPageId >= getReadablePageCount())
+          break;
+        if (visitedChunks == null)
+          visitedChunks = new LongHashSet();
+        if (!visitedChunks.add(nextChunkPointer))
+          break;
+
+        page = database.getPageManager().getImmutablePage(new PageId(database, file.getFileId(), chunkPageId), pageSize, false, true);
+        slot = (int) (nextChunkPointer % maxRecordsInPage);
+        if (page == null || slot >= page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
+          break;
+        position = getRecordPositionInPage(page, slot);
+        if (position == 0)
+          break;
+        size = page.readNumberAndSize(position);
+        if (size[0] != NEXT_CHUNK)
+          break;
+      }
+    } catch (final RuntimeException e) {
+      // A chunk read out of bounds: a chain in motion, or a broken one. Either way not one this read can serve as is
+      LogManager.instance().log(this, Level.FINE, "Error assembling the newest committed image of the chain at %s/%d", e,
+              headPageId, headSlot);
+    }
+
+    if (!complete)
+      return WALK_INCOMPLETE;
+    walk.chunks = chunks;
+    walk.record = record;
+    return WALK_CHAIN;
+  }
+
+  /**
+   * {@link #validateChainRead} against the newest images of ONE committed state. A commit puts its pages in the read cache one
+   * at a time, so a validation running while one is published can find the head chunk already at the new commit and a
+   * continuation chunk still at the old one, both equal to what the walk read: a record that never existed accepted as
+   * current, and under {@code REPEATABLE_READ} recorded as the transaction's snapshot of it. The publication sequence tells
+   * whether a publication overlapped the validation ({@link PageManager#getPublicationSequence()}, #9369); when one did, the
+   * validation runs again with the publications held off ({@link PageManager#callWithPublicationsHeld}): the page-manager lock it
+   * ran under before did not exclude the replicated apply (#11283), which on a busy replica was open again on every attempt (#11455). A chain found changed needs no second look: a chunk that differs from the newest image belongs to a commit made after the walk read it.
+   */
+  private int validateChainReadAgainstOneCommit(final long[] chainTrace, final int chunks, final Binary record,
+                                                final long lastNextChunkPointer, final long headMarker) throws IOException {
+    final PageManager pageManager = database.getPageManager();
+    // #11455: WAIT OUT A PUBLICATION IN FLIGHT BEFORE VALIDATING, AS validateAgainstOneCommit DOES. A REPLICA UNDER WRITE LOAD
+    // ALWAYS HAS ONE OPEN, AND WITHOUT THE WAIT EVERY ATTEMPT FAILED AT ONCE ON THE ODD SEQUENCE, SO THE WHOLE RETRY BUDGET WAS SPENT
+    // IN MICROSECONDS ON AN APPLY THAT TAKES MILLISECONDS, AND THE READ FAILED WITH A CONCURRENT MODIFICATION ON A RECORD NOBODY HAD
+    // TOUCHED
+    final long sequence = pageManager.awaitPublicationEnd(PUBLICATION_WAIT_NANOS);
+    final int verdict = validateChainRead(chainTrace, chunks, record, lastNextChunkPointer, headMarker, false);
+    if (verdict == CHAIN_READ_CHANGED || ((sequence & 1) == 0 && pageManager.getPublicationSequence() == sequence))
+      return verdict;
+
+    // #11455: THE REDO HOLDS THE PUBLICATIONS OFF. A REPLICA APPLIES ITS ENTRIES BACK TO BACK WITHOUT THE PAGE-MANAGER LOCK (#11283), SO
+    // A REDO UNDER THAT LOCK FOUND THE NEXT APPLY OPEN ON EVERY ATTEMPT AND THE READ FAILED. THE SEQUENCE IS STILL CHECKED: A HOLD
+    // IS GRANTED ONLY WITH NO PUBLICATION OPEN AND NONE CAN START UNDER IT, SO A MOVE HERE WOULD BE A PUBLISHER THAT BYPASSED IT
+    final Integer held = callAgainstOneCommit(() -> {
+      final long locked = pageManager.getPublicationSequence();
+      if ((locked & 1) != 0)
+        return CHAIN_READ_CHANGED;
+      final int lockedVerdict = validateChainRead(chainTrace, chunks, record, lastNextChunkPointer, headMarker, false);
+      return pageManager.getPublicationSequence() == locked ? lockedVerdict : CHAIN_READ_CHANGED;
+    });
+    // NO MOMENT WITHOUT A PUBLICATION CAME: THE CHAIN IS IN MOTION, WHICH IS WHAT THE RETRY IS FOR
+    return held != null ? held : CHAIN_READ_CHANGED;
+  }
+
+  /**
+   * Runs a proof that a chunk chain is broken against ONE committed state. The proof walks the newest committed images, and a
+   * commit being published puts its pages there one at a time: a head chunk already pointing at a slot its commit has not
+   * published yet reads as a cleaned slot, and that is a permanent verdict, the record reported as corrupted and handed to
+   * CHECK DATABASE FIX. The proof runs once no publication is open (waiting up to {@link #PUBLICATION_WAIT_NANOS} for one to end), and
+   * a proof that a publication overlapped is run again with the publications held off ({@link #callAgainstOneCommit}), the sequence
+   * checked inside it too; a proof that a publication still overlapped, or that found no moment without one, is void. A proof that
+   * finds nothing broken is never doubted: it is the one that changes nothing.
+   */
+  // Package-private: visible for testing
+  String provenAgainstOneCommit(final Callable<String> proof) throws Exception {
+    final PageManager pageManager = database.getPageManager();
+    // #11505: WAIT OUT A PUBLICATION IN FLIGHT BEFORE PROVING, AS validateChainReadAgainstOneCommit DOES (#11455). A REPLICA UNDER
+    // WRITE LOAD ALWAYS HAS ONE OPEN, AND WITHOUT THE WAIT A GENUINELY BROKEN CHAIN WAS NEVER PROVEN: THE READ RETRIED TO EXHAUSTION
+    // AND REPORTED CONTENTION INSTEAD OF POINTING AT CHECK DATABASE FIX
+    final long sequence = pageManager.awaitPublicationEnd(PUBLICATION_WAIT_NANOS);
+    final String reason = proof.call();
+    if (reason == null || ((sequence & 1) == 0 && pageManager.getPublicationSequence() == sequence))
+      return reason;
+    // #11505: THE REDO HOLDS THE PUBLICATIONS OFF. THE PAGE-MANAGER LOCK IT RAN UNDER BEFORE EXCLUDED A LOCAL COMMIT BUT NOT THE
+    // REPLICATED APPLY (#11283), WHICH A BUSY REPLICA HAD OPEN AGAIN ON EVERY ATTEMPT. A PUBLICATION OPEN OR MOVED HERE STILL MAKES
+    // THE PROOF VOID: NOT PROVEN, SO THE CALLER FALLS BACK TO ITS RETRY RATHER THAN CONDEMN A RECORD
+    return callAgainstOneCommit(() -> {
+      final long held = pageManager.getPublicationSequence();
+      if ((held & 1) != 0)
+        return null;
+      final String heldReason = proof.call();
+      return heldReason == null || pageManager.getPublicationSequence() == held ? heldReason : null;
+    });
+  }
+
+  /** Whether every chunk of the traced chain was read from a page this transaction holds, at the version it read. */
+  private boolean isChainPinnedWhole(final TransactionContext transaction, final long[] chainTrace, final int chunks) {
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+      final int trace = chunk * CHAIN_TRACE_STRIDE;
+      final BasePage pinned = transaction.getPinnedPage(
+              new PageId(database, file.getFileId(), (int) chainTrace[trace + CHAIN_TRACE_PAGE_NUMBER]));
+      if (pinned == null || pinned.getVersion() != chainTrace[trace + CHAIN_TRACE_PAGE_VERSION])
+        return false;
+    }
+    return true;
+  }
+
+  /**
+   * Whether the traced chain was read from exactly the page images this transaction validated the record on before
+   * (#9070). A page version names one committed image of the page, so the same (page, version) list is the same chain,
+   * byte for byte.
+   */
+  private static boolean isSnapshotOfThisTransaction(final TransactionContext transaction, final RID rid,
+                                                     final long[] chainTrace, final int chunks) {
+    final long[] snapshot = transaction.getSnapshotChunkChain(rid);
+    if (snapshot == null || snapshot.length != chunks * 2)
+      return false;
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+      final int trace = chunk * CHAIN_TRACE_STRIDE;
+      if (snapshot[chunk * 2] != chainTrace[trace + CHAIN_TRACE_PAGE_NUMBER]
+              || snapshot[chunk * 2 + 1] != chainTrace[trace + CHAIN_TRACE_PAGE_VERSION])
+        return false;
+    }
+    return true;
+  }
+
+  /** The (page, version) pairs of the traced chain, in chain order: what {@link #isSnapshotOfThisTransaction} compares. */
+  private static long[] pagesAndVersions(final long[] chainTrace, final int chunks) {
+    final long[] pairs = new long[chunks * 2];
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+      final int trace = chunk * CHAIN_TRACE_STRIDE;
+      pairs[chunk * 2] = chainTrace[trace + CHAIN_TRACE_PAGE_NUMBER];
+      pairs[chunk * 2 + 1] = chainTrace[trace + CHAIN_TRACE_PAGE_VERSION];
+    }
+    return pairs;
+  }
+
+  /**
+   * Whether a retry of the chain walk reads the page {@code pageId} afresh (#9070): a page the transaction does not
+   * hold is read from the page manager again, and under {@code REPEATABLE_READ} so is one this very read pinned, which
+   * the retry releases first. A page the transaction held before the read (pinned by an earlier read, or modified by the
+   * transaction itself) answers every attempt with the image it already has.
+   */
+  private static boolean isPageReadAfreshByARetry(final TransactionContext transaction, final boolean repeatableRead,
+                                                  final PageId pageId, final long[] chainTrace, final int chunks,
+                                                  final int refreshableChunks) {
+    if (transaction == null || transaction.getPinnedPage(pageId) == null)
+      return true;
+
+    if (repeatableRead && refreshableChunks > 0) {
+      // Pinned, but possibly by this very walk at an earlier chunk on the same page: the newest such chunk says by whom
+      final int pageNumber = pageId.getPageNumber();
+      for (int chunk = chunks - 1; chunk >= 0; --chunk) {
+        final int trace = chunk * CHAIN_TRACE_STRIDE;
+        if (chainTrace[trace + CHAIN_TRACE_PAGE_NUMBER] == pageNumber)
+          return chainTrace[trace + CHAIN_TRACE_REFRESHABLE] != 0;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Releases the pages a failed chain walk pinned itself, the chunks flagged {@link #CHAIN_TRACE_REFRESHABLE} plus the
+   * page of a hop that broke ({@code brokenHopPage}, or -1), so a retry pins their newest copies (#9070).
+   */
+  private void unpinPagesPinnedByThisRead(final TransactionContext transaction, final long[] chainTrace, final int chunks,
+                                          final int brokenHopPage) {
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+      final int trace = chunk * CHAIN_TRACE_STRIDE;
+      if (chainTrace[trace + CHAIN_TRACE_REFRESHABLE] != 0)
+        transaction.unpinPage(new PageId(database, file.getFileId(), (int) chainTrace[trace + CHAIN_TRACE_PAGE_NUMBER]));
+    }
+    if (brokenHopPage >= 0)
+      transaction.unpinPage(new PageId(database, file.getFileId(), brokenHopPage));
+  }
+
+  /**
    * Whether another attempt at {@link #loadMultiPageRecord} could possibly read anything other than what this one
    * just did (#6258).
    * <p>
    * The retry exists for {@code READ_COMMITTED}, where the transaction caches no page: every attempt re-reads the
    * whole chain from the {@link PageManager}, so a read torn by a commit landing mid-walk genuinely reassembles
-   * cleanly on the next pass. Under {@code REPEATABLE_READ} it is a different machine. The retry re-fetches the head
-   * page straight from the page manager, deliberately bypassing the transaction, but the walk takes its continuation
-   * pages from {@link TransactionContext#getPage}, which serves them from the snapshot this transaction has already
-   * pinned. So every attempt pairs a fresh head with the very same tails, reproduces the very same mix, and is
-   * rejected for the very same reason - the whole retry budget spent on a verdict that was settled before the first
-   * retry started, and spent on the slowest read path there is, under contention, on the largest records.
+   * cleanly on the next pass. Under {@code REPEATABLE_READ} a page the transaction held before the read answers every
+   * attempt with the image it already has, so a chunk on such a page that no longer matches the newest commit is
+   * matched against it again at every attempt and fails again: the whole retry budget spent on a verdict that was
+   * settled before the first retry started, on the slowest read path there is, under contention, on the largest
+   * records.
    * <p>
    * The question is answered from the trace rather than from the isolation level, because the isolation level is not
-   * actually what decides it: a retry is worth making when the head page has MOVED (the next walk starts from
-   * different bytes, and may well follow the chain somewhere else entirely), or when any continuation page is one
-   * this transaction has not pinned (it will be re-read, and can differ). When neither holds, the next walk reads
-   * byte for byte what this one read, and the read fails now instead of three chain walks from now.
+   * actually what decides it: a retry is worth making when some page is read afresh by it
+   * ({@link #CHAIN_TRACE_REFRESHABLE}) and every chunk read from a page that is not still matches the newest committed
+   * state (#9070). When either fails, the next walk reproduces the mismatch, and the read fails now instead of three
+   * chain walks from now.
+   *
+   * @param anyPageReadAfresh whether a chunk of the trace, or the page of a hop that broke, is read afresh by a retry.
    *
    * @author Luca Garulli (l.garulli@arcadedata.com)
    */
-  private boolean aRetryWouldReadSomethingElse(final BasePage refreshedFirstPage, final long[] chainTrace,
-                                               final int chunks) {
+  private boolean aRetryWouldReadSomethingElse(final long[] chainTrace, final int chunks, final Binary record,
+                                               final long lastNextChunkPointer, final long headMarker,
+                                               final boolean anyPageReadAfresh) throws IOException {
     if (chunks == 0)
       // Nothing was read: there is no evidence a retry is futile.
       return true;
 
-    if (refreshedFirstPage.getVersion() != chainTrace[/* chunk 0 */ CHAIN_TRACE_PAGE_VERSION])
-      // The head chunk this walk started from is no longer the committed one.
-      return true;
+    if (!anyPageReadAfresh)
+      return false;
 
-    final TransactionContext transaction = database.getTransactionIfExists();
-    if (transaction == null)
-      return true;
-
-    for (int chunk = 1; chunk < chunks; ++chunk) {
-      final PageId pageId = new PageId(database, file.getFileId(),
-              (int) chainTrace[chunk * CHAIN_TRACE_STRIDE + CHAIN_TRACE_PAGE_NUMBER]);
-      if (!transaction.hasPageForRecord(pageId))
-        // Not pinned by this transaction: the next walk reloads it, and it can come back different.
-        return true;
-    }
-
-    return false;
+    // onlyChunksReadAgain: the chunks a retry reads afresh are skipped, a change there is exactly what a retry fixes
+    return validateChainRead(chainTrace, chunks, record, lastNextChunkPointer, headMarker, true) != CHAIN_READ_CHANGED;
   }
 
   /**
@@ -5162,14 +8099,16 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   private String confirmBrokenChunkChain(final RID rid, final long[] chainTrace, final int chunks, final Binary record,
                                          final long lastNextChunkPointer, final long headMarker) {
     try {
-      final String reason = findBrokenChunkChainInNewestCommitted(rid);
-      if (reason == null)
-        // THE COMMITTED CHAIN WALKS CLEANLY: what this read met was a chain in motion, which is what the retry is for.
-        return null;
+      return provenAgainstOneCommit(() -> {
+        final String reason = findBrokenChunkChainInNewestCommitted(rid);
+        if (reason == null)
+          // THE COMMITTED CHAIN WALKS CLEANLY: what this read met was a chain in motion, which is what the retry is for.
+          return null;
 
-      return validateChainRead(chainTrace, chunks, record, lastNextChunkPointer, headMarker) == CHAIN_READ_CHANGED ?
-              null :
-              reason;
+        return validateChainRead(chainTrace, chunks, record, lastNextChunkPointer, headMarker, false) == CHAIN_READ_CHANGED ?
+                null :
+                reason;
+      });
     } catch (final Exception e) {
       // Could not prove corruption (an I/O fault, most likely): fall back to the retry rather than condemn a record.
       LogManager.instance()
@@ -5205,18 +8144,20 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    */
   private String confirmBrokenChunkChainOnDelete(final RID rid, final int chunkId, final long nextChunkPointer) {
     try {
-      final ChunkChainWalk walk = new ChunkChainWalk();
-      final String reason = findBrokenChunkChainInNewestCommitted(rid, walk);
-      if (reason == null)
-        // THE COMMITTED CHAIN WALKS CLEANLY (or the record is no longer a chunked one): contention, which is what
-        // the retry is for.
-        return null;
+      return provenAgainstOneCommit(() -> {
+        final ChunkChainWalk walk = new ChunkChainWalk();
+        final String reason = findBrokenChunkChainInNewestCommitted(rid, walk);
+        if (reason == null)
+          // THE COMMITTED CHAIN WALKS CLEANLY (or the record is no longer a chunked one): contention, which is what
+          // the retry is for.
+          return null;
 
-      if (walk.brokenAtChunk != chunkId || walk.brokenAtPointer != nextChunkPointer)
-        // BROKEN, BUT NOT WHERE THIS DELETE BROKE: a different chain, so a record that moved rather than a corrupt one.
-        return null;
+        if (walk.brokenAtChunk != chunkId || walk.brokenAtPointer != nextChunkPointer)
+          // BROKEN, BUT NOT WHERE THIS DELETE BROKE: a different chain, so a record that moved rather than a corrupt one.
+          return null;
 
-      return reason;
+        return reason;
+      });
     } catch (final Exception e) {
       // Could not prove corruption (an I/O fault, most likely): fall back to the retry rather than condemn a record.
       LogManager.instance()
@@ -5241,9 +8182,12 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    *             the committed image's break against the one it met itself rather than merely agree with it (#6282).
    */
   private String findBrokenChunkChainInNewestCommitted(final RID rid, final ChunkChainWalk walk) throws IOException {
+    if (namesNoSlot(rid.getPosition()))
+      // #14518: no record to walk, and "broken" is what a caller escalates to a FORCE delete
+      return null;
     final int pageNumber = (int) (rid.getPosition() / maxRecordsInPage);
     final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
-    if (pageNumber >= getTotalPages())
+    if (pageNumber >= getReadablePageCount())
       return null;
 
     final BasePage head = database.getPageManager()
@@ -5259,7 +8203,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       // DELETED UNDER THE READ
       return null;
 
-    if (!isChunkHead(head.readNumberAndSize(recordPositionInPage)[0]))
+    if (!isChunkHead(head.readNumber(recordPositionInPage)))
       // NO LONGER A MULTI-PAGE RECORD: the record was rewritten under the read.
       return null;
 
@@ -5292,7 +8236,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
       final int headerPos = (int) (chunkPositionInPage + marker[1]);
       if (page.readInt(headerPos) != chunkSize
-              || page.readLong(headerPos + INT_SERIALIZED_SIZE) != nextChunkPointer)
+              || decodeNextChunkLink(page.readLong(headerPos + INT_SERIALIZED_SIZE)) != nextChunkPointer)
         return false;
 
       final int contentPos = headerPos + INT_SERIALIZED_SIZE + LONG_SERIALIZED_SIZE;
@@ -5363,14 +8307,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   private void writeMultiPageRecord(final RID originalRID, final Binary buffer, MutablePage currentPage, int newPosition,
                                     final int availableSpaceForFirstChunk, final int firstChunkCoverage,
                                     final int slotBytesAlreadyOwned, final boolean isPlaceHolderContent) throws IOException {
-    // DISJOINT-SLOT MERGE (#5381): a multi-page write places chunk records onto pages via inline record-table
-    // writes that bypass create/update/deleteRecordInternal, so it is NOT tracked. A chunk landing on a REUSED
-    // page that also holds a tracked single-slot write would let the rebase re-derive that page from the tracked
-    // slot alone and silently drop the chunk (corrupting the record). Poison every page this write touches so none
-    // of them can be rebased. Poisoning a brand-new page is harmless (new pages are never rebase-tracked). The page
-    // hosting the HEAD chunk is the caller's business (#6129): it either tracked the slot or poisoned the page.
-    final TransactionContext slotTx = database.getTransactionIfExists();
-    final boolean poisonSlots = slotTx != null && slotTx.isSlotMergeEnabled();
+    // The page hosting the HEAD chunk is the caller's business (#6129): it either tracked the slot or poisoned the
+    // page. The pages the continuation chunks land on are poisoned by writeContinuationChunks.
     final MutablePage firstPage = currentPage;
     final int headChunkPageToAvoid = headChunkPageToAvoid(firstPage, firstChunkCoverage);
 
@@ -5410,13 +8348,38 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     // SAVE THE POSITION OF THE POINTER TO THE NEXT CHUNK
     int nextChunkPointerOffset = newPosition;
 
-    newPosition += LONG_SERIALIZED_SIZE;
-
-    final byte[] content = buffer.getContent();
-    int contentOffset = buffer.getContentBeginOffset();
-
     bufferSize -= chunkSize;
-    contentOffset += chunkSize;
+    writeContinuationChunks(originalRID, currentPage, nextChunkPointerOffset, firstChunkCoverage, buffer.getContent(),
+            buffer.getContentBeginOffset() + chunkSize, bufferSize, headChunkPageToAvoid, 0L);
+  }
+
+  /**
+   * Writes {@code bufferSize} bytes of {@code content}, from {@code contentOffset}, as continuation ({@link #NEXT_CHUNK}) chunks on pages other than
+   * {@code currentPage}, linking the first one from the next-chunk pointer at {@code nextChunkPointerOffset} of
+   * {@code currentPage} and ending the last one with {@code chainTail}: 0 for a chain that ends there, or the pointer of
+   * the chunk that used to follow when the content is spliced into the middle of an existing chain (#10669). Written
+   * back exactly as it was read, in whichever encoding the chain used (#10853), so it is never decoded here.
+   * <p>
+   * DISJOINT-SLOT MERGE (#5381): a multi-page write places chunk records onto pages via inline record-table writes that
+   * bypass create/update/deleteRecordInternal, so it is NOT tracked. A chunk landing on a REUSED page that also holds a
+   * tracked single-slot write would let the rebase re-derive that page from the tracked slot alone and silently drop
+   * the chunk (corrupting the record). Every page a chunk lands on is poisoned so none of them can be rebased. Poisoning
+   * a brand-new page is harmless (new pages are never rebase-tracked).
+   *
+   * @param originalRID          the record the chain belongs to, named by the refusal of a link to position 0 (#10701).
+   * @param firstPointerCoverage coverage the pointer written into {@code currentPage} is declared under: the head
+   *                             chunk's coverage for a fresh spill (#6129), 0 otherwise.
+   * @param pageToAvoid          a page the chunks may not land on, or -1 (see {@link #findAvailableSpace}).
+   */
+  private void writeContinuationChunks(final RID originalRID, MutablePage currentPage, int nextChunkPointerOffset,
+                                       final int firstPointerCoverage,
+                                       final byte[] content, int contentOffset, int bufferSize, final int pageToAvoid,
+                                       final long chainTail) throws IOException {
+    final TransactionContext slotTx = database.getTransactionIfExists();
+    final boolean poisonSlots = slotTx != null && slotTx.isSlotMergeEnabled();
+    final MutablePage firstPage = currentPage;
+    int newPosition = 0;
+    int chunkSize;
 
     // WRITE ALL THE REMAINING CHUNKS IN NEW PAGES
     int txPageCounter = getTotalPages();
@@ -5427,9 +8390,10 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       final int spaceNeededForChunk = chunkFootprint(CHUNK_MARKER_BUDGET, bufferSize);
 
       final PageAnalysis pageAnalysis = findAvailableSpace(currentPage.pageId.getPageNumber(), spaceNeededForChunk, txPageCounter,
-              true, headChunkPageToAvoid);
+              true, pageToAvoid);
 
-      if (!pageAnalysis.createNewPage) {
+      // #11788: an existing page other transactions are inserting into is not this chain's to write on
+      if (!pageAnalysis.createNewPage && claimPageForChunks(pageAnalysis.page.pageId.getPageNumber(), database.getTransaction())) {
         nextPage = database.getTransaction().getPageToModify(pageAnalysis.page.pageId, pageSize, false);
 
         if (nextPage.getVersion() != pageAnalysis.page.getVersion()) {
@@ -5457,12 +8421,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
       if (nextPage == null) {
         // CREATE A NEW PAGE
-        // Atomically reserve the next page number to prevent two concurrent transactions
-        // from allocating the same page number (which would cause silent data corruption
-        // when their commits both succeed and overwrite each other's chunks).
-        final int reservedPageNumber = reservedPageCounter.getAndIncrement();
-        nextPage = database.getTransaction().addPage(new PageId(database, file.getFileId(), reservedPageNumber), pageSize);
-        txPageCounter = reservedPageNumber + 1;
+        nextPage = addNewPage();
+        txPageCounter = nextPage.getPageId().getPageNumber() + 1;
         newPosition = contentHeaderSize;
         nextPage.writeUnsignedInt(PAGE_RECORD_TABLE_OFFSET, newPosition);
         nextPage.writeShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET, (short) 1);
@@ -5472,9 +8432,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         slotTx.poisonSlotRebasePage(fileId, nextPage.pageId.getPageNumber());
 
       // WRITE IN THE PREVIOUS PAGE POINTER THE CURRENT POSITION OF THE NEXT CHUNK
-      writeNextChunkPointer(currentPage, nextChunkPointerOffset,
-              (long) nextPage.getPageId().getPageNumber() * maxRecordsInPage + recordIdInPage,
-              currentPage == firstPage ? firstChunkCoverage : 0);
+      linkNextChunk(originalRID, currentPage, nextChunkPointerOffset, nextPage, recordIdInPage,
+              currentPage == firstPage ? firstPointerCoverage : 0);
 
       // The free tail this chunk is about to bite into, measured against the page's maximum content size - the same
       // base every other accounting in this class uses (#6358).
@@ -5499,7 +8458,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       // SAVE THE POSITION OF THE POINTER TO THE NEXT CHUNK
       nextChunkPointerOffset = newPosition + INT_SERIALIZED_SIZE;
       if (lastChunk)
-        nextPage.writeLong(nextChunkPointerOffset, 0L);
+        nextPage.writeLong(nextChunkPointerOffset, chainTail);
 
       newPosition += INT_SERIALIZED_SIZE + LONG_SERIALIZED_SIZE;
 
@@ -5557,6 +8516,94 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    */
   private static int headChunkPageToAvoid(final MutablePage headChunkPage, final int firstChunkCoverage) {
     return firstChunkCoverage == 0 ? -1 : headChunkPage.getPageId().getPageNumber();
+  }
+
+  /**
+   * Links the chunk whose pointer field is at {@code offset} of {@code page} to the continuation chunk just placed at
+   * {@code slot} of {@code nextPage}. Refuses a link whose value would be 0 - position 0 of the bucket - because 0 is the
+   * pointer's "no next chunk" value: written, it would cut the chain at this chunk and leave the record undecodable on its
+   * next read, while the commit reports nothing (#10701). The allocator never offers that slot to a continuation chunk; this
+   * is what makes an allocator that one day does fail the write instead of truncating a record.
+   */
+  private void linkNextChunk(final RID originalRID, final MutablePage page, final int offset, final MutablePage nextPage,
+                             final int slot, final int coverage) {
+    final boolean selfDescribing = database.getConfiguration().getValueAsBoolean(GlobalConfiguration.BUCKET_SELF_DESCRIBING_CHUNK_LINKS);
+    writeNextChunkPointer(page, offset,
+            nextChunkLink(originalRID, getName(), nextPage.getPageId().getPageNumber(), slot, maxRecordsInPage, selfDescribing),
+            coverage);
+  }
+
+  /**
+   * The value of a link to a continuation chunk at {@code slot} of {@code pageNumber}, in the legacy form, refusing the one
+   * value that reads as "no next chunk" (#10701): see {@link #linkNextChunk}.
+   */
+  static long nextChunkLink(final RID originalRID, final String bucketName, final int pageNumber, final int slot,
+                            final int maxRecordsInPage) {
+    return nextChunkLink(originalRID, bucketName, pageNumber, slot, maxRecordsInPage, false);
+  }
+
+  /**
+   * The value of a link to a continuation chunk at {@code slot} of {@code pageNumber}. With {@code selfDescribing} off it is
+   * the legacy absolute position, refusing the one value that reads as "no next chunk" (#10701); with it on it is
+   * {@link #nextChunkLinkOf}, which can name position 0 too (#10949). Package-private and static so the refusal can be tested
+   * without an allocator that hands out position 0.
+   */
+  static long nextChunkLink(final RID originalRID, final String bucketName, final int pageNumber, final int slot,
+                            final int maxRecordsInPage, final boolean selfDescribing) {
+    final long pointer = (long) pageNumber * maxRecordsInPage + slot;
+    if (selfDescribing)
+      return nextChunkLinkOf(pointer);
+    if (pointer == 0L)
+      throw new DatabaseOperationException("Cannot link a continuation chunk of record " + originalRID
+              + " at position 0 of bucket '" + bucketName + "': that value means 'no next chunk' and would truncate the record");
+    return pointer;
+  }
+
+  /**
+   * The bucket position the "pointer to the next chunk" field of a chunk header links to, or {@link #NO_NEXT_CHUNK} when
+   * the chunk is the last of its chain (#10853). Every reader that INTERPRETS the field goes through this and nothing else,
+   * because the field has two encodings and only this method knows both. The one reader that does not interpret it, a
+   * splice that writes the link back unchanged as the tail of a new chunk, goes through {@link #readNextChunkLinkAsStored}
+   * instead, so a search for either name finds every reader of the field (#11036):
+   * <ul>
+   * <li>{@code 0} ends the chain. That is why a LEGACY link cannot name position 0 of the bucket (#10701);</li>
+   * <li>a positive value is a legacy link: the absolute position {@code pageNumber * maxRecordsInPage + slot}, which is
+   * what every database written so far holds;</li>
+   * <li>a negative value is the self-describing form {@code -(position + 1)} ({@link #nextChunkLinkOf}), which can name
+   * position 0. No writer ever stored a negative value in this field, so reading it as a link takes nothing away.</li>
+   * </ul>
+   * The returned value is what the walks compare, put in their loop detectors and hand to each other, so two links to
+   * the same chunk in different encodings are the same link everywhere.
+   * <p>
+   * The writers store the new form only when {@link GlobalConfiguration#BUCKET_SELF_DESCRIBING_CHUNK_LINKS} is on (#10949,
+   * default off), so a database written with the default stays readable by a release that predates the read support.
+   */
+  static long decodeNextChunkLink(final long link) {
+    if (link > 0L)
+      return link;
+    return link == 0L ? NO_NEXT_CHUNK : -(link + 1L);
+  }
+
+  /**
+   * The "pointer to the next chunk" field at {@code offset} of {@code page} exactly as stored, in whichever encoding the
+   * chain used ({@link #decodeNextChunkLink}), for the one reader that never interprets it: a splice that hands it on
+   * verbatim as the tail of the chunk it inserts ({@link #writeContinuationChunks}). The end of chain is 0 in both
+   * encodings, so the copy stays correct whichever form a writer starts storing. Any reader that compares, follows or
+   * frees the link must decode it instead (#11036).
+   */
+  private static long readNextChunkLinkAsStored(final BasePage page, final int offset) {
+    return page.readLong(offset);
+  }
+
+  /**
+   * The self-describing form of a link to the chunk at {@code position}: {@code -(position + 1)}, which
+   * {@link #decodeNextChunkLink} reads back as {@code position}, position 0 included (#10853). Not written by any writer
+   * by default - see {@link #decodeNextChunkLink} for the rollout.
+   */
+  static long nextChunkLinkOf(final long position) {
+    if (position < 0L)
+      throw new IllegalArgumentException("A chunk position cannot be negative: " + position);
+    return -(position + 1L);
   }
 
   /**
@@ -5655,7 +8702,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
     // SAVE THE POSITION OF THE POINTER TO THE NEXT CHUNK
     int nextChunkPointerOffset = newPosition;
-    long nextChunkPointer = currentPage.readLong(nextChunkPointerOffset);
+    long nextChunkPointer = decodeNextChunkLink(currentPage.readLong(nextChunkPointerOffset));
 
     newPosition += LONG_SERIALIZED_SIZE;
 
@@ -5666,7 +8713,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     contentOffset += chunkSize;
 
     // WRITE ALL THE REMAINING CHUNKS IN NEW PAGES
-    long chunkToDeletePointer = bufferSize > 0 ? 0L : nextChunkPointer;
+    long chunkToDeletePointer = bufferSize > 0 ? NO_NEXT_CHUNK : nextChunkPointer;
 
     while (bufferSize > 0) {
       MutablePage nextPage = null;
@@ -5681,7 +8728,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       // can say so. -1 while there is no reused chunk.
       int chunkSizeBefore = -1;
 
-      if (nextChunkPointer > 0) {
+      if (nextChunkPointer != NO_NEXT_CHUNK) {
         final int chunkPageId = (int) (nextChunkPointer / maxRecordsInPage);
         final int chunkPositionInPage = (int) (nextChunkPointer % maxRecordsInPage);
 
@@ -5702,7 +8749,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         newPosition = (int) (recordPositionInPage + recordSize[1]);
         chunkSize = nextPage.readInt(newPosition);
         chunkSizeBefore = chunkSize;
-        nextChunkPointer = nextPage.readLong(newPosition + INT_SERIALIZED_SIZE);
+        nextChunkPointer = decodeNextChunkLink(nextPage.readLong(newPosition + INT_SERIALIZED_SIZE));
 
       } else {
         // CREATE NEW SPACE FOR THE CURRENT AND REMAINING CHUNKS
@@ -5717,7 +8764,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
         final PageAnalysis pageAnalysis = findAvailableSpace(currentPage.pageId.getPageNumber(), totalSpaceNeeded, txPageCounter,
                 true, headChunkPageToAvoid);
-        if (!pageAnalysis.createNewPage) {
+        // #11788: as in writeContinuationChunks, an existing page other transactions are inserting into is not this chain's
+        if (!pageAnalysis.createNewPage && claimPageForChunks(pageAnalysis.page.pageId.getPageNumber(), database.getTransaction())) {
           nextPage = database.getTransaction().getPageToModify(pageAnalysis.page.pageId, pageSize, false);
 
           if (nextPage.getVersion() != pageAnalysis.page.getVersion()) {
@@ -5746,18 +8794,14 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
         if (nextPage == null) {
           // CREATE A NEW PAGE
-          // Atomically reserve the next page number to prevent two concurrent transactions
-          // from allocating the same page number (which would cause silent data corruption).
-          final int reservedPageNumber = reservedPageCounter.getAndIncrement();
-          nextPage = database.getTransaction().addPage(new PageId(database, file.getFileId(), reservedPageNumber), pageSize);
+          nextPage = addNewPage();
           newPosition = contentHeaderSize;
           nextPage.writeUnsignedInt(PAGE_RECORD_TABLE_OFFSET, newPosition);
           nextPage.writeShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET, (short) 1);
         }
 
         // WRITE IN THE PREVIOUS PAGE POINTER THE CURRENT POSITION OF THE NEXT CHUNK
-        writeNextChunkPointer(currentPage, nextChunkPointerOffset,
-                (long) nextPage.getPageId().getPageNumber() * maxRecordsInPage + recordIdInPage,
+        linkNextChunk(originalRID, currentPage, nextChunkPointerOffset, nextPage, recordIdInPage,
                 currentPage == firstPage ? firstChunkCoverage : 0);
 
         // Both branches above - a page the allocator reused and a page created for this chunk - hand out the free
@@ -5824,7 +8868,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     }
 
     // CHECK TO DELETE REMAINING CHUNKS IF THE RECORD SHRUNK
-    if (chunkToDeletePointer > 0) {
+    if (chunkToDeletePointer != NO_NEXT_CHUNK) {
       // CUT THE CHAIN AT THE LAST CHUNK THAT SURVIVES, THEN FREE WHAT FOLLOWS
       writeNextChunkPointer(currentPage, nextChunkPointerOffset, 0L, currentPage == firstPage ? firstChunkCoverage : 0);
       freeChunkChain(originalRID, chunkToDeletePointer);
@@ -5889,7 +8933,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       return false;
 
     // Read BEFORE the write below overwrites the header these two come from.
-    final long chainToFree = page.readLong(chunkHeaderPos + INT_SERIALIZED_SIZE);
+    final long chainToFree = decodeNextChunkLink(page.readLong(chunkHeaderPos + INT_SERIALIZED_SIZE));
     final int previousChunkEnd = chunkHeaderPos + INT_SERIALIZED_SIZE + LONG_SERIALIZED_SIZE + page.readInt(chunkHeaderPos);
 
     final int previousCoverage = page.beginCoveredWrite(chunkBaseImage != null ? MutablePage.COVERAGE_SLOT_MERGE : 0);
@@ -5924,16 +8968,19 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                       TransactionContext.SLOT_KIND_CHUNK_COLLAPSED_TO_PLACEHOLDER_CONTENT :
                       TransactionContext.SLOT_KIND_CHUNK_COLLAPSED_TO_RECORD);
 
-    LogManager.instance().log(this, Level.FINE,
-            "Updated record %s by collapsing its chunk chain back into a plain %srecord (%s threadId=%d)", null, rid,
-            isPlaceHolderContent ? "placeholder content " : "", page, Thread.currentThread().threadId());
+    if (LogManager.instance().isLoggable(this, Level.FINE))
+      LogManager.instance().log(this, Level.FINE,
+              "Updated record %s by collapsing its chunk chain back into a plain %srecord (%s threadId=%d)", null, rid,
+              isPlaceHolderContent ? "placeholder content " : "", page, Thread.currentThread().threadId());
 
     return true;
   }
 
   /**
    * Frees every chunk of a chain, starting at {@code chunkPointer}, by zeroing its slot-table entry on the page that
-   * holds it. Poisons every page it visits: the freed slot is a change no tracked slot image accounts for, so a page
+   * holds it - and only once that slot is proven, from the page itself, to hold a continuation chunk (#10875): a slot
+   * that is free, or holds anything but a {@code NEXT_CHUNK}, stops the walk with nothing written on it. Poisons every
+   * page it frees a chunk on: the freed slot is a change no tracked slot image accounts for, so a page
    * that also carries a tracked write could otherwise be re-derived from that write alone and quietly resurrect the
    * chunk. Never throws on a chain it cannot walk - a broken pointer is logged and the walk stops there, exactly as
    * it did when this was inlined in {@link #updateMultiPageRecord} (the record's own slot has already been rewritten
@@ -5946,13 +8993,33 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     final TransactionContext slotTx = database.getTransactionIfExists();
     final boolean poisonSlots = slotTx != null && slotTx.isSlotMergeEnabled();
 
-    while (chunkPointer > 0) {
+    while (chunkPointer != NO_NEXT_CHUNK) {
       final int chunkPageId = (int) (chunkPointer / maxRecordsInPage);
       final int chunkPositionInPage = (int) (chunkPointer % maxRecordsInPage);
 
       final MutablePage nextPage = database.getTransaction()
               .getPageToModify(new PageId(database, file.getFileId(), chunkPageId), pageSize, false);
       final int recordPositionInPage = getRecordPositionInPage(nextPage, chunkPositionInPage);
+
+      // #10875: the slot is proven to hold a continuation chunk BEFORE its slot-table entry is touched - the same two
+      // conditions updateMultiPageRecord checks on the same chain before it writes. Zeroing first and checking after
+      // freed whatever the slot held when the check failed: harmless for a slot already free, but a slot a concurrent
+      // insert had reused lost its record (gone from scan, count and lookup, in a transaction that committed normally).
+      if (recordPositionInPage == 0) {
+        LogManager.instance().log(this, Level.WARNING,
+                "Stopped freeing the chunk chain of multi-page record %s after it shrunk: the next chunk pointer %d reaches slot %d of page %d, which is already free. The slot was left untouched",
+                originalRID, chunkPointer, chunkPositionInPage, chunkPageId);
+        break;
+      }
+
+      final long[] recordSize = nextPage.readNumberAndSize(recordPositionInPage);
+
+      if (recordSize[0] != NEXT_CHUNK) {
+        LogManager.instance().log(this, Level.WARNING,
+                "Stopped freeing the chunk chain of multi-page record %s after it shrunk: the next chunk pointer %d reaches slot %d of page %d, which does not hold a continuation chunk (marker %d). The slot was left untouched",
+                originalRID, chunkPointer, chunkPositionInPage, chunkPageId, recordSize[0]);
+        break;
+      }
 
       if (poisonSlots)
         slotTx.poisonSlotRebasePage(fileId, nextPage.pageId.getPageNumber());
@@ -5961,25 +9028,11 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       nextPage.writeUnsignedInt(PAGE_RECORD_TABLE_OFFSET + chunkPositionInPage * INT_SERIALIZED_SIZE, 0L);
       freedWithoutClaiming(nextPage);
 
-      if (recordPositionInPage == 0) {
-        LogManager.instance()
-                .log(this, Level.WARNING, "Error on deleting extra part of multi-page record %s after it shrunk", originalRID);
-        break;
-      }
-
-      final long[] recordSize = nextPage.readNumberAndSize(recordPositionInPage);
-
-      if (recordSize[0] != NEXT_CHUNK) {
-        LogManager.instance()
-                .log(this, Level.WARNING, "Error on deleting extra part of multi-page record %s after it shrunk", originalRID);
-        break;
-      }
-
       // #6339: nothing is told to the free-space statistics here, deliberately. The bytes are the page's again, but
       // the chunk leaves a HOLE that the allocator cannot hand out, and what the page will really have on offer is
       // settled by the compression the commit runs on it (compressPageInternal, which reports what it packed). A
       // guess made here would have to be undone there.
-      chunkPointer = nextPage.readLong((int) (recordPositionInPage + recordSize[1]) + INT_SERIALIZED_SIZE);
+      chunkPointer = decodeNextChunkLink(nextPage.readLong((int) (recordPositionInPage + recordSize[1]) + INT_SERIALIZED_SIZE));
     }
   }
 
@@ -6080,23 +9133,96 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                                    final int contentSize) throws IOException {
     final int pageOccupiedInBytes = getPageOccupiedInBytes(page, lastRecordPositionInPage, recordPositionInPage, recordSize);
     final int spaceAvailableInCurrentPage = page.getMaxContentSize() - pageOccupiedInBytes;
-    final int contentSizeLength = Binary.getNumberSpace(isPlaceHolder ? -1L * contentSize : contentSize);
-    final int additionalSpaceNeeded = (int) (contentSize + contentSizeLength - recordSize[0] - recordSize[1]);
+    final int additionalSpaceNeeded = growthAdditionalSpace(recordSize, isPlaceHolder, contentSize);
 
     if (additionalSpaceNeeded >= spaceAvailableInCurrentPage)
       // NOT ENOUGH ROOM LEFT IN THE PAGE
       return false;
 
-    // THERE IS SPACE LEFT IN THE PAGE, SHIFT ON THE RIGHT THE EXISTENT RECORDS
-    if (lastRecordPositionInPage != recordPositionInPage)
-      // NOT LAST RECORD IN PAGE, SHIFT NEXT RECORDS
-      shiftFollowingRecordsRight(page, recordCountInPage, (int) (recordPositionInPage + recordSize[0] + recordSize[1]),
-              pageOccupiedInBytes, additionalSpaceNeeded);
+    // #9483: what follows the record moves right by exactly the bytes the record gains, so a packed page stays packed,
+    // and the statistics are told the exact free tail below. Declared here rather than at the callers because both
+    // halves of that promise are made here; a growth that does not fit returned above, writing nothing.
+    final boolean previousPackedWrite = page.beginPackedWrite();
+    try {
+      // THERE IS SPACE LEFT IN THE PAGE, SHIFT ON THE RIGHT THE EXISTENT RECORDS
+      if (lastRecordPositionInPage != recordPositionInPage)
+        // NOT LAST RECORD IN PAGE, SHIFT NEXT RECORDS
+        shiftFollowingRecordsRight(page, recordCountInPage, (int) (recordPositionInPage + recordSize[0] + recordSize[1]),
+                pageOccupiedInBytes, additionalSpaceNeeded);
 
-    recordSize[1] = page.writeNumber(recordPositionInPage, isPlaceHolder ? -1L * contentSize : contentSize);
-    page.writeByteArray((int) (recordPositionInPage + recordSize[1]), content, contentOffset, contentSize);
+      recordSize[1] = page.writeNumber(recordPositionInPage, isPlaceHolder ? -1L * contentSize : contentSize);
+      page.writeByteArray((int) (recordPositionInPage + recordSize[1]), content, contentOffset, contentSize);
+    } finally {
+      page.endPackedWrite(previousPackedWrite);
+    }
 
     updatePageStatistics(page, spaceAvailableInCurrentPage, -additionalSpaceNeeded);
+    return true;
+  }
+
+  /**
+   * Bytes a record stored as {@code recordSize} gains when rewritten with {@code contentSize} bytes of content, size
+   * marker included: what {@link #growRecordInPage} has to take from the page's free tail.
+   */
+  private static int growthAdditionalSpace(final long[] recordSize, final boolean isPlaceHolder, final int contentSize) {
+    final int contentSizeLength = Binary.getNumberSpace(isPlaceHolder ? -1L * contentSize : contentSize);
+    return (int) (contentSize + contentSizeLength - recordSize[0] - recordSize[1]);
+  }
+
+  /**
+   * Whether {@link #growRecordInPage} would host the growth in the page's free tail as the page stands, by the very
+   * same arithmetic. Reads only.
+   */
+  private boolean growthFitsFreeTail(final MutablePage page, final int lastRecordPositionInPage,
+                                     final int recordPositionInPage, final long[] recordSize, final boolean isPlaceHolder,
+                                     final int contentSize) throws IOException {
+    final int pageOccupiedInBytes = getPageOccupiedInBytes(page, lastRecordPositionInPage, recordPositionInPage, recordSize);
+    return growthAdditionalSpace(recordSize, isPlaceHolder, contentSize) < page.getMaxContentSize() - pageOccupiedInBytes;
+  }
+
+  /**
+   * Packs the holes of a page in the middle of a transaction, so a write that needs room is judged against the page
+   * the commit would leave rather than against its free tail alone (#10700). The same layout transformation
+   * {@link #compressPageInternal} runs at commit - the slot-table repair, the defrag, the measured free tail handed to
+   * the statistics - with one difference that matters before the commit and not at it: the slot table keeps its
+   * length. Trimming the trailing freed slots would let an insert of this same transaction (the content record of a
+   * spill, a continuation chunk) be handed a slot it deleted, which the allocator otherwise never does.
+   * <p>
+   * The caller must poison the page for the commit-time merges when this returns true, and re-derive every offset it
+   * holds on it: every record past the first hole moved.
+   *
+   * @return true when the page had holes and they were closed; false when it had none, in which case nothing has been
+   * written.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  private boolean packPageHoles(final MutablePage page, final short recordCountInPage) throws IOException {
+    if (packedContentEnd(page, recordCountInPage) > 0)
+      // NO HOLE: THE CHEAP WALK PROVES IT WITHOUT BUILDING THE LIST
+      return false;
+
+    final List<int[]> orderedRecordContentInPage = getOrderedRecordsInPage(page, recordCountInPage, page);
+    if (orderedRecordContentInPage.isEmpty())
+      return false;
+
+    final List<int[]> holes = computePageHoles(orderedRecordContentInPage);
+    if (holes.isEmpty())
+      return false;
+
+    if (CHECK_FREE_SPACE_CLAIMS)
+      verifyFreeSpaceClaim(page, freeTailInPage(page, orderedRecordContentInPage), recordCountInPage);
+
+    defragPage(page, holes, recordCountInPage);
+    wipeOutFreeSpace(page, recordCountInPage);
+
+    int contentEndInPage = contentHeaderSize;
+    for (final int[] record : orderedRecordContentInPage)
+      contentEndInPage += record[1];
+    accountCompressedPage(page, contentEndInPage);
+
+    if (LogManager.instance().isLoggable(this, Level.FINE))
+      LogManager.instance().log(this, Level.FINE, "Packed %d holes of page %s to make room for a growth (threadId=%d)",
+              holes.size(), page.pageId, Thread.currentThread().threadId());
     return true;
   }
 
@@ -6179,6 +9305,423 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   /**
+   * Releases at least {@code bytesNeeded} bytes into the free tail of {@code page} on behalf of the record in slot
+   * {@code positionInPage}, which needs them to host a placeholder pointer, by having OTHER records of the page give them
+   * (#10637, #10669, #10859). One donor is preferred, in this order: a plain record moved behind a pointer of its own
+   * ({@link #relocateANeighbourOffPage}), the trailing content of a chunk moved into a new continuation chunk
+   * ({@link #moveAChunkTailOffPage}), a placeholder's CONTENT record turned into the head of a chunk chain
+   * ({@link #chunkAPlaceholderContentOffPage}). When no single record can give all the bytes, several give a part each:
+   * only when the bytes every record of the page can give add up to less than what is missing is nothing written at all.
+   * <p>
+   * The caller must poison the page for the commit-time merges when this returns true, and must re-derive every offset
+   * it holds on the page: the records after each donor moved left, possibly its own.
+   *
+   * @param recordSize the size and marker size of the record being made room for, unchanged by the donors.
+   *
+   * @return true when the free tail grew by at least {@code bytesNeeded}; false when the records of the page cannot
+   * release them, in which case nothing has been written.
+   */
+  private boolean releaseBytesFromOtherRecords(final MutablePage page, final short recordCountInPage, final int positionInPage,
+                                               final int bytesNeeded, final long[] recordSize) throws IOException {
+    int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
+    int pageOccupiedInBytes = getPageOccupiedInBytes(page, getLastRecordPositionInPage(page, recordCountInPage),
+            recordPositionInPage, recordSize);
+    if (relocateANeighbourOffPage(page, recordCountInPage, recordPositionInPage, bytesNeeded, bytesNeeded,
+            pageOccupiedInBytes, page.getMaxContentSize() - pageOccupiedInBytes) > 0
+            || moveAChunkTailOffPage(page, recordCountInPage, recordPositionInPage, bytesNeeded, false,
+            pageOccupiedInBytes, page.getMaxContentSize() - pageOccupiedInBytes) > 0
+            || chunkAPlaceholderContentOffPage(page, recordCountInPage, recordPositionInPage, bytesNeeded, false,
+            pageOccupiedInBytes, page.getMaxContentSize() - pageOccupiedInBytes) > 0)
+      return true;
+
+    // #10859: no record can give every byte on its own. Several can, each a part, as long as together they hold enough:
+    // checked up front so that a page that cannot is refused with nothing written, as it always was.
+    if (releasableBytesInPage(page, recordCountInPage, recordPositionInPage) < bytesNeeded)
+      return false;
+
+    int remaining = bytesNeeded;
+    while (remaining > 0) {
+      // The donors before this record moved it left: every offset is re-derived from the page itself on each round.
+      recordPositionInPage = getRecordPositionInPage(page, positionInPage);
+      pageOccupiedInBytes = getPageOccupiedInBytes(page, getLastRecordPositionInPage(page, recordCountInPage),
+              recordPositionInPage, recordSize);
+      final int freeTailInPage = page.getMaxContentSize() - pageOccupiedInBytes;
+
+      int released = relocateANeighbourOffPage(page, recordCountInPage, recordPositionInPage, remaining, 1,
+              pageOccupiedInBytes, freeTailInPage);
+      if (released == 0)
+        released = moveAChunkTailOffPage(page, recordCountInPage, recordPositionInPage, remaining, true,
+                pageOccupiedInBytes, freeTailInPage);
+      if (released == 0)
+        released = chunkAPlaceholderContentOffPage(page, recordCountInPage, recordPositionInPage, remaining, true,
+                pageOccupiedInBytes, freeTailInPage);
+      if (released == 0)
+        // Unreachable while releasableBytesInPage and the three donors agree on what each record can give: every round
+        // takes at least one byte from a record that had it, and gives nothing back. Refused, rather than looping.
+        throw new DatabaseOperationException(
+                "Cannot release " + remaining + " more bytes on page " + page.getPageId() + " of bucket '" + componentName
+                        + "' although its records were counted able to");
+      remaining -= released;
+    }
+    return true;
+  }
+
+  /**
+   * Bytes the records of {@code page} other than the one at {@code excludedRecordPositionInPage} can release into its
+   * free tail between them: a plain record its footprint beyond a pointer's, a chunk all of its content but one byte,
+   * a placeholder's CONTENT record its footprint beyond that of a head chunk carrying one byte. Exactly what
+   * {@link #relocateANeighbourOffPage}, {@link #moveAChunkTailOffPage} and {@link #chunkAPlaceholderContentOffPage}
+   * take from each, so the sum is what the three can release together, and what one of them takes from a record is
+   * taken from this sum.
+   */
+  private int releasableBytesInPage(final MutablePage page, final short recordCountInPage,
+                                    final int excludedRecordPositionInPage) throws IOException {
+    int releasable = 0;
+    for (int pos = 0; pos < recordCountInPage; ++pos) {
+      final int candidatePositionInPage = getRecordPositionInPage(page, pos);
+      if (candidatePositionInPage < contentHeaderSize || candidatePositionInPage == excludedRecordPositionInPage)
+        continue;
+
+      final long[] candidateSize = page.readNumberAndSize(candidatePositionInPage);
+      if (candidateSize[0] > 0)
+        releasable += Math.max(0, (int) (candidateSize[0] + candidateSize[1]) - PLACEHOLDER_POINTER_FOOTPRINT);
+      else if (isChunkHead(candidateSize[0]) || candidateSize[0] == NEXT_CHUNK)
+        releasable += Math.max(0, page.readInt(candidatePositionInPage + (int) candidateSize[1]) - 1);
+      else if (candidateSize[0] < RECORD_PLACEHOLDER_CONTENT)
+        releasable += Math.max(0, (int) (candidateSize[1] - candidateSize[0]) - PLACEHOLDER_CONTENT_HEAD_MINIMUM_FOOTPRINT);
+    }
+    return releasable;
+  }
+
+  /**
+   * Releases bytes into the free tail of {@code page} by moving one of its plain records behind a placeholder POINTER
+   * (#10637): the record's content is re-created as placeholder content on another page, its slot keeps its RID and now
+   * holds the 9-byte pointer, and everything stored after it moves left by the bytes the slot no longer needs. The donor
+   * is the SMALLEST plain record that can release at least {@code minimumRelease} bytes, so the fewest bytes leave the
+   * page; the record at {@code excludedRecordPositionInPage} - the one the caller is making room for - is never picked,
+   * and neither is a record that already lives behind a pointer, a pointer, or a chunk.
+   * <p>
+   * This is the shape every reader already understands: it is what an update spilling a small record writes, and the
+   * reads follow the pointer. The caller must poison the page for the commit-time merges when this releases anything,
+   * and must re-derive every offset it holds on the page - the records after the donor, possibly its own, have moved.
+   *
+   * @param page                         the page to release bytes on.
+   * @param recordCountInPage            number of slot-table entries.
+   * @param excludedRecordPositionInPage content offset of the record that needs the bytes.
+   * @param bytesNeeded                  the bytes the free tail must gain: a donor releasing that many is preferred.
+   * @param minimumRelease               the fewest bytes a donor may release: {@code bytesNeeded} for a single donor,
+   *                                     1 when several share the bytes (#10859).
+   * @param pageOccupiedInBytes          the byte at which the page's used content ends.
+   * @param freeTailInPage               the page's free tail before the release.
+   *
+   * @return the bytes released, at least {@code minimumRelease}; 0 when no record of the page could release them, in
+   * which case nothing has been written.
+   */
+  private int relocateANeighbourOffPage(final MutablePage page, final short recordCountInPage,
+                                        final int excludedRecordPositionInPage, final int bytesNeeded, final int minimumRelease,
+                                        final int pageOccupiedInBytes, final int freeTailInPage) throws IOException {
+    int donorPositionInPage = -1;
+    long[] donorSize = null;
+    int donorFootprint = Integer.MAX_VALUE;
+    boolean donorReleasesAll = false;
+    for (int pos = 0; pos < recordCountInPage; ++pos) {
+      final int candidatePositionInPage = getRecordPositionInPage(page, pos);
+      if (candidatePositionInPage < contentHeaderSize || candidatePositionInPage == excludedRecordPositionInPage)
+        continue;
+
+      final long[] candidateSize = page.readNumberAndSize(candidatePositionInPage);
+      if (candidateSize[0] <= 0)
+        // DELETED, A POINTER, A CHUNK OR SOMEBODY ELSE'S PLACEHOLDER CONTENT: NOTHING THAT CAN MOVE BEHIND A POINTER
+        continue;
+
+      final int footprint = (int) (candidateSize[0] + candidateSize[1]);
+      final int releasable = footprint - PLACEHOLDER_POINTER_FOOTPRINT;
+      if (releasable < minimumRelease)
+        continue;
+
+      // The smallest record releasing every byte needed; failing that (several donors share them), the biggest part.
+      final boolean releasesAll = releasable >= bytesNeeded;
+      if (donorPositionInPage < 0 || (releasesAll && !donorReleasesAll)//
+              || (releasesAll && footprint < donorFootprint) || (!releasesAll && !donorReleasesAll && footprint > donorFootprint)) {
+        donorPositionInPage = candidatePositionInPage;
+        donorSize = candidateSize;
+        donorFootprint = footprint;
+        donorReleasesAll = releasesAll;
+      }
+    }
+
+    if (donorPositionInPage < 0)
+      return 0;
+
+    // Created BEFORE this page changes: the page has less free tail than the donor's content, so it cannot land here
+    final byte[] donorContent = new byte[(int) donorSize[0]];
+    page.readByteArray((int) (donorPositionInPage + donorSize[1]), donorContent, 0, donorContent.length);
+    final RID contentRID = createRecordInternal(new Binary(donorContent), true);
+
+    final int markerSize = page.writeNumber(donorPositionInPage, RECORD_PLACEHOLDER_POINTER);
+    page.writeLong(donorPositionInPage + markerSize, contentRID.getPosition());
+
+    final int released = donorFootprint - markerSize - LONG_SERIALIZED_SIZE;
+    releaseBytesAfter(page, recordCountInPage, donorPositionInPage + donorFootprint, released, pageOccupiedInBytes,
+            freeTailInPage);
+
+    if (LogManager.instance().isLoggable(this, Level.FINE))
+      LogManager.instance().log(this, Level.FINE,
+              "Moved the record at offset %d of page %s behind a placeholder pointer to release %d bytes (threadId=%d)",
+              donorPositionInPage, page, released, Thread.currentThread().threadId());
+    return released;
+  }
+
+  /**
+   * Releases bytes into the free tail of {@code page} by moving the trailing content of one of its chunks - a head
+   * chunk, of a record or of a placeholder's content, or a continuation chunk - into a new continuation chunk spliced
+   * into the chain right after it (#10669). It is the fallback of {@link #relocateANeighbourOffPage} for a page that
+   * holds no plain record able to give the bytes, typically because the head chunk of a record that spilled took the
+   * page's whole free tail: that very chunk is the one that gives them back.
+   * <p>
+   * The record the chunk belongs to keeps its RID and its content, one hop longer: the chunk keeps its slot, its marker
+   * and its next-chunk pointer offset, declares fewer content bytes and points to the new chunk, which points to
+   * whatever the chunk pointed to before. Every chunk keeps at least one byte of content, so the chain stays one that
+   * {@code loadMultiPageRecord} and {@code check} accept. The chunk picked is the head chunk of a record of this page
+   * when there is one (see the loop for why), the one with the most content among those, and the record at
+   * {@code excludedRecordPositionInPage} is never picked.
+   * <p>
+   * As for {@link #relocateANeighbourOffPage}, the caller must poison the page for the commit-time merges when this
+   * releases anything and re-derive every offset it holds on the page: the records after the chunk moved left. The
+   * page the new chunk lands on is poisoned here, as every page a continuation chunk lands on is.
+   *
+   * @param bytesNeeded the bytes the free tail must gain; at most these are taken.
+   * @param partial     false to take all of {@code bytesNeeded} from one chunk or none; true to take what the chunk
+   *                    with the most content can spare, up to {@code bytesNeeded} (several donors, #10859).
+   *
+   * @return the bytes released; 0 when no chunk of the page can give them, in which case nothing has been written.
+   */
+  private int moveAChunkTailOffPage(final MutablePage page, final short recordCountInPage,
+                                    final int excludedRecordPositionInPage, final int bytesNeeded, final boolean partial,
+                                    final int pageOccupiedInBytes, final int freeTailInPage) throws IOException {
+    int chunkPositionInPage = -1;
+    int chunkSlot = -1;
+    int chunkMarkerSize = 0;
+    int donorChunkSize = 0;
+    boolean chunkIsRecordHead = false;
+    for (int pos = 0; pos < recordCountInPage; ++pos) {
+      final int candidatePositionInPage = getRecordPositionInPage(page, pos);
+      if (candidatePositionInPage < contentHeaderSize || candidatePositionInPage == excludedRecordPositionInPage)
+        continue;
+
+      final long candidateMarker = page.readNumber(candidatePositionInPage);
+      if (!isChunkHead(candidateMarker) && candidateMarker != NEXT_CHUNK)
+        continue;
+
+      final int candidateMarkerSize = page.readNumberSize(candidatePositionInPage);
+      final int candidateChunkSize = page.readInt(candidatePositionInPage + candidateMarkerSize);
+      if (candidateChunkSize <= (partial ? 1 : bytesNeeded))
+        // THE CHUNK MUST KEEP AT LEAST ONE BYTE OF CONTENT
+        continue;
+
+      // The head chunk of a record of THIS page first, whatever its size: its chain is covered by the poison this page
+      // gets anyway. A continuation chunk, or the head of a placeholder's content, belongs to a record whose slot is on
+      // another page, and an update of that record in this same transaction compares the off-page fingerprint it took
+      // at save() with one taken at commit: carryOffPageFingerprints keeps that comparison about OTHER transactions
+      // (#10859), but the record that already lives on this page is still the cheaper one to lengthen.
+      final boolean candidateIsRecordHead = candidateMarker == FIRST_CHUNK;
+      if (chunkPositionInPage < 0 || (candidateIsRecordHead && !chunkIsRecordHead)
+              || (candidateIsRecordHead == chunkIsRecordHead && candidateChunkSize > donorChunkSize)) {
+        chunkPositionInPage = candidatePositionInPage;
+        chunkSlot = pos;
+        chunkMarkerSize = candidateMarkerSize;
+        donorChunkSize = candidateChunkSize;
+        chunkIsRecordHead = candidateIsRecordHead;
+      }
+    }
+
+    if (chunkPositionInPage < 0)
+      return 0;
+
+    final int released = Math.min(bytesNeeded, donorChunkSize - 1);
+    final int chunkSizeOffset = chunkPositionInPage + chunkMarkerSize;
+    final int nextChunkPointerOffset = chunkSizeOffset + INT_SERIALIZED_SIZE;
+    final int contentOffset = nextChunkPointerOffset + LONG_SERIALIZED_SIZE;
+    final int keptChunkSize = donorChunkSize - released;
+
+    final byte[] movedContent = new byte[released];
+    page.readByteArray(contentOffset + keptChunkSize, movedContent, 0, released);
+    final long chainTail = readNextChunkLinkAsStored(page, nextChunkPointerOffset);
+
+    final RID[] fingerprintsToCarry = offPageFingerprintsStillCurrent();
+
+    // Written BEFORE this page changes, and kept off it: the page has far less free tail than a chunk header. The new
+    // chunk is linked from this chunk's next-chunk pointer, whose offset the shift below does not move. Should the write
+    // fail part way, whatever it allocated lives only in this transaction's pages and goes with its rollback. The pointer
+    // is rewritten under no coverage span: the caller poisons this page, so no merge replays any write on it. The page
+    // the new chunk lands on is never this one, so the offsets the caller re-derives here are not disturbed by it.
+    // The donor chunk may be a continuation chunk of a record whose head is elsewhere: its own slot is what names it.
+    writeContinuationChunks(new RID(fileId, recordPosition(page.getPageId().getPageNumber(), maxRecordsInPage, chunkSlot)),
+            page, nextChunkPointerOffset, 0, movedContent, 0, released,
+            page.getPageId().getPageNumber(), chainTail);
+
+    page.writeInt(chunkSizeOffset, keptChunkSize);
+
+    releaseBytesAfter(page, recordCountInPage, chunkPositionInPage + chunkFootprint(chunkMarkerSize, donorChunkSize),
+            released, pageOccupiedInBytes, freeTailInPage);
+
+    carryOffPageFingerprints(fingerprintsToCarry);
+
+    if (LogManager.instance().isLoggable(this, Level.FINE))
+      LogManager.instance().log(this, Level.FINE,
+              "Moved the last %d bytes of the chunk at offset %d of page %s into a new continuation chunk (threadId=%d)",
+              released, chunkPositionInPage, page, Thread.currentThread().threadId());
+    return released;
+  }
+
+  /**
+   * Releases bytes into the free tail of {@code page} by turning one of its placeholder CONTENT records into the head of
+   * a chunk chain (#10859): the slot keeps its RID - the one the pointer on another page holds - and becomes a
+   * {@link #FIRST_CHUNK_PLACEHOLDER_CONTENT} head carrying the start of the content, the rest moving into a new
+   * continuation chunk on another page. That is the shape a placeholder whose content no page could host has had since
+   * #6196, so every reader already follows it. A content record cannot be moved behind a pointer of its own (the pointer
+   * referencing it is on another page, and nothing points back to it), which is why it was the one record a page could
+   * not ask for bytes before.
+   * <p>
+   * The record picked is the one with the most bytes to spare; a content record too short to carry a chunk header plus
+   * one byte in less room than it holds now is never picked. As for {@link #relocateANeighbourOffPage}, the caller must
+   * poison the page and re-derive its offsets when this releases anything.
+   *
+   * @param bytesNeeded the bytes the free tail must gain; at most these are taken.
+   * @param partial     as for {@link #moveAChunkTailOffPage}.
+   *
+   * @return the bytes released; 0 when no content record of the page can give them, in which case nothing has been
+   * written.
+   */
+  private int chunkAPlaceholderContentOffPage(final MutablePage page, final short recordCountInPage,
+                                              final int excludedRecordPositionInPage, final int bytesNeeded,
+                                              final boolean partial, final int pageOccupiedInBytes, final int freeTailInPage)
+          throws IOException {
+    int donorPositionInPage = -1;
+    int donorSlot = -1;
+    long[] donorSize = null;
+    int donorReleasable = 0;
+    for (int pos = 0; pos < recordCountInPage; ++pos) {
+      final int candidatePositionInPage = getRecordPositionInPage(page, pos);
+      if (candidatePositionInPage < contentHeaderSize || candidatePositionInPage == excludedRecordPositionInPage)
+        continue;
+
+      final long[] candidateSize = page.readNumberAndSize(candidatePositionInPage);
+      if (candidateSize[0] >= RECORD_PLACEHOLDER_CONTENT)
+        continue;
+
+      final int releasable = (int) (candidateSize[1] - candidateSize[0]) - PLACEHOLDER_CONTENT_HEAD_MINIMUM_FOOTPRINT;
+      if (releasable >= (partial ? 1 : bytesNeeded) && releasable > donorReleasable) {
+        donorPositionInPage = candidatePositionInPage;
+        donorSlot = pos;
+        donorSize = candidateSize;
+        donorReleasable = releasable;
+      }
+    }
+
+    if (donorPositionInPage < 0)
+      return 0;
+
+    final int released = Math.min(bytesNeeded, donorReleasable);
+    final int contentSize = (int) -donorSize[0];
+    final int footprint = (int) donorSize[1] + contentSize;
+    final byte[] content = new byte[contentSize];
+    page.readByteArray(donorPositionInPage + (int) donorSize[1], content, 0, contentSize);
+
+    final int headMarkerSize = Binary.getNumberSpace(FIRST_CHUNK_PLACEHOLDER_CONTENT);
+    final int keptChunkSize = footprint - released - chunkFootprint(headMarkerSize, 0);
+    final int nextChunkPointerOffset = donorPositionInPage + headMarkerSize + INT_SERIALIZED_SIZE;
+
+    final RID[] fingerprintsToCarry = offPageFingerprintsStillCurrent();
+
+    // The content is in hand, so the pointer the continuation chunk writes over its bytes loses nothing. Kept off this
+    // page, exactly as moveAChunkTailOffPage keeps the chunk it writes.
+    writeContinuationChunks(new RID(fileId, recordPosition(page.getPageId().getPageNumber(), maxRecordsInPage, donorSlot)),
+            page, nextChunkPointerOffset, 0, content, keptChunkSize, contentSize - keptChunkSize,
+            page.getPageId().getPageNumber(), 0L);
+
+    final int markerSize = page.writeNumber(donorPositionInPage, FIRST_CHUNK_PLACEHOLDER_CONTENT);
+    assert markerSize == headMarkerSize;
+    page.writeInt(donorPositionInPage + markerSize, keptChunkSize);
+    page.writeByteArray(nextChunkPointerOffset + LONG_SERIALIZED_SIZE, content, 0, keptChunkSize);
+
+    releaseBytesAfter(page, recordCountInPage, donorPositionInPage + footprint, released, pageOccupiedInBytes,
+            freeTailInPage);
+
+    carryOffPageFingerprints(fingerprintsToCarry);
+
+    if (LogManager.instance().isLoggable(this, Level.FINE))
+      LogManager.instance().log(this, Level.FINE,
+              "Turned the placeholder content at offset %d of page %s into a chunk chain to release %d bytes (threadId=%d)",
+              donorPositionInPage, page, released, Thread.currentThread().threadId());
+    return released;
+  }
+
+  /**
+   * Moves everything stored from {@code from} to the end of the page's content {@code released} bytes to the left,
+   * fixes the slot-table offsets of the records that moved and hands the bytes to the free tail: the second half of
+   * every donor above, whose own footprint just shrank by {@code released} bytes ending at {@code from}.
+   */
+  private void releaseBytesAfter(final MutablePage page, final short recordCountInPage, final int from, final int released,
+                                 final int pageOccupiedInBytes, final int freeTailInPage) throws IOException {
+    if (pageOccupiedInBytes > from)
+      page.move(from, from - released, pageOccupiedInBytes - from);
+
+    for (int pos = 0; pos < recordCountInPage; ++pos) {
+      final int recordPositionInPage = getRecordPositionInPage(page, pos);
+      if (recordPositionInPage >= from && recordPositionInPage < pageOccupiedInBytes)
+        page.writeUnsignedInt(PAGE_RECORD_TABLE_OFFSET + pos * INT_SERIALIZED_SIZE, recordPositionInPage - released);
+    }
+
+    updatePageStatistics(page, freeTailInPage, released);
+  }
+
+  /**
+   * The records of this bucket the current transaction took for update with an off-page fingerprint that still
+   * describes them, taken right before one of this transaction's own writes changes the part of a record kept off its
+   * page (#10859): shrinking a continuation chunk or a placeholder's content head, or turning a placeholder's content
+   * into a chunk chain. Such a write is not a concurrent modification, but the fingerprint taken at {@code save()}
+   * cannot tell: compared at commit it would refuse the update of that record - for a placeholder's content with a
+   * {@link com.arcadedb.exception.ConcurrentModificationException}, which a retry meets again. A fingerprint that no
+   * longer matches here was already changed by another transaction, and is left as it is so the commit still says so.
+   *
+   * @return the records to {@link #carryOffPageFingerprints carry}, or null when there is none.
+   */
+  private RID[] offPageFingerprintsStillCurrent() throws IOException {
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx == null)
+      return null;
+
+    final RID[] fingerprinted = tx.getOffPageFingerprintedRecords(fileId);
+    if (fingerprinted == null)
+      return null;
+
+    int current = 0;
+    for (final RID rid : fingerprinted) {
+      final Long captured = tx.getOffPageFingerprint(rid);
+      if (captured != null && captured == offPageContentFingerprint(rid, recordPageInTransaction(rid), tx.isSlotMergeEnabled()))
+        fingerprinted[current++] = rid;
+    }
+    return current == 0 ? null : Arrays.copyOf(fingerprinted, current);
+  }
+
+  /** Re-takes, after this transaction's own write, the fingerprints {@link #offPageFingerprintsStillCurrent} vouched for. */
+  private void carryOffPageFingerprints(final RID[] rids) throws IOException {
+    if (rids == null)
+      return;
+
+    final TransactionContext tx = database.getTransaction();
+    for (final RID rid : rids)
+      tx.setOffPageFingerprint(rid, offPageContentFingerprint(rid, recordPageInTransaction(rid), tx.isSlotMergeEnabled()));
+  }
+
+  /** The page holding {@code rid}'s slot, as the current transaction sees it, without taking it for modification. */
+  private BasePage recordPageInTransaction(final RID rid) throws IOException {
+    return database.getTransaction()
+            .getPage(new PageId(database, fileId, (int) (rid.getPosition() / maxRecordsInPage)), pageSize);
+  }
+
+  /**
    * Highest content offset in use in {@code page}, or -1 when no slot below {@code totalRecords} holds one. A 0
    * entry in the record table is a hole left by a delete, not a record at content offset 0 (the page header lives
    * there), so it is skipped - see {@link #contentEndOffset}.
@@ -6194,8 +9737,11 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   /**
-   * @param multiPageRecord if true, avoid returning record 0 if available. This is a special case because the record 0 (first record in bucket)
-   *                        as next pointer was used since the beginning to indicate the end of a record, before recycling was available.
+   * @param multiPageRecord true for a CONTINUATION chunk of a multi-page record, which may never be given position 0 of the
+   *                        bucket (slot 0 of page 0): a next-chunk pointer of 0 means "no next chunk", so a chunk there
+   *                        would be linked with the end-of-chain sentinel and cut off the chain (#10701). The rule lives
+   *                        here and in {@link #getFreeSpaceInPage} - under every path of {@link #findAvailableSpace} -
+   *                        rather than beside any one of them.
    */
   private PageAnalysis getAvailableSpaceInPage(final int pageNumber, final int spaceNeeded, final boolean multiPageRecord)
           throws IOException {
@@ -6204,7 +9750,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
     result.totalRecordsInPage = result.page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
     if (result.totalRecordsInPage > 0) {
-      getFreeSpaceInPage(result);
+      getFreeSpaceInPage(result, multiPageRecord);
 
       if (!result.createNewPage && result.spaceAvailableInCurrentPage > -1) {
         if (spaceNeeded + SPARE_SPACE_FOR_GROWTH > result.spaceAvailableInCurrentPage)
@@ -6214,6 +9760,10 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     } else if (pageNumber > 0 || !multiPageRecord) {
       // FIRST RECORD, START RIGHT AFTER THE HEADER
       result.availablePositionIndex = 0;
+      // A page a commit emptied while a statement holds its first slot (#12336): every allocation reaches here, a continuation
+      // chunk included, which never goes through the reservation that refuses a held slot to an ordinary insert
+      if (isAppendSlotHeld(result, ((long) pageNumber) * maxRecordsInPage))
+        return result;
       result.newRecordPositionInPage = contentHeaderSize;
       result.spaceAvailableInCurrentPage = result.page.getMaxContentSize() - result.newRecordPositionInPage;
     } else {
@@ -6223,7 +9773,13 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     return result;
   }
 
-  private void getFreeSpaceInPage(final PageAnalysis pageAnalysis) throws IOException {
+  /**
+   * @param multiPageRecord true for a continuation chunk: the slot offered is then never position 0 of the bucket (#10701),
+   *                        whichever way it was found - the record-table summary of #10612, the full walk, or the fallback
+   *                        to a new slot at the end of the table. The summary itself keeps describing the page as it is,
+   *                        hole at slot 0 included, so an ordinary record still reuses that hole.
+   */
+  private void getFreeSpaceInPage(final PageAnalysis pageAnalysis, final boolean multiPageRecord) throws IOException {
     if (pageAnalysis.totalRecordsInPage >= maxRecordsInPage) {
       pageAnalysis.createNewPage = true;
       return;
@@ -6233,28 +9789,105 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     pageAnalysis.lastRecordPositionInPage = -1;
     pageAnalysis.newRecordPositionInPage = -1;
 
-    for (int i = 0; i < pageAnalysis.totalRecordsInPage; i++) {
+    final int totalRecords = pageAnalysis.totalRecordsInPage;
+    final TransactionContext tx = database.getTransaction();
+    final int bucketId = file.getFileId();
+    final long firstPositionOfPage = ((long) pageAnalysis.page.getPageId().getPageNumber()) * maxRecordsInPage;
+
+    // A page this transaction keeps inserting into, and that no write touched since its record table was last summarized (the
+    // summary is also restated by every insert it describes): the highest record offset is known, and the search for a slot to
+    // reuse picks up where it stopped, so the slots of the page are read once per transaction however many records it takes
+    // (#10612). The slots below the one it stopped at are live, or holes this transaction deleted and may not reuse.
+    final MutablePage ownPage = pageAnalysis.page instanceof MutablePage mp ? mp : null;
+    if (ownPage != null && ownPage.hasSlotScan(totalRecords)) {
+      final int from = ownPage.getSlotScanFirstFreeSlot();
+      int slot = from;
+      while (slot < totalRecords && (getRecordPositionInPage(pageAnalysis.page, slot) != 0
+              || isFreeSlotKeptFromReuse(tx, bucketId, firstPositionOfPage + slot)))
+        slot++;
+      if (slot > from) {
+        insertSlotsRead.addAndGet(Math.min(totalRecords, slot + 1) - from);
+        ownPage.advanceSlotScan(slot);
+      }
+
+      pageAnalysis.availablePositionIndex = multiPageRecord ? slotForContinuationChunk(pageAnalysis, slot) : slot;
+      if (isAppendSlotHeld(pageAnalysis, firstPositionOfPage))
+        return;
+      pageAnalysis.lastRecordPositionInPage = ownPage.getSlotScanLastPosition();
+      pageAnalysis.newRecordPositionInPage = contentEndOffset(pageAnalysis.page, pageAnalysis.lastRecordPositionInPage);
+      pageAnalysis.spaceAvailableInCurrentPage = pageAnalysis.page.getMaxContentSize() - pageAnalysis.newRecordPositionInPage;
+      return;
+    }
+
+    int firstFreeSlot = -1;
+    for (int i = 0; i < totalRecords; i++) {
       final int recordPositionInPage = getRecordPositionInPage(pageAnalysis.page, i);
       if (recordPositionInPage == 0) {
-        // Check if this position was deleted in the current transaction
-        final RID potentialRID = new RID(file.getFileId(),
-                ((long) pageAnalysis.page.getPageId().getPageNumber()) * maxRecordsInPage + i);
-
-        if (!database.getTransaction().isDeletedInTransaction(potentialRID)) {
-          // REUSE THE FIRST AVAILABLE POSITION FROM DELETED RECORD (from previous transactions only)
-          if (pageAnalysis.availablePositionIndex == -1)
-            pageAnalysis.availablePositionIndex = i;
-        }
+        // REUSE THE FIRST AVAILABLE POSITION FROM DELETED RECORD (from previous transactions only: a position deleted in the
+        // current transaction is not reused by it, nor one a running statement holds, #12336)
+        if (firstFreeSlot == -1 && !isFreeSlotKeptFromReuse(tx, bucketId, firstPositionOfPage + i))
+          firstFreeSlot = i;
       } else if (recordPositionInPage > pageAnalysis.lastRecordPositionInPage)
         pageAnalysis.lastRecordPositionInPage = recordPositionInPage;
     }
 
-    if (pageAnalysis.availablePositionIndex == -1)
-      // USE NEW POSITION
-      pageAnalysis.availablePositionIndex = pageAnalysis.totalRecordsInPage;
+    insertSlotsRead.addAndGet(totalRecords);
+
+    // NO HOLE TO REUSE: USE NEW POSITION
+    pageAnalysis.availablePositionIndex = firstFreeSlot == -1 ? totalRecords : firstFreeSlot;
+
+    if (ownPage != null)
+      ownPage.rememberSlotScan(totalRecords, pageAnalysis.lastRecordPositionInPage, pageAnalysis.availablePositionIndex,
+              PAGE_RECORD_TABLE_OFFSET + totalRecords * INT_SERIALIZED_SIZE);
+
+    // Screened AFTER the summary is written: the summary is the page's first reusable slot for every later caller, and slot 0
+    // stays a perfectly good slot for anything but a continuation chunk.
+    if (multiPageRecord)
+      pageAnalysis.availablePositionIndex = slotForContinuationChunk(pageAnalysis, pageAnalysis.availablePositionIndex);
+
+    if (isAppendSlotHeld(pageAnalysis, firstPositionOfPage))
+      return;
 
     pageAnalysis.newRecordPositionInPage = contentEndOffset(pageAnalysis.page, pageAnalysis.lastRecordPositionInPage);
     pageAnalysis.spaceAvailableInCurrentPage = pageAnalysis.page.getMaxContentSize() - pageAnalysis.newRecordPositionInPage;
+  }
+
+  /**
+   * Refuses the page when the slot it offers is past its record table and held (#12336): a held position past the table is
+   * one a commit trimmed off the end, and appending there would give a new record the RID a running statement still answers
+   * for. The page is passed over rather than its table extended past the held slot, and takes appends again once released.
+   * Holes inside the table never get here: the walks skip a held one.
+   */
+  private boolean isAppendSlotHeld(final PageAnalysis pageAnalysis, final long firstPositionOfPage) {
+    if (pageAnalysis.availablePositionIndex < pageAnalysis.totalRecordsInPage
+        || !isPositionHeld(firstPositionOfPage + pageAnalysis.availablePositionIndex))
+      return false;
+    pageAnalysis.createNewPage = true;
+    return true;
+  }
+
+  /**
+   * The slot a continuation chunk takes on the analysed page, given the one any other record would take (#10701). Only
+   * position 0 of the bucket is refused - it is the value a next-chunk pointer uses for "no next chunk" - and then the next
+   * reusable hole is taken (a slot freed by an earlier transaction; one this transaction freed is not reused, as in the
+   * walk), or a new slot at the end of the record table when there is none.
+   */
+  private int slotForContinuationChunk(final PageAnalysis pageAnalysis, final int slot) throws IOException {
+    if (slot != 0 || pageAnalysis.page.getPageId().getPageNumber() != 0)
+      return slot;
+
+    // Rescans from slot 1 rather than resuming where the caller's search stopped: that search stopped AT slot 0, so there is
+    // nothing to resume, and this runs only on page 0 with slot 0 free - once per such allocation, never per slot of a scan.
+    final int totalRecords = pageAnalysis.totalRecordsInPage;
+    final TransactionContext tx = database.getTransaction();
+    final int bucketId = file.getFileId();
+    int next = 1;
+    while (next < totalRecords && (getRecordPositionInPage(pageAnalysis.page, next) != 0 || isFreeSlotKeptFromReuse(tx, bucketId,
+            next)))
+      next++;
+    // Slots read: 1..next when the walk stopped on a free slot (next of them), 1..totalRecords-1 when it ran off the table.
+    insertSlotsRead.addAndGet(Math.min(totalRecords, next + 1) - 1);
+    return next;
   }
 
   /**
@@ -6264,8 +9897,9 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * 3. if no page has enough space, use the last page
    * 4. if the last page is full, create a new page
    *
-   * @param multiPageRecord if true, avoid returning record 0 if available. This is a special case because the record 0 (first record in bucket)
-   *                        as next pointer was used since the beginning to indicate the end of a record, before recycling was available.
+   * @param multiPageRecord true for a continuation chunk of a multi-page record: no path of this method then offers position 0
+   *                        of the bucket, the next-chunk pointer's "no next chunk" value (#10701). Every path asks
+   *                        {@link #getAvailableSpaceInPage}, which is where that rule is applied.
    * @param avoidPageNumber a page this allocation may NOT use, or -1 for none (#6175). Used by the continuation
    *                        chunks of a multi-page record to keep off the page holding that record's HEAD chunk when
    *                        the caller tracked that slot for the disjoint-slot merge: a continuation chunk is written
@@ -6276,11 +9910,24 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    *                        page that is already loaded; the poisoning costs every OTHER record of that page its
    *                        merge for the whole transaction.
    */
-  private PageAnalysis findAvailableSpace(final int currentPageId, final int spaceNeeded, final int txPageCounter,
+  private PageAnalysis findAvailableSpace(final int currentPageId, final int requestedSpace, final int txPageCounter,
                                           final boolean multiPageRecord, final int avoidPageNumber)
           throws IOException {
-    if (reuseSpaceMode.ordinal() >= REUSE_SPACE_MODE.MEDIUM.ordinal()) {
+    // No page offers more than an empty one does. A request for more is a chain of chunks - the head chunk of a record bigger
+    // than a page, or what is left of one - and each chunk takes whatever room its page has, so the room asked for is what a
+    // page can give, not the size of the whole chain. Searched with its full size, a chain of more than about two pages
+    // matched no page at all (the retry below asks for half of it), so every one of its chunks opened a new page and the pages
+    // a delete had emptied stayed empty for ever: a bucket whose big records are deleted and inserted again grew without bound.
+    final int emptyPageRoom = pageSize - BasePage.PAGE_HEADER_SIZE - contentHeaderSize;
+    final int spaceNeeded = requestedSpace > emptyPageRoom ? emptyPageRoom - SPARE_SPACE_FOR_GROWTH : requestedSpace;
+    // The head chunk of such a record seals the page it lands on, so it only takes an empty one: the half-size retry below,
+    // which lets a record that is going to be split anyway use the tail of a page that holds other records, is for the
+    // chunks that follow
+    final boolean headOfChain = requestedSpace > emptyPageRoom && !multiPageRecord;
+    // #10547: a transaction that asked to append skips the search, which runs under the bucket-wide monitor below
+    if (reuseSpaceMode.ordinal() >= REUSE_SPACE_MODE.MEDIUM.ordinal() && !database.getTransaction().isAppendOnlyInserts()) {
       synchronized (freeSpaceInPages) {
+        relistQueuedPages();
         if (freeSpaceInPages.isEmpty())
           gatherPageStatistics();
 
@@ -6301,18 +9948,20 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           if (!freeSpaceInPages.isEmpty()) {
             bestPageAnalysis = findAvailableSpaceFromStatistics(currentPageId, spaceNeeded, multiPageRecord,
                     avoidPageNumber);
-            if (bestPageAnalysis == null)
+            if (bestPageAnalysis == null && !headOfChain)
               // TRY AGAIN WITH HALF SIZE, THE RECORD WILL BE SPLIT IN MULTIPLE CHUNKS
               bestPageAnalysis = findAvailableSpaceFromStatistics(currentPageId, spaceNeeded / 2, multiPageRecord,
                       avoidPageNumber);
           }
 
-          if (bestPageAnalysis == null && gatherTruncated && freeSpaceInPages.size() < MAX_PAGES_GATHER_STATS) {
-            // #8660: NOTHING THE MAP HOLDS FITS, AND THE LAST GATHER LEFT PART OF THE FILE UNVISITED: LOOK THERE BEFORE GROWING
+          if (bestPageAnalysis == null && (gatherTruncated || gatherPagesLeftInLap > 0 || unlistedRoomFrom >= 0)
+              && freeSpaceInPages.size() < MAX_PAGES_GATHER_STATS) {
+            // #8660: NOTHING THE MAP HOLDS FITS, AND THE LAST GATHER LEFT PART OF THE FILE UNVISITED (OR #10709, THE FULL MAP
+            // TURNED ROOM AWAY): LOOK THERE BEFORE GROWING
             gatherPageStatistics();
             if (!freeSpaceInPages.isEmpty()) {
               bestPageAnalysis = findAvailableSpaceFromStatistics(currentPageId, spaceNeeded, multiPageRecord, avoidPageNumber);
-              if (bestPageAnalysis == null)
+              if (bestPageAnalysis == null && !headOfChain)
                 bestPageAnalysis = findAvailableSpaceFromStatistics(currentPageId, spaceNeeded / 2, multiPageRecord, avoidPageNumber);
             }
           }
@@ -6329,18 +9978,28 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       }
     }
 
+    // THE PAGE THE PREVIOUS TRANSACTION OF AN APPENDING SEQUENCE LEFT PARTLY FILLED. A page a rollback took back may not exist
+    final TransactionContext tx = database.getTransaction();
+    final int appendedPage = tx.getLastAppendedPage(file.getFileId());
+    if (appendedPage > -1 && appendedPage < txPageCounter - 1 && appendedPage != avoidPageNumber
+            && !isNewPageOfAnotherTransaction(appendedPage, tx)) {
+      final PageAnalysis appendedPageAnalysis = getAvailableSpaceInPage(appendedPage, spaceNeeded, multiPageRecord);
+      if (!appendedPageAnalysis.createNewPage)
+        return appendedPageAnalysis;
+    }
+
     // CHECK IF THERE IS SPACE IN THE LAST PAGE
     final PageAnalysis lastPageAnalysis = getAvailableSpaceInPage(txPageCounter - 1, spaceNeeded, multiPageRecord);
-    if (txPageCounter - 1 == avoidPageNumber)
-      // The last page is the one page this allocation may not use, so a brand-new page is all that is left - and a
-      // brand-new page is one no other record is on, so poisoning it costs nobody anything.
+    if (txPageCounter - 1 == avoidPageNumber || isNewPageOfAnotherTransaction(txPageCounter - 1, database.getTransaction()))
+      // The last page is the one page this allocation may not use (or one another transaction is still filling, #9694),
+      // so a brand-new page is all that is left - and a brand-new page is one no other record is on, so poisoning it
+      // costs nobody anything.
       lastPageAnalysis.createNewPage = true;
     return lastPageAnalysis;
   }
 
   /**
-   * @param multiPageRecord if true, avoid returning record 0 if available. This is a special case because the record 0 (first record in bucket)
-   *                        as next pointer was used since the beginning to indicate the end of a record, before recycling was available.
+   * @param multiPageRecord true for a continuation chunk: see {@link #findAvailableSpace(int, int, int, boolean, int)}.
    * @param avoidPageNumber a page this allocation may NOT use, or -1 for none: see
    *                        {@link #findAvailableSpace(int, int, int, boolean, int)}.
    */
@@ -6379,6 +10038,9 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     // by other concurrent transactions, not yet committed and not visible via readCache; reusing
     // them at slot 0 would collide with the reserving tx and silently corrupt that record's chain.
     final int txVisiblePageHorizon = getTotalPages();
+    // #9694: the horizon alone does not keep a phantom out. Page numbers are handed out in one order and committed in
+    // another, so a page another transaction is still filling can lie BELOW it - and its creator lists it here.
+    final TransactionContext tx = database.getTransaction();
     for (int s = 0; s < snapSize; s++) {
       final int pageId = snapPageIds[s];
       if (pageId == currentPageId)
@@ -6389,7 +10051,12 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         // OFF LIMITS FOR THIS ALLOCATION (#6175)
         continue;
 
-      if (pageId >= txVisiblePageHorizon)
+      if (pageId >= txVisiblePageHorizon || isNewPageOfAnotherTransaction(pageId, tx))
+        continue;
+
+      if (multiPageRecord && isReservedByAnotherTransaction(pageId, tx))
+        // #11788: a continuation chunk keeps off a page other transactions are inserting into (see claimPageForChunks),
+        // so the search goes on to a page it can have rather than ending on one it cannot
         continue;
 
       final int pageStats = snapPageStats[s];
@@ -6416,12 +10083,21 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
               freeSpaceInPages.put(pageId, pageAnalysis.spaceAvailableInCurrentPage);
           }
 
-          if (multiPageRecord && pageAnalysis.page.pageId.getPageNumber() == 0 && pageAnalysis.availablePositionIndex == 0)
-            // AVOID REUSING THE FIRST RECORD IF IT'S A MULTI-PAGE RECORD
-            continue;
-
           bestPageAnalysis = pageAnalysis;
           break;
+        } else if (pageAnalysis.spaceAvailableInCurrentPage > -1 && pageAnalysis.spaceAvailableInCurrentPage < pageStats) {
+          // #9483: the statistics promised more than the page has. A commit that only appended to a page no longer
+          // re-measures it, so an entry rewritten while the appends were still private (a gather reads the committed
+          // image) can outlive that commit over-stated. Correct it here, or every allocation that trusts it pays this
+          // page read and slot walk again for a page that cannot take the record. Safe against concurrent writers of
+          // the map: the whole scan, the probe included, runs under the freeSpaceInPages monitor every one of them
+          // takes, and this branch only ever lowers an entry, to what the page holds.
+          if (pageAnalysis.spaceAvailableInCurrentPage < MINIMUM_SPACE_LEFT_IN_PAGE) {
+            if (pagesToRemove == null)
+              pagesToRemove = new int[snapSize];
+            pagesToRemove[pagesToRemoveCount++] = pageId;
+          } else
+            freeSpaceInPages.put(pageId, pageAnalysis.spaceAvailableInCurrentPage);
         }
       }
     }
@@ -6433,36 +10109,139 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     return bestPageAnalysis;
   }
 
+  /** How many gather scans this bucket ran since it was opened. Package-private: for tests only. */
+  long getGatherScanCountForTesting() {
+    return gatherScans.get();
+  }
+
+  /** How many pages the gather scans of this bucket read since it was opened. Package-private: for tests only. */
+  long getGatherPagesReadForTesting() {
+    return gatherPagesRead.get();
+  }
+
+  /** How many record-table slots the inserts of this bucket read to find where to put a record since it was opened. Package-private: for tests only. */
+  long getInsertSlotsReadForTesting() {
+    return insertSlotsRead.get();
+  }
+
+  /**
+   * The slot the allocator would offer on {@code pageNumber} to a record of one byte, or -1 when it would open a new page
+   * instead (#10701). {@code multiPageRecord} is what every continuation chunk passes. Must run inside a transaction. Runs the
+   * allocator's real page analysis, side effects included: on a page the transaction already holds for modification it writes
+   * or advances the #10612 record-table summary exactly as an allocation would. Package-private: for tests only.
+   */
+  int getSlotOfferedInPageForTesting(final int pageNumber, final boolean multiPageRecord) {
+    try {
+      final PageAnalysis analysis = getAvailableSpaceInPage(pageNumber, 1, multiPageRecord);
+      return analysis.createNewPage ? -1 : analysis.availablePositionIndex;
+    } catch (final IOException e) {
+      throw new DatabaseOperationException("Cannot analyze page " + pageNumber + " of bucket " + getName(), e);
+    }
+  }
+
+  /** Overrides how many pages one gather scan reads at most. Package-private: for tests only. */
+  void setGatherPagesPerScanForTesting(final int pages) {
+    gatherPagesPerScan = pages;
+  }
+
+  /**
+   * Makes the throttle between two gather scans count as over, so a test can ask whether a scan would run now without
+   * sleeping {@value #MAX_TIMEOUT_GATHER_STATS} ms. A bucket that never scanned keeps its first-run state. Package-private:
+   * for tests only.
+   */
+  void expireGatherThrottleForTesting() {
+    if (timeOfLastStats != 0L)
+      timeOfLastStats = 1L;
+  }
+
+  /**
+   * The opposite of {@link #expireGatherThrottleForTesting()}: starts the throttle between two gather scans again, as if a scan
+   * had just run, so a test does not depend on how long its own setup took (#10709). A bucket that never scanned keeps its
+   * first-run state. Package-private: for tests only.
+   */
+  void restartGatherThrottleForTesting() {
+    if (timeOfLastStats != 0L)
+      timeOfLastStats = System.currentTimeMillis();
+  }
+
+  /** The lowest page whose room the full free-space map turned away, -1 for none (#10709). Package-private: for tests only. */
+  int getUnlistedRoomFromForTesting() {
+    return unlistedRoomFrom;
+  }
+
+  /** The page the next gather scan starts at (#8660, #10709). Package-private: for tests only. */
+  int getGatherResumePageForTesting() {
+    synchronized (freeSpaceInPages) {
+      return gatherResumePage;
+    }
+  }
+
+  /** The pages the free-space map currently lists. Package-private: for tests only. */
+  int[] getListedFreeSpacePagesForTesting() {
+    synchronized (freeSpaceInPages) {
+      final int[] pages = new int[freeSpaceInPages.size()];
+      final int[] cursor = { 0 };
+      freeSpaceInPages.forEach((pageId, freeSpace) -> pages[cursor[0]++] = pageId);
+      return pages;
+    }
+  }
+
   /**
    * Gather statistics about the free space in pages. Algorithm:
-   * 1. browse all the pages but the latest, and add in a tree map the pages with enough free space (>GATHER_STATS_MIN_SPACE_PERC)
+   * 1. browse the pages but the latest, and add in a tree map the pages with enough free space (>GATHER_STATS_MIN_SPACE_PERC)
    * 2. save in the map recordCountInPage and freeSpaceInPage
    * 3. if the tree map is full (size > MAX_PAGES_GATHER_STATS), stop
+   * 4. stop anyway after {@link #GATHER_STATS_MAX_PAGES_PER_SCAN} pages (#9575): the next scan carries on from there, until a
+   * whole lap of the file has been visited since the last change
    */
   public void gatherPageStatistics() {
     final boolean firstRun = timeOfLastStats == 0L;
     // #8660: a scan cut short by the entry cap left pages unvisited, so the next one is due whatever the clock and the change
-    // counter say. It cannot loop on a bucket with nothing to offer: the cursor moves on, and only a scan that reaches the
-    // end of the file without filling the map goes back to being throttled.
-    final boolean resuming = gatherTruncated;
+    // counter say. It cannot loop on a bucket with nothing to offer: the cursor moves on, and a scan that stops without filling
+    // the map (at the end of its lap, or on its page budget) goes back to being throttled.
+    // #10709: so is one asked after the full map turned room away, which only a scan can list again
+    final boolean resuming = gatherTruncated || unlistedRoomFrom >= 0;
     if (!firstRun && !resuming && System.currentTimeMillis() - timeOfLastStats <= MAX_TIMEOUT_GATHER_STATS)
+      return;
+
+    // #9575: a lap a previous slice left unfinished is due like a change is
+    final boolean lapOpen = gatherPagesLeftInLap > 0;
+
+    // #9575: nothing to consume is the common answer during an append-only load, asked on every allocation made while
+    // the map is empty. A plain read settles it without the atomic write below.
+    if (!firstRun && !resuming && !lapOpen && changesFromLastStats.get() == 0L)
       return;
 
     // #5063: consume the change counter atomically at the decision point. The previous
     // get() > 0 check paired with a set(0L) at the end of the scan wiped any increment landing while the
     // scan ran; getAndSet(0L) carries those increments into the next cycle instead of losing them.
     final long consumedChanges = changesFromLastStats.getAndSet(0L);
-    if (consumedChanges > 0 || firstRun || resuming)
+    if (consumedChanges > 0 || firstRun || resuming || lapOpen)
       try {
         int txPageCount = getTotalPages();
 
         synchronized (freeSpaceInPages) {
+          gatherScans.incrementAndGet();
           final int pagesToScan = Math.max(0, txPageCount - 2);
-          final int startPage = gatherTruncated && gatherResumePage < pagesToScan ? gatherResumePage : 0;
+          // #9575: a change can be on any page, the ones this lap has already visited included, so it asks for a whole lap
+          // from wherever the cursor is. Without one, the lap that is open goes on.
+          if (consumedChanges > 0 || firstRun)
+            gatherPagesLeftInLap = pagesToScan;
+          else if (gatherPagesLeftInLap > pagesToScan)
+            gatherPagesLeftInLap = pagesToScan;
+          final int pagesThisScan = Math.min(gatherPagesLeftInLap, gatherPagesPerScan);
           gatherTruncated = false;
 
-          int pageId = startPage;
-          for (int scanned = 0; scanned < pagesToScan; ++scanned) {
+          // #10709: the scan starts at the room the full map turned away, the room it is asked for. A lap goes round the whole
+          // file wherever it starts, so it still visits every page. The cursor is moved there before anything is read: a scan
+          // that fails backs off like any other (below) and the next one, once the timeout is over, still starts at that room
+          final int roomFrom = unlistedRoomFrom;
+          unlistedRoomFrom = -1;
+          if (roomFrom >= 0 && roomFrom < pagesToScan)
+            gatherResumePage = roomFrom;
+          int pageId = gatherResumePage < pagesToScan ? gatherResumePage : 0;
+          int scanned = 0;
+          while (scanned < pagesThisScan) {
             final BasePage page = database.getTransaction().getPage(new PageId(database, file.getFileId(), pageId), pageSize);
             final short recordCountInPage = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
             final List<int[]> orderedRecordContentInPage = getOrderedRecordsInPage(page, recordCountInPage);
@@ -6473,21 +10252,33 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
             final int freeSpacePerc = freeSpaceInPage * 100 / (page.getMaxContentSize() - contentHeaderSize);
 
-            if (freeSpacePerc > GATHER_STATS_MIN_SPACE_PERC
-                && (freeSpaceInPages.size() < MAX_PAGES_GATHER_STATS || freeSpaceInPages.containsKey(pageId)))
-              freeSpaceInPages.put(pageId, freeSpaceInPage);
+            // #8660: a page whose record table is full cannot take another record whatever its free tail is, and the allocator
+            // drops it from the map on first sight (findAvailableSpaceFromStatistics). Listing it only fills the map with entries
+            // that drain one by one, and each refill is an unthrottled resume gather: a bulk update over small records paid a
+            // full-bucket scan every ~20 allocations.
+            if (freeSpacePerc > GATHER_STATS_MIN_SPACE_PERC && recordCountInPage < maxRecordsInPage) {
+              if (freeSpaceInPages.size() < MAX_PAGES_GATHER_STATS || freeSpaceInPages.containsKey(pageId))
+                freeSpaceInPages.put(pageId, freeSpaceInPage);
+            } else
+              // The scan is the authority on the pages it visits: an entry restored from persisted statistics (written
+              // before a full record table was kept out of the map, or gone stale since) must not outlive a page that
+              // cannot take a record, or it holds one of the MAX_PAGES_GATHER_STATS slots for nothing
+              freeSpaceInPages.remove(pageId, -1);
 
-            ++pageId;
+            ++scanned;
+            if (++pageId >= pagesToScan)
+              pageId = 0;
             if (freeSpaceInPages.size() >= MAX_PAGES_GATHER_STATS) {
-              // #8660: THE MAP IS FULL. REMEMBER WHERE TO PICK UP WHEN IT DRAINS
-              gatherTruncated = scanned + 1 < pagesToScan;
-              gatherResumePage = pageId < pagesToScan ? pageId : 0;
+              // #8660: THE MAP IS FULL. PICK UP FROM HERE, WITHOUT WAITING FOR THE TIMEOUT, WHEN IT DRAINS
+              gatherTruncated = scanned < gatherPagesLeftInLap;
               break;
             }
-            if (pageId >= pagesToScan)
-              pageId = 0;
           }
 
+          // #9575: WHERE THE NEXT SLICE STARTS, AND WHAT IS LEFT OF THE LAP
+          gatherResumePage = pageId;
+          gatherPagesLeftInLap -= scanned;
+          gatherPagesRead.addAndGet(scanned);
           timeOfLastStats = System.currentTimeMillis();
         }
       } catch (Exception e) {
@@ -6527,10 +10318,22 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    *                       change to it (see {@link #accountCompressedPage}).
    */
   private void updatePageStatistics(final MutablePage page, final int availableSpace, final int delta) {
-    changesFromLastStats.incrementAndGet();
-
-    if (reuseSpaceMode.ordinal() < REUSE_SPACE_MODE.HIGH.ordinal())
+    // #9575: what arms the next gather. A write that takes space (an insert, an enlargement) does only when it pushes a
+    // page out of a full map (see below): otherwise it cannot leave a page with room a scan would list. Counting those armed a scan of EVERY page of the bucket each time the throttle ran
+    // out and an appended page had just filled up, so a bulk load got slower the more it had written (6 minutes of reads
+    // per scan at 1.3M pages).
+    //
+    // A write that gives space back, or measures a page, arms it below HIGH, where the writes keep no map and the scan is
+    // the only way the space is ever listed. In HIGH such a write states the page's room in the map itself, exactly, and a
+    // scan would only list the same value again, so it arms one only when the map could not keep what the write said (the
+    // map was full, see below). Arming on every measurement made each commit of a record larger than a page schedule a scan
+    // of the whole bucket, because the commit measures the pages its chunks landed on: 20 minutes of reads per scan at
+    // 209M vertices.
+    if (reuseSpaceMode.ordinal() < REUSE_SPACE_MODE.HIGH.ordinal()) {
+      if (delta >= 0)
+        changesFromLastStats.incrementAndGet();
       return;
+    }
 
     final int pageId = page.getPageId().getPageNumber();
 
@@ -6550,7 +10353,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       page.claimFreeSpace(availableSpace + delta);
 
     synchronized (freeSpaceInPages) {
-      if (availableSpace + delta == 0)
+      if (availableSpace + delta == 0 || page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET) >= maxRecordsInPage)
+        // no room left, or no free slot in the record table (#8660: the allocator would drop such an entry on first sight)
         freeSpaceInPages.remove(pageId, -1);
       else {
         // #5067: same usable-space base as gatherPageStatistics() (#4958): measure against the usable
@@ -6584,12 +10388,24 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
             if (lowestPageId[0] > -1 && lowestPageSpace[0] < newSpace) {
               freeSpaceInPages.remove(lowestPageId[0], -1);
               freeSpaceInPages.put(pageId, newSpace);
-            }
+              roomTurnedAway(lowestPageId[0]);
+            } else
+              roomTurnedAway(pageId);
+            // Either the evicted page or this one has room the map no longer lists: only a scan finds it again, whatever the
+            // write was. Cheap while the map stays full: a gather stops at the first page then, and the slices of the lap
+            // only run once the map has room for what they find (#9575)
+            changesFromLastStats.incrementAndGet();
           } else
             freeSpaceInPages.put(pageId, newSpace);
         }
       }
     }
+  }
+
+  /** Notes that the full free-space map could not list the room of {@code pageNumber} (#10709). Holds the map's monitor. */
+  private void roomTurnedAway(final int pageNumber) {
+    if (unlistedRoomFrom < 0 || pageNumber < unlistedRoomFrom)
+      unlistedRoomFrom = pageNumber;
   }
 
   /**
@@ -6608,6 +10424,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   public void setPageStatistics(final JSONArray pages) {
+    // the pages the map listed and the new list does not are known to nothing else: a gather has to find them (#9575)
+    changesFromLastStats.incrementAndGet();
     synchronized (freeSpaceInPages) {
       freeSpaceInPages.clear();
       for (int i = 0; i < pages.length(); i++) {
@@ -6660,7 +10478,10 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * somebody is already diagnosing, would be worse than no report at all.
    * <p>
    * <b>The repair is the invalidation {@code check(fix=true)} already makes</b>: the next {@code count()} rescans and
-   * republishes. A read-only run only reports, like every other finding here.
+   * republishes. A read-only run makes it too (issue #12347): the counter is a cache of this node alone, which no replication
+   * carries and a restart reloads as it was, so on a replica of a cluster, where a FIX is forwarded to the leader, a counter
+   * proven wrong had no repair at all. Dropping it changes no record, and a disagreement this method lets through costs at
+   * worst one recount.
    *
    * @author Luca Garulli (l.garulli@arcadedata.com)
    */
@@ -6701,13 +10522,16 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
     ++totals.totalErrors;
     stats.put("staleRecordCounters", 1L);
-    if (fix)
+    // Under FIX check() dropped it already. A read-only run drops it here, only if nothing folded into it since it was read: a
+    // counter that moved is the commit the guard above refuses to judge
+    final boolean recomputed = fix || cachedRecordCount.compareAndSet(cachedRecordCountBefore, -1);
+    if (recomputed)
       stats.put("staleRecordCountersFixed", 1L);
 
     final String warning = ("cached record count of bucket '%s' is %d but the bucket holds %d records: count(*) on this"
             + " bucket %s by %d%s").formatted(componentName, cachedRecordCountBefore, scanned,
             cachedRecordCountBefore > scanned ? "over-reports" : "under-reports", Math.abs(cachedRecordCountBefore - scanned),
-            fix ? " - the counter is recomputed" : "; run CHECK DATABASE FIX to recompute the counter");
+            recomputed ? " - the counter is recomputed" : "; run CHECK DATABASE again to recompute the counter");
 
     totals.warnings.add(warning);
     if (verboseLevel > 0)

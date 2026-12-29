@@ -5,18 +5,34 @@ on:
   pull_request:
     branches:
       - main
-    # Skip if only Python bindings change
-    paths-ignore:
-      - 'bindings/python/**'
+    # ready_for_review: a draft is skipped below, so marking it ready has to start the run.
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches:
       - main
-    # Skip if only Python bindings change
-    paths-ignore:
-      - 'bindings/python/**'
+  # A GitHub merge queue tests the merge result (the PR rebased onto the current main plus every
+  # entry queued ahead of it), not the branch, so two PRs that are each green against a base lacking
+  # the other cannot land into a red main (#9850). Without this trigger the queue's required checks
+  # never start and the entry waits until it times out. Enabling the queue itself is a repository
+  # ruleset setting ("Require merge queue" on main), which lives outside the tree.
+  merge_group:
 
 permissions:
   contents: read
+
+# A push to a PR cancels that PR's run still building the previous commit: only the newest
+# commit's result can gate the merge, and the superseded run otherwise keeps a full set of runners
+# busy for nothing. The same goes for pushes to main: when several PRs land within the hour, the
+# runs of the older commits are superseded by the newest one, which contains them, and they kept
+# every runner busy ahead of the checks of the PRs still waiting to merge. A red newest run still
+# tells that main is broken; to find which of the commits it covers broke it, bisect them (or rerun
+# the one in question with workflow_dispatch). The cost of the shared main group is that GitHub keeps
+# one pending run per group and silently cancels the one it replaces, so a run for a middle commit
+# may never start. Every other event is keyed by its commit SHA (merge_group entries included: each
+# is a distinct merge commit, and cancelling one would eject it from the queue).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && 'main') || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   # Repo/workflow hygiene only: formatting, the meta-checks below, and the CI scripts' own self-test.
@@ -32,17 +48,26 @@ jobs:
   # `lint` is going to fail anyway. Deliberate - a few wasted CI minutes on a lint-only failure beats
   # a silent full-suite skip - but real, and worth remembering if this job's CI cost is ever questioned.
   lint:
+    # Not run for a draft PR. Dependent jobs skip with this one, and `ci-status` below reports the skip as
+    # success, so the PR is not red for it. The condition is repeated in `build-and-package` and `ci-status`;
+    # change all three together.
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Ensure SHA pinned actions
-        uses: zgosalvez/github-actions-ensure-sha-pinned-actions@62574f011e0d1967d555a862bd28a7abba8684fe # v5.0.9
+        uses: zgosalvez/github-actions-ensure-sha-pinned-actions@b1c29001515a670b71d489c8165e7ce1c27fd27a # v5.0.12
+      # The step above checks that every reference IS a SHA, not which release that SHA is. The
+      # comment beside it is the only readable statement of that, and it drifted unnoticed (#10602):
+      # three CodeQL steps ran v4.39.x commented `# v3.29.5`. This resolves each SHA's upstream tags.
+      - name: Check SHA pin version comments
+        run: ./.github/scripts/check-action-pin-comments.py
       - name: Check test database paths
         run: ./.github/scripts/check-test-database-paths.sh
       - name: Run pre-commit
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13.0"
+          python-version: "3.13"
           cache: "pip"
       # Every step below needs PyYAML, so it gets its own step rather than hiding inside the first
       # one that happens to run - reordering those would otherwise break the rest confusingly.
@@ -66,11 +91,32 @@ jobs:
       # now shipped that skew and broken every native leg. This is cheap and runs on every PR.
       - name: Check native image GraalVM pin
         run: ./.github/scripts/check-native-graalvm-pin.py
+      # The -march baseline is the native binary's minimum CPU, and native-image.yml runs too rarely for
+      # anyone to notice it changing (#10581). Explicit, never `native`, and documented.
+      - name: Check native image CPU baseline
+        run: ./.github/scripts/check-native-march.py
       # `gh release upload` hard-errors on an asset pattern that matches nothing, and the release
       # steps that call it run only on a published release - so a wrong asset list is discovered by
       # losing the release's assets. Run 33796693420 did exactly that to every 26.9.1 native binary.
       - name: Check release upload assets
         run: ./.github/scripts/check-release-upload-assets.py
+      # A release image pushed without a cosign signature, a tag pushed before the signing steps ran,
+      # or a recovery run signing from a ref other than main would all publish artifacts whose
+      # signer identity a consumer cannot verify, and nobody notices until a bank's verify fails.
+      - name: Check release signing
+        run: ./.github/scripts/check-release-signing.py
+      # mvn-deploy.yml and mvn-release.yml run only on main and on a release, so a deploy that
+      # Maven refuses to authenticate is discovered by losing the snapshots or the release (#10023).
+      - name: Check deploy credential scope
+        run: ./.github/scripts/check-deploy-credential-scope.py
+      # The runner image's mvn changes version with no change here; it broke the snapshot deploy
+      # (#10023) and then a release bundle (#10111). Every step must use the pinned ./mvnw (#10134).
+      - name: Check Maven wrapper usage
+        run: ./.github/scripts/check-maven-wrapper.py
+      # A claude-code-action prompt that asks for a label, a merge or a push the job gives the model no
+      # scope or tool for is silently dropped, never even failing (#10600's "do not merge" guard).
+      - name: Check Claude prompts are executable
+        run: ./.github/scripts/check-claude-prompt-mutations.py
       - name: Check CI scripts
         run: ./.github/scripts/tests/test-ci-scripts.sh
       # The issue-automation scripts act on what a model returned after reading untrusted issue
@@ -79,9 +125,12 @@ jobs:
       # silently: nothing breaks, they just stop refusing what they were written to refuse.
       - name: Check issue workflow scripts
         run: ./.github/scripts/tests/test-issue-workflow-scripts.js
+      - name: Check PR workflow scripts
+        run: ./.github/scripts/tests/test-pr-workflow-scripts.js
       - uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
 
   build-and-package:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     # Seven downstream jobs pass `needs.build-and-package.outputs.image-tag` as
     # ARCADEDB_DOCKER_IMAGE, but this block did not exist, so all seven were handed an EMPTY string.
@@ -97,22 +146,45 @@ jobs:
     # other tag: `docker load` in a consuming job makes :latest the only reference that resolves.
     outputs:
       image-tag: arcadedata/arcadedb:latest
+      m2-cache-key: ${{ steps.m2-key.outputs.key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: 21
 
-      - name: Cache local Maven repository
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The ONE writer of the Maven repository cache. Every other Maven job, in this workflow and in the
+      # others, only restores it. Before this, the downstream jobs used setup-java's `cache: maven`: a
+      # second copy of the same ~1.1 GB under another key, and with no restore-keys, so the first run
+      # after any pom.xml change (every Dependabot bump) started a dozen jobs with an empty ~/.m2 at
+      # the same moment. Maven Central answered that burst with HTTP 429 and the jobs died resolving
+      # the parent POM's BOMs (run 47643621607). This job always restores SOMETHING (restore-keys),
+      # so it downloads only what changed, and it saves before any downstream job starts.
+      #
+      # The month in the key bounds the growth: restore-keys keep carrying superseded versions
+      # forward, so once a month this job starts from scratch (one job, not a dozen) and drops them.
+      - name: Compute Maven cache key
+        id: m2-key
+        run: |
+          prefix="${RUNNER_OS}-m2-$(date -u +%Y-%m)-"
+          echo "prefix=${prefix}" >> "$GITHUB_OUTPUT"
+          # v2: the key only hashes the POMs and the wrapper and an exact hit is never saved again, so bump this when
+          # "Warm the Maven cache" below fetches something new. The prefix stays, so the old entry still seeds the new one
+          echo "key=${prefix}v2-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Maven repository cache
+        id: m2-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ steps.m2-key.outputs.key }}
           restore-keys: |
-            ${{ runner.os }}-maven-
+            ${{ steps.m2-key.outputs.prefix }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -122,12 +194,38 @@ jobs:
 
       - name: Get project version
         id: get-version
-        run: echo "version=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)" >> $GITHUB_OUTPUT
+        run: echo "version=$(./mvnw help:evaluate -Dexpression=project.version -q -DforceStdout)" >> $GITHUB_OUTPUT
 
       - name: Build and package with Maven Docker profile
         run: ./mvnw clean install -Pdocker -DskipTests --batch-mode --errors  --show-version
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # The install above skips the tests and runs without -Pcoverage, so it never fetched the JaCoCo plugin or the
+      # Surefire test provider: each test job then asked Maven Central for them at the same moment and was answered
+      # with HTTP 429. One small test with coverage on puts both into the cache saved below. After the install, so that
+      # the module resolves its ArcadeDB dependencies from the local repository
+      - name: Warm the Maven cache with the test-time plugins
+        if: steps.m2-cache.outputs.cache-hit != 'true'
+        run: ./mvnw test -Pcoverage -pl network -Dtest=HostUtilTest --batch-mode --errors --show-version
+
+      # Every e2e container imports this database when it starts, and the server exits when the download fails: one of the
+      # many downloads of a run failing was enough to turn an e2e job red. Downloaded once, kept in the cache from then on,
+      # and handed to the e2e jobs with the image. A new version of the file needs a new checksum and a new cache key
+      - name: Restore the e2e dataset
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/OpenBeer.gz
+          key: e2e-dataset-openbeer-v1
+
+      # Never fails the build, which the jobs that do not need the file depend on too: without it, the e2e servers download
+      # it themselves
+      - name: Download the e2e dataset
+        run: |
+          verified() { echo "65dae3b7f1db115666e63b4855dd6224064c8be531ee034e301d201309cc8c53  /tmp/OpenBeer.gz" | sha256sum --check --status; }
+          verified || curl -fsSL --retry 8 --retry-all-errors --connect-timeout 20 --max-time 120 --retry-max-time 300 \
+            -o /tmp/OpenBeer.gz https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz || true
+          verified || { rm -f /tmp/OpenBeer.gz; echo "::warning::No verified copy of the e2e dataset: the e2e servers download it"; }
 
       - name: Save docker image
         run: docker save arcadedata/arcadedb:latest > /tmp/arcadedb-image.tar
@@ -139,10 +237,12 @@ jobs:
       # was written and every e2e job then died on `docker load` with "No such file or directory" (#5672).
       # Artifacts are scoped to the run and are not evicted, which is the property this needs.
       - name: Upload docker image
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arcadedb-docker-image
-          path: /tmp/arcadedb-image.tar
+          path: |
+            /tmp/arcadedb-image.tar
+            /tmp/OpenBeer.gz
           retention-days: 1
           # Docker layers are already compressed; a second pass costs minutes and saves almost nothing.
           compression-level: 0
@@ -154,15 +254,64 @@ jobs:
         run: tar -czf /tmp/arcadedb-m2.tgz -C ~/.m2/repository com/arcadedb
 
       - name: Upload ArcadeDB Maven artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arcadedb-maven-artifacts
           path: /tmp/arcadedb-m2.tgz
           retention-days: 1
 
+      # Saved from main only. A PR or merge-queue entry can restore main's entries but no other PR can
+      # restore its own, so each one wrote ~1.1 GB nobody else read, into a 10 GB per-repository quota
+      # that was already full: the LRU eviction it caused threw main's entries out. Our own snapshot
+      # artifacts are left out: they move between jobs by artifact, and the next build rebuilds them.
+      - name: Drop ArcadeDB artifacts from the Maven cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.m2-cache.outputs.cache-hit != 'true'
+        run: rm -rf ~/.m2/repository/com/arcadedb
+
+      - name: Save Maven repository cache
+        # A push to main writes it. A pull request does so only while no entry of this key version is in its reach (the
+        # one that bumps the version, or the first runs of a month), so that its own test jobs are warm too
+        if: >-
+          steps.m2-cache.outputs.cache-hit != 'true' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          (github.event_name == 'pull_request' && !contains(steps.m2-cache.outputs.cache-matched-key, '-v2-')))
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ steps.m2-key.outputs.key }}
+
   unit-tests:
     runs-on: ubuntu-latest
     needs: build-and-package
+    # Three shards of the same selection: the engine module (~16 min), HA Raft (~13 min of tests) and every
+    # other module (~18 min: Server 10, the rest small). They share no reactor state - the artifacts come
+    # pre-built from build-and-package - so running them side by side takes the lane off the critical path.
+    # HA Raft ran inside the modules shard until #11183, which made that shard the longest job of the run.
+    strategy:
+      fail-fast: false
+      matrix:
+        # fork-count: Surefire JVMs running test classes side by side. One test JVM already keeps about 2 of the
+        # runner's 4 vCPUs busy, so 2 forks fill it: measured on the engine lane in a 4-CPU/16 GB container, 1 fork
+        # 970 s, 2 forks 618 s, 3 forks 660 s, 4 forks 666 s (and +2.5 GB of memory per fork). HA Raft stays at 1
+        # until its test isolation has been checked the way the engine's was.
+        # extra-args: -Pfork-isolation gives each test JVM a working directory of its own. The modules shard needs
+        # it for 2 forks: the server fixtures share ./target as server root, and a teardown in one JVM deletes the
+        # databases of the other
+        include:
+          - shard: engine
+            modules: engine
+            fork-count: 2
+          - shard: ha-raft
+            modules: ha-raft
+            fork-count: 1
+          # bench takes part with its unit tests only: its *IT classes start containers of a published image and
+          # stay out of every lane (skipITs is on here, and the integration lanes leave bench out)
+          - shard: modules
+            modules: '!engine,!ha-raft,!e2e,!load-tests'
+            fork-count: 2
+            extra-args: -Pfork-isolation
     # A hung test used to burn the workflow's whole budget in silence (run 29645471373 sat for
     # 2h15m on a deadlocked shared thread pool). Cap the job so a hang costs minutes, not hours.
     timeout-minutes: 60
@@ -173,14 +322,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: the entry build-and-package saved (on a PR, the newest from main). See the comment there.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ needs.build-and-package.outputs.m2-cache-key }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Download ArcadeDB Maven artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-maven-artifacts
           path: /tmp
@@ -230,7 +389,7 @@ jobs:
           ) &
           watchdog=$!
           set +e
-          ./mvnw verify -Pcoverage --batch-mode --errors --fail-never --show-version -Dmaven.test.failure.ignore=true -pl !e2e,!load-tests -DexcludedGroups=slow,benchmark,vector -Dsurefire.includes=**/*Test.java
+          ./mvnw verify -Pcoverage --batch-mode --errors --fail-never --show-version -Dmaven.test.failure.ignore=true -pl '${{ matrix.modules }}' -DexcludedGroups=slow,benchmark,vector -Dsurefire.includes=**/*Test.java -Dsurefire.forkCount=${{ matrix.fork-count }} ${{ matrix.extra-args }}
           status=$?
           kill "$watchdog" 2>/dev/null || true
           exit $status
@@ -246,11 +405,11 @@ jobs:
       # nothing about the tests. The step below is what decides the job, so losing the annotations
       # no longer costs a false red - and cannot buy a false green either.
       - name: Unit Tests Reporter
-        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2 # v3.0.0
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         continue-on-error: true
         if: success() || failure()
         with:
-          name: Unit Tests Report
+          name: Unit Tests Report (${{ matrix.shard }})
           path: "**/surefire-reports/TEST*.xml"
           only-summary: 'true'
           list-tests: 'failed'
@@ -265,12 +424,13 @@ jobs:
       # best-effort by design - an API outage makes it a no-op - the per-job log endpoint serves only
       # runner setup and cleanup while any job of the run is still in flight, and nothing else this lane
       # uploads carries a per-test verdict. The report XML is exactly the answer to "which test failed",
-      # so it is kept whenever the lane goes red (issue #6322).
+      # so it is kept whenever the lane goes red (issue #6322). It is kept on a green run too: the job log has
+      # only per-class times, and the per-method ones are what tell which tests make the lane slow (#11168).
       - name: Upload unit test reports
-        if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unit-test-reports
+          name: unit-test-reports-${{ matrix.shard }}
           path: |
             **/surefire-reports/TEST*.xml
           # A step that failed before Maven wrote any report has nothing to keep, and the red already
@@ -280,9 +440,9 @@ jobs:
 
       - name: Upload unit test coverage reports
         if: success() || failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unit-coverage-reports
+          name: unit-coverage-reports-${{ matrix.shard }}
           path: |
             **/jacoco*.xml
           # upload-artifact's default for an empty match is `warn`: it prints a notice, publishes no
@@ -306,6 +466,8 @@ jobs:
     # the PR under test until someone pulls the logs (issue #6323). This cap is a hang detector, so it is
     # sized above the slowest honest run rather than around the median.
     timeout-minutes: 90
+    # One job again: LSMVectorIndexTest had a shard of its own (#10887) while it took ~20 minutes, which was the
+    # coverage agent instrumenting JVector (#11175). It now takes about a minute and a half.
     permissions:
       contents: read
       checks: write
@@ -313,14 +475,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: the entry build-and-package saved (on a PR, the newest from main). See the comment there.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ needs.build-and-package.outputs.m2-cache-key }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Download ArcadeDB Maven artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-maven-artifacts
           path: /tmp
@@ -335,8 +507,22 @@ jobs:
       # without this that one method would be selected here as well and run twice per push.
       # -Dmaven.test.failure.ignore=true: see the unit-tests lane. Without it a failing test halts the module
       # at `test`, JaCoCo's report goal never runs at `prepare-package`, and this lane uploads no coverage.
+      # -Dsurefire.forkCount=2: the same engine classes, isolated the same way, as the engine shard of unit-tests,
+      # which runs 2 forks; one fork ran ~22 min of tests spread over ~110 classes, none above 10% of them.
       - name: Run Slow Unit Tests with Coverage
-        run: ./mvnw package -Pcoverage --batch-mode --errors --fail-never --show-version -Dmaven.test.failure.ignore=true -pl engine -Dgroups=slow -DexcludedGroups=vector
+        run: ./mvnw package -Pcoverage --batch-mode --errors --fail-never --show-version -Dmaven.test.failure.ignore=true -pl engine -Dgroups=slow -DexcludedGroups=vector -Dsurefire.forkCount=2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # The `slow` tag is not an engine-only concept. The step above builds `-pl engine`, and the unit-tests
+      # shards run `-DexcludedGroups=slow,benchmark,vector`, so a `*Test` class OUTSIDE the engine that carries
+      # `slow` was excluded from every lane and ran in none (#11001: 23 methods in 18 files). This step is the
+      # lane for them: the modules of the ha-raft and modules shards of unit-tests, `slow` only, and
+      # `**/*Test.java` only because the `*IT` classes run under failsafe, which does not take this tag filter.
+      # `benchmark` stays out everywhere on purpose, and `vector` belongs to the engine, which
+      # .github/scripts/tests/test-ci-scripts.sh enforces.
+      - name: Run Slow Unit Tests of the other modules with Coverage
+        run: ./mvnw verify -Pcoverage --batch-mode --errors --fail-never --show-version -Dmaven.test.failure.ignore=true -pl '!engine,!e2e,!load-tests,!bench' -Dgroups=slow -DexcludedGroups=vector,benchmark -Dsurefire.includes=**/*Test.java
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -350,7 +536,7 @@ jobs:
       # a failure here could be overwritten by the other lane's green summary, and a reader had no way to
       # tell which lane a given report described.
       - name: Slow Unit Tests Reporter
-        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2 # v3.0.0
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         continue-on-error: true
         if: success() || failure()
         with:
@@ -370,8 +556,8 @@ jobs:
       # uploads carries a per-test verdict. The report XML is exactly the answer to "which test failed",
       # so it is kept whenever the lane goes red (issue #6322).
       - name: Upload slow unit test reports
-        if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: slow-unit-test-reports
           path: |
@@ -383,7 +569,7 @@ jobs:
 
       - name: Upload unit test coverage reports
         if: success() || failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: slow-unit-coverage-reports
           path: |
@@ -404,7 +590,7 @@ jobs:
   vector-unit-tests:
     runs-on: ubuntu-latest
     needs: build-and-package
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
       checks: write
@@ -412,14 +598,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: the entry build-and-package saved (on a PR, the newest from main). See the comment there.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ needs.build-and-package.outputs.m2-cache-key }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Download ArcadeDB Maven artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-maven-artifacts
           path: /tmp
@@ -443,7 +639,7 @@ jobs:
 
       # See the unit-tests job: the reporter is allowed to fail, the check below is the verdict.
       - name: Vector Unit Tests Reporter
-        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2 # v3.0.0
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         continue-on-error: true
         if: success() || failure()
         with:
@@ -463,8 +659,8 @@ jobs:
       # uploads carries a per-test verdict. The report XML is exactly the answer to "which test failed",
       # so it is kept whenever the lane goes red (issue #6322).
       - name: Upload vector unit test reports
-        if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vector-unit-test-reports
           path: |
@@ -476,7 +672,7 @@ jobs:
 
       - name: Upload vector unit test coverage reports
         if: success() || failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vector-unit-coverage-reports
           path: |
@@ -496,7 +692,7 @@ jobs:
   opencypher-tck-tests:
     runs-on: ubuntu-latest
     needs: build-and-package
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
       checks: write
@@ -504,14 +700,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: the entry build-and-package saved (on a PR, the newest from main). See the comment there.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ needs.build-and-package.outputs.m2-cache-key }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Download ArcadeDB Maven artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-maven-artifacts
           path: /tmp
@@ -536,7 +742,7 @@ jobs:
 
       # See the unit-tests job: the reporter is allowed to fail, the check below is the verdict.
       - name: openCypher TCK Reporter
-        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2 # v3.0.0
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         continue-on-error: true
         if: success() || failure()
         with:
@@ -571,7 +777,7 @@ jobs:
 
       - name: Upload openCypher TCK compliance report
         if: success() || failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: opencypher-tck-compliance-report
           path: |
@@ -584,7 +790,7 @@ jobs:
       # surefire XML already say everything, and 28 MB per push is not worth retaining to say it again.
       - name: Upload openCypher TCK HTML report
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: opencypher-tck-html-report
           path: engine/target/tck-report.html
@@ -597,7 +803,7 @@ jobs:
       # so it is kept whenever the lane goes red (issue #6322).
       - name: Upload openCypher TCK test reports
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: opencypher-tck-test-reports
           path: |
@@ -609,7 +815,7 @@ jobs:
 
       - name: Upload openCypher TCK coverage reports
         if: success() || failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: opencypher-tck-coverage-reports
           path: |
@@ -620,6 +826,23 @@ jobs:
   integration-tests:
     runs-on: ubuntu-latest
     needs: build-and-package
+    # Two shards (#11183): the reactor ran its IT modules one after another for ~29 min of tests, PostgresW 9,
+    # gRpcW 6, Server 5, Gremlin IT 3, Bolt 2.5, Integration 1.3. A module left out of a shard's reactor is
+    # resolved from the artifacts build-and-package installed, its shaded and test jars included.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: protocols
+            modules: 'integration,postgresw,bolt'
+          # 2 Failsafe JVMs, each in a working directory of its own (see fork-count in the unit-tests job): gRpcW,
+          # Server and Gremlin IT hold ~15 of this shard's ~18 min of tests
+          - shard: rest
+            modules: '!e2e,!load-tests,!bench,!e2e-ha,!ha-raft,!integration,!postgresw,!bolt'
+            extra-args: -Pfork-isolation -Dfailsafe.forkCount=2
+    # A hung test held a runner for GitHub's 6-hour default (issue #15911). A hang detector, not a duration
+    # target: the slowest of 14 green runs took 29 min.
+    timeout-minutes: 60
     permissions:
       contents: read
       checks: write
@@ -627,14 +850,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: the entry build-and-package saved (on a PR, the newest from main). See the comment there.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ needs.build-and-package.outputs.m2-cache-key }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Download ArcadeDB Maven artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-maven-artifacts
           path: /tmp
@@ -645,7 +878,7 @@ jobs:
           tar -xzf /tmp/arcadedb-m2.tgz -C ~/.m2/repository
 
       - name: Run Integration Tests with Coverage
-        run: ./mvnw verify -DskipTests -Pintegration -Pcoverage  --batch-mode --errors --fail-never --show-version -pl !e2e,!load-tests,!e2e-ha,!ha-raft
+        run: ./mvnw verify -DskipTests -Pintegration -Pcoverage  --batch-mode --errors --fail-never --show-version -pl '${{ matrix.modules }}' ${{ matrix.extra-args }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -656,11 +889,11 @@ jobs:
 
       # See the unit-tests job: the reporter is allowed to fail, the check below is the verdict.
       - name: IT Tests Reporter
-        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2 # v3.0.0
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         continue-on-error: true
         if: success() || failure()
         with:
-          name: IT Tests Report
+          name: IT Tests Report (${{ matrix.shard }})
           path: "**/failsafe-reports/TEST*.xml"
           list-tests: "failed"
           list-suites: "failed"
@@ -676,10 +909,10 @@ jobs:
       # uploads carries a per-test verdict. The report XML is exactly the answer to "which test failed",
       # so it is kept whenever the lane goes red (issue #6322).
       - name: Upload integration test reports
-        if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: integration-test-reports
+          name: integration-test-reports-${{ matrix.shard }}
           path: |
             **/surefire-reports/TEST*.xml
             **/failsafe-reports/TEST*.xml
@@ -690,9 +923,9 @@ jobs:
 
       - name: Upload integration test coverage reports
         if: success() || failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: integration-coverage-reports
+          name: integration-coverage-reports-${{ matrix.shard }}
           path: |
             **/jacoco*.xml
           if-no-files-found: error
@@ -705,14 +938,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: the entry build-and-package saved (on a PR, the newest from main). See the comment there.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ needs.build-and-package.outputs.m2-cache-key }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Download ArcadeDB Maven artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-maven-artifacts
           path: /tmp
@@ -741,14 +984,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: the entry build-and-package saved (on a PR, the newest from main). See the comment there.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ needs.build-and-package.outputs.m2-cache-key }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Download ArcadeDB Maven artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-maven-artifacts
           path: /tmp
@@ -759,13 +1012,20 @@ jobs:
           tar -xzf /tmp/arcadedb-m2.tgz -C ~/.m2/repository
 
       - name: Download docker image
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-docker-image
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
+
+      # ReadOnlyVhdxIT attaches a VHDX image through the host's nbd driver from a privileged container, which has no
+      # /lib/modules of its own. A runner without the module makes that test fail on CI, with its log.
+      - name: Load the nbd kernel module
+        run: sudo modprobe nbd max_part=0 || echo "nbd module not available on this runner"
 
       - name: E2E Tests
         run: ./mvnw verify -Pintegration -pl e2e
@@ -778,7 +1038,7 @@ jobs:
       # failing test and no check-test-results.py is needed. The reporter only publishes annotations,
       # so letting it fail removes the false red without ever hiding a real failure.
       - name: E2E Tests Reporter
-        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2 # v3.0.0
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         if: success() || failure()
         continue-on-error: true
         with:
@@ -795,7 +1055,7 @@ jobs:
       # so it is kept whenever the lane goes red (issue #6322).
       - name: Upload Java E2E test reports
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: java-e2e-test-reports
           path: |
@@ -815,7 +1075,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # Node 24.9+ required: testcontainers@12 pulls archiver@8 (pure ESM), and
           # Jest's require(ESM) bridge only works on Node 24.9+ (synchronous vm module APIs).
@@ -824,13 +1084,15 @@ jobs:
           cache-dependency-path: "e2e-js/package-lock.json"
 
       - name: Download docker image
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-docker-image
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       - name: E2E Node.js Tests
         working-directory: e2e-js
@@ -843,7 +1105,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: JS E2E Tests Reporter
-        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2 # v3.0.0
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         if: success() || failure()
         continue-on-error: true
         with:
@@ -855,7 +1117,7 @@ jobs:
 
       - name: Upload JS E2E JUnit report
         if: success() || failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: js-e2e-junit
           path: e2e-js/reports/jest-junit.xml
@@ -897,7 +1159,7 @@ jobs:
           path: clients
 
       - name: Set up Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # testcontainers requires Node >= 22.22; the clients repository's own e2e job uses 24.
           node-version: "24"
@@ -905,7 +1167,7 @@ jobs:
           cache-dependency-path: "clients/typescript/package-lock.json"
 
       - name: Download docker image
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-docker-image
           path: /tmp
@@ -966,20 +1228,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: "e2e-studio/package-lock.json"
 
       - name: Download docker image
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-docker-image
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       - name: Install Playwright Browsers
         working-directory: e2e-studio
@@ -997,7 +1261,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: Studio E2E Tests Reporter
-        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2 # v3.0.0
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1009,7 +1273,7 @@ jobs:
 
       - name: Upload Studio E2E test artifacts
         if: success() || failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: studio-e2e-artifacts
           path: |
@@ -1027,9 +1291,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13.0"
+          python-version: "3.13"
           cache: "pip"
           cache-dependency-path: "e2e-python/requirements*.txt"
 
@@ -1039,13 +1303,15 @@ jobs:
           uv --version
 
       - name: Download docker image
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-docker-image
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       - name: E2E Python Tests
         working-directory: e2e-python
@@ -1060,7 +1326,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: Python E2E Tests Reporter
-        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2 # v3.0.0
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1072,7 +1338,7 @@ jobs:
 
       - name: Upload Python E2E JUnit report
         if: success() || failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-e2e-junit
           path: e2e-python/reports/python-junit.xml
@@ -1088,20 +1354,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "10.0"
           cache: true
           cache-dependency-path: "e2e-csharp/ArcadeDB.E2ETests/ArcadeDB.E2ETests.csproj"
 
       - name: Download docker image
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-docker-image
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       - name: E2E C# Tests
         working-directory: e2e-csharp/ArcadeDB.E2ETests
@@ -1117,7 +1385,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: C# E2E Tests Reporter
-        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2 # v3.0.0
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1129,7 +1397,7 @@ jobs:
 
       - name: Upload C# E2E JUnit report
         if: success() || failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: csharp-e2e-junit
           path: e2e-csharp/ArcadeDB.E2ETests/reports/csharp-junit.xml
@@ -1146,7 +1414,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # Track the module's go directive so the toolchain always matches
           # go.mod instead of a hardcoded version that can drift after dep bumps.
@@ -1154,13 +1422,15 @@ jobs:
           cache-dependency-path: "e2e-go/go.sum"
 
       - name: Download docker image
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-docker-image
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       # The TLS scenarios (CONN-002/005) generate a keystore with keytool. It
       # ships with the JDK preinstalled on ubuntu-latest; fail loudly here if it
@@ -1185,7 +1455,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: Go E2E Tests Reporter
-        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2 # v3.0.0
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1197,7 +1467,7 @@ jobs:
 
       - name: Upload Go E2E JUnit report
         if: success() || failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: go-e2e-junit
           path: e2e-go/reports/go-junit.xml
@@ -1244,69 +1514,110 @@ jobs:
       && needs.vector-unit-tests.result != 'skipped'
       && needs.opencypher-tck-tests.result != 'skipped'
       && needs.integration-tests.result != 'skipped' }}
+    env:
+      # Only whether the token is there, never the token: the `if` of a step cannot read `secrets`
+      HAS_CODACY_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # continue-on-error keeps a missing artifact from failing the step with a bare "Artifact not
       # found", so the collector below can report which suite is missing and why it matters.
-      - name: Download unit test coverage reports
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      # unit-tests and integration-tests run as shards. Every shard is downloaded into its own directory and named
+      # to the collector as a suite of its own: a missing shard then fails the collector.
+      - name: Download unit test (engine shard) coverage reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
-          name: unit-coverage-reports
-          path: unit-coverage
+          name: unit-coverage-reports-engine
+          path: unit-coverage-engine
+
+      - name: Download unit test (HA Raft shard) coverage reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: unit-coverage-reports-ha-raft
+          path: unit-coverage-ha-raft
+
+      - name: Download unit test (other-modules shard) coverage reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: unit-coverage-reports-modules
+          path: unit-coverage-modules
 
       - name: Download slow unit test coverage reports
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           name: slow-unit-coverage-reports
           path: slow-unit-coverage
 
       - name: Download vector unit test coverage reports
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           name: vector-unit-coverage-reports
           path: vector-unit-coverage
 
       - name: Download openCypher TCK coverage reports
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           name: opencypher-tck-coverage-reports
           path: opencypher-tck-coverage
 
 
-      - name: Download integration test coverage reports
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - name: Download integration test (protocols shard) coverage reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
-          name: integration-coverage-reports
-          path: integration-coverage
+          name: integration-coverage-reports-protocols
+          path: integration-coverage-protocols
+
+      - name: Download integration test (rest shard) coverage reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: integration-coverage-reports-rest
+          path: integration-coverage-rest
 
 
       # Fails when a suite contributed no report, so nothing downstream publishes a merge that is
-      # missing a module. The steps below deliberately carry no `if`, so they are skipped on failure.
+      # missing a module. The steps below deliberately do not run on failure:
+      # an `if` without a status function, as the one of the Codacy step, keeps that.
       - name: Get coverage files
         id: coverage-files-generator
         run: |
           ./.github/scripts/collect-coverage-reports.sh \
-            unit-tests=unit-coverage \
+            unit-tests-engine=unit-coverage-engine \
+            unit-tests-ha-raft=unit-coverage-ha-raft \
+            unit-tests-modules=unit-coverage-modules \
             slow-unit-tests=slow-unit-coverage \
             vector-unit-tests=vector-unit-coverage \
             opencypher-tck-tests=opencypher-tck-coverage \
-            integration-tests=integration-coverage
+            integration-tests-protocols=integration-coverage-protocols \
+            integration-tests-rest=integration-coverage-rest
 
+      # GitHub hands no secrets to a pull request from a fork or from Dependabot, and without the token this step fails, which
+      # turned `CI Status` red on every one of them. Skipped there only: anywhere else a missing token leaves the warning.
+      # A failed upload does not fail the job, as with Codecov below: the action downloads its script on every run, and an error
+      # page in its place turned commits red that had passed every test. The step after it leaves a warning on the run.
       - name: Codacy coverage reporter
+        id: codacy
+        if: github.event_name != 'pull_request' || env.HAS_CODACY_TOKEN == 'true'
+        continue-on-error: true
         uses: codacy/codacy-coverage-reporter-action@89d6c85cfafaec52c72b6c5e8b2878d33104c699 # v1.3.0
         with:
           language: java
           project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
           coverage-reports: ${{ steps.coverage-files-generator.outputs.COVERAGE_FILES }}
 
+      - name: Report a failed Codacy upload
+        if: steps.codacy.outcome == 'failure'
+        run: echo "::warning title=Codacy::The coverage was not uploaded to Codacy. If this repeats on every run, check CODACY_PROJECT_TOKEN"
+
       - name: Upload coverage reports to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           fail_ci_if_error: false
           disable_search: true
@@ -1359,7 +1670,13 @@ jobs:
       - name: Check every required job succeeded
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+          # The same condition as `lint` and `build-and-package`, inverted: true when they were skipped on purpose.
+          SKIPPED_ON_PURPOSE: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
         run: |
+          if [ "$SKIPPED_ON_PURPOSE" = "true" ]; then
+            echo "CI was skipped on purpose for this pull request (a draft): it runs on main after the merge." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           failed="$(echo "$NEEDS_JSON" | jq -r 'to_entries[] | select(.value.result != "success") | "\(.key): \(.value.result)"')"
           if [ -n "$failed" ]; then
             echo "::error::One or more required jobs did not succeed:"

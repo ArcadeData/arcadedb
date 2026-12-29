@@ -19,18 +19,27 @@
 package com.arcadedb.bolt;
 
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ArithmeticErrorException;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.DatabaseIsClosedException;
+import com.arcadedb.exception.DatabaseIsReopeningException;
+import com.arcadedb.exception.DatabaseNotAvailableException;
+import com.arcadedb.exception.DatabaseNotFoundException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.exception.InvalidPropertyTypeException;
 import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.UnknownFunctionException;
+import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.exception.ValidationException;
 import org.junit.jupiter.api.Test;
 
@@ -68,12 +77,87 @@ class Issue7624BoltErrorCategoryCoverageTest {
     assertThat(BoltErrorCodes.ENTITY_NOT_FOUND_ERROR).isEqualTo("Neo.ClientError.Statement.EntityNotFound");
   }
 
+  /**
+   * Issue #8199: a database an HA snapshot reinstall closed out from under a statement is transient - the same statement
+   * re-run sees the reinstalled database - and HTTP has answered it with a 503 since #6770, but Bolt reported it as a
+   * DatabaseError. A database closed by a DROP, a CLOSE DATABASE or a shutdown is DatabaseUnavailable (issue #10692), the answer the
+   * selection of the database already gave for the same closed handle.
+   */
+  @Test
+  void aDatabaseClosedForReopenIsTransientAndOneClosedByTheOperatorIsUnavailable() {
+    assertThat(BoltNetworkExecutor.classifyExecutionError(new DatabaseIsReopeningException("db"), BoltErrorCodes.DATABASE_ERROR))
+        .isEqualTo(BoltErrorCodes.TRANSIENT_CONFLICT_ERROR);
+    assertThat(BoltErrorCodes.TRANSIENT_CONFLICT_ERROR).startsWith("Neo.TransientError.");
+    // Issue #10692: closed under a statement is the DatabaseUnavailable the selection of the database answers for the same handle
+    assertThat(BoltNetworkExecutor.classifyExecutionError(new DatabaseIsClosedException("db"), BoltErrorCodes.DATABASE_ERROR))
+        .isEqualTo(BoltErrorCodes.DATABASE_UNAVAILABLE_ERROR);
+    assertThat(BoltNetworkExecutor.classifyExecutionError(new DatabaseIsClosedException("db"), BoltErrorCodes.DATABASE_ERROR))
+        .isEqualTo(BoltNetworkExecutor.classifyDatabaseSelectionError(new DatabaseIsClosedException("db")));
+  }
+
+  /**
+   * Issue #10553: a database the server holds (a restore, a {@code close database}) that is lost under a statement is the same
+   * transient {@code DatabaseUnavailable} the selection of the database already answers, not the generic database error.
+   */
+  @Test
+  void aDatabaseTheServerHoldsIsTransientEvenWhenItIsLostUnderAStatement() {
+    assertThat(BoltNetworkExecutor.classifyExecutionError(
+        new RuntimeException("command failed", new DatabaseNotAvailableException("held")), BoltErrorCodes.DATABASE_ERROR))
+        .isEqualTo(BoltErrorCodes.DATABASE_UNAVAILABLE_ERROR);
+    assertThat(BoltErrorCodes.DATABASE_UNAVAILABLE_ERROR).startsWith("Neo.TransientError.");
+  }
+
+  /**
+   * The two catches of {@code CommandParsingException} in RUN answer through {@code classifyExecutionError} (issue #10553): a held
+   * database wrapped by the exception the query engines wrap execution failures in is not a syntax error, and a genuine parsing
+   * failure keeps its own title.
+   */
+  @Test
+  void aHeldDatabaseWrappedByAParsingExceptionIsNotASyntaxError() {
+    assertThat(BoltNetworkExecutor.classifyExecutionError(
+        new CommandParsingException("failed", new DatabaseNotAvailableException("held")), BoltErrorCodes.DATABASE_ERROR))
+        .isEqualTo(BoltErrorCodes.DATABASE_UNAVAILABLE_ERROR);
+    assertThat(BoltNetworkExecutor.classifyExecutionError(new CommandParsingException("unexpected token"),
+        BoltErrorCodes.DATABASE_ERROR)).isEqualTo(BoltErrorCodes.SYNTAX_ERROR);
+  }
+
+  /**
+   * Issue #10795: a name that is no database, lost under a statement rather than at the selection of the database (a DROP between
+   * the selection and the statement), is the {@code DatabaseNotFound} client error the selection answers, not the generic database
+   * error a driver logs as a server fault.
+   */
+  @Test
+  void aNameThatIsNoDatabaseIsTheCallersWhereverItIsMet() {
+    final DatabaseNotFoundException missing = new DatabaseNotFoundException("Database 'nope' does not exist");
+    assertThat(BoltNetworkExecutor.classifyExecutionError(new RuntimeException("command failed", missing),
+        BoltErrorCodes.DATABASE_ERROR)).isEqualTo(BoltErrorCodes.DATABASE_NOT_FOUND_ERROR);
+    assertThat(BoltNetworkExecutor.classifyExecutionError(missing, BoltErrorCodes.DATABASE_ERROR))
+        .isEqualTo(BoltNetworkExecutor.classifyDatabaseSelectionError(missing));
+    assertThat(BoltErrorCodes.DATABASE_NOT_FOUND_ERROR).startsWith("Neo.ClientError.");
+  }
+
   @Test
   void schemaErrorNoLongerReadsAsAServerFault() {
     final Throwable e = new SchemaException("Type 'Nope' not found");
     assertThat(BoltNetworkExecutor.classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR))
         .isEqualTo(BoltErrorCodes.SEMANTIC_ERROR);
     assertThat(BoltErrorCodes.SEMANTIC_ERROR).startsWith("Neo.ClientError.");
+  }
+
+  /**
+   * Issue #11384: a CALL of a procedure nothing answers was a plain CommandExecutionException, answered UnknownError. It is Neo4j's
+   * ProcedureNotFound now, wrapped or not, while a FUNCTION nothing answers keeps the SyntaxError Neo4j gives it.
+   */
+  @Test
+  void aProcedureNothingAnswersIsProcedureNotFound() {
+    final Throwable unknown = new UnknownProcedureException("db.nosuch", "Unknown procedure/function: db.nosuch");
+    assertThat(BoltNetworkExecutor.classifyExecutionError(unknown, BoltErrorCodes.DATABASE_ERROR))
+        .isEqualTo(BoltErrorCodes.PROCEDURE_NOT_FOUND_ERROR);
+    assertThat(BoltNetworkExecutor.classifyExecutionError(new CommandExecutionException("Error", unknown), BoltErrorCodes.DATABASE_ERROR))
+        .isEqualTo(BoltErrorCodes.PROCEDURE_NOT_FOUND_ERROR);
+    assertThat(BoltNetworkExecutor.classifyExecutionError(new UnknownFunctionException("nosuch", "Unknown function"),
+        BoltErrorCodes.DATABASE_ERROR)).isEqualTo(BoltErrorCodes.SYNTAX_ERROR);
+    assertThat(BoltErrorCodes.PROCEDURE_NOT_FOUND_ERROR).isEqualTo("Neo.ClientError.Procedure.ProcedureNotFound");
   }
 
   @Test
@@ -153,12 +237,16 @@ class Issue7624BoltErrorCategoryCoverageTest {
         new ConcurrentModificationException("retry"),
         new ArithmeticErrorException("overflow"),
         new DuplicatedKeyException("idx", "[k]", new RID(1, 0)),
+        new AlreadyExistsException(AlreadyExistsException.Kind.TYPE, "taken"),
         new RecordNotFoundException("gone", new RID(1, 42)),
         new SchemaException("no such type"),
         new SecurityException("not allowed"),
         new ValidationException("nope"),
         new CommandParsingException("unexpected token"),
         new TimeoutException("deadline"),
+        new QueryTerminatedException("stopped on request"),
+        new DatabaseNotAvailableException("a restore of it is in progress"),
+        new DatabaseNotFoundException("Database 'nope' does not exist"),
         new IllegalStateException("something else") }) {
       final ErrorCategory category = ErrorCategory.of(sample);
       covered.add(category);

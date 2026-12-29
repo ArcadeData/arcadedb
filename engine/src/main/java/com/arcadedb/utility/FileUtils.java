@@ -27,6 +27,7 @@ import com.arcadedb.log.LogManager;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -38,6 +39,7 @@ import java.io.UnsupportedEncodingException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
+import java.math.BigDecimal;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -45,17 +47,27 @@ import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
-import java.nio.file.FileSystemException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.zip.GZIPOutputStream;
 
@@ -65,6 +77,13 @@ public class FileUtils {
   public static final int    GIGABYTE = 1073741824;
   public static final long   TERABYTE = 1099511627776L;
   public static final String UTF8_BOM = "\uFEFF";
+  private static final BigDecimal LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE);
+  private static final BigDecimal LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE);
+  /** Integer digits past which a decimal size mantissa is out of the long range whatever the unit (a long has 19). */
+  private static final int        MAX_INTEGER_DIGITS = 40;
+
+  // Suffix of the staging file of an atomic write, see atomicWriteFile() and deleteAtomicWriteLeftovers()
+  private static final String TEMP_FILE_SUFFIX = ".tmp";
 
   /** One warning per JVM when the file store cannot replace files atomically (see {@link #publishAtomically}). */
   private static final AtomicBoolean NON_ATOMIC_MOVE_REPORTED   = new AtomicBoolean();
@@ -82,6 +101,61 @@ public class FileUtils {
    */
   private static final boolean       NO_DIRECTORY_SYNC_ON_THIS_PLATFORM =
       System.getProperty("os.name", "").toLowerCase(Locale.ENGLISH).contains("win");
+
+  /**
+   * Test-only hook (issue #11514): when set, receives the published name of every file this class is about to fsync through
+   * {@link #atomicWriteFile} or {@link #syncFile}, so a test can count the flushes a write costs without mocking the JDK. Only
+   * called while {@link GlobalConfiguration#FILE_SYNC} is on, which is when the flush really happens.
+   */
+  public static volatile Consumer<Path> TEST_FILE_SYNC_HOOK;
+
+  /**
+   * Whether {@code path} names {@code directory} itself or something inside it, as the file system will resolve them: both
+   * are resolved one name at a time, so a {@code ..} cannot step out and a symbolic link cannot lead out either, whatever
+   * order they come in. Neither has to exist.
+   * <p>
+   * The answer holds for the file system as it is now: a link put in place after the check and before the caller creates
+   * the directory is not seen. Doing that needs write access inside {@code directory} already, which is what the check
+   * grants, so it gains nothing a caller could not do anyway.
+   */
+  public static boolean isInsideDirectory(final String path, final String directory) {
+    if (path == null || directory == null || path.isBlank() || directory.isBlank())
+      return false;
+    try {
+      return resolveAsTheFileSystemDoes(Path.of(path)).startsWith(resolveAsTheFileSystemDoes(Path.of(directory)));
+    } catch (final IOException | InvalidPathException e) {
+      return false;
+    }
+  }
+
+  /**
+   * {@code path} made absolute and resolved name by name, in the order the file system resolves it. A name that exists is
+   * replaced by its real path BEFORE the next name applies, so in {@code allowed/link/../x} the {@code ..} steps up from the
+   * target of {@code link}, as the file system does, and not back into {@code allowed}, as a lexical
+   * {@link Path#normalize()} would conclude. A name that does not exist is not a link and is kept as it is. A link whose
+   * target does not exist is refused, since what it would lead to cannot be told.
+   */
+  private static Path resolveAsTheFileSystemDoes(final Path path) throws IOException {
+    final Path absolute = path.toAbsolutePath();
+    Path current = absolute.getRoot();
+    for (final Path element : absolute) {
+      final String name = element.toString();
+      if (name.equals("."))
+        continue;
+      if (name.equals("..")) {
+        final Path parent = current.getParent();
+        if (parent != null)
+          current = parent;
+        continue;
+      }
+      current = current.resolve(name);
+      if (Files.exists(current))
+        current = current.toRealPath();
+      else if (Files.isSymbolicLink(current))
+        throw new IOException("Symbolic link '" + current + "' leads to a path that does not exist");
+    }
+    return current;
+  }
 
   public static String getStringContent(final Object iValue) {
     if (iValue == null)
@@ -137,31 +211,72 @@ public class FileUtils {
       size = size.toUpperCase(Locale.ENGLISH);
       int pos = size.indexOf("KB");
       if (pos > -1)
-        return (long) (string2number(size.substring(0, pos)).floatValue() * KILOBYTE);
+        return scaled(size.substring(0, pos), KILOBYTE);
 
       pos = size.indexOf("MB");
       if (pos > -1)
-        return (long) (string2number(size.substring(0, pos)).floatValue() * MEGABYTE);
+        return scaled(size.substring(0, pos), MEGABYTE);
 
       pos = size.indexOf("GB");
       if (pos > -1)
-        return (long) (string2number(size.substring(0, pos)).floatValue() * GIGABYTE);
+        return scaled(size.substring(0, pos), GIGABYTE);
 
       pos = size.indexOf("TB");
       if (pos > -1)
-        return (long) (string2number(size.substring(0, pos)).floatValue() * TERABYTE);
+        return scaled(size.substring(0, pos), TERABYTE);
 
       pos = size.indexOf('B');
       if (pos > -1)
-        return (long) string2number(size.substring(0, pos)).floatValue();
+        return scaled(size.substring(0, pos), 1);
 
       pos = size.indexOf('%');
       if (pos > -1)
-        return (long) (-1 * string2number(size.substring(0, pos)).floatValue());
+        return scaled(size.substring(0, pos), -1);
 
       // RE-THROW THE EXCEPTION
       throw new IllegalArgumentException("Size " + size + " has a unrecognizable format");
     }
+  }
+
+  /**
+   * {@code mantissa * unit} as a long, truncated toward zero and saturated at the long range. The product is computed exactly: a
+   * float mantissa rounds every size past 16 MiB to a multiple of a power of two ({@code 123456789B} read as 123456792, issue
+   * #12991).
+   */
+  private static long scaled(final String mantissa, final long unit) {
+    if (mantissa.indexOf('.') < 0) {
+      // A WHOLE MANTISSA (THE COMMON CASE: "64MB", "123456789B", "50%") NEEDS NO BigDecimal: A LONG PRODUCT IS EXACT
+      final long whole = Long.parseLong(mantissa);
+      try {
+        return Math.multiplyExact(whole, unit);
+      } catch (final ArithmeticException e) {
+        return (whole < 0) == (unit < 0) ? Long.MAX_VALUE : Long.MIN_VALUE;
+      }
+    }
+
+    BigDecimal decimal;
+    try {
+      // THE DECIMAL TEXT IS PARSED DIRECTLY: GOING THROUGH A DOUBLE WOULD ROUND "9007199254740993.0" AND "0.99999999999999999"
+      decimal = new BigDecimal(mantissa.trim());
+    } catch (final NumberFormatException e) {
+      // NOT PLAIN DECIMAL TEXT (E.G. "1.5f", HEX FLOAT): LET THE DOUBLE PARSER DECIDE
+      final double value = Double.parseDouble(mantissa);
+      if (!Double.isFinite(value))
+        return (long) (value * unit);
+      decimal = BigDecimal.valueOf(value);
+    }
+
+    // AN EXPONENT FAR OUTSIDE THE LONG RANGE ("1.0E999999999B") IS ANSWERED FROM ITS MAGNITUDE ALONE, SO THAT NO STEP BELOW CAN
+    // BE ASKED TO EXPAND IT INTO DIGITS: THE UNIT IS AT MOST 2^40, 13 DIGITS
+    if (decimal.signum() == 0)
+      return 0;
+    final long integerDigits = (long) decimal.precision() - decimal.scale();
+    if (integerDigits > MAX_INTEGER_DIGITS)
+      return (decimal.signum() < 0) == (unit < 0) ? Long.MAX_VALUE : Long.MIN_VALUE;
+    if (integerDigits < -MAX_INTEGER_DIGITS)
+      return 0;
+
+    return decimal.multiply(BigDecimal.valueOf(unit)).min(LONG_MAX).max(LONG_MIN).longValue();
   }
 
   public static Number string2number(final String iText) {
@@ -301,15 +416,63 @@ public class FileUtils {
     return path.length() == 3 && path.charAt(1) == ':' && Character.isLetter(path.charAt(0));
   }
 
+  /**
+   * Sums the sizes of the regular files under {@code directory}, reading each size from the attributes the walk already
+   * fetched. Background work (columnar segment replacement, WAL segments) creates and removes files there all the time, so a
+   * file or directory that disappears between being listed and being measured counts as 0 bytes instead of failing the sum
+   * (issue #12825). A missing {@code directory} measures 0. Any other I/O error is thrown.
+   */
+  public static long getDirectorySize(final Path directory) throws IOException {
+    final DirectorySizeVisitor visitor = new DirectorySizeVisitor();
+    Files.walkFileTree(directory, visitor);
+    return visitor.getTotal();
+  }
+
+  static class DirectorySizeVisitor extends SimpleFileVisitor<Path> {
+    private long total;
+
+    @Override
+    public FileVisitResult visitFile(final Path file, final BasicFileAttributes attrs) throws IOException {
+      if (attrs.isRegularFile())
+        total += attrs.size();
+      return FileVisitResult.CONTINUE;
+    }
+
+    @Override
+    public FileVisitResult visitFileFailed(final Path file, final IOException exc) throws IOException {
+      // REMOVED AFTER BEING LISTED: ITS ATTRIBUTES, OR THE DIRECTORY ITSELF, CANNOT BE OPENED ANY MORE
+      if (exc instanceof NoSuchFileException)
+        return FileVisitResult.CONTINUE;
+      throw exc;
+    }
+
+    @Override
+    public FileVisitResult postVisitDirectory(final Path dir, final IOException exc) throws IOException {
+      // THE DIRECTORY WAS REMOVED WHILE ITS ENTRIES WERE BEING READ
+      if (exc == null || exc instanceof NoSuchFileException)
+        return FileVisitResult.CONTINUE;
+      throw exc;
+    }
+
+    long getTotal() {
+      return total;
+    }
+  }
+
+  /**
+   * Deletes a file, or a directory with what it contains. A symbolic link in the directory is removed as a link: its target is left
+   * alone, and it is removed also when its target is gone. Only logs what it cannot delete.
+   */
   public static void deleteRecursively(final File rootFile) {
     for (int attempt = 0; attempt < 3; attempt++) {
       try {
-        if (rootFile.exists()) {
+        // File.exists() follows a link, and answers false for one whose target is gone
+        if (Files.exists(rootFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
           if (rootFile.isDirectory()) {
             final File[] files = rootFile.listFiles();
             if (files != null) {
               for (final File f : files) {
-                if (f.isFile()) {
+                if (f.isFile() || Files.isSymbolicLink(f.toPath())) {
                   Files.delete(Path.of(f.getAbsolutePath()));
                 } else
                   deleteRecursively(f);
@@ -492,20 +655,86 @@ public class FileUtils {
    * When the underlying filesystem cannot perform an atomic move, it falls back to a
    * {@code REPLACE_EXISTING} move (still a single rename, just without the cross-crash guarantee).
    * <p>
+   * On a POSIX file system the published file is readable and writable by its owner only, whatever the mode of the file
+   * it replaces. A file other users must read, and that holds no secret, goes through {@link #atomicWriteSharedFile}.
+   * <p>
    * The parent directory is fsync'd after the rename, so the guarantee holds across a MACHINE crash and not only a
    * process one - the rename is directory metadata, and forcing the file does not make it durable (issue #7465). On
    * a platform that will not fsync a directory (Windows) the attempt is skipped; see {@link #forceDirectory}.
+   *
+   * @return {@code true} when the file was replaced by an atomic rename, {@code false} when the file store could not do
+   * one and a plain replacing move was used instead (see {@link #publishAtomically})
    */
-  public static void atomicWriteFile(final File file, final String content) throws IOException {
-    atomicWriteFile(file, content.getBytes(StandardCharsets.UTF_8));
+  public static boolean atomicWriteFile(final File file, final String content) throws IOException {
+    return atomicWriteFile(file, content.getBytes(StandardCharsets.UTF_8));
   }
 
   /**
    * Atomically replaces a file with the supplied bytes, without decoding or re-encoding its content.
    * Callers holding text that is not already encoded should use {@link #atomicWriteFile(File, String)},
    * which encodes in UTF-8.
+   *
+   * @return {@code true} when the file was replaced by an atomic rename, see {@link #atomicWriteFile(File, String)}
    */
-  public static void atomicWriteFile(final File file, final byte[] content) throws IOException {
+  public static boolean atomicWriteFile(final File file, final byte[] content) throws IOException {
+    return atomicWriteFile(file, content, true, true, Access.PRIVATE, null);
+  }
+
+  /**
+   * {@link #atomicWriteFile(File, String)} for a file that holds NO secret and that other OS users must be able to read,
+   * like the schema (issue #15518). On a POSIX file system a replaced file keeps its permissions, and a new one gets
+   * what any new file gets ({@code rw-rw-rw-} less the umask). {@link #atomicWriteFile} instead always publishes a file
+   * only its owner can read, which is what a file holding credentials needs: use this one only after checking that no
+   * secret can end up in the content.
+   *
+   * @return {@code true} when the file was replaced by an atomic rename, see {@link #atomicWriteFile(File, String)}
+   */
+  public static boolean atomicWriteSharedFile(final File file, final String content) throws IOException {
+    return atomicWriteFile(file, content.getBytes(StandardCharsets.UTF_8), true, true, Access.SHARED, null);
+  }
+
+  /**
+   * Gives {@code file} the permissions any new file gets ({@code rw-rw-rw-} less the umask), whatever they were, by
+   * atomically replacing it with a copy of the same bytes. For a file created with {@link #createOwnerOnlyFile} whose content
+   * turned out to hold no secret.
+   */
+  public static void atomicShareFile(final File file) throws IOException {
+    atomicWriteFile(file, Files.readAllBytes(file.toPath()), true, true, Access.NEW_FILE, null);
+  }
+
+  /**
+   * Creates an empty file that, on a POSIX file system, only its owner can open from the moment it exists. Narrowing a file
+   * after creating it is not the same: whoever opened it before keeps reading what is written later.
+   *
+   * @return {@code false} when the file already exists, which is left as it is
+   */
+  public static boolean createOwnerOnlyFile(final File file) throws IOException {
+    final Path path = file.toPath();
+    try {
+      if (path.getFileSystem().supportedFileAttributeViews().contains("posix"))
+        Files.createFile(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+      else
+        Files.createFile(path);
+      return true;
+    } catch (final FileAlreadyExistsException e) {
+      return false;
+    }
+  }
+
+  /** Who can read a file {@link #atomicWriteFile} publishes. */
+  private enum Access {
+    /** The owner only. */
+    PRIVATE,
+    /** The permissions of the replaced file, or those of any new file. */
+    SHARED,
+    /** The permissions of any new file, whatever those of the replaced one. */
+    NEW_FILE,
+    /** The permissions of the file being copied. */
+    AS_SOURCE
+  }
+
+  private static boolean atomicWriteFile(final File file, final byte[] content, final boolean syncContent,
+      final boolean syncDirectory, final Access access, final Path source) throws IOException {
     // Resolve to an absolute path so getParent() is never null for relative inputs (e.g. new
     // File("ai.json")); this keeps the temp file on the same file store as the target, which is
     // required for the ATOMIC_MOVE below to actually be atomic instead of falling back to a copy.
@@ -513,16 +742,55 @@ public class FileUtils {
     final Path dir = target.getParent();
     createDirectoriesDurably(dir);
 
-    final Path tmp = Files.createTempFile(dir, file.getName() + ".", ".tmp");
+    final Set<PosixFilePermission> permissions = switch (access) {
+      case PRIVATE, NEW_FILE -> null;
+      case SHARED -> posixPermissionsOf(target);
+      case AS_SOURCE -> posixPermissionsOf(source);
+    };
+
+    // THE NAME deleteAtomicWriteLeftovers() MATCHES: KEEP THE TWO IN STEP
+    final String prefix = file.getName() + ".";
+    // Without explicit attributes the temporary file is owner-only, and the rename keeps that mode. Asking for
+    // rw-rw-rw- at creation is what lets the kernel apply the umask, which Java cannot read
+    final boolean asAnyNewFile = access == Access.NEW_FILE || access == Access.SHARED && permissions == null;
+    final Path tmp = asAnyNewFile && dir.getFileSystem().supportedFileAttributeViews().contains("posix") ?
+        Files.createTempFile(dir, prefix, TEMP_FILE_SUFFIX, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-rw-rw-"))) :
+        Files.createTempFile(dir, prefix, TEMP_FILE_SUFFIX);
     try {
       try (final FileOutputStream fos = new FileOutputStream(tmp.toFile())) {
+        // After the open, so a read-only mode cannot refuse it, and before the fsync, which then covers the mode too
+        if (permissions != null)
+          setPosixPermissions(tmp, permissions, target);
         fos.write(content);
         fos.flush();
-        fos.getFD().sync();
+        if (syncContent)
+          sync(fos.getFD(), target);
       }
-      publishAtomically(tmp, target, true);
+      return publishAtomically(tmp, target, syncDirectory);
     } finally {
       Files.deleteIfExists(tmp);
+    }
+  }
+
+  /** The POSIX permissions of {@code file}, or {@code null} when it does not exist or its file system has none. */
+  private static Set<PosixFilePermission> posixPermissionsOf(final Path file) throws IOException {
+    final PosixFileAttributeView view = Files.getFileAttributeView(file, PosixFileAttributeView.class);
+    if (view == null)
+      return null;
+    try {
+      return view.readAttributes().permissions();
+    } catch (final NoSuchFileException e) {
+      return null;
+    }
+  }
+
+  /** Best effort: some mounts refuse to change a mode, and that must not stop the content from being written. */
+  private static void setPosixPermissions(final Path tmp, final Set<PosixFilePermission> permissions, final Path target) {
+    try {
+      Files.setPosixFilePermissions(tmp, permissions);
+    } catch (final IOException e) {
+      LogManager.instance().log(FileUtils.class, Level.WARNING, "Cannot set the permissions of '%s': only its owner can read it (%s)",
+          null, target, e.getMessage());
     }
   }
 
@@ -532,14 +800,16 @@ public class FileUtils {
    * {@code source} is never unlinked in the process. As in {@link #atomicWriteFile(File, byte[])}, the parent
    * directory is fsync'd after the rename so the published name survives a power failure (issue #7465).
    * <p>
-   * A hard link is attempted first: it makes {@code target} a second name for the bytes already on disk,
-   * which costs one inode operation instead of a full read + write + fsync of the source, and is
-   * byte-exact by construction (no charset can be applied to bytes that are never decoded). Filesystems
-   * that do not support links (FAT/exFAT, some network mounts) fall back to reading the source and
-   * republishing it through {@link #atomicWriteFile(File, byte[])}.
+   * The copy is a real one: the source is read and the bytes are republished through
+   * {@link #atomicWriteFile(File, byte[])}, never decoded. It is deliberately NOT a hard link (issue #11097): a file
+   * system can accept {@code createLink} and still lose the data under the second name once the first is replaced
+   * (a SeaweedFS FUSE mount does), which no exception announces and which would leave the one file a recovery relies
+   * on unreadable.
+   * <p>
+   * On a POSIX file system the copy gets the permissions of {@code source}, so it is readable by exactly who can read the
+   * original (issue #15518).
    *
-   * @param source the file to copy; must exist. The link fast path additionally needs it on the same file store as
-   *               {@code target}, which is the case for every caller today (both names sit in the database directory)
+   * @param source the file to copy; must exist
    * @param target the name to publish the copy under, replaced if it already exists
    */
   public static void atomicCopyFile(final File source, final File target) throws IOException {
@@ -554,30 +824,104 @@ public class FileUtils {
    * {@link #atomicWriteFile}: that publication fsyncs the directory, which makes every rename made in it so far
    * durable at once, so a second fsync here buys nothing and costs a full device flush on every call. Until then the
    * copy is published but only process-crash durable: after a power failure {@code target} holds either its previous
-   * complete content or the full copy, never a partial one, exactly as with the fsync. The fallback copy for a file
-   * store without links always fsyncs.
+   * complete content or the full copy, never a partial one, exactly as with the fsync. The copy's own file is always
+   * fsync'd; the directory only when {@code syncDirectory} is true.
    *
    * @param syncDirectory {@code false} only when the caller fsyncs the target's directory itself right after
    */
   public static void atomicCopyFile(final File source, final File target, final boolean syncDirectory) throws IOException {
-    final Path from = source.toPath().toAbsolutePath();
-    final Path to = target.toPath().toAbsolutePath();
-    final Path dir = to.getParent();
-    createDirectoriesDurably(dir);
+    final Path path = source.toPath().toAbsolutePath();
+    atomicWriteFile(target, Files.readAllBytes(path), true, syncDirectory, Access.AS_SOURCE, path);
+  }
 
-    // Unique by construction, so the link below never races another writer for the name.
-    final Path tmp = dir.resolve(target.getName() + "." + UUID.randomUUID() + ".tmp");
-    try {
+  /**
+   * {@link #atomicCopyFile(File, File)} with NEITHER flush: the copy is published atomically against a process crash - a
+   * reader of {@code target} sees its previous complete content or the full copy, never a partial one - but its bytes and its
+   * name are left in the page cache (issue #11514). After a power failure {@code target} can be missing, empty, or name a file
+   * whose blocks were never written, so the caller owns making it durable later ({@link #syncFile}) and noticing, after a
+   * crash, a copy that did not survive.
+   * <p>
+   * Only for a copy nothing depends on while its source is intact: the recovery copy of the schema is read back only when the
+   * primary is damaged, and the primary is published fully durably right after.
+   */
+  public static void atomicCopyFileUnsynced(final File source, final File target) throws IOException {
+    final Path path = source.toPath().toAbsolutePath();
+    atomicWriteFile(target, Files.readAllBytes(path), false, false, Access.AS_SOURCE, path);
+  }
+
+  /**
+   * Deletes the temporary files that interrupted {@link #atomicWriteFile} / {@link #atomicCopyFile} calls left in
+   * {@code directory} for the files named {@code targetNames} (issue #14337). A write stages its bytes in
+   * {@code <name>.<random>.tmp} next to the target and removes that file itself only when it returns or throws, so a
+   * process killed (or a machine that lost power) between the creation and the rename leaves it behind, and nothing
+   * ever reads or deletes it afterwards: one more file per interrupted write, for the life of the directory.
+   * <p>
+   * Only a caller that owns {@code directory} may call it, at a point where none of its writes of these files can be in
+   * flight: a write running meanwhile would have its staging file deleted before the rename and fail. Only the exact
+   * shape {@code atomicWriteFile} creates is matched (the target name, a dot, the decimal random part
+   * {@link Files#createTempFile} generates, {@code .tmp}), so a file of another name is never touched. Best effort: a
+   * leftover that cannot be deleted is logged and left, nothing reads it.
+   *
+   * @return the number of leftovers deleted
+   */
+  public static int deleteAtomicWriteLeftovers(final File directory, final String... targetNames) {
+    final File[] leftovers = directory.listFiles((dir, name) -> isAtomicWriteLeftoverOf(name, targetNames));
+    if (leftovers == null)
+      return 0;
+
+    int deleted = 0;
+    for (final File leftover : leftovers) {
       try {
-        Files.createLink(tmp, from);
-      } catch (final UnsupportedOperationException | FileSystemException e) {
-        // No links on this file store: pay for the copy instead. Still a byte copy, never a decode.
-        atomicWriteFile(target, Files.readAllBytes(from));
-        return;
+        Files.delete(leftover.toPath());
+        ++deleted;
+      } catch (final NoSuchFileException e) {
+        // ALREADY GONE: NOTHING TO DO
+      } catch (final IOException e) {
+        LogManager.instance().log(FileUtils.class, Level.WARNING, "Cannot delete the temporary file '%s' of an interrupted write", e,
+            leftover);
       }
-      publishAtomically(tmp, to, syncDirectory);
-    } finally {
-      Files.deleteIfExists(tmp);
+    }
+    return deleted;
+  }
+
+  /**
+   * Whether {@code fileName} is a staging file {@link #atomicWriteFile} creates for one of {@code targetNames}:
+   * {@code <target>.<digits>.tmp}.
+   */
+  static boolean isAtomicWriteLeftoverOf(final String fileName, final String... targetNames) {
+    if (!fileName.endsWith(TEMP_FILE_SUFFIX))
+      return false;
+    final int randomEnd = fileName.length() - TEMP_FILE_SUFFIX.length();
+    for (final String target : targetNames) {
+      final int randomStart = target.length() + 1;
+      if (randomEnd <= randomStart || !fileName.startsWith(target) || fileName.charAt(target.length()) != '.')
+        continue;
+      boolean digits = true;
+      for (int i = randomStart; i < randomEnd && digits; i++) {
+        final char c = fileName.charAt(i);
+        digits = c >= '0' && c <= '9';
+      }
+      if (digits)
+        return true;
+    }
+    return false;
+  }
+
+  /**
+   * fsyncs the content of an existing file, making durable what a reader of it sees now. Skipped while
+   * {@link GlobalConfiguration#FILE_SYNC} is off. Opened for writing, never truncated: Windows flushes a file's buffers only
+   * through a handle with write access.
+   */
+  public static void syncFile(final File file) throws IOException {
+    if (!GlobalConfiguration.FILE_SYNC.getValueAsBoolean())
+      return;
+
+    final Path path = file.toPath().toAbsolutePath();
+    final Consumer<Path> hook = TEST_FILE_SYNC_HOOK;
+    if (hook != null)
+      hook.accept(path);
+    try (final FileChannel channel = FileChannel.open(path, StandardOpenOption.WRITE)) {
+      channel.force(true);
     }
   }
 
@@ -594,13 +938,17 @@ public class FileUtils {
    *
    * @param syncDirectory whether to fsync the parent directory after the rename; {@code false} only for a caller that
    *                      fsyncs that same directory itself right after (#8635)
+   *
+   * @return {@code true} when the move was atomic, {@code false} when the non-atomic fallback was taken
    */
-  private static void publishAtomically(final Path tmp, final Path target, final boolean syncDirectory) throws IOException {
+  public static boolean publishAtomically(final Path tmp, final Path target, final boolean syncDirectory) throws IOException {
+    boolean atomic = true;
     try {
       // REPLACE_EXISTING is required for ATOMIC_MOVE to overwrite an existing target on some
       // platforms (notably Windows), where the move otherwise throws FileAlreadyExistsException.
       Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     } catch (final AtomicMoveNotSupportedException e) {
+      atomic = false;
       if (NON_ATOMIC_MOVE_REPORTED.compareAndSet(false, true))
         LogManager.instance().log(FileUtils.class, Level.WARNING,
             "File store hosting '%s' cannot replace files atomically: a crash during a replacement can leave the file "
@@ -615,6 +963,7 @@ public class FileUtils {
     // both helpers' javadocs claim. Skipped only for a caller that fsyncs this same directory itself next (#8635).
     if (syncDirectory)
       forceDirectory(target.getParent());
+    return atomic;
   }
 
   /**
@@ -628,7 +977,7 @@ public class FileUtils {
    * <p>
    * Costs one {@code isDirectory} stat when the directory already exists, which is every publish after the first.
    */
-  private static void createDirectoriesDurably(final Path dir) throws IOException {
+  public static void createDirectoriesDurably(final Path dir) throws IOException {
     if (Files.isDirectory(dir))
       return;
 
@@ -668,13 +1017,16 @@ public class FileUtils {
    * store at this point; failing the caller here would turn a weaker durability guarantee into a failed schema save,
    * which is the worse of the two outcomes.
    *
+   * Skipped, without opening the directory, while {@link GlobalConfiguration#FILE_SYNC} is off.
+   *
    * @param dir the directory to force; ignored when {@code null}
    *
-   * @return {@code true} when the directory was fsync'd, {@code false} when it could not be. Returned for the test
-   * that asserts the fsync actually happens on the platforms that support it - no caller acts on it
+   * @return {@code true} when the directory was fsync'd, {@code false} when it could not be or fsync is off
+   * ({@link #directoryForceSkipped()} tells the two apart). {@code FileManager} keeps a file's directory obligation owed
+   * after a failed force
    */
   public static boolean forceDirectory(final Path dir) {
-    if (dir == null || NO_DIRECTORY_SYNC_ON_THIS_PLATFORM)
+    if (dir == null || NO_DIRECTORY_SYNC_ON_THIS_PLATFORM || !GlobalConfiguration.FILE_SYNC.getValueAsBoolean())
       return false;
 
     // metaData=true: the point of the call is precisely the directory's METADATA, its name entries.
@@ -688,6 +1040,41 @@ public class FileUtils {
       // surfacing, not something to absorb into a FINE log (code review on PR #7855).
       reportNoDirectorySync(dir);
       return false;
+    }
+  }
+
+  /**
+   * Whether {@link #forceDirectory} skips every directory without trying: on a platform with no directory fsync, or while
+   * {@link GlobalConfiguration#FILE_SYNC} is off. Its {@code false} then is not a failure, and nothing is left to retry.
+   */
+  public static boolean directoryForceSkipped() {
+    return NO_DIRECTORY_SYNC_ON_THIS_PLATFORM || !GlobalConfiguration.FILE_SYNC.getValueAsBoolean();
+  }
+
+  /**
+   * {@link FileChannel#force(boolean)}, skipped while {@link GlobalConfiguration#FILE_SYNC} is off. Every fsync of a file
+   * goes through here or {@link #sync(FileDescriptor)}, so the setting has one meaning.
+   */
+  public static void force(final FileChannel channel, final boolean metaData) throws IOException {
+    if (GlobalConfiguration.FILE_SYNC.getValueAsBoolean())
+      channel.force(metaData);
+  }
+
+  /**
+   * {@link FileDescriptor#sync()}, skipped while {@link GlobalConfiguration#FILE_SYNC} is off.
+   */
+  public static void sync(final FileDescriptor fd) throws IOException {
+    if (GlobalConfiguration.FILE_SYNC.getValueAsBoolean())
+      fd.sync();
+  }
+
+  /** {@link #sync(FileDescriptor)} of the file to be published as {@code publishedAs}, reported to {@link #TEST_FILE_SYNC_HOOK}. */
+  private static void sync(final FileDescriptor fd, final Path publishedAs) throws IOException {
+    if (GlobalConfiguration.FILE_SYNC.getValueAsBoolean()) {
+      final Consumer<Path> hook = TEST_FILE_SYNC_HOOK;
+      if (hook != null)
+        hook.accept(publishedAs);
+      fd.sync();
     }
   }
 
@@ -726,6 +1113,57 @@ public class FileUtils {
                 + "writeFully() requires to avoid retrying forever (a non-blocking channel with no room to write "
                 + "into right now is not supported here)");
     }
+  }
+
+  /**
+   * Positional twin of {@link #writeFully(WritableByteChannel, ByteBuffer)}: writes every remaining byte of
+   * {@code buffer} at {@code position}, continuing each time from where the previous call stopped.
+   * {@link FileChannel#write(ByteBuffer, long)} is no more obliged to write everything than the relative call is, and
+   * a single unlooped call can leave a record half old and half new (issue #9640). Fails on a zero-progress call for
+   * the same reason the relative variant does.
+   *
+   * @param channel  the channel to write to
+   * @param buffer   the bytes to write; consumed as a side effect, empty on return
+   * @param position the file position the first remaining byte of {@code buffer} goes to
+   */
+  public static void writeFully(final FileChannel channel, final ByteBuffer buffer, long position) throws IOException {
+    while (buffer.hasRemaining()) {
+      final int written = channel.write(buffer, position);
+      if (written == 0)
+        throw new IOException(
+            "FileChannel.write() returned 0 with bytes still remaining at position " + position
+                + ": the channel made no progress");
+      position += written;
+    }
+  }
+
+  /**
+   * Reads into {@code buffer} from {@code position} until the buffer is full or the end of the file is reached,
+   * continuing each time from where the previous call stopped. {@link FileChannel#read(ByteBuffer, long)} may return
+   * fewer bytes than are available, so a caller that takes one call's count as the answer decodes whatever was in
+   * the buffer before (issue #9640). A result smaller than what the buffer had room for therefore means the file
+   * ends there, never that a read came back short.
+   *
+   * @param channel  the channel to read from
+   * @param buffer   where the bytes go; filled from its position
+   * @param position the file position to read from
+   *
+   * @return the number of bytes read, less than the buffer's room only at the end of the file
+   */
+  public static int readFully(final FileChannel channel, final ByteBuffer buffer, long position) throws IOException {
+    int total = 0;
+    while (buffer.hasRemaining()) {
+      final int read = channel.read(buffer, position);
+      if (read < 0)
+        break;
+      if (read == 0)
+        throw new IOException(
+            "FileChannel.read() returned 0 with room still remaining at position " + position
+                + ": the channel made no progress");
+      position += read;
+      total += read;
+    }
+    return total;
   }
 
   public static void appendContentToFile(final File file, final String content) throws IOException {

@@ -21,23 +21,25 @@ package com.arcadedb.bolt;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.bolt.message.BeginMessage;
 import com.arcadedb.bolt.message.BoltMessage;
+import com.arcadedb.bolt.message.RouteMessage;
 import com.arcadedb.bolt.packstream.PackStreamReader;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.FakeArcadeDBServer;
+import com.arcadedb.server.FakeServerSecurity;
+import com.arcadedb.server.TestServerHelper;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.net.Socket;
+import java.util.List;
 import java.util.Map;
-
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 /**
  * Drives one of {@code BoltNetworkExecutor}'s private request handlers and reports the FAILURE the connection
@@ -61,6 +63,16 @@ final class BoltHandlerProbe {
   static final String READY    = "READY";
   static final String TX_READY = "TX_READY";
 
+  /**
+   * Gives a server double the security service the executor now consults to re-resolve its user on every request,
+   * answering the user it is handed: these tests drive handlers with a user already bound and are not about it.
+   */
+  static void withPassThroughSecurity(final FakeArcadeDBServer server) {
+    final FakeServerSecurity security = FakeServerSecurity.create();
+    security.on("revalidate", args -> args[0]);
+    server.security(security);
+  }
+
   private BoltHandlerProbe() {
     // utility class
   }
@@ -81,8 +93,9 @@ final class BoltHandlerProbe {
   @SuppressWarnings("unchecked")
   static Map<String, Object> failureMetadataOf(final String handlerName, final String state,
       final RuntimeException failure) throws Exception {
-    final ArcadeDBServer server = mock(ArcadeDBServer.class);
-    when(server.getConfiguration()).thenReturn(new ContextConfiguration());
+    final FakeArcadeDBServer server = FakeArcadeDBServer.create();
+    withPassThroughSecurity(server);
+    server.returns("getConfiguration", new ContextConfiguration());
 
     try (final Socket socket = new Socket()) {
       final BoltNetworkExecutor executor = new BoltNetworkExecutor(server, socket, null);
@@ -115,6 +128,55 @@ final class BoltHandlerProbe {
       reader.readRawByte(); // structure header
       reader.readRawByte(); // signature
       return (Map<String, Object>) reader.readValue();
+    }
+  }
+
+  /** What {@link #dispatch} observed: the signature of the reply, the FAILURE code if it was one, and the state after. */
+  record Dispatch(byte reply, String code, String stateAfter) {
+  }
+
+  /**
+   * Runs {@code message} through the private {@code processMessage}, the dispatcher every request read off the socket goes
+   * through, on an executor put in {@code state} first, and reports the reply and the state it left (issue #10771).
+   * <p>
+   * Only the messages a state refuses (and RESET/GOODBYE, which touch no server) can be driven this way: a message the state
+   * accepts runs its real handler, which would need a real server behind the double.
+   */
+  @SuppressWarnings("unchecked")
+  static Dispatch dispatch(final BoltMessage message, final String state) throws Exception {
+    final FakeArcadeDBServer server = FakeArcadeDBServer.create();
+    withPassThroughSecurity(server);
+    server.returns("getConfiguration", new ContextConfiguration());
+
+    try (final Socket socket = new Socket()) {
+      final BoltNetworkExecutor executor = new BoltNetworkExecutor(server, socket, null);
+      final ByteArrayOutputStream wire = new ByteArrayOutputStream();
+
+      set(executor, "output", new BoltChunkedOutput(wire));
+      set(executor, "protocolVersion", 0x00000405);
+      set(executor, "state", stateNamed(state));
+
+      final Method processMessage = BoltNetworkExecutor.class.getDeclaredMethod("processMessage", BoltMessage.class);
+      processMessage.setAccessible(true);
+      processMessage.invoke(executor, message);
+
+      final Field stateField = BoltNetworkExecutor.class.getDeclaredField("state");
+      stateField.setAccessible(true);
+      final String stateAfter = ((Enum<?>) stateField.get(executor)).name();
+
+      final byte[] bytes = wire.toByteArray();
+      if (bytes.length == 0)
+        return new Dispatch((byte) 0, null, stateAfter);
+
+      final byte[] reply = new BoltChunkedInput(new ByteArrayInputStream(bytes)).readMessage();
+      String code = null;
+      if (reply[1] == BoltMessage.FAILURE) {
+        final PackStreamReader reader = new PackStreamReader(reply);
+        reader.readRawByte();
+        reader.readRawByte();
+        code = String.valueOf(((Map<String, Object>) reader.readValue()).get("code"));
+      }
+      return new Dispatch(reply[1], code, stateAfter);
     }
   }
 
@@ -159,6 +221,47 @@ final class BoltHandlerProbe {
     }
   }
 
+  /** What {@link #route} observed: the raw reply (structure header and signature first) and the state after it. */
+  record RouteReply(byte[] message, String stateAfter) {
+    byte signature() {
+      return message[1];
+    }
+
+    @SuppressWarnings("unchecked")
+    Map<String, Object> metadata() throws Exception {
+      final PackStreamReader reader = new PackStreamReader(message);
+      reader.readRawByte();
+      reader.readRawByte();
+      return (Map<String, Object>) reader.readValue();
+    }
+  }
+
+  /**
+   * Runs the private {@code handleRoute} of an executor in READY on {@code server}, the way a ROUTE read off the socket
+   * reaches it, and reports what it answered (issue #12551). The socket is unconnected, so a table that names this node
+   * names it on port -1.
+   */
+  static RouteReply route(final ArcadeDBServer server) throws Exception {
+    try (final Socket socket = new Socket()) {
+      final BoltNetworkExecutor executor = new BoltNetworkExecutor(server, socket, null);
+      final ByteArrayOutputStream wire = new ByteArrayOutputStream();
+
+      set(executor, "output", new BoltChunkedOutput(wire));
+      set(executor, "protocolVersion", 0x00000405);
+      set(executor, "user", grantedEverywhere());
+      set(executor, "state", stateNamed(READY));
+
+      final Method handleRoute = BoltNetworkExecutor.class.getDeclaredMethod("handleRoute", RouteMessage.class);
+      handleRoute.setAccessible(true);
+      handleRoute.invoke(executor, new RouteMessage(Map.of(), List.of(), "probe"));
+
+      final Field stateField = BoltNetworkExecutor.class.getDeclaredField("state");
+      stateField.setAccessible(true);
+      final String stateAfter = ((Enum<?>) stateField.get(executor)).name();
+      return new RouteReply(new BoltChunkedInput(new ByteArrayInputStream(wire.toByteArray())).readMessage(), stateAfter);
+    }
+  }
+
   /**
    * A {@link Database} that answers the handful of questions {@code ensureDatabase()} asks of an already-resolved
    * handle and raises {@code failure} from the three transaction methods. A dynamic proxy rather than a mock so
@@ -169,15 +272,13 @@ final class BoltHandlerProbe {
    * with no user, and these probes are about what it answers once the database has been authorized.
    */
   private static ServerSecurityUser grantedEverywhere() {
-    final ServerSecurityUser user = mock(ServerSecurityUser.class);
-    when(user.getName()).thenReturn("root");
-    when(user.canAccessToDatabase(anyString())).thenReturn(true);
+    final ServerSecurityUser user = TestServerHelper.securityUser("root", "*");
     return user;
   }
 
   private static Database throwingDatabase(final RuntimeException failure) {
     final InvocationHandler handler = (proxy, method, args) -> switch (method.getName()) {
-      case "begin", "commit", "rollback" -> throw failure;
+      case "begin", "commit", "rollback", "rollbackAllNested" -> throw failure;
       case "isOpen" -> true;
       case "getName" -> "probe";
       // No database context is ever registered under this path, so the handler binds no user to one
@@ -206,7 +307,7 @@ final class BoltHandlerProbe {
    * that {@code BoltNetworkExecutor} was refactored and this file has to follow it (PR #7939 review).
    */
   private static void set(final Object target, final String field, final Object value) throws Exception {
-    final java.lang.reflect.Field f;
+    final Field f;
     try {
       f = BoltNetworkExecutor.class.getDeclaredField(field);
     } catch (final NoSuchFieldException e) {

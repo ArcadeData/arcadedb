@@ -21,19 +21,17 @@ package com.arcadedb.function.sql.text;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
-import com.arcadedb.index.Index;
-import com.arcadedb.index.IndexCursor;
-import com.arcadedb.index.IndexCursorEntry;
-import com.arcadedb.index.TempIndexCursor;
+import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.index.TypeIndex;
-import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.index.fulltext.MoreLikeThisConfig;
+import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.*;
@@ -60,28 +58,40 @@ public class SQLFunctionSearchFieldsMore extends SQLFunctionAbstract {
     return ALIAS;
   }
 
+  /**
+   * The declared arity is the contract the parse-time gate enforces (issue #11927): it used to be checked only inside
+   * execute(), and a fourth argument was ignored without a word.
+   */
+  @Override
+  public int getMinArgs() {
+    return 2;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 3;
+  }
+
   @Override
   public Object execute(final Object iThis, final Identifiable iCurrentRecord, final Object iCurrentResult,
       final Object[] iParams, final CommandContext iContext) {
 
-    // Validate parameters
-    if (iParams.length < 2)
-      throw new CommandExecutionException("SEARCH_FIELDS_MORE() requires at least 2 parameters: field names and sourceRIDs");
+    checkArity(iParams);
 
     if (iParams[0] == null || iParams[1] == null)
-      throw new CommandExecutionException("SEARCH_FIELDS_MORE() parameters cannot be null");
+      throw new InvalidArgumentException("SEARCH_FIELDS_MORE() parameters cannot be null");
 
     // Parse field names from first parameter
     final List<String> fieldNames = parseFieldNames(iParams[0]);
 
     if (fieldNames.isEmpty())
-      throw new CommandExecutionException("SEARCH_FIELDS_MORE() requires at least one field name");
+      throw new InvalidArgumentException("SEARCH_FIELDS_MORE() requires at least one field name");
 
     // Convert sourceRIDs to Set<RID>
     final Set<RID> sourceRids = parseSourceRIDs(iParams[1]);
 
     if (sourceRids.isEmpty())
-      throw new CommandExecutionException("SEARCH_FIELDS_MORE() requires at least one source RID");
+      throw new InvalidArgumentException("SEARCH_FIELDS_MORE() requires at least one source RID");
 
     // Parse optional options. Preferred form is a typed map, validated against MoreLikeThisConfig.OPTION_KEYS.
     // A JSON string is still accepted for backward compatibility.
@@ -90,7 +100,12 @@ public class SQLFunctionSearchFieldsMore extends SQLFunctionAbstract {
       if (iParams[2] instanceof Map<?, ?> rawMap) {
         config = MoreLikeThisConfig.fromOptions(new FunctionOptions(NAME, rawMap, MoreLikeThisConfig.OPTION_KEYS));
       } else {
-        config = MoreLikeThisConfig.fromJSON(new JSONObject(iParams[2].toString()));
+        try {
+          config = MoreLikeThisConfig.fromJSON(new JSONObject(iParams[2].toString()));
+        } catch (final JSONException e) {
+          // issue #11589: options that are neither a map nor a JSON object are the caller's mistake
+          throw new InvalidArgumentException(NAME + "() options must be a map or a JSON object: " + e.getMessage(), e);
+        }
       }
     } else {
       config = new MoreLikeThisConfig();
@@ -98,7 +113,7 @@ public class SQLFunctionSearchFieldsMore extends SQLFunctionAbstract {
 
     // Validate source RID count
     if (sourceRids.size() > config.getMaxSourceDocs())
-      throw new CommandExecutionException("Source RIDs (" + sourceRids.size() + ") exceeds maxSourceDocs limit (" + config.getMaxSourceDocs() + ")");
+      throw new InvalidArgumentException("Source RIDs (" + sourceRids.size() + ") exceeds maxSourceDocs limit (" + config.getMaxSourceDocs() + ")");
 
     final Database database = iContext.getDatabase();
 
@@ -109,112 +124,56 @@ public class SQLFunctionSearchFieldsMore extends SQLFunctionAbstract {
     }
 
     if (typeName == null)
-      throw new CommandExecutionException("SEARCH_FIELDS_MORE() requires a type context (use in WHERE clause with FROM)");
+      throw new InvalidArgumentException("SEARCH_FIELDS_MORE() requires a type context (use in WHERE clause with FROM)");
 
-    // Cache key - use hashCode to avoid special characters
+    // Cache key, kept in the opaque cache rather than the variable namespace, which reads a '.' in a field name as a nested
+    // path (issue #4734)
     final String cacheKey = "search_fields_more:" + typeName + ":" + fieldNames + ":" + sourceRids + ":" + config.hashCode();
 
     // Try to get cached results
-    @SuppressWarnings("unchecked")
-    Map<RID, float[]> allResults = (Map<RID, float[]>) iContext.getVariable(cacheKey);
+    MoreLikeThisFunctionSearch search = (MoreLikeThisFunctionSearch) iContext.getCachedValue(cacheKey);
 
-    if (allResults == null) {
-      allResults = new HashMap<>();
-
+    if (search == null) {
       final DocumentType type = database.getSchema().getType(typeName);
 
-      // Find full-text index matching the fields
-      TypeIndex matchingIndex = null;
-      for (final TypeIndex typeIndex : type.getAllIndexes(true)) {
-        if (typeIndex.getType() == Schema.INDEX_TYPE.FULL_TEXT) {
-          final List<String> indexFields = typeIndex.getPropertyNames();
-          if (indexFields.containsAll(fieldNames)) {
-            matchingIndex = typeIndex;
-            break;
-          }
-        }
+      // Find full-text index matching the fields. A Cypher TEXT index is a FULL_TEXT index over trigrams, not words: the terms of
+      // the source records would be their trigrams, so it is never chosen (issue #13934)
+      final Collection<TypeIndex> indexes = type.getAllIndexes(true);
+      TypeIndex matchingIndex = matchingIndex(TypeIndex.filterReadyForQueries(indexes), fieldNames);
+      if (matchingIndex == null) {
+        // Only an index can answer: one created after this transaction wrote to the type is refused, not reported as missing (#14689)
+        matchingIndex = matchingIndex(TypeIndex.filterHiddenFromTransaction(indexes), fieldNames);
+        if (matchingIndex != null)
+          matchingIndex.requireVisibleToTransaction();
       }
 
       if (matchingIndex == null)
-        throw new CommandExecutionException("No full-text index found for fields: " + fieldNames);
+        throw new InvalidArgumentException("No full-text index found for fields: " + fieldNames);
 
-      // Validate source RIDs exist
-      for (final RID rid : sourceRids) {
-        if (!database.existsRecord(rid))
-          throw new CommandExecutionException("Record " + rid + " not found");
-      }
-
-      // Execute MLT search across all bucket indexes
-      float maxScore = 0f;
-
-      for (final Index bucketIndex : matchingIndex.getIndexesOnBuckets()) {
-        if (bucketIndex instanceof final LSMTreeFullTextIndex ftIndex) {
-          try (final IndexCursor cursor = ftIndex.searchMoreLikeThis(sourceRids, config)) {
-            while (cursor.hasNext()) {
-              final Identifiable match = cursor.next();
-              final float score = (float) cursor.getScore();
-
-              allResults.compute(match.getIdentity(), (k, v) -> {
-                if (v == null) return new float[] { score, 0f };
-                v[0] += score;
-                return v;
-              });
-
-              if (score > maxScore)
-                maxScore = score;
-            }
-          }
-        }
-      }
-
-      // Normalize scores to 0.0-1.0 for $similarity
-      if (maxScore > 0f) {
-        for (final float[] scoreAndSim : allResults.values()) {
-          scoreAndSim[1] = scoreAndSim[0] / maxScore;
-        }
-      }
-
-      iContext.setVariable(cacheKey, allResults);
+      search = new MoreLikeThisFunctionSearch(List.of(matchingIndex), sourceRids, config, iContext);
+      iContext.setCachedValue(cacheKey, search);
     }
 
-    // Check if current record matches
-    if (iCurrentRecord != null) {
-      final RID rid = iCurrentRecord.getIdentity();
-      final boolean matches = allResults.containsKey(rid);
+    return search.evaluate(iCurrentRecord, iContext);
+  }
 
-      if (matches) {
-        final float[] scoreAndSim = allResults.get(rid);
-        iContext.setVariable("$score", scoreAndSim[0]);
-        iContext.setVariable("$similarity", scoreAndSim[1]);
-      } else {
-        iContext.setVariable("$score", 0f);
-        iContext.setVariable("$similarity", 0f);
-      }
-
-      return matches;
-    }
-
-    // Return cursor with all results
-    final List<IndexCursorEntry> entries = new ArrayList<>();
-    for (final Map.Entry<RID, float[]> entry : allResults.entrySet()) {
-      entries.add(new IndexCursorEntry(new Object[] {}, entry.getKey(), (int) entry.getValue()[0]));
-    }
-    entries.sort((a, b) -> Integer.compare(b.score, a.score));
-
-    return new TempIndexCursor(entries);
+  private static TypeIndex matchingIndex(final List<TypeIndex> indexes, final List<String> fieldNames) {
+    for (final TypeIndex typeIndex : indexes)
+      if (typeIndex.getType() == Schema.INDEX_TYPE.FULL_TEXT && !TextTrigramAnalyzer.isTextIndex(typeIndex)
+          && typeIndex.getPropertyNames().containsAll(fieldNames))
+        return typeIndex;
+    return null;
   }
 
   private List<String> parseFieldNames(final Object fieldsParam) {
     final List<String> fieldNames = new ArrayList<>();
 
     if (fieldsParam instanceof Collection) {
-      for (final Object f : (Collection<?>) fieldsParam) {
-        fieldNames.add(f.toString());
-      }
-    } else if (fieldsParam.getClass().isArray()) {
-      for (final Object f : (Object[]) fieldsParam) {
-        fieldNames.add(f.toString());
-      }
+      for (final Object f : (Collection<?>) fieldsParam)
+        fieldNames.add(fieldName(f));
+    } else if (fieldsParam instanceof Object[] array) {
+      for (final Object f : array)
+        fieldNames.add(fieldName(f));
     } else {
       fieldNames.add(fieldsParam.toString());
     }
@@ -222,11 +181,19 @@ public class SQLFunctionSearchFieldsMore extends SQLFunctionAbstract {
     return fieldNames;
   }
 
+  private static String fieldName(final Object field) {
+    if (field == null)
+      throw new InvalidArgumentException("SEARCH_FIELDS_MORE() field names cannot be null");
+    return field.toString();
+  }
+
   private Set<RID> parseSourceRIDs(final Object sourceRIDsParam) {
     final Set<RID> result = new HashSet<>();
 
     if (sourceRIDsParam instanceof Collection) {
       for (final Object item : (Collection<?>) sourceRIDsParam) {
+        if (item == null)
+          throw new InvalidArgumentException(NAME + "() source RIDs cannot be null");
         if (item instanceof RID) {
           result.add((RID) item);
         } else if (item instanceof Identifiable) {
@@ -238,10 +205,21 @@ public class SQLFunctionSearchFieldsMore extends SQLFunctionAbstract {
     } else if (sourceRIDsParam instanceof RID) {
       result.add((RID) sourceRIDsParam);
     } else {
-      throw new CommandExecutionException("sourceRIDs must be a Collection of RIDs");
+      throw new TypeMismatchException("sourceRIDs must be a Collection of RIDs");
     }
 
     return result;
+  }
+
+  /** Sets {@code $score} and {@code $similarity} on every record it is evaluated on, 0 for one it does not match (#11773). */
+  @Override
+  public boolean setsScore() {
+    return true;
+  }
+
+  @Override
+  public boolean setsSimilarity() {
+    return true;
   }
 
   @Override

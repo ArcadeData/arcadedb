@@ -68,9 +68,27 @@ public class PluginApiSpec implements OpenApiContributor {
       "/api/v1/cluster", "/api/v1/cluster/peer", "/api/v1/cluster/peer/{peerId}",
       "/api/v1/cluster/leader", "/api/v1/cluster/stepdown", "/api/v1/cluster/leave",
       "/api/v1/cluster/verify/{database}", "/api/v1/cluster/resync/{database}",
+      "/api/v1/cluster/accept-copy/{database}", "/api/v1/cluster/accept-diverged/{database}",
+      "/api/v1/cluster/accept-stale-snapshot",
       "/api/v1/cluster/bootstrap-state", "/api/v1/cluster/capabilities",
       "/api/v1/cluster/security-seed",
       "/api/v1/ha/snapshot/{database}", "/api/v1/ha/snapshot/{database}/checksums");
+
+  /**
+   * The {@code "METHOD path"} of every operation {@link #HA_RAFT_PATHS} declares: the method dimension a route is
+   * registered under, so a route declared {@code POST} cannot also answer {@code GET} without a test failing (issue
+   * #10157). Verified against {@link #contribute} by {@code ApiSpecPathConstantsTest} and against the plugin's actual
+   * {@code registerAPI} output by {@code RaftHAPluginRegisteredRoutesMatchApiSpecTest}.
+   */
+  public static final Set<String> HA_RAFT_OPERATIONS = Set.of(
+      "GET /api/v1/cluster", "POST /api/v1/cluster/peer", "DELETE /api/v1/cluster/peer/{peerId}",
+      "POST /api/v1/cluster/leader", "POST /api/v1/cluster/stepdown", "POST /api/v1/cluster/leave",
+      "POST /api/v1/cluster/verify/{database}", "POST /api/v1/cluster/resync/{database}",
+      "POST /api/v1/cluster/accept-copy/{database}", "POST /api/v1/cluster/accept-diverged/{database}",
+      "POST /api/v1/cluster/accept-stale-snapshot",
+      "POST /api/v1/cluster/bootstrap-state", "POST /api/v1/cluster/capabilities",
+      "POST /api/v1/cluster/security-seed",
+      "GET /api/v1/ha/snapshot/{database}", "GET /api/v1/ha/snapshot/{database}/checksums");
 
   /**
    * The Prometheus scrape route {@code PrometheusMetricsPlugin} registers, mirrored here for the
@@ -78,6 +96,9 @@ public class PluginApiSpec implements OpenApiContributor {
    * output by {@code PrometheusMetricsPluginRegisteredRoutesMatchApiSpecTest} in the metrics module.
    */
   public static final Set<String> METRICS_PATHS = Set.of("/prometheus");
+
+  /** The {@code "METHOD path"} of the operation {@link #METRICS_PATHS} declares (issue #10157). */
+  public static final Set<String> METRICS_OPERATIONS = Set.of("GET /prometheus");
 
   private static final String RAFT_REQUIRED =
       "Requires RaftHAPlugin: the route is registered on every server, but answers only where high availability is configured.";
@@ -95,6 +116,9 @@ public class PluginApiSpec implements OpenApiContributor {
     openAPI.getPaths().addPathItem("/api/v1/cluster/leave", createLeavePath());
     openAPI.getPaths().addPathItem("/api/v1/cluster/verify/{database}", createVerifyPath());
     openAPI.getPaths().addPathItem("/api/v1/cluster/resync/{database}", createResyncPath());
+    openAPI.getPaths().addPathItem("/api/v1/cluster/accept-copy/{database}", createAcceptCopyPath());
+    openAPI.getPaths().addPathItem("/api/v1/cluster/accept-diverged/{database}", createAcceptDivergedPath());
+    openAPI.getPaths().addPathItem("/api/v1/cluster/accept-stale-snapshot", createAcceptStaleSnapshotPath());
     openAPI.getPaths().addPathItem("/api/v1/cluster/bootstrap-state", createBootstrapStatePath());
     openAPI.getPaths().addPathItem("/api/v1/cluster/capabilities", createCapabilitiesPath());
     openAPI.getPaths().addPathItem("/api/v1/cluster/security-seed", createSecuritySeedPath());
@@ -124,7 +148,10 @@ public class PluginApiSpec implements OpenApiContributor {
 
             Authentication can be turned off for this route with \
             arcadedb.serverMetrics.prometheus.requireAuthentication=false, which is how most scrape \
-            setups run it. """ + METRICS_REQUIRED);
+            setups run it.
+
+            With authentication on, a caller other than the server administrator gets the series of the \
+            databases and types it may access, and the series that name no database. """ + METRICS_REQUIRED);
 
     final ApiResponse success = new ApiResponse();
     success.setDescription("Metrics in the Prometheus text exposition format");
@@ -231,12 +258,14 @@ public class PluginApiSpec implements OpenApiContributor {
             Transfers Raft leadership, to the named peer when 'peerId' is given and to whichever peer \
             Raft selects otherwise. Unknown fields in the body are rejected. Only the leader can transfer \
             leadership: a server that is not the leader answers 409 naming the leader to reissue against, \
-            rather than routing the request there and forcing an election nobody asked for. """ + RAFT_REQUIRED);
+            rather than routing the request there and forcing an election nobody asked for. A named peer \
+            the leader has no recent contact with is refused 503 with nothing sent: the leader is unchanged \
+            and the request can be retried. """ + RAFT_REQUIRED);
     post.setRequestBody(SpecBuilders.jsonBody(
         "Transfer target", "TransferLeaderRequest", true));
     post.setResponses(SpecBuilders.standardResponses("200",
         SpecBuilders.jsonResponse("Leadership transferred", "ClusterActionResponse"),
-        "400", "401", "403", "409", "500"));
+        "400", "401", "403", "409", "500", "503"));
 
     final PathItem pathItem = new PathItem();
     pathItem.setPost(post);
@@ -311,6 +340,80 @@ public class PluginApiSpec implements OpenApiContributor {
     post.setResponses(SpecBuilders.standardResponses("200",
         SpecBuilders.jsonResponse("Database resynced", "ClusterActionResponse"),
         "400", "401", "403", "409", "500", "503"));
+
+    final PathItem pathItem = new PathItem();
+    pathItem.setPost(post);
+    return pathItem;
+  }
+
+  private PathItem createAcceptCopyPath() {
+    final Operation post = SpecBuilders.operation("acceptClusterDatabaseCopy", "Cluster",
+        "Accept the leader's unverified copy of a database",
+        """
+            Accepts this leader's closed copy of one database, which the last resync could not verify, as \
+            the cluster's copy without the other servers' confirmation. Before reopening such a copy the \
+            leader asks every peer about its own, and refuses while any peer is unanswered or holds a copy \
+            that cannot be ordered (the critical unverified-closed-copy-refused alert); a peer that can \
+            never answer again keeps the database closed on every node. This override removes the copy's \
+            marker and logs who accepted it, at which applied index, over which refusal. The copy is not \
+            reopened by this call: the next request that names the database reopens it, and every follower \
+            then installs it. Root only. Answers 400 on a follower, and 404 when this server holds no \
+            closed copy of the database marked unverified. The body is ignored. """ + RAFT_REQUIRED);
+    post.addParametersItem(SpecBuilders.pathParam("database", "Database name"));
+    post.setResponses(SpecBuilders.standardResponses("200",
+        SpecBuilders.jsonResponse("Copy accepted", "ClusterActionResponse"),
+        "400", "401", "403", "404", "500"));
+
+    final PathItem pathItem = new PathItem();
+    pathItem.setPost(post);
+    return pathItem;
+  }
+
+  private PathItem createAcceptDivergedPath() {
+    final Operation post = SpecBuilders.operation("acceptClusterDivergedDatabase", "Cluster",
+        "Lift a database quarantine no peer can resync",
+        """
+            Lifts the quarantine standing on one database, and the read floor that goes with it, accepting this \
+            node's copy as it is without a resync. A quarantined database keeps the node not-ready and its Raft \
+            log un-checkpointed until a resync from a peer restores it; a node that is the only voter of its \
+            cluster has no peer, so a quarantine restored from disk, or raised while the cluster still had peers, \
+            never lifts there, and neither does one that every voter of the cluster holds on the same database, \
+            since no node then serves a copy to resync from (the no-healthy-copy-on-any-voter alert). The entry \
+            the quarantine skipped is NOT replayed: if the copy is missing it, it stays missing. The change is \
+            persisted and logged with who made it, at which applied index, over which cause. Root only. Answers \
+            404 when no quarantine and no read floor stands on the database, and 409 on a node that is not the \
+            sole voter while some voter does not report the database quarantined, where the resync is the way \
+            out; nothing standing is checked first, so a node with peers and no quarantine answers 404. The body \
+            is ignored. \
+            """ + RAFT_REQUIRED);
+    post.addParametersItem(SpecBuilders.pathParam("database", "Database name"));
+    post.setResponses(SpecBuilders.standardResponses("200",
+        SpecBuilders.jsonResponse("Quarantine lifted", "ClusterActionResponse"),
+        "400", "401", "403", "404", "409", "500"));
+
+    final PathItem pathItem = new PathItem();
+    pathItem.setPost(post);
+    return pathItem;
+  }
+
+  private PathItem createAcceptStaleSnapshotPath() {
+    final Operation post = SpecBuilders.operation("acceptClusterStaleSnapshot", "Cluster",
+        "Lift the node-wide stale-snapshot read floor no peer can resync",
+        """
+            Lifts the node-wide stale-snapshot read floor, accepting this node's databases as they are without a \
+            resync. The floor stands while the replication snapshot marker runs ahead of the entries this node \
+            applied: the node reports not-ready and LINEARIZABLE reads are clamped until a full resync from a peer \
+            fills the gap. A leader cannot resync from itself, so on a node that is the only voter of its cluster the \
+            floor never lifts. The entries between the floor and the marker are NOT replayed: if a database is \
+            missing them, it stays missing. The marker index is persisted as the applied position, so a restart does \
+            not raise the floor again, and the change is logged with who made it, the floor and the marker index. A \
+            database quarantined on its own keeps its quarantine (see accept-diverged). Root only. Answers 404 when no \
+            floor stands, and 409 on a node that is not the sole voter, where the resync is the way out, or while a \
+            snapshot download is running. The body is ignored. \
+            """ + RAFT_REQUIRED);
+    post.setResponses(SpecBuilders.standardResponses("200",
+        SpecBuilders.jsonResponse("Read floor lifted", "ClusterActionResponse"),
+        "400", "401", "403", "404", "409", "500"));
 
     final PathItem pathItem = new PathItem();
     pathItem.setPost(post);
@@ -516,9 +619,9 @@ public class PluginApiSpec implements OpenApiContributor {
     peer.addProperty("lagging", SpecBuilders.bool(
         "True when the lag exceeds the configured warning threshold. Absent for the leader's own entry and "
             + "until a health sample exists."));
-    peer.addProperty("replicationRttMs", SpecBuilders.integer(
+    peer.addProperty("replicationRttMs", SpecBuilders.number(
         "Mean replication round-trip time. Absent when no sample exists."));
-    peer.addProperty("replicationRttP99Ms", SpecBuilders.integer(
+    peer.addProperty("replicationRttP99Ms", SpecBuilders.number(
         "99th percentile replication round-trip time. Absent when no sample exists."));
     peer.addProperty("capabilities", SpecBuilders.arrayOf(SpecBuilders.string("Capability token"),
         "Optional wire-format sections this peer can decode, as last observed by the answering node (issue "
@@ -534,6 +637,16 @@ public class PluginApiSpec implements OpenApiContributor {
         never asked because its address identifies no single peer, and the two have nothing alike as remedies \
         (issue #7256). Written by any node since issue #7549; absent while the answering node has not finished \
         its first probe round."""));
+    final Schema<String> unknownKind = SpecBuilders.string("""
+        What kind of unknown 'capabilitiesUnknownReason' describes, present exactly when it is (issue #8655): \
+        ROUTE_MISSING (the peer answered HTTP 404 on the capability route, so its build predates it - every node's \
+        probe gets that answer, the leader's included), UNREACHABLE (the answering node got no usable answer - a \
+        transport failure, a timeout, another status, or an answer naming another peer - which says nothing about \
+        what another node's probe gets), ADDRESS_REFUSED (the answering node has no address it may dial for this \
+        peer) or STALE (the last answer aged out with no failed probe behind it). Lets a client on a follower gate \
+        on ROUTE_MISSING without matching the reason's text.""");
+    unknownKind.setEnum(List.of("ROUTE_MISSING", "UNREACHABLE", "ADDRESS_REFUSED", "STALE"));
+    peer.addProperty("capabilitiesUnknownKind", unknownKind);
     // Only these three are written for every peer; every other member above is conditional on a health sample,
     // on a resolvable endpoint, or on this node being the leader (issue #7578).
     peer.setRequired(List.of("id", "address", "role"));
@@ -560,6 +673,10 @@ public class PluginApiSpec implements OpenApiContributor {
     schema.addProperty("capabilities", SpecBuilders.arrayOf(SpecBuilders.string("Capability token"),
         "Optional wire-format sections THIS node can decode, sorted (issue #7219)"));
     schema.addProperty("raftState", SpecBuilders.string("Raft lifecycle state"));
+    schema.addProperty("leaderContactElapsedMs", SpecBuilders.integer(
+        "Milliseconds since this follower's Raft division last heard from its leader (an append or a heartbeat). "
+            + "'raftState' can read RUNNING while the leader's appends never reach this division; this figure then "
+            + "keeps growing. -1 on the leader, with no leader known, or when the division cannot be read"));
     schema.addProperty("isLeader", SpecBuilders.bool("True when this server is the leader"));
     schema.addProperty("leaderReady", SpecBuilders.bool(
         "True when the leader has finished the work that makes it safe to serve writes"));
@@ -599,6 +716,33 @@ public class PluginApiSpec implements OpenApiContributor {
             + "although it has applied everything it could locally commit. It does not count toward quorum while "
             + "this is true, even though 'localReplicationLag' can read 0. See the 'follower-stuck-at-stale-term' "
             + "alert for the operator-facing explanation"));
+    // Issues #9013 and #8953: the replication path of a node whose Raft layer was restarted in place. raftState reads
+    // RUNNING throughout, because the new division is running; these say whether the leader has been seen reaching it.
+    schema.addProperty("localReplicationPathUnproven", SpecBuilders.bool(
+        "True when this node's Raft layer was restarted in place and has taken no replicated entry since, and no newer "
+            + "term with a known leader either. It holds back the automatic Raft-storage reformat of a node stuck at a "
+            + "stale term, so with 'localStuckAtStaleTerm' it means 'restart this node by hand' rather than 'will "
+            + "self-heal'. On its own it is not an incident: an idle cluster sends a restarted node no entry either"));
+    schema.addProperty("localLeaderUnreachableSinceRestart", SpecBuilders.bool(
+        "True when 'localReplicationPathUnproven' has held, while no leader made itself known to this node or while "
+            + "'leaderCommitIndex' is past every entry this node holds, for more than twice the election timeout. The "
+            + "leader's appends are not reaching this node and it does not count toward quorum. Always false on the "
+            + "leader. No leader known is also what every node of a cluster without a quorum sees; the "
+            + "'follower-leader-unreachable-since-restart' alert says which case applies in 'details.leaderKnown' and is "
+            + "critical only when a known leader reports entries this node does not hold"));
+    // Issue #9429: the in-place restart counts were reachable only through an INFO log line.
+    final Schema<Object> inPlaceRestarts = SpecBuilders.object("""
+        How many times this node's Raft layer has been restarted in place since the process started, by what happened \
+        to its Raft storage. Both counts only grow, and both start again from 0 when the process restarts. Also \
+        published as the 'arcadedb.ha.in_place_restarts.recovered' and '.reformatted' metrics.""");
+    inPlaceRestarts.addProperty("recovered", SpecBuilders.integer(
+        "Restarts that kept the Raft log: the health monitor's recovery of a CLOSED or EXCEPTION division, for example "
+            + "after a long JVM pause"));
+    inPlaceRestarts.addProperty("reformatted", SpecBuilders.integer(
+        "Restarts that discarded the Raft storage, after which the node is refilled from a leader snapshot: the "
+            + "divergence reformat. An increase outside a known divergence is worth investigating"));
+    inPlaceRestarts.setRequired(List.of("recovered", "reformatted"));
+    schema.addProperty("localInPlaceRestarts", inPlaceRestarts);
     // Issue #8342: a follower whose log stops receiving entries while the term does not change also reads
     // 'localReplicationLag' 0 and 'localStuckAtStaleTerm' false; only the leader's commit index shows the gap.
     schema.addProperty("leaderCommitIndex", SpecBuilders.integer(
@@ -612,10 +756,27 @@ public class PluginApiSpec implements OpenApiContributor {
             + "read 0. See the 'follower-stalled-behind-leader' alert for the operator-facing explanation"));
     schema.addProperty("peers", SpecBuilders.arrayOf(peer, "Known peers"));
     schema.addProperty("databases", SpecBuilders.arrayOf(database, "Replicated databases"));
-    schema.addProperty("databasePresence", SpecBuilders.mapOf(
-        SpecBuilders.arrayOf(SpecBuilders.string("Peer identifier"), "Peers that hold this database"),
-        "Which peer holds which database, keyed by database name. Present only when this server is the leader "
-            + "and the request set '?presence=true'."));
+    // Issue #10933: the shape the handler writes (it used to be declared as a map of arrays keyed by database name), and the nodes
+    // are every peer this node knows, a pod that joined at runtime included
+    final Schema<Object> presenceRow = SpecBuilders.object("One database of the presence matrix");
+    presenceRow.addProperty("name", SpecBuilders.string("Database name"));
+    presenceRow.addProperty("present", SpecBuilders.arrayOf(SpecBuilders.string("Peer identifier"),
+        "Reachable nodes that hold the database"));
+    presenceRow.addProperty("missing", SpecBuilders.arrayOf(SpecBuilders.string("Peer identifier"),
+        "Reachable nodes that do not hold it. An unreachable node is in neither list"));
+    final Schema<Object> presence = SpecBuilders.object(
+        "Which node holds which database. Present only when this server is the leader and the request set '?presence=true'.");
+    presence.addProperty("nodes", SpecBuilders.arrayOf(SpecBuilders.string("Peer identifier"),
+        "Every peer this node knows: the server list reconciled with the live Raft configuration, so a peer that joined at "
+            + "runtime is one of them"));
+    presence.addProperty("unreachable", SpecBuilders.arrayOf(SpecBuilders.string("Peer identifier"),
+        "Nodes of 'nodes' that did not answer, left out of the present/missing accounting so a transient failure is not read "
+            + "as a missing database"));
+    presence.addProperty("notInConfiguration", SpecBuilders.arrayOf(SpecBuilders.string("Peer identifier"),
+        "Declared nodes the live Raft configuration does not hold: the leader does not replicate to them, so a database "
+            + "they lack is not a replication gap"));
+    presence.addProperty("databases", SpecBuilders.arrayOf(presenceRow, "One row per database held by any reachable node"));
+    schema.addProperty("databasePresence", presence);
     schema.addProperty("alerts", SpecBuilders.arrayOf(alertSchema(),
         "Conditions worth an operator's attention. Empty when the cluster is healthy: an absent array is not a "
             + "state this endpoint produces"));
@@ -645,8 +806,9 @@ public class PluginApiSpec implements OpenApiContributor {
     // every answer, with 'leaderId', 'leaderHttpAddress', 'criticalHalt' and 'raftLogFailure' carrying an
     // explicit null rather than going absent (issues #7578, #7872).
     schema.setRequired(List.of("implementation", "clusterName", "localPeerId", "capabilities", "raftState",
-        "isLeader", "leaderReady", "leaderId", "leaderHttpAddress", "electionCount", "lastElectionTime",
+        "leaderContactElapsedMs", "isLeader", "leaderReady", "leaderId", "leaderHttpAddress", "electionCount", "lastElectionTime",
         "uptime", "localAppliedIndex", "localCommitIndex", "localReplicationLag", "localStuckAtStaleTerm",
+        "localReplicationPathUnproven", "localLeaderUnreachableSinceRestart", "localInPlaceRestarts",
         "leaderCommitIndex", "localStalledBehindLeader", "peers",
         "databases", "localResync", "criticalHalt", "raftLogFailure", "crashLoopEscalated", "bootstrapInstalls",
         "bootstrapDeciding", "securityConvergence", "alerts"));
@@ -835,16 +997,24 @@ public class PluginApiSpec implements OpenApiContributor {
     schema.addProperty("snapshotDownloadQueued", SpecBuilders.bool("A snapshot install is waiting to start"));
     schema.addProperty("snapshotDownloadInProgress", SpecBuilders.bool("A snapshot is being installed now"));
     schema.addProperty("divergedDatabases", SpecBuilders.arrayOf(SpecBuilders.string("Database name"),
-        "Databases quarantined because this node's WAL diverged from the leader's"));
+        "Databases this node quarantined and does not serve until a copy from the cluster replaces them, for the cause "
+            + "'divergenceCauses' names: a WAL divergence from the leader, or a local copy found incomplete or unsafe"));
     final Schema<String> cause = SpecBuilders.string("""
         Why this database was quarantined. 'WAL_VERSION_GAP' means an intermediate transaction never reached \
         this node; 'UNDECODABLE_LOG_ENTRY' a corrupt local log segment or an entry written by a newer node, \
         which is not a replication fault; 'APPLY_ERROR' an unexpected error while applying a committed entry; \
-        'SNAPSHOT_INSTALL_INCOMPLETE' an install that did not reach the snapshot's index.""");
-    cause.setEnum(List.of("WAL_VERSION_GAP", "UNDECODABLE_LOG_ENTRY", "APPLY_ERROR", "SNAPSHOT_INSTALL_INCOMPLETE"));
+        'SNAPSHOT_INSTALL_INCOMPLETE' an install that did not reach the snapshot's index; \
+        'UNPUBLISHED_SCHEMA_CHANGE' a schema change or compaction this node ran locally whose replication was \
+        refused or could not be published, so no other node holds it; 'LOCAL_RECOVERY_INCOMPLETE' a crash \
+        recovery of this node's own copy that did not replay every transaction; 'UNAVAILABLE_UNIQUE_INDEX' a \
+        unique index of this node's own copy that could not be loaded, so its constraint is not enforced here; \
+        'EMPTY_DICTIONARY' a schema dictionary of this node's own copy that a power loss emptied, so property \
+        names are lost.""");
+    cause.setEnum(List.of("WAL_VERSION_GAP", "UNDECODABLE_LOG_ENTRY", "APPLY_ERROR", "SNAPSHOT_INSTALL_INCOMPLETE",
+        "UNPUBLISHED_SCHEMA_CHANGE", "LOCAL_RECOVERY_INCOMPLETE", "UNAVAILABLE_UNIQUE_INDEX", "EMPTY_DICTIONARY"));
     // Declared since issue #7741 added it to the response. The vocabulary is written out here rather than read
     // from DivergenceCause for the same reason the alert severities are - this module cannot see ha-raft - and
-    // Issue7577ClusterStatusSchemaMatchesTheHandlerTest over there is what keeps the two the same set.
+    // ClusterStatusSchemaMatchesTheHandlerTest over there is what keeps the two the same set.
     schema.addProperty("divergenceCauses", SpecBuilders.mapOf(cause,
         "Why each quarantined database was quarantined, keyed by database name. Same keys as 'divergedDatabases'"));
     schema.addProperty("snapshotAppliedFloor", SpecBuilders.integer(
@@ -899,10 +1069,25 @@ public class PluginApiSpec implements OpenApiContributor {
     schema.addProperty("leaderId", SpecBuilders.string(
         "Leader after the action. Present on leadership transfer."));
     schema.addProperty("database", SpecBuilders.string(
-        "Database the action applied to. Present on resync."));
+        "Database the action applied to. Present on resync, accept-copy and accept-diverged."));
     schema.addProperty("localServer", SpecBuilders.string(
-        "Server that performed the action. Present on resync."));
-    // 'result' is the one member every one of these routes writes; the other three say in their own
+        "Server that performed the action. Present on resync, accept-copy, accept-diverged and accept-stale-snapshot."));
+    schema.addProperty("appliedIndex", SpecBuilders.integer(
+        "Last Raft index applied to the accepted copy, or -1 when none is recorded. Present on accept-copy and "
+            + "accept-diverged. On accept-stale-snapshot, the applied position now recorded for the node."));
+    schema.addProperty("overriddenRefusal", SpecBuilders.string(
+        "Why the leader had refused to reopen the copy, when a refusal was standing. Present on accept-copy."));
+    schema.addProperty("divergenceCause", SpecBuilders.string(
+        "Why the lifted quarantine had been raised (WAL_VERSION_GAP, UNDECODABLE_LOG_ENTRY, APPLY_ERROR, "
+            + "SNAPSHOT_INSTALL_INCOMPLETE, UNPUBLISHED_SCHEMA_CHANGE, LOCAL_RECOVERY_INCOMPLETE, UNAVAILABLE_UNIQUE_INDEX, EMPTY_DICTIONARY), when one "
+            + "stood. Present on accept-diverged."));
+    schema.addProperty("readFloor", SpecBuilders.integer(
+        "The read floor that was lifted with the quarantine, when one stood. Present on accept-diverged, and on "
+            + "accept-stale-snapshot as the node-wide floor that was lifted."));
+    schema.addProperty("snapshotIndex", SpecBuilders.integer(
+        "The snapshot marker index the node-wide read floor was short of, or -1 when no marker was on disk. Present on "
+            + "accept-stale-snapshot."));
+    // 'result' is the one member every one of these routes writes; the others say in their own
     // descriptions which action produces them (issue #7578).
     schema.setRequired(List.of("result"));
     return schema;
@@ -1052,6 +1237,14 @@ public class PluginApiSpec implements OpenApiContributor {
             + "without anything being submitted - that is what the fingerprint comparison is for, and it "
             + "answers upToDate before any seeder is asked."));
     schema.addProperty("fingerprints", createSecuritySeedFingerprintsSchema());
+    schema.addProperty("admittedPeerId", SpecBuilders.string(
+        "The Raft id of the peer an admission request reports on, sent together with declaredHttpAddress when the "
+            + "admission declared that peer's HTTP port (issue #8689). Ignored on a catch-up."));
+    schema.addProperty("declaredHttpAddress", SpecBuilders.string(
+        "The host:port the admission declared for the admitted peer's HTTP listener. The leader records it for a "
+            + "peer of its committed configuration - never over an address its own server list declared - and then "
+            + "answers with a seed that started after the record, so the capability probe the seed waits on dials "
+            + "the declared listener rather than a derived one. Must be sent together with admittedPeerId."));
     return schema;
   }
 

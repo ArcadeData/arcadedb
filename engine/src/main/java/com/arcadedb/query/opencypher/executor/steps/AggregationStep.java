@@ -24,12 +24,14 @@ import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -51,8 +53,8 @@ public class AggregationStep extends AbstractExecutionStep {
   // rather than a large fixed size: a mutating clause upstream of the aggregation (SET/CREATE/
   // MERGE/DELETE) can be interleaved with a variable-length path traversal that freezes node
   // references into a path at the moment the path is built (TraversalPath / RowAliases -
-  // propagateUpdate only redirects a row's own top-level aliases, not nodes nested inside a path,
-  // list or map). Pulling one huge batch up front makes this step traverse - and freeze - a later
+  // propagateUpdate only redirects the aliases and paths of the row being written, never another row's
+  // path, nor nodes nested inside a list or map). Pulling one huge batch up front makes this step traverse - and freeze - a later
   // row's path before an earlier row's write to that very same node has run, permanently baking in
   // a pre-write value that a non-aggregating pull of the same query would not see (issue #6368: a
   // bare COLLECT()/UNWIND changed which property values a later WHERE/RETURN observed, purely
@@ -67,6 +69,9 @@ public class AggregationStep extends AbstractExecutionStep {
   // ON THE STEP: THE CLOSE() OF A QUERY REACHES THE STEPS, NOT THEIR RESULT SETS
   private OperationHeapLimit heapLimit;
 
+  // HOW MANY WORKERS THE LAST EXECUTION AGGREGATED WITH, FOR THE EXPLAIN OF THE PLAN THAT RAN: 0 WHEN IT AGGREGATED ON THE CALLER
+  private volatile int parallelWorkers;
+
   public AggregationStep(final ReturnClause returnClause, final CommandContext context,
       final CypherFunctionFactory functionFactory) {
     super(context);
@@ -79,6 +84,7 @@ public class AggregationStep extends AbstractExecutionStep {
   public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
     checkForPrevious("AggregationStep requires a previous step");
     heapLimit = OperationHeapLimit.of(context, "aggregation");
+    parallelWorkers = 0;
     try {
       return aggregate(context, nRecords);
     } catch (final RuntimeException e) {
@@ -118,6 +124,7 @@ public class AggregationStep extends AbstractExecutionStep {
         // Pass the DISTINCT flag to create the appropriate function instance
         final StatelessFunction function = HeapBufferingFunction.adopt(functionFactory.getFunctionExecutor(
             funcExpr.getFunctionName(), funcExpr.isDistinct()), heapLimit);
+        funcExpr.validateArity(function);
         aggregators.put(item.getOutputName(), function);
         aggregationExpressions.put(item.getOutputName(), expr);
       } else if (expr.containsAggregation()) {
@@ -136,11 +143,23 @@ public class AggregationStep extends AbstractExecutionStep {
       }
     }
 
+    // The aggregates that merge partial states aggregate in the workers of a parallel label scan (issue #8797)
+    if (complexAggregations.isEmpty()) {
+      final ResultInternal parallel = aggregateInParallel(context);
+      if (parallel != null)
+        return resultSet(List.of(parallel), context);
+    }
+
     // Process all rows, feeding data to aggregators
     final ResultSet prevResults = prev.syncPull(context, CONFIGURED_BATCH_SIZE != null ? CONFIGURED_BATCH_SIZE : nRecords);
     Result representativeRow = null;
+    // The whole input is consumed inside this one pull, and the step below may be one that checks nothing (an UNWIND
+    // over a computed list, a projection): the deadline and the termination are checked here too (issue #9680)
+    final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+    int consumed = 0;
 
     while (prevResults.hasNext()) {
+      guard.checkPeriodically(++consumed);
       final Result inputRow = prevResults.next();
       if (representativeRow == null)
         representativeRow = inputRow;
@@ -207,7 +226,8 @@ public class AggregationStep extends AbstractExecutionStep {
         // Build overrides map: aggregation text -> aggregated result
         final Map<String, Object> overrides = new HashMap<>();
         for (final Map.Entry<String, StatelessFunction> funcEntry : complexInfo.innerFunctions.entrySet())
-          overrides.put(funcEntry.getKey(), funcEntry.getValue().getAggregatedResult());
+          // the records collect() gathered, as the writes of every row left them (issue #12565)
+          overrides.put(funcEntry.getKey(), WrittenCopy.resolveValue(funcEntry.getValue().getAggregatedResult(), context));
 
         // Evaluate the full expression with overrides, using representative row for variable resolution
         evaluator.setAggregationOverrides(overrides);
@@ -227,7 +247,47 @@ public class AggregationStep extends AbstractExecutionStep {
     // Return single aggregated row
     final List<Result> results = new ArrayList<>();
     results.add(aggregatedResult);
+    return resultSet(results, context);
+  }
 
+  /**
+   * The one row of the aggregation, aggregated in the workers of a parallel scan, or {@code null} when the rows are not
+   * the ones of one or an aggregate or expression cannot run there, or this execution cannot run in parallel.
+   */
+  private ResultInternal aggregateInParallel(final CommandContext context) {
+    final List<FunctionCallExpression> aggregates = new ArrayList<>();
+    final List<String> outputNames = new ArrayList<>();
+    for (final ReturnClause.ReturnItem item : returnClause.getReturnItems())
+      if (item.getExpression().isAggregation() && item.getExpression() instanceof FunctionCallExpression function) {
+        aggregates.add(function);
+        outputNames.add(item.getOutputName());
+      }
+
+    final ParallelAggregation parallel = ParallelAggregation.create(prev, new Expression[0],
+        aggregates.toArray(new FunctionCallExpression[0]), functionFactory, evaluator);
+    if (parallel == null)
+      return null;
+
+    final long begin = context.isProfiling() ? System.nanoTime() : 0;
+    try {
+      final ParallelAggregation.Merged merged = parallel.run(context, heapLimit, 0);
+      if (merged == null)
+        return null;
+      parallelWorkers = merged.workers();
+      final ResultInternal row = new ResultInternal();
+      final ParallelAggregation.Group group = merged.groups().getFirst();
+      for (int i = 0; i < outputNames.size(); i++)
+        row.setProperty(outputNames.get(i), group.aggregators[i].getAggregatedResult());
+      return row;
+    } finally {
+      if (context.isProfiling())
+        cost += System.nanoTime() - begin;
+    }
+  }
+
+  private ResultSet resultSet(final List<Result> results, final CommandContext context) {
+    // Every input row has made its writes by now: the records the aggregates hold are read as those writes left them (issue #12565)
+    WrittenCopy.resolveRows(context, results);
     return new ResultSet() {
       private int index = 0;
 
@@ -251,74 +311,22 @@ public class AggregationStep extends AbstractExecutionStep {
   }
 
   /**
-   * Recursively collects all aggregation FunctionCallExpressions from an expression tree.
-   * Uses the expression text as key for deduplication.
+   * Collects every aggregate call nested in an expression tree, keyed by the call's text for deduplication, with a fresh
+   * function instance for each. The walk is the one {@link NestedAggregates} shares with the other aggregation step.
    */
   private void collectAggregations(final Expression expr,
       final Map<String, FunctionCallExpression> innerAggs,
       final Map<String, StatelessFunction> innerFunctions) {
-    if (expr == null)
-      return;
-    if (expr instanceof FunctionCallExpression funcExpr) {
-      if (funcExpr.isAggregation()) {
-        final String key = funcExpr.getText();
-        if (!innerAggs.containsKey(key)) {
-          innerAggs.put(key, funcExpr);
-          innerFunctions.put(key, HeapBufferingFunction.adopt(functionFactory.getFunctionExecutor(
-              funcExpr.getFunctionName(), funcExpr.isDistinct()), heapLimit));
-        }
-        return; // Don't recurse into aggregation arguments
+    NestedAggregates.forEach(expr, funcExpr -> {
+      final String key = funcExpr.getText();
+      if (!innerAggs.containsKey(key)) {
+        innerAggs.put(key, funcExpr);
+        final StatelessFunction innerFunction = HeapBufferingFunction.adopt(functionFactory.getFunctionExecutor(
+            funcExpr.getFunctionName(), funcExpr.isDistinct()), heapLimit);
+        funcExpr.validateArity(innerFunction);
+        innerFunctions.put(key, innerFunction);
       }
-      for (final Expression arg : funcExpr.getArguments())
-        collectAggregations(arg, innerAggs, innerFunctions);
-    } else if (expr instanceof ArithmeticExpression arith) {
-      collectAggregations(arith.getLeft(), innerAggs, innerFunctions);
-      collectAggregations(arith.getRight(), innerAggs, innerFunctions);
-    } else if (expr instanceof ListComprehensionExpression lce) {
-      collectAggregations(lce.getListExpression(), innerAggs, innerFunctions);
-    } else if (expr instanceof ListPredicateExpression lpe) {
-      collectAggregations(lpe.getListExpression(), innerAggs, innerFunctions);
-    } else if (expr instanceof ListExpression le) {
-      for (final Expression elem : le.getElements())
-        collectAggregations(elem, innerAggs, innerFunctions);
-    } else if (expr instanceof ComparisonExpressionWrapper cew) {
-      collectAggregations(cew.getComparison().getLeft(), innerAggs, innerFunctions);
-      collectAggregations(cew.getComparison().getRight(), innerAggs, innerFunctions);
-    } else if (expr instanceof CaseExpression ce) {
-      collectAggregations(ce.getCaseExpression(), innerAggs, innerFunctions);
-      for (final CaseAlternative alt : ce.getAlternatives()) {
-        collectAggregations(alt.getWhenExpression(), innerAggs, innerFunctions);
-        collectAggregations(alt.getThenExpression(), innerAggs, innerFunctions);
-      }
-      collectAggregations(ce.getElseExpression(), innerAggs, innerFunctions);
-    } else if (expr instanceof MapExpression me) {
-      for (final Expression value : me.getEntries().values())
-        collectAggregations(value, innerAggs, innerFunctions);
-    } else if (expr instanceof ListSliceExpression lse) {
-      collectAggregations(lse.getListExpression(), innerAggs, innerFunctions);
-    } else if (expr instanceof ListIndexExpression lie) {
-      collectAggregations(lie.getListExpression(), innerAggs, innerFunctions);
-      collectAggregations(lie.getIndexExpression(), innerAggs, innerFunctions);
-    } else if (expr instanceof ReduceExpression re) {
-      collectAggregations(re.getInitialValue(), innerAggs, innerFunctions);
-      collectAggregations(re.getListExpression(), innerAggs, innerFunctions);
-      collectAggregations(re.getReduceExpression(), innerAggs, innerFunctions);
-    } else if (expr instanceof BooleanWrapperExpression bwe) {
-      collectBooleanAggregations(bwe.getBooleanExpression(), innerAggs, innerFunctions);
-    }
-  }
-
-  private void collectBooleanAggregations(final BooleanExpression boolExpr,
-      final Map<String, FunctionCallExpression> innerAggs,
-      final Map<String, StatelessFunction> innerFunctions) {
-    if (boolExpr instanceof ComparisonExpression comp) {
-      collectAggregations(comp.getLeft(), innerAggs, innerFunctions);
-      collectAggregations(comp.getRight(), innerAggs, innerFunctions);
-    } else if (boolExpr instanceof LogicalExpression logical) {
-      collectBooleanAggregations(logical.getLeft(), innerAggs, innerFunctions);
-      if (logical.getRight() != null)
-        collectBooleanAggregations(logical.getRight(), innerAggs, innerFunctions);
-    }
+    });
   }
 
   /**
@@ -354,6 +362,8 @@ public class AggregationStep extends AbstractExecutionStep {
       }
     }
     builder.append(String.join(", ", aggFuncs));
+    if (parallelWorkers > 0)
+      builder.append(" (parallel: ").append(parallelWorkers).append(" workers)");
 
     if (context.isProfiling()) {
       builder.append(" (").append(getCostFormatted());

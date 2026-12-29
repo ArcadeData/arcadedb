@@ -19,6 +19,7 @@
 package com.arcadedb.mcp;
 
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
@@ -26,6 +27,7 @@ import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.http.handler.ExecutionResponse;
 import com.arcadedb.mcp.MCPDispatcher.MCPResponse;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.util.Headers;
@@ -65,12 +67,30 @@ public class MCPHttpHandler extends AbstractServerHttpHandler {
   }
 
   /**
+   * This endpoint validates the origin itself, in {@link #execute}: it has its own list of origins, accepts the loopback ones, and
+   * answers with a JSON-RPC error.
+   */
+  @Override
+  protected boolean isOriginAccepted(final HttpServerExchange exchange) {
+    return true;
+  }
+
+  /**
    * A JSON-RPC batch is a top-level JSON array, so this endpoint opts in to the array-body support of the base
    * handler (issue #5415) instead of re-parsing the raw body itself.
    */
   @Override
   protected boolean acceptsArrayPayload() {
     return true;
+  }
+
+  /**
+   * JSON-RPC has an error of its own for a body that is not valid JSON, {@code -32700} over HTTP 200, which {@link #execute} answers
+   * from the raw text: the transport-level 400 of the shared pipeline would be the wrong protocol (issue #10395).
+   */
+  @Override
+  protected boolean refusesMalformedPayload() {
+    return false;
   }
 
   @Override
@@ -89,7 +109,7 @@ public class MCPHttpHandler extends AbstractServerHttpHandler {
     // A top-level array is a JSON-RPC batch, parsed once by the shared request pipeline (issue #5415).
     final JSONArray batch = getPayloadAsArray(exchange);
     if (batch != null)
-      return executeBatch(batch, user);
+      return executeBatch(exchange, batch, user, RunningQuery.Client.of(null, exchange.getSourceAddress()));
 
     // Neither an object nor an array came back from the shared parsing while the client did send a body: the
     // body is not valid JSON. JSON-RPC answers that with -32700 over HTTP 200, never with a transport error.
@@ -100,26 +120,36 @@ public class MCPHttpHandler extends AbstractServerHttpHandler {
             MCPDispatcher.errorObject(null, -32700, "Parse error: the request body is not valid JSON").toString());
     }
 
-    final MCPResponse response = dispatcher.dispatch(payload, user);
+    // The heap the answer takes, charged to the budget the queries share: given back here, or when the answer has been sent
+    try (final ResponseHeap heap = new ResponseHeap(MCPDispatcher.HEAP_OPERATION)) {
+      final MCPResponse response = dispatcher.dispatch(payload, user, RunningQuery.Client.of(null, exchange.getSourceAddress()), heap);
 
-    // A null body is a one-way notification or response: 202 Accepted, no content.
-    if (response.json() == null)
-      return new ExecutionResponse(response.httpStatus(), "");
+      // A null body is a one-way notification or response: 202 Accepted, no content.
+      if (response.json() == null)
+        return new ExecutionResponse(response.httpStatus(), "");
 
-    return new ExecutionResponse(response.httpStatus(), response.json().toString());
+      return new ExecutionResponse(response.httpStatus(), response.json().toString()).holding(heap, exchange);
+    }
   }
 
-  private ExecutionResponse executeBatch(final JSONArray batch, final ServerSecurityUser user) {
+  private ExecutionResponse executeBatch(final HttpServerExchange exchange, final JSONArray batch, final ServerSecurityUser user,
+      final RunningQuery.Client client) {
     if (batch.isEmpty())
       return new ExecutionResponse(200, MCPDispatcher.errorObject(null, -32600, "Invalid Request: empty batch").toString());
 
-    final JSONArray responses = dispatcher.dispatchBatch(batch, user);
+    final MCPResponse refusal = dispatcher.refuseBatch(batch, user);
+    if (refusal != null)
+      return new ExecutionResponse(refusal.httpStatus(), refusal.json().toString());
 
-    // Nothing to correlate means the batch held only notifications and/or responses: accepted, with no body.
-    if (responses.isEmpty())
-      return new ExecutionResponse(202, "");
+    try (final ResponseHeap heap = new ResponseHeap(MCPDispatcher.HEAP_OPERATION)) {
+      final JSONArray responses = dispatcher.dispatchBatch(batch, user, client, heap);
 
-    return new ExecutionResponse(200, responses.toString());
+      // Nothing to correlate means the batch held only notifications and/or responses: accepted, with no body.
+      if (responses.isEmpty())
+        return new ExecutionResponse(202, "");
+
+      return new ExecutionResponse(200, responses.toString()).holding(heap, exchange);
+    }
   }
 
   /**
@@ -142,14 +172,14 @@ public class MCPHttpHandler extends AbstractServerHttpHandler {
 
     final String originHost = hostOf(origin);
     if (originHost == null) {
-      LogManager.instance().log(this, Level.FINE, "MCP[http] rejected malformed Origin '%s'", origin);
+      LogManager.instance().log(this, Level.FINE, "MCP[http] rejected malformed Origin '%s'", MCPDispatcher.nameForLog(origin));
       return false;
     }
 
     if (isLoopback(originHost))
       return true;
 
-    LogManager.instance().log(this, Level.FINE, "MCP[http] rejected cross-origin request from '%s'", origin);
+    LogManager.instance().log(this, Level.FINE, "MCP[http] rejected cross-origin request from '%s'", MCPDispatcher.nameForLog(origin));
     return false;
   }
 

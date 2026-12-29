@@ -20,10 +20,7 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.sql.parser.Expression;
-import com.arcadedb.query.sql.parser.ForEachBlock;
 import com.arcadedb.query.sql.parser.Identifier;
-import com.arcadedb.query.sql.parser.IfStatement;
-import com.arcadedb.query.sql.parser.ReturnStatement;
 import com.arcadedb.query.sql.parser.Statement;
 
 import java.util.Iterator;
@@ -39,6 +36,7 @@ public class ForEachStep extends AbstractExecutionStep {
   private       Iterator              iterator;
   private       ExecutionStepInternal finalResult = null;
   private       boolean               initiated   = false;
+  private       boolean               returned    = false;
 
   public ForEachStep(final Identifier loopVariable, final Expression oExpression, final List<Statement> statements,
       final CommandContext context) {
@@ -57,20 +55,46 @@ public class ForEachStep extends AbstractExecutionStep {
       return finalResult.syncPull(context, nRecords);
 
     init(context);
-    while (iterator.hasNext()) {
-      context.setVariable(loopVariable.getStringValue(), iterator.next());
-      final ScriptExecutionPlan plan = initPlan(context);
-      final ExecutionStepInternal result = plan.executeFull();
+    final String variable = localName(loopVariable.getStringValue());
+    // ISSUE #14409: ONLY THE ENTRY OF THIS CONTEXT IS SAVED. getVariable() ALSO ANSWERS FROM THE PARENTS AND THE DATABASE GLOBALS, AND
+    // WRITING THAT VALUE BACK WOULD COPY IT HERE, WHERE IT SHADOWS THE ORIGINAL FOR THE REST OF THE SCRIPT. A LOCAL ENTRY IS NEVER NULL
+    final Object outerValue = context.getContextDeclaredVariable(variable) == context ? context.getVariable(variable) : null;
+    boolean keepLoopValue = false;
+    try {
+      while (iterator != null && iterator.hasNext()) {
+        context.setVariable(variable, iterator.next());
+        final ScriptExecutionPlan plan = initPlan(context);
+        final ExecutionStepInternal result = plan.executeFull();
 
-      if (result != null) {
-        this.finalResult = result;
-        return result.syncPull(context, nRecords);
+        if (result != null) {
+          this.finalResult = result;
+          this.returned = !(result instanceof BreakStep);
+          // A BREAK KEEPS THE ITEM IT STOPPED ON, AS IT ALWAYS DID: `FOREACH ($x IN list) { IF (...) { BREAK } } RETURN $x` IS A SEARCH.
+          // A RETURN ENDS THE SCRIPT, SO NOTHING READS THE VARIABLE AFTER IT
+          keepLoopValue = true;
+          return result.syncPull(context, nRecords);
+        }
       }
+    } finally {
+      // THE LOOP RAN OUT OF ITEMS OR FAILED: A VARIABLE OF THE SAME NAME OUTSIDE THE LOOP IS WHAT IT WAS, AND NONE IS LEFT OTHERWISE
+      if (!keepLoopValue)
+        context.setVariable(variable, outerValue);
     }
-    context.setVariable(loopVariable.getStringValue(), null);
 
     finalResult = new EmptyStep(context);
     return finalResult.syncPull(context, nRecords);
+  }
+
+  private static String localName(final String name) {
+    return name != null && name.startsWith("$") ? name.substring(1) : name;
+  }
+
+  /**
+   * True once the loop has run and stopped on a {@code RETURN} executed in its body, false while it has not run, when it ran out
+   * of items or when it stopped on a {@code BREAK}. A script line holding the loop ends the script only in the first case.
+   */
+  public boolean executedReturn() {
+    return returned;
   }
 
   protected void init(final CommandContext context) {
@@ -86,22 +110,12 @@ public class ForEachStep extends AbstractExecutionStep {
     subCtx1.setParent(context);
     final ScriptExecutionPlan plan = new ScriptExecutionPlan(subCtx1);
     for (final Statement stm : body)
-      plan.chain(stm.createExecutionPlan(subCtx1));
+      plan.chain(stm);
 
     return plan;
   }
 
   public boolean containsReturn() {
-    for (final Statement stm : this.body) {
-      if (stm instanceof ReturnStatement)
-        return true;
-
-      if (stm instanceof ForEachBlock block && block.containsReturn())
-        return true;
-
-      if (stm instanceof IfStatement statement && statement.containsReturn())
-        return true;
-    }
-    return false;
+    return Statement.anyContainsReturn(body);
   }
 }

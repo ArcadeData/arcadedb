@@ -92,6 +92,10 @@ public class InterleavedIterator<T> implements ResettableIterator<T> {
   private       int           rotationsInRound;
   /** True once {@link #browsed} has reached {@link #degradeAfter}, i.e. once {@link #batch} may grow. */
   private       boolean       widening;
+  /** The source that produced the entry the last {@link #next()} returned, or null before the first one. */
+  private       Iterator<T>   lastSource;
+  /** True while the entry the last {@link #next()} returned has not been removed yet (#10377). */
+  private       boolean       removable;
 
   /**
    * Takes ownership of the given array (it is not copied): the caller must not touch it afterwards. The sources
@@ -151,8 +155,14 @@ public class InterleavedIterator<T> implements ResettableIterator<T> {
 
   @Override
   public boolean hasNext() {
-    if (pending > -1)
-      return true;
+    if (pending > -1) {
+      // ASKED AGAIN, NOT TRUSTED: A SOURCE CAN WITHDRAW THE ENTRY IT PEEKED, AS AN EDGE-LIST WALK DOES ONCE ITS TRANSACTION DELETES
+      // THAT EDGE (#11234). A SOURCE THAT HAS ITS ENTRY IN HAND ANSWERS WITHOUT READING ANYTHING. THE SLOT OF ONE THAT WITHDREW
+      // IS THE TURN, SO THE LOOP BELOW GOES ON FROM IT
+      if (active[pending].hasNext())
+        return true;
+      pending = -1;
+    }
 
     // Each turn of this loop either finds the next entry or removes one exhausted source, so it terminates.
     while (activeCount > 0) {
@@ -180,7 +190,10 @@ public class InterleavedIterator<T> implements ResettableIterator<T> {
     if (!hasNext())
       throw new NoSuchElementException();
 
-    final T value = active[pending].next();
+    final Iterator<T> source = active[pending];
+    final T value = source.next();
+    lastSource = source;
+    removable = true;
     pending = -1;
     ++browsed;
 
@@ -224,8 +237,35 @@ public class InterleavedIterator<T> implements ResettableIterator<T> {
     activeCount = sources.length;
     turn = 0;
     pending = -1;
+    lastSource = null;
+    removable = false;
     browsed = 0L;
     armWidening();
+  }
+
+  /**
+   * The source that produced the entry the last {@link #next()} returned, for a caller that knows more about its sources than
+   * this class does (the edge list iterators can name the edge of the entry they returned). Valid until the following
+   * {@link #hasNext()} or {@link #next()}.
+   */
+  public Iterator<T> getLastSource() {
+    return lastSource;
+  }
+
+  /**
+   * Removes the entry the last {@link #next()} returned from the source that produced it (#10377): the striped super-node
+   * edge list serves its read walks through this class, and refusing here made an adjacency entry impossible to prune once
+   * its vertex was promoted. A source that cannot remove still refuses, with its own exception.
+   *
+   * @throws IllegalStateException when {@link #next()} has not returned an entry since the last removal
+   */
+  @Override
+  public void remove() {
+    if (!removable)
+      throw new IllegalStateException("No entry to remove: next() has not been called since the last remove()");
+    lastSource.remove();
+    // lastSource itself stays: getLastSource() is still asked about the entry the last next() returned
+    removable = false;
   }
 
   /**

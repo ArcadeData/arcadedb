@@ -19,11 +19,17 @@
 package com.arcadedb.query.opencypher.query;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.query.literal.LiteralParameterizer;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.SimpleCypherStatement;
+import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.utility.MostUsedCache;
 
 import java.util.Collections;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Frequency-based cache for OpenCypher execution plans. Caches optimized physical plans to avoid
@@ -50,12 +56,41 @@ import java.util.Map;
  */
 public class CypherPlanCache {
   private final DatabaseInternal database;
-  private final Map<String, PhysicalPlan> cache;
+  /**
+   * Keyed by the query string, by {@link WithoutViews} for a plan made while the Graph Analytical Views were withheld, or by {@link Body}
+   * for the plan of a subquery body.
+   */
+  private final MostUsedCache<Object, PhysicalPlan> plans;
+  private final Map<Object, PhysicalPlan> cache;
   /**
    * How many times this cache has been invalidated. A counter rather than a timestamp (#8635): a plan built in the same
    * millisecond as the invalidation before it was refused by the millisecond-granular comparison this replaces.
    */
   private volatile long invalidationEpoch = 0;
+
+  /**
+   * The key of the plan a transaction holding uncommitted changes runs for {@code query} in a database with Graph Analytical Views
+   * (issue #15852). That plan reads no view, while the one under the query string may, so neither can stand in for the other.
+   */
+  private record WithoutViews(String query) {
+  }
+
+  /**
+   * The key of the plan of a subquery body (#15593): the body as parsed, which the statement cache hands to every execution of its
+   * statement, and the names of the row it starts from.
+   */
+  private record Body(CypherStatement body, Set<String> seedNames, boolean seedsGlobal, boolean withoutViews) {
+    @Override
+    public boolean equals(final Object other) {
+      return other instanceof Body that && body == that.body // NOPMD: by identity, the plan is of this parsed body
+          && seedsGlobal == that.seedsGlobal && withoutViews == that.withoutViews && seedNames.equals(that.seedNames);
+    }
+
+    @Override
+    public int hashCode() {
+      return System.identityHashCode(body);
+    }
+  }
 
   /**
    * Creates a new plan cache.
@@ -67,7 +102,8 @@ public class CypherPlanCache {
     this.database = database;
     // Use MostUsedCache wrapped in synchronizedMap for thread-safety
     // MostUsedCache is better than LRU for plans since frequently-used queries should stay cached
-    this.cache = Collections.synchronizedMap(new MostUsedCache<>(size));
+    this.plans = new MostUsedCache<>(size, LiteralParameterizer.MAX_CACHED_TEXT_TOTAL, CypherPlanCache::textLengthOf);
+    this.cache = Collections.synchronizedMap(plans);
   }
 
   /**
@@ -77,7 +113,17 @@ public class CypherPlanCache {
    * @return the cached PhysicalPlan, or null if not in cache
    */
   public PhysicalPlan get(final String query) {
-    return cache.get(query);
+    return isBypassed() ? null : cache.get(query);
+  }
+
+  /**
+   * Gets the plan cached for the executions of a query that are given no Graph Analytical View, see {@link #putWithoutViews}.
+   *
+   * @param query the OpenCypher query string
+   * @return the cached PhysicalPlan, or null if not in cache
+   */
+  public PhysicalPlan getWithoutViews(final String query) {
+    return isBypassed() ? null : cache.get(new WithoutViews(query));
   }
 
   /**
@@ -93,10 +139,70 @@ public class CypherPlanCache {
    * @param plan          the optimized PhysicalPlan to cache
    * @param planningEpoch the {@link #getInvalidationEpoch()} read before planning began
    */
-  public synchronized void put(final String query, final PhysicalPlan plan, final long planningEpoch) {
-    if (invalidationEpoch != planningEpoch)
+  public void put(final String query, final PhysicalPlan plan, final long planningEpoch) {
+    if (query.length() <= LiteralParameterizer.MAX_CACHED_TEXT_LENGTH)
+      putPlan(query, plan, planningEpoch);
+  }
+
+  /**
+   * As {@link #put}, for a plan made while the Graph Analytical Views of the database were withheld from the transaction: only
+   * {@link #getWithoutViews} returns it. It counts towards the size of the cache as any other plan.
+   */
+  public void putWithoutViews(final String query, final PhysicalPlan plan, final long planningEpoch) {
+    if (query.length() <= LiteralParameterizer.MAX_CACHED_TEXT_LENGTH)
+      putPlan(new WithoutViews(query), plan, planningEpoch);
+  }
+
+  /** The plan cached for a subquery body started from a row of these names, or null. */
+  public PhysicalPlan getBody(final CypherStatement body, final Set<String> seedNames, final boolean seedsGlobal,
+      final boolean withoutViews) {
+    return isBypassed() ? null : cache.get(new Body(body, seedNames, seedsGlobal, withoutViews));
+  }
+
+  /** As {@link #put}, for the plan of a subquery body: only {@link #getBody} returns it. */
+  public void putBody(final CypherStatement body, final Set<String> seedNames, final boolean seedsGlobal, final boolean withoutViews,
+      final PhysicalPlan plan, final long planningEpoch) {
+    putPlan(new Body(body, Set.copyOf(seedNames), seedsGlobal, withoutViews), plan, planningEpoch);
+  }
+
+  /**
+   * Whether the transaction of the calling thread neither takes plans from the cache nor leaves any there: an index is hidden from it
+   * (issue #14689), which the plans of the others can read and its own do not.
+   */
+  private boolean isBypassed() {
+    final TransactionContext tx = database.getTransactionIfExists();
+    return tx != null && tx.hidesAnyIndex();
+  }
+
+  /** The characters of the text a plan is of, by its key. */
+  private static int textLengthOf(final Object key) {
+    return switch (key) {
+      case String query -> query.length();
+      case WithoutViews withoutViews -> withoutViews.query().length();
+      case Body body -> textLengthOf(body.body());
+      default -> 0;
+    };
+  }
+
+  private static int textLengthOf(final CypherStatement body) {
+    if (body instanceof SimpleCypherStatement simple)
+      return simple.getTextLength();
+    int length = 0;
+    if (body instanceof UnionStatement union)
+      for (final CypherStatement branch : union.getLeafQueries())
+        length += textLengthOf(branch);
+    return length;
+  }
+
+  private void putPlan(final Object key, final PhysicalPlan plan, final long planningEpoch) {
+    // asked outside the lock: it reads the schema, whose lock a DDL can hold while it invalidates this cache
+    if (isBypassed())
       return;
-    cache.put(query, plan);
+    synchronized (this) {
+      if (invalidationEpoch != planningEpoch)
+        return;
+      cache.put(key, plan);
+    }
   }
 
   /**
@@ -117,6 +223,22 @@ public class CypherPlanCache {
   public void invalidate() {
     synchronized (this) {
       cache.clear();
+      ++invalidationEpoch;
+    }
+  }
+
+  /**
+   * Invalidates all cached plans, as {@link #invalidate()}, and bounds the cache to {@code size} plans from now on (issue #10155):
+   * a plan is what a setting read at planning time is baked into, and the size itself is a database setting.
+   *
+   * @param size maximum number of plans to cache
+   */
+  public void resize(final int size) {
+    synchronized (this) {
+      // the lock Collections.synchronizedMap takes for every call on the map, so no get() meets the cache half resized
+      synchronized (cache) {
+        plans.resize(size);
+      }
       ++invalidationEpoch;
     }
   }

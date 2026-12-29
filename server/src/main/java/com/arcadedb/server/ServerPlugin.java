@@ -19,8 +19,10 @@
 package com.arcadedb.server;
 
 import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.server.http.HttpServer;
-import io.undertow.server.handlers.PathHandler;
+import com.arcadedb.server.http.PluginRoutes;
 
 import java.util.Map;
 
@@ -43,7 +45,12 @@ public interface ServerPlugin {
     // DEFAULT IMPLEMENTATION
   }
 
-  default void registerAPI(final HttpServer httpServer, final PathHandler routes) {
+  /**
+   * Declares the plugin's HTTP routes, each with its method ({@code routes.post(path, handler)}). Any method a route does
+   * not declare is answered {@code 405} with an {@code Allow} header before the plugin's handler runs (issues #10157,
+   * #10296).
+   */
+  default void registerAPI(final HttpServer httpServer, final PluginRoutes routes) {
     // DEFAULT IMPLEMENTATION
   }
 
@@ -66,6 +73,32 @@ public interface ServerPlugin {
    */
   default Map<String, Integer> getAdvertisedPorts() {
     return Map.of();
+  }
+
+  /**
+   * Describes a thread this plugin accepts client connections on that has terminated while the plugin is still meant to
+   * be listening, or {@code null} while every such thread is alive, and while the plugin is not started or stopped (issue
+   * #12552). An {@code OutOfMemoryError} can end a listener thread and leave the rest of the server up, answering on its
+   * other protocols, with nothing on its own port: the readiness probe reads this so such a node leaves the Service.
+   */
+  default String getListenerFailure() {
+    return null;
+  }
+
+  /**
+   * Invoked with every database this server creates, opens or is given, right before it enters the registry (issue #12592): what has to
+   * be in place on the instance before any protocol writes to it is set here, where {@link #onDatabaseRegistered(String)} would leave a
+   * window for a concurrent request. A database registered before the server starts is handed over during the start, right after the
+   * plugins are discovered and before any listener is up.
+   * <p>
+   * Unlike that callback it is also delivered BEFORE {@link #configure}, for the databases opened at startup: an implementation reads
+   * no state of the plugin. Called under the server's database lock: it only sets something on the instance, and never blocks, reads a
+   * record or resolves a database. Any exception thrown here is logged and swallowed.
+   *
+   * @param database the instance, open and not reachable through the server yet
+   */
+  default void onDatabaseOpening(final DatabaseInternal database) {
+    // DEFAULT IMPLEMENTATION
   }
 
   /**
@@ -106,6 +139,36 @@ public interface ServerPlugin {
    */
   default void onDatabaseUnregistered(final String databaseName) {
     // DEFAULT IMPLEMENTATION
+  }
+
+  /**
+   * Invoked before an operator changes a declared server setting while the server runs ({@code set server setting}
+   * over HTTP and gRPC, the {@code set_server_setting} MCP tool), with the value already parsed to the setting's type.
+   * A plugin whose running state is incompatible with the new value refuses it by throwing
+   * {@link IllegalArgumentException} with a message the operator can act on: nothing is stored, and every transport
+   * answers the refusal as a rejected argument. The server re-types the exception as a {@link ServerSettingRefusedException}
+   * (still an {@link IllegalArgumentException}) so a surface can tell a refusal from an error of the store; throwing that type
+   * directly is equivalent.
+   * <p>
+   * This exists for a decision a plugin can only take at start: the Gremlin Server's channelizer is fixed once it
+   * listens, so a runtime switch of {@code arcadedb.server.mode} to {@code production} would otherwise leave a
+   * channelizer that cannot conceal engine error text serving it under a setting that promises otherwise (issue #9749).
+   * <p>
+   * Only those operator surfaces ask, and only for a DECLARED setting: a key that names no {@link GlobalConfiguration} is
+   * stored without asking, and code embedding the server that writes its {@code ContextConfiguration} (or a
+   * {@code GlobalConfiguration}) directly bypasses the hook. A new runtime writer of server settings has to store through
+   * {@link ArcadeDBServer#storeOperatorSetting}, which asks the plugins, stores and records that an operator set the
+   * setting (the support diagnostics report it as customised only then).
+   * <p>
+   * Called on the request thread, so the implementation has to be short and non-blocking.
+   *
+   * @param setting the setting about to change
+   * @param value   its new value, coerced to the setting's type
+   *
+   * @throws IllegalArgumentException to refuse the change
+   */
+  default void checkServerSettingChange(final GlobalConfiguration setting, final Object value) {
+    // DEFAULT IMPLEMENTATION: EVERY CHANGE IS ACCEPTED
   }
 
   /**

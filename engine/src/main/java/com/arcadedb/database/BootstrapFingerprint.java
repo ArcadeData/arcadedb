@@ -18,6 +18,9 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.engine.Dictionary;
+import com.arcadedb.engine.PageManager;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.LocalSchema;
 
 import java.io.File;
@@ -31,6 +34,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.logging.Level;
 
 /**
  * Deterministic SHA-256 fingerprint over the persistent content of an ArcadeDB database directory.
@@ -44,7 +48,7 @@ import java.util.List;
  * visited in canonical (lexicographic by name) order so the result is reproducible across pods.
  * For each included file the digest absorbs:
  * <ol>
- *   <li>the file name (UTF-8) length-prefixed,</li>
+ *   <li>the file name (UTF-8) length-prefixed, a dictionary's as {@link Dictionary#comparableFileName(String)} gives it,</li>
  *   <li>the file size as a big-endian long,</li>
  *   <li>the streamed file content.</li>
  * </ol>
@@ -91,6 +95,102 @@ public final class BootstrapFingerprint {
   }
 
   /**
+   * Upper bound, in milliseconds, of the flush wait {@link #computeSettled(LocalDatabase)} takes before hashing (issue
+   * #8843). It caps only the pathological cases - a wedged disk, a flush suspended for a long backup - because the wait
+   * is already bounded by the backlog found at the call, never by later commits: on a quiet database it is the time
+   * the last commit's pages take to land, normally milliseconds.
+   */
+  public static final long SETTLE_MAX_WAIT_MILLIS = 5_000L;
+
+  /**
+   * Fingerprint of an OPEN database, taken once the pages of the commits made so far have reached the disk (issue
+   * #8843). {@link #compute(File)} hashes the files as they are, and a commit hands its pages to the asynchronous flush
+   * thread rather than writing them itself, so two fingerprints of one unchanged copy taken either side of a flush
+   * would differ - and the bootstrap protocol would read a matching peer as a mismatched one. Every caller that
+   * fingerprints a database the server holds open must go through here.
+   * <p>
+   * The wait is bounded by {@link #SETTLE_MAX_WAIT_MILLIS}; see {@link #computeSettled(LocalDatabase, long)}.
+   */
+  public static String computeSettled(final LocalDatabase database) {
+    return computeSettled(database, SETTLE_MAX_WAIT_MILLIS);
+  }
+
+  /**
+   * {@link #computeSettled(LocalDatabase)} with an explicit bound. When the backlog does not drain in time the
+   * fingerprint is computed anyway, over the files as they stand, and the outcome is logged: a database whose flush
+   * cannot drain is either under writes - its fingerprint drifts with every commit, settled or not - or held by
+   * something else (a wedged disk, a suspended flush), and in both cases a caller blocked indefinitely is worse than a
+   * digest the bootstrap protocol already treats as a mismatch.
+   * <p>
+   * The digest alone does not say whether the files were complete: a caller that decides something on it takes
+   * {@link #sample(LocalDatabase, long, boolean)} instead (issue #15924).
+   */
+  public static String computeSettled(final LocalDatabase database, final long maxWaitMillis) {
+    return sample(database, maxWaitMillis, false).fingerprint();
+  }
+
+  /**
+   * A fingerprint of an open database, with whether the files it was computed over held every page committed before the
+   * call (issue #15924).
+   *
+   * @param fingerprint the digest of the files as they stood, always computed
+   * @param settled     {@code false} when the files may miss a committed page: the wait for the pending pages gave up, or
+   *                    the write of a page failed and it has not been written since. The digest is then the one of an
+   *                    older image, and is evidence of nothing: neither that this copy matches another one, nor that it
+   *                    differs from it
+   */
+  public record Sample(String fingerprint, boolean settled) {
+  }
+
+  /**
+   * {@link #computeSettled(LocalDatabase, long)}, with the answer to "were the files complete?" (issue #15924). Two cases
+   * leave a committed page out of the files that are hashed, and the digest alone cannot be told from a settled one:
+   * <ul>
+   *   <li>the wait for the pending pages gave up at {@code maxWaitMillis};</li>
+   *   <li>the write of a page failed. Such a page waits for its retry outside the backlog the wait looks at (issue
+   *       #15918), so the wait ends at once.</li>
+   * </ul>
+   * Nothing is thrown for either: a caller that cannot read its own state may replace the copy with another node's, which
+   * is worse than keeping it. The caller decides what an unsettled sample means for it.
+   *
+   * @param maxWaitMillis       upper bound of the whole wait
+   * @param waitForFailedWrites {@code true} to give the retry of a failed write what is left of {@code maxWaitMillis}
+   *                            once the pending pages have landed. {@code false} only checks, which is what a sweep over
+   *                            several databases wants: {@code maxWaitMillis} is then its shared budget, and a page the
+   *                            disk keeps refusing would spend it for the databases that follow
+   */
+  public static Sample sample(final LocalDatabase database, final long maxWaitMillis, final boolean waitForFailedWrites) {
+    final PageManager pageManager = database.getPageManager();
+    final long deadline = System.currentTimeMillis() + Math.max(0L, maxWaitMillis);
+
+    boolean settled = pageManager.waitPagesPendingNowOfDatabaseAreFlushed(database, maxWaitMillis);
+    if (!settled)
+      // A zero bound is a sweep whose shared budget an earlier database already spent, and that one was logged at
+      // WARNING: the rest of the sweep is reported at FINE so one wedged flush does not log once per database.
+      LogManager.instance().log(BootstrapFingerprint.class, maxWaitMillis > 0 ? Level.WARNING : Level.FINE,
+          "Bootstrap fingerprint of database '%s': the pending page flushes did not reach the disk within %d ms, "
+              + "hashing the files as they stand (the fingerprint may not match a settled copy of the same data)",
+          database.getName(), maxWaitMillis);
+    else if (waitForFailedWrites)
+      // Its outcome is read below, with the pages that fail from here on
+      pageManager.waitFailedFlushesOfDatabase(database, deadline - System.currentTimeMillis());
+
+    // Asked before AND after the hash: a page written by its retry while the files were read leaves a digest of neither
+    // image, and one that fails meanwhile is missing from what was read
+    final boolean missingBefore = pageManager.hasFailedFlushOf(database);
+    final String fingerprint = compute(new File(database.getDatabasePath()));
+    if (missingBefore || pageManager.hasFailedFlushOf(database)) {
+      if (settled)
+        LogManager.instance().log(BootstrapFingerprint.class, Level.WARNING,
+            "Bootstrap fingerprint of database '%s': at least one committed page could not be written to its file (see the "
+                + "errors logged before), so the fingerprint is the one of files that miss it",
+            database.getName());
+      settled = false;
+    }
+    return new Sample(fingerprint, settled);
+  }
+
+  /**
    * Compute the fingerprint over files under {@code databaseDir} whose names end with one of the
    * given suffixes. Visible for tests so they can pin down the fingerprint surface.
    */
@@ -125,7 +225,9 @@ public final class BootstrapFingerprint {
   }
 
   private static void absorbFile(final MessageDigest md, final File f) {
-    final byte[] nameBytes = f.getName().getBytes(StandardCharsets.UTF_8);
+    // THE DICTIONARY'S FORMAT LABEL IS GIVEN PER NODE TO A FILE WHOSE BYTES DO NOT CHANGE (ISSUE #12234): HASHED AS IT IS, TWO PEERS
+    // STAGED FROM THE SAME FILES WOULD READ AS MISMATCHED AS SOON AS ONE OF THEM HAD OPENED ITS COPY
+    final byte[] nameBytes = Dictionary.comparableFileName(f.getName()).getBytes(StandardCharsets.UTF_8);
     md.update(longToBytes(nameBytes.length));
     md.update(nameBytes);
     md.update(longToBytes(f.length()));

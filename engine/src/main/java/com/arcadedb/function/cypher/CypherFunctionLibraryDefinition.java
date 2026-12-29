@@ -19,11 +19,15 @@
 package com.arcadedb.function.cypher;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.function.FunctionLibraryDefinition;
+import com.arcadedb.function.FunctionMemberWithCreator;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -31,7 +35,8 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-public class CypherFunctionLibraryDefinition implements FunctionLibraryDefinition<CypherFunctionDefinition> {
+public class CypherFunctionLibraryDefinition extends FunctionMemberWithCreator
+    implements FunctionLibraryDefinition<CypherFunctionDefinition> {
   private final String                                   name;
   private final Database                                 database;
   private final Map<String, CypherFunctionDefinition> functions = new ConcurrentHashMap<>();
@@ -55,12 +60,14 @@ public class CypherFunctionLibraryDefinition implements FunctionLibraryDefinitio
   public JSONObject toJSON() {
     final JSONObject json = new JSONObject();
     json.put("language", getLanguage());
+    writeCreator(json);
 
     final JSONObject functionsJSON = new JSONObject();
-    for (final CypherFunctionDefinition f : functions.values()) {
+    for (final CypherFunctionDefinition f : new TreeMap<>(functions).values()) {
       final JSONObject fJSON = new JSONObject();
       fJSON.put("code", f.getImplementation());
       fJSON.put("parameters", new JSONArray(f.getParameters()));
+      f.writeCreator(fJSON);
       functionsJSON.put(f.getName(), fJSON);
     }
     json.put("functions", functionsJSON);
@@ -76,7 +83,7 @@ public class CypherFunctionLibraryDefinition implements FunctionLibraryDefinitio
   public CypherFunctionDefinition getFunction(final String functionName) {
     final CypherFunctionDefinition f = functions.get(functionName);
     if (f == null)
-      throw new IllegalArgumentException("Function '" + functionName + "' not defined");
+      throw new UnknownFunctionException(functionName, "Function '" + functionName + "' not defined");
     return f;
   }
 
@@ -88,7 +95,8 @@ public class CypherFunctionLibraryDefinition implements FunctionLibraryDefinitio
   @Override
   public FunctionLibraryDefinition<CypherFunctionDefinition> registerFunction(final CypherFunctionDefinition function) {
     if (functions.putIfAbsent(function.getName(), function) != null)
-      throw new IllegalArgumentException("Function '" + function.getName() + "' already defined in library '" + name + "'");
+      throw new AlreadyExistsException(AlreadyExistsException.Kind.FUNCTION,
+          "Function '" + function.getName() + "' already defined in library '" + name + "'");
     return this;
   }
 

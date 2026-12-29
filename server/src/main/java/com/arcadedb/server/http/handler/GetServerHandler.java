@@ -22,12 +22,14 @@ import com.arcadedb.Constants;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.Profiler;
+import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.index.sparsevector.LSMSparseVectorIndexMetrics;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.QueryEngineManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.HAReplicatedDatabase;
 import com.arcadedb.server.HAServerPlugin;
@@ -57,7 +59,7 @@ public class GetServerHandler extends AbstractServerHttpHandler {
   // cannot show - an operator would otherwise have to sample and subtract them by hand.
   private static final Set<String> RATE_TRACKED_PROFILER_METRICS = Set.of(
       "writeTx", "readTx", "txRollbacks", "queries", "concurrentModificationExceptions",
-      "edgeAppendMerges", "txPageSlotMerges", "mergesDeclinedByCoverage"
+      "edgeAppendMerges", "txPageSlotMerges", "edgeListHeadMerges", "mergesDeclinedByCoverage"
   );
 
   public GetServerHandler(final HttpServer httpServer) {
@@ -81,7 +83,7 @@ public class GetServerHandler extends AbstractServerHttpHandler {
       // JUST RETURN BASIC SERVER DATA (name and version)
     } else if ("default".equals(mode)) {
       exportMetrics(response, user);
-      exportSettings(response);
+      exportSettings(response, user);
     } else if ("cluster".equals(mode)) {
       exportCluster(response, user);
       exportAdvertisedPorts(response);
@@ -154,7 +156,14 @@ public class GetServerHandler extends AbstractServerHttpHandler {
         // Never expose reserved internal databases (e.g. the Raft control directory '.raft').
         if (ArcadeDBServer.isReservedDatabaseName(dbName))
           continue;
-        final ServerDatabase db = httpServer.getServer().getDatabase(dbName);
+        final ServerDatabase db;
+        try {
+          // allowLoad=false: a database closed between getDatabaseNames() and here is left out of the listing, never reopened
+          // by a GET - which would also end a 'close database' mark for every client (issue #10690)
+          db = httpServer.getServer().getDatabase(dbName, false, false);
+        } catch (final DatabaseNotAvailableException e) {
+          continue;
+        }
         final JSONObject databaseJSON = new JSONObject();
         databaseJSON.put("name", db.getName());
         if (db.getWrappedDatabaseInstance() instanceof HAReplicatedDatabase haDb)
@@ -286,7 +295,8 @@ public class GetServerHandler extends AbstractServerHttpHandler {
     for (int i = 0; i < events.length(); i++) {
       final JSONObject event = events.getJSONObject(i);
       switch (event.getString("type")) {
-      case "ERROR" -> serverEventsSummaryErrors++;
+      // The names of ServerEventLog.EVENT_TYPE: the most serious one is CRITICAL, there is no ERROR
+      case "CRITICAL" -> serverEventsSummaryErrors++;
       case "WARNING" -> serverEventsSummaryWarnings++;
       case "INFO" -> serverEventsSummaryInfo++;
       case "HINT" -> serverEventsSummaryHints++;
@@ -303,7 +313,7 @@ public class GetServerHandler extends AbstractServerHttpHandler {
 
   }
 
-  private void exportSettings(final JSONObject response) {
+  private void exportSettings(final JSONObject response, final ServerSecurityUser user) {
     final ContextConfiguration srvCfg = httpServer.getServer().getConfiguration();
     final Set<String> contextKeys = srvCfg.getContextKeys();
 
@@ -313,7 +323,8 @@ public class GetServerHandler extends AbstractServerHttpHandler {
         // Redaction is GlobalConfiguration.publishableValue's, the single source of truth for it: isHidden()
         // masks a secret setting whole (which is what closed GHSA-46hj-24h4-j8gf for arcadedb.ha.clusterToken),
         // and arcadedb.server.defaultDatabases, whose value EMBEDS credentials without being one, keeps its
-        // database and user names while its passwords are replaced.
+        // database and user names while its passwords are replaced. That last one is shown to the server administrator
+        // only (ServerControlPlane.publishableSettingValue).
         final Map<String, Object> map = new LinkedHashMap<>();
         map.put("key", cfg.getKey());
         // The EFFECTIVE value, resolved through this server's overlay, not the process-wide enum (issue #7784).
@@ -322,7 +333,7 @@ public class GetServerHandler extends AbstractServerHttpHandler {
         // at the enum's value - next to "overridden": true, and equal to "default", a response contradicting
         // itself on its own terms while every handler ran on the other number. Same resolution the DATABASE-scope
         // sibling in FetchFromSchemaDatabaseStep already uses; "default" stays on the enum's declared default.
-        map.put("value", cfg.publishableValue(srvCfg.getValue(cfg)));
+        map.put("value", ServerControlPlane.publishableSettingValue(cfg, srvCfg.getValue(cfg), user));
         map.put("description", cfg.getDescription());
         map.put("overridden", contextKeys.contains(cfg.getKey()));
         map.put("default", cfg.publishableValue(cfg.getDefValue()));
@@ -360,7 +371,8 @@ public class GetServerHandler extends AbstractServerHttpHandler {
         // workload at Studio's poll cadence; the metrics card legitimately has no opinion on
         // databases that are not currently in memory.
         final ServerDatabase db = httpServer.getServer().getDatabase(dbName, false, false);
-        final JSONObject indexes = LSMSparseVectorIndexMetrics.buildJSON(db);
+        final JSONObject indexes = LSMSparseVectorIndexMetrics.buildJSON(db,
+            user == null ? null : user.getDatabaseUser(db));
         if (indexes.length() > 0)
           byDatabase.put(dbName, indexes);
       } catch (final RuntimeException e) {

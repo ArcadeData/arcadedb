@@ -2,19 +2,14 @@
 <html class="no-js" lang="en">
   <head>
     <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
 
     <!--====== Title ======-->
     <title>ArcadeDB - The Next Generation Multi-Model DBMS</title>
     <link rel="shortcut icon" href="images/arcade-favico.png" type="image/png" />
 
     <!-- Theme init (before CSS to prevent FOUC) -->
-    <script>
-    (function() {
-      var p = localStorage.getItem('studio-theme') || 'light';
-      var t = p === 'system' ? (matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light') : p;
-      document.documentElement.setAttribute('data-theme', t);
-    })();
-    </script>
+    <script src="js/studio-theme-init.js"></script>
 
     <!-- SECURE NPM-MANAGED CSS DEPENDENCIES -->
     <link rel="stylesheet" href="dist/css/bootstrap.min.css" />
@@ -26,12 +21,12 @@
     <link rel="stylesheet" href="dist/css/show-hint.css" />
     <link rel="stylesheet" href="dist/css/neo.css" />
     <link rel="stylesheet" href="dist/css/fontawesome.min.css" />
-    <link rel="stylesheet" href="dist/css/apexcharts.css" />
 
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&display=swap" rel="stylesheet">
 
+    <link rel="stylesheet" href="css/arcadedb-tokens.css" />
     <link rel="stylesheet" href="css/studio.css" />
 
     <!-- SECURE NPM-MANAGED JAVASCRIPT DEPENDENCIES -->
@@ -46,11 +41,6 @@
     <script src="dist/js/sql.js"></script>
     <script src="dist/js/show-hint.js"></script>
     <script src="dist/js/sql-hint.js"></script>
-
-    <!-- DataTables Export Dependencies -->
-    <script src="dist/js/jszip.min.js"></script>
-    <script src="dist/js/pdfmake.min.js"></script>
-    <script src="dist/js/vfs_fonts.js"></script>
 
     <!-- Data Tables -->
     <script src="dist/js/dataTables.min.js"></script>
@@ -71,119 +61,46 @@
     <script src="dist/js/cose-base.js"></script>
     <script src="dist/js/cytoscape-fcose.js"></script>
     <script src="dist/js/cytoscape-cxtmenu.js"></script>
-    <script src="dist/js/cytoscape-graphml.js"></script>
     <script src="dist/js/cytoscape-node-html-label.min.js"></script>
-    <script src="dist/js/apexcharts.min.js"></script>
+    <!-- d3-force (ISC) live physics layout; its helpers register on the shared `d3` global, so they load first -->
+    <script src="dist/js/d3-dispatch.min.js"></script>
+    <script src="dist/js/d3-quadtree.min.js"></script>
+    <script src="dist/js/d3-timer.min.js"></script>
+    <script src="dist/js/d3-force.min.js"></script>
+    <!-- Charts: Apache ECharts (Apache-2.0), drawn through js/studio-charts.js (issue #10579) -->
+    <script src="dist/js/echarts.min.js"></script>
+
+    <!-- Delegated data-on-* handlers: the Content-Security-Policy refuses inline on*="..." attributes (issue #9681) -->
+    <script src="js/studio-actions.js"></script>
+    <script src="js/studio-charts.js"></script>
+    <!-- ZIP writer of the result table's Excel export, registered with the DataTables Buttons extension -->
+    <script src="js/studio-zip.js"></script>
 
     <!-- COMPATIBILITY LAYER -->
-    <script>
-      // Bootstrap 4 → 5 Compatibility Shims
-      $(document).ready(function() {
-        $('[data-toggle]').each(function() {
-          const toggle = $(this).attr('data-toggle');
-          $(this).attr('data-bs-toggle', toggle);
-        });
-        $('[data-dismiss]').each(function() {
-          const dismiss = $(this).attr('data-dismiss');
-          $(this).attr('data-bs-dismiss', dismiss);
-        });
-      });
-
-      // Notification system using Bootstrap Toasts
-      var isToastReady = false;
-      var notificationQueue = [];
-
-      document.addEventListener('DOMContentLoaded', function() {
-        isToastReady = true;
-        processNotificationQueue();
-      });
-
-      function processNotificationQueue() {
-        while (notificationQueue.length > 0 && isToastReady) {
-          var n = notificationQueue.shift();
-          showNotification(n.title, n.message, n.type, n.delay, n.tag);
-        }
-      }
-
-      function showNotification(title, message, type, delay, tag) {
-        var container = document.getElementById('toastContainer');
-        if (!container) return;
-
-        var isError = (type === 'danger' || type === 'error');
-        var isWarning = (type === 'warning');
-        var iconClass = isError ? 'fa-circle-exclamation' : (isWarning ? 'fa-triangle-exclamation' : 'fa-circle-check');
-        var iconColor = isError ? '#dc3545' : (isWarning ? '#ffc107' : '#28a745');
-
-        var toastEl = document.createElement('div');
-        toastEl.className = 'toast studio-toast';
-        toastEl.setAttribute('role', 'alert');
-        if (tag) toastEl.setAttribute('data-notify-tag', tag);
-        toastEl.innerHTML =
-          '<div class="toast-header">' +
-            '<i class="fa ' + iconClass + ' me-2" style="color:' + iconColor + '"></i>' +
-            '<strong class="me-auto"></strong>' +
-            '<button type="button" class="btn-close" data-bs-dismiss="toast"></button>' +
-          '</div>' +
-          '<div class="toast-body"></div>';
-        toastEl.querySelector('.toast-header strong').textContent = title || '';
-        toastEl.querySelector('.toast-body').textContent = message || '';
-
-        container.appendChild(toastEl);
-        // Errors and warnings stay visible until the user dismisses them; informational toasts auto-hide.
-        var options = (isError || isWarning)
-          ? (delay ? { delay: delay } : { autohide: false })
-          : { delay: delay || 3500 };
-        var toast = new bootstrap.Toast(toastEl, options);
-        toast.show();
-        toastEl.addEventListener('hidden.bs.toast', function() { toastEl.remove(); });
-      }
-
-      function globalNotify(title, message, type, delay, tag) {
-        if (!isToastReady) {
-          notificationQueue.push({ title: title, message: message, type: type, delay: delay, tag: tag });
-          return;
-        }
-        showNotification(title, message, type, delay, tag);
-      }
-
-      // Dismisses any currently visible (or still-queued) toast created with the given tag.
-      // Used to clear a still-open "Session Expired" warning once the user logs back in,
-      // since Bootstrap warning toasts don't auto-hide on their own (see #8231).
-      function dismissNotification(tag) {
-        if (!tag) return;
-
-        for (var i = notificationQueue.length - 1; i >= 0; i--) {
-          if (notificationQueue[i].tag === tag) notificationQueue.splice(i, 1);
-        }
-
-        var container = document.getElementById('toastContainer');
-        if (!container) return;
-        // Compare the attribute directly instead of interpolating `tag` into a CSS selector string.
-        var toasts = container.querySelectorAll('.studio-toast');
-        for (var j = 0; j < toasts.length; j++) {
-          var el = toasts[j];
-          if (el.getAttribute('data-notify-tag') !== tag) continue;
-          var instance = bootstrap.Toast.getInstance(el);
-          if (instance) instance.hide();
-          else el.remove();
-        }
-      }
-    </script>
+    <script src="js/studio-notify.js"></script>
 
     <script src="js/studio-utils.js"></script>
     <script src="js/studio-database.js"></script>
     <script src="js/studio-server.js"></script>
+    <script src="js/studio-support-markdown.js"></script>
+    <script src="js/studio-router.js"></script>
+    <script src="js/studio-support.js"></script>
+    <script src="js/studio-support-requests.js"></script>
+    <script src="js/studio-support-screenshots.js"></script>
+    <script src="js/studio-support-connect.js"></script>
     <script src="js/studio-profiler.js"></script>
     <script src="js/studio-security.js"></script>
     <script src="js/studio-cluster.js"></script>
     <script src="js/studio-table.js"></script>
     <script src="js/studio-graph.js"></script>
     <script src="js/studio-graph-widget.js"></script>
+    <script src="js/studio-graph-physics.js"></script>
     <script src="js/studio-graph-functions.js"></script>
     <script src="js/studio-record-editor.js"></script>
     <script src="js/studio-timeseries.js"></script>
     <script src="js/studio-vector.js"></script>
-    <script src="dist/js/marked.min.js"></script>
+    <script src="js/studio-chart.js"></script>
+    <script src="js/studio-ai-chart.js"></script>
     <script src="js/studio-ai.js"></script>
   </head>
   <body>
@@ -208,22 +125,6 @@
                   <center>
                     <i class="fa fa-database" style="font-size: 1.5rem;"></i>
                     <div class="nav-label">Database</div>
-                  </center>
-                </a>
-              </li>
-              <li class="nav-item">
-                <a data-bs-toggle="tab" href="#tab-timeseries" class="vertical-tab nav-link" id="tab-timeseries-sel" title="TimeSeries">
-                  <center>
-                    <i class="fa fa-chart-line" style="font-size: 1.5rem;"></i>
-                    <div class="nav-label">TimeSeries</div>
-                  </center>
-                </a>
-              </li>
-              <li class="nav-item">
-                <a data-bs-toggle="tab" href="#tab-vector" class="vertical-tab nav-link" id="tab-vector-sel" title="Vector Search">
-                  <center>
-                    <i class="fa fa-braille" style="font-size: 1.5rem;"></i>
-                    <div class="nav-label">Vector</div>
                   </center>
                 </a>
               </li>
@@ -276,10 +177,10 @@
                 </a>
               </li>
               <li class="nav-item">
-                <a data-bs-toggle="tab" href="#tab-ai" class="vertical-tab nav-link" id="tab-ai-sel" title="AI">
+                <a data-bs-toggle="tab" href="#tab-support" class="vertical-tab nav-link" id="tab-support-sel" title="Support">
                   <center>
-                    <i class="fa fa-robot" style="font-size: 1.5rem;"></i>
-                    <div class="nav-label">AI</div>
+                    <i class="fa fa-headset" style="font-size: 1.5rem;"></i>
+                    <div class="nav-label">Support</div>
                   </center>
                 </a>
               </li>
@@ -313,7 +214,9 @@
               <!-- Logout (pinned bottom) -->
               <li class="nav-item">
                 <a
-                  href="javascript:logout()"
+                  href="#"
+                  data-on-click="logout"
+                  data-prevent-default
                   class="vertical-tab nav-link"
                   id="logout-sel"
                   title="Logout"
@@ -328,23 +231,26 @@
           </div>
 
           <div class="col-11">
-            <div id="quickStartPanel" style="display:none; height: 100%; overflow-y: auto; position: relative;">
-              <div style="max-width: 880px; margin: 0 auto; padding: 48px 24px;">
-                <div style="text-align: center; margin-bottom: 36px;">
-                  <i class="fa fa-rocket" style="font-size: 2.5rem; color: #00aeee; margin-bottom: 12px; display: block;"></i>
-                  <h3 style="font-weight: 600; margin-bottom: 8px;">Get Started with ArcadeDB</h3>
-                  <p style="color: var(--text-secondary, #888); margin-bottom: 20px;">No databases found. Create an empty one or import a sample dataset with one click.</p>
-                  <button class="btn db-action-btn" onclick="createDatabase()" style="padding: 8px 24px; font-size: 0.95rem;">
-                    <i class="fa fa-plus"></i> Create Empty Database
-                  </button>
+            <div id="quickStartPanel" style="display:none; height: 100%; position: relative;">
+              <!-- The content scrolls inside the panel, so the overlay covers the panel wherever it is scrolled -->
+              <div style="height: 100%; overflow-y: auto;">
+                <div style="max-width: 880px; margin: 0 auto; padding: 48px 24px;">
+                  <div style="text-align: center; margin-bottom: 36px;">
+                    <i class="fa fa-rocket" style="font-size: 2.5rem; color: var(--color-brand-text); margin-bottom: 12px; display: block;"></i>
+                    <h3 style="font-weight: 600; margin-bottom: 8px;">Get Started with ArcadeDB</h3>
+                    <p style="color: var(--text-secondary, #888); margin-bottom: 20px;">No databases found. Create an empty one or import a sample dataset with one click.</p>
+                    <button class="btn db-action-btn" data-on-click="createDatabase" style="padding: 8px 24px; font-size: 0.95rem;">
+                      <i class="fa fa-plus"></i> Create Empty Database
+                    </button>
+                  </div>
+                  <div class="quick-start-divider"><span>or import a sample dataset</span></div>
+                  <div id="quickStartDatasets" class="row g-3"></div>
                 </div>
-                <div class="quick-start-divider"><span>or import a sample dataset</span></div>
-                <div id="quickStartDatasets" class="row g-3"></div>
               </div>
               <div id="quickStartOverlay"></div>
             </div>
             <div class="tab-content" id="mainTabContent">
-              ${include:query.html} ${include:database.html} ${include:timeseries.html} ${include:vector.html} ${include:server.html} ${include:profiler.html} ${include:security.html} ${include:cluster.html} ${include:ai.html} ${include:api.html} ${include:resources.html} ${include:settings.html}
+              ${include:query.html} ${include:database.html} ${include:server.html} ${include:profiler.html} ${include:security.html} ${include:cluster.html} ${include:support.html} ${include:api.html} ${include:resources.html} ${include:settings.html}
             </div>
           </div>
         </div>
@@ -382,13 +288,13 @@
       <div class="modal-dialog modal-lg">
         <div class="modal-content">
           <div class="modal-header">
-            <h5 class="modal-title"><i class="fa fa-download" style="color: #00aeee;"></i> Import Sample Dataset</h5>
+            <h5 class="modal-title"><i class="fa fa-download" style="color: var(--color-brand-text);"></i> Import Sample Dataset</h5>
             <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
           </div>
           <div class="modal-body">
             <p class="text-muted" style="font-size: 0.9rem;">Select a dataset to create a new database and import it.</p>
             <div id="importDatasetCards" class="row g-3"></div>
-            <div id="importDatasetOverlay" style="display:none; position: absolute; inset: 0; background: rgba(255,255,255,0.92); z-index: 10; align-items: center; justify-content: center; flex-direction: column; border-radius: 8px;"></div>
+            <div id="importDatasetOverlay"></div>
           </div>
         </div>
       </div>
@@ -399,86 +305,6 @@
 
     ${include:popup-login.html}
 
-    <script>
-      var studioCurrentTab = "query";
-
-      $(function () {
-        $("#loginForm").on("keypress", function (e) {
-          if (e.which == 13) {
-            login();
-          }
-        });
-
-        $('a[data-bs-toggle="tab"]').on("shown.bs.tab", function (e) {
-          var activeTab = this.id;
-
-          // Tabs that don't require a database - always show main content
-          var noDatabaseTabs = ["tab-server-sel", "tab-profiler-sel", "tab-security-sel",
-            "tab-cluster-sel", "tab-api-sel", "tab-resources-sel", "tab-ai-sel", "tab-settings-sel"];
-          if (noDatabaseTabs.indexOf(activeTab) >= 0) {
-            $("#quickStartPanel").hide();
-            $("#mainTabContent").show();
-          }
-
-          // Tabs that require a database - show quick start if none exists
-          var databaseTabs = ["tab-query-sel", "tab-database-sel", "tab-timeseries-sel", "tab-vector-sel"];
-          if (databaseTabs.indexOf(activeTab) >= 0 && !getCurrentDatabase()) {
-            $("#mainTabContent").hide();
-            showQuickStart();
-          }
-
-          if (activeTab == "tab-query-sel") {
-            studioCurrentTab = "query";
-            editorFocus();
-          } else if (activeTab == "tab-timeseries-sel") {
-            studioCurrentTab = "timeseries";
-            initTimeSeries();
-          } else if (activeTab == "tab-vector-sel") {
-            studioCurrentTab = "vector";
-            initVector();
-          } else if (activeTab == "tab-server-sel") {
-            studioCurrentTab = "server";
-            updateServer();
-          } else if (activeTab == "tab-profiler-sel") {
-            studioCurrentTab = "profiler";
-            initProfiler();
-          } else if (activeTab == "tab-security-sel") {
-            studioCurrentTab = "security";
-            initSecurity();
-          } else if (activeTab == "tab-cluster-sel") {
-            studioCurrentTab = "cluster";
-            updateCluster();
-          } else if (activeTab == "tab-database-sel") {
-            studioCurrentTab = "database";
-          } else if (activeTab == "tab-api-sel") {
-            studioCurrentTab = "api";
-          } else if (activeTab == "tab-resources-sel") {
-            studioCurrentTab = "resources";
-          } else if (activeTab == "tab-ai-sel") {
-            studioCurrentTab = "ai";
-            initAi();
-          } else if (activeTab == "tab-settings-sel") {
-            studioCurrentTab = "settings";
-          }
-        });
-
-        // Initialize searchable database selectors
-        initSearchableDbSelect("queryDbSelectContainer");
-        initSearchableDbSelect("schemaDbSelectContainer");
-        initSearchableDbSelect("tsDbSelectContainer");
-        initSearchableDbSelect("vecDbSelectContainer");
-
-        // Check for existing session in localStorage
-        if (initSessionFromStorage()) {
-          console.log("Found stored session, attempting auto-login");
-          updateDatabases(function () {
-            console.log("Auto-login successful, initializing query editor");
-            initQuery();
-          });
-        } else if (globalCredentials == null) {
-          showLoginPopup();
-        }
-      });
-    </script>
+    <script src="js/studio-main.js"></script>
   </body>
 </html>

@@ -39,7 +39,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
  * database copy or a rolled-back transaction) by skipping them, rather than throwing
  * {@code RecordNotFoundException} and crashing the whole query.
  * <p>
- * Mirrors the ghost-edge fabrication used by {@code Issue394Test}: delete only the edge record from
+ * Mirrors the ghost-edge fabrication used by {@code CypherMergeSemanticsTest.Issue394}: delete only the edge record from
  * its bucket, leaving the segment pointer in place.
  */
 class AlgoGhostEdgeTest {
@@ -111,6 +111,11 @@ class AlgoGhostEdgeTest {
         "MATCH (a:Node {name:'A'}), (c:Node {name:'C'}) "
             + "CALL algo.dijkstra(a, c, 'LINK', 'w') YIELD path, weight RETURN path, weight");
 
+    // the contraction-hierarchy procedure answers through bidirectional Dijkstra on the records when no view keeps one
+    assertProcedureDoesNotThrow(
+        "MATCH (a:Node {name:'A'}), (c:Node {name:'C'}) "
+            + "CALL algo.cch.shortestPath(a, c, 'LINK', 'w', 'OUT') YIELD path, weight RETURN path, weight");
+
     // path.expand is an APOC-style traversal over live edges (procedures/path/PathExpand).
     assertProcedureDoesNotThrow(
         "MATCH (a:Node {name:'A'}) "
@@ -151,9 +156,9 @@ class AlgoGhostEdgeTest {
     buildGraphWithGhostEdge();
 
     // Whole-graph algorithms iterate every vertex's edges, including A's ghost out-edge.
-    assertProcedureDoesNotThrow("CALL algo.apsp('w') YIELD source, target, distance RETURN count(*) AS c");
+    assertProcedureDoesNotThrow("CALL algo.apsp(null, 'w') YIELD source, target, distance RETURN count(*) AS c");
     assertProcedureDoesNotThrow("CALL algo.articlerank() YIELD node, score RETURN count(*) AS c");
-    assertProcedureDoesNotThrow("CALL algo.mst('w') YIELD source, target, weight RETURN count(*) AS c");
+    assertProcedureDoesNotThrow("CALL algo.mst(null, 'w') YIELD source, target, weight RETURN count(*) AS c");
     assertProcedureDoesNotThrow("CALL algo.longestPath() YIELD node RETURN count(*) AS c");
 
     // algo.msa (directed minimum spanning arborescence, Chu-Liu/Edmonds) is rooted at A and reaches B only
@@ -181,6 +186,7 @@ class AlgoGhostEdgeTest {
     }
     assertSqlDoesNotThrow("SELECT bellmanFord(?, ?, 'w') AS p FROM (SELECT 1)", a, c);
     assertSqlDoesNotThrow("SELECT duanSSSP(?, ?, 'w') AS p FROM (SELECT 1)", a, c);
+    assertSqlDoesNotThrow("SELECT cchShortestPath(?, ?, 'w', 'BOTH') AS p FROM (SELECT 1)", a, c);
   }
 
   private void assertSqlDoesNotThrow(final String sql, final Object... params) {

@@ -20,14 +20,16 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Trigger;
 import com.arcadedb.schema.TriggerImpl;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.Locale;
 import java.util.Map;
@@ -116,6 +118,16 @@ public class CreateTriggerStatement extends DDLStatement {
     // Validate inputs
     validate();
 
+    // Parse enums
+    final Trigger.TriggerTiming triggerTiming = Trigger.TriggerTiming.valueOf(timing.getStringValue().toUpperCase(Locale.ROOT));
+    final Trigger.TriggerEvent triggerEvent = Trigger.TriggerEvent.valueOf(event.getStringValue().toUpperCase(Locale.ROOT));
+    final Trigger.ActionType triggerActionType = Trigger.ActionType.valueOf(actionType.getStringValue().toUpperCase(Locale.ROOT));
+
+    // The same permissions Schema.createTrigger() requires, for the whole statement, IF NOT EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    if (triggerActionType != Trigger.ActionType.SQL)
+      context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
+
     // Check if trigger already exists
     if (database.getSchema().existsTrigger(name.getStringValue())) {
       if (ifNotExists) {
@@ -127,19 +139,14 @@ public class CreateTriggerStatement extends DDLStatement {
         rs.add(result);
         return rs;
       } else {
-        throw new CommandExecutionException("Trigger '" + name.getStringValue() + "' already exists");
+        throw new AlreadyExistsException(AlreadyExistsException.Kind.TRIGGER, "Trigger '" + name.getStringValue() + "' already exists");
       }
     }
 
     // Check if type exists
     if (!database.getSchema().existsType(typeName.getStringValue())) {
-      throw new CommandExecutionException("Type '" + typeName.getStringValue() + "' does not exist");
+      throw new SchemaException("Type '" + typeName.getStringValue() + "' does not exist");
     }
-
-    // Parse enums
-    final Trigger.TriggerTiming triggerTiming = Trigger.TriggerTiming.valueOf(timing.getStringValue().toUpperCase(Locale.ROOT));
-    final Trigger.TriggerEvent triggerEvent = Trigger.TriggerEvent.valueOf(event.getStringValue().toUpperCase(Locale.ROOT));
-    final Trigger.ActionType triggerActionType = Trigger.ActionType.valueOf(actionType.getStringValue().toUpperCase(Locale.ROOT));
 
     // Create trigger
     final Trigger trigger = new TriggerImpl(

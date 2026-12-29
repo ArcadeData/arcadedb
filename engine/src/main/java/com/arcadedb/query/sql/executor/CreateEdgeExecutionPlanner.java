@@ -78,10 +78,7 @@ public class CreateEdgeExecutionPlanner {
       }
     }
 
-    if (targetType.getStringValue().startsWith("$")) {
-      String variable = (String) context.getVariable(targetType.getStringValue());
-      targetType = new Identifier(variable);
-    }
+    targetType = InsertExecutionPlanner.resolveTypeVariable(targetType, context);
 
     final InsertExecutionPlan result = new InsertExecutionPlan(context);
 
@@ -113,7 +110,7 @@ public class CreateEdgeExecutionPlanner {
     handleApplyDefaults(result, context);
     handleSave(result, targetBucketName, context);
     handleConnectEdge(result, context);
-    //TODO implement batch, wait and retry
+    // RETRY/WAIT re-run the whole plan, so they live in CreateEdgeStatement's execution, not in a step (issue #11448)
     return result;
   }
 
@@ -144,7 +141,7 @@ public class CreateEdgeExecutionPlanner {
     } else if (insertBody.getJsonArrayContent() != null) {
       result.chain(new UpdateContentStep(insertBody.getJsonArrayContent(), context));
     } else if (insertBody.getContentInputParam() != null) {
-      result.chain(new UpdateContentStep(insertBody.getContentInputParam(), context));
+      result.chain(new UpdateContentStep(insertBody.getContentInputParam(), "CREATE EDGE", context));
     } else if (insertBody.getSetExpressions() != null) {
       final List<UpdateItem> items = new ArrayList<>();
       for (final InsertSetExpression exp : insertBody.getSetExpressions()) {
@@ -159,7 +156,7 @@ public class CreateEdgeExecutionPlanner {
   }
 
   private void handleApplyDefaults(final InsertExecutionPlan result, final CommandContext context) {
-    result.chain(new ApplyDefaultsStep(context));
+    result.chain(ApplyDefaultsStep.forCreate(context));
   }
 
   private void handleConnectEdge(final InsertExecutionPlan result, final CommandContext context) {

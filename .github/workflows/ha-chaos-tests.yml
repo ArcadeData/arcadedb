@@ -1,5 +1,7 @@
 name: HA Chaos Tests
 
+# Manual only. The weekly run (main, 3 nodes, 8 hours, random seed) is on the self-hosted perf-01 runner, from a
+# private infra repository: hosted runners stop at 360 minutes. A failed verdict there opens an issue on this repository.
 on:
   workflow_dispatch:
     inputs:
@@ -25,12 +27,18 @@ on:
         description: "Concurrent writer threads"
         required: false
         default: "4"
+      facet_writers:
+        description: "Facet workload threads; 0 turns facets off (to bisect a ledger failure)"
+        required: false
+        default: "2"
+      server_opts:
+        description: "Extra server -D settings, space separated (e.g. -Darcadedb.columnar.patchBudget=0 -Darcadedb.columnar.patchBudgetRatio=0)"
+        required: false
+        default: ""
       timeout_minutes:
         description: "Job timeout in minutes (hang detector), including the ~15 minute image build; keep it at duration + 45"
         required: false
         default: "105"
-  schedule:
-    - cron: "0 2 * * 0" # Sundays 02:00 UTC: 3 nodes, 60 minutes, random seed
 
 jobs:
   chaos:
@@ -43,18 +51,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: 21
 
-      - name: Cache local Maven repository
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Maven repository cache
+        # Read-only: only mvn-test.yml's build-and-package writes this cache, from main (see the comment there).
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
           restore-keys: |
-            ${{ runner.os }}-maven-
+            ${{ runner.os }}-m2-
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -72,26 +83,32 @@ jobs:
           SEED: ${{ inputs.seed }}
           FAULTS: ${{ inputs.faults }}
           WRITERS: ${{ inputs.writers || '4' }}
+          FACET_WRITERS: ${{ inputs.facet_writers || '2' }}
+          SERVER_OPTS: ${{ inputs.server_opts }}
         run: |
-          args=(-Dchaos.nodes="${NODES}" -Dchaos.duration="${DURATION}" -Dchaos.writers="${WRITERS}")
+          args=(-Dchaos.nodes="${NODES}" -Dchaos.duration="${DURATION}" -Dchaos.writers="${WRITERS}" -Dchaos.facetWriters="${FACET_WRITERS}")
           if [ -n "${SEED}" ]; then args+=(-Dchaos.seed="${SEED}"); fi
           if [ -n "${FAULTS}" ]; then args+=(-Dchaos.faults="${FAULTS}"); fi
+          # ChaosConfig validates the pattern of chaos.serverOpts and refuses anything else
+          if [ -n "${SERVER_OPTS}" ]; then args+=(-Dchaos.serverOpts="${SERVER_OPTS}"); fi
           ./mvnw verify -Pintegration --batch-mode --errors --show-version -pl e2e-ha \
             -Dit.test=HaChaosIT -Dfailsafe.excludedGroups= "${args[@]}"
 
       - name: Write run summary
         if: always()
-        run: |
-          found=0
-          for f in e2e-ha/target/chaos/*/summary.json; do
-            [ -f "$f" ] || continue
-            found=1
-            jq -r '"### HA chaos: \(.result)\n\n- seed: `\(.seed)`\n- nodes: \(.nodes), duration: \(.duration), steps: \(.steps)\n- message: \(.message)\n- replay: `\(.replay)`\n"' "$f" >> "$GITHUB_STEP_SUMMARY"
-          done
-          if [ "$found" = 0 ]; then echo "### HA chaos: no summary written (build or setup failed)" >> "$GITHUB_STEP_SUMMARY"; fi
+        # Renders every field of summary.json, so a counter added to ChaosReport reaches this page
+        # without a second edit here (#10603).
+        run: ./.github/scripts/chaos-run-summary.sh e2e-ha/target/chaos/*/summary.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Make container-written files readable
+        if: always()
+        # The node containers run as a different uid, so a JVM heap dump
+        # (target/logs/arcadedb-N/java_pid1.hprof) is root-owned and upload-artifact dies with
+        # EACCES, dropping the whole report. Hand the tree back to the runner user first.
+        run: sudo chown -R "$(id -u):$(id -g)" e2e-ha/target || true
 
       - name: Upload chaos report
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ha-chaos-report

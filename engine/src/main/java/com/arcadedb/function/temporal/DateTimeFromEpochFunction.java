@@ -18,9 +18,13 @@
  */
 package com.arcadedb.function.temporal;
 
+import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.sql.executor.CommandContext;
+
+import java.time.DateTimeException;
 
 /**
  * datetime.fromepoch() function - creates a CypherDateTime from epoch seconds and nanoseconds.
@@ -44,8 +48,16 @@ public class DateTimeFromEpochFunction implements StatelessFunction {
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
     checkArity(args);
-    final long seconds = ((Number) args[0]).longValue();
-    final long nanos = ((Number) args[1]).longValue();
-    return CypherDateTime.fromEpoch(seconds, nanos);
+    if (args[0] == null || args[1] == null)
+      return null;
+    // Issue #10850: whole numbers or a type error - longValue() read 1.9 as 1, and a non-number was a ClassCastException
+    final long seconds = CypherFunctionHelper.requireWholeNumberArgument(args[0], getName(), "seconds");
+    final long nanos = CypherFunctionHelper.requireWholeNumberArgument(args[1], getName(), "nanoseconds");
+    try {
+      return CypherDateTime.fromEpoch(seconds, nanos);
+    } catch (final DateTimeException | ArithmeticException e) {
+      // an instant past the java.time range: the caller's value, a client error as a datetime() constructor's (issue #12744)
+      throw new ArithmeticErrorException(getName() + "() has no datetime for " + seconds + " seconds and " + nanos + " nanoseconds: " + e.getMessage(), e);
+    }
   }
 }

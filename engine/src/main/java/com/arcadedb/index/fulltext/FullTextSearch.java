@@ -23,25 +23,34 @@ import com.arcadedb.database.DatabaseRID;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.FullTextPostingRID;
+import com.arcadedb.query.sql.executor.RIDFilter;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.FullTextIndexMetadata;
+import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -81,19 +90,112 @@ public class FullTextSearch {
    * independently, so the array is still materialized once per call.
    *
    * @throws com.arcadedb.exception.SchemaException if no index carries that name
-   * @throws CommandExecutionException              if the index exists but is not a full-text type index
+   * @throws InvalidArgumentException               if the index exists but is not a full-text type index: the caller named the wrong
+   *                                                index (issue #12809). A Cypher TEXT index is not one (see
+   *                                                {@link #requireNotTextIndex})
    */
   public static TypeIndex resolveFullTextIndex(final Database database, final String indexName) {
     final Index index = database.getSchema().getIndexByName(indexName);
 
     if (!(index instanceof final TypeIndex typeIndex))
-      throw new CommandExecutionException("Index '" + indexName + "' is not a type index");
+      throw new InvalidArgumentException("Index '" + indexName + "' is not a type index");
 
     final IndexInternal[] bucketIndexes = typeIndex.getIndexesOnBuckets();
     if (bucketIndexes.length == 0 || !(bucketIndexes[0] instanceof LSMTreeFullTextIndex))
-      throw new CommandExecutionException("Index '" + indexName + "' is not a full-text index");
+      throw new InvalidArgumentException("Index '" + indexName + "' is not a full-text index");
 
+    requireNotTextIndex(typeIndex, indexName);
     return typeIndex;
+  }
+
+  /**
+   * Refuses a Cypher TEXT index, which is a FULL_TEXT index over case-sensitive trigrams ({@link TextTrigramAnalyzer#isTextIndex}) and
+   * no full-text index for a search: a BM25 search of its trigrams answers every row that shares any three characters with the query,
+   * and no row for a query of one or two characters (issues #13934 and #15231). It is the one refusal of every surface that resolves a
+   * full-text index by name, so the SQL functions, the full-text and hybrid search services and the openCypher procedures answer the
+   * same name alike.
+   *
+   * @throws InvalidArgumentException if {@code typeIndex} is a TEXT index
+   */
+  public static void requireNotTextIndex(final TypeIndex typeIndex, final String indexName) {
+    if (TextTrigramAnalyzer.isTextIndex(typeIndex))
+      throw new InvalidArgumentException("Index '" + indexName
+          + "' is a TEXT index, not a full-text index: in openCypher query it with CONTAINS, STARTS WITH or ENDS WITH");
+  }
+
+  /**
+   * Resolves the full-text indexes a name designates, at least one: the one {@code Type[property]} index, or the per-type indexes
+   * a {@code CREATE FULLTEXT INDEX ... FOR (n:A|B)} spans, which SQL and openCypher resolve alike (issues #10914 and #11014).
+   *
+   * @throws com.arcadedb.exception.SchemaException if no index carries that name
+   * @throws InvalidArgumentException               if the index exists but is not a full-text type index
+   * @throws CommandExecutionException              if the name is a logical index none of whose per-type indexes is left
+   */
+  public static List<TypeIndex> resolveFullTextIndexes(final Database database, final String indexName) {
+    // An index name is unique across the database, so a name that is an index is not a logical one: the lookup of the logical
+    // records walks the types, and is paid only by a name that is not an index
+    final Schema schema = database.getSchema();
+    final List<TypeIndex> logical = schema.existsIndex(indexName) ? null : MultiTypeIndexes.resolve(schema, indexName);
+    if (logical == null)
+      return List.of(resolveFullTextIndex(database, indexName));
+    if (logical.isEmpty())
+      throw new CommandExecutionException("Index '" + indexName + "' has no full-text index left");
+    for (final TypeIndex typeIndex : logical)
+      resolveFullTextIndex(database, typeIndex.getName());
+    return logical;
+  }
+
+  /**
+   * Searches every index of a logical index over several types (issue #11137) and merges the matches. A record belongs to one type, so
+   * no two indexes match the same RID and the merge never overwrites; each index brings up to {@code limit} matches, whose union
+   * contains the global best {@code limit}, and the caller ranks and trims it. BM25 statistics are those of each index, so a score is
+   * relative to the index of its own type.
+   */
+  public static Map<RID, Float> search(final List<TypeIndex> typeIndexes, final String queryText, final int limit) {
+    return search(typeIndexes, queryText, limit, WorkGuard.forCommandDeadline(null), null, null, null);
+  }
+
+  /**
+   * {@link #search(List, String, int)} with the guard, the restriction to some properties, the RID filter and the postings reuse of
+   * {@link #search(TypeIndex, String, int, WorkGuard, List, RIDFilter, FullTextPostingsReuse)}, each applied to every index.
+   * <p>
+   * A fuzzy term expands to the best {@code fuzzyMaxExpansions} terms of all the indexes together, as it does over the buckets of one
+   * type, and as one Lucene index over those types would (issue #12478): the terms are chosen once over the buckets of every index,
+   * then each index matches the ones it holds.
+   */
+  public static Map<RID, Float> search(final List<TypeIndex> typeIndexes, final String queryText, final int limit,
+      final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter, final FullTextPostingsReuse reuse) {
+    if (typeIndexes.size() == 1)
+      return search(typeIndexes.getFirst(), queryText, limit, guard, restrictedFields, ridFilter, reuse);
+
+    final int effectiveLimit = limit < 1 ? -1 : limit;
+    final List<List<LSMTreeFullTextIndex>> members = new ArrayList<>(typeIndexes.size());
+    final List<LSMTreeFullTextIndex> allBuckets = new ArrayList<>();
+    for (final TypeIndex member : typeIndexes) {
+      final List<LSMTreeFullTextIndex> bucketIndexes = getBucketIndexes(member);
+      members.add(bucketIndexes);
+      allBuckets.addAll(bucketIndexes);
+    }
+    if (allBuckets.isEmpty() || (ridFilter != null && ridFilter.acceptsNothing()))
+      return Map.of();
+
+    // chosen lazily: a query that is a disjunction of terms holds no fuzzy clause, and its members never ask for it
+    FullTextQueryExecutor.FuzzySelection fuzzyExpansions = null;
+    final Map<RID, Float> merged = new HashMap<>();
+    for (final List<LSMTreeFullTextIndex> bucketIndexes : members) {
+      if (bucketIndexes.isEmpty())
+        continue;
+      final Map<RID, Float> disjunction = FullTextTopKSearch.search(bucketIndexes, queryText, effectiveLimit, guard, restrictedFields,
+          ridFilter, reuse);
+      if (disjunction != null) {
+        merged.putAll(disjunction);
+        continue;
+      }
+      if (fuzzyExpansions == null)
+        fuzzyExpansions = FullTextQueryExecutor.selectFuzzyExpansions(allBuckets, queryText, guard, restrictedFields);
+      merged.putAll(searchMatchingFirst(bucketIndexes, queryText, effectiveLimit, guard, restrictedFields, ridFilter, fuzzyExpansions));
+    }
+    return merged;
   }
 
   /**
@@ -101,7 +203,7 @@ public class FullTextSearch {
    * index name on hand, such as the SEARCH_INDEX SQL function, whose per-row boolean semantics need the full match set.
    *
    * @throws com.arcadedb.exception.SchemaException if no index carries that name
-   * @throws CommandExecutionException              if the index exists but is not a full-text type index
+   * @throws InvalidArgumentException               if the index exists but is not a full-text type index
    */
   public static Map<RID, Float> search(final Database database, final String indexName, final String queryText) {
     return search(resolveFullTextIndex(database, indexName), queryText, -1);
@@ -119,21 +221,102 @@ public class FullTextSearch {
    * still pushed down after each bucket's candidates are scored; a global top-K is contained in the union of those
    * now-comparable per-bucket top-K sets, so callers still sort and truncate a union of at most {@code buckets * limit}
    * entries.
+   * <p>
+   * A query that is a disjunction of terms - the common shape of a keyword search - takes {@link FullTextTopKSearch} instead
+   * (issue #12458): the postings are read once into primitive arrays, and MaxScore keeps the best {@code limit} against one
+   * threshold shared by every bucket, so the answer holds exactly {@code limit} entries (fewer when there are fewer matches), with
+   * the scores the general path computes.
    */
   public static Map<RID, Float> search(final TypeIndex typeIndex, final String queryText, final int limit) {
+    return search(typeIndex, queryText, limit, WorkGuard.forCommandDeadline(null));
+  }
+
+  /**
+   * {@link #search(TypeIndex, String, int)} stopping through {@code guard} - checked while the postings are walked, the
+   * candidates scored and the per-bucket results merged - when the statement it runs for is terminated or past its deadline.
+   * All of a search's work happens before its first row is returned, so no check between rows reaches it (issue #9894).
+   */
+  public static Map<RID, Float> search(final TypeIndex typeIndex, final String queryText, final int limit,
+      final WorkGuard guard) {
+    return search(typeIndex, queryText, limit, guard, null, null);
+  }
+
+  /**
+   * {@link #search(TypeIndex, String, int, WorkGuard)} restricted to some of the indexed properties and to the matches whose
+   * RID passes a filter.
+   * <p>
+   * With {@code restrictedFields} every unqualified clause of the query is searched in those properties only, as the OR of
+   * the clause qualified with each of them; a clause the query qualifies itself keeps its field (issue #9910). The scores
+   * are those of the equivalent field-qualified query.
+   * <p>
+   * With a {@code ridFilter} the matches it rejects are dropped before they are scored and before the limit picks the best
+   * ones, and a bucket it rejects as a whole is not scored at all (issue #9909). The corpus statistics are still those of
+   * every match, so a match scores the same with and without the filter. A filter with a predicate on the records lists each
+   * bucket's candidates once its matches are known (issue #11069). A disjunction of terms with a limit is answered by
+   * {@link FullTextTopKSearch}, which tests the predicate on the records of a bucket the listing does not decide exactly as their
+   * scores would enter the best {@code limit} (issue #15355), so every match it returns passes it; any other search answers such
+   * a bucket without the limit, all of its matches the listing keeps, for the caller to test on the records it loads.
+   *
+   * @param restrictedFields the properties an unqualified clause is searched in, or null for every indexed property
+   * @param ridFilter        the filter the matches' RIDs must pass, or null to keep every match
+   */
+  public static Map<RID, Float> search(final TypeIndex typeIndex, final String queryText, final int limit,
+      final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter) {
+    return search(typeIndex, queryText, limit, guard, restrictedFields, ridFilter, null);
+  }
+
+  /**
+   * {@link #search(TypeIndex, String, int, WorkGuard, List, RIDFilter)} taking the postings of a disjunction of terms from
+   * {@code reuse} when an earlier search of the same statement read them, and leaving them there when it reads them.
+   */
+  public static Map<RID, Float> search(final TypeIndex typeIndex, final String queryText, final int limit,
+      final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter, final FullTextPostingsReuse reuse) {
     final int effectiveLimit = limit < 1 ? -1 : limit;
     final List<LSMTreeFullTextIndex> bucketIndexes = getBucketIndexes(typeIndex);
-    if (bucketIndexes.isEmpty())
+    if (bucketIndexes.isEmpty() || (ridFilter != null && ridFilter.acceptsNothing()))
       return Map.of();
 
+    // A disjunction of terms is answered from the postings alone, read once, with one top-k threshold shared by the buckets
+    // (issue #12458); every other query shape matches first and scores after
+    final Map<RID, Float> disjunction = FullTextTopKSearch.search(bucketIndexes, queryText, effectiveLimit, guard, restrictedFields,
+        ridFilter, reuse);
+    if (disjunction != null)
+      return disjunction;
+
+    return searchMatchingFirst(bucketIndexes, queryText, effectiveLimit, guard, restrictedFields, ridFilter);
+  }
+
+  /**
+   * The general path of {@link #search(TypeIndex, String, int, WorkGuard, List, RIDFilter)}, for any query shape: every bucket is
+   * matched, then its matches scored. Package-private so a test can hold {@link FullTextTopKSearch} to it.
+   */
+  static Map<RID, Float> searchMatchingFirst(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText,
+      final int effectiveLimit, final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter) {
+    // A fuzzy clause expands to the best terms of the whole type, not to the best ones of each bucket (issue #12462)
+    return searchMatchingFirst(bucketIndexes, queryText, effectiveLimit, guard, restrictedFields, ridFilter,
+        FullTextQueryExecutor.selectFuzzyExpansions(bucketIndexes, queryText, guard, restrictedFields));
+  }
+
+  /**
+   * {@link #searchMatchingFirst(List, String, int, WorkGuard, List, RIDFilter)} with the terms each fuzzy clause expands to already
+   * chosen, over these buckets or over those of every type of a logical index (issue #12478).
+   */
+  private static Map<RID, Float> searchMatchingFirst(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText,
+      final int effectiveLimit, final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter,
+      final FullTextQueryExecutor.FuzzySelection fuzzyExpansions) {
     if (bucketIndexes.size() > 1 && bucketIndexes.getFirst().isBM25())
-      return searchBM25(bucketIndexes, queryText, effectiveLimit);
+      return searchBM25(bucketIndexes, queryText, effectiveLimit, guard, restrictedFields, ridFilter, fuzzyExpansions);
 
     final Map<RID, Float> allResults = new HashMap<>();
 
     for (final LSMTreeFullTextIndex ftIndex : bucketIndexes) {
-      try (final IndexCursor cursor = new FullTextQueryExecutor(ftIndex).search(queryText, effectiveLimit)) {
-        mergeCursor(allResults, cursor);
+      // A bucket's own BM25 statistics come from its postings, not from its matches: skipping a whole bucket the filter
+      // rejects changes no other bucket's scores
+      if (ridFilter != null && !ridFilter.acceptsBucket(ftIndex.getAssociatedBucketId()))
+        continue;
+      try (final IndexCursor cursor = new FullTextQueryExecutor(ftIndex, guard, restrictedFields, ridFilter)
+          .withFuzzyExpansions(fuzzyExpansions).search(queryText, effectiveLimit)) {
+        mergeCursor(allResults, cursor, guard);
       }
     }
 
@@ -141,17 +324,20 @@ public class FullTextSearch {
   }
 
   private static Map<RID, Float> searchBM25(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText,
-      final int limit) {
+      final int limit, final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter,
+      final FullTextQueryExecutor.FuzzySelection fuzzyExpansions) {
     // Pass one: match each bucket and count every scoring token's document frequency during the same posting walk, so global
     // statistics cost no extra scan. Matching stays bucket-local, preserving Lucene boolean/phrase/wildcard semantics; only the
     // corpus statistics are pooled. Both passes are needed because no bucket can be scored until every bucket has reported its
-    // share of each token's document frequency.
+    // share of each token's document frequency. A bucket the RID filter rejects is matched too: its share of the statistics is
+    // what keeps the scores of the others the scores of the unfiltered search.
     final List<FullTextQueryExecutor.BM25QueryMatch> matches = new ArrayList<>(bucketIndexes.size());
     final LinkedHashMap<String, Float> scoringTokens = new LinkedHashMap<>();
     final Map<String, Long> documentFrequencies = new HashMap<>();
 
     for (final LSMTreeFullTextIndex ftIndex : bucketIndexes) {
-      final FullTextQueryExecutor.BM25QueryMatch match = new FullTextQueryExecutor(ftIndex).collectBM25Matches(queryText);
+      final FullTextQueryExecutor.BM25QueryMatch match = new FullTextQueryExecutor(ftIndex, guard, restrictedFields, null)
+          .withFuzzyExpansions(fuzzyExpansions).collectBM25Matches(queryText);
       matches.add(match);
       for (final Map.Entry<String, Float> token : match.scoringTokens().entrySet())
         scoringTokens.merge(token.getKey(), token.getValue(), Math::max);
@@ -166,11 +352,39 @@ public class FullTextSearch {
     // Pass two: every bucket scores against the same corpus statistics, which is what makes the scores globally comparable.
     final BM25ScoringContext scoringContext = createScoringContext(bucketIndexes, documentFrequencies);
     final Map<RID, Float> allResults = new HashMap<>();
-    for (int i = 0; i < bucketIndexes.size(); i++)
-      mergeCursor(allResults, bucketIndexes.get(i)
-          .scoreBM25WithContext(matches.get(i).candidates(), scoringTokens, NO_KEYS, limit, scoringContext));
+    for (int i = 0; i < bucketIndexes.size(); i++) {
+      final LSMTreeFullTextIndex ftIndex = bucketIndexes.get(i);
+      Set<RID> candidates = matches.get(i).candidates();
+      int bucketLimit = limit;
+      if (ridFilter != null) {
+        final int bucketId = ftIndex.getAssociatedBucketId();
+        if (!ridFilter.acceptsBucket(bucketId))
+          continue;
+        // A predicate on the records is decided through an index listing no longer than the matches (issue #11069)
+        ridFilter.listBucket(bucketId, candidates.size());
+        candidates = acceptedBy(ridFilter, candidates, guard);
+        if (candidates.isEmpty())
+          continue;
+        if (!ridFilter.decidesBucket(bucketId))
+          // the predicate is left to the records once loaded: the best matches of this bucket could all fail it
+          bucketLimit = -1;
+      }
+      mergeCursor(allResults, ftIndex.scoreBM25WithContext(candidates, scoringTokens, NO_KEYS, bucketLimit, scoringContext, guard),
+          guard);
+    }
 
     return allResults;
+  }
+
+  private static Set<RID> acceptedBy(final RIDFilter ridFilter, final Set<RID> candidates, final WorkGuard guard) {
+    final Set<RID> accepted = new HashSet<>();
+    int ticks = 0;
+    for (final RID rid : candidates) {
+      guard.checkPeriodically(++ticks);
+      if (ridFilter.accepts(rid))
+        accepted.add(rid);
+    }
+    return accepted;
   }
 
   /**
@@ -179,7 +393,7 @@ public class FullTextSearch {
    * limit. Matching already happened, so the result set is unaffected - dropped terms simply stop contributing score. Their
    * document frequencies are dropped too, keeping the context free of statistics it will never consult.
    */
-  private static void capScoringTokens(final LinkedHashMap<String, Float> scoringTokens,
+  static void capScoringTokens(final LinkedHashMap<String, Float> scoringTokens,
       final Map<String, Long> documentFrequencies, final int maxTerms) {
     if (scoringTokens.size() <= maxTerms)
       return;
@@ -195,6 +409,25 @@ public class FullTextSearch {
   }
 
   /**
+   * More Like This over a type's full-text index: the terms of the source documents are selected once, against the document
+   * frequencies and document count of every bucket the user may read, and matched in each of them (issue #14748). The score of a
+   * record is the number of selected terms it holds.
+   */
+  public static IndexCursor searchMoreLikeThis(final TypeIndex typeIndex, final Set<RID> sourceRids, final MoreLikeThisConfig config,
+      final WorkGuard guard) {
+    return searchMoreLikeThis(typeIndex, sourceRids, config, guard, null);
+  }
+
+  /**
+   * {@link #searchMoreLikeThis(TypeIndex, Set, MoreLikeThisConfig, WorkGuard)} telling {@code check}, if any, the terms selected, so
+   * that a record read after the search can be held to them (issue #16121).
+   */
+  public static IndexCursor searchMoreLikeThis(final TypeIndex typeIndex, final Set<RID> sourceRids, final MoreLikeThisConfig config,
+      final WorkGuard guard, final MoreLikeThisRecordCheck check) {
+    return LSMTreeFullTextIndex.searchMoreLikeThis(getBucketIndexes(typeIndex), sourceRids, config, guard, check);
+  }
+
+  /**
    * Executes the literal-token lookup used by {@link TypeIndex#get(Object[])} while keeping BM25 scores comparable across bucket
    * indexes. Lucene boolean/wildcard syntax is intentionally not interpreted on this path.
    * <p>
@@ -203,6 +436,16 @@ public class FullTextSearch {
    * stay type-wide within each of those lookups, which is what keeps the scores comparable (issue #6414).
    */
   public static IndexCursor searchSimple(final TypeIndex typeIndex, final Object[] keys, final int limit) {
+    // A caller with no command context: the guard stops a terminated statement (issue #9894)
+    return searchSimple(typeIndex, keys, limit, WorkGuard.forCommandDeadline(null));
+  }
+
+  /**
+   * {@link #searchSimple(TypeIndex, Object[], int)} stopping through {@code guard} - checked while the postings are walked, the
+   * matches of the properties intersected and the answer ranked - when the statement it runs for is terminated or past its
+   * deadline. The lookup is complete before its first entry is returned, so no check between rows reaches it.
+   */
+  public static IndexCursor searchSimple(final TypeIndex typeIndex, final Object[] keys, final int limit, final WorkGuard guard) {
     final List<LSMTreeFullTextIndex> bucketIndexes = getBucketIndexes(typeIndex);
     if (bucketIndexes.isEmpty())
       return new TempIndexCursor(List.of());
@@ -221,27 +464,28 @@ public class FullTextSearch {
       // back to the lookup below) so the per-property text analysis in getSimpleQueryTokenBoosts runs once, not twice.
       final LinkedHashMap<String, Float> unionScoringTokens = new LinkedHashMap<>();
       final Map<Object[], Map<String, Float>> tokensByProperty = new IdentityHashMap<>();
+      final LSMTreeFullTextIndex.LookupBudget budget = new LSMTreeFullTextIndex.LookupBudget();
       for (final Object[] propertyKey : perProperty) {
-        final Map<String, Float> propertyTokens = bucketIndexes.getFirst().getSimpleQueryTokenBoosts(propertyKey);
+        final Map<String, Float> propertyTokens = bucketIndexes.getFirst().getSimpleQueryTokenBoosts(propertyKey, budget);
         tokensByProperty.put(propertyKey, propertyTokens);
         for (final Map.Entry<String, Float> token : propertyTokens.entrySet())
           unionScoringTokens.merge(token.getKey(), token.getValue(), Math::max);
       }
 
       final BM25ScoringContext scoringContext = createScoringContext(bucketIndexes,
-          scanDocumentFrequencies(bucketIndexes, unionScoringTokens));
+          scanDocumentFrequencies(bucketIndexes, unionScoringTokens, guard));
 
       return LSMTreeFullTextIndex.rankedCursor(
           LSMTreeFullTextIndex.intersectPerProperty(perProperty, propertyKey -> scoreAcrossBuckets(bucketIndexes,
-              tokensByProperty.get(propertyKey), propertyKey, -1, scoringContext)),
-          keys, effectiveLimit);
+              tokensByProperty.get(propertyKey), propertyKey, -1, scoringContext, guard), guard),
+          keys, effectiveLimit, guard);
     }
 
     final Map<String, Float> scoringTokens = bucketIndexes.getFirst().getSimpleQueryTokenBoosts(keys);
     final BM25ScoringContext scoringContext = createScoringContext(bucketIndexes,
-        scanDocumentFrequencies(bucketIndexes, scoringTokens));
+        scanDocumentFrequencies(bucketIndexes, scoringTokens, guard));
 
-    return scoreAcrossBuckets(bucketIndexes, scoringTokens, keys, effectiveLimit, scoringContext);
+    return scoreAcrossBuckets(bucketIndexes, scoringTokens, keys, effectiveLimit, scoringContext, guard);
   }
 
   /**
@@ -250,12 +494,13 @@ public class FullTextSearch {
    * conjunction runs through {@link LSMTreeFullTextIndex#intersectPerProperty}.
    */
   private static IndexCursor scoreAcrossBuckets(final List<LSMTreeFullTextIndex> bucketIndexes,
-      final Map<String, Float> scoringTokens, final Object[] keys, final int limit, final BM25ScoringContext scoringContext) {
+      final Map<String, Float> scoringTokens, final Object[] keys, final int limit, final BM25ScoringContext scoringContext,
+      final WorkGuard guard) {
     final Map<RID, Float> allResults = new HashMap<>();
     for (final LSMTreeFullTextIndex ftIndex : bucketIndexes)
-      mergeCursor(allResults, ftIndex.scoreBM25WithContext(null, scoringTokens, keys, limit, scoringContext));
+      mergeCursor(allResults, ftIndex.scoreBM25WithContext(null, scoringTokens, keys, limit, scoringContext, guard), guard);
 
-    return LSMTreeFullTextIndex.rankedCursor(allResults, keys, limit);
+    return LSMTreeFullTextIndex.rankedCursor(allResults, keys, limit, guard);
   }
 
   /**
@@ -263,26 +508,47 @@ public class FullTextSearch {
    * but at most 64 terms are scanned for the detailed breakdown.
    */
   public static JSONObject explainScoring(final TypeIndex typeIndex, final String queryText) {
+    return explainScoring(typeIndex, queryText, null);
+  }
+
+  /**
+   * {@link #explainScoring(TypeIndex, String)} for a query whose unqualified clauses are restricted to some of the indexed
+   * properties (see {@link #search(TypeIndex, String, int, WorkGuard, List, RIDFilter)}).
+   */
+  public static JSONObject explainScoring(final TypeIndex typeIndex, final String queryText, final List<String> restrictedFields) {
+    return explainScoring(typeIndex, queryText, restrictedFields, WorkGuard.forCommandDeadline(null));
+  }
+
+  /**
+   * {@link #explainScoring(TypeIndex, String, List)} stopping through {@code guard} while the terms are expanded and their
+   * postings counted, when the statement it runs for is terminated or past its deadline.
+   */
+  public static JSONObject explainScoring(final TypeIndex typeIndex, final String queryText, final List<String> restrictedFields,
+      final WorkGuard guard) {
     final List<LSMTreeFullTextIndex> bucketIndexes = getBucketIndexes(typeIndex);
     if (bucketIndexes.isEmpty() || !bucketIndexes.getFirst().isBM25())
       return null;
 
-    final Map<String, Float> allTokens = collectScoringTokens(bucketIndexes, queryText,
-        FullTextQueryExecutor.MAX_EXPANDED_SCORING_TERMS);
+    final Map<String, Float> allTokens = collectScoringTokens(bucketIndexes, queryText, restrictedFields,
+        FullTextQueryExecutor.MAX_EXPANDED_SCORING_TERMS, guard);
     final Map<String, Float> shownTokens = firstTokens(allTokens, MAX_EXPLAIN_TERMS);
     final BM25ScoringContext context = createScoringContext(bucketIndexes,
-        scanDocumentFrequencies(bucketIndexes, shownTokens));
+        scanDocumentFrequencies(bucketIndexes, shownTokens, guard));
     final FullTextIndexMetadata metadata = bucketIndexes.getFirst().getFullTextMetadata();
 
+    final boolean wholeCorpus = bucketIndexes.getFirst().isCorpusReadable();
     final JSONObject explain = new JSONObject()
         .put("similarity", FullTextIndexMetadata.SIMILARITY_BM25)
         .put("k1", metadata.getBm25K1())
-        .put("b", metadata.getBm25B())
-        .put("totalDocs", context.totalDocs())
-        .put("avgDocLength", context.avgDocLength())
-        .put("bucketCount", bucketIndexes.size())
-        .put("corpusScope", "type")
-        .put("note", "statistics are type-wide; BM25 scores are comparable across all bucket indexes");
+        .put("b", context.b())
+        .put("totalDocs", context.totalDocs());
+    if (wholeCorpus)
+      explain.put("avgDocLength", context.avgDocLength());
+    explain.put("bucketCount", bucketIndexes.size())
+        .put("corpusScope", wholeCorpus ? "type" : "readable")
+        .put("note", wholeCorpus ? "statistics are type-wide; BM25 scores are comparable across all bucket indexes" :
+            "statistics cover the buckets this user may read, with no document length normalization; "
+                + "BM25 scores are comparable across them");
 
     if (allTokens.size() > shownTokens.size()) {
       explain.put("termsTruncated", true);
@@ -303,20 +569,29 @@ public class FullTextSearch {
     return explain;
   }
 
-  private static List<LSMTreeFullTextIndex> getBucketIndexes(final TypeIndex typeIndex) {
+  /**
+   * The bucket indexes a search walks: those of the buckets the user bound to this thread may read. Every entry point goes through
+   * here, so what a user may not read is neither matched nor counted, and a wildcard is not expanded over the terms only such a
+   * bucket holds.
+   */
+  static List<LSMTreeFullTextIndex> getBucketIndexes(final TypeIndex typeIndex) {
+    // No scan answers a search, whose terms and scores are the index's (issue #14689)
+    typeIndex.requireVisibleToTransaction();
     final List<LSMTreeFullTextIndex> indexes = new ArrayList<>();
     for (final Index bucketIndex : typeIndex.getIndexesOnBuckets())
-      if (bucketIndex instanceof final LSMTreeFullTextIndex ftIndex)
+      if (bucketIndex instanceof final LSMTreeFullTextIndex ftIndex && ftIndex.isBucketReadable())
         indexes.add(ftIndex);
     return indexes;
   }
 
   private static Map<String, Float> collectScoringTokens(final List<LSMTreeFullTextIndex> bucketIndexes,
-      final String queryText, final int maxTerms) {
+      final String queryText, final List<String> restrictedFields, final int maxTerms, final WorkGuard guard) {
     final TreeMap<String, Float> tokens = new TreeMap<>();
+    final FullTextQueryExecutor.FuzzySelection fuzzyExpansions = FullTextQueryExecutor.selectFuzzyExpansions(bucketIndexes, queryText,
+        guard, restrictedFields);
     for (final LSMTreeFullTextIndex ftIndex : bucketIndexes)
-      for (final Map.Entry<String, Float> token :
-          new FullTextQueryExecutor(ftIndex).collectScoringTokens(queryText).entrySet())
+      for (final Map.Entry<String, Float> token : new FullTextQueryExecutor(ftIndex, guard, restrictedFields, null)
+          .withFuzzyExpansions(fuzzyExpansions).collectScoringTokens(queryText).entrySet())
         tokens.merge(token.getKey(), token.getValue(), Math::max);
 
     while (tokens.size() > maxTerms)
@@ -337,32 +612,48 @@ public class FullTextSearch {
     return first;
   }
 
-  private static BM25ScoringContext createScoringContext(final List<LSMTreeFullTextIndex> bucketIndexes,
+  static BM25ScoringContext createScoringContext(final List<LSMTreeFullTextIndex> bucketIndexes,
       final Map<String, Long> documentFrequencies) {
     final LSMTreeFullTextIndex first = bucketIndexes.getFirst();
     first.ensureTypeWideBM25Counters();
 
     // Both counters are clamped to the neutral values BM25 uses when no statistics are available. A type whose indexed
     // properties analyze to no tokens counts every document but sums a zero length, leaving a zero average that would
-    // otherwise be rejected by BM25ScoringContext; length normalization is meaningless for such a corpus anyway.
-    return new BM25ScoringContext(Math.max(1L, first.getTypeWideDocumentCount()),
-        Math.max(1.0, first.getTypeWideAverageDocumentLength()), documentFrequencies);
+    // otherwise be rejected by BM25ScoringContext; length normalization is meaningless for such a corpus anyway. The average
+    // goes through the scorer's own rule and not a floor of 1.0: a corpus averaging less than one token per document (most of
+    // them empty) normalizes by its real average here exactly as on the bucket-level path (issue #10735).
+    // A user who may not read the whole corpus counts the documents of the buckets it walks, as the frequencies it is handed do. No
+    // counter keeps the lengths of one bucket, so there is no average of those buckets: the documents are not normalized by length
+    final boolean wholeCorpus = first.isCorpusReadable();
+    return new BM25ScoringContext(Math.max(1L, wholeCorpus ? first.getTypeWideDocumentCount() : documentsOf(bucketIndexes)),
+        wholeCorpus ? BM25Scorer.lengthNormalizer(first.getTypeWideAverageDocumentLength()) : 1.0,
+        first.resolveLengthNormalization(wholeCorpus), documentFrequencies);
+  }
+
+  static long documentsOf(final List<LSMTreeFullTextIndex> bucketIndexes) {
+    long documents = 0L;
+    for (final LSMTreeFullTextIndex ftIndex : bucketIndexes)
+      documents += ftIndex.getBucketDocumentCount();
+    return documents;
   }
 
   /**
    * Counts type-wide document frequencies with a dedicated posting scan, one scan per token per bucket. Used by the entry
    * points that have no matching pass to fold the counting into: the literal {@link #searchSimple} lookup, whose scoring pass
-   * visits only the tokens it was handed, and {@link #explainScoring}.
+   * visits only the tokens it was handed, {@link #explainScoring}, and the scoring of single records ({@link FullTextRecordScorer}).
    */
-  private static Map<String, Long> scanDocumentFrequencies(final List<LSMTreeFullTextIndex> bucketIndexes,
-      final Map<String, Float> scoringTokens) {
+  static Map<String, Long> scanDocumentFrequencies(final List<LSMTreeFullTextIndex> bucketIndexes,
+      final Map<String, Float> scoringTokens, final WorkGuard guard) {
     documentFrequencyScanInvocations.incrementAndGet();
+    guard.check();
     final Map<String, Long> documentFrequencies = new HashMap<>();
+    int ticks = 0;
     for (final String token : scoringTokens.keySet()) {
       long df = 0L;
       for (final LSMTreeFullTextIndex ftIndex : bucketIndexes) {
         try (final IndexCursor postings = ftIndex.getPostings(token)) {
           while (postings.hasNext()) {
+            guard.checkPeriodically(++ticks);
             // a deletion marker carries a negative bucket id: it is not a live document
             if (postings.next().getIdentity().getBucketId() >= 0)
               ++df;
@@ -374,8 +665,10 @@ public class FullTextSearch {
     return documentFrequencies;
   }
 
-  private static void mergeCursor(final Map<RID, Float> target, final IndexCursor cursor) {
+  private static void mergeCursor(final Map<RID, Float> target, final IndexCursor cursor, final WorkGuard guard) {
+    int ticks = 0;
     while (cursor.hasNext()) {
+      guard.checkPeriodically(++ticks);
       final Identifiable match = cursor.next();
       target.put(canonicalRID(match.getIdentity()), cursor.getFloatScore());
     }
@@ -400,16 +693,77 @@ public class FullTextSearch {
   }
 
   /**
-   * Returns the sorted names of every full-text index in the database.
+   * Returns the sorted names of the full-text indexes of the database the caller may see: those of the types the user bound to the
+   * database's context may read. No bound user (embedded usage or an internal caller) sees every index. A Cypher TEXT index is not
+   * listed: it is no full-text index to search (see {@link #requireNotTextIndex}), so a search that picks "the full-text index of the
+   * type" never picks it, and a refusal never offers it as an alternative (issue #15231).
    */
   public static List<String> listFullTextIndexes(final Database database) {
     final List<String> names = new ArrayList<>();
+    final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
 
     for (final Index index : database.getSchema().getIndexes())
-      if (index instanceof final TypeIndex typeIndex && typeIndex.getType() == Schema.INDEX_TYPE.FULL_TEXT)
+      if (index instanceof final TypeIndex typeIndex && typeIndex.getType() == Schema.INDEX_TYPE.FULL_TEXT
+          && !TextTrigramAnalyzer.isTextIndex(typeIndex) && SecurityHelper.canAccessIndex(database, user, typeIndex))
         names.add(typeIndex.getName());
 
     Collections.sort(names);
     return names;
+  }
+
+  /**
+   * Like {@link #resolveFullTextIndex(Database, String)}, for a caller that answers the name to whoever supplied it: an index of a
+   * type the user bound to the database's context may not read is answered as one that does not exist, whatever its kind.
+   *
+   * @throws SchemaException          if no index the caller may see carries that name
+   * @throws InvalidArgumentException if the index exists but is not a full-text type index
+   */
+  public static TypeIndex resolveReadableFullTextIndex(final Database database, final String indexName) {
+    final TypeIndex typeIndex;
+    try {
+      typeIndex = resolveFullTextIndex(database, indexName);
+    } catch (final CommandExecutionException e) {
+      throwIfNotVisible(database, indexName);
+      throw e;
+    }
+    if (!SecurityHelper.isReadable(database, typeIndex))
+      throw indexNotFound(indexName);
+    return typeIndex;
+  }
+
+  /**
+   * Like {@link #resolveFullTextIndexes(Database, String)}, with the rule of {@link #resolveReadableFullTextIndex}: a name that
+   * designates only indexes of types the caller may not read, one index or an index over several types, is answered as missing.
+   * An index over several types of which the caller may read at least one keeps all of its per-type indexes.
+   *
+   * @throws SchemaException           if no index the caller may see carries that name
+   * @throws InvalidArgumentException  if the index exists but is not a full-text type index
+   * @throws CommandExecutionException if the name is a logical index none of whose per-type indexes is left
+   */
+  public static List<TypeIndex> resolveReadableFullTextIndexes(final Database database, final String indexName) {
+    final List<TypeIndex> typeIndexes;
+    try {
+      typeIndexes = resolveFullTextIndexes(database, indexName);
+    } catch (final CommandExecutionException e) {
+      throwIfNotVisible(database, indexName);
+      throw e;
+    }
+    if (!SecurityHelper.isAnyReadable(database, typeIndexes))
+      throw indexNotFound(indexName);
+    return typeIndexes;
+  }
+
+  /** Raises the refusal of a missing index when {@code indexName} designates only indexes of types the caller may not read. */
+  private static void throwIfNotVisible(final Database database, final String indexName) {
+    final Schema schema = database.getSchema();
+    final List<? extends Index> designated = schema.existsIndex(indexName) ?
+        List.of(schema.getIndexByName(indexName)) :
+        MultiTypeIndexes.resolve(schema, indexName);
+    if (designated != null && !SecurityHelper.isAnyReadable(database, designated))
+      throw indexNotFound(indexName);
+  }
+
+  private static SchemaException indexNotFound(final String indexName) {
+    return new SchemaException("Index with name '" + indexName + "' was not found");
   }
 }

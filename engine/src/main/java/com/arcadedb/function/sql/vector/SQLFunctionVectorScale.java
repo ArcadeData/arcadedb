@@ -38,16 +38,25 @@ public class SQLFunctionVectorScale extends SQLFunctionVectorAbstract {
     super(NAME);
   }
 
+  @Override
+  public int getMinArgs() {
+    return 2;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 2;
+  }
+
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
       final CommandContext context) {
-    if (params == null || params.length != 2)
-      throw new CommandSQLParsingException(getSyntax());
+    checkArity(params);
 
     final Object vector = params[0];
     final Object scalarObj = params[1];
 
     if (vector == null || scalarObj == null)
-      throw new CommandSQLParsingException("Vector and scalar cannot be null");
+      return null;
 
     final float[] v = toFloatArray(vector);
 

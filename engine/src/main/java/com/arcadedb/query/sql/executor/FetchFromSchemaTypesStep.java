@@ -58,17 +58,14 @@ public class FetchFromSchemaTypesStep extends AbstractFetchFromSchemaListStep {
 
     final SecurityDatabaseUser currentUser = currentUser(context);
 
-    final List<String> orderedTypes = schema.getTypes().stream().map(x -> x.getName()).sorted(String::compareToIgnoreCase)
-        .collect(Collectors.toList());
+    // Issue #4238: hide types the current user cannot read at all instead of throwing.
+    // RemoteSchema.reload() lists every type on its first command and aborted the whole
+    // listing the first time it hit a restricted type, locking the remote driver out
+    // even from types the user was allowed to read.
+    final List<String> orderedTypes = SecurityHelper.readableTypes(context.getDatabase()).stream().map(x -> x.getName())
+        .sorted(String::compareToIgnoreCase).collect(Collectors.toList());
     for (final String typeName : orderedTypes) {
       final DocumentType type = schema.getType(typeName);
-
-      // Issue #4238: hide types the current user cannot read at all instead of throwing.
-      // RemoteSchema.reload() lists every type on its first command and aborted the whole
-      // listing the first time it hit a restricted type, locking the remote driver out
-      // even from types the user was allowed to read.
-      if (!SecurityHelper.canAccessType(currentUser, type, SecurityDatabaseUser.ACCESS.READ_RECORD))
-        continue;
 
       final ResultInternal r = new ResultInternal(context.getDatabase());
       result.add(r);
@@ -140,8 +137,10 @@ public class FetchFromSchemaTypesStep extends AbstractFetchFromSchemaListStep {
             propRes.setProperty("name", property.getName());
             propRes.setProperty("type", property.getType());
 
-            if (property.getOfType() != null)
-              propRes.setProperty("ofType", property.getOfType());
+            // The declared type is a reference to another type: shown only when the user may read that one, like its parents
+            final String ofType = SecurityHelper.readableOfType(context.getDatabase(), currentUser, property);
+            if (ofType != null)
+              propRes.setProperty("ofType", ofType);
             if (property.isMandatory())
               propRes.setProperty("mandatory", property.isMandatory());
             if (property.isReadonly())
@@ -243,6 +242,11 @@ public class FetchFromSchemaTypesStep extends AbstractFetchFromSchemaListStep {
     // through RemoteSchema could not tell NANOSECOND from the default, so a builder round trip lost it silently.
     if (tsType.getPrecision() != null)
       r.setProperty("precision", tsType.getPrecision());
+    // Only on a type declared with another precision before issue #9800, whose retention and downsampling are
+    // suspended until ALTER TIMESERIES TYPE ... PRECISION MILLISECOND: the one place an operator can find it besides
+    // the warning the maintenance scheduler logs once
+    if (!tsType.isPrecisionHonoured())
+      r.setProperty("maintenanceSuspended", true);
     r.setProperty("shardCount", tsType.getShardCount());
     r.setProperty("retentionMs", tsType.getRetentionMs());
     r.setProperty("compactionBucketIntervalMs", tsType.getCompactionBucketIntervalMs());
@@ -269,6 +273,8 @@ public class FetchFromSchemaTypesStep extends AbstractFetchFromSchemaListStep {
         final ResultInternal tierR = new ResultInternal();
         tierR.setProperty("afterMs", tier.afterMs());
         tierR.setProperty("granularityMs", tier.granularityMs());
+        if (tier.offsetMs() != 0)
+          tierR.setProperty("offsetMs", tier.offsetMs());
         tierResults.add(tierR);
       }
       r.setProperty("downsamplingTiers", tierResults);
@@ -288,9 +294,13 @@ public class FetchFromSchemaTypesStep extends AbstractFetchFromSchemaListStep {
         shardR.setProperty("shard", s);
 
         try {
-          final long sealedSamples = shard.getSealedStore().getTotalSampleCount();
-          final long mutableSamples = shard.getMutableBucket().getSampleCount();
-          final int sealedBlocks = shard.getSealedStore().getBlockCount();
+          // Every figure of the shard is taken in one compaction read-lock window, so the sealed and mutable halves
+          // describe the same instant: read one after the other, a compaction caught between publishing its sealed
+          // blocks and clearing the mutable bucket reported the rows it moves in both (issue #9716)
+          final TimeSeriesShard.SampleStats stats = shard.sampleStats();
+          final long sealedSamples = stats.sealedSamples();
+          final long mutableSamples = stats.mutableSamples();
+          final int sealedBlocks = stats.sealedBlocks();
 
           shardR.setProperty("sealedBlocks", sealedBlocks);
           shardR.setProperty("sealedSamples", sealedSamples);
@@ -300,8 +310,8 @@ public class FetchFromSchemaTypesStep extends AbstractFetchFromSchemaListStep {
           totalSamples += sealedSamples + mutableSamples;
 
           if (sealedBlocks > 0) {
-            final long min = shard.getSealedStore().getGlobalMinTimestamp();
-            final long max = shard.getSealedStore().getGlobalMaxTimestamp();
+            final long min = stats.sealedMin();
+            final long max = stats.sealedMax();
             shardR.setProperty("minTimestamp", min);
             shardR.setProperty("maxTimestamp", max);
             if (min < globalMin)
@@ -311,8 +321,8 @@ public class FetchFromSchemaTypesStep extends AbstractFetchFromSchemaListStep {
           }
 
           if (mutableSamples > 0) {
-            final long mMin = shard.getMutableBucket().getMinTimestamp();
-            final long mMax = shard.getMutableBucket().getMaxTimestamp();
+            final long mMin = stats.mutableMin();
+            final long mMax = stats.mutableMax();
             shardR.setProperty("mutableMinTimestamp", mMin);
             shardR.setProperty("mutableMaxTimestamp", mMax);
             if (mMin < globalMin)

@@ -24,14 +24,14 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
-import com.arcadedb.function.FunctionRegistry;
-import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.AggregationContext;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.IndexedFunctionPushdown;
+import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
-import com.arcadedb.utility.NumberUtils;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -58,6 +58,9 @@ public class BaseExpression extends MathExpression {
    * @see #rendersParentheses()
    */
   public boolean        parenthesized = false;
+  // A STRING LITERAL WAS CUT OUT OF ITS QUOTES AND UN-ESCAPED ON EVERY EVALUATION: ONCE PER ROW IN A WHERE (ISSUE #9496).
+  // ONE RECORD OF FINAL FIELDS, SO A THREAD THAT SEES THE REFERENCE SEES BOTH OF THEM
+  private transient DecodedLiteral decodedLiteral;
 
   public BaseExpression() {
   }
@@ -206,37 +209,50 @@ public class BaseExpression extends MathExpression {
   }
 
   public Object execute(final Identifiable currentRecord, final CommandContext context) {
+    return execute(currentRecord, context, false);
+  }
+
+  /**
+   * @param answerIsRead whether the caller reads the records this answers ({@code @in:{name}}, {@code outE().in:{name}}), so an edge
+   *                     endpoint is answered as its vertex: see {@link Modifier#readsVertex(boolean)}
+   */
+  Object execute(final Identifiable currentRecord, final CommandContext context, final boolean answerIsRead) {
     Object result = null;
     if (isNull)
       result = null;
     else if (number != null)
       result = number.getValue();
     else if (identifier != null) {
-      // Dotted SQL function call written without back-ticks, e.g. `vector.fuse(...)`. The grammar
-      // parses it as identifier + .method(...) but the user intended a namespaced function. Issue
-      // #4233.
-      final FunctionCall namespaced = asNamespacedFunctionCall(context);
-      if (namespaced != null) {
-        Object fnResult = namespaced.execute(currentRecord, context);
-        if (modifier != null && modifier.next != null)
-          fnResult = modifier.next.execute(currentRecord, fnResult, context);
-        return fnResult;
-      }
-      result = identifier.execute(currentRecord != null ? currentRecord.getRecord() : null, context);
+      // POSTGRES $N PARAMETER: SAME TEST AS THE Result OVERLOAD
+      final Map<String, Object> params = context != null ? context.getInputParameters() : null;
+      final String positionalKey = postgresPositionalParameterKey(identifier, params);
+      result = positionalKey != null ?
+          params.get(positionalKey) :
+          identifier.execute(currentRecord != null ? currentRecord.getRecord() : null, context);
     } else if (expression != null)
       result = expression.execute(currentRecord != null ? currentRecord.getRecord() : null, context);
     else if (string != null && string.length() > 1)
-      result = decode(string.substring(1, string.length() - 1));
+      result = decodedString();
     else if (inputParam != null)
       result = inputParam.getValue(context.getInputParameters());
 
     if (modifier != null)
-      result = modifier.execute(currentRecord, result, context);
+      result = modifier.execute(currentRecord, identifier, result, context, answerIsRead);
+    else if (answerIsRead && identifier != null)
+      result = identifier.endpointVertex(currentRecord, result);
 
     return result;
   }
 
   public Object execute(final Result currentRecord, final CommandContext context) {
+    return execute(currentRecord, context, false);
+  }
+
+  /**
+   * @param answerIsRead whether the caller reads the records this answers ({@code @in:{name}}, {@code outE().in:{name}}), so an edge
+   *                     endpoint is answered as its vertex: see {@link Modifier#readsVertex(boolean)}
+   */
+  Object execute(final Result currentRecord, final CommandContext context, final boolean answerIsRead) {
     Object result = null;
     if (isNull)
       result = null;
@@ -248,16 +264,6 @@ public class BaseExpression extends MathExpression {
       final Map<String, Object> params = context != null ? context.getInputParameters() : null;
 
       if (identifier != null) {
-        // Dotted SQL function call written without back-ticks, e.g. `vector.fuse(...)`. The grammar
-        // parses it as identifier + .method(...) but the user intended a namespaced function. Issue
-        // #4233.
-        final FunctionCall namespaced = asNamespacedFunctionCall(context);
-        if (namespaced != null) {
-          Object fnResult = namespaced.execute(currentRecord, context);
-          if (modifier != null && modifier.next != null)
-            fnResult = modifier.next.execute(currentRecord, fnResult, context);
-          return fnResult;
-        }
         // CHECK FOR SPECIAL CASE FOR POSTGRES DRIVER THAT TRANSLATES POSITIONAL PARAMETERS (?) WITH $N
         // THIS IS DIFFERENT FROM ORIENTDB CODE BASE
         // @author Luca Garulli
@@ -266,72 +272,33 @@ public class BaseExpression extends MathExpression {
         // POSTGRES PARAMETERS JDBC DRIVER START FROM 1
         result = positionalKey != null ? params.get(positionalKey) : identifier.execute(currentRecord, context);
       } else if (string != null && string.length() > 1) {
-        result = decode(string.substring(1, string.length() - 1));
+        result = decodedString();
       } else if (inputParam != null) {
         result = inputParam.getValue(params);
       }
     }
 
     if (modifier != null)
-      result = modifier.execute(currentRecord, result, context);
+      result = modifier.execute(currentRecord, identifier, result, context, answerIsRead);
+    else if (answerIsRead && identifier != null)
+      result = identifier.endpointVertex(currentRecord, result);
 
     return result;
   }
 
-  /**
-   * Recognises the namespaced-function pattern <code>&lt;identifier&gt;.&lt;methodCall&gt;(...)</code>
-   * when the combined <code>&lt;identifier&gt;.&lt;methodName&gt;</code> is a registered SQL function
-   * (e.g. <code>vector.fuse</code>, <code>vector.neighbors</code>). Returns a {@link FunctionCall} ready
-   * to execute, or {@code null} when the shape or name does not match.
-   * <p>
-   * The synthesised {@code FunctionCall} is cached on the node so the registry lookup happens at
-   * most once per parsed expression. Returning {@code null} leaves the existing identifier +
-   * method-call path untouched.
-   */
-  private FunctionCall asNamespacedFunctionCall(final CommandContext context) {
-    if (cachedNamespacedCall != null)
-      return cachedNamespacedCall == NAMESPACED_CALL_NONE ? null : cachedNamespacedCall;
-
-    cachedNamespacedCall = NAMESPACED_CALL_NONE;
-
-    if (identifier == null || modifier == null || modifier.methodCall == null)
-      return null;
-    if (identifier.levelZero != null || identifier.suffix == null || identifier.suffix.identifier == null
-        || identifier.suffix.recordAttribute != null || identifier.suffix.star)
-      return null;
-
-    final String namespace = identifier.suffix.identifier.getValue();
-    if (namespace == null || namespace.isEmpty() || namespace.charAt(0) == '$')
-      return null;
-
-    final MethodCall mc = modifier.methodCall;
-    if (mc.methodName == null)
-      return null;
-    final String combined = namespace + "." + mc.methodName.getStringValue();
-
-    if (context == null || context.getDatabase() == null)
-      return null;
-
-    final SQLQueryEngine engine = (SQLQueryEngine) context.getDatabase().getQueryEngine("sql");
-    if (engine == null)
-      return null;
-
-    final boolean registered =
-        engine.getFunctionFactory().getFunctionInstance(combined) != null
-        || FunctionRegistry.getStateless(combined) != null;
-    if (!registered)
-      return null;
-
-    final FunctionCall fc = new FunctionCall();
-    final Identifier name = new Identifier(combined);
-    fc.name = name;
-    fc.params = mc.params;
-    cachedNamespacedCall = fc;
-    return fc;
+  /** A string literal without its quotes and un-escaped, and the {@link #string} it was decoded from. */
+  private record DecodedLiteral(String source, String value) {
   }
 
-  private transient FunctionCall cachedNamespacedCall;
-  private static final FunctionCall NAMESPACED_CALL_NONE = new FunctionCall();
+  private String decodedString() {
+    final String source = string;
+    final DecodedLiteral cached = decodedLiteral;
+    if (cached != null && cached.source().equals(source))
+      return cached.value();
+    final String value = decode(source.substring(1, source.length() - 1));
+    decodedLiteral = new DecodedLiteral(source, value);
+    return value;
+  }
 
   @Override
   public boolean isIndexedFunctionCall(final CommandContext context) {
@@ -350,12 +317,12 @@ public class BaseExpression extends MathExpression {
   }
 
   public Iterable<Record> executeIndexedFunction(final FromClause target, final CommandContext context,
-      final BinaryCompareOperator operator, final Object right) {
+      final BinaryCompareOperator operator, final Object right, final IndexedFunctionPushdown pushdown) {
     if (expression != null)
-      return expression.executeIndexedFunction(target, context, operator, right);
+      return expression.executeIndexedFunction(target, context, operator, right, pushdown);
     if (this.identifier == null)
       return null;
-    return identifier.executeIndexedFunction(target, context, operator, right);
+    return identifier.executeIndexedFunction(target, context, operator, right, pushdown);
   }
 
   @Override
@@ -435,6 +402,15 @@ public class BaseExpression extends MathExpression {
   }
 
   /**
+   * @see Expression#isPlainMemberRead()
+   */
+  @Override
+  public boolean isPlainMemberRead() {
+    return identifier != null && modifier == null && identifier.levelZero == null && identifier.suffix != null
+        && identifier.suffix.isMemberAccess();
+  }
+
+  /**
    * @see Expression#isEarlyCalculated(CommandContext) for what "early calculated" does and does not promise.
    */
   @Override
@@ -460,6 +436,28 @@ public class BaseExpression extends MathExpression {
   }
 
   /**
+   * @see Expression#isIndexKeyResolvable(CommandContext) for what an index key is and what it is not.
+   */
+  @Override
+  public boolean isIndexKeyResolvable(final CommandContext context) {
+    // the modifier is part of the expression: `'Mr.'.append(surname)` is a literal only up to the dot, and
+    // evaluating the whole of it without a record silently resolves `surname` to null (issue #6179)
+    if (modifier != null && !modifier.isEarlyCalculated(context))
+      return false;
+
+    if (number != null || inputParam != null || string != null)
+      return true;
+
+    if (expression != null)
+      return expression.isIndexKeyResolvable(context);
+
+    if (isPostgresPositionalParameter(context))
+      return true;
+
+    return identifier != null && identifier.isIndexKeyResolvable(context);
+  }
+
+  /**
    * True when this expression is the {@code $N} that {@link #execute(Result, CommandContext)} reads from the input
    * parameters: the Postgres wire's positional parameter, which the SQL lexer tokenizes as an identifier rather than
    * as an input parameter.
@@ -473,19 +471,18 @@ public class BaseExpression extends MathExpression {
    * {@code identifier} is exactly that shape AND a parameter is actually bound at that position - the single test
    * {@link #execute(Result, CommandContext)} and {@link #isPostgresPositionalParameter(CommandContext)} must agree
    * on, kept as one method so they cannot drift apart again (issue #8288 review).
+   * <p>
+   * It runs before every property read, so the shape is the identifier's, worked out once from the query text (issue #9925):
+   * since literals became generated parameters the map is rarely empty, and parsing the name here cost every row.
    */
   private static String postgresPositionalParameterKey(final BaseIdentifier identifier, final Map<String, Object> params) {
-    if (params == null || params.isEmpty() || identifier == null || identifier.getSuffix() == null
-        || identifier.getSuffix().identifier == null)
+    if (params == null || identifier == null)
       return null;
-    final String v = identifier.getSuffix().identifier.getValue();
-    if (v == null || !v.startsWith("$") || v.length() < 2)
+    final SuffixIdentifier suffix = identifier.getSuffix();
+    if (suffix == null || suffix.identifier == null)
       return null;
-    final Integer pos = NumberUtils.parsePositiveInteger(v.substring(1));
-    if (pos == null)
-      return null;
-    final String key = String.valueOf(pos - 1);
-    return params.containsKey(key) ? key : null;
+    final String key = suffix.identifier.positionalParameterKey();
+    return key != null && params.containsKey(key) ? key : null;
   }
 
   /**
@@ -644,9 +641,36 @@ public class BaseExpression extends MathExpression {
         identifier.applyRemove(result, context);
       } else {
         final Object val = identifier.execute(result, context);
-        modifier.applyRemove(val, result, context);
+        // REMOVE l[0] on a list stored as ARRAY_OF_LONGS / ARRAY_OF_DOUBLES: the array cannot lose items in place, so the list of
+        // its items loses them and, when it lost any, is stored where the array was. It is stored after the removal and not
+        // before: a declared ARRAY_OF_* property turns the list it is given into a new array (issue #12896)
+        if (identifier.getSuffix() != null && modifier.removesItemsOf(val)) {
+          final List<Object> items = new ArrayList<>(MultiValue.getMultiValueAsList(val));
+          final int size = items.size();
+          modifier.applyRemove(items, result, context);
+          if (items.size() != size)
+            identifier.getSuffix().setValue(result, items, context);
+        } else
+          modifier.applyRemove(val, result, context);
       }
     }
+  }
+
+  /**
+   * Stores {@code value} where this expression reads from: the property of the record, or the property or the item reached by
+   * the modifiers that follow it. Answers false, and stores nothing, when the expression does not name a place that can be
+   * written (a function call, a method call, a filter), so a REMOVE of an item out of an array it reads can be written back
+   * (issue #12896).
+   */
+  @Override
+  public boolean writeBack(final ResultInternal result, final Object value, final CommandContext context) {
+    if (identifier == null || identifier.getSuffix() == null)
+      return false;
+    if (modifier == null) {
+      identifier.getSuffix().setValue(result, value, context);
+      return true;
+    }
+    return modifier.writeBack(result, identifier.execute(result, context), value, context);
   }
 
   @Override
@@ -671,6 +695,11 @@ public class BaseExpression extends MathExpression {
   public void extractSubQueries(final SubQueryCollector collector) {
     if (this.identifier != null)
       this.identifier.extractSubQueries(collector);
+    // A PARENTHESIZED EXPRESSION ((SELECT max(x) FROM U)[0].m + 1) OR A MAP LITERAL: ITS
+    // SUB-QUERIES RAN ONCE PER ROW, UNSEEN BY THE PLANNER (ISSUE #12714). CASE BRANCHES AND ARRAY ITEMS ARE NOT REACHED
+    // THROUGH HERE: THEIR NODES DO NOT LIFT, SO A BRANCH NOT TAKEN STILL RUNS NOTHING
+    if (this.expression != null)
+      this.expression.extractSubQueries(collector);
   }
 
   /**
@@ -781,8 +810,9 @@ public class BaseExpression extends MathExpression {
           buffer.append('\t');
         else if (c == 'r')
           buffer.append('\r');
-        else if (c == '%')
-          buffer.append("\\%");
+        else if (c == '%' || c == '?')
+          // KEPT AS WRITTEN: THE BACKSLASH IS THE ESCAPE OF THE LIKE WILDCARDS % AND ?, WHICH THE OPERATOR RESOLVES ITSELF
+          buffer.append('\\').append(c);
         else if (c == 'u' && i + 4 < textSize) {
           // Unicode escape sequence (backslash-u followed by 4 hex digits)
           final String hex = iText.substring(i + 1, i + 5);

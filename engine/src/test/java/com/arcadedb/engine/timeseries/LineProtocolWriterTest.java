@@ -95,6 +95,29 @@ class LineProtocolWriterTest {
   }
 
   @Test
+  void aBackslashSurvivesTheRoundTripWhereverItStands() {
+    for (final String text : new String[] { "C:\\Users\\foo", "ends in one\\", "\\\\server\\\\\\share", "a\\,b\\=c\\ d", "\\\"hi\\\"" }) {
+      final Sample sample = roundTrip(text, Map.of(text, text), Map.of(text, text), 1_000L);
+
+      assertThat(sample.getMeasurement()).isEqualTo(text);
+      assertThat(sample.getTags()).containsExactly(Map.entry(text, text));
+      assertThat(sample.getFields()).containsExactly(Map.entry(text, text));
+    }
+  }
+
+  @Test
+  void charactersOnlyJavaTreatsAsLineEndsSurviveTheRoundTrip() {
+    // Issue #12672: the writer refuses only \n and \r inside a value, so these five are written, and the parser must read
+    // them back as part of the value instead of cutting the line at them.
+    for (final char separator : new char[] { '\u000B', '\u000C', '\u0085', '\u2028', '\u2029' }) {
+      final Sample sample = roundTrip("cpu", Map.of("host", "a" + separator + "b"), Map.of("note", "x" + separator + "y"), 1_000L);
+
+      assertThat(sample.getTags()).as("U+%04X", (int) separator).containsEntry("host", "a" + separator + "b");
+      assertThat(sample.getFields()).as("U+%04X", (int) separator).containsEntry("note", "x" + separator + "y");
+    }
+  }
+
+  @Test
   void aNullTagOrFieldIsOmittedRatherThanWrittenAsText() {
     final Map<String, Object> tags = new LinkedHashMap<>();
     tags.put("present", "yes");
@@ -108,6 +131,24 @@ class LineProtocolWriterTest {
     // The string "null" would be stored as a value, which is exactly the bug an unguarded String.valueOf gives.
     assertThat(sample.getTags()).containsOnlyKeys("present");
     assertThat(sample.getFields()).containsOnlyKeys("value");
+  }
+
+  /**
+   * Issue #8647: the server rejects a tag with an empty value as a malformed line, so the writer refuses it where the
+   * caller can still see which tag it was, instead of emitting {@code host=} for the server to drop.
+   */
+  @Test
+  void anEmptyTagValueIsRefusedRatherThanSentForTheServerToDrop() {
+    assertThatThrownBy(() -> LineProtocolWriter.appendLine(new StringBuilder(), "m", Map.of("host", ""),
+        Map.of("v", 1.0), 1L))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("host")
+        .hasMessageContaining("empty value");
+
+    assertThatThrownBy(() -> LineProtocolWriter.appendLine(new StringBuilder(), "m", Map.of("host", new StringBuilder()),
+        Map.of("v", 1.0), 1L))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("empty value");
   }
 
   @Test

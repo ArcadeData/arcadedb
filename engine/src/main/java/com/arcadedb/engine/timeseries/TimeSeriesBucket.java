@@ -25,13 +25,17 @@ import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.ComponentFactory;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
+import com.arcadedb.engine.PageApplyListener;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.schema.Type;
+import com.arcadedb.utility.FailPoints;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -61,7 +65,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * - [0..1]   sample count in page (short, read as unsigned with &amp; 0xFFFF)
  * - [2..9]   min timestamp in page (long)
  * - [10..17] max timestamp in page (long)
- * - [18..]   row data: fixed-size rows [timestamp(8)|col1|col2|...]
+ * - [18..]   row data: fixed-size rows [timestamp(8)|nullBitmap|col1|col2|...]
+ *            nullBitmap: format version 2 only, ceil(n/8) bytes for the n nullable columns (none when n = 0)
  *            TAG STRING columns: a 4-byte {@link TimeSeriesTagDictionary} id (format version 1)
  *            other STRING columns: 2-byte length prefix + up to MAX_STRING_BYTES payload
  * <p>
@@ -72,10 +77,16 @@ import java.util.concurrent.atomic.AtomicLong;
  * schema to a 72-byte stride and ~900 rows per page. Both layouts are readable; which one a bucket
  * uses is decided by whether a dictionary was handed to it, which the schema's
  * {@code mutableFormatVersion} determines, so a database written by an older build keeps working.
+ * <p>
+ * Version 2 (issue #9721) puts a null bitmap after the timestamp: one bit per fixed-width column that has no value of its own
+ * to spend on absence - the integral, boolean and datetime ones - set when the sample carries no value for it. A version-1 row
+ * stores such a null as a real zero, which every aggregate then counted as a measurement. The bitmap is present only when the
+ * type has such a column, so an all-floating-point or all-text schema keeps the version-1 stride. A type keeps the version it
+ * was created with: the stride of its existing pages is that version's.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-public class TimeSeriesBucket extends PaginatedComponent {
+public class TimeSeriesBucket extends PaginatedComponent implements PageApplyListener {
 
   public static final  String BUCKET_EXT       = "tstb";
   public static final  int    MAX_STRING_BYTES = 256;
@@ -90,7 +101,12 @@ public class TimeSeriesBucket extends PaginatedComponent {
    */
   public static final int VERSION_DICTIONARY_TAGS = 1;
 
-  public static final  int CURRENT_VERSION = VERSION_DICTIONARY_TAGS;
+  /**
+   * Mutable row format that carries a null bitmap for the integral, boolean and datetime columns (issue #9721).
+   */
+  public static final int VERSION_NULL_BITMAP = 2;
+
+  public static final  int CURRENT_VERSION = VERSION_NULL_BITMAP;
   /**
    * Width of a dictionary-encoded TAG column in the row stride.
    */
@@ -125,6 +141,22 @@ public class TimeSeriesBucket extends PaginatedComponent {
   // a cold open builds a column-less stub through the component factory, and the shard supplies both
   // the columns and the dictionary once the type is known.
   private TimeSeriesTagDictionary tagDictionary;
+  // The sealed store of the shard this bucket is the mutable layer of, set by the shard, or null while no shard is open on it: a
+  // rename of this component moves the sealed file named after it, which is not a component (issue #10749)
+  private volatile TimeSeriesSealedStore sealedStore;
+  // The type's mutable row format version: whether a row carries a null bitmap (VERSION_NULL_BITMAP) is decided by it.
+  private int                     formatVersion = CURRENT_VERSION;
+  // Where the first value column starts inside a row: past the timestamp and the null bitmap, if any.
+  private int                     valuesOffset  = 8;
+  // Width of the null bitmap of a row, 0 when the row has none.
+  private int                     nullBitmapBytes;
+  // Indexed by the ordinal among non-timestamp columns: the column's bit in the null bitmap, or -1 when it has none.
+  private int[]                   nullBits;
+  // Per-row scratch for the null bitmap the append loop writes; a component is appended to by one transaction at a time.
+  private byte[]                  nullBitmapScratch;
+  // The most samples one compaction read decoded at once (see getLargestCompactionRead). Written by the compaction of the shard,
+  // which compactionMutex serializes.
+  private volatile int            largestCompactionRead;
   // Indexed by the ordinal among non-timestamp columns: whether that column is a 4-byte dictionary id.
   private boolean[]                     dictEncoded;
   // The ordinals of the dictionary-encoded columns, so the ingest path can walk only those.
@@ -197,9 +229,20 @@ public class TimeSeriesBucket extends PaginatedComponent {
    */
   public TimeSeriesBucket(final DatabaseInternal database, final String name, final String filePath,
       final List<ColumnDefinition> columns, final TimeSeriesTagDictionary tagDictionary) throws IOException {
+    this(database, name, filePath, columns, tagDictionary, CURRENT_VERSION);
+  }
+
+  /**
+   * Creates a new TimeSeries bucket in the given mutable row format.
+   *
+   * @param formatVersion the type's mutable row format version, which decides whether a row carries a null bitmap (issue #9721)
+   */
+  public TimeSeriesBucket(final DatabaseInternal database, final String name, final String filePath,
+      final List<ColumnDefinition> columns, final TimeSeriesTagDictionary tagDictionary, final int formatVersion) throws IOException {
     super(database, name, filePath, BUCKET_EXT, ComponentFile.MODE.READ_WRITE,
         database.getConfiguration().getValueAsInteger(GlobalConfiguration.BUCKET_DEFAULT_PAGE_SIZE), CURRENT_VERSION);
     this.tagDictionary = tagDictionary;
+    this.formatVersion = formatVersion;
     resolveLayout(columns);
     // Note: initHeaderPage() is NOT called here.
     // TimeSeriesShard calls it in a self-contained nested transaction after registering the
@@ -229,8 +272,57 @@ public class TimeSeriesBucket extends PaginatedComponent {
    * deliberately not possible - the stride and the dictionary have to agree.
    */
   public void setColumns(final List<ColumnDefinition> columns, final TimeSeriesTagDictionary tagDictionary) {
+    setColumns(columns, tagDictionary, CURRENT_VERSION);
+  }
+
+  /**
+   * Same as above, in the type's own mutable row format version, which decides whether a row carries a null bitmap (issue
+   * #9721). The stride depends on it, so it travels with the columns.
+   */
+  public void setColumns(final List<ColumnDefinition> columns, final TimeSeriesTagDictionary tagDictionary, final int formatVersion) {
     this.tagDictionary = tagDictionary;
+    this.formatVersion = formatVersion;
     resolveLayout(columns);
+  }
+
+  /** Binds the sealed store of the shard built on this bucket, the one {@link #rename} moves with it (issue #10749). */
+  void setSealedStore(final TimeSeriesSealedStore sealedStore) {
+    this.sealedStore = sealedStore;
+  }
+
+  /**
+   * Renames the component and the sealed file of its shard with it (issue #10749). A shard's sealed blocks are kept in a file named
+   * after this component, {@code <component>.ts.sealed}, which is not a component and so has no rename of its own: moving the bucket
+   * alone left the sealed blocks under the old name, where the shard opened under the new one never looked. Every route that moves
+   * the component moves both, the rename of the type on the leader and the move by file id a follower applies from the rename
+   * recorded in the schema entry. The sealed file is moved through the open store when there is one, so it goes on reading it; a
+   * failure moves the component back.
+   */
+  @Override
+  public void rename(final String newComponentName) throws IOException {
+    final String oldComponentName = componentName;
+    super.rename(newComponentName);
+    try {
+      final String directory = database.getDatabasePath() + File.separator;
+      // LISTED BEFORE IT MOVES, AS THE COMPONENT WAS (ISSUE #15775). NOTHING TO LIST FOR A SHARD THAT NEVER SEALED A BLOCK
+      final File sealedFile = new File(directory + oldComponentName + TimeSeriesSealedStore.FILE_EXTENSION);
+      if (sealedFile.exists())
+        database.getSchema().getEmbedded()
+            .journalFileRename(sealedFile.toPath(), Path.of(directory + newComponentName + TimeSeriesSealedStore.FILE_EXTENSION));
+      final TimeSeriesSealedStore store = sealedStore;
+      if (store != null)
+        store.rename(directory + newComponentName);
+      else
+        TimeSeriesSealedStore.renameFile(directory + oldComponentName, directory + newComponentName);
+      FailPoints.hit(FailPoints.TYPE_RENAME_AFTER_FILE_MOVED);
+    } catch (final IOException | RuntimeException e) {
+      try {
+        super.rename(oldComponentName);
+      } catch (final IOException | RuntimeException rollback) {
+        e.addSuppressed(rollback);
+      }
+      throw e;
+    }
   }
 
   /**
@@ -260,10 +352,29 @@ public class TimeSeriesBucket extends PaginatedComponent {
       colIdx++;
     }
 
+    // The null bitmap (format version 2, issue #9721): one bit per fixed-width column with no value of its own to spend on
+    // absence. A dictionary id is never one of them - a null tag is the empty string, which the dictionary already holds
+    this.nullBits = new int[valueColumnCount];
+    Arrays.fill(nullBits, -1);
+    int nullable = 0;
+    if (formatVersion >= VERSION_NULL_BITMAP) {
+      colIdx = 0;
+      for (final ColumnDefinition col : columns) {
+        if (col.getRole() == ColumnDefinition.ColumnRole.TIMESTAMP)
+          continue;
+        if (!dictEncoded[colIdx] && col.getFixedSize() > 0 && TimeSeriesBatch.tracksNull(columnKinds[colIdx]))
+          nullBits[colIdx] = nullable++;
+        colIdx++;
+      }
+    }
+    this.nullBitmapBytes = (nullable + 7) >>> 3;
+    this.nullBitmapScratch = new byte[nullBitmapBytes];
+    this.valuesOffset = 8 + nullBitmapBytes;
+
     this.dictColumns = new int[dictCount];
     this.dictColumnRowOffsets = new int[dictCount];
     int d = 0;
-    int rowOffset = 8;
+    int rowOffset = valuesOffset;
     colIdx = 0;
     for (final ColumnDefinition col : columns) {
       if (col.getRole() == ColumnDefinition.ColumnRole.TIMESTAMP)
@@ -310,28 +421,38 @@ public class TimeSeriesBucket extends PaginatedComponent {
    * are held, not copied, and the column kinds come from this bucket's cached table.
    */
   TimeSeriesRowSource newRowSource(final long[] timestamps, final Object[][] columnValues) {
-    return new ObjectColumnsRowSource(columnKinds, timestamps, columnValues);
+    return new ObjectColumnsRowSource(columnKinds, columns, timestamps, columnValues);
   }
 
   /**
    * Appends samples to the mutable bucket within the current transaction, reading them straight off a
    * primitive row source so a caller holding primitive data never boxes a value (issue #5474).
    * <p>
+   * Interns the batch's new tag values first, before a single data page is touched: interning commits
+   * its own transaction, nested in the current one, which keeps the dictionary pages out of this
+   * transaction's page set and, with it, out of any MVCC conflict with the rows about to be written.
+   * The shard does not come through here: it interns before it begins its append transaction, so an
+   * append costs one level of nesting whatever its tag values (issue #12807), and then calls
+   * {@link #appendInternedSamples}.
+   */
+  public void appendSamples(final TimeSeriesRowSource source) throws IOException {
+    internTagValues(source);
+    appendInternedSamples(source);
+  }
+
+  /**
+   * Appends samples whose tag values {@link #internTagValues} has interned, within the current transaction.
+   * <p>
    * The page bookkeeping is hoisted out of the per-sample loop: the header page is resolved once and
    * its counters are folded in registers until the end of the batch, and the active data page is kept
    * across samples until it fills. Doing it per sample cost three {@code PageId} allocations and three
-   * transaction map lookups for every point written - more garbage than the boxing this method
-   * removes.
+   * transaction map lookups for every point written - more garbage than the boxing the primitive row
+   * source removes.
    */
-  public void appendSamples(final TimeSeriesRowSource source) throws IOException {
+  void appendInternedSamples(final TimeSeriesRowSource source) throws IOException {
     final int sampleCount = source.size();
     if (sampleCount == 0)
       return;
-
-    // Resolve tag ids first, before a single data page is touched. Interning commits its own nested
-    // transaction, so running it up front keeps the dictionary pages out of this transaction's page
-    // set and, with it, out of any MVCC conflict with the rows we are about to write.
-    internTagValues(source, sampleCount);
 
     final TransactionContext tx = database.getTransaction();
     final MutablePage headerPage = tx.getPageToModify(new PageId(database, fileId, 0), pageSize, false);
@@ -362,8 +483,10 @@ public class TimeSeriesBucket extends PaginatedComponent {
       final long timestamp = source.getTimestamp(i);
       final int rowOffset = DATA_ROWS_OFFSET + samplesInPage * rowSize;
       dataPage.writeLong(rowOffset, timestamp);
+      if (nullBitmapBytes > 0)
+        Arrays.fill(nullBitmapScratch, (byte) 0);
 
-      int colOffset = rowOffset + 8;
+      int colOffset = rowOffset + valuesOffset;
       int colIdx = 0;
       for (int c = 0; c < columnCount; c++) {
         final ColumnDefinition col = columns.get(c);
@@ -374,15 +497,24 @@ public class TimeSeriesBucket extends PaginatedComponent {
         // length-prefixed, which is the only encoding the reader can walk past (issue #5475).
         final int fixedSize = col.getFixedSize();
         if (dictEncoded[colIdx]) {
-          // Every value was interned above, so this lookup always resolves.
+          // Every value was interned before this method ran, and an id is never taken back, so this lookup always resolves.
           dataPage.writeInt(colOffset, tagDictionary.getId(source.getStringValue(i, colIdx)));
           colOffset += DICT_ID_SIZE;
-        } else if (fixedSize > 0)
-          colOffset += writeRawValue(dataPage, colOffset, fixedSize, source.getRawValue(i, colIdx));
-        else
+        } else if (fixedSize > 0) {
+          final int nullBit = nullBits[colIdx];
+          if (nullBit >= 0 && source.isNull(i, colIdx)) {
+            // No value: the bit says so, and the slot holds a zero no reader takes for a measurement (issue #9721)
+            nullBitmapScratch[nullBit >>> 3] |= (byte) (1 << (nullBit & 7));
+            colOffset += writeRawValue(dataPage, colOffset, fixedSize, 0L);
+          } else
+            colOffset += writeRawValue(dataPage, colOffset, fixedSize, source.getRawValue(i, colIdx));
+        } else
           colOffset += writeStringValue(dataPage, colOffset, col, source.getStringValue(i, colIdx));
         colIdx++;
       }
+      // Written on every row, not only on a row with a null: a data page is reused after compaction and holds old bytes
+      if (nullBitmapBytes > 0)
+        dataPage.writeByteArray(rowOffset + 8, nullBitmapScratch);
 
       samplesInPage++;
       if (timestamp < pageMinTs)
@@ -403,16 +535,18 @@ public class TimeSeriesBucket extends PaginatedComponent {
   }
 
   /**
-   * Assigns a dictionary id to every tag value in the batch that does not already have one.
+   * Assigns a dictionary id to every tag value in the batch that does not already have one, committing the
+   * new ones in the dictionary's own transaction (see {@link TimeSeriesTagDictionary#internAll}).
    * <p>
    * Steady state costs one lookup per distinct run of values and no transaction at all: a tag repeats
    * heavily within a batch, so the per-column {@code lastSeen} reference check absorbs runs before the
    * map is consulted, and after warm-up nothing is ever missing.
    */
-  private void internTagValues(final TimeSeriesRowSource source, final int sampleCount) throws IOException {
+  void internTagValues(final TimeSeriesRowSource source) throws IOException {
     if (dictColumns.length == 0)
       return;
 
+    final int sampleCount = source.size();
     List<String> missing = null;
     for (final int colIdx : dictColumns) {
       String lastSeen = null;
@@ -484,6 +618,16 @@ public class TimeSeriesBucket extends PaginatedComponent {
    */
   public List<Object[]> scanRange(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final AggregationMetrics metrics) throws IOException {
+    return scanRange(fromTs, toTs, columnIndices, tagFilter, metrics, null);
+  }
+
+  /**
+   * Same as above, with every row it holds added to {@code account} as it is read.
+   *
+   * @param account may be {@code null}, which charges nothing and never ends the scan
+   */
+  List<Object[]> scanRange(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account) throws IOException {
     final List<Object[]> results = new ArrayList<>();
     final int dataPageCount = getDataPageCount();
 
@@ -495,6 +639,8 @@ public class TimeSeriesBucket extends PaginatedComponent {
       return results;
 
     for (int pageNum = 1; pageNum <= dataPageCount; pageNum++) {
+      if (account != null)
+        account.check();
       final BasePage page = database.getTransaction().getPage(new PageId(database, fileId, pageNum), pageSize);
 
       final int sampleCount = page.readShort(DATA_SAMPLE_COUNT_OFFSET) & 0xFFFF;
@@ -531,6 +677,8 @@ public class TimeSeriesBucket extends PaginatedComponent {
           continue;
 
         final Object[] sample = readRow(page, rowOffset, columnIndices);
+        if (account != null)
+          account.add(sample);
         results.add(sample);
         materialized++;
       }
@@ -563,6 +711,16 @@ public class TimeSeriesBucket extends PaginatedComponent {
    */
   public List<Object[]> scanRangeDescending(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final int limit, final AggregationMetrics metrics) throws IOException {
+    return scanRangeDescending(fromTs, toTs, columnIndices, tagFilter, limit, metrics, null);
+  }
+
+  /**
+   * Same as above, with every row it holds added to {@code account} as it is read.
+   *
+   * @param account may be {@code null}, which charges nothing and never ends the scan
+   */
+  List<Object[]> scanRangeDescending(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final int limit, final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account) throws IOException {
     final int need = limit > 0 ? limit : Integer.MAX_VALUE;
     final int dataPageCount = getDataPageCount();
 
@@ -587,6 +745,8 @@ public class TimeSeriesBucket extends PaginatedComponent {
     int held = 0;
 
     for (int pageNum = dataPageCount; pageNum >= 1; pageNum--) {
+      if (account != null)
+        account.check();
       final BasePage page = database.getTransaction().getPage(new PageId(database, fileId, pageNum), pageSize);
 
       final int sampleCount = page.readShort(DATA_SAMPLE_COUNT_OFFSET) & 0xFFFF;
@@ -634,6 +794,9 @@ public class TimeSeriesBucket extends PaginatedComponent {
           continue;
 
         final Object[] materialized = readRow(page, rowOffset, columnIndices);
+        // Once the limit is reached a row takes the place of another one, and what is held stays the same
+        if (account != null && held < need)
+          account.add(materialized);
         if (metrics != null)
           metrics.addMaterializedRows(1);
 
@@ -678,6 +841,16 @@ public class TimeSeriesBucket extends PaginatedComponent {
    */
   public List<Object[]> scanRangeAscending(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final int limit, final AggregationMetrics metrics) throws IOException {
+    return scanRangeAscending(fromTs, toTs, columnIndices, tagFilter, limit, metrics, null);
+  }
+
+  /**
+   * Same as above, with every row it holds added to {@code account} as it is read.
+   *
+   * @param account may be {@code null}, which charges nothing and never ends the scan
+   */
+  List<Object[]> scanRangeAscending(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final int limit, final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account) throws IOException {
     final int need = limit > 0 ? limit : Integer.MAX_VALUE;
     final int dataPageCount = getDataPageCount();
 
@@ -702,6 +875,8 @@ public class TimeSeriesBucket extends PaginatedComponent {
     int held = 0;
 
     for (int pageNum = 1; pageNum <= dataPageCount; pageNum++) {
+      if (account != null)
+        account.check();
       final BasePage page = database.getTransaction().getPage(new PageId(database, fileId, pageNum), pageSize);
 
       final int sampleCount = page.readShort(DATA_SAMPLE_COUNT_OFFSET) & 0xFFFF;
@@ -747,6 +922,9 @@ public class TimeSeriesBucket extends PaginatedComponent {
           continue;
 
         final Object[] materialized = readRow(page, rowOffset, columnIndices);
+        // Once the limit is reached a row takes the place of another one, and what is held stays the same
+        if (account != null && held < need)
+          account.add(materialized);
         if (metrics != null)
           metrics.addMaterializedRows(1);
 
@@ -862,7 +1040,7 @@ public class TimeSeriesBucket extends PaginatedComponent {
    */
   private boolean matchesTagFilter(final BasePage page, final int rowOffset, final TagMatcher[] matchers) {
     for (final TagMatcher matcher : matchers) {
-      int colOffset = rowOffset + 8;
+      int colOffset = rowOffset + valuesOffset;
       int colIdx = 0;
       ColumnDefinition target = null;
       for (int c = 0; c < columns.size(); c++) {
@@ -890,7 +1068,7 @@ public class TimeSeriesBucket extends PaginatedComponent {
       else if (matcher.utf8Values != null && target.getDataType() == Type.STRING) {
         if (!matchesUtf8(page, colOffset, matcher.utf8Values))
           return false;
-      } else if (!matcher.values.contains(readColumnValue(page, colOffset, target, colIdx)))
+      } else if (!matcher.values.contains(isNullAt(page, rowOffset, colIdx) ? null : readColumnValue(page, colOffset, target, colIdx)))
         return false;
     }
     return true;
@@ -944,11 +1122,21 @@ public class TimeSeriesBucket extends PaginatedComponent {
     return true;
   }
 
+  @Override
+  public PageApplyListener getPageApplyListener() {
+    return this;
+  }
+
   /**
-   * Returns the tag summary of the page, building and caching it when the cached one is missing or describes
-   * another image of the page. {@code null} for a page modified by the current transaction: its version only moves
-   * at commit, so neither a cached summary nor one built from it could be told apart from the committed image.
+   * A replay can rewrite a page at its SAME version (a torn-write repair), so a tag summary cached for that version may describe bytes the
+   * page no longer holds (issue #8574). A newer version needs nothing: the summary is keyed on the version it was built from.
    */
+  @Override
+  public void pageApplied(final MutablePage page, final boolean sameVersion) {
+    if (sameVersion)
+      invalidatePageTagSummary(page.getPageId().getPageNumber());
+  }
+
   /**
    * Drops the cached tag summary of one data page. Called when the page is rewritten outside a transaction of this
    * process, by WAL recovery or HA replay: a torn-write repair rewrites a page at the version it already had, which
@@ -963,6 +1151,11 @@ public class TimeSeriesBucket extends PaginatedComponent {
       cache[pageNum] = null;
   }
 
+  /**
+   * Returns the tag summary of the page, building and caching it when the cached one is missing or describes
+   * another image of the page. {@code null} for a page modified by the current transaction: its version only moves
+   * at commit, so neither a cached summary nor one built from it could be told apart from the committed image.
+   */
   private PageTagSummary pageTagSummary(final BasePage page, final int pageNum, final int sampleCount, final long generation) {
     if (page instanceof MutablePage)
       return null;
@@ -1013,7 +1206,7 @@ public class TimeSeriesBucket extends PaginatedComponent {
    * Walks the row's stored columns to the one at ordinal {@code columnIndex}, the way {@link #matchesTagFilter} does.
    */
   private int columnOffset(final BasePage page, final int rowOffset, final int columnIndex) {
-    int colOffset = rowOffset + 8;
+    int colOffset = rowOffset + valuesOffset;
     int colIdx = 0;
     for (int c = 0; c < columns.size(); c++) {
       final ColumnDefinition col = columns.get(c);
@@ -1222,6 +1415,17 @@ public class TimeSeriesBucket extends PaginatedComponent {
   }
 
   /**
+   * Waits, at most {@code timeoutMs}, until no entry of another node that the replication layer has accepted but this node has
+   * not applied yet holds a version of the header page (issue #12470): every append touches it, so a commit of it - the compaction
+   * flag - is refused for as long as one is in flight. See {@code PageManager.awaitReservedVersionApplied}.
+   *
+   * @return {@code false} when the wait gave up, {@code true} otherwise (always at once off a replicated leader)
+   */
+  boolean awaitHeaderPageApplied(final long timeoutMs) throws IOException {
+    return database.getPageManager().awaitReservedVersionApplied(new PageId(database, fileId, 0), pageSize, timeoutMs);
+  }
+
+  /**
    * Returns true if a compaction was in progress (crash recovery check). A file with no header page has
    * nothing to recover, so it answers false.
    */
@@ -1275,8 +1479,8 @@ public class TimeSeriesBucket extends PaginatedComponent {
 
   /**
    * Reads samples from data pages fromPage..toPage using the current transaction.
-   * Used by Phase 4 of lock-free compaction (under write lock) to read the partial
-   * last page(s) that arrived after the Phase 0 snapshot.
+   * Compaction calls it one window of pages at a time, so the caller decides how many samples it holds at once.
+   * The samples are decoded straight into the column arrays it returns, with no intermediate row per sample.
    *
    * @param fromPage first data page to read (inclusive, ≥ 1)
    * @param toPage   last data page to read (inclusive, ≥ fromPage)
@@ -1284,16 +1488,46 @@ public class TimeSeriesBucket extends PaginatedComponent {
    * @return parallel arrays [long[] timestamps, Object[] col1, ...], or null if empty
    */
   public Object[] readPagesRangeForCompaction(final int fromPage, final int toPage) throws IOException {
-    final List<Object[]> allRows = new ArrayList<>();
+    if (toPage < fromPage)
+      return null;
+    final TransactionContext tx = database.getTransaction();
+    final BasePage[] pages = new BasePage[toPage - fromPage + 1];
+    int total = 0;
     for (int pageNum = fromPage; pageNum <= toPage; pageNum++) {
-      final BasePage page = database.getTransaction().getPage(new PageId(database, fileId, pageNum), pageSize);
-      final int sampleCount = page.readShort(DATA_SAMPLE_COUNT_OFFSET) & 0xFFFF;
-      if (sampleCount == 0)
-        continue;
-      for (int row = 0; row < sampleCount; row++)
-        allRows.add(readRow(page, DATA_ROWS_OFFSET + row * rowSize, null));
+      final BasePage page = tx.getPage(new PageId(database, fileId, pageNum), pageSize);
+      pages[pageNum - fromPage] = page;
+      total += page.readShort(DATA_SAMPLE_COUNT_OFFSET) & 0xFFFF;
     }
-    return allRows.isEmpty() ? null : rowsToCompactionArrays(allRows);
+    if (total == 0)
+      return null;
+    if (total > largestCompactionRead)
+      largestCompactionRead = total;
+
+    final int totalCols = columns.size();
+    final long[] timestamps = new long[total];
+    final Object[] result = new Object[totalCols];
+    result[0] = timestamps;
+    final Object[][] colArrays = new Object[totalCols - 1][];
+    for (int c = 0; c < colArrays.length; c++) {
+      colArrays[c] = new Object[total];
+      result[c + 1] = colArrays[c];
+    }
+
+    int index = 0;
+    for (final BasePage page : pages) {
+      final int sampleCount = page.readShort(DATA_SAMPLE_COUNT_OFFSET) & 0xFFFF;
+      for (int row = 0; row < sampleCount; row++)
+        readRowInto(page, DATA_ROWS_OFFSET + row * rowSize, timestamps, colArrays, index++);
+    }
+    return result;
+  }
+
+  /**
+   * The most samples one {@link #readPagesRangeForCompaction} call has decoded at once in the life of this bucket: what a
+   * compaction holds of the mutable pages at a time. Read by tests.
+   */
+  int getLargestCompactionRead() {
+    return largestCompactionRead;
   }
 
   /**
@@ -1317,11 +1551,20 @@ public class TimeSeriesBucket extends PaginatedComponent {
     }
 
     // Recompute header stats from the remaining pages (upToPage+1..totalDataPages)
-    final int totalDataPages = headerPage.readInt(HEADER_DATA_PAGE_COUNT);
+    writeHeaderCountersFromPages(tx, headerPage, upToPage + 1, headerPage.readInt(HEADER_DATA_PAGE_COUNT));
+    // Keep HEADER_DATA_PAGE_COUNT unchanged so cleared pages can be reused by new inserts
+  }
+
+  /**
+   * Writes the header counters (sample count, min and max timestamp) as the sum and the extremes of the headers of data pages
+   * {@code fromPage..toPage}, read through the transaction so a page it modified is read as modified.
+   */
+  private void writeHeaderCountersFromPages(final TransactionContext tx, final MutablePage headerPage, final int fromPage,
+      final int toPage) throws IOException {
     long sampleCount = 0;
     long minTs = Long.MAX_VALUE;
     long maxTs = Long.MIN_VALUE;
-    for (int p = upToPage + 1; p <= totalDataPages; p++) {
+    for (int p = fromPage; p <= toPage; p++) {
       final BasePage page = tx.getPage(new PageId(database, fileId, p), pageSize);
       final int count = page.readShort(DATA_SAMPLE_COUNT_OFFSET) & 0xFFFF;
       if (count > 0) {
@@ -1335,7 +1578,6 @@ public class TimeSeriesBucket extends PaginatedComponent {
       }
     }
     writeHeaderCounters(headerPage, sampleCount, minTs, maxTs);
-    // Keep HEADER_DATA_PAGE_COUNT unchanged so cleared pages can be reused by new inserts
   }
 
   /**
@@ -1353,6 +1595,143 @@ public class TimeSeriesBucket extends PaginatedComponent {
     headerPage.writeInt(HEADER_DATA_PAGE_COUNT, 0);
     // Physical pages are not touched: committing a single header page is O(1) regardless
     // of how many data pages were previously allocated, preventing OOM on large datasets.
+  }
+
+  /**
+   * Removes from the data pages every sample whose timestamp is in {@code [fromTs, toTs]} and whose tags satisfy {@code tagFilter}
+   * (issue #10342), in the CURRENT transaction, which the caller commits: it commits whole or not at all.
+   * <p>
+   * <b>The pages are compacted in place.</b> A row is fixed-width and holds everything it has - the timestamp, the null bitmap, the
+   * dictionary ids of the tags, the values - so a row that stays is moved, byte for byte, over the rows removed before it, from its
+   * page to the page it lands on, which is never a later one. Nothing is decoded, boxed or interned, and nothing is held: the heap
+   * this takes is one row, whatever the bucket's size or its compaction threshold. A page before the first removed row is not
+   * written, and pages the rows no longer reach are given up by lowering the page count in the header, as {@link #clearDataPages()}
+   * gives them up; they are reused by the appends that follow.
+   * <p>
+   * Nothing is written when no sample matches. A range that misses the bucket's own min/max timestamps, which the header holds,
+   * ends the call before a page is read, a page whose own min/max or tags rule it out is not read row by row, and deleting everything
+   * ({@code Long.MIN_VALUE .. Long.MAX_VALUE}, no filter) reads nothing and touches only the header page.
+   * <p>
+   * The caller keeps appends and compactions out ({@code TimeSeriesShard}'s compaction write lock): the pages read here are the pages
+   * moved below.
+   *
+   * @param tagFilter the tag conditions, or {@code null} for any tags
+   *
+   * @return how many samples were removed
+   */
+  public long deleteSamples(final long fromTs, final long toTs, final TagFilter tagFilter) throws IOException {
+    if (fromTs > toTs)
+      return 0L;
+
+    if (fromTs == Long.MIN_VALUE && toTs == Long.MAX_VALUE && tagFilter == null) {
+      final long all = getSampleCount();
+      if (all > 0)
+        clearDataPages();
+      return all;
+    }
+
+    final long[] bounds = getMinMaxTimestamps();
+    if (bounds[1] < fromTs || bounds[0] > toTs)
+      return 0L;
+
+    final TagMatcher[] matchers = tagFilter == null ? null : buildTagMatchers(tagFilter);
+    if (tagFilter != null && matchers == null)
+      // A condition no value in the dictionary can satisfy: nothing can match.
+      return 0L;
+    // Read before any page is fetched: see summaryGeneration
+    final long generation = summaryGeneration.get();
+
+    final TransactionContext tx = database.getTransaction();
+    final int dataPageCount = getDataPageCount();
+
+    // The first row to remove: the pages before it stay as they are, and the rows before it on its own page stay where they are
+    int firstPage = 0;
+    int firstRow = 0;
+    search:
+    for (int pageNum = 1; pageNum <= dataPageCount; pageNum++) {
+      final BasePage page = tx.getPage(new PageId(database, fileId, pageNum), pageSize);
+      final int sampleCount = page.readShort(DATA_SAMPLE_COUNT_OFFSET) & 0xFFFF;
+      if (sampleCount == 0 || page.readLong(DATA_MAX_TS_OFFSET) < fromTs || page.readLong(DATA_MIN_TS_OFFSET) > toTs)
+        continue;
+      if (matchers != null && !pageMayHoldTags(page, pageNum, sampleCount, matchers, generation))
+        continue;
+      for (int row = 0; row < sampleCount; row++)
+        if (isDoomed(page, DATA_ROWS_OFFSET + row * rowSize, fromTs, toTs, matchers)) {
+          firstPage = pageNum;
+          firstRow = row;
+          break search;
+        }
+    }
+    if (firstPage == 0)
+      return 0L;
+
+    final MutablePage headerPage = tx.getPageToModify(new PageId(database, fileId, 0), pageSize, false);
+    final int maxSamplesPerPage = getMaxSamplesPerPage();
+    final byte[] rowBytes = new byte[rowSize];
+
+    // The page the rows that stay are written to, and how many it holds. It is never ahead of the page being read, and on that page
+    // never ahead of the row being read, so a row is moved only over rows that were read already: reading from the page and writing
+    // to it needs no copy of either. The rows of the first page before the first removed row are already in place.
+    int destPageNum = firstPage;
+    MutablePage dest = tx.getPageToModify(new PageId(database, fileId, destPageNum), pageSize, false);
+    int destRows = firstRow;
+    long destMin = Long.MAX_VALUE;
+    long destMax = Long.MIN_VALUE;
+    for (int row = 0; row < firstRow; row++) {
+      final long ts = dest.readLong(DATA_ROWS_OFFSET + row * rowSize);
+      if (ts < destMin)
+        destMin = ts;
+      if (ts > destMax)
+        destMax = ts;
+    }
+
+    long deleted = 0L;
+    for (int pageNum = firstPage; pageNum <= dataPageCount; pageNum++) {
+      // The first page is read as modified (it is the page being written); a later one is read as it is committed, even when the
+      // destination reaches it while it is being read: the modified copy is a copy, and the rows ahead of the cursor are the same
+      final BasePage source = pageNum == firstPage ? dest : tx.getPage(new PageId(database, fileId, pageNum), pageSize);
+      final int sampleCount = source.readShort(DATA_SAMPLE_COUNT_OFFSET) & 0xFFFF;
+      for (int row = pageNum == firstPage ? firstRow : 0; row < sampleCount; row++) {
+        final int sourceOffset = DATA_ROWS_OFFSET + row * rowSize;
+        if (isDoomed(source, sourceOffset, fromTs, toTs, matchers)) {
+          deleted++;
+          continue;
+        }
+        if (destRows == maxSamplesPerPage) {
+          flushDataPageHeader(dest, destRows, destMin, destMax);
+          dest = tx.getPageToModify(new PageId(database, fileId, ++destPageNum), pageSize, false);
+          destRows = 0;
+          destMin = Long.MAX_VALUE;
+          destMax = Long.MIN_VALUE;
+        }
+        final long ts = source.readLong(sourceOffset);
+        source.readByteArray(sourceOffset, rowBytes);
+        dest.writeByteArray(DATA_ROWS_OFFSET + destRows * rowSize, rowBytes);
+        destRows++;
+        if (ts < destMin)
+          destMin = ts;
+        if (ts > destMax)
+          destMax = ts;
+      }
+    }
+
+    // The last page written holds rows, or it is the first page and nothing stays on it: then it is given up like the pages after it
+    final int newPageCount;
+    if (destRows > 0) {
+      flushDataPageHeader(dest, destRows, destMin, destMax);
+      newPageCount = destPageNum;
+    } else
+      newPageCount = destPageNum - 1;
+
+    headerPage.writeInt(HEADER_DATA_PAGE_COUNT, newPageCount);
+    writeHeaderCountersFromPages(tx, headerPage, 1, newPageCount);
+    return deleted;
+  }
+
+  /** Whether the row at {@code rowOffset} of the page is in the time range and satisfies the prepared tag conditions. */
+  private boolean isDoomed(final BasePage page, final int rowOffset, final long fromTs, final long toTs, final TagMatcher[] matchers) {
+    final long ts = page.readLong(rowOffset);
+    return ts >= fromTs && ts <= toTs && (matchers == null || matchesTagFilter(page, rowOffset, matchers));
   }
 
   public List<ColumnDefinition> getColumns() {
@@ -1400,9 +1779,9 @@ public class TimeSeriesBucket extends PaginatedComponent {
    * perfectly legal value.
    * <p>
    * <b>Nor may it gate on {@link #getTotalPages()}</b>, which two of these readers used to do. That counter is
-   * per-instance: it is seeded from the physical file size at construction and afterwards only the component
-   * registered with the schema gets it bumped at commit, so it under-reports for an instance built over a file
-   * whose committed pages are still in the flush queue - conflating "this instance has seen nothing" with "the
+   * per-instance: it is seeded at construction, from the file and (since issue #12101) the flush queue, and
+   * afterwards only the component registered with the schema gets it bumped at commit, so it under-reports for
+   * an instance built before another one committed pages - conflating "this instance has seen nothing" with "the
    * file holds nothing" (issue #6198 again). The magic in page 0 has no such blind spot.
    * <p>
    * The active transaction's own page set comes first: it holds the copy this transaction must read - one it
@@ -1718,31 +2097,58 @@ public class TimeSeriesBucket extends PaginatedComponent {
 
     if (columnIndices == null) {
       // Read all columns
-      int colOffset = rowOffset + 8;
+      int colOffset = rowOffset + valuesOffset;
       int colIdx = 0;
       for (int c = 0; c < columns.size(); c++) {
         if (columns.get(c).getRole() == ColumnDefinition.ColumnRole.TIMESTAMP)
           continue;
-        result[colIdx + 1] = readColumnValue(page, colOffset, columns.get(c), colIdx);
+        result[colIdx + 1] = isNullAt(page, rowOffset, colIdx) ? null : readColumnValue(page, colOffset, columns.get(c), colIdx);
         colOffset += getColumnStorageSize(page, colOffset, columns.get(c), colIdx);
         colIdx++;
       }
     } else {
       // Read specific columns by index
-      int colOffset = rowOffset + 8;
+      int colOffset = rowOffset + valuesOffset;
       int colIdx = 0;
       int resultIdx = 1;
       for (int c = 0; c < columns.size(); c++) {
         if (columns.get(c).getRole() == ColumnDefinition.ColumnRole.TIMESTAMP)
           continue;
         if (isInArray(colIdx, columnIndices)) {
-          result[resultIdx++] = readColumnValue(page, colOffset, columns.get(c), colIdx);
+          result[resultIdx++] = isNullAt(page, rowOffset, colIdx) ? null : readColumnValue(page, colOffset, columns.get(c), colIdx);
         }
         colOffset += getColumnStorageSize(page, colOffset, columns.get(c), colIdx);
         colIdx++;
       }
     }
     return result;
+  }
+
+  /**
+   * {@link #readRow} of every column, written at {@code index} of the compaction column arrays instead of into a row of its own.
+   */
+  private void readRowInto(final BasePage page, final int rowOffset, final long[] timestamps, final Object[][] colArrays,
+      final int index) {
+    timestamps[index] = page.readLong(rowOffset);
+    int colOffset = rowOffset + valuesOffset;
+    int colIdx = 0;
+    for (int c = 0; c < columns.size(); c++) {
+      final ColumnDefinition col = columns.get(c);
+      if (col.getRole() == ColumnDefinition.ColumnRole.TIMESTAMP)
+        continue;
+      colArrays[colIdx][index] = isNullAt(page, rowOffset, colIdx) ? null : readColumnValue(page, colOffset, col, colIdx);
+      colOffset += getColumnStorageSize(page, colOffset, col, colIdx);
+      colIdx++;
+    }
+  }
+
+  /**
+   * Whether the row at {@code rowOffset} carries no value for the column at ordinal {@code colIdx}: its bit in the row's null
+   * bitmap (format version 2, issue #9721). Always false for a column without a bit and for a row format without a bitmap.
+   */
+  private boolean isNullAt(final BasePage page, final int rowOffset, final int colIdx) {
+    final int nullBit = nullBits[colIdx];
+    return nullBit >= 0 && (page.readByte(rowOffset + 8 + (nullBit >>> 3)) & (1 << (nullBit & 7))) != 0;
   }
 
   /**
@@ -1785,7 +2191,7 @@ public class TimeSeriesBucket extends PaginatedComponent {
    * its neighbours (the defect behind issue #5475).
    */
   private int calculateRowSize(final List<ColumnDefinition> columns) {
-    int size = 8; // timestamp (always 8 bytes)
+    int size = valuesOffset; // timestamp (always 8 bytes) and the null bitmap, if any
     int colIdx = 0;
     for (final ColumnDefinition col : columns) {
       if (col.getRole() == ColumnDefinition.ColumnRole.TIMESTAMP)

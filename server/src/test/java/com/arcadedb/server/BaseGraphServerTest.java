@@ -47,6 +47,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintWriter;
 import java.io.RandomAccessFile;
+import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
@@ -88,6 +89,8 @@ public abstract class BaseGraphServerTest extends StaticBaseServerTest {
 
   @BeforeEach
   public void beginTest() {
+    checkEndTestIsALifecycleMethod();
+
     checkForActiveDatabases();
 
     setTestConfiguration();
@@ -101,6 +104,41 @@ public abstract class BaseGraphServerTest extends StaticBaseServerTest {
     prepareDatabase();
 
     startServers();
+  }
+
+  /**
+   * JUnit runs an overriding method as a lifecycle method only when the override carries the annotation itself: an {@code endTest()}
+   * overridden without {@code @AfterEach} is never called, so the servers of every test of the class are left running, each holding
+   * its HTTP port, its Redis or Bolt listener and its databases. Nothing failed where it happened: the classes that ran after found
+   * the HTTP port range taken one port more per test, and failed with "Unable to listen to a HTTP port" or on a database locked by
+   * one of those servers (issue #10707's symptom). Refused here, at the start of the first test of such a class.
+   * <p>
+   * Skipped for a fixture that shares one cluster across the tests of a class ({@link #isClusterSharedAcrossTests()}):
+   * there the override without {@code @AfterEach} is the point, and the fixture stops the servers from its own
+   * {@code @AfterAll}.
+   */
+  private void checkEndTestIsALifecycleMethod() {
+    if (isClusterSharedAcrossTests())
+      return;
+    final Method endTest;
+    try {
+      endTest = getClass().getMethod("endTest");
+    } catch (final NoSuchMethodException e) {
+      throw new IllegalStateException(e);
+    }
+    if (!endTest.isAnnotationPresent(AfterEach.class))
+      throw new IllegalStateException(endTest.getDeclaringClass().getName()
+          + " overrides endTest() without @AfterEach, so JUnit never calls it and the servers of every test are left running: "
+          + "annotate the override with @AfterEach, or remove it when it only resets settings (endTest() already resets them all)");
+  }
+
+  /**
+   * Whether this fixture boots its servers once per class and calls {@link #beginTest()} / {@link #endTest()} from
+   * {@code @BeforeAll} / {@code @AfterAll} rather than per test. Only such a fixture may override {@code endTest()}
+   * without {@code @AfterEach}; see {@link #checkEndTestIsALifecycleMethod()}.
+   */
+  protected boolean isClusterSharedAcrossTests() {
+    return false;
   }
 
   private void prepareDatabase() {
@@ -190,13 +228,67 @@ public abstract class BaseGraphServerTest extends StaticBaseServerTest {
     root = v1.getIdentity();
   }
 
+  /**
+   * Starts server {@code serverIndex} again, on the instance and configuration it already has, after a test or
+   * {@link #endTest()} stopped it. A fixture that patches a running server once the cluster is up overrides this so a
+   * restart re-applies the patch: the restarted server rebuilds its state from the configuration alone (issue #9243).
+   */
+  protected void startServer(final int serverIndex) {
+    servers[serverIndex].start();
+  }
+
   protected void waitForReplicationIsCompleted(final int serverNumber) {
     // No-op with Raft: replication completion is managed by Raft consensus
+  }
+
+  /**
+   * The HTTP port setting {@link #endTest()} restarts a stopped server with: the port it bound before, so every other
+   * node still finds it where it was, and - when {@code configured} is a range - the rest of that range after it
+   * (issue #9562). The server was down for the rest of the test, and on a machine running parallel builds another
+   * server can take the port in that window; pinned to that one port, the restart failed and the teardown compared the
+   * stopped server's copy instead. A setting that names a single port, as a subclass that pinned one or drew one does,
+   * keeps exactly the port bound before, as does a setting this cannot read as a range, and a server that never bound
+   * one keeps its configured setting.
+   * <p>
+   * A restart can therefore come back on another port. {@code BaseRaftHATest.startServer} re-publishes the bound ports
+   * to every node; any other caller reads the port back from the server ({@link #getServerHttpPort(int)}), never from
+   * a value cached before the restart.
+   */
+  static String restartHttpPortSetting(final String configured, final int boundPort) {
+    if (boundPort <= 0)
+      return configured;
+    final int dash = configured.indexOf('-');
+    if (dash < 0)
+      return String.valueOf(boundPort);
+    final int end;
+    try {
+      end = Integer.parseInt(configured.substring(dash + 1).trim());
+    } catch (final NumberFormatException e) {
+      return String.valueOf(boundPort);
+    }
+    return end > boundPort ? boundPort + "-" + end : String.valueOf(boundPort);
+  }
+
+  /**
+   * Runs the teardown's database comparison so that its failure does not replace the failure of the restart or
+   * realignment before it (issue #9562). A server the restart could not bring back is compared through the copy it
+   * left on disk, which misses everything written after it stopped, so its {@code DatabaseAreNotIdentical} is a
+   * consequence; it is kept as a suppressed exception of the earlier failure, which is the one that propagates.
+   */
+  static void compareWithoutMasking(final Throwable restartFailure, final Runnable comparison) {
+    try {
+      comparison.run();
+    } catch (final RuntimeException | Error e) {
+      if (restartFailure == null)
+        throw e;
+      restartFailure.addSuppressed(e);
+    }
   }
 
   @AfterEach
   public void endTest() {
     boolean anyServerRestarted = false;
+    Throwable restartFailure = null;
     try {
       if (servers != null) {
         // RESTART ANY SERVER IS DOWN TO CHECK INTEGRITY AFTER THE REALIGNMENT
@@ -204,9 +296,11 @@ public abstract class BaseGraphServerTest extends StaticBaseServerTest {
           if (servers[i] != null && !servers[i].isStarted()) {
             testLog(" Restarting server %d to force re-alignment", i);
             if (servers[i].getHttpServer() != null) {
-              final int oldPort = servers[i].getHttpServer().getPort();
-              servers[i].getConfiguration().setValue(GlobalConfiguration.SERVER_HTTP_INCOMING_PORT, oldPort);
-              servers[i].start();
+              final ContextConfiguration configuration = servers[i].getConfiguration();
+              configuration.setValue(GlobalConfiguration.SERVER_HTTP_INCOMING_PORT,
+                  restartHttpPortSetting(configuration.getValueAsString(GlobalConfiguration.SERVER_HTTP_INCOMING_PORT),
+                      servers[i].getHttpServer().getPort()));
+              startServer(i);
               anyServerRestarted = true;
             }
           }
@@ -232,10 +326,13 @@ public abstract class BaseGraphServerTest extends StaticBaseServerTest {
               return true;
             });
       }
+    } catch (final RuntimeException | Error e) {
+      restartFailure = e;
+      throw e;
     } finally {
       try {
         LogManager.instance().log(this, Level.INFO, "END OF THE TEST: Check DBS are identical...");
-        checkDatabasesAreIdentical();
+        compareWithoutMasking(restartFailure, this::checkDatabasesAreIdentical);
       } finally {
         // Issue #6297: the cleanup runs BEFORE resetAll(), not after. Every path it deletes is resolved from the
         // live configuration at call time, and SERVER_DATABASE_DIRECTORY is '${arcadedb.server.rootPath}/databases'
@@ -521,7 +618,7 @@ public abstract class BaseGraphServerTest extends StaticBaseServerTest {
   }
 
   protected Database getServerDatabase(final int i, final String name) {
-    return servers[i] != null ? servers[i].getDatabase(name) : null;
+    return servers[i] != null ? servers[i].getDatabaseForOperator(name) : null;
   }
 
   protected ArcadeDBServer getServer(final String name) {
@@ -565,7 +662,7 @@ public abstract class BaseGraphServerTest extends StaticBaseServerTest {
    */
   protected void corruptSealedStoreAndReopen(final int serverIndex, final String typeName) throws Exception {
     final ArcadeDBServer server = getServer(serverIndex);
-    final DatabaseInternal embedded = (DatabaseInternal) server.getDatabase(getDatabaseName()).getEmbedded();
+    final DatabaseInternal embedded = (DatabaseInternal) server.getDatabaseForOperator(getDatabaseName()).getEmbedded();
     ((LocalTimeSeriesType) embedded.getSchema().getType(typeName)).getEngine().compactAll();
 
     final File sealed = new File(getDatabasePath(serverIndex), typeName + "_shard_0.ts.sealed");
@@ -578,7 +675,7 @@ public abstract class BaseGraphServerTest extends StaticBaseServerTest {
       raf.seek(0);
       raf.write(b ^ 0x01);
     }
-    server.getDatabase(getDatabaseName());
+    server.getDatabaseForOperator(getDatabaseName());
   }
 
   protected static String readResponse(final HttpURLConnection connection) throws IOException {
@@ -636,7 +733,7 @@ public abstract class BaseGraphServerTest extends StaticBaseServerTest {
         if (getServer(i) != null)
           for (final String dbName : getServer(i).getDatabaseNames())
             if (getServer(i).existsDatabase(dbName))
-              ((DatabaseInternal) getServer(i).getDatabase(dbName)).getEmbedded().drop();
+              ((DatabaseInternal) getServer(i).getDatabaseForOperator(dbName)).getEmbedded().drop();
 
     TestServerHelper.checkActiveDatabases(dropDatabasesAtTheEnd());
     TestServerHelper.deleteDatabaseFolders(getServerCount());

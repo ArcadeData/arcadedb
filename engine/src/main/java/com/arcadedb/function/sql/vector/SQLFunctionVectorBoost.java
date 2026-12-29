@@ -25,7 +25,6 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -55,7 +54,8 @@ import java.util.Set;
  * Options: {@code boosts} (required, non-empty), {@code limit} (optional, default unbounded).
  * Each boost entry is a map with {@code field} (string) and {@code weight} (number). Rows whose
  * boost field is missing or null contribute 0 for that term. A non-numeric boost-field value
- * throws (silently coercing strings to numbers would mask a data-quality issue).
+ * throws (silently coercing strings to numbers would mask a data-quality issue). A row whose boosted
+ * score is NaN (a NaN boost field) sorts after every row with a number.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -69,10 +69,19 @@ public class SQLFunctionVectorBoost extends SQLFunctionVectorAbstract {
   }
 
   @Override
+  public int getMinArgs() {
+    return 2;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 2;
+  }
+
+  @Override
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
       final CommandContext context) {
-    if (params == null || params.length != 2)
-      throw new CommandSQLParsingException(getSyntax());
+    checkArity(params);
 
     final Object source = params[0];
     if (!(params[1] instanceof Map<?, ?> rawOpts))
@@ -82,39 +91,40 @@ public class SQLFunctionVectorBoost extends SQLFunctionVectorAbstract {
     final List<?> rawBoosts = opts.getList("boosts");
     if (rawBoosts == null || rawBoosts.isEmpty())
       throw new CommandSQLParsingException(NAME + " 'boosts' option is required and must be non-empty");
-    final int limit = opts.getInt("limit", -1);
+    // Absent (or null) is no cap; 0 is a cap of no row and a negative one is refused
+    final int limit = opts.getNonNegativeInt("limit", Integer.MAX_VALUE);
 
     final Boost[] boosts = parseBoosts(rawBoosts);
 
     final List<Scored> scored = materialize(source, boosts);
-    scored.sort((a, b) -> Float.compare(b.boostedScore(), a.boostedScore()));
+    // A limit of 0 returns here, after the source was validated, without sorting what it would drop
+    if (limit == 0)
+      return new ArrayList<>(0);
+    // Float.compare orders NaN above every number, so a NaN boosted score (a NaN boost field or
+    // weight) would rank first and, under a limit, evict the real best rows. A score that is not
+    // a number is not a better rank: NaN rows sort last, keeping their relative order, and are
+    // still returned when the limit reaches them (issue #15786).
+    scored.sort((a, b) -> {
+      final boolean aNaN = Float.isNaN(a.boostedScore());
+      final boolean bNaN = Float.isNaN(b.boostedScore());
+      if (aNaN != bNaN)
+        return aNaN ? 1 : -1;
+      return Float.compare(b.boostedScore(), a.boostedScore());
+    });
 
-    final int targetSize = limit > 0 ? Math.min(limit, scored.size()) : scored.size();
+    final int targetSize = Math.min(limit, scored.size());
     final ArrayList<Object> out = new ArrayList<>(targetSize);
     for (int i = 0; i < targetSize; i++) {
       final Scored s = scored.get(i);
-      // Overwrite the score field on the existing row map so downstream {@code vector.fuse} or
-      // {@code ORDER BY score} consume the boosted value. Build a new map so we never mutate
-      // upstream storage (Result objects are read-only views; a shared LinkedHashMap could be
-      // referenced by something else upstream).
+      // Override the score field so downstream {@code vector.fuse} or {@code ORDER BY score} consume the boosted value,
+      // without ever mutating upstream storage (Result objects are read-only views; a shared map could be referenced by
+      // something else upstream) and without copying every property of the row: the override reads the upstream row on
+      // demand, so the record a {@code vector.neighbors} row carries stays carried for a downstream reranker (issue #10170).
       // <p>
       // Only Map and Result reach this point: {@link #materialize} drops any row whose score
       // cannot be extracted, and {@link SQLFunctionVectorAbstract#extractScoreFromRow} returns
       // {@code NaN} for any other shape. So no "pass-through for unknown shape" branch is needed.
-      final LinkedHashMap<String, Object> rebuilt = new LinkedHashMap<>();
-      if (s.row() instanceof Map<?, ?> m) {
-        for (final var e : m.entrySet())
-          rebuilt.put(String.valueOf(e.getKey()), e.getValue());
-      } else {
-        // Must be a Result - the materialize-time NaN guard ruled out everything else.
-        final Result r = (Result) s.row();
-        for (final String prop : r.getPropertyNames())
-          rebuilt.put(prop, r.getProperty(prop));
-        if (r.getIdentity().isPresent())
-          rebuilt.put("@rid", r.getIdentity().get());
-      }
-      rebuilt.put("score", s.boostedScore());
-      out.add(rebuilt);
+      out.add(new ScoreOverrideRow(s.row(), "score", s.boostedScore()));
     }
     return out;
   }

@@ -131,7 +131,7 @@ class RaftBootstrapLateNewerJoinerIT extends BaseRaftHATest {
     // path, not InstallSnapshot, to be the carrier of BOOTSTRAP_FINGERPRINT_ENTRY). Resolve the actual
     // storage location through the same helper the server uses, so this stays correct regardless of the
     // default layout (issue #5272).
-    final File raftStorage = RaftHAServer.resolveRaftStorageDir(
+    final File raftStorage = RaftStorageFiles.resolveRaftStorageDir(
         getServer(LATE_JOINER_INDEX).getConfiguration().getValueAsString(GlobalConfiguration.HA_RAFT_STORAGE_DIRECTORY),
         getServer(LATE_JOINER_INDEX).getConfiguration().getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY),
         getServer(LATE_JOINER_INDEX).getRootPath(), peerIdForIndex(LATE_JOINER_INDEX));
@@ -145,7 +145,7 @@ class RaftBootstrapLateNewerJoinerIT extends BaseRaftHATest {
     LogManager.instance().log(this, Level.INFO,
         "TEST: restarting server %d with pre-staged last-tx-id.bin=%d", LATE_JOINER_INDEX,
         LATE_JOINER_PRE_STAGED_LAST_TX_ID);
-    getServer(LATE_JOINER_INDEX).start();
+    startServer(LATE_JOINER_INDEX);
 
     // Phase 4: wait for server 2 to re-apply the BOOTSTRAP_FINGERPRINT_ENTRY. The baseline is
     // set inside applyBootstrapFingerprintEntry BEFORE the SEVERE-refusal check, so getBootstrapBaseline

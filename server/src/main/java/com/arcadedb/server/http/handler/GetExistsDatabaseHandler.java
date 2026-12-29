@@ -35,7 +35,9 @@ public class GetExistsDatabaseHandler extends AbstractServerHttpHandler {
   @Override
   public ExecutionResponse execute(final HttpServerExchange exchange, final ServerSecurityUser user, final JSONObject payload) {
     final Deque<String> databaseName = exchange.getQueryParameters().get("database");
-    if (databaseName.isEmpty())
+    // The name is bound from the path, so a request that names no database arrives with one EMPTY name, not with none (issue #12407).
+    // Empty as ArcadeDBServer.checkDatabaseNameIsValid defines it, so a name that is a valid database name is never refused here.
+    if (databaseName.isEmpty() || databaseName.getFirst().trim().isEmpty())
       return new ExecutionResponse(400, "{ \"error\" : \"Database parameter is null\"}");
 
     final ArcadeDBServer server = httpServer.getServer();
@@ -47,7 +49,9 @@ public class GetExistsDatabaseHandler extends AbstractServerHttpHandler {
     // installed, and accessible to the caller - just evaluated for one name, including its null-user
     // contract, so the two paths cannot drift on what an unauthenticated route is allowed to report.
     final String requested = databaseName.getFirst();
-    final boolean existsDatabase = server.getDatabaseNames().contains(requested)
+    // Open or not (issue #11068): a database closed for idleness, or not opened at startup, exists, and its first request opens it.
+    // Held or not (issue #11310): one an operator closed, or a restore or a drop holds, exists too, and a create refuses its name
+    final boolean existsDatabase = server.isDatabaseOfServer(requested)
         && (user == null || user.canAccessToDatabase(requested));
 
     final JSONObject response = new JSONObject();

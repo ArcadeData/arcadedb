@@ -19,10 +19,17 @@
 package com.arcadedb.postgres;
 
 import com.arcadedb.database.Binary;
+import com.arcadedb.query.opencypher.temporal.CypherDate;
+import com.arcadedb.query.opencypher.temporal.CypherDateTime;
+import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
+import com.arcadedb.query.opencypher.temporal.CypherLocalTime;
+import com.arcadedb.query.opencypher.temporal.CypherTime;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -30,9 +37,13 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetTime;
 import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -40,6 +51,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
@@ -139,6 +151,24 @@ class PostgresTypeTest {
     map.put("key", "value");
     assertThat(PostgresType.getTypeForValue(map)).isEqualTo(PostgresType.JSON);
     assertThat(PostgresType.getTypeForValue(new HashMap<>())).isEqualTo(PostgresType.JSON);
+  }
+
+  @Test
+  void jsonColumnRendersAMapWhoseKeysAreNotStrings() {
+    // issue #9805: a MAP property takes an Integer key and a null key, and the constructor of the JSON object cast every key to String
+    final Map<Object, Object> map = new LinkedHashMap<>();
+    map.put(1, "one");
+    map.put(2L, "two");
+    map.put(null, "nothing");
+
+    final JSONObject json = new JSONObject(PostgresType.JSON.toText(PostgresType.JSON, map));
+    assertThat(json.keySet()).containsExactlyInAnyOrder("1", "2", "null");
+    assertThat(json.getString("1")).isEqualTo("one");
+    assertThat(json.getString("null")).isEqualTo("nothing");
+
+    // the same map as an element of a json column holding an array
+    final JSONArray array = new JSONArray(PostgresType.JSON.toText(PostgresType.JSON, List.of(map)));
+    assertThat(array.getJSONObject(0).keySet()).containsExactlyInAnyOrder("1", "2", "null");
   }
 
   @Test
@@ -425,14 +455,40 @@ class PostgresTypeTest {
 
   /**
    * The declared-schema path and the value path must agree, otherwise a column's OID would depend on whether
-   * its list happens to be empty. A list of BigDecimal is typed ARRAY_TEXT by getArrayTypeForElementType (there
-   * is no ARRAY_NUMERIC), so LIST OF DECIMAL must resolve to ARRAY_TEXT too, despite the scalar DECIMAL mapping
-   * to NUMERIC.
+   * its list happens to be empty. A list of BigDecimal is typed ARRAY_NUMERIC by getArrayTypeForElementType (issue
+   * #9008), so LIST OF DECIMAL must resolve to ARRAY_NUMERIC too.
    */
   @Test
   void getTypeFromArcadeListOfDecimalMatchesValuePath() {
-    assertThat(PostgresType.getTypeFromArcade(Type.LIST, "DECIMAL")).isEqualTo(PostgresType.ARRAY_TEXT);
-    assertThat(PostgresType.getTypeForValue(List.of(new BigDecimal("1.23")))).isEqualTo(PostgresType.ARRAY_TEXT);
+    assertThat(PostgresType.getTypeFromArcade(Type.LIST, "DECIMAL")).isEqualTo(PostgresType.ARRAY_NUMERIC);
+    assertThat(PostgresType.getTypeForValue(List.of(new BigDecimal("1.23")))).isEqualTo(PostgresType.ARRAY_NUMERIC);
+  }
+
+  /** Issue #9008: a list is typed from ALL its elements, not from the first one. */
+  @Test
+  void aMixedListIsTypedFromEveryElement() {
+    assertThat(PostgresType.getTypeForValue(List.of(1, 2.5))).isEqualTo(PostgresType.ARRAY_DOUBLE);
+    assertThat(PostgresType.getTypeForValue(List.of(1, 3000000000L))).isEqualTo(PostgresType.ARRAY_LONG);
+    assertThat(PostgresType.getTypeForValue(List.of(1, 2))).isEqualTo(PostgresType.ARRAY_INT);
+    assertThat(PostgresType.getTypeForValue(List.of(1, "a"))).isEqualTo(PostgresType.ARRAY_TEXT);
+    assertThat(PostgresType.getTypeForValue(List.of(3000000000L, 1.5))).isEqualTo(PostgresType.ARRAY_DOUBLE);
+    assertThat(PostgresType.getTypeForValue(List.of(1, new BigDecimal("2.5")))).isEqualTo(PostgresType.ARRAY_NUMERIC);
+    assertThat(PostgresType.getTypeForValue(List.of(true, 1))).isEqualTo(PostgresType.ARRAY_TEXT);
+    assertThat(PostgresType.getTypeForValue(Arrays.asList(null, 1, 2.5))).isEqualTo(PostgresType.ARRAY_DOUBLE);
+  }
+
+  /** Issue #9009: the type of a column over several rows holds every row's value. */
+  @Test
+  void mergeTypesWidensToHoldBothValues() {
+    assertThat(PostgresType.mergeTypes(PostgresType.INTEGER, PostgresType.LONG, false)).isEqualTo(PostgresType.LONG);
+    assertThat(PostgresType.mergeTypes(PostgresType.INTEGER, PostgresType.DOUBLE, false)).isEqualTo(PostgresType.DOUBLE);
+    assertThat(PostgresType.mergeTypes(PostgresType.LONG, PostgresType.DOUBLE, false)).isEqualTo(PostgresType.DOUBLE);
+    assertThat(PostgresType.mergeTypes(PostgresType.INTEGER, PostgresType.VARCHAR, false)).isEqualTo(PostgresType.VARCHAR);
+    assertThat(PostgresType.mergeTypes(PostgresType.ARRAY_INT, PostgresType.ARRAY_DOUBLE, false)).isEqualTo(PostgresType.ARRAY_DOUBLE);
+    assertThat(PostgresType.mergeTypes(PostgresType.ARRAY_INT, PostgresType.INTEGER, false)).isEqualTo(PostgresType.VARCHAR);
+    assertThat(PostgresType.stableTypeForUndeclared(PostgresType.INTEGER)).isEqualTo(PostgresType.VARCHAR);
+    assertThat(PostgresType.stableTypeForUndeclared(PostgresType.ARRAY_INT)).isEqualTo(PostgresType.ARRAY_TEXT);
+    assertThat(PostgresType.stableTypeForUndeclared(PostgresType.JSON)).isEqualTo(PostgresType.JSON);
   }
 
   @Test
@@ -534,12 +590,10 @@ class PostgresTypeTest {
 
   @Test
   void deserializeTextDateIsoFormat() {
-    // After advertising DATE columns natively, clients send dates as "YYYY-MM-DD" text
-    Object result = PostgresType.deserialize(PostgresType.DATE.code, 0, "2024-08-22".getBytes());
-    assertThat(result).isInstanceOf(Date.class);
-    final long expectedMillis = LocalDate.of(2024, 8, 22)
-        .atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
-    assertThat(((Date) result).getTime()).isEqualTo(expectedMillis);
+    // After advertising DATE columns natively, clients send dates as "YYYY-MM-DD" text, decoded to the engine's default DATE
+    // value: a java.util.Date at UTC midnight was a datetime to openCypher (issue #11956)
+    final Object result = PostgresType.deserialize(PostgresType.DATE.code, 0, "2024-08-22".getBytes());
+    assertThat(result).isEqualTo(LocalDate.of(2024, 8, 22));
   }
 
   @Test
@@ -796,6 +850,24 @@ class PostgresTypeTest {
   }
 
   @Test
+  void numericTextOfAScaleBeyondTheDecimalBoundIsRefusedAndTheRestIsRead() {
+    for (final String text : new String[] { "1e999999999", "-1E+999999999", "1e-999999999", "1e100000000", "1e2001", "1e-2001" }) {
+      assertThatThrownBy(() -> PostgresType.deserialize(PostgresType.NUMERIC.code, 0, text.getBytes(StandardCharsets.UTF_8))).as(text)
+          .isInstanceOf(NumberFormatException.class);
+      assertThatThrownBy(
+          () -> PostgresType.deserialize(PostgresType.ARRAY_NUMERIC.code, 0, ("{1.5," + text + "}").getBytes(StandardCharsets.UTF_8)))
+          .as("array of " + text).isInstanceOf(NumberFormatException.class);
+    }
+
+    assertThat(PostgresType.deserialize(PostgresType.NUMERIC.code, 0, "12.50".getBytes(StandardCharsets.UTF_8)))
+        .isEqualTo(new BigDecimal("12.50"));
+    assertThat(PostgresType.deserialize(PostgresType.NUMERIC.code, 0, "1e2000".getBytes(StandardCharsets.UTF_8)))
+        .isEqualTo(new BigDecimal("1e2000"));
+    assertThat(PostgresType.deserialize(PostgresType.ARRAY_NUMERIC.code, 0, "{1.5,-3}".getBytes(StandardCharsets.UTF_8)))
+        .isEqualTo(List.of(new BigDecimal("1.5"), new BigDecimal("-3")));
+  }
+
+  @Test
   void serializeAsBinaryNumericMatchesKnownEncoding() {
     // Hand-computed against PostgreSQL's own numeric.c layout: header of four int16s (ndigits, weight, sign,
     // dscale) then ndigits base-10000 digits, most significant first.
@@ -987,11 +1059,8 @@ class PostgresTypeTest {
     final int daysSince2000 = 9000; // 2000-01-01 + 9000 days = 2024-08-22
     ByteBuffer buffer = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN);
     buffer.putInt(daysSince2000);
-    Object result = PostgresType.deserialize(PostgresType.DATE.code, 1, buffer.array());
-    assertThat(result).isInstanceOf(Date.class);
-    final long expectedMillis = LocalDate.of(2000, 1, 1).plusDays(daysSince2000)
-        .atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
-    assertThat(((Date) result).getTime()).isEqualTo(expectedMillis);
+    final Object result = PostgresType.deserialize(PostgresType.DATE.code, 1, buffer.array());
+    assertThat(result).isEqualTo(LocalDate.of(2000, 1, 1).plusDays(daysSince2000));
   }
 
   @Test
@@ -1224,6 +1293,57 @@ class PostgresTypeTest {
     assertThatThrownBy(() -> PostgresType.deserialize(PostgresType.ARRAY_TEXT.code, 1, data))
         .isInstanceOf(PostgresProtocolException.class)
         .hasMessageContaining("exceeds remaining buffer");
+  }
+
+  @Test
+  void deserializeBinaryArrayRejectsAnElementLongerThanTheRestOfTheValue() {
+    // one element that declares 64MB while the value ends right after its length prefix: refused before a buffer is sized for it
+    ByteBuffer buf = ByteBuffer.allocate(32).order(ByteOrder.BIG_ENDIAN);
+    buf.putInt(1);                 // ndim
+    buf.putInt(0);                 // hasnull
+    buf.putInt(25);                // elemOid: text
+    buf.putInt(1);                 // dim size
+    buf.putInt(1);                 // lb
+    buf.putInt(64 * 1024 * 1024);  // element length, no element bytes behind it
+    byte[] data = Arrays.copyOf(buf.array(), buf.position());
+    assertThatThrownBy(() -> PostgresType.deserialize(PostgresType.ARRAY_TEXT.code, 1, data))
+        .isInstanceOf(PostgresProtocolException.class)
+        .hasMessageContaining("Invalid array element length");
+  }
+
+  @Test
+  void deserializeBinaryArrayRejectsAnElementLengthBelowTheNullMarker() {
+    // -1 is the null element; any other negative length is not a length at all
+    ByteBuffer buf = ByteBuffer.allocate(32).order(ByteOrder.BIG_ENDIAN);
+    buf.putInt(1);                 // ndim
+    buf.putInt(0);                 // hasnull
+    buf.putInt(25);                // elemOid: text
+    buf.putInt(1);                 // dim size
+    buf.putInt(1);                 // lb
+    buf.putInt(-2);                // element length
+    byte[] data = Arrays.copyOf(buf.array(), buf.position());
+    assertThatThrownBy(() -> PostgresType.deserialize(PostgresType.ARRAY_TEXT.code, 1, data))
+        .isInstanceOf(PostgresProtocolException.class)
+        .hasMessageContaining("Invalid array element length");
+  }
+
+  @Test
+  void deserializeBinaryArrayKeepsAnElementThatFillsTheRestOfTheValueAndANullElement() {
+    ByteBuffer buf = ByteBuffer.allocate(64).order(ByteOrder.BIG_ENDIAN);
+    buf.putInt(1);                 // ndim
+    buf.putInt(1);                 // hasnull
+    buf.putInt(25);                // elemOid: text
+    buf.putInt(3);                 // dim size
+    buf.putInt(1);                 // lb
+    buf.putInt(-1);                // null element
+    buf.putInt(0);                 // empty element
+    final byte[] last = "tail".getBytes();
+    buf.putInt(last.length);       // the last element ends exactly where the value ends
+    buf.put(last);
+    byte[] data = Arrays.copyOf(buf.array(), buf.position());
+    @SuppressWarnings("unchecked")
+    final List<Object> elements = (List<Object>) PostgresType.deserialize(PostgresType.ARRAY_TEXT.code, 1, data);
+    assertThat(elements).containsExactly(null, "", "tail");
   }
 
   @Test
@@ -1476,8 +1596,7 @@ class PostgresTypeTest {
     final byte[] bytes = new byte[4];
     buffer.getByteBuffer().get(bytes);
     final Object decoded = PostgresType.deserialize(PostgresType.DATE.code, 1, bytes);
-    assertThat(decoded).isInstanceOf(Date.class);
-    assertThat(((Date) decoded).toInstant().atZone(ZoneOffset.UTC).toLocalDate()).isEqualTo(ld);
+    assertThat(decoded).isEqualTo(ld);
   }
 
   @Test
@@ -1577,7 +1696,18 @@ class PostgresTypeTest {
     int length = buffer.getInt();
     byte[] data = new byte[length];
     buffer.getByteBuffer().get(data);
-    assertThat(new String(data)).isEqualTo("{true,false}");
+    assertThat(new String(data)).isEqualTo("{t,f}");
+  }
+
+  @Test
+  void serializeAsTextBooleanArrayWritesTheNullElementAndOnlyBoolArraysUseTf() {
+    // issue #12994: PostgreSQL writes a bool[] as {t,f} (a NULL element stays NULL); a Boolean inside text[] or json[] keeps its own text
+    assertThat(PostgresType.ARRAY_BOOLEAN.toText(PostgresType.ARRAY_BOOLEAN, Arrays.asList(true, null, false))).isEqualTo("{t,NULL,f}");
+    assertThat(PostgresType.ARRAY_TEXT.toText(PostgresType.ARRAY_TEXT, Arrays.asList(true, false))).isEqualTo("{true,false}");
+    assertThat(PostgresType.ARRAY_JSON.toText(PostgresType.ARRAY_JSON, Arrays.asList(true, false))).isEqualTo("{true,false}");
+    // and what is written is read back
+    final String text = PostgresType.ARRAY_BOOLEAN.toText(PostgresType.ARRAY_BOOLEAN, Arrays.asList(true, null, false));
+    assertThat((List<Object>) PostgresType.deserialize(PostgresType.ARRAY_BOOLEAN.code, 0, text.getBytes())).containsExactly(true, null, false);
   }
 
   @Test
@@ -1728,7 +1858,7 @@ class PostgresTypeTest {
     int length = buffer.getInt();
     byte[] data = new byte[length];
     buffer.getByteBuffer().get(data);
-    assertThat(new String(data)).isEqualTo("{true,false}");
+    assertThat(new String(data)).isEqualTo("{t,f}");
   }
 
   @Test
@@ -2178,6 +2308,28 @@ class PostgresTypeTest {
     assertThat(f.getByte()).isEqualTo((byte) 0);
   }
 
+  /**
+   * A number is false only when it is 0: intValue() kept the low 32 bits of a LONG and truncated the fraction of a
+   * DOUBLE, so 4294967296 and 0.5 went out as false (issue #15241).
+   */
+  @Test
+  void serializeAsBinaryBooleanReadsAnyNonZeroNumberAsTrue() {
+    for (final Object value : new Object[] { 4294967296L, Long.MIN_VALUE, 0.5d, -0.5d, BigInteger.ONE.shiftLeft(32), new BigDecimal("0.1") }) {
+      final Binary buffer = new Binary();
+      PostgresType.BOOLEAN.serializeAsBinary(PostgresType.BOOLEAN, buffer, value);
+      buffer.flip();
+      assertThat(buffer.getInt()).isEqualTo(1);
+      assertThat(buffer.getByte()).as("binary bool of %s (%s)", value, value.getClass().getSimpleName()).isEqualTo((byte) 1);
+    }
+    for (final Object value : new Object[] { 0L, 0d, BigInteger.ZERO, new BigDecimal("0.00") }) {
+      final Binary buffer = new Binary();
+      PostgresType.BOOLEAN.serializeAsBinary(PostgresType.BOOLEAN, buffer, value);
+      buffer.flip();
+      assertThat(buffer.getInt()).isEqualTo(1);
+      assertThat(buffer.getByte()).as("binary bool of %s (%s)", value, value.getClass().getSimpleName()).isEqualTo((byte) 0);
+    }
+  }
+
   @Test
   void serializeAsBinaryDateCoercesIsoString() {
     final Binary buffer = new Binary();
@@ -2187,9 +2339,7 @@ class PostgresTypeTest {
     final byte[] bytes = new byte[4];
     buffer.getByteBuffer().get(bytes);
     final Object decoded = PostgresType.deserialize(PostgresType.DATE.code, 1, bytes);
-    assertThat(decoded).isInstanceOf(Date.class);
-    assertThat(((Date) decoded).toInstant().atZone(ZoneOffset.UTC).toLocalDate())
-        .isEqualTo(LocalDate.of(2024, 8, 22));
+    assertThat(decoded).isEqualTo(LocalDate.of(2024, 8, 22));
   }
 
   @Test
@@ -2219,30 +2369,6 @@ class PostgresTypeTest {
     buffer.getByteBuffer().get(bytes);
     final Object decoded = PostgresType.deserialize(PostgresType.TIMESTAMP.code, 1, bytes);
     assertThat(decoded).isEqualTo(LocalDateTime.of(2024, 8, 22, 14, 30, 45, 123_456_000));
-  }
-
-  @Test
-  void hasBinaryEncodingScalarTypesTrue() {
-    assertThat(PostgresType.INTEGER.hasBinaryEncoding()).isTrue();
-    assertThat(PostgresType.LONG.hasBinaryEncoding()).isTrue();
-    assertThat(PostgresType.BOOLEAN.hasBinaryEncoding()).isTrue();
-    assertThat(PostgresType.DATE.hasBinaryEncoding()).isTrue();
-    assertThat(PostgresType.TIMESTAMP.hasBinaryEncoding()).isTrue();
-    // Strings/JSON have identical text and binary wire bytes - safe to honor binary requests.
-    assertThat(PostgresType.VARCHAR.hasBinaryEncoding()).isTrue();
-    assertThat(PostgresType.JSON.hasBinaryEncoding()).isTrue();
-  }
-
-  @Test
-  void hasBinaryEncodingArrayTypesFalse() {
-    // Array binary wire format is not yet implemented in serializeAsBinary, so callers must
-    // advertise text format in RowDescription for arrays regardless of what the client requested.
-    assertThat(PostgresType.ARRAY_INT.hasBinaryEncoding()).isFalse();
-    assertThat(PostgresType.ARRAY_LONG.hasBinaryEncoding()).isFalse();
-    assertThat(PostgresType.ARRAY_TEXT.hasBinaryEncoding()).isFalse();
-    assertThat(PostgresType.ARRAY_DOUBLE.hasBinaryEncoding()).isFalse();
-    assertThat(PostgresType.ARRAY_BOOLEAN.hasBinaryEncoding()).isFalse();
-    assertThat(PostgresType.ARRAY_JSON.hasBinaryEncoding()).isFalse();
   }
 
   @Test
@@ -2308,7 +2434,9 @@ class PostgresTypeTest {
     // Removed legacy Long.parseLong fallback - epoch-millis strings are no longer accepted.
     assertThatThrownBy(() -> PostgresType.deserialize(PostgresType.DATE.code, 0,
         "1716138311000".getBytes()))
-        .isInstanceOf(DateTimeParseException.class);
+        // the client's value, refused as one with the parse failure as its cause, which the wire answers 22007 (issue #11314)
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasCauseInstanceOf(DateTimeParseException.class);
   }
 
   // ==================== BYTEA Tests (issue #6411) ====================
@@ -2325,7 +2453,6 @@ class PostgresTypeTest {
     // Announced with its own OID rather than collapsed to varchar, which is what makes a client call
     // getBytes() on it instead of decoding arbitrary bytes as text.
     assertThat(PostgresType.BYTEA.isNativeScalarType()).isTrue();
-    assertThat(PostgresType.BYTEA.hasBinaryEncoding()).isTrue();
   }
 
   @Test
@@ -2406,6 +2533,37 @@ class PostgresTypeTest {
         .isInstanceOf(PostgresProtocolException.class);
   }
 
+  // Regression: #11838
+  @Test
+  void uuidParameterAcceptsEverySpellingPostgresAccepts() {
+    final String canonical = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    // the spellings PostgreSQL's uuid input documents, hyphens after any group of four digits included
+    for (final String spelling : new String[] { "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}",
+        "a0eebc999c0b4ef8bb6d6bb9bd380a11", "a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11", "{a0eebc99-9c0b4ef8-bb6d6bb9-bd380a11}",
+        canonical })
+      assertThat(PostgresType.deserialize(2950, 0, spelling.getBytes(StandardCharsets.UTF_8))).as(spelling).isEqualTo(canonical);
+  }
+
+  // Regression: #11838
+  @Test
+  void uuidParameterRejectsWhatPostgresRejects() {
+    for (final String spelling : new String[] { "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}",
+        "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}}", "{{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}", "a0eeb-c99-9c0b-4ef8-bb6d-6bb9bd380a11",
+        "a0eebc99--9c0b-4ef8-bb6d-6bb9bd380a11", "-a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11-",
+        "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a111", "g0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+        " a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1\u0663", "", "{}" })
+      assertThatThrownBy(() -> PostgresType.deserialize(2950, 0, spelling.getBytes(StandardCharsets.UTF_8))).as(spelling)
+          .isInstanceOf(PostgresProtocolException.class);
+  }
+
+  // Regression: #11838
+  @Test
+  void uuidParameterReadsTheSixteenBytesOfTheBinaryFormat() {
+    final ByteBuffer bytes = ByteBuffer.allocate(16).putLong(0xa0eebc999c0b4ef8L).putLong(0xbb6d6bb9bd380a11L);
+    assertThat(PostgresType.deserialize(2950, 1, bytes.array())).isEqualTo("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11");
+    assertThatThrownBy(() -> PostgresType.deserialize(2950, 1, new byte[15])).isInstanceOf(PostgresProtocolException.class);
+  }
+
   @Test
   void byteaRoundTripsThroughItsOwnTextFormat() {
     final byte[] payload = new byte[256];
@@ -2420,6 +2578,41 @@ class PostgresTypeTest {
     buffer.getByteBuffer().get(data);
 
     assertThat((byte[]) PostgresType.deserialize(PostgresType.BYTEA.code, 0, data)).isEqualTo(payload);
+  }
+
+  /**
+   * Issue #10592: typarray and typelem are pointers into pg_type, so each one names a type this protocol has, and the two point at
+   * each other. Six scalars named an array type no constant carried.
+   */
+  @Test
+  void everyArrayAndElementCodeNamesATypeThatPointsBack() {
+    for (final PostgresType type : PostgresType.values()) {
+      if (type.arrayCode != 0) {
+        assertThat(PostgresType.byCode(type.arrayCode)).as("the array type of %s", type.typeName).isNotNull();
+        assertThat(PostgresType.byCode(type.arrayCode).elementCode).as("the element of the array of %s", type.typeName)
+            .isEqualTo(type.code);
+      }
+      if (type.elementCode != 0)
+        assertThat(PostgresType.byCode(type.elementCode)).as("the element type of %s", type.typeName).isNotNull();
+      // only an array is its element's array: name and int2vector name an element too, "char" and int2 (issue #12449)
+      if (type.isArrayType())
+        assertThat(PostgresType.byCode(type.elementCode).arrayCode).as("the array of the element of %s", type.typeName)
+            .isEqualTo(type.code);
+      final boolean namesAnElementWithoutBeingAnArray = type == PostgresType.NAME || type == PostgresType.INT2VECTOR;
+      assertThat(type.isArrayType()).as(type.typeName).isEqualTo(type.elementCode != 0 && !namesAnElementWithoutBeingAnArray);
+    }
+  }
+
+  /** A binary varchar[] parameter, the one pgjdbc binds for {@code createArrayOf("varchar", ...)}, is read (issue #10592). */
+  @Test
+  void aBinaryVarcharArrayParameterIsRead() {
+    final Binary buffer = new Binary();
+    PostgresType.ARRAY_VARCHAR.serializeAsBinary(PostgresType.ARRAY_VARCHAR, buffer, List.of("a", "bc"));
+    buffer.flip();
+    final byte[] data = new byte[buffer.getInt()];
+    buffer.getByteBuffer().get(data);
+
+    assertThat(PostgresType.deserialize(PostgresType.ARRAY_VARCHAR.code, 1, data)).isEqualTo(List.of("a", "bc"));
   }
 
   @Test
@@ -2442,5 +2635,123 @@ class PostgresTypeTest {
 
     assertThat(PostgresType.byName("hstore")).as("a type this protocol cannot produce").isNull();
     assertThat(PostgresType.byName(null)).isNull();
+  }
+
+  /**
+   * Issue #9913: a Cypher path is a TraversalPath. It travels as the {_type, nodes, relationships, length} JSON object a
+   * procedure's path always had, not as its toString().
+   */
+  @Test
+  void pathIsSentAsJson() {
+    final TraversalPath path = new TraversalPath();
+    assertThat(PostgresType.getTypeForValue(path)).isEqualTo(PostgresType.JSON);
+    assertThat(PostgresType.getArrayTypeForElementType(path)).isEqualTo(PostgresType.JSON);
+    final JSONObject json = new JSONObject(PostgresType.JSON.toText(PostgresType.JSON, path));
+    assertThat(json.getString("_type")).isEqualTo("path");
+    assertThat(json.getInt("length")).isEqualTo(0);
+
+    // the element of a binary json[] array is the same object, not the path's toString()
+    final Binary buffer = new Binary();
+    PostgresType.ARRAY_JSON.serializeAsBinary(PostgresType.ARRAY_JSON, buffer, List.of(path));
+    final String written = new String(buffer.toByteArray(), StandardCharsets.UTF_8);
+    assertThat(written).contains("\"_type\":\"path\"");
+  }
+
+  /**
+   * Issue #11955: a Cypher date, time or datetime is typed and written as the {@code java.time} value it wraps, so a property read
+   * through Cypher travels as the type and text SQL gives the same property. Each case pairs the Cypher value with its wrapped value.
+   */
+  @Nested
+  class CypherTemporalValues {
+    private final LocalDate     localDate     = LocalDate.of(2024, 2, 29);
+    private final LocalDateTime localDateTime = LocalDateTime.of(2024, 2, 29, 13, 14, 15, 123_000_000);
+    private final ZonedDateTime zonedDateTime = ZonedDateTime.of(localDateTime, ZoneOffset.UTC);
+    private final LocalTime     localTime     = LocalTime.of(10, 0);
+    private final OffsetTime    offsetTime    = OffsetTime.of(localTime, ZoneOffset.ofHours(1));
+
+    private Object[][] pairs() {
+      return new Object[][] { { new CypherDate(localDate), localDate }, { new CypherLocalDateTime(localDateTime), localDateTime },
+          { new CypherDateTime(zonedDateTime), zonedDateTime }, { new CypherLocalTime(localTime), localTime },
+          { new CypherTime(offsetTime), offsetTime } };
+    }
+
+    // Regression: #11955
+    @Test
+    void aDateAndALocalDateTimeAreTypedAsDateAndTimestamp() {
+      assertThat(PostgresType.getTypeForValue(new CypherDate(localDate))).isEqualTo(PostgresType.DATE);
+      assertThat(PostgresType.getTypeForValue(new CypherLocalDateTime(localDateTime))).isEqualTo(PostgresType.TIMESTAMP);
+    }
+
+    // Regression: #11955
+    @Test
+    void everyWrapperIsTypedAsItsWrappedValueIs() {
+      for (final Object[] pair : pairs())
+        assertThat(PostgresType.getTypeForValue(pair[0])).as(pair[0].getClass().getSimpleName())
+            .isEqualTo(PostgresType.getTypeForValue(pair[1]));
+    }
+
+    // Regression: #11955
+    @Test
+    void everyWrapperIsWrittenAsTextAsItsWrappedValueIs() {
+      for (final Object[] pair : pairs()) {
+        final PostgresType type = PostgresType.getTypeForValue(pair[0]);
+        assertThat(type.toText(type, pair[0])).as(pair[0].getClass().getSimpleName()).isEqualTo(type.toText(type, pair[1]));
+      }
+      assertThat(PostgresType.TIMESTAMP.toText(PostgresType.TIMESTAMP, new CypherLocalDateTime(localDateTime))).isEqualTo(
+          "2024-02-29 13:14:15.123000");
+      assertThat(PostgresType.DATE.toText(PostgresType.DATE, new CypherDate(localDate))).isEqualTo("2024-02-29");
+    }
+
+    // Regression: #11955
+    @Test
+    void everyWrapperIsWrittenInBinaryAsItsWrappedValueIs() {
+      for (final Object[] pair : pairs()) {
+        final PostgresType type = PostgresType.getTypeForValue(pair[0]);
+        final Binary cypher = new Binary();
+        type.serializeAsBinary(type, cypher, pair[0]);
+        final Binary sql = new Binary();
+        type.serializeAsBinary(type, sql, pair[1]);
+        assertThat(cypher.toByteArray()).as(pair[0].getClass().getSimpleName()).isEqualTo(sql.toByteArray());
+      }
+
+      // the binary form is the real one, not the text fallback: a date is the days since 2000-01-01
+      final Binary date = new Binary();
+      PostgresType.DATE.serializeAsBinary(PostgresType.DATE, date, new CypherDate(localDate));
+      date.flip();
+      assertThat(date.getInt()).isEqualTo(4);
+      assertThat(date.getInt()).isEqualTo((int) (localDate.toEpochDay() - LocalDate.of(2000, 1, 1).toEpochDay()));
+    }
+
+    // Regression: #11955
+    @Test
+    void aListOfWrappersIsWrittenAsAListOfTheWrappedValues() {
+      final List<Object> cypher = new ArrayList<>();
+      final List<Object> sql = new ArrayList<>();
+      for (final Object[] pair : pairs()) {
+        cypher.add(pair[0]);
+        sql.add(pair[1]);
+      }
+
+      assertThat(PostgresType.getTypeForValue(cypher)).isEqualTo(PostgresType.getTypeForValue(sql));
+      final PostgresType type = PostgresType.getTypeForValue(cypher);
+      assertThat(type.toText(type, cypher)).isEqualTo(type.toText(type, sql));
+      assertThat(type.toText(type, cypher)).contains("2024-02-29 13:14:15.123000");
+
+      final Binary cypherBinary = new Binary();
+      type.serializeAsBinary(type, cypherBinary, cypher);
+      final Binary sqlBinary = new Binary();
+      type.serializeAsBinary(type, sqlBinary, sql);
+      assertThat(cypherBinary.toByteArray()).isEqualTo(sqlBinary.toByteArray());
+    }
+
+    // Regression: #11955
+    @Test
+    void aWrapperInANestedListIsWrittenAsTheWrappedValueIs() {
+      final List<Object> cypher = List.of(List.of(new CypherLocalDateTime(localDateTime)));
+      final List<Object> sql = List.of(List.of(localDateTime));
+      assertThat(PostgresType.getTypeForValue(cypher)).isEqualTo(PostgresType.JSON);
+      assertThat(PostgresType.JSON.toText(PostgresType.JSON, cypher)).isEqualTo(PostgresType.JSON.toText(PostgresType.JSON, sql));
+      assertThat(PostgresType.JSON.toText(PostgresType.JSON, cypher)).contains("2024-02-29 13:14:15.123000");
+    }
   }
 }

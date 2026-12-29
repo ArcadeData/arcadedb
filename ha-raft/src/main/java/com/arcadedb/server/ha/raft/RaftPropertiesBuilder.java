@@ -47,11 +47,18 @@ import java.util.logging.Level;
  */
 class RaftPropertiesBuilder {
 
+  /**
+   * Close threshold used when {@code arcadedb.ha.jvmPauseCloseThresholdMs} disables the Ratis JVM-pause close (issue
+   * #8898). TimeDuration has no "disabled" value, so out of reach is ten years.
+   */
+  static final TimeDuration JVM_PAUSE_CLOSE_DISABLED = TimeDuration.valueOf(3650, TimeUnit.DAYS);
+
   private RaftPropertiesBuilder() {
   }
 
   /**
-   * Maximum size, in bytes, of a SINGLE replicated Raft log entry.
+   * Maximum size, in bytes, of the payload of a SINGLE replicated Raft log entry, with the room Ratis needs to wrap it
+   * already taken out ({@link GlobalConfiguration#REPLICATED_ENTRY_FRAMING_BYTES}).
    * <p>
    * Two independent Ratis limits bound one entry and the SMALLER of the two wins:
    * <ul>
@@ -122,7 +129,7 @@ class RaftPropertiesBuilder {
    * the fallback for admin, client and server. If a Ratis upgrade changes that, this one entry stops reaching
    * the endpoints that do not set their own, and the symptom is the bug this method exists to prevent - a
    * client dialling the Raft port in plaintext against a TLS server. On any Ratis version bump, re-read
-   * {@code GrpcFactory} and run {@code Issue3890RaftMtlsIT}, which is the test that would catch it.
+   * {@code GrpcFactory} and run {@code RaftMtlsIT}, which is the test that would catch it.
    *
    * @return the TLS configuration that was installed, or {@code null} when TLS is disabled
    */
@@ -187,6 +194,8 @@ class RaftPropertiesBuilder {
    * slower failover. Lowering both is how a shorter timeout is asked for.
    */
   private static final Set<Long> WARNED_ELECTION_WINDOWS = ConcurrentHashMap.newKeySet();
+  /** Log cache warnings already logged in this JVM: {@link #build} runs again on every in-place restart. */
+  private static final Set<String> WARNED_LOG_CACHE_SHAPES = ConcurrentHashMap.newKeySet();
 
   static int effectiveElectionTimeoutMaxMs(final int minMs, final int maxMs) {
     final int effective = electionTimeoutMaxFor(minMs, maxMs);
@@ -208,7 +217,52 @@ class RaftPropertiesBuilder {
             + "lower arcadedb.ha.electionTimeoutMin as well to ask for a shorter election timeout", maxMs, minMs, widened);
   }
 
+  /**
+   * Heap budget of the Raft log entry cache (issue #9549): {@code arcadedb.ha.logCacheSize}, or, when that is empty,
+   * an eighth of the maximum heap capped at the 200MB Ratis uses by default.
+   */
+  static long logCacheSizeBytes(final ContextConfiguration configuration, final long maxHeapBytes) {
+    final String value = configuration.getValueAsString(GlobalConfiguration.HA_LOG_CACHE_SIZE);
+    if (value == null || value.isBlank())
+      return Math.max(1L, Math.min(RaftServerConfigKeys.Log.SEGMENT_CACHE_SIZE_MAX_DEFAULT.getSize(), maxHeapBytes / 8));
+    final long bytes;
+    try {
+      bytes = SizeInBytes.valueOf(value.trim()).getSize();
+    } catch (final IllegalArgumentException e) {
+      throw new ConfigurationException("arcadedb.ha.logCacheSize (" + value + ") is not a size such as '128MB'", e);
+    }
+    if (bytes < 1)
+      throw new ConfigurationException("arcadedb.ha.logCacheSize (" + value + ") must be a positive size, or empty for the default");
+    return bytes;
+  }
+
+  /**
+   * How many CLOSED log segments Ratis may keep decoded in the heap, besides the open one, so that all of them fit in
+   * {@code cacheBytes} (issue #9549). Never less than one: with none, a follower catching up would reload a whole
+   * segment file for each entry it reads at a segment boundary.
+   * <p>
+   * This count, not the byte budget, is what bounds a restart. Ratis loads the last {@code segment.cache.num.max}
+   * segment files (the open one among them) into its cache while it opens the log, without looking at the byte budget,
+   * and the byte budget is only enforced afterwards, by an eviction that runs when an entry misses the cache or a segment
+   * rolls. With the Ratis default of six and 64MB segments, a node restarted with a long log tail put up to 384MB of
+   * decoded entries on its heap before it applied a single one, which on a 1GB heap left no room for the page cache and
+   * the catch-up itself. Once running, the cache holds the open segment plus this many closed ones, which is what the
+   * budget is divided by.
+   * <p>
+   * That eviction only drops a closed segment Ratis deems safe to evict, and after a restart Ratis 3.3.1 deems none past
+   * the snapshot safe until the open segment rolls: the replay of the log tail decoded every one of them and kept it
+   * (issue #15490). {@link RaftLogReplayCacheRelease} lifts that once the server has started.
+   */
+  static int cachedClosedSegmentsMax(final long cacheBytes, final long segmentBytes) {
+    final long segments = cacheBytes / Math.max(1L, segmentBytes) - 1; // the open segment is always cached
+    return (int) Math.max(1L, Math.min(Integer.MAX_VALUE, segments));
+  }
+
   static RaftProperties build(final ContextConfiguration configuration) {
+    return build(configuration, Runtime.getRuntime().maxMemory());
+  }
+
+  static RaftProperties build(final ContextConfiguration configuration, final long maxHeapBytes) {
     final RaftProperties properties = new RaftProperties();
 
     // Replace Ratis's stock GrpcLogAppender with our subclass that fixes RATIS-2523
@@ -276,7 +330,32 @@ class RaftPropertiesBuilder {
 
     // Log segment size
     final String logSegmentSize = configuration.getValueAsString(GlobalConfiguration.HA_LOG_SEGMENT_SIZE);
-    RaftServerConfigKeys.Log.setSegmentSizeMax(properties, SizeInBytes.valueOf(logSegmentSize));
+    final SizeInBytes segmentSize;
+    try {
+      segmentSize = SizeInBytes.valueOf(logSegmentSize.trim());
+    } catch (final IllegalArgumentException e) {
+      throw new ConfigurationException("arcadedb.ha.logSegmentSize (" + logSegmentSize + ") is not a size such as '64MB'", e);
+    }
+    RaftServerConfigKeys.Log.setSegmentSizeMax(properties, segmentSize);
+
+    // Issue #9549: bound the decoded log entries Ratis keeps on the heap to a share of it. See cachedClosedSegmentsMax
+    // for why the segment COUNT has to follow the byte budget too.
+    final long logCacheBytes = logCacheSizeBytes(configuration, maxHeapBytes);
+    final int cachedClosedSegments = cachedClosedSegmentsMax(logCacheBytes, segmentSize.getSize());
+    RaftServerConfigKeys.Log.setSegmentCacheSizeMax(properties, SizeInBytes.valueOf(logCacheBytes));
+    RaftServerConfigKeys.Log.setSegmentCacheNumMax(properties, cachedClosedSegments);
+    final long cachedBytesFloor = (cachedClosedSegments + 1L) * segmentSize.getSize();
+    if (cachedBytesFloor > logCacheBytes && WARNED_LOG_CACHE_SHAPES.add(logCacheBytes + ":" + segmentSize.getSize()))
+      LogManager.instance().log(RaftPropertiesBuilder.class, Level.WARNING,
+          "Raft log cache of %d bytes holds less than two log segments of %d bytes (arcadedb.ha.logSegmentSize): the "
+              + "cache still keeps the open segment and one closed segment on the heap, %d bytes in all. Lower "
+              + "arcadedb.ha.logSegmentSize to at most half of arcadedb.ha.logCacheSize to keep it within budget",
+          logCacheBytes, segmentSize.getSize(), cachedBytesFloor);
+    if (logCacheBytes > maxHeapBytes / 2 && WARNED_LOG_CACHE_SHAPES.add("heap:" + logCacheBytes + ":" + maxHeapBytes))
+      LogManager.instance().log(RaftPropertiesBuilder.class, Level.WARNING,
+          "arcadedb.ha.logCacheSize=%d bytes is more than half of the maximum heap (%d bytes): the Raft log cache "
+              + "competes with the page cache and the catch-up itself for the heap (issue #9549)",
+          logCacheBytes, maxHeapBytes);
 
     // Write buffer: must be >= appendBufferSize + 8 bytes (Ratis internal framing)
     final SizeInBytes writeBuffer = SizeInBytes.valueOf(
@@ -287,6 +366,11 @@ class RaftPropertiesBuilder {
           "arcadedb.ha.writeBufferSize (" + writeBuffer + ") must be >= arcadedb.ha.appendBufferSize + 8 ("
               + minWriteBuffer + " bytes). Increase writeBufferSize or decrease appendBufferSize");
     RaftServerConfigKeys.Log.setWriteBufferSize(properties, writeBuffer);
+
+    // The entry the leader appends after each commit advance to record the commit index. Raft does not need it: a node
+    // restarted into a majority learns the index from the leader. It only lets one restarted without a majority replay.
+    RaftServerConfigKeys.Log.setLogMetadataEnabled(properties,
+        configuration.getValueAsBoolean(GlobalConfiguration.HA_RAFT_LOG_METADATA));
 
     // #5933: the codec's decode ceiling is a wire-format constant, identical on every node, so the configured
     // entry cap must never sit above it. An entry between the two would pass the submit gate, reach a quorum
@@ -309,12 +393,18 @@ class RaftPropertiesBuilder {
     if (grpcMessageSizeMax > appendBuffer.getSize())
       LogManager.instance().log(RaftPropertiesBuilder.class, Level.INFO,
           """
-          Maximum replicated Raft entry size is %d bytes (arcadedb.ha.appendBufferSize), NOT the %d bytes \
-          of arcadedb.ha.grpcMessageSizeMax: Ratis rejects a single log entry above the appender byte limit \
-          and the leader steps down. Raise arcadedb.ha.appendBufferSize (and arcadedb.ha.writeBufferSize, \
-          which must stay >= appendBufferSize + 8 bytes) if transactions or records bigger than that must \
-          replicate.""",
-          appendBuffer.getSize(), grpcMessageSizeMax);
+          Maximum replicated Raft entry size is %d bytes (arcadedb.ha.appendBufferSize less the framing Ratis \
+          adds to every entry), NOT the %d bytes of arcadedb.ha.grpcMessageSizeMax: Ratis rejects a single log \
+          entry above the appender byte limit and the leader steps down. Raise arcadedb.ha.appendBufferSize \
+          (and arcadedb.ha.writeBufferSize, which must stay >= appendBufferSize + 8 bytes) if transactions or \
+          records bigger than that must replicate.""",
+          maxEntrySize, grpcMessageSizeMax);
+
+    // Issue #8898: Ratis closes the whole division on a long JVM pause, and the in-place restart that followed did
+    // not recover the follower. 0 (default) puts that close out of reach; a leader still steps down on a pause.
+    final long jvmPauseCloseMs = configuration.getValueAsLong(GlobalConfiguration.HA_JVM_PAUSE_CLOSE_THRESHOLD_MS);
+    RaftServerConfigKeys.setCloseThreshold(properties,
+        jvmPauseCloseMs > 0 ? TimeDuration.valueOf(jvmPauseCloseMs, TimeUnit.MILLISECONDS) : JVM_PAUSE_CLOSE_DISABLED);
 
     // Leader lease: consistent reads without round-trip
     RaftServerConfigKeys.Read.setLeaderLeaseEnabled(properties, true);

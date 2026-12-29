@@ -18,20 +18,25 @@
  */
 package com.arcadedb.function.sql.geo;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.geospatial.LSMTreeGeoIndex;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexableSQLFunction;
+import com.arcadedb.query.sql.executor.IndexedFunctionPushdown;
+import com.arcadedb.query.sql.executor.RIDFilter;
 import com.arcadedb.query.sql.parser.BinaryCompareOperator;
 import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.query.sql.parser.FromClause;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityHelper;
 import org.locationtech.spatial4j.shape.Shape;
 
 import java.util.Arrays;
@@ -98,7 +103,8 @@ public abstract class SQLFunctionGeoPredicate extends SQLFunctionAbstract implem
   @Override
   public boolean allowsIndexedExecution(final FromClause target, final BinaryCompareOperator operator, final Object right,
       final CommandContext context, final Expression[] oExpressions) {
-    if (oExpressions == null || oExpressions.length < 1 || target == null)
+    // Only `= true` asks for the candidates of the index (see IndexableSQLFunction.selectsMatches)
+    if (oExpressions == null || oExpressions.length < 1 || target == null || !IndexableSQLFunction.selectsMatches(operator, right))
       return false;
 
     // First argument must be a simple field reference (identifier), not a nested function call
@@ -123,14 +129,35 @@ public abstract class SQLFunctionGeoPredicate extends SQLFunctionAbstract implem
     final DocumentType docType = schema.getType(typeName);
 
     // Look for a GEOSPATIAL index on the field
-    for (final TypeIndex typeIndex : docType.getAllIndexes(true)) {
+    if (resolveGeoIndex(docType, fieldName) == null)
+      return false;
+
+    // A search shape read from the record is the one of each record, not the one the missing record resolves to (issue #13423)
+    return oExpressions.length < 2 || !IndexableSQLFunction.readsTheRecord(oExpressions[1], context);
+  }
+
+  /**
+   * The GEOSPATIAL index on {@code fieldName} a query can use, or null. An index built before shapes were read as written
+   * on the longitude/latitude plane is not one (issue #10210): it holds the complement of a polygon wider than 180 degrees,
+   * so it could leave out a record the predicate matches, which the check after the search cannot bring back. The query
+   * scans the type instead until the index is rebuilt.
+   */
+  private static TypeIndex resolveGeoIndex(final DocumentType docType, final String fieldName) {
+    for (final TypeIndex typeIndex : TypeIndex.filterReadyForQueries(docType.getAllIndexes(true))) {
       if (typeIndex.getType() == Schema.INDEX_TYPE.GEOSPATIAL) {
         final List<String> props = typeIndex.getPropertyNames();
-        if (props != null && props.contains(fieldName))
-          return true;
+        if (props != null && props.contains(fieldName) && isPlanar(typeIndex))
+          return typeIndex;
       }
     }
-    return false;
+    return null;
+  }
+
+  private static boolean isPlanar(final TypeIndex typeIndex) {
+    for (final IndexInternal bucketIndex : typeIndex.getIndexesOnBuckets())
+      if (bucketIndex instanceof LSMTreeGeoIndex geoIndex && !geoIndex.isPlanar())
+        return false;
+    return true;
   }
 
   @Override
@@ -143,6 +170,18 @@ public abstract class SQLFunctionGeoPredicate extends SQLFunctionAbstract implem
   @Override
   public Iterable<Record> searchFromTarget(final FromClause target, final BinaryCompareOperator operator,
       final Object rightValue, final CommandContext context, final Expression[] oExpressions) {
+    return searchFromTarget(target, operator, rightValue, context, oExpressions, IndexedFunctionPushdown.NONE);
+  }
+
+  /**
+   * The candidates of the geospatial index, deciding the {@code @rid} conditions of the block on each candidate's RID before
+   * its record is loaded, and skipping the bucket indexes no accepted RID can be in (issue #9909). The limit is not used:
+   * the candidates are the covering cells' and the exact predicate after the fetch drops some of them.
+   */
+  @Override
+  public Iterable<Record> searchFromTarget(final FromClause target, final BinaryCompareOperator operator,
+      final Object rightValue, final CommandContext context, final Expression[] oExpressions,
+      final IndexedFunctionPushdown pushdown) {
     if (oExpressions == null || oExpressions.length < 1)
       return List.of();
 
@@ -160,17 +199,11 @@ public abstract class SQLFunctionGeoPredicate extends SQLFunctionAbstract implem
 
     final DocumentType docType = schema.getType(typeName);
 
+    // The read permission of the type and of its subtypes is asked before the index is opened, as the walk of their buckets does
+    SecurityHelper.checkReadOnTypeAndSubTypes((DatabaseInternal) context.getDatabase(), docType);
+
     // Resolve the GEOSPATIAL index on this field
-    TypeIndex geoTypeIndex = null;
-    for (final TypeIndex typeIndex : docType.getAllIndexes(true)) {
-      if (typeIndex.getType() == Schema.INDEX_TYPE.GEOSPATIAL) {
-        final List<String> props = typeIndex.getPropertyNames();
-        if (props != null && props.contains(fieldName)) {
-          geoTypeIndex = typeIndex;
-          break;
-        }
-      }
-    }
+    final TypeIndex geoTypeIndex = resolveGeoIndex(docType, fieldName);
 
     if (geoTypeIndex == null)
       return List.of();
@@ -188,7 +221,7 @@ public abstract class SQLFunctionGeoPredicate extends SQLFunctionAbstract implem
     // null element (it is not an LSMTreeGeoIndex), so tolerate one here too rather than turning a schema anomaly into
     // an NPE on the query path. It also wraps instead of copying an array that is already freshly allocated.
     final List<Index> bucketIndexes = Arrays.<Index>asList(geoTypeIndex.getIndexesOnBuckets());
-    return () -> new GeoCandidateIterator(bucketIndexes, searchShape);
+    return () -> new GeoCandidateIterator(bucketIndexes, searchShape, pushdown.ridFilter());
   }
 
   /**
@@ -202,6 +235,8 @@ public abstract class SQLFunctionGeoPredicate extends SQLFunctionAbstract implem
   static class GeoCandidateIterator implements Iterator<Record>, AutoCloseable {
     private final List<Index>   bucketIndexes;
     private final Shape         searchShape;
+    /** Decides the candidates on their RIDs before they are loaded, or null to keep them all (issue #9909). */
+    private final RIDFilter     ridFilter;
     private       int           nextBucket;
     private       IndexCursor   cursor;
     /** Lookahead, named for what it holds rather than for next(): fetchNext() fills it, next() drains it. */
@@ -209,8 +244,13 @@ public abstract class SQLFunctionGeoPredicate extends SQLFunctionAbstract implem
     private       boolean       closed;
 
     GeoCandidateIterator(final List<Index> bucketIndexes, final Shape searchShape) {
+      this(bucketIndexes, searchShape, null);
+    }
+
+    GeoCandidateIterator(final List<Index> bucketIndexes, final Shape searchShape, final RIDFilter ridFilter) {
       this.bucketIndexes = bucketIndexes;
       this.searchShape = searchShape;
+      this.ridFilter = ridFilter;
     }
 
     @Override
@@ -239,9 +279,12 @@ public abstract class SQLFunctionGeoPredicate extends SQLFunctionAbstract implem
 
       while (true) {
         if (cursor != null) {
-          if (cursor.hasNext()) {
-            pending = cursor.next();
-            return;
+          while (cursor.hasNext()) {
+            final Identifiable candidate = cursor.next();
+            if (ridFilter == null || ridFilter.accepts(candidate.getIdentity())) {
+              pending = candidate;
+              return;
+            }
           }
           cursor.close();
           cursor = null;
@@ -251,8 +294,11 @@ public abstract class SQLFunctionGeoPredicate extends SQLFunctionAbstract implem
           return;
 
         final Index bucketIndex = bucketIndexes.get(nextBucket++);
-        if (bucketIndex instanceof final LSMTreeGeoIndex geoIndex)
-          cursor = geoIndex.get(new Object[] { searchShape }, -1);
+        if (bucketIndex instanceof final LSMTreeGeoIndex geoIndex) {
+          final boolean bucketCanMatch = ridFilter == null || ridFilter.acceptsBucket(geoIndex.getAssociatedBucketId());
+          if (bucketCanMatch)
+            cursor = geoIndex.get(new Object[] { searchShape }, -1);
+        }
       }
     }
 

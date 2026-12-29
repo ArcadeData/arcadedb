@@ -18,15 +18,14 @@
  */
 package com.arcadedb.function.path;
 
+import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
 
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-
 /**
- * path.slice(path, from, [to]) - Extract a subpath from a path.
+ * path.slice(path, offset = 0, length = -1) - Extract a subpath from a path, as APOC's {@code apoc.path.slice}: the
+ * {@code length} relationships starting at relationship {@code offset}. A length of -1 reads to the end of the path; a
+ * negative offset counts as 0.
  *
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
  */
@@ -38,7 +37,7 @@ public class PathSlice extends AbstractPathFunction {
 
   @Override
   public int getMinArgs() {
-    return 2;
+    return 1;
   }
 
   @Override
@@ -48,68 +47,42 @@ public class PathSlice extends AbstractPathFunction {
 
   @Override
   public String getDescription() {
-    return "Extract a subpath from index 'from' to 'to' (based on relationship count)";
+    return "Extract the subpath of 'length' relationships starting at relationship 'offset' (length -1 = to the end)";
   }
 
   @Override
-  @SuppressWarnings("unchecked")
   public Object execute(final Object[] args, final CommandContext context) {
     if (args[0] == null)
       return null;
 
-    final int from = args[1] != null ? ((Number) args[1]).intValue() : 0;
+    // A TraversalPath in, a TraversalPath out: the path a MATCH pattern binds used to answer null (issue #9913)
+    final TraversalPath path = requirePath(args[0]);
+    final int relCount = path.length();
+    final long offset = wholeNumber(args.length > 1 ? args[1] : null, 0L, "offset");
+    final long length = wholeNumber(args.length > 2 ? args[2] : null, -1L, "length");
 
-    List<Object> nodes;
-    List<Object> rels;
+    // Issue #12109: the third argument is a LENGTH, as in APOC, not an end index: slice(p, 1, 1) is the second
+    // relationship, and -1 (the default) reads to the end. Any other negative length is an empty slice. An empty slice
+    // yields a zero-relationship path holding the node it starts at, not null (issue #4707).
+    final int from = (int) Math.max(0L, Math.min(offset, relCount));
+    final int to;
+    if (length == -1L)
+      to = relCount;
+    else if (length < 0L)
+      to = from;
+    else
+      to = from + (int) Math.min(length, relCount - from);
+    return path.subPath(from, to);
+  }
 
-    if (args[0] instanceof Map) {
-      final Map<String, Object> pathMap = (Map<String, Object>) args[0];
-      nodes = (List<Object>) pathMap.get("nodes");
-      rels = (List<Object>) pathMap.get("relationships");
-    } else if (args[0] instanceof List) {
-      // Assume alternating node/rel list
-      nodes = new ArrayList<>();
-      rels = new ArrayList<>();
-      final List<?> elements = (List<?>) args[0];
-      for (int i = 0; i < elements.size(); i++) {
-        if (i % 2 == 0) {
-          nodes.add(elements.get(i));
-        } else {
-          rels.add(elements.get(i));
-        }
-      }
-    } else {
-      return null;
-    }
-
-    if (nodes == null || rels == null)
-      return null;
-
-    final int relCount = rels.size();
-    final int to = args.length > 2 && args[2] != null ? ((Number) args[2]).intValue() : relCount;
-
-    // Clamp the bounds. An empty slice (from == to, or from == relCount, i.e. slicing at the path's
-    // end) yields a zero-relationship path containing just the boundary node, not null (issue #4707).
-    final int actualFrom = Math.max(0, Math.min(from, relCount));
-    final int actualTo = Math.max(actualFrom, Math.min(relCount, to));
-
-    final List<Object> slicedNodes = new ArrayList<>();
-    final List<Object> slicedRels = new ArrayList<>();
-
-    // Nodes are indexed: node[i] -rel[i]-> node[i+1]
-    for (int i = actualFrom; i <= actualTo && i < nodes.size(); i++) {
-      slicedNodes.add(nodes.get(i));
-    }
-    for (int i = actualFrom; i < actualTo && i < rels.size(); i++) {
-      slicedRels.add(rels.get(i));
-    }
-
-    final Map<String, Object> result = new LinkedHashMap<>();
-    result.put("_type", "path");
-    result.put("nodes", slicedNodes);
-    result.put("relationships", slicedRels);
-    result.put("length", slicedRels.size());
-
-    return result;
+  /** A whole number, {@code defaultValue} for null; anything but a number is a type error, not a ClassCastException. */
+  private long wholeNumber(final Object value, final long defaultValue, final String argumentName) {
+    if (value == null)
+      return defaultValue;
+    if (value instanceof Number)
+      // Issue #10850: a whole number - intValue() read 1.9 as 1 and wrapped 4294967297 to 1. The index stays a long until
+      // it is clamped to the path, so one past the int range means "past the end" as it should
+      return CypherFunctionHelper.requireWholeNumberArgument(value, getName(), argumentName);
+    throw CypherFunctionHelper.typeMismatch(getName(), "an INTEGER", value);
   }
 }

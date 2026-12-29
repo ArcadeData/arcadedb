@@ -23,7 +23,9 @@ import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.PageManager;
+import com.arcadedb.engine.ScanReadAheadBudget;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
@@ -34,6 +36,7 @@ import javax.management.ObjectName;
 import java.io.*;
 import java.lang.management.*;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.*;
 
 public class Profiler {
@@ -45,7 +48,7 @@ public class Profiler {
    */
   private static final String[] DB_STAT_KEYS = { "writeTx", "readTx", "txRollbacks", "createRecord", "readRecord",
       "updateRecord", "deleteRecord", "queries", "commands", "scanType", "scanBucket", "iterateType", "iterateBucket",
-      "countType", "countBucket", "indexCompactions" };
+      "countType", "countBucket", "indexCompactions", "recountPublishesRefused", "lightEdgeCensusFallbacks" };
 
   // Indexes into the per-database accumulator array. Entries [0, MONOTONIC_STATS) are the ones carried across a
   // database close (see retainedStats); the rest are instantaneous and are re-read from the open databases only.
@@ -65,22 +68,38 @@ public class Profiler {
   private static final int STAT_COUNT_TYPE        = 13;
   private static final int STAT_COUNT_BUCKET      = 14;
   private static final int STAT_INDEX_COMPACTIONS = 15;
-  private static final int STAT_WAL_PAGES_WRITTEN = 16;
-  private static final int STAT_WAL_BYTES_WRITTEN = 17;
+  // #9235: count() recomputes a bucket could not cache because a replicated apply wrote it without its lock during
+  // the scan (#8649). Monotonic, and inside the retained range: a follower whose counters keep being refused is
+  // exactly the one an operator alerts on, and a close must not make that history disappear.
+  private static final int STAT_RECOUNT_PUBLISHES_REFUSED = 16;
+  // #10100: lightweight-edge census builds that failed, each leaving every edge of one list to walk it alone. Monotonic and
+  // inside the retained range, for the reason above: the databases that keep failing are the ones an operator alerts on.
+  private static final int STAT_LIGHT_EDGE_CENSUS_FALLBACKS = 17;
+  private static final int STAT_WAL_PAGES_WRITTEN = 18;
+  private static final int STAT_WAL_BYTES_WRITTEN = 19;
   // #6526: monotonic, and it belongs INSIDE the retained range - a durability-flag flipper is exactly the kind of
   // caller (a bulk load through GraphBatch) that opens a database, does its work and closes it, so a counter that
   // went back to zero on that close would be zero every time anybody looked at it.
-  private static final int STAT_ASYNC_BOUNDARY_COMMITS = 18;
-  private static final int MONOTONIC_STATS        = 19;
-  private static final int STAT_WAL_TOTAL_FILES   = 19;
-  private static final int STAT_OPEN_FILES        = 20;
-  private static final int STAT_MAX_OPEN_FILES    = 21;
-  private static final int STAT_ASYNC_QUEUE       = 22;
-  private static final int STAT_ASYNC_PARALLEL    = 23;
+  private static final int STAT_ASYNC_BOUNDARY_COMMITS = 20;
+  // #10509: the group commit (commits that shared a WAL flush, and the flushes) and the commit file locks (releases and their
+  // hold time, hand-offs to a waiting commit and their time). Monotonic, the times in microseconds: their rates divide into
+  // the average hold and hand-off, which is what a queue of commits on one type grows on
+  private static final int STAT_WAL_GROUP_COMMITS = 21;
+  private static final int STAT_WAL_GROUP_COMMIT_SYNCS = 22;
+  private static final int STAT_COMMIT_LOCK_HOLDS = 23;
+  private static final int STAT_COMMIT_LOCK_HOLD_MICROS = 24;
+  private static final int STAT_COMMIT_LOCK_HAND_OFFS = 25;
+  private static final int STAT_COMMIT_LOCK_HAND_OFF_MICROS = 26;
+  private static final int MONOTONIC_STATS        = 27;
+  private static final int STAT_WAL_TOTAL_FILES   = 27;
+  private static final int STAT_OPEN_FILES        = 28;
+  private static final int STAT_MAX_OPEN_FILES    = 29;
+  private static final int STAT_ASYNC_QUEUE       = 30;
+  private static final int STAT_ASYNC_PARALLEL    = 31;
   // #6526 review round 4: instantaneous, and firmly on this side of MONOTONIC_STATS - it returns to zero as the
   // retired workers finish, so carrying it across a close would make a gauge that only ever grows.
-  private static final int STAT_ASYNC_RETIRING    = 24;
-  private static final int STATS_COUNT            = 25;
+  private static final int STAT_ASYNC_RETIRING    = 32;
+  private static final int STATS_COUNT            = 33;
 
   /**
    * Registered database INSTANCES, compared by identity.
@@ -119,7 +138,8 @@ public class Profiler {
   private static volatile File[] canonicalDiskSpaceDirectory;
 
   /**
-   * The overlay {@link #diskSpaceDirectory()} reads the database directory through. An empty
+   * The overlay {@link #diskSpaceDirectory()} reads the database directory through when no server has published
+   * its own (see {@link #publishedDiskSpaceSettings}). An empty
    * {@link ContextConfiguration} is a pure proxy for the process-wide settings - it holds nothing and nothing here
    * writes to it - so one shared instance is what a per-call {@code new} was already asking for.
    * <p>
@@ -127,6 +147,23 @@ public class Profiler {
    * to be reading a disk figure, which is not what any caller of this class means to do.
    */
   private static final ContextConfiguration GLOBAL_SETTINGS = new ContextConfiguration(); // READ-ONLY: see above
+
+  /**
+   * The configurations of the servers running in this JVM, in start order (issue #7869). A server publishes its own
+   * {@link ContextConfiguration} here on start and withdraws it on stop, because that is where
+   * {@code arcadedb.server.databaseDirectory} set in {@code config/server-configuration.json} lands: the file never
+   * reaches the {@link GlobalConfiguration} enum, so {@link #GLOBAL_SETTINGS} alone measured the enum default while
+   * the databases sat on another filesystem.
+   * <p>
+   * A list rather than one slot because a JVM can run more than one server (embedded HA, tests): the profiler is a
+   * singleton and reports ONE directory, the most recently started server's, and stopping that one hands the report
+   * back to the one still running rather than to the enum default. Guarded by its own monitor; the read path goes
+   * through {@link #diskSpaceSettings} and never takes it.
+   */
+  private static final List<ContextConfiguration> publishedDiskSpaceSettings = new ArrayList<>();
+
+  /** The last entry of {@link #publishedDiskSpaceSettings}, or {@link #GLOBAL_SETTINGS} when none is published. */
+  private static volatile ContextConfiguration diskSpaceSettings = GLOBAL_SETTINGS;
 
   protected Profiler() {
   }
@@ -187,6 +224,11 @@ public class Profiler {
    * a transient DIP, which is exactly the counter-reset artifact this whole change exists to eliminate. Letting the
    * read throw instead surfaces as a failed scrape, which Prometheus already handles by carrying the last value
    * forward. A wrong number is worse than a missing one here.
+   * <p>
+   * That holds for the MONOTONIC sources. The open-file gauges are different: the file manager is read with no open check
+   * ({@link #fileManagerOf}), because {@link DatabaseInternal#getFileManager()} refuses from the start of a close while the
+   * database stays registered until its end, so every snapshot taken during a close used to fail on a database that was only
+   * being counted (#15075). {@link FileManager#getStats()} is documented to stay callable after the close.
    */
   private long[] collectDatabaseStats() {
     final long[] acc = new long[STATS_COUNT];
@@ -199,7 +241,7 @@ public class Profiler {
       final Map<String, Object> walStats = accumulateMonotonic(acc, db);
       acc[STAT_WAL_TOTAL_FILES] += statOf(walStats, "logFiles");
 
-      final FileManager.FileManagerStats fStats = db.getFileManager().getStats();
+      final FileManager.FileManagerStats fStats = fileManagerOf(db).getStats();
       acc[STAT_OPEN_FILES] += fStats.totalOpenFiles;
       acc[STAT_MAX_OPEN_FILES] += fStats.maxOpenFiles;
 
@@ -237,6 +279,12 @@ public class Profiler {
     final Map<String, Object> walStats = db.getTransactionManager().getStats();
     acc[STAT_WAL_PAGES_WRITTEN] += statOf(walStats, "pagesWritten");
     acc[STAT_WAL_BYTES_WRITTEN] += statOf(walStats, "bytesWritten");
+    acc[STAT_WAL_GROUP_COMMITS] += statOf(walStats, "groupCommits");
+    acc[STAT_WAL_GROUP_COMMIT_SYNCS] += statOf(walStats, "groupCommitSyncs");
+    acc[STAT_COMMIT_LOCK_HOLDS] += statOf(walStats, "commitLockHolds");
+    acc[STAT_COMMIT_LOCK_HOLD_MICROS] += TimeUnit.NANOSECONDS.toMicros(statOf(walStats, "commitLockHoldNanos"));
+    acc[STAT_COMMIT_LOCK_HAND_OFFS] += statOf(walStats, "commitLockHandOffs");
+    acc[STAT_COMMIT_LOCK_HAND_OFF_MICROS] += TimeUnit.NANOSECONDS.toMicros(statOf(walStats, "commitLockHandOffNanos"));
 
     // #6526: DatabaseAsyncExecutorImpl.getStats() is lock-free and documented to stay callable on a shut-down
     // executor, which is the property this method requires of every source it reads - unregisterDatabase() calls it
@@ -256,6 +304,17 @@ public class Profiler {
    */
   private static DatabaseAsyncExecutorImpl asyncIfExists(final DatabaseInternal db) {
     return db instanceof final LocalDatabase local ? local.getAsyncIfExists() : null;
+  }
+
+  /**
+   * The file manager of a registered database, read for its counters only. A database stays in the registry until the END of its
+   * close - after the page flush, the file close and the WAL close - while {@link DatabaseInternal#getFileManager()} refuses from the
+   * START of it, so a snapshot taken in between (a scrape of {@code /prometheus}, {@code GET /api/v1/server}) threw
+   * {@code DatabaseIsClosedException} for a database it was only counting. The counters of {@link FileManager#getStats()} are plain
+   * reads that stay valid after the close, and the open-file figure of a closing database is simply what it holds at that moment.
+   */
+  private static FileManager fileManagerOf(final DatabaseInternal db) {
+    return db instanceof final LocalDatabase local ? local.getFileManagerWhileFenced() : db.getFileManager();
   }
 
   /**
@@ -299,6 +358,8 @@ public class Profiler {
     final long countType = dbStats[STAT_COUNT_TYPE];
     final long countBucket = dbStats[STAT_COUNT_BUCKET];
     final long indexCompactions = dbStats[STAT_INDEX_COMPACTIONS];
+    final long recountPublishesRefused = dbStats[STAT_RECOUNT_PUBLISHES_REFUSED];
+    final long lightEdgeCensusFallbacks = dbStats[STAT_LIGHT_EDGE_CENSUS_FALLBACKS];
 
     // PageManager is a JVM-wide singleton; counters are global, not per-DB.
     // Reading them once outside the loop avoids multiplying by databases.size().
@@ -315,6 +376,7 @@ public class Profiler {
     final long concurrentModificationExceptions = pStats.concurrentModificationExceptions;
     final long edgeAppendMerges = pStats.edgeAppendMerges;
     final long txPageSlotMerges = pStats.txPageSlotMerges;
+    final long edgeListHeadMerges = pStats.edgeListHeadMerges;
     final long mergesDeclinedByCoverage = pStats.mergesDeclinedByCoverage;
     final long chunkChainReadRevalidations = pStats.chunkChainReadRevalidations;
     final long chunkChainReadRetries = pStats.chunkChainReadRetries;
@@ -349,11 +411,20 @@ public class Profiler {
     json.put("walPagesWritten", new JSONObject().put("count", walPagesWritten));
     json.put("walBytesWritten", new JSONObject().put("space", walBytesWritten));
     json.put("walTotalFiles", walTotalFiles);
+    // #10509: commits per shared WAL flush (arcadedb.txWalGroupCommit), and the average hold and hand-off of the commit locks
+    json.put("walGroupCommits", new JSONObject().put("count", dbStats[STAT_WAL_GROUP_COMMITS]));
+    json.put("walGroupCommitSyncs", new JSONObject().put("count", dbStats[STAT_WAL_GROUP_COMMIT_SYNCS]));
+    json.put("commitLockHolds", new JSONObject().put("count", dbStats[STAT_COMMIT_LOCK_HOLDS]));
+    json.put("commitLockHoldTime", new JSONObject().put("count", dbStats[STAT_COMMIT_LOCK_HOLD_MICROS]));
+    json.put("commitLockHandOffs", new JSONObject().put("count", dbStats[STAT_COMMIT_LOCK_HAND_OFFS]));
+    json.put("commitLockHandOffTime", new JSONObject().put("count", dbStats[STAT_COMMIT_LOCK_HAND_OFF_MICROS]));
     json.put("concurrentModificationExceptions", new JSONObject().put("count", concurrentModificationExceptions));
     // #5608: the three page-merge counters travel WITH concurrentModificationExceptions on purpose - a merge that
     // stops firing shows up as conflicts here and declines there, and neither half means anything alone.
     json.put("edgeAppendMerges", new JSONObject().put("count", edgeAppendMerges));
     json.put("txPageSlotMerges", new JSONObject().put("count", txPageSlotMerges));
+    // #11498: the same-record twin of txPageSlotMerges - two transactions that both moved a vertex's edge-list head
+    json.put("edgeListHeadMerges", new JSONObject().put("count", edgeListHeadMerges));
     json.put("mergesDeclinedByCoverage", new JSONObject().put("count", mergesDeclinedByCoverage));
     // #6217: the read-path twin of txPageSlotMerges - a chunked read that met a moved page and completed anyway -
     // and, next to it, the reads that had to restart because the record itself had moved.
@@ -373,6 +444,21 @@ public class Profiler {
     json.put("queryHeapReservedPeak", new JSONObject().put("space", QueryHeapBudget.getPeakReservedBytes()));
     json.put("queryHeapBudget", new JSONObject().put("space", QueryHeapBudget.getLimitBytes()));
     json.put("queryHeapRefusals", new JSONObject().put("count", QueryHeapBudget.getRefusals()));
+    // #9404: BATCHES A SCAN READ WITH ITS READ-AHEAD REDUCED BECAUSE THE BUDGET WAS NEARLY FULL: A REASON FOR A SLOW SCAN
+    json.put("queryHeapScanShrinks", new JSONObject().put("count", QueryHeapBudget.getScanBatchesShrunk()));
+    json.put("scanReadAheadReserved", new JSONObject().put("space", ScanReadAheadBudget.getReservedBytes()));
+    json.put("scanReadAheadReservedPeak", new JSONObject().put("space", ScanReadAheadBudget.getPeakReservedBytes()));
+    json.put("scanReadAheadLimit", new JSONObject().put("space", ScanReadAheadBudget.getLimitBytes()));
+    // #9518: THE REQUESTS OF REMOTE CLIENTS THE ADMISSION GATE STARTED, KEPT WAITING AND REFUSED
+    final QueryAdmissionGate admissionGate = QueryAdmissionGate.getInstance();
+    json.put("queryAdmissionRunning", new JSONObject().put("value", admissionGate.getRunning()));
+    json.put("queryAdmissionQueued", new JSONObject().put("value", admissionGate.getQueued()));
+    json.put("queryAdmissionAdmitted", new JSONObject().put("count", admissionGate.getAdmitted()));
+    json.put("queryAdmissionAdmittedAfterWaiting", new JSONObject().put("count", admissionGate.getAdmittedAfterWaiting()));
+    json.put("queryAdmissionRefused", new JSONObject().put("count", admissionGate.getRefused()));
+    json.put("queryAdmissionHeapDeferrals", new JSONObject().put("count", admissionGate.getHeapDeferrals()));
+    // IN MS, LIKE snapshotBarrierTime
+    json.put("queryAdmissionWaitTime", new JSONObject().put("count", admissionGate.getTotalWaitNanos() / 1_000_000));
     json.put("commands", new JSONObject().put("count", commands));
     json.put("scanType", new JSONObject().put("count", scanType));
     json.put("scanBucket", new JSONObject().put("count", scanBucket));
@@ -385,6 +471,10 @@ public class Profiler {
     json.put("readCachePages", new JSONObject().put("count", readCachePages));
     json.put("writeCachePages", new JSONObject().put("count", writeCachePages));
     json.put("indexCompactions", new JSONObject().put("count", indexCompactions));
+    // #9235: a follower whose count(*) keeps being a full scan shows up here as a steadily climbing rate (#8649)
+    json.put("recountPublishesRefused", new JSONObject().put("count", recountPublishesRefused));
+    // #10100: a climbing rate is a database whose super-node lists are being walked edge by edge instead of counted once
+    json.put("lightEdgeCensusFallbacks", new JSONObject().put("count", lightEdgeCensusFallbacks));
 
     // #6116: the point-in-time snapshot windows of #6075. The five instantaneous readings are per-window state and
     // go back to zero when the last window closes (so they must never be read as counters, #5636); the three totals
@@ -494,13 +584,67 @@ public class Profiler {
   }
 
   /**
+   * Makes the disk figures describe the database directory {@code configuration} names (issue #7869). Called by a
+   * server once its configuration file is loaded, so that {@code GET /api/v1/server}, the Studio disk card and the
+   * server's own low-disk warning read the directory through the same {@link ContextConfiguration}. The
+   * configuration is read on every report rather than copied, so a later change to the setting is followed.
+   * <p>
+   * The most recent publication wins. Pair every call with {@link #withdrawDiskSpaceConfiguration}; a {@code null}
+   * is ignored. Publications are tracked by identity, so two servers constructed with the SAME
+   * {@link ContextConfiguration} instance share one entry: the first of them to stop withdraws it for both.
+   */
+  public static void publishDiskSpaceConfiguration(final ContextConfiguration configuration) {
+    if (configuration == null)
+      return;
+    synchronized (publishedDiskSpaceSettings) {
+      removeByIdentity(configuration);
+      publishedDiskSpaceSettings.add(configuration);
+      diskSpaceSettings = configuration;
+    }
+  }
+
+  /**
+   * Withdraws a configuration published with {@link #publishDiskSpaceConfiguration}. The disk figures then describe
+   * the most recently published configuration still present, or the process-wide settings if there is none. A
+   * configuration that was never published, or a {@code null}, is ignored.
+   */
+  public static void withdrawDiskSpaceConfiguration(final ContextConfiguration configuration) {
+    if (configuration == null)
+      return;
+    synchronized (publishedDiskSpaceSettings) {
+      removeByIdentity(configuration);
+      diskSpaceSettings = publishedDiskSpaceSettings.isEmpty() ?
+          GLOBAL_SETTINGS :
+          publishedDiskSpaceSettings.getLast();
+    }
+  }
+
+  /** Test support: forgets every published configuration. */
+  static void clearDiskSpaceConfigurations() {
+    synchronized (publishedDiskSpaceSettings) {
+      publishedDiskSpaceSettings.clear();
+      diskSpaceSettings = GLOBAL_SETTINGS;
+    }
+  }
+
+  // By identity, not equals(): two servers may well carry equal configurations and each must withdraw its own.
+  private static void removeByIdentity(final ContextConfiguration configuration) {
+    publishedDiskSpaceSettings.removeIf(c -> c == configuration);
+  }
+
+  /**
    * The directory whose filesystem the disk figures describe (issue #7223).
    * <p>
-   * The profiler has no {@link ContextConfiguration} of its own - it is a JVM-wide singleton that predates any
-   * server - so it reads the process-wide setting through {@link #GLOBAL_SETTINGS}, an empty one, which is what
-   * {@link ContextConfiguration#getValueAsString(GlobalConfiguration)} falls back to. That resolves to the same
-   * directory the server's own low-disk warning measures, so the two never describe different filesystems while
-   * reporting the same thing.
+   * The profiler is a JVM-wide singleton that predates any server, so it has no {@link ContextConfiguration} of its
+   * own. A running server publishes its configuration through {@link #publishDiskSpaceConfiguration} and the
+   * directory is resolved from that - the same configuration, and the same {@link FileUtils#resolveDiskSpaceDirectory}
+   * call, the server's low-disk warning uses, so the two describe the same filesystem. Issue #7869: reading only the
+   * process-wide settings did NOT achieve that, because a directory set in the server configuration file never
+   * reaches the {@link GlobalConfiguration} enum.
+   * <p>
+   * With no server published (embedded use), it reads the process-wide setting through {@link #GLOBAL_SETTINGS}, an
+   * empty configuration, which is what {@link ContextConfiguration#getValueAsString(GlobalConfiguration)} falls back
+   * to.
    * <p>
    * Canonicalised, because the path is REPORTED here and not only measured: the working-directory fallback is
    * {@code "."}, which names no filesystem to a reader looking at a disk figure they do not believe.
@@ -511,7 +655,7 @@ public class Profiler {
    * reporting the parent directory after the configured one is finally created.
    */
   private static File diskSpaceDirectory() {
-    final File dir = FileUtils.resolveDiskSpaceDirectory(GLOBAL_SETTINGS).getAbsoluteFile();
+    final File dir = FileUtils.resolveDiskSpaceDirectory(diskSpaceSettings).getAbsoluteFile();
 
     final File[] memo = canonicalDiskSpaceDirectory;
     if (memo != null && memo[0].equals(dir))
@@ -566,6 +710,8 @@ public class Profiler {
       final long countType = dbStats[STAT_COUNT_TYPE];
       final long countBucket = dbStats[STAT_COUNT_BUCKET];
       final long indexCompactions = dbStats[STAT_INDEX_COMPACTIONS];
+      final long recountPublishesRefused = dbStats[STAT_RECOUNT_PUBLISHES_REFUSED];
+      final long lightEdgeCensusFallbacks = dbStats[STAT_LIGHT_EDGE_CENSUS_FALLBACKS];
 
       // PageManager is a JVM-wide singleton; read once, not per-DB.
       final PageManager.PPageManagerStats pStats = PageManager.INSTANCE.getStats();
@@ -581,6 +727,7 @@ public class Profiler {
       final long concurrentModificationExceptions = pStats.concurrentModificationExceptions;
       final long edgeAppendMerges = pStats.edgeAppendMerges;
       final long txPageSlotMerges = pStats.txPageSlotMerges;
+      final long edgeListHeadMerges = pStats.edgeListHeadMerges;
       final long mergesDeclinedByCoverage = pStats.mergesDeclinedByCoverage;
       final long chunkChainReadRevalidations = pStats.chunkChainReadRevalidations;
       final long chunkChainReadRetries = pStats.chunkChainReadRetries;
@@ -641,10 +788,23 @@ public class Profiler {
         "%n    scanType=%d scanBucket=%d iterateType=%d iterateBucket=%d countType=%d countBucket=%d".formatted(scanType,
           scanBucket, iterateType,
           iterateBucket, countType, countBucket));
+      // #9235: recomputes of a bucket counter that could not be cached because a replicated apply ran under the scan
+      buffer.append("%n    recountPublishesRefused=%d".formatted(recountPublishesRefused));
+      // #10100: lightweight-edge lists the census could not count, so that each of their edges walks the list alone
+      buffer.append("%n    lightEdgeCensusFallbacks=%d".formatted(lightEdgeCensusFallbacks));
 
-      buffer.append("%n QUERY-HEAP reserved=%s peak=%s budget=%s refusals=%d".formatted(
+      buffer.append("%n QUERY-HEAP reserved=%s peak=%s budget=%s refusals=%d scanShrinks=%d".formatted(
           FileUtils.getSizeAsString(QueryHeapBudget.getReservedBytes()), FileUtils.getSizeAsString(QueryHeapBudget.getPeakReservedBytes()),
-          FileUtils.getSizeAsString(QueryHeapBudget.getLimitBytes()), QueryHeapBudget.getRefusals()));
+          FileUtils.getSizeAsString(QueryHeapBudget.getLimitBytes()), QueryHeapBudget.getRefusals(),
+          QueryHeapBudget.getScanBatchesShrunk()));
+      buffer.append("%n SCAN-READ-AHEAD reserved=%s peak=%s limit=%s".formatted(
+          FileUtils.getSizeAsString(ScanReadAheadBudget.getReservedBytes()),
+          FileUtils.getSizeAsString(ScanReadAheadBudget.getPeakReservedBytes()),
+          FileUtils.getSizeAsString(ScanReadAheadBudget.getLimitBytes())));
+      final QueryAdmissionGate admissionGate = QueryAdmissionGate.getInstance();
+      buffer.append("%n QUERY-ADMISSION running=%d queued=%d admitted=%d afterWaiting=%d refused=%d heapDeferrals=%d waitTime=%dms".formatted(
+          admissionGate.getRunning(), admissionGate.getQueued(), admissionGate.getAdmitted(), admissionGate.getAdmittedAfterWaiting(),
+          admissionGate.getRefused(), admissionGate.getHeapDeferrals(), admissionGate.getTotalWaitNanos() / 1_000_000));
 
       buffer.append("%n INDEXES compactions=%d".formatted(indexCompactions));
 
@@ -656,8 +816,8 @@ public class Profiler {
       // #5608: read this line together with concModExceptions above. Contention absorbed by a merge never becomes a
       // retry; a jump in mergesDeclined with a dip in the two merge counters is a writer dirtying a mergeable page
       // without declaring its coverage (see MutablePage.beginCoveredWrite).
-      buffer.append("%n    edgeAppendMerges=%d txPageSlotMerges=%d mergesDeclinedByCoverage=%d".formatted(
-          edgeAppendMerges, txPageSlotMerges, mergesDeclinedByCoverage));
+      buffer.append("%n    edgeAppendMerges=%d txPageSlotMerges=%d edgeListHeadMerges=%d mergesDeclinedByCoverage=%d".formatted(
+          edgeAppendMerges, txPageSlotMerges, edgeListHeadMerges, mergesDeclinedByCoverage));
 
       // #6217: the same reading, one line down, for the READ path of a record too big for its page. Revalidations are
       // false conflicts that did not happen; retries are reads thrown away because the record really had moved.
@@ -687,6 +847,16 @@ public class Profiler {
       buffer.append(
         "%n WAL totalFiles=%d pagesWritten=%d bytesWritten=%s".formatted(walTotalFiles, walPagesWritten,
           FileUtils.getSizeAsString(walBytesWritten)));
+
+      // #10509: the averages, which is what the counters are for
+      final long groupSyncs = dbStats[STAT_WAL_GROUP_COMMIT_SYNCS];
+      final long lockHolds = dbStats[STAT_COMMIT_LOCK_HOLDS];
+      final long lockHandOffs = dbStats[STAT_COMMIT_LOCK_HAND_OFFS];
+      buffer.append(
+        "%n    groupCommits=%d syncs=%d commitsPerSync=%d commitLocks holds=%d avgHold=%,dus handOffs=%d avgHandOff=%,dus".formatted(
+          dbStats[STAT_WAL_GROUP_COMMITS], groupSyncs, groupSyncs > 0 ? dbStats[STAT_WAL_GROUP_COMMITS] / groupSyncs : 0L,
+          lockHolds, lockHolds > 0 ? dbStats[STAT_COMMIT_LOCK_HOLD_MICROS] / lockHolds : 0L, lockHandOffs,
+          lockHandOffs > 0 ? dbStats[STAT_COMMIT_LOCK_HAND_OFF_MICROS] / lockHandOffs : 0L));
 
       buffer.append("%n FILE-MANAGER FS=%s/%s on '%s' openFiles=%d maxFilesOpened=%d".formatted(
         FileUtils.getSizeAsString(freeSpaceInMB), FileUtils.getSizeAsString(totalSpaceInMB), diskDir.getPath(),

@@ -18,8 +18,10 @@
  */
 package com.arcadedb.engine.timeseries;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.schema.Type;
 
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -45,9 +47,9 @@ import java.util.List;
  * </pre>
  * Column indexes are ordinals among the <b>non-timestamp</b> columns of the type, the same order
  * used by the {@code Object[][]} form of the append API. A column left untouched on a row reads back as
- * what a {@code null} reads back as on that column - the absent marker where it can carry one, zero
- * elsewhere - which is the same thing the {@code Object[][]} path stores for a {@code null} (issue #7743,
- * see {@link #rawNull}).
+ * what a {@code null} reads back as on that column - the absent marker on a floating-point column, and on an
+ * integral, boolean or datetime one a sample with no value ({@link #isNull}, issue #9721) - which is the same
+ * thing the {@code Object[][]} path stores for a {@code null} (issue #7743, see {@link #rawNull}).
  * <p>
  * A batch is a plain buffer with no synchronization: fill it on one thread, then append it.
  * {@link #clear()} makes it reusable across batches without reallocating the column arrays.
@@ -63,6 +65,8 @@ public class TimeSeriesBatch implements TimeSeriesRowSource {
   private static final long ABSENT_DOUBLE_BITS = Double.doubleToRawLongBits(TimeSeriesNaN.ABSENT);
   private static final long ABSENT_FLOAT_BITS  = Float.floatToRawIntBits((float) TimeSeriesNaN.ABSENT);
 
+  // ORDER MATTERS: the numeric kinds (DOUBLE up to BYTE, the datetimes being LONG) come first and BOOLEAN, STRING and TEXT after
+  // them, which ColumnDefinition.storableValue relies on (kind <= KIND_BYTE means "numeric"); KindOrderingTest pins it.
   static final byte KIND_DOUBLE   = 0;
   static final byte KIND_FLOAT    = 1;
   static final byte KIND_LONG     = 2;
@@ -76,6 +80,7 @@ public class TimeSeriesBatch implements TimeSeriesRowSource {
   // whose schema predates issue #5475 can still carry one.
   static final byte KIND_TEXT     = 8;
 
+  private final Database           database;
   private final ColumnDefinition[] columns;
   private final byte[]             kinds;
   /** {@link #rawNull} per column, precomputed: the raw bits a column with no value set reads back as. */
@@ -88,6 +93,12 @@ public class TimeSeriesBatch implements TimeSeriesRowSource {
   private final int[]              absentMarkerColumns;
   private       long[]             timestamps;
   private final long[][]           rawValues;
+  /**
+   * Per column whose absence is not a value ({@link #tracksNull}), a bitmap of the rows a value was SET on (issue #9721); null for
+   * every other column. A set bit is a value, so a row nothing was written to is absent without any work on the row itself:
+   * {@link #clear()} zeroes the words it used, and a fresh row lies past them.
+   */
+  private final long[][]           present;
   private final String[][]         stringValues;
   private       int                size;
   // Rows written by a previous fill, i.e. the prefix whose column slots still hold stale values and
@@ -101,6 +112,21 @@ public class TimeSeriesBatch implements TimeSeriesRowSource {
    * @param capacity    expected number of samples; the batch grows on demand if exceeded
    */
   public TimeSeriesBatch(final List<ColumnDefinition> typeColumns, final int capacity) {
+    this(typeColumns, capacity, null);
+  }
+
+  /**
+   * Creates a batch for the given type columns, whose {@link #setValue} reads a date or an instant given as text through
+   * {@code database}, with its formats and its time zone, as an {@code INSERT} does.
+   *
+   * @param typeColumns the full column list of the TimeSeries type, timestamp column included
+   * @param capacity    expected number of samples; the batch grows on demand if exceeded
+   * @param database    the database of the type, or {@code null} to read such text with the default formats and the JVM's time zone,
+   *                    which names another instant than an {@code INSERT} does whenever that zone is not UTC. Use
+   *                    {@link TimeSeriesEngine#newBatch(int)}, which passes it
+   */
+  public TimeSeriesBatch(final List<ColumnDefinition> typeColumns, final int capacity, final Database database) {
+    this.database = database;
     int valueColumns = 0;
     for (final ColumnDefinition col : typeColumns)
       if (col.getRole() != ColumnDefinition.ColumnRole.TIMESTAMP)
@@ -110,6 +136,7 @@ public class TimeSeriesBatch implements TimeSeriesRowSource {
     this.kinds = new byte[valueColumns];
     this.nullRaw = new long[valueColumns];
     this.rawValues = new long[valueColumns][];
+    this.present = new long[valueColumns][];
     this.stringValues = new String[valueColumns][];
 
     final int initialCapacity = Math.max(1, capacity);
@@ -129,6 +156,8 @@ public class TimeSeriesBatch implements TimeSeriesRowSource {
         stringValues[colIdx] = new String[initialCapacity];
       else
         rawValues[colIdx] = new long[initialCapacity];
+      if (tracksNull(kind))
+        present[colIdx] = new long[bitmapWords(initialCapacity)];
       colIdx++;
     }
 
@@ -154,9 +183,10 @@ public class TimeSeriesBatch implements TimeSeriesRowSource {
 
     // Two reasons to fill the row in: a refilled batch must not leak the previous fill's value into a column the
     // caller skips, and a column the caller never sets must read back as what a null reads back as - the absent
-    // marker where the column can carry one, zero elsewhere (issue #7743). The second reason applies to a fresh
-    // row too, which is why the cheap "only stale rows" test is not the whole condition; a batch with no
-    // floating-point column has nothing to write into a fresh row and skips the loop as it always did.
+    // marker where the column can carry one, zero elsewhere, where the missing presence bit says there is no value
+    // (issues #7743, #9721). The second reason applies to a fresh row too, which is why the cheap "only stale rows"
+    // test is not the whole condition; a batch with no floating-point column has nothing to write into a fresh row and
+    // skips the loop as it always did. The presence bits need no work here: clear() zeroed every word a fill used.
     if (row < staleRows) {
       // A refilled row: every column has to be reset, whatever its null reads back as.
       for (int c = 0; c < columns.length; c++) {
@@ -183,28 +213,54 @@ public class TimeSeriesBatch implements TimeSeriesRowSource {
    */
   public void clear() {
     staleRows = Math.max(staleRows, size);
+    final int words = bitmapWords(size);
+    for (final long[] bits : present)
+      if (bits != null)
+        Arrays.fill(bits, 0, words, 0L);
     size = 0;
   }
 
+  /**
+   * Whether a column of this kind has no value of its own to spend on absence, so its absence is tracked per row (issue #9721):
+   * the integral, boolean and datetime kinds. A floating-point column stores the NaN marker and a text column the empty string.
+   */
+  static boolean tracksNull(final byte kind) {
+    return kind == KIND_LONG || kind == KIND_INTEGER || kind == KIND_SHORT || kind == KIND_BYTE || kind == KIND_BOOLEAN;
+  }
+
+  private static int bitmapWords(final int rows) {
+    return (rows + 63) >>> 6;
+  }
+
+  private void markPresent(final int row, final int columnIndex) {
+    final long[] bits = present[columnIndex];
+    if (bits != null)
+      bits[row >>> 6] |= 1L << row;
+  }
+
   public void setDouble(final int row, final int columnIndex, final double value) {
+    markPresent(row, columnIndex);
     rawColumn(columnIndex)[row] = switch (kinds[columnIndex]) {
       case KIND_DOUBLE -> Double.doubleToRawLongBits(value);
-      case KIND_FLOAT -> Float.floatToRawIntBits((float) value);
+      // the staleness marker stays one in a FLOAT column (issue #12580)
+      case KIND_FLOAT -> Float.floatToRawIntBits(TimeSeriesNaN.toFloat(value));
       case KIND_BOOLEAN -> value != 0 ? 1L : 0L;
       default -> (long) value;
     };
   }
 
   public void setFloat(final int row, final int columnIndex, final float value) {
+    markPresent(row, columnIndex);
     rawColumn(columnIndex)[row] = switch (kinds[columnIndex]) {
       case KIND_FLOAT -> Float.floatToRawIntBits(value);
-      case KIND_DOUBLE -> Double.doubleToRawLongBits(value);
+      case KIND_DOUBLE -> Double.doubleToRawLongBits(TimeSeriesNaN.toDouble(value));
       case KIND_BOOLEAN -> value != 0 ? 1L : 0L;
       default -> (long) value;
     };
   }
 
   public void setLong(final int row, final int columnIndex, final long value) {
+    markPresent(row, columnIndex);
     rawColumn(columnIndex)[row] = switch (kinds[columnIndex]) {
       case KIND_DOUBLE -> Double.doubleToRawLongBits(value);
       case KIND_FLOAT -> Float.floatToRawIntBits(value);
@@ -229,6 +285,12 @@ public class TimeSeriesBatch implements TimeSeriesRowSource {
     setLong(row, columnIndex, value ? 1L : 0L);
   }
 
+  /**
+   * Sets a text column. The text is stored as given, which keeps this setter free of any per-value work: a text over
+   * {@link TimeSeriesBucket#MAX_STRING_BYTES} UTF-8 bytes is refused where the batch is appended, on the calling thread of
+   * {@code DatabaseAsyncExecutor#appendSamples(String, TimeSeriesRowSource)} and by the engine's own append (issue #10487). Use
+   * {@link #setValue} to have the text checked here.
+   */
   public void setString(final int row, final int columnIndex, final String value) {
     if (kinds[columnIndex] != KIND_STRING && kinds[columnIndex] != KIND_TEXT)
       throw new IllegalArgumentException(
@@ -239,32 +301,45 @@ public class TimeSeriesBatch implements TimeSeriesRowSource {
 
   /**
    * Generic setter for callers that already hold a boxed value (SQL, line protocol, JSON payloads).
-   * Applies the same coercion the {@code Object[][]} append path applies, so a batch filled this way
-   * stores exactly what that path would have stored.
+   * Converts the value like {@link ColumnDefinition#storableValue} does, the conversion every surface that takes a boxed value
+   * applies, so a batch filled this way stores exactly what the {@code Object[][]} path and the SQL {@code INSERT} would have
+   * stored (issue #10487):
+   * <ul>
+   * <li>a number must be in the range of an INTEGER, SHORT or BYTE column - a long past it is refused, not stored modulo 2^32 -
+   * and numeric text is parsed for a number column;</li>
+   * <li>a BOOLEAN column takes a boolean or the text {@code true} / {@code false}, and refuses anything else rather than
+   * storing {@code false};</li>
+   * <li>a STRING column takes a text of at most {@link TimeSeriesBucket#MAX_STRING_BYTES} UTF-8 bytes;</li>
+   * <li>a DATE/DATETIME column takes an epoch count in its unit, or a date or an instant in any form the engine reads.</li>
+   * </ul>
+   *
+   * @throws IllegalArgumentException naming the column, when the column cannot store the value. The row is left as it was before
+   *                                  the call for that column, so the caller may set the column again
    */
   public void setValue(final int row, final int columnIndex, final Object value) {
     final byte kind = kinds[columnIndex];
-    if (kind == KIND_STRING) {
-      stringValues[columnIndex][row] = (String) value;
+    final Object stored = columns[columnIndex].storableValue(database, value);
+    if (kind == KIND_STRING || kind == KIND_TEXT) {
+      stringValues[columnIndex][row] = (String) stored;
       return;
     }
-    if (kind == KIND_TEXT) {
-      stringValues[columnIndex][row] = value != null ? value.toString() : null;
-      return;
-    }
-    if (kind == KIND_BOOLEAN) {
-      rawValues[columnIndex][row] = Boolean.TRUE.equals(value) ? 1L : 0L;
-      return;
-    }
-    if (value == null) {
+    if (stored == null) {
       rawValues[columnIndex][row] = rawNull(kind);
+      final long[] bits = present[columnIndex];
+      if (bits != null)
+        bits[row >>> 6] &= ~(1L << row);
+      return;
+    }
+    markPresent(row, columnIndex);
+    if (kind == KIND_BOOLEAN) {
+      rawValues[columnIndex][row] = (Boolean) stored ? 1L : 0L;
       return;
     }
 
-    final Number number = (Number) value;
+    final Number number = (Number) stored;
     rawValues[columnIndex][row] = switch (kind) {
       case KIND_DOUBLE -> Double.doubleToRawLongBits(number.doubleValue());
-      case KIND_FLOAT -> Float.floatToRawIntBits(number.floatValue());
+      case KIND_FLOAT -> Float.floatToRawIntBits(TimeSeriesNaN.floatOf(number));
       case KIND_INTEGER -> number.intValue();
       case KIND_SHORT -> number.shortValue();
       case KIND_BYTE -> number.byteValue();
@@ -283,8 +358,8 @@ public class TimeSeriesBatch implements TimeSeriesRowSource {
    * exists to hold.
    * <p>
    * Every other numeric column stores zero for it, because an integer has no value outside its own range to
-   * spend on absence and a validity bitmap is not part of the format. That is the pre-existing behaviour, kept
-   * deliberately: a null in a {@code LONG} column still reads back as a real 0 on both layers.
+   * spend on absence: what says the zero is no measurement is the row's null bitmap (issue #9721), fed by
+   * {@link #isNull}. A type created before that format has no bitmap and still reads such a null back as a real 0.
    */
   static long rawNull(final byte kind) {
     return switch (kind) {
@@ -321,6 +396,12 @@ public class TimeSeriesBatch implements TimeSeriesRowSource {
     return stringValues[columnIndex][row];
   }
 
+  @Override
+  public boolean isNull(final int row, final int columnIndex) {
+    final long[] bits = present[columnIndex];
+    return bits != null && (bits[row >>> 6] & (1L << row)) == 0;
+  }
+
   private long[] rawColumn(final int columnIndex) {
     final long[] column = rawValues[columnIndex];
     if (column == null)
@@ -345,6 +426,8 @@ public class TimeSeriesBatch implements TimeSeriesRowSource {
         System.arraycopy(stringValues[c], 0, grown, 0, size);
         stringValues[c] = grown;
       }
+      if (present[c] != null && present[c].length < bitmapWords(newCapacity))
+        present[c] = Arrays.copyOf(present[c], bitmapWords(newCapacity));
     }
   }
 

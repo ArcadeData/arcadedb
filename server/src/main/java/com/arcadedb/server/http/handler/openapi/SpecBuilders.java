@@ -74,7 +74,7 @@ public final class SpecBuilders {
    * join it, and never has - {@code TimeSeriesShard.appendSamples} commits its own transaction whatever the
    * caller has open (#7410). Describing the two the same way is how a generated client ends up with a write
    * method whose contract is atomicity the server does not offer. Pinned by
-   * {@code Issue7657TimeSeriesWriteSpecStatesNonAtomicityTest}.
+   * {@code TimeSeriesApiSpecTest}.
    */
   public static final String WRITE_SESSION_REQUEST_DESCRIPTION = """
       Session id returned by 'beginTransaction'. It makes this call run under that session's lock and \
@@ -90,13 +90,22 @@ public final class SpecBuilders {
       "Echo of the session id this call ran inside. Absent when the call ran outside a transaction.";
 
   /**
+   * The one session refusal every operation of {@code DatabaseAbstractHandler} shares, the ones that degrade an id they cannot
+   * resolve included (issue #12810): the id resolves, but to a transaction of another database. Appended to the 404 of the
+   * operations whose text otherwise says a session id is never the reason for one.
+   */
+  public static final String SESSION_OF_ANOTHER_DATABASE_DESCRIPTION =
+      " A session id of a transaction begun on another database also answers 404: the call does not run, and that "
+          + "transaction is left as it was.";
+
+  /**
    * What a 404 covers on a session-aware READ. A read overrides {@code requiresTransaction()} to false and so
    * reaches {@code DatabaseAbstractHandler}'s degrading branch, exactly as {@code GET /query} does.
    */
   public static final String READ_STALE_SESSION_DESCRIPTION =
       "Database not found. A session id that no longer resolves is NOT an error here: the read degrades to "
           + "running outside the transaction and still answers 200, reporting the degrade in the "
-          + DatabaseAbstractHandler.SESSION_EXPIRED + " response header.";
+          + DatabaseAbstractHandler.SESSION_EXPIRED + " response header." + SESSION_OF_ANOTHER_DATABASE_DESCRIPTION;
 
   /**
    * The header {@code DatabaseAbstractHandler} sets on an operation that RAN a request naming a session it could
@@ -140,6 +149,17 @@ public final class SpecBuilders {
   /** The optional {@code arcadedb-session-id} request header, on a write that does NOT join the transaction. */
   public static Parameter writeSessionHeaderParam() {
     return headerParam(SESSION_HEADER, WRITE_SESSION_REQUEST_DESCRIPTION, false);
+  }
+
+  /**
+   * The optional {@code X-ArcadeDB-Query-Tag} request header (issue #9680): the label under which the statement is listed
+   * by {@code list queries} and terminated by {@code terminate queries tag}.
+   */
+  public static Parameter queryTagHeaderParam() {
+    return headerParam("X-ArcadeDB-Query-Tag", """
+        Opaque label of at most 256 printable characters for the work this request runs. The statement is listed \
+        under it by the 'list queries' server command and can be stopped with 'terminate queries tag <label>'. Sent \
+        to /begin, it labels every statement of the transaction session that carries no label of its own""", false);
   }
 
   /** The {@code arcadedb-session-id} echo a session-aware operation puts on its success response. */

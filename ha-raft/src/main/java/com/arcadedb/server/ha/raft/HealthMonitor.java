@@ -23,6 +23,7 @@ import org.apache.ratis.util.LifeCycle;
 
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 import java.util.logging.Level;
@@ -84,6 +85,15 @@ public final class HealthMonitor {
     }
 
     /**
+     * Whether this division was restarted in place and the leader's appends have not been seen reaching it since (no new
+     * entry, no newer term with a known leader). The stale-term signature then proves no divergence (issue #8901). The
+     * divergence reformat is itself an in-place restart, so a reformat that did not help is held the same way.
+     */
+    default boolean isReplicationPathUnprovenSinceRestart() {
+      return false;
+    }
+
+    /**
      * This node's last-applied Raft log index, or {@code -1} when it cannot be read. The stuck-at-stale-term streak
      * restarts whenever it advances (issue #8375): a follower that is still applying entries is making progress, not
      * stuck, even if it matches {@link #isFollowerStuckDiverged()} at every tick.
@@ -100,6 +110,18 @@ public final class HealthMonitor {
      * allowlist is disabled; the filter itself throttles the DNS re-resolution.
      */
     default void refreshPeerAllowlist() {
+    }
+
+    /** Records whether this node is still a member of the Raft configuration, see {@link ForwardingEligibility}. Never blocks the tick. */
+    default void observeMembership() {
+    }
+
+    /**
+     * Rebuilds this node's outbound Raft channel to every peer whose host no longer resolves to any address it had
+     * (issue #15637), so a node that does not lead can still reach the peers recreated after it when it has to ask
+     * them for a vote. The mirror, for the outbound side, of {@link #refreshPeerAllowlist()}. Never blocks the tick.
+     */
+    default void refreshOutboundPeerChannels() {
     }
 
     /**
@@ -193,6 +215,18 @@ public final class HealthMonitor {
     }
 
     /**
+     * Re-verifies, against the leader, every closed copy this node keeps marked unverified because a resync found the
+     * leader not holding its database (issues #8589, #8606), and reinstalls the ones the leader holds again. No-op on
+     * the leader, between throttled attempts (backing off while the leader still does not hold them), and while no
+     * leader is reachable.
+     * <p>
+     * Its own hook because nothing else retries: the node is ready and applies every entry it is sent, and a database
+     * that is only read never produces the replicated entry whose refused apply would re-arm an install.
+     */
+    default void reverifyUnverifiedClosedCopies() {
+    }
+
+    /**
      * Hands leadership to a peer when this node is the leader and is replacing one of its databases with the leader's
      * copy (issue #8491): it cannot download that copy from itself nor serve the database until it has one, so every
      * write to it fails while it stays leader. Likewise for a leader missing a database the bootstrap baseline
@@ -252,6 +286,27 @@ public final class HealthMonitor {
      */
     default void trackFollowerStall() {
     }
+
+    /**
+     * Tracks whether a leader has been failing to reach this follower since its Raft layer was restarted in place
+     * (issue #8953): the replication path is still unproven since the restart (see
+     * {@link #isReplicationPathUnprovenSinceRestart()}) while no leader has made itself known, or while the leader
+     * reports entries this node does not hold. The division itself reads RUNNING, so the lifecycle branch of this
+     * monitor cannot see it. Report-only: the leader's channel reset is what rebuilds the path. Implementations never
+     * propagate.
+     */
+    default void trackLeaderReachSinceRestart() {
+    }
+
+    /**
+     * Whether the close of a previous Ratis server outlived its bound and is still running (issue #9561). While it runs
+     * an in-place restart cannot proceed: it fails at once and counts toward {@code arcadedb.ha.ratisRestartMaxRetries},
+     * which stops the server once it is spent (issue #12552). Implementations must return {@code false} when it cannot
+     * be read.
+     */
+    default boolean isRatisCloseStuck() {
+      return false;
+    }
   }
 
   // How long (as a multiple of the recovery duration) the follower must look healthy before a prior
@@ -279,6 +334,9 @@ public final class HealthMonitor {
    * for tests.
    */
   static final long CRASH_LOOP_RECORD_RESET_MS = 10L * 60_000L;
+
+  /** How often a held stale-term reformat repeats its dead-path WARNING while the hold lasts (issue #8901). */
+  static final long DEAD_PATH_REPORT_INTERVAL_MS = 5L * 60_000L;
 
   /** Consecutive ticks a division must stay CLOSING before it is recovered like a CLOSED one (issue #8651). */
   static final int CLOSING_TICKS_BEFORE_RECOVERY = 2;
@@ -315,6 +373,12 @@ public final class HealthMonitor {
   // restart on every unhealthy tick forever).
   private final    int                      crashLoopRestartThreshold;
   private volatile ScheduledExecutorService executor;
+  // The scheduled tick loop, and when it was started and when its last tick ended, by the monitor's clock (issue #12552):
+  // one throwable escaping a run of scheduleWithFixedDelay cancels every later run without a word, and a tick that blocks
+  // stops the loop the same way, so the readiness probe reads these to tell a working loop from a dead or stalled one.
+  private volatile ScheduledFuture<?>       tickLoop;
+  private volatile long                     tickLoopStartedMs           = -1;
+  private volatile long                     lastTickEndedMs             = -1;
   // Wall-clock time (ms) when the current uninterrupted lag streak was first observed; -1 = not lagging.
   private          long                     lagObservedSinceMs          = -1;
   // Wall-clock time (ms) when the current uninterrupted stuck-divergence streak was first observed; -1 = not stuck.
@@ -327,6 +391,10 @@ public final class HealthMonitor {
   // volatile - see crashLoopEscalated above. A flag rather than "the streak is older than intervalMs": that would
   // answer true for a streak whose condition cleared after its first tick, until the next tick got round to it.
   private volatile boolean                  stuckConfirmed              = false;
+  // When the suspected dead replication path was last logged in the current streak (-1 = not yet), and how many times
+  // it was (issue #8901). Written on the tick executor only; the count is volatile because tests read it.
+  private          long                     deadPathReportedAtMs        = -1;
+  private volatile int                      deadPathReports             = 0;
   // Bounded reformat budget (#4741 review): reformats fired in the current divergence episode, the
   // time the follower started looking healthy again, and whether the budget is exhausted (logged once).
   private          int                      divergenceReformatCount     = 0;
@@ -429,7 +497,7 @@ public final class HealthMonitor {
                 + "intervention is required (a term-inverted log or snapshot served by the leader needs a "
                 + "coordinated full-cluster Raft-storage reformat). Delete the '<raft-storage-dir>.%s' file next to "
                 + "the Raft storage directory to re-arm the automatic recovery (issues #5291, #7736, #8380)",
-            RaftHAServer.CRASH_LOOP_ESCALATION_MARKER);
+            RaftStorageFiles.CRASH_LOOP_ESCALATION_MARKER);
       }
     }
   }
@@ -449,16 +517,48 @@ public final class HealthMonitor {
       t.setDaemon(true);
       return t;
     });
+    tickLoopStartedMs = clock.getAsLong();
     // Startup grace period: skip the first 2*intervalMs while Ratis completes its initial election.
-    executor.scheduleWithFixedDelay(this::tickSafely, intervalMs * 2, intervalMs, TimeUnit.MILLISECONDS);
+    tickLoop = executor.scheduleWithFixedDelay(this::tickSafely, intervalMs * 2, intervalMs, TimeUnit.MILLISECONDS);
   }
 
   public void stop() {
     final ScheduledExecutorService current = executor;
     if (current != null) {
-      current.shutdownNow();
       executor = null;
+      tickLoop = null;
+      current.shutdownNow();
     }
+  }
+
+  /**
+   * Why the tick loop of this monitor is not doing its job, or {@code null} while it is, while it is not running (never
+   * started, disabled, or stopped) and during its startup grace period (issue #12552). The loop is the only thing that
+   * recovers this node's Raft layer in place, so a node whose loop has died or is stuck inside one tick has no automatic
+   * recovery left and must not advertise itself as ready.
+   * <p>
+   * Stalled means no tick has ended for longer than {@code stallBoundMs} since the last one did (or since the first one
+   * was due). The bound must be generous: one tick can legitimately take as long as an in-place restart, whose waits are
+   * each bounded by {@code arcadedb.ha.ratisCloseTimeoutMs}.
+   */
+  String describeTickLoopFailure(final long stallBoundMs) {
+    final ScheduledFuture<?> loop = tickLoop;
+    if (loop == null || executor == null)
+      return null;
+    if (loop.isDone())
+      return "the HA health monitor's tick loop has stopped: no further in-place recovery of the Raft layer will run";
+    final long lastEnded = lastTickEndedMs;
+    final long since = lastEnded >= 0 ? lastEnded : tickLoopStartedMs + intervalMs * 2;
+    final long elapsed = clock.getAsLong() - since;
+    if (elapsed > stallBoundMs)
+      return "the HA health monitor has completed no tick for " + elapsed + "ms (bound " + stallBoundMs
+          + "ms): no in-place recovery of the Raft layer is running";
+    return null;
+  }
+
+  /** When the last tick of the scheduled loop ended, by the monitor's clock, or -1 when none has. Package-private: tests. */
+  long getLastTickEndedMs() {
+    return lastTickEndedMs;
   }
 
   /**
@@ -491,19 +591,28 @@ public final class HealthMonitor {
    * Package-private for tests. Runs one check synchronously.
    */
   void tick() {
-    // Every early return below skips checkStaleFollower()/checkStuckFollower(), so each drops the observation streaks
-    // those checks own (issue #8389): a streak means "seen on every tick since it started", and a tick that did not look
-    // cannot extend it. Left standing, the confirmed stuck flag kept the cluster status reporting a critical incident
-    // whose promised self-heal those same returns made unreachable, and an old streak fired a reformat or a snapshot
-    // re-arm on the first tick back without the fresh second observation it exists to demand.
+    // Every early return below skips some of the checks that follow it, so each drops the observation streaks those
+    // checks own (issues #8389, #10087): a streak means "seen on every tick since it started", and a tick that did not
+    // look cannot extend it. Left standing, the confirmed stuck flag kept the cluster status reporting a critical incident
+    // whose promised self-heal those same returns made unreachable, an old streak fired a reformat or a snapshot re-arm on
+    // the first tick back without the fresh second observation it exists to demand, and a dead-updater or closed-log
+    // sighting before a node closed or reloaded a snapshot was counted with the one after it, restarting a node that was
+    // only recovering as if it were a zombie. A branch that extends a streak of its own takes its count BEFORE the drop
+    // and puts it back after, so the drop stays one unconditional line a counter added later cannot be left out of.
     if (target.isShutdownRequested()) {
-      dropFollowerObservations();
+      dropObservationsOfATickThatDidNotLook();
       return;
     }
+    // Whatever the lifecycle state, so a stretch out of the cluster is seen also when no request asks in the meantime
+    target.observeMembership();
+
     // Reconcile the inbound peer allowlist with current DNS every tick, regardless of Ratis lifecycle
     // state, so a returned peer's new pod IP is admitted proactively (issue #4696). The filter throttles
     // the actual re-resolution to its configured refresh interval.
     target.refreshPeerAllowlist();
+    // The outbound side of the same event (issue #15637): a channel this node built to a peer that has since been
+    // recreated under a new address. Queued on the channel-recovery worker; this tick does not wait for it.
+    target.refreshOutboundPeerChannels();
     target.reportResyncProgress();
     // Independent of the lag checks below, which are structurally blind to an unfilled snapshot gap
     // (issue #6111). Self-throttled by the target.
@@ -515,27 +624,32 @@ public final class HealthMonitor {
     // The replacement the bootstrap baseline ordered and that has failed so far (issue #8367): the node holds itself
     // out of the Service until it lands, so something has to keep trying. Self-throttled, free when nothing is pending.
     target.retryPendingBootstrapReplacements();
+    // A closed copy kept unverified because the leader did not hold its database (issue #8606): nothing else re-checks
+    // it once the leader holds the database again. Self-throttled with backoff, free on the leader.
+    target.reverifyUnverifiedClosedCopies();
     // Before the early returns below, so a node that goes CLOSED or whose log writer fails drops a stall it was
     // reporting instead of keeping it until it recovers (issue #8342). It reads the leader commit index the
     // previous tick's refreshLeaderCommitIndex() learned: at most one tick old, and a lower bound either way.
     target.trackFollowerStall();
+    // Same placement and same leader figure, for the same reason (issue #8953).
+    target.trackLeaderReachSinceRestart();
     final LifeCycle.State state = target.getRaftLifeCycleState();
     if (state == LifeCycle.State.CLOSING) {
       // One tick in CLOSING is an ordinary close in progress; the same state on consecutive ticks is a division whose
       // close never finished - the StateMachineUpdater died and closed it from its own thread (issue #8651).
-      closingStreak++;
-      dropFollowerObservations();
-      if (closingStreak >= CLOSING_TICKS_BEFORE_RECOVERY) {
-        // A fresh streak before the next attempt: a restart needs time to leave CLOSING.
-        closingStreak = 0;
+      final int closing = closingStreak + 1;
+      dropObservationsOfATickThatDidNotLook();
+      if (closing >= CLOSING_TICKS_BEFORE_RECOVERY)
+        // A fresh streak before the next attempt (the drop above left it at zero): a restart needs time to leave CLOSING.
         handleUnhealthyState(state);
-      }
+      else
+        closingStreak = closing;
       return;
     }
     closingStreak = 0;
     if (state == LifeCycle.State.CLOSED || state == LifeCycle.State.EXCEPTION) {
       handleUnhealthyState(state);
-      dropFollowerObservations();
+      dropObservationsOfATickThatDidNotLook();
       return;
     }
     // Above the healthy-lifecycle reset below, deliberately: a poisoned log that keeps killing the updater on a node that
@@ -546,10 +660,11 @@ public final class HealthMonitor {
     // rejoined, leaving a zombie that rejects every append. Read from the thread, not from the lifecycle it corrupts.
     final String deadUpdater = target.getDeadStateMachineUpdater();
     if (deadUpdater != null) {
-      deadUpdaterStreak++;
-      dropFollowerObservations();
-      if (deadUpdaterStreak >= DEAD_UPDATER_TICKS_BEFORE_RECOVERY) {
-        deadUpdaterStreak = 0;
+      final int dead = deadUpdaterStreak + 1;
+      dropObservationsOfATickThatDidNotLook();
+      if (dead < DEAD_UPDATER_TICKS_BEFORE_RECOVERY)
+        deadUpdaterStreak = dead;
+      else {
         // A restart gives a fresh state machine that has seen no thread, so the next tick reads healthy: without this the
         // reset below would zero the crash-loop streak after every recovery and the escalation could never be reached
         lastDeadUpdaterRecoveryMs = clock.getAsLong();
@@ -580,9 +695,8 @@ public final class HealthMonitor {
     } else
       closedLogStreak = 0;
     if (logFailure != null) {
-      closedLogStreak = 0;
       handleFailedLogWriter(logFailure);
-      dropFollowerObservations();
+      dropObservationsOfATickThatDidNotLook();
       return;
     }
     if (closedLogStreak == 0)
@@ -624,6 +738,19 @@ public final class HealthMonitor {
    * restarts, preserving the pre-#5291 behaviour.
    */
   private void handleUnhealthyState(final LifeCycle.State state) {
+    // Issue #12552: the close of a previous Ratis server never finished. No restart, and so no step of the crash-loop
+    // ladder below (a reformat is a restart too), can run beside it: every attempt fails at once. Each one is counted by
+    // the restart itself toward arcadedb.ha.ratisRestartMaxRetries, and once that budget is spent the restart stops the
+    // server so a process supervisor can start it again. The ladder must not take these attempts: its give-up parks the
+    // node for good, which is the right end for a restart that does not stick and the wrong one for a restart that
+    // cannot run at all - that node stayed half-alive, out of the cluster, until an operator restarted it by hand.
+    if (target.isRatisCloseStuck()) {
+      crashLoopRecordHealthySinceMs = -1;
+      target.restartRatisIfNeeded();
+      resetStreaksAfterRestart();
+      return;
+    }
+
     crashRestartStreak++;
     crashLoopRecordHealthySinceMs = -1;
 
@@ -783,15 +910,21 @@ public final class HealthMonitor {
   }
 
   /**
-   * Drops the stale-follower and stuck-divergence observation streaks, and with them the confirmed stuck flag, on a
-   * tick that returns before the follower checks run (issue #8389). Unlike {@link #resetStreaksAfterRestart()} it
+   * Drops every observation streak the tick owns - the stale-follower and stuck-divergence ones, with the confirmed stuck
+   * flag (issue #8389), and the consecutive-tick counters of the CLOSING state, a dead updater and a closed log (issue
+   * #10087) - on a tick that returns before the checks that own them run. A branch that extends one of those counters
+   * itself reads its count first and writes it back after this call. Unlike {@link #resetStreaksAfterRestart()} it
    * leaves the reformat budget alone: nothing was restarted or reformatted, so the divergence episode that budget
    * belongs to is not over.
    */
-  private void dropFollowerObservations() {
+  private void dropObservationsOfATickThatDidNotLook() {
+    closingStreak = 0;
+    deadUpdaterStreak = 0;
+    closedLogStreak = 0;
     lagObservedSinceMs = -1;
     stuckObservedSinceMs = -1;
     stuckConfirmed = false;
+    deadPathReportedAtMs = -1;
   }
 
   /**
@@ -860,6 +993,7 @@ public final class HealthMonitor {
       stuckObservedSinceMs = -1;
       stuckLastAppliedIndex = -1;
       stuckConfirmed = false;
+      deadPathReportedAtMs = -1;
       // Forget a prior reformat episode once the follower has looked healthy long enough that the
       // divergence is considered resolved, re-arming the bounded reformat budget for any genuinely
       // new divergence later.
@@ -895,6 +1029,22 @@ public final class HealthMonitor {
 
     stuckConfirmed = true; // seen again on a later tick with no progress: no longer a single-tick blip
 
+    // Issue #8901: a dead replication path after an in-place restart, not a divergence. The window restarts on every
+    // such tick, so it only counts time spent stuck once the leader's appends are seen reaching this node.
+    if (target.isReplicationPathUnprovenSinceRestart()) {
+      stuckObservedSinceMs = now;
+      if (deadPathReportedAtMs < 0 || now - deadPathReportedAtMs >= DEAD_PATH_REPORT_INTERVAL_MS) {
+        deadPathReportedAtMs = now;
+        deadPathReports++;
+        LogManager.instance().log(this, Level.WARNING,
+            "Follower is stuck at a stale term but has taken no replicated entry since its in-place Ratis restart, "
+                + "under the same term: the leader's appends are not reaching this node. Not reformatting the Raft "
+                + "storage for a suspected dead replication path (issue #8901)");
+      }
+      return;
+    }
+    deadPathReportedAtMs = -1;
+
     if (!divergedFollowerRecoveryEnabled)
       return; // observed and reported (see isFollowerStuckDivergedConfirmed), but auto-recovery is off
 
@@ -928,6 +1078,11 @@ public final class HealthMonitor {
     stuckConfirmed = false;
   }
 
+  /** Package-private for tests: how many dead-path WARNINGs were logged (issue #8901). */
+  int getDeadPathReports() {
+    return deadPathReports;
+  }
+
   /**
    * Whether the current stuck-at-stale-term streak (if any) has been observed on at least two consecutive
    * ticks (issue #8289). {@link HealthTarget#isFollowerStuckDiverged()} itself is raw and momentary - a
@@ -945,11 +1100,25 @@ public final class HealthMonitor {
     return stuckConfirmed;
   }
 
-  private void tickSafely() {
+  /**
+   * One run of the scheduled loop. Nothing may escape it (issue #12552): a throwable that leaves a run of
+   * {@code scheduleWithFixedDelay} cancels every later run without a word, and the monitor is the only thing that
+   * recovers this node's Raft layer. That includes a second error raised while reporting the first one - an
+   * {@code OutOfMemoryError} is typically thrown again by the logging that tries to report it, which is how a node
+   * logged "recovery failed (attempt 1/10)" and then nothing for an hour. Package-private: tests.
+   */
+  void tickSafely() {
     try {
       tick();
     } catch (final Throwable t) {
-      LogManager.instance().log(this, Level.SEVERE, "Error in HealthMonitor tick: %s", t, t.getMessage());
+      try {
+        LogManager.instance().log(this, Level.SEVERE, "Error in HealthMonitor tick: %s", t, t.getMessage());
+      } catch (final Throwable reportFailure) {
+        // Nothing safe is left to do with it: reporting failed too, typically for the same lack of heap. The next tick
+        // runs anyway, and the readiness probe reads the tick loop's progress rather than this log.
+      }
+    } finally {
+      lastTickEndedMs = clock.getAsLong();
     }
   }
 }

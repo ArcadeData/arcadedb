@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.method;
 
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.query.sql.executor.SQLMethod;
 import com.arcadedb.query.sql.method.collection.SQLMethodField;
 import com.arcadedb.query.sql.method.collection.SQLMethodFirst;
@@ -101,6 +102,7 @@ public final class DefaultSQLMethodFactory implements SQLMethodFactory {
 
   private final Map<String, Object> methods = new HashMap<>();
   private final Map<String, Object> builtInMethods;
+  private final Map<String, Object> deterministicBuiltInMethods;
 
   public static DefaultSQLMethodFactory getInstance() {
     return INSTANCE;
@@ -179,6 +181,12 @@ public final class DefaultSQLMethodFactory implements SQLMethodFactory {
     register(SQLMethodToUpperCase.NAME, new SQLMethodToUpperCase());
     register(SQLMethodTrim.NAME, new SQLMethodTrim());
     builtInMethods = Map.copyOf(methods);
+
+    final Map<String, Object> deterministic = new HashMap<>();
+    for (final Map.Entry<String, Object> entry : builtInMethods.entrySet())
+      if (entry.getValue() instanceof SQLMethod method && method.isDeterministic())
+        deterministic.put(entry.getKey(), method);
+    deterministicBuiltInMethods = Map.copyOf(deterministic);
   }
 
   /**
@@ -196,6 +204,20 @@ public final class DefaultSQLMethodFactory implements SQLMethodFactory {
   public boolean isBuiltIn(final String lowercaseName) {
     final Object builtIn = builtInMethods.get(lowercaseName);
     return builtIn != null && builtIn == methods.get(lowercaseName);
+  }
+
+  /**
+   * Whether {@code lowercaseName} still resolves to the implementation this factory registered for it at construction AND that
+   * implementation declared itself {@link SQLMethod#isDeterministic() deterministic} then (#12466). It is what the planner asks to
+   * decide whether a statement calling the method can have its plan cached, and it is the only implementation it trusts: a method
+   * added later, or a built-in name re-registered by an application, is not deterministic whatever it inherits from
+   * {@link AbstractSQLMethod}. The answer comes from a table built once, so asking does not create or invoke anything.
+   */
+  public boolean isBuiltInDeterministic(final String lowercaseName) {
+    final Object deterministic = deterministicBuiltInMethods.get(lowercaseName);
+    // THE BUILT-IN IS THE RECEIVER: NONE OF THEM OVERRIDES equals(), SO THIS IS THE SAME INSTANCE TEST AS isBuiltIn(), AND A
+    // REPLACEMENT CANNOT CLAIM TO BE THE BUILT-IN BY OVERRIDING equals() ITSELF
+    return deterministic != null && deterministic.equals(methods.get(lowercaseName));
   }
 
   public Map<String, Object> getMethods() {
@@ -220,8 +242,10 @@ public final class DefaultSQLMethodFactory implements SQLMethodFactory {
     else
       method = (SQLMethod) m;
 
+    // A method nothing answers is the caller's mistake, raised as a function nothing answers is (issue #11384): the plain
+    // CommandExecutionException was a server fault on every protocol (XX000 on the Postgres wire)
     if (method == null)
-      throw new CommandExecutionException("Unknown method name: " + name);
+      throw new UnknownFunctionException(name, "Unknown method name: " + name);
 
     return method;
   }

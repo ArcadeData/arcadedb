@@ -26,6 +26,8 @@ import com.arcadedb.database.Record;
 import com.arcadedb.engine.ErrorRecordCallback;
 import com.arcadedb.engine.WALFile;
 import com.arcadedb.engine.timeseries.TimeSeriesRowSource;
+import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
 
@@ -40,16 +42,35 @@ import java.util.Map;
 @ExcludeFromJacocoGeneratedReport
 public interface DatabaseAsyncExecutor {
   /**
-   * Waits for the completion of all the pending tasks.
+   * Waits for the completion of all the pending tasks: the ones submitted before this call, and the ones those tasks
+   * schedule in turn. Tasks other threads submit while it waits are not guaranteed to be waited for, so a steady producer
+   * cannot keep it from returning, and neither can the tasks that producer's tasks schedule: this call returns after a bounded
+   * number of passes whenever the tasks it answers for are a finite set, whatever any other thread submits meanwhile.
+   * <p>
+   * A task scheduled from the callbacks of {@link #onOk(OkCallback)} and {@link #onError(ErrorCallback)} counts as submitted by
+   * another thread: those callbacks answer for a whole batch, not for one task.
+   * <p>
+   * When no other thread and no executor-wide callback submits work, the executor is idle by the time this returns:
+   * {@link #isProcessing()} asked right after it answers {@code false}.
+   * <p>
+   * It cannot be called from one of the executor's own worker threads (a task, a record callback, the callbacks of
+   * {@link #onOk(OkCallback)} and {@link #onError(ErrorCallback)}): the wait would be for a queue that only the calling
+   * thread drains, so it is refused with a {@link NeedRetryException}.
+   *
+   * @throws NeedRetryException when called from one of the executor's own worker threads
    */
   void waitCompletion();
 
   /**
-   * Waits for the completion of all the pending tasks.
+   * Waits for the completion of all the pending tasks, as {@link #waitCompletion()} does, and is refused from one of the
+   * executor's own worker threads the same way: with a timeout the wait would always last the whole timeout and answer
+   * {@code false}.
    *
    * @param timeout timeout in milliseconds
    *
    * @return true if returns before the timeout expires or any interruptions, otherwise false
+   *
+   * @throws NeedRetryException when called from one of the executor's own worker threads
    */
   boolean waitCompletion(long timeout);
 
@@ -102,9 +123,10 @@ public interface DatabaseAsyncExecutor {
   void command(String language, String query, AsyncResultsetCallback callback, Map<String, Object> args);
 
   /**
-   * Schedules the scan of the records contained in all the buckets defined by a type. This operation scans in sequence each bucket looking for documents, vertices and edges.
-   * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan is terminated, otherwise it continues to
-   * the next record.
+   * Schedules the scan of the records contained in all the buckets defined by a type, looking for documents, vertices and edges. Each bucket is scanned by
+   * the async worker that owns it and the workers run concurrently, so the callback can be invoked from several threads at the same time.
+   * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan of the whole type is terminated (a record
+   * another worker is delivering at that moment is still delivered), otherwise it continues to the next record.
    * <p>
    * If a bucket's own scan fails (I/O error, corruption - as opposed to a per-record error, which is instead routed
    * to {@code errorRecordCallback} in the overload below), every other bucket is still scanned to completion and the
@@ -119,9 +141,10 @@ public interface DatabaseAsyncExecutor {
   void scanType(String typeName, boolean polymorphic, DocumentCallback callback);
 
   /**
-   * Schedules the scan of the records contained in all the buckets defined by a type. This operation scans in sequence each bucket looking for documents, vertices and edges.
-   * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan is terminated, otherwise it continues to
-   * the next record.
+   * Schedules the scan of the records contained in all the buckets defined by a type, looking for documents, vertices and edges. Each bucket is scanned by
+   * the async worker that owns it and the workers run concurrently, so the callback can be invoked from several threads at the same time.
+   * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan of the whole type is terminated (a record
+   * another worker is delivering at that moment is still delivered), otherwise it continues to the next record.
    * <p>
    * If a bucket's own scan fails (I/O error, corruption - as opposed to a per-record error, which is instead routed
    * to {@code errorRecordCallback}), every other bucket is still scanned to completion and the failure is then
@@ -185,6 +208,9 @@ public interface DatabaseAsyncExecutor {
    * durable: a later task in the same still-open batch can fail and roll the whole batch back, discarding this
    * record even though the callback already fired (issue #6470). Register {@link #onOk(OkCallback)} (or call
    * {@link #waitCompletion()}) for a signal that fires only once the batch has actually committed.
+   * <p>
+   * A create a {@code BeforeRecordCreateListener} vetoed is not an error and created nothing: neither the callback nor the error
+   * callback fires for it, exactly as for an asynchronous delete a {@code BeforeRecordDeleteListener} vetoed (issue #9974).
    *
    * @param record            Record to create
    * @param newRecordCallback Callback invoked after the record has been applied to the current batch
@@ -275,6 +301,8 @@ public interface DatabaseAsyncExecutor {
 
   /**
    * Schedules the creation of an edge between two vertices. If the edge is created successfully, the callback @{@link NewEdgeCallback} is executed.
+   * An edge that a {@code BeforeRecordCreateListener} vetoed is not an error and created nothing: neither the callback nor the error
+   * callback fires for it, as for an asynchronous create of a vetoed record (issue #10085).
    *
    * @param sourceVertex         Source vertex instance
    * @param edgeType             Type of the edge to create. The type must be defined in the schema beforehand
@@ -295,6 +323,15 @@ public interface DatabaseAsyncExecutor {
   /**
    * Schedules the request to creates a new edge between two vertices specifying the key/value pairs to lookup for both source and destination vertices. The direction of the edge is from source
    * to destination. This API is useful for bulk import of edges.
+   * <p>
+   * With {@code createVertexIfNotExist} true every call is serialized on ONE worker, whatever the parallel level: the lookup, the
+   * creation of the missing vertices and the creation of the edge run in that worker's transaction, so a key named by several calls
+   * gets one vertex. This holds among these calls only. A vertex of the same key created concurrently through any other API (the
+   * synchronous one, {@code createRecord()}, a command) can still be created twice: only a UNIQUE index on the key protects from that.
+   * The lookup happens after this method returned, so the key and value arrays and the properties must not be modified afterwards.
+   * <p>
+   * With {@code createVertexIfNotExist} false the keys are looked up on the calling thread, among the committed records and the ones of
+   * its own transaction, and a missing vertex raises a {@code RecordNotFoundException} here.
    *
    * @param sourceVertexType          Source vertex type name
    * @param sourceVertexKeyName       Source vertex key
@@ -323,6 +360,10 @@ public interface DatabaseAsyncExecutor {
   /**
    * Schedules the request to creates a new edge between two vertices specifying the key/value pairs to lookup for both source and destination vertices. The direction of the edge is from source
    * to destination. This API is useful for bulk import of edges.
+   * <p>
+   * With {@code createVertexIfNotExist} true every call is serialized on one worker: see
+   * {@link #newEdgeByKeys(String, String, Object, String, String, Object, boolean, String, boolean, boolean, NewEdgeCallback, Object...)}
+   * for what that guarantees and what it does not.
    *
    * @param sourceVertexType           Source vertex type name
    * @param sourceVertexKeyNames       Source vertex keys
@@ -353,9 +394,18 @@ public interface DatabaseAsyncExecutor {
    * Schedules the asynchronous append of time-series samples. The samples are routed to shards in a round-robin
    * fashion, with each shard pinned to a dedicated async slot for zero-contention parallel ingestion.
    *
+   * <p>
+   * The values are converted and held to the type's column constraints (MANDATORY, NOTNULL, MIN, MAX, REGEXP) <b>before this
+   * method returns</b>, on the calling thread, by the same code the SQL {@code INSERT}, the line protocol and the other ingestion
+   * surfaces use (issue #10381): a value a column cannot store, or a constraint refuses, is raised to the caller and nothing of the
+   * batch is appended. The arrays are copied, so the caller may refill them at once.
+   *
    * @param typeName     The name of the TimeSeries type
    * @param timestamps   Array of timestamps for each sample
    * @param columnValues One array per column (tags + fields), each with the same length as timestamps
+   *
+   * @throws IllegalArgumentException when the arrays do not have the shape of the type
+   * @throws ValidationException when a sample is refused, naming every reason
    */
   void appendSamples(String typeName, long[] timestamps, Object[]... columnValues);
 
@@ -368,9 +418,17 @@ public interface DatabaseAsyncExecutor {
    * so the caller must not mutate or refill it before then. Submit a freshly filled
    * {@link com.arcadedb.engine.timeseries.TimeSeriesBatch} per call, which is what makes this path allocate
    * nothing per sample.
+   * <p>
+   * A source is not converted - its numeric and boolean cells are the ones the typed setters wrote - but it is held, <b>before this
+   * method returns</b>, to what its columns can store and to the constraints the type declares: a TAG or STRING text over the
+   * {@link com.arcadedb.engine.timeseries.TimeSeriesBucket#MAX_STRING_BYTES} UTF-8 bytes a row can hold (issue #10487, which failed
+   * inside the worker with the whole batch) and the constraints MANDATORY, NOTNULL, MIN, MAX and REGEXP (issue #10381). A type with
+   * no text column and no constraint pays no read of the source. A refused row refuses the whole source: nothing is appended.
    *
    * @param typeName The name of the TimeSeries type
    * @param source   The samples to append, owned by the executor until the task has run
+   *
+   * @throws ValidationException when a row is refused, naming every reason
    */
   void appendSamples(String typeName, TimeSeriesRowSource source);
 
@@ -427,9 +485,13 @@ public interface DatabaseAsyncExecutor {
 
   /**
    * Sets the amount of operations contained in a batch to be automatically committed when the batch is full. The default value is defined in
-   * {@link com.arcadedb.GlobalConfiguration#ASYNC_TX_BATCH_SIZE}. If the size of the batch of operations is 0, then no automatic commit is performed.
+   * {@link com.arcadedb.GlobalConfiguration#ASYNC_TX_BATCH_SIZE}. A size below 1 is refused: a batch is always committed, at the latest when
+   * the worker is told to complete or to close. A worker that has had nothing to run for half a second commits the batch it holds open
+   * whatever its size, so the last operations of a load do not wait for the next one (issue #14681).
    *
    * @param commitEvery Number of operations in a batch
+   *
+   * @throws IllegalArgumentException if {@code commitEvery} is below 1
    *
    * @see #getCommitEvery()
    */
@@ -469,7 +531,8 @@ public interface DatabaseAsyncExecutor {
   /**
    * Defines a global callback invoked at every point a worker's shared batch transaction can commit: the periodic
    * {@link #setCommitEvery(int)} boundary, when a durability setting
-   * ({@link #setTransactionUseWAL(boolean)}/{@link #setTransactionSync(WALFile.FlushType)}) changes mid-batch, and
+   * ({@link #setTransactionUseWAL(boolean)}/{@link #setTransactionSync(WALFile.FlushType)}) changes mid-batch, when a
+   * worker has had nothing to run for half a second (issue #14681), and
    * the barrier {@link #waitCompletion()}/{@link #waitCompletion(long)} relies on. A worker also invokes it
    * unconditionally on shutdown, even when it had nothing left to commit, so a shutdown firing is not on its own
    * proof that a write became durable at that moment.
@@ -493,6 +556,8 @@ public interface DatabaseAsyncExecutor {
    * from {@link #waitCompletion()}. The registered {@link OkCallback} must be thread-safe, and is invoked
    * synchronously on the committing worker's own thread at every one of those boundaries - a slow or blocking
    * callback directly throttles that worker's batch throughput, so keep it cheap.
+   * <p>
+   * A task this callback schedules is not waited for by a {@link #waitCompletion()} already in progress, see there.
    *
    * @param callback Callback invoked every time this executor's shared batch transaction commits; must be
    *                 thread-safe and cheap, since it runs synchronously on the committing worker's thread
@@ -500,7 +565,8 @@ public interface DatabaseAsyncExecutor {
   void onOk(OkCallback callback);
 
   /**
-   * Defines a global callback to handle all the errors from asynchronous operations.
+   * Defines a global callback to handle all the errors from asynchronous operations. A task this callback schedules is not
+   * waited for by a {@link #waitCompletion()} already in progress, see there.
    *
    * @param callback Callback invoked when an asynchronous operation fails
    */
@@ -512,6 +578,10 @@ public interface DatabaseAsyncExecutor {
 
   /**
    * Returns true if there is any asynchronous tasks executing or scheduled.
+   * <p>
+   * A point-in-time answer, while other threads may be submitting: a task a worker is taking off its queue at that very
+   * instant can be missed. It is {@code false} right after {@link #waitCompletion()} returns when nothing else submits work,
+   * and it says nothing about durability: {@code false} means the tasks have run, not that their batch has committed.
    */
   boolean isProcessing();
 

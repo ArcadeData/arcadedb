@@ -19,9 +19,10 @@
 package com.arcadedb.query.sql.method.string;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
-import com.arcadedb.utility.FileUtils;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 
 /**
  * @author Johann Sorel (Geomatys)
@@ -40,9 +41,11 @@ public class SQLMethodIndexOf extends AbstractSQLMethod {
     if (value == null || params[0] == null)
       return null;
 
-    final String toFind = FileUtils.getStringContent(params[0].toString());
+    // The text searched for is read as the receiver is: a BINARY argument is its text, not "[B@..." (issue #14950)
+    final String toFind = SQLMethodAsString.toText(params[0]);
     final int startIndex = params.length > 1 ? indexArgument(params[1], "from-index") : 0;
 
-    return value.toString().indexOf(toFind, startIndex);
+    // The result and the start index count Unicode code points, and a match never begins or ends inside a surrogate pair (issue #10248)
+    return CypherFunctionHelper.indexOfCodePoints(SQLMethodAsString.toText(value), toFind, startIndex);
   }
 }

@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.ExecutionStep;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -76,7 +77,7 @@ class CypherExplainTraditionalPlanTest {
     parameters.put("sourceId", aliceRid);
     parameters.put("targetId", bobRid);
 
-    final String plan = explain("MATCH (a),(b) WHERE ID(a) = $sourceId AND ID(b) = $targetId RETURN a, b", parameters);
+    final String plan = explain(LegacySteps.FIRST_CLAUSE + "MATCH (a),(b) WHERE ID(a) = $sourceId AND ID(b) = $targetId RETURN a, b", parameters);
 
     assertThat(plan)
         .contains("Using Traditional Execution (Non-Optimized)")
@@ -96,7 +97,7 @@ class CypherExplainTraditionalPlanTest {
     final Map<String, Object> parameters = new HashMap<>();
     parameters.put("sourceId", aliceRid);
 
-    assertThat(explain("MATCH (a) WHERE ID(a) = $sourceId RETURN a", parameters)).contains("[id: " + aliceRid + "]");
+    assertThat(explain(LegacySteps.FIRST_CLAUSE + "MATCH (a) WHERE ID(a) = $sourceId RETURN a", parameters)).contains("[id: " + aliceRid + "]");
   }
 
   /**

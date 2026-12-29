@@ -20,9 +20,15 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.engine.Bucket;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.TypeAlreadyExistsException;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -30,17 +36,24 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Schema;
-
-import com.arcadedb.database.Identifiable;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.utility.FileUtils;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.logging.Level;
 import java.util.stream.Collectors;
 
 public abstract class CreateTypeAbstractStatement extends DDLStatement {
+  /** What a statement that does not link a super type or build an index holds in place of a quiescence: nothing to release. */
+  private static final AsyncQuiesce NOTHING_TO_QUIESCE = () -> {
+  };
+
   /**
    * Class name
    */
@@ -80,7 +93,21 @@ public abstract class CreateTypeAbstractStatement extends DDLStatement {
 
   protected abstract String commandType();
 
-  protected abstract DocumentType createType(Schema schema);
+  /**
+   * Creates the type under {@code typeName}, the name this execution resolved - never read {@code name} for it, which still
+   * holds a {@code $variable} as written.
+   * <p>
+   * Runs inside the one schema frame of the statement (issue #10147). A subclass whose creation builds an index must also override
+   * {@link #createsAnIndex()}: the index waits for the async workers to drain, which has to be asked before the frame is opened, or
+   * it stalls under the write lock until its timeout.
+   */
+  protected abstract DocumentType createType(Schema schema, String typeName);
+
+  /**
+   * The kind of record the type this statement creates stores: {@code Document.RECORD_TYPE}, {@code Vertex.RECORD_TYPE} or
+   * {@code Edge.RECORD_TYPE}. A super type has to store the same kind, or be a document type (issue #12029).
+   */
+  protected abstract byte newTypeRecordKind();
 
   /**
    * Batchable into a DDL script's bulk schema scope (issue #6990). Creating a type registers it and creates its buckets. No record is read or written, so a batch of them is exactly the case this feature exists for.
@@ -90,58 +117,212 @@ public abstract class CreateTypeAbstractStatement extends DDLStatement {
     return true;
   }
 
+  /**
+   * Resolves a {@code $variable} type name into a local, never into {@code name}: a parsed statement is cached and shared by
+   * every execution of its text, concurrent ones included. The resolution used to be written into the field and put back
+   * on the success paths only, so a refused execution left the statement naming the type it had resolved, and an
+   * overlapping execution could create the type another one resolved (issue #9741).
+   * <p>
+   * ONE SCHEMA PUBLICATION FOR THE WHOLE STATEMENT (issue #10147). Under Raft every outermost schema frame ships its own
+   * {@code SCHEMA_ENTRY}, and the create, each super type link, the index of a UNIQUE edge type and each CUSTOM value used to be a
+   * frame of their own: a composite openCypher label ({@code CREATE (n:A:B)}) was three entries, which a follower asking the leader
+   * for the type in a transaction that had already written read as somebody else's schema change, and a follower applying them saw the
+   * type appear without its super types and then gain them. The frame is the database write lock, taken once and held across them all.
+   * <p>
+   * The async quiescence is taken OUTSIDE it: it waits for the workers to drain, and the write lock is what a worker needs to commit
+   * its batch, so asked from inside the frame it would stall until its timeout. It is reentrant, so what {@code addSuperType} and the
+   * index builder ask for inside rides on this one. It is taken only when the statement does what needs it.
+   */
   @Override
   public ResultSet executeDDL(final CommandContext context) {
-
-    Identifier prevName= name;
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    final String typeName;
     if (name.getStringValue().startsWith("$")) {
-      String variable = (String) context.getVariable(name.getStringValue());
-      name = new Identifier(variable);
-    }
+      final Object resolved = context.getVariable(name.getStringValue());
+      if (resolved == null)
+        throw new CommandSemanticException("Variable '" + name.getStringValue() + "' naming the type to create is not defined");
+      typeName = resolved.toString();
+    } else
+      typeName = name.getStringValue();
 
     final Schema schema = context.getDatabase().getSchema();
-    if (schema.existsType(name.getStringValue())) {
-      if (ifNotExists) {
-        // One row, exactly as the creating branch below, with created=false telling the two apart. IF NOT
-        // EXISTS is there to make a retry safe, so answering an empty result set the second time - which a
-        // client checking the row count reads as failure - defeated its purpose (issue #7143).
-        final ResultInternal existing = new ResultInternal(context.getDatabase());
-        existing.setProperty("operation", commandType());
-        existing.setProperty("typeName", name.getStringValue());
-        existing.setProperty("created", false);
-        name = prevName;
-        return new InternalResultSet(existing);
-      } else {
-        throw new CommandExecutionException("Type " + name + " already exists");
-      }
+    // A fast path only: whether the type is there is decided again under the write lock, with the create
+    if (schema.existsType(typeName)) {
+      if (ifNotExists)
+        return alreadyThere(context, typeName);
+      else
+        throw new AlreadyExistsException(AlreadyExistsException.Kind.TYPE, "Type " + typeName + " already exists");
     }
     checkSuperTypes(schema, context);
 
     final ResultInternal result = new ResultInternal(context.getDatabase());
     result.setProperty("operation", commandType());
-    result.setProperty("typeName", name.getStringValue());
+    result.setProperty("typeName", typeName);
     result.setProperty("created", true);
 
     final DocumentType[] superclasses = getSuperTypes(schema);
 
-    final DocumentType type = createType(schema);
+    // Refused here, before anything is created, whenever the statement can already tell (#9846)
+    checkSuperTypesBeforeCreate(typeName, superclasses);
 
-    for (final DocumentType c : superclasses)
-      type.addSuperType(c);
-
-    if (!customProperties.isEmpty()) {
-      final Map<String, Object> applied = new LinkedHashMap<>();
-      for (final Map.Entry<Identifier, Expression> entry : customProperties.entrySet()) {
-        final String key = entry.getKey().getStringValue();
-        final Object value = entry.getValue().execute((Identifiable) null, context);
-        type.setCustomValue(key, value);
-        applied.put(key, value);
-      }
-      result.setProperty("custom", applied);
+    // Computed BEFORE the write lock, which must not wait on a user expression (a slow function or a subquery would hold every writer
+    // of the database). A value that cannot be computed is kept, not thrown yet: it refuses the statement only if the type is still to be
+    // created once the lock is taken, so a statement that lost the race for an IF NOT EXISTS type answers that it is there
+    Map<String, Object> computed = Map.of();
+    RuntimeException customRefusal = null;
+    try {
+      computed = evaluateCustomProperties(context);
+    } catch (final RuntimeException e) {
+      customRefusal = e;
     }
+    final Map<String, Object> custom = computed;
+    final RuntimeException refusedCustom = customRefusal;
 
-    name = prevName;
+    // One schema publication for the whole statement, see above. The quiescence is outside the frame, the write lock is the frame
+    final DatabaseInternal database = context.getDatabase();
+    final boolean existed;
+    try (final AsyncQuiesce asyncPaused = superclasses.length > 0 || createsAnIndex() ? database.quiesceAsync() : NOTHING_TO_QUIESCE) {
+      existed = database.executeInWriteLock(() -> {
+        // The check at the top and the create are two steps, and another statement can create the type in between: asked again under
+        // the lock, so that nothing separates it from the create (issue #10067). The type that statement made is the answer, and a
+        // statement that has nothing to do opens no frame and publishes nothing
+        if (schema.existsType(typeName)) {
+          if (!ifNotExists)
+            throw new TypeAlreadyExistsException(typeName);
+          return true;
+        }
+        // A value that could not be computed refuses the statement here, for a type that is still to be created and before anything is
+        // created, so it leaves nothing behind
+        if (refusedCustom != null)
+          throw refusedCustom;
+        // Read under the same lock, only for a statement that links super types, the one step that can refuse once the type exists:
+        // a bucket a concurrent statement made between a snapshot taken before the lock and the create would be taken for the type's
+        // own by the take-back, which would drop its records
+        final Set<String> bucketsOfOthers = superclasses.length > 0 ? bucketsThatExistBeforeTheCreate(context, typeName) : Set.of();
+        schema.bulkChange(() -> createAndLink(schema, typeName, superclasses, bucketsOfOthers, custom));
+        return false;
+      });
+    }
+    if (existed)
+      return alreadyThere(context, typeName);
+
+    if (!custom.isEmpty())
+      result.setProperty("custom", custom);
+
     return new InternalResultSet(result);
+  }
+
+  /**
+   * Creates the type, links its super types and applies its {@code CUSTOM} values, inside the one frame the caller opened.
+   * <p>
+   * A refusal only {@code addSuperType} (a partition the subtype cannot take, an index that cannot be propagated) or
+   * {@code setCustomValue} can know about comes once the type is registered, and a refused CREATE must leave nothing behind: the type
+   * is taken back, in the same frame, so the one publication carries the schema as it was. The buckets the type found or was given
+   * were somebody's or nobody's before the statement: they are detached first, so the drop does not take their records (issue
+   * #10394). The refusals that can be known beforehand are checked before the create ({@link #checkSuperTypesBeforeCreate}), which
+   * leaves no window at all.
+   */
+  private void createAndLink(final Schema schema, final String typeName, final DocumentType[] superclasses,
+      final Set<String> bucketsOfOthers, final Map<String, Object> custom) {
+    final DocumentType type = createType(schema, typeName);
+
+    try {
+      for (final DocumentType c : superclasses)
+        type.addSuperType(c);
+
+      // Inside the same take-back: setting a value is a schema change of its own, and one that is refused leaves the type behind too
+      // All of them in one copy of the type's map: set one by one, each copies the values before it, under the write lock (#14831)
+      if (type instanceof LocalDocumentType local)
+        local.setCustomValues(custom);
+      else
+        for (final Map.Entry<String, Object> entry : custom.entrySet())
+          type.setCustomValue(entry.getKey(), entry.getValue());
+    } catch (final RuntimeException e) {
+      try {
+        for (final Bucket bucket : new ArrayList<>(type.getBuckets(false)))
+          if (bucketsOfOthers.contains(bucket.getName()))
+            type.removeBucket(bucket);
+        schema.dropType(typeName);
+      } catch (final RuntimeException dropFailure) {
+        e.addSuppressed(dropFailure);
+        LogManager.instance().log(this, Level.WARNING, "Cannot take back the type '%s' after its creation was refused (%s): %s",
+            dropFailure, typeName, e.getMessage(), dropFailure.getMessage());
+      }
+      throw e;
+    }
+  }
+
+  /** The {@code CUSTOM} values of the statement, computed, in the order they were declared. */
+  private Map<String, Object> evaluateCustomProperties(final CommandContext context) {
+    if (customProperties.isEmpty())
+      return Map.of();
+    final Map<String, Object> evaluated = new LinkedHashMap<>();
+    for (final Map.Entry<Identifier, Expression> entry : customProperties.entrySet())
+      evaluated.put(entry.getKey().getStringValue(), PropertyAttributeValues.evaluateConstant(entry.getValue(), context));
+    return evaluated;
+  }
+
+  /**
+   * True when creating the type builds an index of its own (the unique constraint of a {@code UNIQUE} edge type), which, like linking
+   * a super type, waits for the async workers to drain and so has to be asked outside the schema frame.
+   */
+  protected boolean createsAnIndex() {
+    return false;
+  }
+
+  /**
+   * The buckets the new type is going to find in the schema, by name: the ones the statement names ({@code BUCKET a, b}) and the
+   * ones it would name itself ({@code <type>_0 ...}) that exist already. A bucket the statement creates for a name that did not
+   * exist is the type's own, and is left out. Only these few names are looked up, never the buckets of the schema, so the cost
+   * does not grow with it.
+   */
+  private Set<String> bucketsThatExistBeforeTheCreate(final CommandContext context, final String typeName) {
+    final Schema schema = context.getDatabase().getSchema();
+    final Set<String> existing = new HashSet<>();
+    if (buckets != null && !buckets.isEmpty()) {
+      for (final BucketIdentifier b : buckets)
+        if (b.bucketName != null) {
+          if (schema.existsBucket(b.bucketName.getStringValue()))
+            existing.add(b.bucketName.getStringValue());
+        } else
+          existing.add(schema.getBucketById(b.bucketId.value.intValue()).getName());
+    } else {
+      final int count = totalBucketNo != null ?
+          totalBucketNo.getValue().intValue() :
+          context.getDatabase().getConfiguration().getValueAsInteger(GlobalConfiguration.TYPE_DEFAULT_BUCKETS);
+      final String prefix = FileUtils.encode(typeName, schema.getEncoding()) + "_";
+      // The builder refuses more than 32 buckets: the same bound keeps a wrong count from looping
+      for (int i = 0; i < Math.min(count, 32); ++i)
+        if (schema.existsBucket(prefix + i))
+          existing.add(prefix + i);
+    }
+    return existing;
+  }
+
+  /**
+   * The answer of {@code IF NOT EXISTS} for a type that is there: one row, exactly as the creating branch, with {@code created=false}
+   * telling the two apart. IF NOT EXISTS is there to make a retry safe, so answering an empty result set the second time - which a
+   * client checking the row count reads as failure - defeated its purpose (issue #7143).
+   */
+  private ResultSet alreadyThere(final CommandContext context, final String typeName) {
+    final ResultInternal existing = new ResultInternal(context.getDatabase());
+    existing.setProperty("operation", commandType());
+    existing.setProperty("typeName", typeName);
+    existing.setProperty("created", false);
+    return new InternalResultSet(existing);
+  }
+
+  /**
+   * Validates the super types against what this statement declares, BEFORE the type is created.
+   */
+  protected void checkSuperTypesBeforeCreate(final String typeName, final DocumentType[] superclasses) {
+    // A TIMESERIES type is refused as a super type whatever the new type is, and so is a super type that stores another kind of record
+    // than the new type does (issue #12029). addSuperType would only say so once the type exists (issue #10394).
+    // CreateEdgeTypeStatement adds what only an edge type can be refused for
+    for (final DocumentType superclass : superclasses)
+      if (superclass instanceof LocalDocumentType local)
+        LocalDocumentType.checkSuperTypeOfNewType(typeName, newTypeRecordKind(), local, false);
   }
 
   protected DocumentType[] getSuperTypes(final Schema schema) {
@@ -156,7 +337,7 @@ public abstract class CreateTypeAbstractStatement extends DDLStatement {
     if (supertypes != null) {
       for (final Identifier superType : supertypes) {
         if (!schema.existsType(superType.getStringValue())) {
-          throw new CommandExecutionException("Supertype '" + superType + "' not found");
+          throw new SchemaException("Supertype '" + superType + "' not found");
         }
       }
     }
@@ -181,6 +362,7 @@ public abstract class CreateTypeAbstractStatement extends DDLStatement {
         first = false;
       }
     }
+    toStringTypeModifiers(builder);
     if (buckets != null && buckets.size() > 0) {
       builder.append(" BUCKET ");
       boolean first = true;
@@ -212,6 +394,14 @@ public abstract class CreateTypeAbstractStatement extends DDLStatement {
         first = false;
       }
     }
+  }
+
+  /**
+   * Appends the modifiers only one kind of type declares, which the grammar places right after EXTENDS and before BUCKET. A
+   * subclass that parses its own modifiers renders them here, or the rendering (what EXPLAIN reports) declares a different type
+   * from the statement (issue #11307).
+   */
+  protected void toStringTypeModifiers(final StringBuilder builder) {
   }
 
   protected CreateTypeAbstractStatement copy(final CreateTypeAbstractStatement result) {
@@ -265,12 +455,16 @@ public abstract class CreateTypeAbstractStatement extends DDLStatement {
   protected List<Bucket> getBuckets(final Schema schema) {
     final List<Bucket> bucketInstances = new ArrayList<>();
     for (final BucketIdentifier b : buckets) {
-      if (!schema.existsBucket(b.bucketName.getStringValue()))
-        schema.createBucket(b.bucketName.getStringValue());
-
-      bucketInstances.add(b.bucketName != null ?
-          schema.getBucketByName(b.bucketName.getStringValue()) :
-          schema.getBucketById(b.bucketId.value.intValue()));
+      // A bucket named by its id (BUCKET 1,2,3) has no name to create: it must exist already, and getBucketById refuses an unknown
+      // one with a schema error. The name branch used to read the name first, so an id reached a null name (#12436)
+      if (b.bucketName == null) {
+        bucketInstances.add(schema.getBucketById(b.bucketId.value.intValue()));
+        continue;
+      }
+      final String name = b.bucketName.getStringValue();
+      if (!schema.existsBucket(name))
+        schema.createBucket(name);
+      bucketInstances.add(schema.getBucketByName(name));
     }
     return bucketInstances;
   }

@@ -26,16 +26,20 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
 
 import java.lang.reflect.Array;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 
 /**
@@ -121,6 +125,16 @@ public interface Result {
 
   Set<String> getPropertyNames();
 
+  /**
+   * Whether {@link #getPropertyNames()} lists {@code name}: the column test, answered without building the name set where the
+   * implementation can. A per-row caller (a sort key, a join, a projection) asked {@code getPropertyNames().contains(name)},
+   * which allocated a set of every name of the row for one membership test (issue #12340). Not {@link #hasProperty(String)}:
+   * that one is deliberately broader, and answers for a property of a backing element a projected row does not list.
+   */
+  default boolean listsProperty(final String name) {
+    return getPropertyNames().contains(name);
+  }
+
   Optional<RID> getIdentity();
 
   boolean isElement();
@@ -159,7 +173,7 @@ public interface Result {
 
     final JSONObject result = new JSONObject();
     for (final String prop : getPropertyNames())
-      result.put(prop, valueToJSON(getProperty(prop)));
+      result.put(prop, ResultInternal.columnToJSON(this, prop, getProperty(prop)));
 
     return result;
   }
@@ -182,8 +196,22 @@ public interface Result {
         while (iterator.hasNext())
           array.put(valueToJSON(iterator.next()));
         return array;
-      } else if (val instanceof Map) {
-        return new JSONObject((Map<String, Object>) val);
+      } else if (val instanceof Map<?, ?> map) {
+        // Recursing, as the Iterable arm does: JSONObject(Map) writes a nested ZonedDateTime as epoch millis (the zone is
+        // gone) and a nested OffsetTime as null (issue #9810). A null key is written as the text "null", where the former
+        // JSONObject(Map) conversion refused the whole map: a projection should not fail because of one odd key
+        final JSONObject object = new JSONObject();
+        for (final Map.Entry<?, ?> entry : map.entrySet())
+          object.put(String.valueOf(entry.getKey()), valueToJSON(entry.getValue()));
+        return object;
+      } else if (val instanceof TraversalPath path) {
+        // a path as its {_type, nodes, relationships, length} map rather than its toString() (issue #9913)
+        return valueToJSON(path.toMap());
+      } else if (JsonSerializer.isNativeCypherTemporal(val, null)) {
+        // A time of day, a zoned datetime and a duration have no epoch form that round trips: epoch millis drops the zone and
+        // the generic conversion drops an OffsetTime altogether. The ISO text is what the server's own serializer sends
+        // (issue #9810)
+        return val.toString();
       } else if (val instanceof byte[] bytes) {
         return Base64.getEncoder().encodeToString(bytes);
       } else if (val.getClass().isArray()) {
@@ -204,10 +232,14 @@ public interface Result {
           // shape parseable by the format every other Date in the same answer uses (issue #7921).
           return DateUtils.format(val, GlobalConfiguration.DATE_TIME_FORMAT.getValueAsString());
 
+      } else if (val instanceof LocalDate) {
+        // A DATE nested in a list or a map is epoch milliseconds, as JsonSerializer writes it with no column type (issue #13129).
+        // A DATE column of the row itself is epoch days: see columnToJSON
+        return DateUtils.dateTimeToTimestamp(val, ChronoUnit.MILLIS);
       } else if (val instanceof LocalDateTime) {
-        final Database database = getDatabase();
-        if (database != null)
-          return DateUtils.format(val, database.getSchema().getDateTimeFormat());
+        // Epoch milliseconds, as a DATETIME of a record row is written. The schema's date-time format drops the milliseconds
+        // when it has none, which is its default (issue #13129)
+        return DateUtils.dateTimeToTimestamp(val, ChronoUnit.MILLIS);
       } else if (val instanceof Type type)
         return type.name();
     }
@@ -248,5 +280,43 @@ public interface Result {
 
   boolean hasProperty(String varName);
 
+  /**
+   * The entity behind this row: deliberately element-first, so a row that carries a record answers the record's map, not
+   * what a projection made of it. To read the row itself - what {@link #getPropertyNames()} lists and
+   * {@link #getProperty(String)} answers - use {@link #toPropertyMap(boolean)}.
+   */
   Map<String, Object> toMap();
+
+  /**
+   * The properties of this ROW, as a new map: every name {@link #getPropertyNames()} lists, with the value
+   * {@link #getProperty(String)} answers for it. A projection that renamed, overrode or excluded a column has already decided
+   * what the row contains, so a consumer that wants "the row's properties" - {@code include()}, {@code exclude()},
+   * {@code INSERT ... FROM SELECT}, {@code UPDATE ... MERGE} - reads them here and not off {@link #toMap()}, which answers
+   * the record behind the row and so resurrected an excluded column and the stored value of an overridden one (issues #9964
+   * and #9965).
+   * <p>
+   * With {@code includeMetadata}, a row backed by a record is first seeded with the record's attributes ({@code @cat},
+   * {@code @type}, {@code @rid} and an edge's {@code @in}/{@code @out}), the shape {@link #toJSON()} gives the same row, and
+   * the row's properties are written over the seed. An attribute the row dropped stays dropped.
+   * <p>
+   * This default seeds from the record's {@code toMap(true)}, since a generic row has no way to drop an attribute.
+   * {@code ResultInternal} overrides it to seed from the same method its {@code toJSON()} uses, which also honours the
+   * attributes its projection excluded ({@code !@rid}) or its {@code removeProperty()} took back.
+   *
+   * @param includeMetadata whether a record-backed row also answers its record's attributes
+   *
+   * @return a new, mutable map the caller owns
+   */
+  default Map<String, Object> toPropertyMap(final boolean includeMetadata) {
+    final Set<String> names = getPropertyNames();
+    final Map<String, Object> map = new LinkedHashMap<>(names.size() + (includeMetadata ? 5 : 0));
+    if (includeMetadata && isElement())
+      for (final Map.Entry<String, Object> entry : toElement().toMap(true).entrySet())
+        if (entry.getKey().startsWith("@"))
+          map.put(entry.getKey(), entry.getValue());
+
+    for (final String name : names)
+      map.put(name, getProperty(name));
+    return map;
+  }
 }

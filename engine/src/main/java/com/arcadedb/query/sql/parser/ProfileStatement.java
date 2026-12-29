@@ -22,6 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.query.OperationType;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
@@ -31,6 +32,7 @@ import com.arcadedb.query.sql.executor.UpdateExecutionPlan;
 
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 public class ProfileStatement extends Statement {
 
@@ -59,15 +61,19 @@ public class ProfileStatement extends Statement {
     if (executionPlan instanceof UpdateExecutionPlan plan)
       plan.executeInternal();
 
-    final LocalResultSet rs = new LocalResultSet((InternalExecutionPlan) executionPlan);
+    return profile(new LocalResultSet((InternalExecutionPlan) executionPlan));
+  }
+
+  /** Drains the rows, then the facets (a LIMIT stops the rows before every match is collected), and returns the profiled plan. */
+  private ExplainResultSet profile(final LocalResultSet rs) {
     while (rs.hasNext())
       rs.next();
+    rs.getFacets();
 
     final ExplainResultSet result = new ExplainResultSet(
         rs.getExecutionPlan().orElseThrow(() -> new CommandExecutionException("Cannot profile command: " + statement)));
     rs.close();
     return result;
-
   }
 
   @Override
@@ -82,14 +88,7 @@ public class ProfileStatement extends Statement {
 
     final ExecutionPlan executionPlan = statement.createExecutionPlan(context);
 
-    final LocalResultSet rs = new LocalResultSet((InternalExecutionPlan) executionPlan);
-    while (rs.hasNext())
-      rs.next();
-
-    final ExplainResultSet result = new ExplainResultSet(
-        rs.getExecutionPlan().orElseThrow(() -> new CommandExecutionException("Cannot profile command: " + statement)));
-    rs.close();
-    return result;
+    return profile(new LocalResultSet((InternalExecutionPlan) executionPlan));
   }
 
   @Override
@@ -121,20 +120,36 @@ public class ProfileStatement extends Statement {
     return statement != null ? statement.hashCode() : 0;
   }
 
+  /**
+   * PROFILE executes the wrapped statement, so it is exactly what that statement is (issue #9313): it writes nothing
+   * itself and has no operation of its own, and the wrapped statement - nested in it - contributes its own (issue
+   * #9628). EXPLAIN, which only plans, is the one that stays idempotent whatever it wraps.
+   */
   @Override
-  public boolean isIdempotent() {
+  protected boolean isIdempotentItself() {
     return true;
+  }
+
+  @Override
+  protected Set<OperationType> getOperationTypesItself() {
+    return Set.of();
   }
 
   /**
    * Delegates to the wrapped statement. Same gap and same fix as
    * {@link ExplainStatement#refersToParent()}: without this override, {@code
-   * LET $x = (PROFILE <statement>)} inside a SELECT's LET clause throws
-   * {@code UnsupportedOperationException} out of {@code Statement.refersToParent()}'s default.
+   * LET $x = (PROFILE <statement>)} inside a SELECT's LET clause is refused as a sub-query by
+   * {@code Statement.refersToParent()}'s default.
    */
   @Override
   public boolean refersToParent() {
     return statement.refersToParent();
+  }
+
+  /** PROFILE runs the wrapped statement, so a wrapped BEGIN, COMMIT or ROLLBACK is a transaction control (issue #12202). */
+  @Override
+  public boolean isTransactionControl() {
+    return statement.isTransactionControl();
   }
 }
 /* JavaCC - OriginalChecksum=9fdd24510993cbee32e38a51c838bdb4 (do not edit this line) */

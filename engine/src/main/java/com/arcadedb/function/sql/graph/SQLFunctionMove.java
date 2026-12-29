@@ -27,6 +27,7 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.SQLQueryEngine;
@@ -36,11 +37,13 @@ import com.arcadedb.function.sql.SQLFunctionConfigurableAbstract;
 import com.arcadedb.utility.FileUtils;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 
 /**
  * Created by luigidellaquila on 03/01/17.
  */
 public abstract class SQLFunctionMove extends SQLFunctionConfigurableAbstract {
+  private static final String[] NO_LABELS = new String[0];
 
   protected SQLFunctionMove(final String iName) {
     super(iName);
@@ -56,13 +59,26 @@ public abstract class SQLFunctionMove extends SQLFunctionConfigurableAbstract {
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult,
       final Object[] iParameters, final CommandContext context) {
 
-    final String[] labels;
-    if (iParameters != null && iParameters.length > 0 && iParameters[0] != null)
-      labels = MultiValue.array(iParameters, String.class, FileUtils::getStringContent);
-    else
-      labels = null;
+    final String[] labels = edgeTypeLabels(iParameters);
 
     return SQLQueryEngine.foreachRecord(iArgument -> move(context.getDatabase(), iArgument, labels, context), self, context);
+  }
+
+  /**
+   * The edge types the arguments name, or null for every type. A null names no type and is skipped (issue #11589): it reached the
+   * edge-type lookup as a key, a NullPointerException, while a lone null already meant every type, as it still does.
+   */
+  static String[] edgeTypeLabels(final Object[] parameters) {
+    if (parameters == null || parameters.length == 0)
+      return null;
+    final String[] labels = MultiValue.array(parameters, String.class, FileUtils::getStringContent);
+    int named = 0;
+    for (final String label : labels)
+      if (label != null)
+        labels[named++] = label;
+    if (named == 0)
+      return null;
+    return named == labels.length ? labels : Arrays.copyOf(labels, named);
   }
 
   protected Object v2v(final Identifiable iRecord, final Vertex.DIRECTION iDirection,
@@ -71,7 +87,16 @@ public abstract class SQLFunctionMove extends SQLFunctionConfigurableAbstract {
       final Document rec = (Document) iRecord.getRecord();
       if (rec instanceof Vertex vertex) {
         final Database database = vertex.getDatabase();
-        final GraphTraversalProvider provider = GraphTraversalProviderRegistry.findProvider(database, iLabels);
+        // A VIEW ONLY ACCELERATES: ITS REVERSE INDEX HOLDS THE INCOMING SIDE OF A UNIDIRECTIONAL TYPE, WHICH A FUNCTION
+        // CALLED ON ITS OWN MUST NOT ANSWER, OR in()/both() WOULD RETURN DIFFERENT ROWS WITH AND WITHOUT A VIEW AND
+        // DISAGREE WITH inE() AND THE VERTEX API (ISSUE #8939). A PATTERN WALK ANSWERS IT, VIEW OR NOT (ISSUE #8625)
+        // Pinned for the statement: the iterable maps the neighbour ids back to records when it is read, possibly long after this
+        // call, and a rebuild in between would answer them as other vertices (issue #10415)
+        GraphTraversalProvider provider = GraphViewPins.pin(context, GraphTraversalProviderRegistry.findProvider(database, iLabels));
+        // ASKED ONLY WHEN A VIEW EXISTS, SO THE NO-VIEW PATH PAYS NOTHING
+        if (provider != null && iDirection != Vertex.DIRECTION.OUT && !IncomingEdgeLookup.isWalkingPattern()
+            && IncomingEdgeLookup.isAnyUnidirectional(database.getSchema(), iLabels != null ? iLabels : NO_LABELS))
+          provider = null;
         if (provider != null) {
           final int nodeId = provider.getNodeId(vertex.getIdentity());
           if (nodeId >= 0) {

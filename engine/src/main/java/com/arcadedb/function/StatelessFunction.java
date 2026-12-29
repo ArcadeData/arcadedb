@@ -64,6 +64,17 @@ public interface StatelessFunction extends Function {
   Object execute(Object[] args, CommandContext context);
 
   /**
+   * Whether a {@code CALL} of this function is the call of a void procedure, in Neo4j's terms: it declares no output column, so it
+   * answers no row of its own and leaves the rows around it alone, whatever {@link #execute} answers in expression position
+   * (issue #13798: {@code CALL apoc.util.validate(false, ...)} answered a row of {@code true}, where APOC's procedure answers none).
+   *
+   * @return false by default
+   */
+  default boolean isVoidProcedure() {
+    return false;
+  }
+
+  /**
    * Returns the minimum number of arguments required.
    * Default implementation returns 0 (variable arguments).
    *
@@ -120,5 +131,24 @@ public interface StatelessFunction extends Function {
    */
   default Object getAggregatedResult() {
     throw new UnsupportedOperationException("Not an aggregation function");
+  }
+
+  /**
+   * Whether two instances of this aggregation function, each fed a disjoint part of the rows, can be combined by
+   * {@link #mergePartial} into the state one instance fed every row would have: what lets an aggregation run in the
+   * workers of a parallel scan and merge at the end (issue #8797). {@code false} unless a function says otherwise.
+   *
+   * @return false by default
+   */
+  default boolean canMergePartials() {
+    return false;
+  }
+
+  /**
+   * Folds into this instance the state of {@code other}, an instance of the same function fed rows this one was not.
+   * Only called when {@link #canMergePartials()} is {@code true}.
+   */
+  default void mergePartial(final StatelessFunction other) {
+    throw new UnsupportedOperationException("Function '" + getName() + "' cannot merge partial aggregations");
   }
 }

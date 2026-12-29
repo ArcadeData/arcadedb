@@ -19,8 +19,9 @@
 package com.arcadedb.function.sql.math;
 
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.database.ReadOnlyScope;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.function.sql.SQLLibraryFunctionWrites;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.parser.WhereClause;
@@ -39,20 +40,45 @@ public class SQLFunctionEval extends SQLFunctionMathAbstract {
     super(NAME);
   }
 
+  /**
+   * The declared arity is the contract the parse-time gate enforces (issue #11927): it used to be checked only inside
+   * execute(), and a second argument was ignored without a word.
+   */
+  @Override
+  public int getMinArgs() {
+    return 1;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 1;
+  }
+
   public Object execute(Object self, final Identifiable record, final Object currentResult, final Object[] params, CommandContext context) {
-    if (params.length < 1)
-      throw new CommandExecutionException("invalid expression");
+    checkArity(params);
 
     if (predicate == null) {
+      final WhereClause parsed;
       try {
-        predicate = new SQLAntlrParser(context.getDatabase()).parseCondition(params[0].toString());
+        parsed = new SQLAntlrParser(context.getDatabase()).parseCondition(params[0].toString());
       } catch (final CommandSQLParsingException e) {
         throw e;
       } catch (final Exception e) {
         throw new CommandSQLParsingException("Error on parsing expression for the eval()", e);
       }
+      // The text is parsed here, after the statement around it was classified, so what it holds was never part of that
+      // classification: a condition only reads, whatever statements it nests and whatever library functions it calls
+      if (SQLLibraryFunctionWrites.mayWrite(context.getDatabase(), parsed))
+        throw new CommandSQLParsingException("eval() expression cannot contain a statement that writes");
+      predicate = parsed;
     }
-    return predicate.matchesFilters(record, context);
+    // The condition only reads, so a script that it calls runs as one called by a query does
+    final int outer = ReadOnlyScope.enter();
+    try {
+      return predicate.matchesFilters(record, context);
+    } finally {
+      ReadOnlyScope.exit(outer);
+    }
   }
 
   public boolean aggregateResults() {

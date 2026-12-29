@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.query.facet.FacetSpec;
 import com.arcadedb.query.sql.parser.AndBlock;
 import com.arcadedb.query.sql.parser.FromClause;
 import com.arcadedb.query.sql.parser.GroupBy;
@@ -40,14 +41,21 @@ public class QueryPlanningInfo {
 
   protected Timeout timeout;
   boolean distinct    = false;
+  boolean distinctRewrittenAsGroupBy = false;
   boolean expand      = false;
   String  expandAlias = null;
 
   Projection preAggregateProjection;
   Projection aggregateProjection;
+  int        nextAggregateAliasId   = 0;
+  // TRUE WHEN addOrderByProjections() ADDED AN AGGREGATE ONLY NEEDED BY THE ORDER BY TO THE AGGREGATE PROJECTION
+  boolean    orderByAggregateAdded  = false;
   Projection projection             = null;
   Projection projectionAfterOrderBy = null;
   Projection projectionAfterUnwind  = null;
+  // PARALLEL TO THE UNWIND ITEMS: WHETHER AN OPERAND IS EVALUATED ON THE ROW LAID OVER ITS RECORD (ISSUE #11563)
+  boolean[]   unwindOperandsOverRecord = null;
+  Set<String> unwindHiddenNames        = null;
 
   LetClause globalLetClause  = null;
   boolean   globalLetPresent = false;
@@ -79,7 +87,27 @@ public class QueryPlanningInfo {
   Unwind         unwind;
   Skip           skip;
   Limit          limit;
+  /**
+   * The compiled FACETS clause, null without one. While the match source is planned, {@link #skip} and {@link #limit} are null (the
+   * facets count every match, so no fetch may stop early) and the statement's own are held in {@link #deferredSkip} and
+   * {@link #deferredLimit}, put back before the projections.
+   */
+  List<FacetSpec> facets;
+  Skip            deferredSkip;
+  Limit           deferredLimit;
+  /**
+   * Whether the statement has no WHERE (an always-true one dropped), and the GROUP BY as the statement wrote it: both read in
+   * {@code SelectExecutionPlanner.init} for {@link ColumnarGroupByPlanner}, before an index search can consume {@link #whereClause} and
+   * before the projection split swaps a GROUP BY key for a generated alias.
+   */
+  boolean        whereless;
+  GroupBy        writtenGroupBy;
   boolean        orderApplied          = false;
+  /**
+   * Set while the index searches of several sub types are planned, whose rows are concatenated one sub type after the other: no
+   * search may then claim the ORDER BY (issue #14910).
+   */
+  boolean        subTypesConcatenated  = false;
   boolean        projectionsCalculated = false;
   AndBlock       ridRangeConditions;
 
@@ -93,7 +121,11 @@ public class QueryPlanningInfo {
     result.aggregateProjection = this.aggregateProjection;
     result.projection = this.projection;
     result.projectionAfterOrderBy = this.projectionAfterOrderBy;
+    result.nextAggregateAliasId = this.nextAggregateAliasId;
+    result.orderByAggregateAdded = this.orderByAggregateAdded;
     result.projectionAfterUnwind = this.projectionAfterUnwind;
+    result.unwindOperandsOverRecord = this.unwindOperandsOverRecord;
+    result.unwindHiddenNames = this.unwindHiddenNames;
     result.globalLetClause = this.globalLetClause;
     result.globalLetPresent = this.globalLetPresent;
     result.perRecordLetClause = this.perRecordLetClause;
@@ -107,6 +139,11 @@ public class QueryPlanningInfo {
     result.unwind = this.unwind;
     result.skip = this.skip;
     result.limit = this.limit;
+    result.facets = this.facets;
+    result.deferredSkip = this.deferredSkip;
+    result.deferredLimit = this.deferredLimit;
+    result.whereless = this.whereless;
+    result.writtenGroupBy = this.writtenGroupBy;
     result.orderApplied = this.orderApplied;
     result.projectionsCalculated = this.projectionsCalculated;
     result.ridRangeConditions = this.ridRangeConditions;

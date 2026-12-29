@@ -18,23 +18,27 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
-import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
+import com.arcadedb.engine.timeseries.TimeSeriesColumnConstraints;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
+import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.Identifier;
-import com.arcadedb.schema.ContinuousAggregate;
-import com.arcadedb.schema.ContinuousAggregateImpl;
 import com.arcadedb.schema.ContinuousAggregateRefresher;
-import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -46,7 +50,9 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.logging.Level;
 
 /**
@@ -56,6 +62,9 @@ public class SaveElementStep extends AbstractExecutionStep {
   private final Identifier bucket;
   private final boolean    createAlways;
   private final boolean    skipDuplicateKey;
+  // the TIMESERIES types this statement appended samples to with no transaction open: their continuous aggregates are refreshed
+  // once, when the statement ends (see close()), instead of once per row (issue #10632). Null until the first such append
+  private Set<String>      typesToRefreshAtClose;
 
   public SaveElementStep(final CommandContext context, final Identifier bucket, final boolean createAlways) {
     this(context, bucket, createAlways, false);
@@ -88,23 +97,35 @@ public class SaveElementStep extends AbstractExecutionStep {
     this.skipDuplicateKey = skipDuplicateKey;
   }
 
+  /**
+   * Only the rows the engine actually wrote are passed on: a create or an update a {@code BeforeRecordCreateListener} /
+   * {@code BeforeRecordUpdateListener} vetoed is dropped here, so the {@link CountStep} of an {@code UPDATE} counts the records it
+   * changed rather than the ones it matched, and an {@code INSERT} does not return a record that was never created (issue #9974).
+   */
   @Override
   public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
-    final ResultSet upstream = getPrev().syncPull(context, nRecords);
-    return new ResultSet() {
+    final ExecutionStepInternal prevStep = checkForPrevious();
+    // saves one row ahead of what it returns: only valid under a plan that drains every pull (see SkippingResultSet)
+    return new SkippingResultSet(prevStep, context, nRecords) {
+      // the undeclared-key policy, read once per execution instead of once per inserted row (issue #9365)
+      private final boolean   rejectUndeclared = TimeSeriesGateway.rejectsUndeclaredKeys(context.getDatabase());
+
+      // the column constraints of the TIMESERIES type written, read once per execution and type instead of once per row (issue
+      // #10238). This result set lives for one pull of one execution, never across statements: an ALTER PROPERTY between two
+      // statements is always seen, and a cached plan builds a new result set on every execution
+      private LocalTimeSeriesType         constrainedType;
+      private TimeSeriesColumnConstraints constraints;
+
       // Every record pulled through one INSERT statement targets the same type, so the unique-index list is
       // resolved once per distinct type name seen rather than on every single row of a CONTENT [...] batch.
       private String          cachedTypeName;
       private List<TypeIndex> cachedUniqueIndexes;
 
+      /**
+       * @return the row to pass on, {@code null} when a listener vetoed the write
+       */
       @Override
-      public boolean hasNext() {
-        return upstream.hasNext();
-      }
-
-      @Override
-      public Result next() {
-        final Result result = upstream.next();
+      protected Result process(final Result result) {
         if (result != null && result.isElement()) {
           final Document doc = result.getElement().orElse(null);
 
@@ -119,7 +140,12 @@ public class SaveElementStep extends AbstractExecutionStep {
             // own cannot serve correctly either (issue #6356).
             // Gated accessor: appending a sample is a record creation on a type that owns no bucket, so the
             // per-type check is the only thing that can enforce a "createRecord" denial on it.
-            saveToTimeSeries(tsType, tsType.requireEngine(SecurityDatabaseUser.ACCESS.CREATE_RECORD), doc, context);
+            if (tsType != constrainedType) {
+              constrainedType = tsType;
+              constraints = TimeSeriesColumnConstraints.of(context.getDatabase(), tsType);
+            }
+            saveToTimeSeries(tsType, tsType.requireEngine(SecurityDatabaseUser.ACCESS.CREATE_RECORD), doc, context, rejectUndeclared,
+                constraints);
             scheduleContinuousAggregateRefresh(context, tsType);
             return result;
           }
@@ -136,24 +162,18 @@ public class SaveElementStep extends AbstractExecutionStep {
           if (skipDuplicateKey) {
             if (!docType.getName().equals(cachedTypeName)) {
               cachedTypeName = docType.getName();
-              cachedUniqueIndexes = docType.getAllIndexes(true).stream().filter(TypeIndex::isUnique).toList();
+              cachedUniqueIndexes = docType.getAllIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
             }
             final DuplicateKeyConflict conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes);
             if (conflict != null)
               return skippedResult(modifiableDoc, conflict);
           }
 
-          if (bucket == null)
-            modifiableDoc.save();
-          else
-            modifiableDoc.save(bucket.getStringValue());
+          final boolean saved = bucket == null ? modifiableDoc.saveReportingVeto() : modifiableDoc.saveReportingVeto(bucket.getStringValue());
+          if (!saved)
+            return null;
         }
         return result;
-      }
-
-      @Override
-      public void close() {
-        upstream.close();
       }
     };
   }
@@ -176,20 +196,45 @@ public class SaveElementStep extends AbstractExecutionStep {
    */
   private static DuplicateKeyConflict findDuplicateKeyConflict(final MutableDocument doc, final List<TypeIndex> uniqueIndexes) {
     for (final TypeIndex index : uniqueIndexes) {
-      final List<String> keyProperties = index.getPropertyNames();
-      final Object[] keyValues = new Object[keyProperties.size()];
-      for (int i = 0; i < keyProperties.size(); i++)
-        keyValues[i] = doc.get(keyProperties.get(i));
+      // Created after this transaction wrote to the type (issue #14689): it cannot tell a key the transaction holds already, and a skipped
+      // probe would turn the duplicate to skip into the failure of the commit
+      index.requireVisibleToTransaction();
 
-      if (LSMTreeIndexAbstract.isKeyNull(keyValues))
+      // A concurrent CREATE/DROP INDEX (issue #8859): an index still being populated holds only part of the keys, and one
+      // dropped since the list was built is gone. Neither can tell a duplicate, the commit-time check still enforces uniqueness
+      if (!index.isReadyForQueries())
         continue;
 
-      try (final IndexCursor existing = index.get(keyValues, 1)) {
-        if (existing.hasNext())
-          return new DuplicateKeyConflict(index.getName(), keyValues, existing.next().getIdentity());
+      try {
+        final List<String> keyProperties = index.getPropertyNames();
+        final Object[] keyValues = new Object[keyProperties.size()];
+        for (int i = 0; i < keyProperties.size(); i++)
+          keyValues[i] = doc.get(keyProperties.get(i));
+
+        if (LSMTreeIndexAbstract.isKeyNull(keyValues))
+          continue;
+
+        try (final IndexCursor existing = index.get(keyValues, 1)) {
+          if (existing.hasNext())
+            return new DuplicateKeyConflict(index.getName(), keyValues, existing.next().getIdentity());
+        }
+      } catch (final IndexException e) {
+        // Going away: TypeIndex#drop drops the sub-indexes before it flags the wrapper invalid, so for a moment the index is
+        // valid and has lost some of them. The probe is a shortcut, the commit-time check still enforces uniqueness
+        logSkippedIndex(index, e);
+      } catch (final IllegalArgumentException e) {
+        // the page manager's answer for the file of an index dropped under the probe
+        if (!TypeIndex.isFileNotFound(e))
+          throw e;
+        logSkippedIndex(index, e);
       }
     }
     return null;
+  }
+
+  private static void logSkippedIndex(final TypeIndex index, final Exception e) {
+    LogManager.instance().log(SaveElementStep.class, Level.FINE, "Index '%s' skipped by the duplicate key probe: %s", null,
+        index.getName(), e.getMessage());
   }
 
   private record DuplicateKeyConflict(String indexName, Object[] keys, RID existingRID) {
@@ -219,13 +264,31 @@ public class SaveElementStep extends AbstractExecutionStep {
    * transaction containing the INSERT takes the statement's DOCUMENT/VERTEX rows back while leaving the
    * time-series samples in place. This differs from every other target type an INSERT can have, which is why
    * it is spelled out here rather than left to the engine javadoc; the mechanism is documented on
-   * {@code TimeSeriesShard.appendSamples}, and {@code Issue7410AppendTransactionScopeTest} pins this entry
+   * {@code TimeSeriesShard.appendSamples}, and {@code TimeSeriesEngineTest} pins this entry
    * point.
+   * <p>
+   * A TAG/FIELD value reaches this method as the statement produced it (the document layer leaves it alone, see
+   * {@link LocalTimeSeriesType#skipsDocumentConversion}), so every refusal of a value is raised here, as a
+   * {@link InvalidArgumentException} naming the column; the constraints declared on the columns are then held to the value the
+   * column stores ({@link TimeSeriesColumnConstraints}, issue #10238), and a violation raises the {@link ValidationException} a
+   * document property raises.
+   *
+   * @param constraints the type's column constraints, {@code null} when it declares none
    */
   private void saveToTimeSeries(final LocalTimeSeriesType tsType, final TimeSeriesEngine engine, final Document doc,
-      final CommandContext context) {
+      final CommandContext context, final boolean rejectUndeclared, final TimeSeriesColumnConstraints constraints) {
     final List<ColumnDefinition> columns = tsType.getTsColumns();
     final ZoneId zoneId = context.getDatabase().getSchema().getZoneId();
+
+    // The row is built from the DECLARED columns, so a property the type does not declare (typically a misspelled tag)
+    // would be dropped and the sample filed under a different series than the one sent, with the statement answering
+    // success (issue #9365). Same policy as the line protocol and gRPC writes, issue #8646.
+    if (rejectUndeclared)
+      for (final String property : doc.getPropertyNames())
+        if (!tsType.isDeclaredColumn(property))
+          throw new InvalidArgumentException("Cannot insert into the TIMESERIES type '" + tsType.getName() + "': property '"
+              + property + "' is not a declared column. Declare it on the type, fix the name, or set "
+              + GlobalConfiguration.TIMESERIES_UNDECLARED_KEYS.getKey() + "=ignore to discard such properties");
 
     final long[] timestamps = new long[1];
     int nonTsCount = 0;
@@ -234,6 +297,8 @@ public class SaveElementStep extends AbstractExecutionStep {
         nonTsCount++;
     final Object[][] columnValues = new Object[nonTsCount][1];
 
+    final Database database = context.getDatabase();
+    final long deadline = constraints != null ? constraints.sampleDeadline() : 0L;
     int colIdx = 0;
     for (int i = 0; i < columns.size(); i++) {
       final ColumnDefinition col = columns.get(i);
@@ -241,40 +306,120 @@ public class SaveElementStep extends AbstractExecutionStep {
 
       if (col.getRole() == ColumnDefinition.ColumnRole.TIMESTAMP) {
         timestamps[0] = toEpochMs(value, zoneId);
+        if (constraints != null)
+          refuseViolation(tsType, col, value, constraints.checkTimestamp(timestamps[0], deadline));
       } else {
-        columnValues[colIdx][0] = convertValue(value, col.getDataType());
+        // The one conversion contract every ingestion surface shares (issue #10064): the line protocol, gRPC and Prometheus remote
+        // write read a value through it too. Here the refusal is the statement's, where a batch drops the row and reports it.
+        final Object stored;
+        try {
+          stored = col.storableValue(database, col.isTemporal() ? sqlTemporal(database, tsType, col, value) : value);
+        } catch (final IllegalArgumentException e) {
+          throw new InvalidArgumentException(e.getMessage(), e);
+        }
+        if (constraints != null)
+          refuseViolation(tsType, col, value, constraints.check(colIdx, stored, deadline));
+        columnValues[colIdx][0] = stored;
         colIdx++;
       }
     }
 
     try {
-      engine.appendSamples(timestamps, columnValues);
+      // without the engine's own refresh: the statement refreshes the aggregates over the type once, not once per row (#10632)
+      engine.appendSamplesWithoutRefresh(timestamps, columnValues);
     } catch (final IOException e) {
       throw new CommandExecutionException("Error appending to TimeSeries engine", e);
     }
   }
 
-  private void scheduleContinuousAggregateRefresh(final CommandContext context, final LocalTimeSeriesType tsType) {
-    final LocalSchema schema = (LocalSchema) context.getDatabase().getSchema();
-    final ContinuousAggregate[] aggregates = schema.getContinuousAggregates();
-    if (aggregates.length == 0)
+  /**
+   * A DATE/DATETIME value as SQL reads it, before {@link ColumnDefinition#storableValue} counts it in the column's unit: the
+   * conversion a document property of the same type applies, so a number is epoch MILLIS whatever the precision (epoch DAYS for a
+   * DATE) and text is read with the database's date formats (issues #9643, #9724). The line protocol, gRPC and Prometheus read a
+   * number, and text of digits, as a count in the column's own unit instead: that is their contract and stays theirs (issue
+   * #10233). Converted here rather than by the document layer, so that a value the column refuses is refused like every other value
+   * of this step, by an {@link InvalidArgumentException} naming the column.
+   */
+  private static Object sqlTemporal(final Database database, final LocalTimeSeriesType tsType, final ColumnDefinition col,
+      final Object value) {
+    if (value == null)
+      return null;
+    final Object converted;
+    try {
+      converted = Type.convert(database, value, col.getDataType().getJavaImplementation(database),
+          tsType.getPolymorphicPropertyIfExists(col.getName()));
+    } catch (final RuntimeException e) {
+      throw refusedBySql(col, value, e);
+    }
+    if (converted == null)
+      throw refusedBySql(col, value, null);
+    return converted;
+  }
+
+  /**
+   * {@link ColumnDefinition#unstorable}, in the words the wire protocols refuse a value in, plus the rule SQL reads a temporal
+   * value by. The wire reads a number, and text of digits, as a count in the column's own unit, so a value they store can be one SQL
+   * refuses (text of digits) or stores as another instant (a number in a column that is not in milliseconds), and an operator who
+   * wrote the same literal from both places should not have to read the refusal as a defect of this one (issue #10398).
+   */
+  private static IllegalArgumentException refusedBySql(final ColumnDefinition col, final Object value, final Throwable cause) {
+    return new IllegalArgumentException(col.unstorable(value, cause).getMessage()
+        + ". In SQL a number is epoch milliseconds (epoch days for a DATE) and text is a date in the database's format; the line"
+        + " protocol and gRPC read a number, and text of digits, as a count in the column's own unit", cause);
+  }
+
+  /**
+   * Raises the refusal of a column constraint, if there is one, as the {@link ValidationException} a document property raises,
+   * showing the value as the statement wrote it.
+   */
+  private static void refuseViolation(final LocalTimeSeriesType tsType, final ColumnDefinition col, final Object value,
+      final String violation) {
+    if (violation == null)
       return;
+    // at most 100 characters of the value, as the check of stored values shows it: a long text would make the message as long
+    String text = value == null ? null : String.valueOf(value);
+    if (text != null && text.length() > 100)
+      text = text.substring(0, 100) + "...";
+    throw new ValidationException("The property '" + tsType.getName() + "." + col.getName() + "' refuses " + (text == null ?
+        "the sample" :
+        "the value " + text) + ": " + violation);
+  }
 
-    final String typeName = tsType.getName();
-    final TransactionContext tx = context.getDatabase().getTransaction();
+  /**
+   * Inside a transaction the continuous aggregates over the type are refreshed once it ends, committed or rolled back (the samples
+   * stay either way, issue #10687), as an after-completion callback registered once per aggregate. With no transaction open there is
+   * no end to wait for, and a callback registered on the inactive transaction context would never run at the end of the statement:
+   * it would stay there and run at the next, unrelated, commit of the thread (issue #10632). The type is remembered instead, and its
+   * aggregates refreshed by {@link #close()}, once per statement however many rows it appended.
+   */
+  private void scheduleContinuousAggregateRefresh(final CommandContext context, final LocalTimeSeriesType tsType) {
+    final DatabaseInternal database = context.getDatabase();
+    if (database.isTransactionActive())
+      // registers each refresh once per transaction (keyed), and returns at once when there is no aggregate
+      ContinuousAggregateRefresher.refreshAggregatesOver(database, tsType.getName());
+    else if (database.getSchema().getContinuousAggregates().length > 0) {
+      if (typesToRefreshAtClose == null)
+        typesToRefreshAtClose = new HashSet<>(2);
+      typesToRefreshAtClose.add(tsType.getName());
+    }
+  }
 
-    for (final ContinuousAggregate ca : aggregates) {
-      if (typeName.equals(ca.getSourceTypeName())) {
-        final String callbackKey = "ca-refresh:" + ca.getName();
-        final ContinuousAggregateImpl caImpl = (ContinuousAggregateImpl) ca;
-        tx.addAfterCommitCallbackIfAbsent(callbackKey, () -> {
-          try {
-            ContinuousAggregateRefresher.incrementalRefresh(context.getDatabase(), caImpl);
-          } catch (final Exception e) {
-            LogManager.instance().log(SaveElementStep.class, Level.WARNING,
-                "Error refreshing continuous aggregate '%s' after commit: %s", e, ca.getName(), e.getMessage());
-          }
-        });
+  /**
+   * Refreshes the continuous aggregates over the TIMESERIES types this statement appended to with no transaction open (issue #10632).
+   * Also on the exception path: with no transaction the samples appended before the failure are stored, and their aggregates owe
+   * them a refresh. A failing refresh is logged by {@link ContinuousAggregateRefresher#refreshAggregatesOver}, never raised.
+   */
+  @Override
+  public void close() {
+    try {
+      super.close();
+    } finally {
+      final Set<String> types = typesToRefreshAtClose;
+      if (types != null) {
+        typesToRefreshAtClose = null;
+        final DatabaseInternal database = context.getDatabase();
+        for (final String typeName : types)
+          ContinuousAggregateRefresher.refreshAggregatesOver(database, typeName);
       }
     }
   }
@@ -299,31 +444,11 @@ public class SaveElementStep extends AbstractExecutionStep {
         try {
           return LocalDate.parse(s).atStartOfDay(zoneId).toInstant().toEpochMilli();
         } catch (final Exception e2) {
-          throw new CommandExecutionException("Cannot parse timestamp: '" + s + "'", e);
+          throw new InvalidArgumentException("Cannot parse timestamp: '" + s + "'", e);
         }
       }
     }
-    throw new CommandExecutionException("Cannot convert to timestamp: " + (value != null ? value.getClass().getName() : "null"));
-  }
-
-  private static Object convertValue(final Object value, final Type targetType) {
-    if (value == null)
-      return null;
-    return switch (targetType) {
-      // A Float widens through its decimal form, as Type.convert() already does: .doubleValue() would persist the
-      // single precision rounding error into the DOUBLE property, where it outlives the statement (issue #7609).
-      case DOUBLE -> value instanceof Float f ?
-          Type.widenFloat(f) :
-          value instanceof Number n ? n.doubleValue() : Double.parseDouble(value.toString());
-      case LONG -> value instanceof Number n ? n.longValue() : Long.parseLong(value.toString());
-      case INTEGER -> value instanceof Number n ? n.intValue() : Integer.parseInt(value.toString());
-      case FLOAT -> value instanceof Number n ? n.floatValue() : Float.parseFloat(value.toString());
-      case SHORT -> value instanceof Number n ? n.shortValue() : Short.parseShort(value.toString());
-      // DECIMAL needs no branch of its own: Type.convert()'s BigDecimal case already builds it with
-      // new BigDecimal(value.toString()), so it reads the float's decimal rather than its bits and never
-      // carried the error this DOUBLE case had to be fixed for (issue #7609).
-      default -> value;
-    };
+    throw new InvalidArgumentException("Cannot convert to timestamp: " + (value != null ? value.getClass().getName() : "null"));
   }
 
   @Override

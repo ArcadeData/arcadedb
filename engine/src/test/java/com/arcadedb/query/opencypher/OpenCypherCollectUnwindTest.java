@@ -23,6 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
@@ -32,6 +33,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -865,8 +868,10 @@ class OpenCypherCollectUnwindTest extends TestHelper {
       }
     }
 
-    @Test
-    void unwindMatchMergeCreateRelations() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+    void unwindMatchMergeCreateRelations(final String clauseBefore) {
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       final List<Map<String, Object>> batch = new ArrayList<>();
       for (String sourceId : sourceIds) {
         Map<String, Object> row = new HashMap<>();
@@ -877,7 +882,7 @@ class OpenCypherCollectUnwindTest extends TestHelper {
 
       database.transaction(() -> {
         final ResultSet rs = database.command("opencypher",
-            """
+            clauseBefore + """
             UNWIND $batch as row \
             MATCH (a),(b) WHERE ID(a) = row.source_id AND ID(b) = row.target_id \
             MERGE (a)-[r:in]->(b) \
@@ -904,8 +909,10 @@ class OpenCypherCollectUnwindTest extends TestHelper {
           .isEqualTo(3);
     }
 
-    @Test
-    void unwindMatchMergeWithCreate() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+    void unwindMatchMergeWithCreate(final String clauseBefore) {
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       final List<Map<String, Object>> batch = new ArrayList<>();
       for (String sourceId : sourceIds) {
         Map<String, Object> row = new HashMap<>();
@@ -916,7 +923,7 @@ class OpenCypherCollectUnwindTest extends TestHelper {
 
       database.transaction(() -> {
         final ResultSet rs = database.command("opencypher",
-            """
+            clauseBefore + """
             UNWIND $batch as row \
             MATCH (a),(b) WHERE ID(a) = row.source_id AND ID(b) = row.target_id \
             CREATE (a)-[r:in]->(b) \
@@ -1170,8 +1177,10 @@ class OpenCypherCollectUnwindTest extends TestHelper {
     }
 
     /** See issue #1948 */
-    @Test
-    void issue1948UnwindMatchWithSameSourceId() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+    void issue1948UnwindMatchWithSameSourceId(final String clauseBefore) {
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       final List<String> targetIds = new ArrayList<>();
       database.transaction(() -> {
         for (int i = 0; i < 3; i++) {
@@ -1193,7 +1202,7 @@ class OpenCypherCollectUnwindTest extends TestHelper {
 
       database.transaction(() -> {
         final ResultSet rs = database.command("opencypher",
-            """
+            clauseBefore + """
             UNWIND $batch as row \
             MATCH (a:Source) WHERE ID(a) = row.source_id \
             MATCH (b) WHERE ID(b) = row.target_id \
@@ -1507,8 +1516,10 @@ class OpenCypherCollectUnwindTest extends TestHelper {
       FileUtils.deleteRecursively(new File(DB_PATH));
     }
 
-    @Test
-    void unwindWithInlinePropertyFilterCommaPattern() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+    void unwindWithInlinePropertyFilterCommaPattern(final String clauseBefore) {
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.command("opencypher", "MATCH ()-[k:KNOWS]->() DELETE k");
 
       final List<Map<String, Object>> batch = List.of(
@@ -1518,7 +1529,7 @@ class OpenCypherCollectUnwindTest extends TestHelper {
       );
 
       database.command("opencypher",
-          """
+          clauseBefore + """
           UNWIND $batch AS e \
           MATCH (a:Person {id: e.src_id}), (b:Person {id: e.dst_id}) \
           CREATE (a)-[:KNOWS {weight: e.weight}]->(b)""",
@@ -1532,8 +1543,10 @@ class OpenCypherCollectUnwindTest extends TestHelper {
       }
     }
 
-    @Test
-    void unwindWithWhereClause() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+    void unwindWithWhereClause(final String clauseBefore) {
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.command("opencypher", "MATCH ()-[k:KNOWS]->() DELETE k");
 
       final List<Map<String, Object>> batch = List.of(
@@ -1543,7 +1556,7 @@ class OpenCypherCollectUnwindTest extends TestHelper {
       );
 
       database.command("opencypher",
-          """
+          clauseBefore + """
           UNWIND $batch AS e \
           MATCH (a:Person) WHERE a.id = e.src_id \
           MATCH (b:Person) WHERE b.id = e.dst_id \
@@ -1598,8 +1611,10 @@ class OpenCypherCollectUnwindTest extends TestHelper {
       }
     }
 
-    @Test
-    void unwindBatchWhereUsesIndex() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+    void unwindBatchWhereUsesIndex(final String clauseBefore) {
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.command("opencypher", "MATCH ()-[k:KNOWS]->() DELETE k");
 
       final List<Map<String, Object>> batch = new ArrayList<>();
@@ -1607,7 +1622,7 @@ class OpenCypherCollectUnwindTest extends TestHelper {
         batch.add(Map.of("src_id", i, "dst_id", i + 1, "weight", 0.5, "since", "2024"));
 
       database.command("opencypher",
-          """
+          clauseBefore + """
           UNWIND $batch AS e \
           MATCH (a:Person) WHERE a.id = e.src_id \
           MATCH (b:Person) WHERE b.id = e.dst_id \

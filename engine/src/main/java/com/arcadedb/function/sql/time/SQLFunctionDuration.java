@@ -19,15 +19,20 @@
 package com.arcadedb.function.sql.time;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
+import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.utility.DateUtils;
 
 import java.time.Duration;
 import java.time.temporal.ChronoUnit;
+import java.util.Map;
 
 /**
- * Returns a java.time.Duration.
+ * Returns a java.time.Duration, from an amount and a time unit ({@code duration(1, 'hour')}) or, as openCypher writes it, from one
+ * ISO-8601 text ({@code duration('PT1H')}) or one map of components ({@code duration({hours: 1, minutes: 30})}) (issue #12362). The
+ * one-argument forms share the openCypher parser, so both languages read the same text the same way.
  *
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
  * @see {@link SQLFunctionSysdate}, {@link SQLFunctionDate}
@@ -42,45 +47,96 @@ public class SQLFunctionDuration extends SQLFunctionAbstract {
     super(NAME);
   }
 
+  @Override
+  public int getMinArgs() {
+    return 1;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 2;
+  }
+
   public Object execute(final Object thisObject, final Identifiable currentRecord, final Object currentResult,
       final Object[] params, final CommandContext context) {
-    if (params.length != 2)
-      throw new IllegalArgumentException("duration() function expected 2 parameters: amount and time-unit");
+    checkArity(params);
+
+    if (params.length == 1)
+      return params[0] == null ? null : fromOneArgument(params[0]);
 
     if (params[0] == null || params[1] == null)
       return null;
 
     final long amount = getAmount(params[0]);
     final String unitName = params[1].toString();
-    final ChronoUnit unit = DateUtils.parsePrecision(unitName);
-
-    // A java.time.Duration is an exact amount of time, so it accepts only units with an exact length. Weeks have one
-    // (7 days) and are converted; years and months do not - their length depends on which year or month - and used to
-    // reach Duration.of() as an unsupported estimated unit, which threw UnsupportedTemporalTypeException (issue #6388).
-    if (unit == ChronoUnit.WEEKS) {
-      try {
-        return Duration.ofDays(Math.multiplyExact(amount, 7));
-      } catch (final ArithmeticException e) {
-        // The conversion is the only place an amount can overflow, and a bare ArithmeticException here would be the
-        // one error path in this family still answering 500 for a mistake in the call.
-        throw new IllegalArgumentException(
-            NAME + "() cannot build a duration of " + amount + " weeks: the amount overflows the range of a duration", e);
-      }
+    final ChronoUnit unit;
+    try {
+      unit = DateUtils.parsePrecision(unitName);
+    } catch (final InvalidArgumentException e) {
+      // issue #11589: a unit nothing names is the caller's mistake
+      throw new InvalidArgumentException("duration() does not know the time unit '" + InvalidArgumentException.quote(unitName) + "'", e);
     }
 
-    // DAYS is the one estimated unit Duration.of() accepts (as exactly 24 hours); every other one - YEARS, MONTHS -
-    // it rejects, which is precisely the set to refuse here with an explanation rather than let through.
-    if (unit.isDurationEstimated() && unit != ChronoUnit.DAYS)
+    // A java.time.Duration is an exact amount of time, so it accepts only units with an exact length. Weeks have one
+    // (7 days) and are converted; DAYS is the one estimated unit Duration.of() accepts (as exactly 24 hours). Years and
+    // months have none - their length depends on which year or month - and used to reach Duration.of() as an unsupported
+    // estimated unit, which threw UnsupportedTemporalTypeException (issue #6388).
+    if (unit.isDurationEstimated() && unit != ChronoUnit.DAYS && unit != ChronoUnit.WEEKS)
       throw new IllegalArgumentException(
           NAME + "() cannot build a duration of '" + unitName + "': a duration is an exact amount of time and a "
               + unitName + " has no fixed length. Use days, hours, minutes, seconds or smaller");
 
-    return Duration.of(amount, unit);
+    try {
+      return unit == ChronoUnit.WEEKS ? Duration.ofDays(Math.multiplyExact(amount, 7)) : Duration.of(amount, unit);
+    } catch (final ArithmeticException e) {
+      // an amount too large for its unit is the caller's mistake in every unit, not only in weeks (issue #14882)
+      throw new IllegalArgumentException(
+          NAME + "() cannot build a duration of " + amount + " " + unitName + ": the amount overflows the range of a duration", e);
+    }
+  }
+
+  /**
+   * The exact duration an ISO-8601 text or a map of components spells. A {@link Duration} is an exact amount of time, so a text or a
+   * map with years or months, whose length depends on the calendar, is refused as the two-argument form refuses those units.
+   */
+  @SuppressWarnings("unchecked")
+  private static Duration fromOneArgument(final Object value) {
+    final CypherDuration parsed;
+    try {
+      if (value instanceof Duration duration)
+        return duration;
+      else if (value instanceof CypherDuration cypherDuration)
+        parsed = cypherDuration;
+      else if (value instanceof String text)
+        parsed = CypherDuration.parse(text.trim());
+      else if (value instanceof Map<?, ?> map)
+        parsed = CypherDuration.fromMap((Map<String, Object>) map);
+      else
+        throw new InvalidArgumentException(
+            NAME + "() expects an ISO-8601 duration text or a map of components as its only argument, but received a "
+                + value.getClass().getSimpleName());
+    } catch (final IllegalArgumentException e) {
+      throw new InvalidArgumentException(NAME + "() cannot read '" + InvalidArgumentException.quote(value)
+          + "' as a duration: use an ISO-8601 duration such as 'PT1H30M' or 'P2DT3H', or a map such as {hours: 1, minutes: 30}", e);
+    }
+
+    if (parsed.getMonths() != 0)
+      throw new InvalidArgumentException(NAME + "() cannot build a duration of '" + InvalidArgumentException.quote(value)
+          + "': a duration is an exact amount of time and years and months have no fixed length. Use days, hours, minutes, "
+          + "seconds or smaller");
+
+    try {
+      return Duration.ofDays(parsed.getDays()).plusSeconds(parsed.getSeconds()).plusNanos(parsed.getNanosAdjustment());
+    } catch (final ArithmeticException e) {
+      throw new InvalidArgumentException(NAME + "() cannot build a duration of '" + InvalidArgumentException.quote(value)
+          + "': the amount overflows the range of a duration", e);
+    }
   }
 
   private static long getAmount(final Object param) {
     if (param instanceof Number number)
-      return number.longValue();
+      // issue #10850: longValue() read duration(2.5, 'hours') as 2 hours
+      return requireWholeLongArgument(NAME, number, "amount");
     else if (param instanceof String string) {
       try {
         return Long.parseLong(string.trim());
@@ -92,6 +148,6 @@ public class SQLFunctionDuration extends SQLFunctionAbstract {
   }
 
   public String getSyntax() {
-    return "duration(<amount>, <time-unit>)";
+    return "duration(<amount>, <time-unit>) | duration(<iso-8601-text>) | duration(<map>)";
   }
 }

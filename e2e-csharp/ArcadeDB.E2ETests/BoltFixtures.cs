@@ -12,6 +12,9 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 using System.Diagnostics;
@@ -53,9 +56,10 @@ public class ArcadeDbBoltFixture : IAsyncLifetime
         _container = new ContainerBuilder(image)
             .WithPortBinding(2480, true)
             .WithPortBinding(7687, true)
+            .WithBeerDataset()
             .WithEnvironment("JAVA_OPTS",
                 $"-Darcadedb.server.rootPassword={RootPassword} " +
-                $"-Darcadedb.server.defaultDatabases={BeerDatabase}[root]{{import:https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz}} " +
+                $"-Darcadedb.server.defaultDatabases={BeerDatabase}[root]{{import:{BeerDataset.Url}}} " +
                 "-Darcadedb.server.plugins=BoltProtocolPlugin")
             .WithWaitStrategy(Wait.ForUnixContainer()
                 .UntilHttpRequestIsSucceeded(r => r
@@ -247,9 +251,10 @@ public class ArcadeDbBoltTlsRequiredFixture : IAsyncLifetime
         _container = new ContainerBuilder(imageTag)
             .WithPortBinding(2480, true)
             .WithPortBinding(7687, true)
+            .WithBeerDataset()
             .WithEnvironment("JAVA_OPTS",
                 $"-Darcadedb.server.rootPassword={ArcadeDbBoltFixture.RootPassword} " +
-                "-Darcadedb.server.defaultDatabases=beer[root]{import:https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz} " +
+                $"-Darcadedb.server.defaultDatabases=beer[root]{{import:{BeerDataset.Url}}} " +
                 "-Darcadedb.server.plugins=BoltProtocolPlugin " +
                 "-Darcadedb.bolt.ssl=REQUIRED " +
                 "-Darcadedb.ssl.keyStore=/home/arcadedb/tls_certs/keystore.p12 " +
@@ -291,9 +296,10 @@ public class ArcadeDbBoltTlsOptionalFixture : IAsyncLifetime
         _container = new ContainerBuilder(imageTag)
             .WithPortBinding(2480, true)
             .WithPortBinding(7687, true)
+            .WithBeerDataset()
             .WithEnvironment("JAVA_OPTS",
                 $"-Darcadedb.server.rootPassword={ArcadeDbBoltFixture.RootPassword} " +
-                "-Darcadedb.server.defaultDatabases=beer[root]{import:https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz} " +
+                $"-Darcadedb.server.defaultDatabases=beer[root]{{import:{BeerDataset.Url}}} " +
                 "-Darcadedb.server.plugins=BoltProtocolPlugin " +
                 "-Darcadedb.bolt.ssl=OPTIONAL " +
                 "-Darcadedb.ssl.keyStore=/home/arcadedb/tls_certs/keystore.p12 " +

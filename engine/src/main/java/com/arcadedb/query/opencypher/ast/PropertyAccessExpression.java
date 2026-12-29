@@ -23,12 +23,16 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.function.geo.CypherPointFunction;
+import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.temporal.*;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 
-import java.time.temporal.Temporal;
 import java.util.Date;
 import java.util.Map;
 
@@ -36,13 +40,23 @@ import java.util.Map;
  * Expression representing property access on a variable.
  * Example: n.name, person.age
  */
-public class PropertyAccessExpression implements Expression {
-  private final String variableName;
-  private final String propertyName;
+public class PropertyAccessExpression implements PropertyReadExpression {
+  private final String  variableName;
+  private final String  propertyName;
+  private final boolean variableQuoted;
 
   public PropertyAccessExpression(final String variableName, final String propertyName) {
+    this(variableName, propertyName, false);
+  }
+
+  /**
+   * @param variableQuoted true when the variable was written as one backtick-quoted identifier (the name here is the unquoted
+   *                       one): a name that is really a variable, whatever characters it holds
+   */
+  public PropertyAccessExpression(final String variableName, final String propertyName, final boolean variableQuoted) {
     this.variableName = variableName;
     this.propertyName = propertyName;
+    this.variableQuoted = variableQuoted;
   }
 
   @Override
@@ -61,31 +75,37 @@ public class PropertyAccessExpression implements Expression {
       return TemporalUtil.convertFromStorage((Document) variable, propertyName);
     } else if (variable instanceof Map) {
       // Handle Map types (e.g., from UNWIND with parameter maps)
-      return ((Map<?, ?>) variable).get(propertyName);
+      return CypherPointFunction.readField((Map<?, ?>) variable, propertyName);
     } else if (variable instanceof Result) {
       // Handle Result types (nested results)
       return ((Result) variable).getProperty(propertyName);
+    } else if (variable instanceof TraversalPath path) {
+      // path.nodes / path.relationships / path.length on a procedure's path, which used to be a map (issue #9913)
+      return path.getMember(propertyName);
     } else if (variable instanceof CypherTemporalValue) {
-      // Handle temporal value property access (e.g., date.year, time.hour)
-      return ((CypherTemporalValue) variable).getTemporalProperty(propertyName);
-    } else if (variable instanceof Temporal || variable instanceof Date) {
+      // Handle temporal value property access (e.g., date.year, time.hour). A name that is not one of the
+      // fields of the temporal value is a type error, as in Neo4j (issue #13811).
+      return ((CypherTemporalValue) variable).getTemporalPropertyOrThrow(propertyName);
+    } else if (TemporalUtil.isTemporalValue(variable)) {
       // Native java.time / java.util.Date value (e.g. a temporal parameter or a stored
-      // ZonedDateTime/Date) → wrap into its Cypher temporal type for component access (date.year, ...).
+      // ZonedDateTime/Date, or a java.time Duration or Period, issue #13878) → wrap into its Cypher temporal type for component
+      // access (date.year, duration.hours, ...).
       final Object coerced = TemporalUtil.fromCoreJavaType(variable);
       if (coerced instanceof CypherTemporalValue temporal)
-        return temporal.getTemporalProperty(propertyName);
+        return temporal.getTemporalPropertyOrThrow(propertyName);
     }
 
     // Type validation: property access only works on property-bearing types
-    // Primitive types (Integer, String, Boolean, List, etc.) don't have properties
-    throw new CommandExecutionException(
-        "TypeError: Cannot access property '" + propertyName + "' on " +
-        variable.getClass().getSimpleName() + " value");
+    // Primitive types (Integer, String, Boolean, List, etc.) don't have properties: the caller's error, not the server's
+    // (issue #11211)
+    throw new TypeMismatchException(
+        "TypeError: Cannot access property '" + propertyName + "' on a " + CypherFunctionHelper.cypherTypeName(variable)
+            + " value");
   }
 
   /**
    * Reads {@code propertyName} through a persisted LINK, shared by this (variable-bound) access path and the chained
-   * access path in {@code CypherExpressionBuilder.ChainedPropertyAccessExpression} so both dereference a RID identically.
+   * access path in {@link ChainedPropertyAccessExpression} so both dereference a RID identically.
    * <p>
    * Three decisions here are load-bearing and easy to undo by accident:
    * <ul>
@@ -128,6 +148,11 @@ public class PropertyAccessExpression implements Expression {
   }
 
   @Override
+  public PropertyRead propertyRead(final Result row, final CommandContext context) {
+    return new PropertyRead(InlineProperties.boundRecord(row.getProperty(variableName)), propertyName);
+  }
+
+  @Override
   public boolean isAggregation() {
     return false;
   }
@@ -139,6 +164,11 @@ public class PropertyAccessExpression implements Expression {
 
   public String getVariableName() {
     return variableName;
+  }
+
+  /** True when the variable was written as one backtick-quoted identifier. */
+  public boolean isVariableQuoted() {
+    return variableQuoted;
   }
 
   public String getPropertyName() {

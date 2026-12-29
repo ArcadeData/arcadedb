@@ -18,8 +18,8 @@
  */
 package com.arcadedb.engine.timeseries;
 
-import com.arcadedb.engine.timeseries.codec.DeltaOfDeltaCodec;
-import com.arcadedb.engine.timeseries.codec.GorillaXORCodec;
+import com.arcadedb.engine.codec.DeltaOfDeltaCodec;
+import com.arcadedb.engine.codec.GorillaXORCodec;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -82,7 +82,7 @@ class TimeSeriesFormatVersionTest {
 
       // Format version: byte 4
       final byte version = raf.readByte();
-      assertThat(version).isEqualTo((byte) TimeSeriesSealedStore.CURRENT_VERSION);
+      assertThat(version).isEqualTo((byte) TimeSeriesSealedStore.OWNED_HEADER_VERSION);
 
       // Column count: bytes 5-6
       final short colCount = raf.readShort();

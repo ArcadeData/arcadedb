@@ -33,6 +33,7 @@ import com.arcadedb.server.http.handler.openapi.PluginApiSpec;
 import com.arcadedb.server.http.handler.openapi.PrometheusApiSpec;
 import com.arcadedb.server.http.handler.openapi.SecurityAdminApiSpec;
 import com.arcadedb.server.http.handler.openapi.SpecBuilders;
+import com.arcadedb.server.http.handler.openapi.SupportApiSpec;
 import com.arcadedb.server.http.handler.openapi.TimeSeriesApiSpec;
 import com.arcadedb.server.http.handler.openapi.VectorApiSpec;
 import io.swagger.v3.oas.models.Components;
@@ -93,12 +94,14 @@ public class OpenApiSpecGenerator {
       new PrometheusApiSpec(), //
       new AiApiSpec(), //
       new McpApiSpec(), //
+      new SupportApiSpec(), //
       new PluginApiSpec());
 
   /**
-   * The contributors that assemble the served document, in registration order.
+   * The contributors that assemble the served document, in registration order. Public so the sweeps over the contributors, in the
+   * {@code openapi} package, range over this list rather than over a copy of it that can miss one.
    */
-  static List<OpenApiContributor> contributors() {
+  public static List<OpenApiContributor> contributors() {
     return CONTRIBUTORS;
   }
 
@@ -249,6 +252,7 @@ public class OpenApiSpecGenerator {
         tag("PromQL", "Prometheus-compatible query API"), //
         tag("AI", "AI assistant configuration and chat"), //
         tag("MCP", "Model Context Protocol endpoint and configuration"), //
+        tag("Support", "Registration with the ArcadeData customer portal, redacted diagnostics bundles and support issues"), //
         tag("Cluster", "Raft high-availability cluster management"), //
         tag("Metrics", "Metrics scrape endpoints"));
   }

@@ -223,7 +223,7 @@ public class AutoBackupSchedulerPlugin implements ServerPlugin {
    * order, so whichever callback runs last converges on the right answer.
    * <p>
    * On the cost side: the callback can run on a thread that still holds the server's database lock (the HA snapshot
-   * installer holds it across its whole close-&gt;swap-&gt;reopen), and the scheduling branch resolves the effective
+   * installer holds it across its swap-&gt;reopen), and the scheduling branch resolves the effective
    * config, which stats - and, when it exists, reads - the per-database `backup.json` override. That is deliberate
    * rather than overlooked: the branch that removes a schedule touches nothing but memory, and every path that can
    * deliver a registration under that lock has just opened or reopened a whole database under it, so one stat is not
@@ -278,7 +278,8 @@ public class AutoBackupSchedulerPlugin implements ServerPlugin {
    * resolved a directory, and when they do not it is that directory the new archive is in.
    * <p>
    * A no-op when auto-backup is disabled, which is the documented behaviour of an on-demand archive with no
-   * scheduler: it stays until {@code delete backup} removes it.
+   * scheduler: it stays until {@code delete backup} removes it. The stale partial archives a crashed backup left are not
+   * this plugin's to sweep: the control plane does it after every on-demand backup, enabled or not (issue #12530).
    *
    * @return number of archives deleted
    */

@@ -115,7 +115,7 @@ function selectDbInWidget(dbName) {
     $w.find(".db-name").text(dbName || "—");
     $w.attr("data-selected", dbName || "");
     $w.find(".db-select-list li").removeClass("active");
-    $w.find('.db-select-list li[data-db="' + dbName + '"]').addClass("active");
+    filterByAttribute($w.find(".db-select-list li"), "data-db", dbName).addClass("active");
   });
 }
 
@@ -298,6 +298,7 @@ function login() {
       updateDatabases(function () {
         console.log("Login complete, initializing query editor");
         initQuery();
+        if (typeof studioRouteReady === "function") studioRouteReady();
       });
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
@@ -377,6 +378,7 @@ function logout() {
 }
 
 function showLoginPopup() {
+  if (typeof studioRouteLoggedOut === "function") studioRouteLoggedOut();
   $("#studioPanel").hide();
   $("#loginPage").show();
   if (typeof loginNetworkInit === 'function') loginNetworkInit();
@@ -464,7 +466,6 @@ function updateDatabases(callback, preferSelected) {
       let username = data.user || globalUsername || 'unknown';
       $("#queryUser").html(username);
       $("#databaseUser").html(username);
-      $("#tsUser").html(username);
       console.log("Set user to:", username);
 
       // CRITICAL: Always hide login and show studio, even if other operations fail
@@ -545,7 +546,7 @@ function updateDatabases(callback, preferSelected) {
 
 function createDatabase() {
   let html = "<label for='inputCreateDatabaseName'>Enter the database name:</label>" +
-    "<input class='form-control mt-2' id='inputCreateDatabaseName' onkeydown='if (event.which === 13) document.getElementById(\"globalModalConfirmBtn\").click()'>";
+    "<input class='form-control mt-2' id='inputCreateDatabaseName' data-enter-click='globalModalConfirmBtn'>";
 
   globalPrompt("Create a new database", html, "Create", function() {
     // encodeURI() is the wrong encoder for a command payload, the same mistake as escapeHtml() into a URL: a name
@@ -620,13 +621,19 @@ function buildDatasetCardHtml(ds, fromModal) {
   if (ds.edges != null) parts.push(formatNumber(ds.edges) + " edges");
   if (ds.fileSizeMB != null) parts.push(ds.fileSizeMB < 1 ? (ds.fileSizeMB * 1000).toFixed(0) + " KB" : ds.fileSizeMB.toFixed(1) + " MB");
   var stats = parts.length > 0 ? '<div class="text-muted" style="font-size: 0.75rem; margin-top: 4px;">' + parts.join(" &middot; ") + '</div>' : "";
-  var infoLink = ds.url ? ' <a href="' + escapeHtml(ds.url) + '" target="_blank" onclick="event.stopPropagation();" title="More info" style="color: #aaa; font-size: 0.8rem;"><i class="fa fa-circle-info"></i></a>' : "";
-  var onclick = "importSampleDatabase('" + escapeHtml(ds.name) + "', '" + escapeHtml(ds.path) + "', '" + escapeHtml(ds.format) + "'" + (fromModal ? ", true" : "") + ")";
+  var infoLink = ds.url ? ' <a class="quick-start-card-info" href="' + escapeHtml(ds.url) + '" target="_blank" rel="noopener" data-stop-propagation title="More info" aria-label="More info about ' + escapeHtml(ds.name) + '" style="color: #aaa; font-size: 0.8rem;"><i class="fa fa-circle-info" aria-hidden="true"></i></a>' : "";
+  var importArgs = fromModal ? [ds.name, ds.path, ds.format, true] : [ds.name, ds.path, ds.format];
+  // THE IMPORT IS A REAL BUTTON SO THE CARD IS REACHABLE WITH TAB AND TRIGGERED WITH ENTER/SPACE (ISSUE #9375). IT WRAPS
+  // THE NAME ONLY, BECAUSE A BUTTON CANNOT HOLD THE INFO LINK: ITS ::after STRETCHES OVER THE CARD SO A CLICK ANYWHERE ON
+  // THE CARD STILL IMPORTS, AND THE INFO LINK IS LIFTED ABOVE THAT LAYER (SEE studio.css)
   return '<div class="col-md-4">' +
-    '<div class="card quick-start-card" onclick="' + onclick + '">' +
+    '<div class="card quick-start-card">' +
       '<div class="card-body text-center" style="padding: 20px 16px;">' +
-        '<i class="fa ' + escapeHtml(ds.icon) + '" style="font-size: 2rem; color: #00aeee; margin-bottom: 10px; display: block;"></i>' +
-        '<div style="font-weight: 600; font-size: 0.95rem; margin-bottom: 4px;">' + escapeHtml(ds.name) + infoLink + '</div>' +
+        '<i class="fa ' + escapeHtml(ds.icon) + '" aria-hidden="true" style="font-size: 2rem; color: var(--color-brand-text); margin-bottom: 10px; display: block;"></i>' +
+        '<div style="font-weight: 600; font-size: 0.95rem; margin-bottom: 4px;">' +
+          '<button type="button" class="quick-start-card-button"' + studioAction("importSampleDatabase", importArgs) + ' aria-label="Import sample database ' + escapeHtml(ds.name) + '">' + escapeHtml(ds.name) + '</button>' +
+          infoLink +
+        '</div>' +
         '<div class="text-muted" style="font-size: 0.8rem;">' + escapeHtml(ds.description) + '</div>' +
         stats +
       '</div>' +
@@ -656,9 +663,9 @@ function importSampleDatabase(name, path, format, fromModal) {
   var isRestore = (format === "arcadedb");
 
   $(overlay).html(
-    '<div class="spinner-border text-primary" style="width: 3rem; height: 3rem;"></div>' +
+    '<div class="import-progress"><div class="spinner-border text-primary" style="width: 3rem; height: 3rem;"></div>' +
     '<h5 id="importProgressTitle" style="margin-top: 16px; font-weight: 600;">Importing ' + escapeHtml(name) + '...</h5>' +
-    '<p id="importProgressMsg" style="color: var(--text-secondary, #888);">Connecting to server...</p>'
+    '<p id="importProgressMsg" style="color: var(--text-secondary, #888);">Connecting to server...</p></div>'
   ).css("display", "flex");
 
   var onComplete = function() {
@@ -890,7 +897,7 @@ function backupDatabase() {
           },
         })
         .done(function (data) {
-          globalNotify("Backup completed", "File: " + escapeHtml(data.result[0].backupFile), "success");
+          globalNotify("Backup completed", "File: " + data.result[0].backupFile, "success");
         })
         .fail(function (jqXHR, textStatus, errorThrown) {
           globalNotifyError(jqXHR.responseText);
@@ -1003,7 +1010,7 @@ function runRepartition(typeName) {
     "<b>Warning:</b> records that move get a NEW RID. Inbound edges or RID-pinned references break.",
     "warning",
     function () {
-      globalNotify("Repartition started", "Running REBUILD TYPE " + escapeHtml(typeName) + " WITH repartition = true ...", "info");
+      globalNotify("Repartition started", "Running REBUILD TYPE " + typeName + " WITH repartition = true ...", "info");
       jQuery
         .ajax({
           type: "POST",
@@ -1020,13 +1027,16 @@ function runRepartition(typeName) {
         .done(function (data) {
           let moved = 0;
           let rebuilt = 0;
+          let warning = null;
           if (data && data.result && data.result.length > 0) {
             moved = data.result[0].recordsMoved || 0;
             rebuilt = data.result[0].recordsRebuilt || 0;
+            warning = data.result[0].warning;
           }
-          globalNotify("Repartition complete",
-            "Type <b>" + escapeHtml(typeName) + "</b>: " + rebuilt + " records walked, " + moved + " moved.",
-            "success");
+          // A warning says what is left to do, for example that the partitioning changed again while the rebuild ran
+          globalNotify(warning ? "Repartition not complete" : "Repartition complete",
+            "Type " + typeName + ": " + rebuilt + " records walked, " + moved + " moved." + (warning ? " " + warning : ""),
+            warning ? "warning" : "success");
           // Reload the schema and re-render the type detail so the warning banner clears.
           displaySchema(function () { showTypeDetail(typeName); });
         })
@@ -1126,6 +1136,45 @@ function refreshSchemaAndShowType(typeName) {
   });
 }
 
+/**
+ * Assembles the CREATE PROPERTY statement of the "Add Property" dialog. Pure function: it takes the already collected
+ * dialog values so the emitted SQL can be unit tested without a browser.
+ *
+ * The regular expression is a SQL string literal, so it goes through quoteSqlString(): a backslash (`\d+`, `\.`) is the
+ * escape character of a SQL literal and a quote is escaped with a backslash, not doubled; written raw, `\d+` is refused
+ * as a syntax error and `a''b` is read as two literals. "Of Type" is a type name (a user type can hold a space or a dot),
+ * so it is quoted like every other name. The two fields exist in the dialog only for some property types and are read
+ * only for those: a value typed before the type was switched away is not part of the declaration.
+ *
+ * @param opts {object} typeName, name, type (BOOLEAN, STRING, LIST, ...), ofType, defaultVal, regexp, min, max (the SQL
+ *   text of each, as typed), mandatory, notNull, hidden, readOnly, external, ifNotExists (booleans), compression
+ *   ("none", "auto", "fast" or "max")
+ * @return {string} the SQL command
+ */
+function buildCreatePropertyCommand(opts) {
+  let command = "CREATE PROPERTY " + quoteSqlName(opts.typeName) + "." + quoteSqlName(opts.name);
+  if (opts.ifNotExists) command += " IF NOT EXISTS";
+  command += " " + opts.type;
+
+  let hasOfType = opts.type == "LIST" || opts.type == "MAP" || opts.type == "LINK" || opts.type == "EMBEDDED";
+  if (hasOfType && opts.ofType != "") command += " OF " + quoteSqlName(opts.ofType);
+
+  let constraints = [];
+  if (opts.mandatory) constraints.push("MANDATORY true");
+  if (opts.notNull) constraints.push("NOTNULL true");
+  if (opts.hidden) constraints.push("HIDDEN true");
+  if (opts.readOnly) constraints.push("READONLY true");
+  if (opts.external) constraints.push("EXTERNAL true");
+  if (opts.external && opts.compression && opts.compression !== "none") constraints.push("COMPRESSION " + quoteSqlString(opts.compression));
+  if (opts.defaultVal != "") constraints.push("DEFAULT " + opts.defaultVal);
+  if (opts.min != "") constraints.push("MIN " + opts.min);
+  if (opts.max != "") constraints.push("MAX " + opts.max);
+  if (opts.type == "STRING" && opts.regexp != "") constraints.push("REGEXP " + quoteSqlString(opts.regexp));
+  if (constraints.length > 0) command += " (" + constraints.join(", ") + ")";
+
+  return command;
+}
+
 function createProperty(typeName) {
   let database = getCurrentDatabase();
   if (database == "") {
@@ -1220,7 +1269,7 @@ function createProperty(typeName) {
   html += "</select>";
   html += "</div></div>";
 
-  globalPrompt("Add Property to " + escapeHtml(typeName), html, "Create", function () {
+  globalPrompt("Add Property to " + typeName, html, "Create", function () {
     let name = $("#inputCreatePropName").val().trim();
     if (name == "") {
       globalNotify("Error", "Property name is required", "danger");
@@ -1241,23 +1290,23 @@ function createProperty(typeName) {
     let compression = $("#inputCreatePropCompression").val();
     let ifNotExists = $("#inputCreatePropIfNotExists").prop("checked");
 
-    let command = "CREATE PROPERTY " + quoteSqlName(typeName) + "." + quoteSqlName(name);
-    if (ifNotExists) command += " IF NOT EXISTS";
-    command += " " + type;
-    if (ofType != "") command += " OF " + ofType;
-
-    let constraints = [];
-    if (mandatory) constraints.push("MANDATORY true");
-    if (notNull) constraints.push("NOTNULL true");
-    if (hidden) constraints.push("HIDDEN true");
-    if (readOnly) constraints.push("READONLY true");
-    if (external) constraints.push("EXTERNAL true");
-    if (external && compression && compression !== "none") constraints.push("COMPRESSION '" + compression + "'");
-    if (defaultVal != "") constraints.push("DEFAULT " + defaultVal);
-    if (min != "") constraints.push("MIN " + min);
-    if (max != "") constraints.push("MAX " + max);
-    if (regexp != "") constraints.push("REGEXP '" + regexp.replace(/'/g, "''") + "'");
-    if (constraints.length > 0) command += " (" + constraints.join(", ") + ")";
+    let command = buildCreatePropertyCommand({
+      typeName: typeName,
+      name: name,
+      type: type,
+      ofType: ofType,
+      defaultVal: defaultVal,
+      regexp: regexp,
+      min: min,
+      max: max,
+      mandatory: mandatory,
+      notNull: notNull,
+      hidden: hidden,
+      readOnly: readOnly,
+      external: external,
+      compression: compression,
+      ifNotExists: ifNotExists,
+    });
 
     jQuery.ajax({
       type: "POST",
@@ -1265,7 +1314,7 @@ function createProperty(typeName) {
       data: JSON.stringify({ language: "sql", command: command, serializer: "record" }),
       beforeSend: function (xhr) { xhr.setRequestHeader("Authorization", globalCredentials); }
     }).done(function (data) {
-      globalNotify("Success", "Property '" + escapeHtml(name) + "' created on '" + escapeHtml(typeName) + "'", "success");
+      globalNotify("Success", "Property '" + name + "' created on '" + typeName + "'", "success");
       refreshSchemaAndShowType(typeName);
     }).fail(function (jqXHR) {
       globalNotifyError(jqXHR.responseText);
@@ -1328,6 +1377,14 @@ function validateCreateIndexOptions(opts) {
 }
 
 /**
+ * Whether the sorted build (METADATA buildMode SORTED) can be requested for an algorithm. The engine accepts
+ * it only on UNIQUE / NOTUNIQUE indexes, which are the LSM_TREE algorithm, and refuses it on every other one.
+ */
+function supportsSortedBuild(algorithm) {
+  return algorithm == "LSM_TREE";
+}
+
+/**
  * Assembles the CREATE INDEX statement for the "Add Index" dialog. Pure function: it takes the
  * already collected dialog values so the emitted SQL can be unit tested without a browser.
  *
@@ -1337,6 +1394,7 @@ function validateCreateIndexOptions(opts) {
  *   properties {string[]} the indexed property names, in order
  *   unique {boolean}      LSM_TREE / HASH only
  *   nullStrategy {string} LSM_TREE / HASH only, "" for the server default
+ *   buildMode {string}    LSM_TREE only, "SORTED" for the sorted bulk build, "" for the server default
  *   ifNotExists {boolean} emit IF NOT EXISTS
  *   metadata {object}     METADATA payload, omitted when null or empty
  * @return {string} the SQL command
@@ -1361,7 +1419,10 @@ function buildCreateIndexCommand(opts) {
 
   if ((algorithm == "LSM_TREE" || algorithm == "HASH") && opts.nullStrategy) command += " NULL_STRATEGY " + opts.nullStrategy;
 
-  if (opts.metadata != null && Object.keys(opts.metadata).length > 0) command += " METADATA " + JSON.stringify(opts.metadata);
+  let metadata = opts.metadata;
+  if (opts.buildMode == "SORTED" && supportsSortedBuild(algorithm)) metadata = Object.assign({}, metadata, { buildMode: "SORTED" });
+
+  if (metadata != null && Object.keys(metadata).length > 0) command += " METADATA " + JSON.stringify(metadata);
 
   return command;
 }
@@ -1534,12 +1595,22 @@ function createIndex(typeName) {
   html += "</div>";
   html += "</div>";
 
+  // The sorted build is an LSM_TREE (UNIQUE / NOTUNIQUE) feature: the engine refuses it for every other algorithm.
+  html += "<div id='createIdxBuildMode' class='mb-3'>";
+  html += "<label for='inputCreateIdxBuildMode'>Build Mode <small class='text-muted'>(optional)</small></label>";
+  html += "<select class='form-select mt-1' id='inputCreateIdxBuildMode'>";
+  html += "<option value='' selected>(default)</option>";
+  html += "<option value='SORTED'>SORTED - sort the keys, then write the index pages in one pass</option>";
+  html += "</select>";
+  html += "<small class='text-muted'>Faster on types that already hold many records. Not supported on replicated databases.</small>";
+  html += "</div>";
+
   html += "<div class='form-check'>";
   html += "<input class='form-check-input' type='checkbox' id='inputCreateIdxIfNotExists'>";
   html += "<label class='form-check-label' for='inputCreateIdxIfNotExists'>If not exists</label>";
   html += "</div>";
 
-  globalPrompt("Add Index to " + escapeHtml(typeName), html, "Create", function () {
+  globalPrompt("Add Index to " + typeName, html, "Create", function () {
     // Reads an integer from an input, returning null when it is empty or not a positive number.
     function positiveInt(selector) {
       let raw = $(selector).val();
@@ -1612,6 +1683,7 @@ function createIndex(typeName) {
       properties: selectedProps,
       unique: $("#inputCreateIdxUnique").prop("checked"),
       nullStrategy: $("#inputCreateIdxNullStrategy").val(),
+      buildMode: $("#inputCreateIdxBuildMode").val(),
       ifNotExists: $("#inputCreateIdxIfNotExists").prop("checked"),
       metadata: metadata
     };
@@ -1630,7 +1702,7 @@ function createIndex(typeName) {
       data: JSON.stringify({ language: "sql", command: command, serializer: "record" }),
       beforeSend: function (xhr) { xhr.setRequestHeader("Authorization", globalCredentials); }
     }).done(function (data) {
-      globalNotify("Success", "Index created on '" + escapeHtml(typeName) + "'", "success");
+      globalNotify("Success", "Index created on '" + typeName + "'", "success");
       refreshSchemaAndShowType(typeName);
     }).fail(function (jqXHR) {
       globalNotifyError(jqXHR.responseText);
@@ -1645,16 +1717,19 @@ function createIndex(typeName) {
         $("#createIdxPropsVector").show();
         $("#createIdxPropsSparse").hide();
         $("#createIdxLsmOptions").hide();
+        $("#createIdxBuildMode").hide();
       } else if (alg == "LSM_SPARSE_VECTOR") {
         $("#createIdxPropsNormal").hide();
         $("#createIdxPropsVector").hide();
         $("#createIdxPropsSparse").show();
         $("#createIdxLsmOptions").hide();
+        $("#createIdxBuildMode").hide();
       } else {
         $("#createIdxPropsNormal").show();
         $("#createIdxPropsVector").hide();
         $("#createIdxPropsSparse").hide();
         $("#createIdxLsmOptions").toggle(alg == "LSM_TREE" || alg == "HASH");
+        $("#createIdxBuildMode").toggle(supportsSortedBuild(alg));
       }
     }
     $("#inputCreateIdxAlgorithm").on("change", updateIdxVisibility);
@@ -1800,7 +1875,7 @@ function createType(category) {
         },
       })
       .done(function (data) {
-        globalNotify("Success", catLabel + " type '" + escapeHtml(name) + "' created", "success");
+        globalNotify("Success", catLabel + " type '" + name + "' created", "success");
         displaySchema();
       })
       .fail(function (jqXHR, textStatus, errorThrown) {
@@ -1850,16 +1925,16 @@ function createTimeSeriesType() {
   // Tags section
   html += "<label>Tags <small class='text-muted'>(indexed metadata columns for filtering)</small></label>";
   html += "<div id='tsCreateTags' class='mb-2'></div>";
-  html += "<button type='button' class='btn btn-sm btn-outline-secondary mb-3' onclick='tsAddColumnRow(\"tsCreateTags\", \"TAG\")'><i class='fa fa-plus'></i> Add Tag</button>";
+  html += "<button type='button' class='btn btn-sm btn-outline-secondary mb-3'" + studioAction("tsAddColumnRow", ["tsCreateTags", "TAG"]) + "><i class='fa fa-plus'></i> Add Tag</button>";
 
   // Fields section
   html += "<label>Fields <small class='text-muted'>(measurement value columns)</small></label>";
   html += "<div id='tsCreateFields' class='mb-2'></div>";
-  html += "<button type='button' class='btn btn-sm btn-outline-secondary mb-3' onclick='tsAddColumnRow(\"tsCreateFields\", \"FIELD\")'><i class='fa fa-plus'></i> Add Field</button>";
+  html += "<button type='button' class='btn btn-sm btn-outline-secondary mb-3'" + studioAction("tsAddColumnRow", ["tsCreateFields", "FIELD"]) + "><i class='fa fa-plus'></i> Add Field</button>";
 
   // Advanced options
   html += "<div class='mt-2 mb-2'>";
-  html += "<a href='#' onclick='$(\"#tsAdvancedOptions\").toggle(); return false;' style='font-size:0.85rem;'><i class='fa fa-cog'></i> Advanced Options</a>";
+  html += "<a href='#'" + studioAction("studioToggleById", ["tsAdvancedOptions"]) + " data-prevent-default style='font-size:0.85rem;'><i class='fa fa-cog'></i> Advanced Options</a>";
   html += "</div>";
   html += "<div id='tsAdvancedOptions' style='display:none;'>";
 
@@ -1968,7 +2043,7 @@ function createTimeSeriesType() {
       }
     })
     .done(function (data) {
-      globalNotify("Success", "TimeSeries type '" + escapeHtml(name) + "' created", "success");
+      globalNotify("Success", "TimeSeries type '" + name + "' created", "success");
       displaySchema();
     })
     .fail(function (jqXHR) {
@@ -2010,7 +2085,7 @@ function tsAddColumnRow(containerId, role) {
   let html = "<div class='d-flex gap-2 mb-1 ts-col-row'>";
   html += "<input class='form-control form-control-sm ts-col-name' placeholder='Column name' style='flex:2;'>";
   html += "<select class='form-select form-select-sm ts-col-type' style='flex:1;'>" + typeOptions + "</select>";
-  html += "<button type='button' class='btn btn-sm btn-outline-danger' onclick='$(this).closest(\".ts-col-row\").remove()'><i class='fa fa-times'></i></button>";
+  html += "<button type='button' class='btn btn-sm btn-outline-danger'" + studioAction("studioRemoveClosest", [STUDIO_ARG_THIS, "ts-col-row"]) + "><i class='fa fa-times'></i></button>";
   html += "</div>";
   $("#" + containerId).append(html);
 }
@@ -2073,9 +2148,23 @@ function initSidebarPanels() {
   sidebarPanelsLoaded = { overview: true };
   activeSidebarPanel = "overview";
 
-  // Restore collapsed state from localStorage
-  if (globalStorageLoad("querySidebarCollapsed", false))
-    toggleSidebarCollapsed(false);
+  // Restore collapsed state from localStorage. localStorage returns strings, so "false" must not count as collapsed.
+  // With no saved choice, start collapsed on a narrow screen so the result pane gets the width (issue #15364).
+  var savedCollapsed = globalStorageLoad("querySidebarCollapsed", null);
+  var narrowScreen = window.matchMedia && window.matchMedia("(max-width: 768px)").matches;
+  if (savedCollapsed === null)
+    // the default only, set in both cases: not saved, and a wide login after a narrow one (no reload) opens it again
+    applySidebarCollapsed(!!narrowScreen);
+  else if (savedCollapsed === "true")
+    toggleSidebarCollapsed(true);
+  else
+    // a saved "false" opens the panel, also when an earlier narrow login left it collapsed by default
+    applySidebarCollapsed(false);
+}
+
+// A collapsed panel is only clipped to zero width: inert keeps its refresh button and filter field out of the tab order.
+function applySidebarCollapsed(collapsed) {
+  $("#querySidebar").toggleClass("collapsed", collapsed).prop("inert", collapsed);
 }
 
 function switchSidebarPanel(panelName) {
@@ -2122,10 +2211,7 @@ function toggleSidebarCollapsed(forceState) {
   var sidebar = $("#querySidebar");
   var collapsed = (forceState !== undefined) ? forceState : !sidebar.hasClass("collapsed");
 
-  if (collapsed)
-    sidebar.addClass("collapsed");
-  else
-    sidebar.removeClass("collapsed");
+  applySidebarCollapsed(collapsed);
 
   globalStorageSave("querySidebarCollapsed", collapsed);
 
@@ -2148,6 +2234,8 @@ function refreshActiveSidebarPanel() {
 function setEditorLanguage(language) {
   $("#inputLanguage").val(language);
   editor.setOption("mode", getEditorMode());
+  vecLanguageChanged();
+  chartLanguageChanged();
 }
 
 // --- Saved Queries ---
@@ -2181,12 +2269,14 @@ function populateSavedQueriesPanel() {
     let name = escapeHtml(q.name);
     let cmd = escapeHtml(q.c || "");
     let lang = escapeHtml(q.l || "sql");
-    // A CLICK ONLY LOADS THE QUERY, SO IT CAN BE EDITED BEFORE RUNNING IT; RUNNING IS THE EXPLICIT PLAY BUTTON (ISSUE #7049)
-    html += "<div class='saved-query-entry' title='Click to load into the editor' onclick='loadSavedQuery(" + i + ")'>";
-    html += "<div class='saved-query-name'><span>" + name + "<span class='saved-query-lang'>" + lang + "</span></span>";
+    // A CLICK ONLY LOADS THE QUERY, SO IT CAN BE EDITED BEFORE RUNNING IT; RUNNING IS THE EXPLICIT PLAY BUTTON (ISSUE #7049).
+    // THE NAME, RUN AND DELETE CONTROLS ARE REAL BUTTONS SO THEY ARE REACHABLE WITH TAB AND TRIGGERED WITH ENTER/SPACE (ISSUE #8740).
+    // THE NAME BUTTON HAS NO HANDLER OF ITS OWN: THE CLICK A KEYBOARD ACTIVATION DISPATCHES BUBBLES INTO THE ENTRY'S LOAD
+    html += "<div class='saved-query-entry' title='Click to load into the editor'" + studioAction("loadSavedQuery", [i]) + ">";
+    html += "<div class='saved-query-name'><button type='button' class='saved-query-load' aria-label='Load saved query " + name + " (" + lang + ") into the editor'>" + name + "<span class='saved-query-lang'>" + lang + "</span></button>";
     html += "<span class='saved-query-actions'>";
-    html += "<span class='saved-query-run' onclick='event.stopPropagation(); executeSavedQuery(" + i + ")' title='Run'><i class='fa fa-play'></i></span>";
-    html += "<span class='saved-query-delete' onclick='event.stopPropagation(); deleteSavedQuery(" + i + ")' title='Delete'><i class='fa fa-times'></i></span>";
+    html += "<button type='button' class='saved-query-run'" + studioAction("executeSavedQuery", [i]) + " data-stop-propagation title='Run' aria-label='Run saved query " + name + "'><i class='fa fa-play' aria-hidden='true'></i></button>";
+    html += "<button type='button' class='saved-query-delete'" + studioAction("deleteSavedQuery", [i]) + " data-stop-propagation title='Delete' aria-label='Delete saved query " + name + "'><i class='fa fa-times' aria-hidden='true'></i></button>";
     html += "</span></div>";
     html += "<div class='saved-query-preview'>" + cmd + "</div>";
     html += "</div>";
@@ -2207,7 +2297,7 @@ function saveCurrentQuery() {
 
   let html = "<label>Query name</label>" +
     "<input class='form-control mt-2' id='inputSaveQueryName' placeholder='e.g. Get all users' " +
-    "onkeydown='if (event.which === 13) document.getElementById(\"globalModalConfirmBtn\").click()'>";
+    "data-enter-click='globalModalConfirmBtn'>";
 
   globalPrompt("Save Query", html, "Save", function() {
     let name = $("#inputSaveQueryName").val();
@@ -2219,7 +2309,7 @@ function saveCurrentQuery() {
     queries.unshift({ name: name.trim(), l: language, c: command, d: database });
     storeSavedQueries(queries);
     populateSavedQueriesPanel();
-    globalNotify("Saved", "Query saved as '" + escapeHtml(name.trim()) + "'", "success");
+    globalNotify("Saved", "Query saved as '" + name.trim() + "'", "success");
   });
 }
 
@@ -2245,6 +2335,10 @@ function deleteSavedQuery(index) {
   queries.splice(index, 1);
   storeSavedQueries(queries);
   populateSavedQueriesPanel();
+  // RE-RENDERING DROPS THE FOCUSED DELETE BUTTON: HAND THE FOCUS TO THE ENTRY THAT TOOK ITS PLACE, OR THE ONE BEFORE IT,
+  // SO A KEYBOARD USER IS NOT THROWN BACK TO THE TOP OF THE PAGE (ISSUE #8740)
+  if (queries.length > 0)
+    $("#sidebarPanelSaved .saved-query-load").eq(Math.min(index, queries.length - 1)).trigger("focus");
 }
 
 // --- History Panel ---
@@ -2265,7 +2359,7 @@ function populateHistoryPanel() {
 
   // Quick-select with latest 10 queries
   let html = "<div class='history-quick-select'>";
-  html += "<select class='form-select form-select-sm history-quick-dropdown' onchange='loadQuickHistoryEntry(this)' title='Load a recent query into the editor'>";
+  html += "<select class='form-select form-select-sm history-quick-dropdown'" + studioAction("loadQuickHistoryEntry", [STUDIO_ARG_THIS], "change") + " title='Load a recent query into the editor'>";
   html += "<option value='' selected disabled>Recent queries...</option>";
   let quickCount = Math.min(filtered.length, 10);
   for (let i = 0; i < quickCount; i++) {
@@ -2278,11 +2372,11 @@ function populateHistoryPanel() {
   html += "</select></div>";
 
   html += "<div class='history-toolbar'>";
-  html += "<div class='form-check'><input class='form-check-input history-checkbox' type='checkbox' id='historySelectAll' onchange='toggleSelectAllHistory()'>";
+  html += "<div class='form-check'><input class='form-check-input history-checkbox' type='checkbox' id='historySelectAll'" + studioAction("toggleSelectAllHistory", null, "change") + ">";
   html += "<label class='form-check-label' for='historySelectAll' style='font-size:0.72rem;'>All</label></div>";
-  html += "<button class='sidebar-action-btn' onclick='deleteSelectedHistory()' title='Delete selected'><i class='fa fa-trash'></i></button>";
+  html += "<button class='sidebar-action-btn'" + studioAction("deleteSelectedHistory") + " title='Delete selected'><i class='fa fa-trash'></i></button>";
   html += "</div>";
-  html += "<input type='text' class='history-search' id='historySearchInput' placeholder='Search history...' oninput='filterHistoryEntries()'>";
+  html += "<input type='text' class='history-search' id='historySearchInput' placeholder='Search history...'" + studioAction("filterHistoryEntries", null, "input") + ">";
 
   if (filtered.length == 0) {
     html += "<div class='sidebar-empty'><i class='fa fa-clock' style='font-size:1.5rem;color:#ccc !important;margin-bottom:8px;display:block'></i>No history yet.<br><small>Run a query to see it here.</small></div>";
@@ -2335,6 +2429,9 @@ function renderHistoryEntries(entries) {
     let idx = entry.index;
     let lang = escapeHtml(q.l || "sql");
     let cmd = escapeHtml(q.c || "");
+    // EVERY CHECKBOX GETS ITS OWN NAME, OR A SCREEN READER HEARS THE SAME "SELECT HISTORY ENTRY" ON EVERY ROW (ISSUE #8740)
+    let rawCmd = q.c || "";
+    let checkLabel = escapeHtml("Select history entry: " + (rawCmd.length > 60 ? rawCmd.substring(0, 60) + "..." : rawCmd));
     let time = "";
     if (q.t) {
       let d = new Date(q.t);
@@ -2342,14 +2439,16 @@ function renderHistoryEntries(entries) {
     }
 
     html += "<div class='history-entry' data-index='" + idx + "' data-cmd='" + cmd.toLowerCase() + "'>";
-    html += "<input type='checkbox' class='history-checkbox history-item-check' data-index='" + idx + "' onclick='event.stopPropagation()'>";
-    html += "<div class='history-entry-content' title='Click to load into the editor' onclick='loadHistoryEntry(" + idx + ")'>";
-    html += "<div class='history-meta'>";
+    html += "<input type='checkbox' class='history-checkbox history-item-check' data-index='" + idx + "' data-stop-propagation aria-label='" + checkLabel + "'>";
+    // A REAL BUTTON, SO THE ENTRY IS REACHABLE WITH TAB AND LOADED WITH ENTER/SPACE (ISSUE #8740). A BUTTON ONLY ADMITS
+    // PHRASING CONTENT, HENCE THE SPANS: THEIR LAYOUT COMES FROM THE CSS CLASSES, NOT FROM THE ELEMENT
+    html += "<button type='button' class='history-entry-content' title='Click to load into the editor'" + studioAction("loadHistoryEntry", [idx]) + ">";
+    html += "<span class='history-meta'>";
     if (time) html += "<span class='history-time'>" + time + "</span>";
     html += "<span class='history-lang'>" + lang + "</span>";
-    html += "</div>";
-    html += "<div class='history-cmd'>" + cmd + "</div>";
-    html += "</div></div>";
+    html += "</span>";
+    html += "<span class='history-cmd'>" + cmd + "</span>";
+    html += "</button></div>";
   }
   return html;
 }
@@ -2860,15 +2959,16 @@ function populateReferencePanel() {
   for (let s = 0; s < sections.length; s++) {
     let sec = sections[s];
     html += "<div class='reference-section'>";
-    html += "<div class='reference-section-header' onclick='toggleReferenceSection(this)'><span>" + sec.title + "</span><i class='fa fa-chevron-right'></i></div>";
+    // HEADERS, EXAMPLES AND FUNCTION ENTRIES ARE REAL BUTTONS SO THEY ARE REACHABLE WITH TAB AND TRIGGERED WITH ENTER/SPACE.
+    // A BUTTON ONLY ADMITS PHRASING CONTENT; A HEADER REPORTS ITS OPEN STATE THROUGH aria-expanded (ISSUE #9375)
+    html += "<button type='button' class='reference-section-header' aria-expanded='false'" + studioAction("toggleReferenceSection", [STUDIO_ARG_THIS]) + "><span>" + sec.title + "</span><i class='fa fa-chevron-right' aria-hidden='true'></i></button>";
     html += "<div class='reference-section-body'>";
     for (let e = 0; e < sec.examples.length; e++) {
       let ex = sec.examples[e];
-      let escapedCode = escapeHtml(ex.code).replace(/'/g, "&#39;");
-      html += "<div class='reference-example' title='" + escapeHtml(ex.label) + "' onclick='pasteReferenceExample(\"" + escapedCode.replace(/"/g, "&quot;") + "\", \"" + sec.lang + "\")'>";
+      html += "<button type='button' class='reference-example' title='" + escapeHtml(ex.label) + "'" + studioAction("pasteReferenceExample", [ex.code, sec.lang]) + ">";
       html += "<small style='color:#999;font-family:inherit;'>" + escapeHtml(ex.label) + "</small><br>";
       html += escapeHtml(ex.code);
-      html += "</div>";
+      html += "</button>";
     }
     html += "</div></div>";
   }
@@ -2877,28 +2977,28 @@ function populateReferencePanel() {
   if (globalFunctionReference && globalFunctionReference.categories) {
     html += "<div style='margin-top:12px;border-top:1px solid var(--border-main);padding-top:8px;'>";
     html += "<div style='font-weight:600;font-size:0.85rem;margin-bottom:6px;'>Function Reference</div>";
-    html += "<input type='text' id='functionRefFilter' class='form-control form-control-sm' placeholder='Filter functions...' oninput='filterFunctionReference(this.value)' style='margin-bottom:8px;' />";
+    html += "<input type='text' id='functionRefFilter' class='form-control form-control-sm' placeholder='Filter functions...'" + studioAction("filterFunctionReference", [STUDIO_ARG_VALUE], "input") + " style='margin-bottom:8px;' />";
 
     var cats = globalFunctionReference.categories;
     for (var section in cats) {
       html += "<div class='reference-section fn-ref-section'>";
-      html += "<div class='reference-section-header' onclick='toggleReferenceSection(this)'><span>" + escapeHtml(section) + "</span><i class='fa fa-chevron-right'></i></div>";
+      html += "<button type='button' class='reference-section-header' aria-expanded='false'" + studioAction("toggleReferenceSection", [STUDIO_ARG_THIS]) + "><span>" + escapeHtml(section) + "</span><i class='fa fa-chevron-right' aria-hidden='true'></i></button>";
       html += "<div class='reference-section-body'>";
       var subcats = cats[section];
       for (var cat in subcats) {
         html += "<div class='fn-ref-category' data-category='" + escapeHtml(cat) + "'>";
-        html += "<div style='font-size:0.75rem;font-weight:600;color:var(--color-brand);margin:4px 0 2px;'>" + escapeHtml(cat) + "</div>";
+        html += "<div style='font-size:0.75rem;font-weight:600;color:var(--color-brand-text);margin:4px 0 2px;'>" + escapeHtml(cat) + "</div>";
         var funcs = subcats[cat];
         for (var i = 0; i < funcs.length; i++) {
           var fn = funcs[i];
           var syntax = escapeHtml(fn.syntax);
           var desc = fn.description ? escapeHtml(fn.description) : "";
           var title = desc ? desc : syntax;
-          html += "<div class='reference-example fn-ref-item' data-name='" + escapeHtml(fn.name) + "' title='" + title + "' onclick='insertFunctionSyntax(\"" + syntax.replace(/"/g, "&quot;") + "\")'>";
+          html += "<button type='button' class='reference-example fn-ref-item' data-name='" + escapeHtml(fn.name) + "' title='" + title + "'" + studioAction("insertFunctionSyntax", [fn.syntax]) + ">";
           html += "<code style='font-size:0.72rem;'>" + syntax + "</code>";
           if (desc)
             html += "<br><small style='color:#888;font-size:0.65rem;'>" + desc + "</small>";
-          html += "</div>";
+          html += "</button>";
         }
         html += "</div>";
       }
@@ -2931,6 +3031,7 @@ function filterFunctionReference(query) {
   if (lowerQuery.length > 0) {
     $(".fn-ref-section .reference-section-body").addClass("open");
     $(".fn-ref-section .reference-section-header i").addClass("open");
+    $(".fn-ref-section .reference-section-header").attr("aria-expanded", "true");
   }
 }
 
@@ -2948,6 +3049,7 @@ function toggleReferenceSection(header) {
   let icon = $(header).find("i.fa-chevron-right");
   body.toggleClass("open");
   icon.toggleClass("open");
+  $(header).attr("aria-expanded", body.hasClass("open") ? "true" : "false");
 }
 
 function pasteReferenceExample(code, lang) {
@@ -2976,15 +3078,15 @@ function populateSettingsPanel() {
   let html = "<div class='settings-section'>";
   html += "<div class='settings-section-header'>Table Settings</div>";
   html += "<div class='settings-row'><label>Truncate long values</label>";
-  html += "<input type='checkbox' class='form-check-input' id='settingTruncate' " + truncateChecked + " onchange='applySidebarSetting(\"table.truncateColumns\", this.checked)'></div>";
+  html += "<input type='checkbox' class='form-check-input' id='settingTruncate' " + truncateChecked + studioAction("applySidebarSetting", ["table.truncateColumns", STUDIO_ARG_CHECKED], "change") + "></div>";
   html += "<div class='settings-row'><label>Fit table in page</label>";
-  html += "<input type='checkbox' class='form-check-input' id='settingFitPage' " + fitChecked + " onchange='applySidebarSetting(\"table.fitInPage\", this.checked)'></div>";
+  html += "<input type='checkbox' class='form-check-input' id='settingFitPage' " + fitChecked + studioAction("applySidebarSetting", ["table.fitInPage", STUDIO_ARG_CHECKED], "change") + "></div>";
   html += "</div>";
 
   html += "<div class='settings-section'>";
   html += "<div class='settings-section-header'>Query Defaults</div>";
   html += "<div class='settings-row'><label>Default auto-limit</label>";
-  html += "<select id='settingDefaultLimit' onchange='applyDefaultLimit(this.value)'>";
+  html += "<select id='settingDefaultLimit'" + studioAction("applyDefaultLimit", [STUDIO_ARG_VALUE], "change") + ">";
   let limits = [{ v: "20", l: "20" }, { v: "100", l: "100" }, { v: "500", l: "500" }, { v: "-1", l: "No limit" }];
   for (let i = 0; i < limits.length; i++) {
     let sel = limits[i].v == currentLimit ? " selected" : "";
@@ -2998,23 +3100,38 @@ function populateSettingsPanel() {
   let nodeSizeVal = globalGraphSettings ? (globalGraphSettings.nodeSize || 25) : 25;
   let defaultLabelVal = globalGraphSettings ? (globalGraphSettings.defaultLabel != null ? globalGraphSettings.defaultLabel : "") : "";
   let maxLabelVal = globalGraphSettings ? (globalGraphSettings.maxLabelLength || 45) : 45;
+  let physicsChecked = physicsEnabled() ? "checked" : "";
+  let physicsRepulsionVal = physicsRepulsionSetting();
+  let physicsGravityVal = physicsGravitySetting();
+  let physicsEdgeLengthVal = physicsEdgeLengthSetting();
+  let physicsPaddingVal = physicsPaddingSetting();
 
   html += "<div class='settings-section'>";
   html += "<div class='settings-section-header'>Graph Settings</div>";
   html += "<div class='settings-row'><label>Node Size: <span id='settingNodeSizeVal'>" + nodeSizeVal + "</span></label>";
-  html += "<input type='range' class='form-range' id='settingNodeSize' min='15' max='80' step='5' value='" + nodeSizeVal + "' onchange='applyNodeSize(this.value)'></div>";
+  html += "<input type='range' class='form-range' id='settingNodeSize' min='15' max='80' step='5' value='" + nodeSizeVal + "'" + studioAction("applyNodeSize", [STUDIO_ARG_VALUE], "change") + "></div>";
   html += "<div class='settings-row'><label>Default Label</label>";
-  html += "<select class='form-select form-select-sm' id='settingDefaultLabel' onchange='applyDefaultLabel(this.value)'>";
+  html += "<select class='form-select form-select-sm' id='settingDefaultLabel'" + studioAction("applyDefaultLabel", [STUDIO_ARG_VALUE], "change") + ">";
   html += "<option value=''" + (defaultLabelVal == "" ? " selected" : "") + ">(none)</option>";
   html += "<option value='name'" + (defaultLabelVal == "name" ? " selected" : "") + ">name</option>";
   html += "<option value='@type'" + (defaultLabelVal == "@type" ? " selected" : "") + ">@type</option>";
   html += "</select></div>";
   html += "<div class='settings-row'><label>Max Label Length: <span id='settingMaxLabelVal'>" + (maxLabelVal == 0 ? "off" : maxLabelVal) + "</span></label>";
-  html += "<input type='range' class='form-range' id='settingMaxLabel' min='0' max='100' step='5' value='" + maxLabelVal + "' onchange='applyMaxLabelLength(this.value)'></div>";
+  html += "<input type='range' class='form-range' id='settingMaxLabel' min='0' max='100' step='5' value='" + maxLabelVal + "'" + studioAction("applyMaxLabelLength", [STUDIO_ARG_VALUE], "change") + "></div>";
   html += "<div class='settings-row'><label>Graph Spacing: <span id='settingGraphSpacingVal'>" + spacingVal + "</span></label>";
-  html += "<input type='range' class='form-range' id='settingGraphSpacing' min='10' max='150' step='10' value='" + spacingVal + "' onchange='applyGraphSpacing(this.value)'></div>";
+  html += "<input type='range' class='form-range' id='settingGraphSpacing' min='10' max='150' step='10' value='" + spacingVal + "'" + studioAction("applyGraphSpacing", [STUDIO_ARG_VALUE], "change") + "></div>";
+  html += "<div class='settings-row'><label>Live Physics</label>";
+  html += "<input type='checkbox' class='form-check-input' id='settingPhysics' " + physicsChecked + studioAction("physicsSetEnabled", [STUDIO_ARG_CHECKED], "change") + "></div>";
+  html += "<div class='settings-row'><label>Repulsion: <span id='settingPhysicsRepulsionVal'>" + physicsRepulsionVal + "</span></label>";
+  html += "<input type='range' class='form-range' id='settingPhysicsRepulsion' min='0' max='" + PHYSICS_MAX_LEVEL + "' step='1' value='" + physicsRepulsionVal + "'" + studioAction("applyPhysicsRepulsion", [STUDIO_ARG_VALUE], "change") + "></div>";
+  html += "<div class='settings-row'><label>Gravity: <span id='settingPhysicsGravityVal'>" + physicsGravityVal + "</span></label>";
+  html += "<input type='range' class='form-range' id='settingPhysicsGravity' min='0' max='" + PHYSICS_MAX_LEVEL + "' step='1' value='" + physicsGravityVal + "'" + studioAction("applyPhysicsGravity", [STUDIO_ARG_VALUE], "change") + "></div>";
+  html += "<div class='settings-row'><label>Edge Length: <span id='settingPhysicsEdgeLengthVal'>" + physicsEdgeLengthVal + "</span></label>";
+  html += "<input type='range' class='form-range' id='settingPhysicsEdgeLength' min='1' max='" + PHYSICS_MAX_LEVEL + "' step='1' value='" + physicsEdgeLengthVal + "'" + studioAction("applyPhysicsEdgeLength", [STUDIO_ARG_VALUE], "change") + "></div>";
+  html += "<div class='settings-row'><label>Node Padding: <span id='settingPhysicsPaddingVal'>" + physicsPaddingVal + "</span></label>";
+  html += "<input type='range' class='form-range' id='settingPhysicsPadding' min='0' max='" + PHYSICS_MAX_LEVEL + "' step='1' value='" + physicsPaddingVal + "'" + studioAction("applyPhysicsPadding", [STUDIO_ARG_VALUE], "change") + "></div>";
   html += "<div class='settings-row'><label>Cumulative Selection</label>";
-  html += "<input type='checkbox' class='form-check-input' id='settingCumulativeSelection' " + cumulativeChecked + " onchange='applyCumulativeSelection(this.checked)'></div>";
+  html += "<input type='checkbox' class='form-check-input' id='settingCumulativeSelection' " + cumulativeChecked + studioAction("applyCumulativeSelection", [STUDIO_ARG_CHECKED], "change") + "></div>";
   html += "</div>";
 
   html += "<div class='settings-section'>";
@@ -3053,6 +3170,33 @@ function applyGraphSpacing(value) {
 function applyCumulativeSelection(checked) {
   globalGraphSettings.cumulativeSelection = checked;
   saveGraphGlobalSettings();
+}
+
+function applyPhysicsRepulsion(value) {
+  applyPhysicsLevel("physicsRepulsion", value, "#settingPhysicsRepulsionVal");
+}
+
+function applyPhysicsGravity(value) {
+  applyPhysicsLevel("physicsGravity", value, "#settingPhysicsGravityVal");
+}
+
+function applyPhysicsEdgeLength(value) {
+  applyPhysicsLevel("physicsEdgeLength", value, "#settingPhysicsEdgeLengthVal");
+}
+
+function applyPhysicsPadding(value) {
+  applyPhysicsLevel("physicsPadding", value, "#settingPhysicsPaddingVal");
+}
+
+/**
+ * A live physics slider: the value is stored, shown and handed to the simulation, which starts moving again with
+ * the new forces.
+ */
+function applyPhysicsLevel(setting, value, labelSelector) {
+  globalGraphSettings[setting] = parseInt(value);
+  $(labelSelector).text(value);
+  saveGraphGlobalSettings();
+  physicsReheat();
 }
 
 function applyNodeSize(value) {
@@ -3170,7 +3314,9 @@ function executeCommand(language, query) {
   globalActivateTab("tab-query");
 
   let activeTab = $("#tabs-command .active").attr("id");
-  if (activeTab == "tab-graph-sel") executeCommandGraph();
+  if (vecModeForLanguage(language) != null) executeSearchCommand();
+  else if (chartIsPromQL(language)) executePromQLCommand();
+  else if (activeTab == "tab-graph-sel") executeCommandGraph();
   else executeCommandTable();
 
   let queryHistory = getQueryHistory();
@@ -3255,6 +3401,8 @@ function executeCommandTable() {
   let limit = parseInt($("#inputLimit").val());
   let profileExecution = $("#profileCommand").prop("checked") ? "detailed" : "basic";
 
+  let origin = queryErrorOrigin(command);
+  queryErrorClear();
   $("#executeSpinner").show();
   startCommandProgressMonitor(database, command);
 
@@ -3289,9 +3437,10 @@ function executeCommandTable() {
       globalResultset = data.result;
       globalCy = null;
       renderTable();
+      queryChartResultChanged();
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      globalNotifyError(jqXHR.responseText);
+      queryErrorShow(jqXHR.responseText, command, origin);
     })
     .always(function (data) {
       $("#executeSpinner").hide();
@@ -3310,6 +3459,8 @@ function executeCommandGraph() {
   let limit = parseInt($("#inputLimit").val());
   let profileExecution = $("#profileCommand").prop("checked") ? "detailed" : "basic";
 
+  let origin = queryErrorOrigin(command);
+  queryErrorClear();
   $("#executeSpinner").show();
   startCommandProgressMonitor(database, command);
 
@@ -3346,7 +3497,8 @@ function executeCommandGraph() {
 
       let activeTab = $("#tabs-command .active").attr("id");
 
-      if (data.result.vertices.length == 0 && data.result.records.length > 0) {
+      if (activeTab == "tab-chart-sel") queryChartResultChanged();
+      else if (data.result.vertices.length == 0 && data.result.records.length > 0) {
         if (activeTab == "tab-table-sel") renderTable();
         else globalActivateTab("tab-table");
       } else {
@@ -3358,7 +3510,7 @@ function executeCommandGraph() {
       $("#inputGraphSearch").val("");
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      globalNotifyError(jqXHR.responseText);
+      queryErrorShow(jqXHR.responseText, command, origin);
     })
     .always(function (data) {
       $("#executeSpinner").hide();
@@ -3567,9 +3719,9 @@ function displaySchema(onReady) {
       html += "<div class='sidebar-section'>";
       html += "<div class='sidebar-section-header'><i class='fa " + sec.icon + "'></i> " + sec.label + " <span class='sidebar-count'>(" + formatSectionTotal(items) + ")</span>";
       if (sec.key == "timeseries")
-        html += "<span class='sidebar-section-header-actions'><button onclick='createTimeSeriesType(); return false;' title='Create timeseries type'><i class='fa fa-plus'></i></button></span>";
+        html += "<span class='sidebar-section-header-actions'><button" + studioAction("createTimeSeriesType") + " data-prevent-default title='Create timeseries type'><i class='fa fa-plus'></i></button></span>";
       else
-        html += "<span class='sidebar-section-header-actions'><button onclick='createType(\"" + sec.key + "\"); return false;' title='Create " + sec.key + " type'><i class='fa fa-plus'></i></button></span>";
+        html += "<span class='sidebar-section-header-actions'><button" + studioAction("createType", [sec.key]) + " data-prevent-default title='Create " + sec.key + " type'><i class='fa fa-plus'></i></button></span>";
       html += "</div>";
       html += "<div class='sidebar-badges'>";
 
@@ -3593,6 +3745,7 @@ function displaySchema(onReady) {
         html += renderGavSidebarBadges(gavs || [], false);
         html += "</div>";
         $("#dbTypeBadges").html(html);
+        filterTypeSidebar("dbTypeBadges");
         if (onReady) onReady();
       });
     });
@@ -3625,7 +3778,7 @@ function showTypeDetail(typeName) {
   });
 
   let catLabel = row.type == "vertex" ? "Vertex" : (row.type == "edge" ? "Edge" : (row.type == "t" ? "TimeSeries" : "Document"));
-  let catColor = row.type == "vertex" ? "#3b82f6" : (row.type == "edge" ? "#f97316" : (row.type == "t" ? "#ec4899" : "#22c55e"));
+  let catColor = row.type == "vertex" ? "#1d4ed8" : (row.type == "edge" ? "#c2410c" : (row.type == "t" ? "#be185d" : "#15803d"));
 
   let html = "";
   html += "<div class='d-flex align-items-center gap-3 mb-3'>";
@@ -3833,20 +3986,23 @@ function showTypeDetail(typeName) {
   $("#dbTypeDetail").html(html);
 }
 
+// The badges (and the graph nodes that reuse these colors) carry white text, so every entry must keep at least the
+// WCAG AA 4.5:1 contrast against #fff (issue #15369). test/badge-contrast.test.js checks each one.
 var sidebarBadgeColors = {
-  vertex:   ["#3b82f6", "#0ea5e9", "#6366f1", "#8b5cf6", "#06b6d4", "#2563eb", "#4f46e5", "#0284c7"],
-  edge:     ["#f97316", "#f59e0b", "#ef4444", "#e11d48", "#ea580c", "#d97706", "#dc2626", "#be123c"],
-  document: ["#22c55e", "#10b981", "#14b8a6", "#059669", "#16a34a", "#0d9488", "#15803d", "#047857"],
-  materializedView: ["#a855f7", "#9333ea", "#7c3aed", "#8b5cf6", "#a78bfa", "#7c3aed", "#6d28d9", "#c084fc"],
-  timeseries: ["#ec4899", "#db2777", "#be185d", "#f472b6", "#e879a8", "#d946ef", "#c026d3", "#a21caf"]
+  vertex:   ["#1d4ed8", "#0369a1", "#4f46e5", "#7c3aed", "#0e7490", "#1e40af", "#4338ca", "#075985"],
+  edge:     ["#c2410c", "#b45309", "#dc2626", "#be123c", "#9a3412", "#92400e", "#b91c1c", "#9f1239"],
+  document: ["#15803d", "#047857", "#0f766e", "#065f46", "#166534", "#115e59", "#14532d", "#064e3b"],
+  materializedView: ["#9333ea", "#7e22ce", "#7c3aed", "#6d28d9", "#a21caf", "#5b21b6", "#6b21a8", "#86198f"],
+  timeseries: ["#be185d", "#9d174d", "#a21caf", "#86198f", "#831843", "#c026d3", "#701a75", "#be123c"]
 };
 
 function populateQuerySidebar() {
-  let container = $("#sidebarPanelOverview");
+  let container = $("#queryOverviewTypes");
   if (container.length == 0) return;
 
   if (globalSchemaTypes == null || globalSchemaTypes.length == 0) {
     container.html("<div class='sidebar-empty'>No types defined.<br><small>Create vertex or document types to see them here.</small></div>");
+    filterTypeSidebar("queryOverviewTypes");
     return;
   }
 
@@ -3899,6 +4055,7 @@ function populateQuerySidebar() {
         finalHtml += "</div>";
       }
       container.html(finalHtml);
+      filterTypeSidebar("queryOverviewTypes");
     });
   });
 }
@@ -3906,6 +4063,93 @@ function populateQuerySidebar() {
 function refreshQuerySidebar() {
   globalSchemaTypes = null;
   fetchSchemaTypes();
+}
+
+// Type filter of the two type sidebars (issue #6550): a schema with a thousand types or more is unreadable as a wall of
+// badges, so a text box above each list hides the badges whose name does not contain what was typed. Each entry maps the
+// container the badges are rendered into to its filter box and to the line that says how many badges match.
+//
+// The filter only hides the badges already in the page: it neither re-renders them nor asks the server anything, so a
+// keystroke costs one pass over the badges. The boxes are static markup outside the containers, so what was typed
+// survives the containers being rebuilt (Refresh, a type created or dropped, another database selected), and the
+// functions that rebuild them call filterTypeSidebar() again once the new badges are in.
+var TYPE_SIDEBAR_FILTERS = {
+  dbTypeBadges: { input: "dbTypeFilter", status: "dbTypeFilterStatus" },
+  queryOverviewTypes: { input: "queryTypeFilter", status: "queryTypeFilterStatus" }
+};
+
+function filterTypeSidebar(containerId) {
+  let config = TYPE_SIDEBAR_FILTERS[containerId];
+  if (config == null) return;
+  let input = document.getElementById(config.input);
+  let filter = input != null ? input.value : "";
+  let result = applyTypeSidebarFilter(document.getElementById(containerId), filter);
+  let status = document.getElementById(config.status);
+  // textContent, never markup: the filter is whatever was typed.
+  if (status != null) status.textContent = typeSidebarFilterStatus(result, filter);
+}
+
+function normalizeTypeSidebarFilter(filter) {
+  return filter == null ? "" : String(filter).trim().toLowerCase();
+}
+
+// `needle` is already normalized. A case-insensitive substring match on the name alone, never on the record count the
+// badge also shows, so typing "12" does not keep every type holding 12 records.
+function typeNameMatchesFilter(name, needle) {
+  return needle === "" || String(name).toLowerCase().indexOf(needle) >= 0;
+}
+
+// Shows the badges of `container` whose name matches `filter` and hides the others, then hides what is left empty: a
+// section with no match, and inside the OLAP section the header of a group (materialized views, graph analytical views)
+// with no match. An empty filter shows everything again, empty sections included, since those carry the buttons that
+// create a type. The name is read back from the badge's text, so it is the type's real name whatever escaping the markup
+// needed. Returns how many badges matched out of how many there are.
+function applyTypeSidebarFilter(container, filter) {
+  const HIDDEN = "sidebar-filter-hidden";
+  let result = { matched: 0, total: 0 };
+  if (container == null) return result;
+
+  let needle = normalizeTypeSidebarFilter(filter);
+  let filtering = needle !== "";
+  let sections = container.querySelectorAll(".sidebar-section");
+  for (let s = 0; s < sections.length; s++) {
+    let section = sections[s];
+    let sectionMatched = 0;
+    let groupHeader = null;
+    let children = section.children;
+    for (let c = 0; c < children.length; c++) {
+      let child = children[c];
+      if (child.classList.contains("sidebar-subsection-header")) {
+        // Hidden until a badge of its group matches; a group with no badge at all has nothing to match.
+        groupHeader = child;
+        groupHeader.classList.toggle(HIDDEN, filtering);
+      } else if (child.classList.contains("sidebar-badges")) {
+        let badges = child.querySelectorAll(".sidebar-badge");
+        let groupMatched = 0;
+        for (let b = 0; b < badges.length; b++) {
+          let badge = badges[b];
+          let nameEl = badge.querySelector(".sidebar-badge-name");
+          let matches = typeNameMatchesFilter(nameEl != null ? nameEl.textContent : badge.textContent, needle);
+          badge.classList.toggle(HIDDEN, !matches);
+          if (matches) groupMatched++;
+        }
+        child.classList.toggle(HIDDEN, filtering && groupMatched === 0);
+        if (groupHeader != null && groupMatched > 0) groupHeader.classList.remove(HIDDEN);
+        groupHeader = null;
+        result.total += badges.length;
+        result.matched += groupMatched;
+        sectionMatched += groupMatched;
+      }
+    }
+    section.classList.toggle(HIDDEN, filtering && sectionMatched === 0);
+  }
+  return result;
+}
+
+function typeSidebarFilterStatus(result, filter) {
+  if (normalizeTypeSidebarFilter(filter) === "") return "";
+  if (result.matched === 0) return "No match";
+  return result.matched.toLocaleString() + " of " + result.total.toLocaleString() + " match";
 }
 
 function findTypeInResult(name, results) {
@@ -4073,17 +4317,17 @@ function displayDatabaseSettings() {
         ordering: false,
         autoWidth: false,
         columns: [
-          { title: "Key", width: "25%" },
+          { title: "Key", width: "25%", render: renderEscaped },
           {
             title: "Value",
             width: "20%",
             render: function (data, type, row) {
-              return "<a href='#' onclick='updateDatabaseSetting(\"" + row[0] + '", "' + row[1] + "\")' style='color: green;'><b>" + data + "</b></a>";
+              return "<a href='#'" + studioAction("updateDatabaseSetting", [String(row[0]), String(row[1])]) + " class='studio-text-success'><b>" + escapeHtml(data) + "</b></a>";
             },
           },
-          { title: "Description", width: "33%" },
-          { title: "Default", width: "15%" },
-          { title: "Overridden", width: "7%" },
+          { title: "Description", width: "33%", render: renderEscaped },
+          { title: "Default", width: "15%", render: renderEscaped },
+          { title: "Overridden", width: "7%", render: renderEscaped },
         ],
         data: tableRecords,
       });
@@ -4098,7 +4342,7 @@ function displayDatabaseSettings() {
 
 function updateDatabaseSetting(key, value) {
   let html = "<b>" + escapeHtml(key) + "</b> = <input class='form-control mt-2' id='updateSettingInput' value='" + escapeHtml(value) + "' " +
-    "onkeydown='if (event.which === 13) document.getElementById(\"globalModalConfirmBtn\").click()'>";
+    "data-enter-click='globalModalConfirmBtn'>";
   html += "<br><p><i>The setting will be saved in the database configuration.</i></p>";
 
   globalPrompt("Update Database Setting", html, "Update", function() {
@@ -4114,12 +4358,10 @@ function updateDatabaseSetting(key, value) {
         },
       })
       .done(function (data) {
-        if (data.error) {
-          $("#authorizationCodeMessage").html(data.error);
-          return false;
-        }
         displayDatabaseSettings();
-        return true;
+      })
+      .fail(function (jqXHR) {
+        globalNotifyError(jqXHR.responseText);
       });
   });
 }
@@ -4255,10 +4497,10 @@ function displayDbBackupList(data) {
   for (let i in data.backups) {
     let backup = data.backups[i];
 
-    let safeFileName = (backup.fileName || "").replace(/"/g, "&quot;");
+    let fileName = backup.fileName || "";
     let actions =
-      "<button class='btn btn-sm btn-outline-primary me-1' title='Restore this backup' onclick='restoreBackupAction(\"" + safeFileName + "\")'><i class='fa fa-rotate-left'></i> Restore</button>" +
-      "<button class='btn btn-sm btn-outline-danger' title='Delete this backup' onclick='deleteBackupAction(\"" + safeFileName + "\")'><i class='fa fa-trash'></i> Delete</button>";
+      "<button class='btn btn-sm btn-outline-primary me-1' title='Restore this backup'" + studioAction("restoreBackupAction", [fileName]) + "><i class='fa fa-rotate-left'></i> Restore</button>" +
+      "<button class='btn btn-sm btn-outline-danger' title='Delete this backup'" + studioAction("deleteBackupAction", [fileName]) + "><i class='fa fa-trash'></i> Delete</button>";
 
     let record = [];
     record.push(escapeHtml(backup.fileName));
@@ -4319,9 +4561,9 @@ function triggerDatabaseBackup() {
           },
         })
         .done(function (data) {
-          let msg = "Backup completed successfully for database '" + escapeHtml(database) + "'";
+          let msg = "Backup completed successfully for database '" + database + "'";
           if (data.backupFile) {
-            msg += "<br><small>File: " + escapeHtml(data.backupFile) + "</small>";
+            msg += " (file: " + data.backupFile + ")";
           }
           globalNotify("Backup", msg, "success");
           // Reload the backup list to show the new backup
@@ -4377,10 +4619,10 @@ function restoreBackupAction(fileName) {
 function doRestoreBackup(sourceDatabase, fileName, target, overwrite) {
   let command = "restore backup " + sourceDatabase + " " + fileName + " as " + target;
 
-  globalNotify("Restore", "Restoring backup into '" + escapeHtml(target) + "'...", "info");
+  globalNotify("Restore", "Restoring backup into '" + target + "'...", "info");
 
   let onComplete = function () {
-    globalNotify("Restore", "Backup restored successfully into '" + escapeHtml(target) + "'", "success");
+    globalNotify("Restore", "Backup restored successfully into '" + target + "'", "success");
     updateDatabases(null, target);
   };
   let onError = function (msg) {
@@ -4413,7 +4655,7 @@ function deleteBackupAction(fileName) {
           },
         })
         .done(function () {
-          globalNotify("Delete Backup", "Backup '" + escapeHtml(fileName) + "' deleted", "success");
+          globalNotify("Delete Backup", "Backup '" + fileName + "' deleted", "success");
           loadDatabaseBackups();
         })
         .fail(function (jqXHR) {
@@ -4430,6 +4672,8 @@ $(document).ready(function () {
     if (activeTab == "tab-db-backup-sel") {
       if (!dbBackupsLoaded)
         loadDatabaseBackups();
+    } else if (activeTab == "tab-db-timeseries-sel") {
+      initTimeSeries();
     } else if (activeTab == "tab-db-metrics-sel") {
       loadDatabaseMetrics();
     } else if (activeTab == "tab-db-buckets-sel") {
@@ -4438,7 +4682,14 @@ $(document).ready(function () {
       loadStorageIndexes();
     } else if (activeTab == "tab-db-dictionary-sel") {
       loadStorageDictionary();
+    } else if (activeTab == "tab-db-links-sel") {
+      loadDatabaseLinks();
     }
+  });
+
+  $(document).on("databaseChanged", function () {
+    if ($("#tab-db-links-sel").hasClass("active"))
+      loadDatabaseLinks();
   });
 
   $("#dbMetricsAutoRefresh").on("change", function () {
@@ -4499,7 +4750,7 @@ function renderMaterializedViewsSidebarSection(views, isQuerySidebar) {
   html += "<div class='sidebar-section'>";
   html += "<div class='sidebar-section-header'><i class='fa fa-layer-group'></i> Materialized Views <span class='sidebar-count'>(" + views.length + ")</span>";
   if (!isQuerySidebar)
-    html += "<span class='sidebar-section-header-actions'><button onclick='createMaterializedView(); return false;' title='Create materialized view'><i class='fa fa-plus'></i></button></span>";
+    html += "<span class='sidebar-section-header-actions'><button" + studioAction("createMaterializedView") + " data-prevent-default title='Create materialized view'><i class='fa fa-plus'></i></button></span>";
   html += "</div>";
   html += "<div class='sidebar-badges'>";
 
@@ -4531,7 +4782,7 @@ function renderMaterializedViewsSidebarBadges(views, isQuerySidebar) {
 
   html += "<div class='sidebar-subsection-header'><i class='fa fa-layer-group'></i> Materialized Views <span class='sidebar-count'>(" + count + ")</span>";
   if (!isQuerySidebar)
-    html += "<span class='sidebar-section-header-actions'><button onclick='createMaterializedView(); return false;' title='Create materialized view'><i class='fa fa-plus'></i></button></span>";
+    html += "<span class='sidebar-section-header-actions'><button" + studioAction("createMaterializedView") + " data-prevent-default title='Create materialized view'><i class='fa fa-plus'></i></button></span>";
   html += "</div>";
 
   if (count === 0) return html;
@@ -4594,7 +4845,7 @@ function renderGavSidebarBadges(gavs, isQuerySidebar) {
 
   html += "<div class='sidebar-subsection-header'><i class='fa fa-project-diagram'></i> Graph Analytical Views <span class='sidebar-count'>(" + count + ")</span>";
   if (!isQuerySidebar)
-    html += "<span class='sidebar-section-header-actions'><button onclick='createGraphAnalyticalView(); return false;' title='Create graph analytical view'><i class='fa fa-plus'></i></button></span>";
+    html += "<span class='sidebar-section-header-actions'><button" + studioAction("createGraphAnalyticalView") + " data-prevent-default title='Create graph analytical view'><i class='fa fa-plus'></i></button></span>";
   html += "</div>";
 
   if (count === 0) return html;
@@ -4642,6 +4893,9 @@ function showGavDetail(gavName) {
   // Status badge
   let statusClass = mvStatusBadgeClass(gav.status);
   html += "<p><span class='mv-status-badge " + statusClass + "'>" + escapeHtml(gav.status || "UNKNOWN") + "</span></p>";
+  // Why the last build failed: the view holds nothing (FAILED) or serves its previous snapshot (STALE)
+  if (gav.buildError)
+    html += "<div class='mv-info-row text-danger'><span class='mv-info-label'>Build Error:</span> " + escapeHtml(gav.buildError) + "</div>";
 
   // Configuration info
   html += "<div class='mv-info-row'><span class='mv-info-label'>Vertex Types:</span> ";
@@ -4683,6 +4937,21 @@ function showGavDetail(gavName) {
     html += "<div class='mv-info-row'><span class='mv-info-label'>Memory:</span> " + formatBytes(gav.memoryUsageBytes) + "</div>";
   if (gav.buildDurationMs !== undefined && gav.buildDurationMs > 0)
     html += "<div class='mv-info-row'><span class='mv-info-label'>Last Build Time:</span> " + formatDuration(gav.buildDurationMs) + "</div>";
+
+  if (gav.contractionHierarchies && gav.contractionHierarchies.length > 0) {
+    for (let h = 0; h < gav.contractionHierarchies.length; h++) {
+      let cch = gav.contractionHierarchies[h];
+      html += "<div class='mv-info-row'><span class='mv-info-label'>CCH (" + escapeHtml(cch.weightProperty) + "):</span> ";
+      html += escapeHtml(cch.status || "");
+      if (cch.arcs !== undefined)
+        html += ", " + (cch.arcs || 0).toLocaleString() + " arcs";
+      if (cch.memoryUsageBytes !== undefined)
+        html += ", " + formatBytes(cch.memoryUsageBytes);
+      if (cch.statusReason)
+        html += "<br><small class='text-muted'>" + escapeHtml(cch.statusReason) + "</small>";
+      html += "</div>";
+    }
+  }
 
   // Actions
   html += "<div class='mt-3 d-flex gap-2'>";
@@ -4779,6 +5048,11 @@ function createGraphAnalyticalView() {
   html += "<b>Recommendation:</b> Only include properties you actually need for graph algorithms. Leave empty if using only unweighted algorithms (BFS, PageRank, WCC, LCC, Label Propagation).";
   html += "</div>";
 
+  // -- Contraction hierarchies --
+  html += "<label for='inputGavCch' class='mt-2'>Shortest-Path Hierarchy (CCH) <small class='text-muted'>(optional, comma-separated weights)</small></label>";
+  html += "<input class='form-control mt-1 mb-1' id='inputGavCch' placeholder='e.g. distance, travelTime'>";
+  html += "<small class='text-muted' style='display:block;margin-bottom:10px;'>Keeps a Customizable Contraction Hierarchy per weight for fast point-to-point shortest paths (<code>algo.cch.shortestPath</code>, <code>cchShortestPath()</code>). Best on road, logistics and utility networks; refused on graphs without small separators. Weights are added to the edge properties.</small>";
+
   // -- Update mode --
   html += "<label for='inputGavUpdateMode' class='mt-2'>Update Mode</label>";
   html += "<select class='form-select mt-1 mb-1' id='inputGavUpdateMode'>";
@@ -4852,6 +5126,8 @@ function createGraphAnalyticalView() {
     if (compThreshold && parseInt(compThreshold) > 0)
       command += " COMPACTION THRESHOLD " + parseInt(compThreshold);
 
+    command += buildGavCchClause($("#inputGavCch").val());
+
     let database = getCurrentDatabase();
     if (database === "") {
       globalNotify("Error", "Database not selected", "danger");
@@ -4871,7 +5147,7 @@ function createGraphAnalyticalView() {
       },
     })
     .done(function () {
-      globalNotify("Success", "Graph Analytical View '" + escapeHtml(name) + "' created.", "success");
+      globalNotify("Success", "Graph Analytical View '" + name + "' created.", "success");
       displaySchema();
     })
     .fail(function (jqXHR) {
@@ -4947,6 +5223,7 @@ function createGraphAnalyticalView() {
     $("#inputGavVertexTypes, #inputGavEdgeTypes").on("change", gavUpdateRamEstimate);
     $("#inputGavProperties, #inputGavEdgeProperties").on("input", gavUpdateRamEstimate);
     $("#inputGavUpdateMode").on("change", gavUpdateRamEstimate);
+    $("#inputGavCch").on("input", gavUpdateRamEstimate);
 
     // Initial estimate
     gavUpdateRamEstimate();
@@ -5032,7 +5309,10 @@ function gavUpdateRamEstimate() {
   if (updateMode === "SYNCHRONOUS")
     overlayBytes = Math.ceil((csrBytes + mappingBytes) * 0.1); // ~10% for overlay structures
 
-  let totalBytes = csrBytes + mappingBytes + vertexPropBytes + edgePropBytes + overlayBytes;
+  let cchWeights = parseGavCchWeights($("#inputGavCch").val());
+  let cchBytes = gavCchEstimateBytes(totalEdges, cchWeights.length);
+
+  let totalBytes = csrBytes + mappingBytes + vertexPropBytes + edgePropBytes + overlayBytes + cchBytes;
 
   // Update the UI
   let barEl = $("#gavRamBar");
@@ -5065,6 +5345,8 @@ function gavUpdateRamEstimate() {
     bd += "<div class='gav-ram-row'><span>Edge properties (" + numEdgeProps + " col" + (numEdgeProps > 1 ? "s" : "") + ")</span><span>" + formatBytes(edgePropBytes) + "</span></div>";
   if (overlayBytes > 0)
     bd += "<div class='gav-ram-row'><span>Sync overlay buffer</span><span>~" + formatBytes(overlayBytes) + "</span></div>";
+  if (cchBytes > 0)
+    bd += "<div class='gav-ram-row'><span>Shortest-path hierarchies (" + cchWeights.length + ", road-like graph)</span><span>~" + formatBytes(cchBytes) + "</span></div>";
   bd += "<div class='gav-ram-row gav-ram-total'><span>Total (" + totalNodes.toLocaleString() + " nodes, " + totalEdges.toLocaleString() + " edges)</span><span>" + formatBytes(totalBytes) + "</span></div>";
   breakdownEl.html(bd);
 }
@@ -5087,7 +5369,7 @@ function dropGav(gavName) {
         },
       })
       .done(function () {
-        globalNotify("Success", "Graph Analytical View '" + escapeHtml(gavName) + "' dropped.", "success");
+        globalNotify("Success", "Graph Analytical View '" + gavName + "' dropped.", "success");
         $("#dbTypeDetail").html("");
         displaySchema();
       })
@@ -5134,12 +5416,38 @@ function rebuildGav(gavName) {
     },
   })
   .done(function () {
-    globalNotify("Success", "Rebuild started for '" + escapeHtml(gavName) + "'", "success");
+    globalNotify("Success", "Rebuild started for '" + gavName + "'", "success");
     displaySchema();
   })
   .fail(function (jqXHR) {
     globalNotifyError(jqXHR.responseText);
   });
+}
+
+/**
+ * The CCH clause of a CREATE GRAPH ANALYTICAL VIEW command for a comma-separated list of weight properties, or an empty
+ * string when the list is empty. Each name is quoted like every other name the dialog writes.
+ */
+function buildGavCchClause(weights) {
+  let names = parseGavCchWeights(weights);
+  if (names.length === 0)
+    return "";
+  return " CCH (" + names.map(function (w) { return quoteSqlName(w); }).join(", ") + ")";
+}
+
+/** The weight property names of a comma-separated CCH input, trimmed, empty entries dropped. */
+function parseGavCchWeights(weights) {
+  if (!weights)
+    return [];
+  return String(weights).split(",").map(function (w) { return w.trim(); }).filter(function (w) { return w !== ""; });
+}
+
+/**
+ * Estimated heap of the contraction hierarchies a view keeps: the supergraph is only known once built, so it assumes
+ * the ~4 arcs per edge of a road-like graph, at ~52 bytes per arc (topology plus the directed metric).
+ */
+function gavCchEstimateBytes(edges, hierarchies) {
+  return hierarchies > 0 ? edges * 4 * 52 * hierarchies : 0;
 }
 
 function formatBytes(bytes) {
@@ -5189,7 +5497,8 @@ function mvStatusDotClass(status) {
   if (s == "VALID" || s == "READY") return "mv-status-dot-valid";
   if (s == "BUILDING") return "mv-status-dot-building";
   if (s == "STALE") return "mv-status-dot-stale";
-  if (s == "ERROR") return "mv-status-dot-error";
+  // FAILED: a Graph Analytical View whose build threw and that has nothing to serve (issue #11011)
+  if (s == "ERROR" || s == "FAILED") return "mv-status-dot-error";
   return "mv-status-dot-valid";
 }
 
@@ -5198,7 +5507,7 @@ function mvStatusBadgeClass(status) {
   if (s == "VALID" || s == "READY") return "mv-status-badge-valid";
   if (s == "BUILDING") return "mv-status-badge-building";
   if (s == "STALE") return "mv-status-badge-stale";
-  if (s == "ERROR") return "mv-status-badge-error";
+  if (s == "ERROR" || s == "FAILED") return "mv-status-badge-error";
   return "mv-status-badge-valid";
 }
 
@@ -5435,7 +5744,7 @@ function createMaterializedView() {
         },
       })
       .done(function (data) {
-        globalNotify("Success", "Materialized view '" + escapeHtml(name) + "' created", "success");
+        globalNotify("Success", "Materialized view '" + name + "' created", "success");
         displaySchema();
       })
       .fail(function (jqXHR, textStatus, errorThrown) {
@@ -5492,7 +5801,7 @@ function refreshMaterializedView(name) {
           },
         })
         .done(function (data) {
-          globalNotify("Success", "Materialized view '" + escapeHtml(name) + "' refreshed", "success");
+          globalNotify("Success", "Materialized view '" + name + "' refreshed", "success");
           displaySchema();
         })
         .fail(function (jqXHR, textStatus, errorThrown) {
@@ -5516,7 +5825,7 @@ function alterMaterializedView(name) {
   html += "<select class='form-select' id='mvAlterIntervalUnit' style='width:auto;'><option value='SECOND'>Seconds</option><option value='MINUTE' selected>Minutes</option><option value='HOUR'>Hours</option></select>";
   html += "</div></div>";
 
-  globalPrompt("Alter Materialized View: " + escapeHtml(name), html, "Alter", function () {
+  globalPrompt("Alter Materialized View: " + name, html, "Alter", function () {
     let mode = $("input[name='mvAlterMode']:checked").val();
     let command = "ALTER MATERIALIZED VIEW " + quoteSqlName(name) + " REFRESH " + mode;
     if (mode == "PERIODIC") {
@@ -5540,7 +5849,7 @@ function alterMaterializedView(name) {
         },
       })
       .done(function (data) {
-        globalNotify("Success", "Materialized view '" + escapeHtml(name) + "' updated", "success");
+        globalNotify("Success", "Materialized view '" + name + "' updated", "success");
         displaySchema();
       })
       .fail(function (jqXHR, textStatus, errorThrown) {
@@ -5580,7 +5889,7 @@ function dropMaterializedView(name) {
           },
         })
         .done(function (data) {
-          globalNotify("Success", "Materialized view '" + escapeHtml(name) + "' dropped", "success");
+          globalNotify("Success", "Materialized view '" + name + "' dropped", "success");
           displaySchema();
         })
         .fail(function (jqXHR, textStatus, errorThrown) {
@@ -5869,21 +6178,43 @@ function displayDatabaseStats(stats) {
     stats.deleteRecord || 0
   ];
 
-  if (_dbMetricsCrudChart) {
-    _dbMetricsCrudChart.updateSeries(crudData);
-  } else {
-    _dbMetricsCrudChart = new ApexCharts(document.querySelector("#dbStatCrudChart"), {
-      chart: { type: "donut", height: 200 },
-      series: crudData,
-      labels: ["Create", "Read", "Update", "Delete"],
-      colors: ["#28a745", "#00aeee", "#ffc107", "#dc3545"],
-      legend: { position: "bottom", fontSize: "11px" },
-      plotOptions: { pie: { donut: { size: "50%" } } },
-      dataLabels: { enabled: true, formatter: function (val) { return val.toFixed(0) + "%"; } },
-      noData: { text: "No CRUD operations yet" }
-    });
-    _dbMetricsCrudChart.render();
-  }
+  _dbMetricsCrudChart = studioChartDraw(document.querySelector("#dbStatCrudChart"), dbCrudChartOption(crudData), 200, _dbMetricsCrudChart);
+}
+
+/**
+ * The ECharts option of the CRUD donut: `counts` are the create, read, update and delete operations, each slice labelled
+ * with its share. With no operation at all there is nothing to divide, so the chart says so instead of drawing a ring.
+ */
+function dbCrudChartOption(counts) {
+  var total = 0;
+  for (var i = 0; i < counts.length; i++) total += counts[i];
+  if (total === 0)
+    return { title: { text: "No CRUD operations yet", left: "center", top: "middle", textStyle: { fontSize: 13, fontWeight: "normal" } }, series: [] };
+  var names = ["Create", "Read", "Update", "Delete"];
+  return {
+    animation: false,
+    color: ["#28a745", "#00aeee", "#ffc107", "#dc3545"],
+    tooltip: { trigger: "item" },
+    legend: { bottom: 0, textStyle: { fontSize: 11 } },
+    series: [
+      {
+        name: "CRUD",
+        type: "pie",
+        radius: ["35%", "70%"],
+        center: ["50%", "42%"],
+        stillShowZeroSum: false,
+        label: {
+          position: "inside",
+          formatter: function (params) {
+            return params.percent > 0 ? Math.round(params.percent) + "%" : "";
+          }
+        },
+        data: names.map(function (name, index) {
+          return { name: name, value: counts[index] };
+        })
+      }
+    ]
+  };
 }
 
 function mvStatusBadge(status) {
@@ -5947,7 +6278,7 @@ function refreshMvFromMetrics(name) {
     data: JSON.stringify({ language: "sql", command: "REFRESH MATERIALIZED VIEW " + quoteSqlName(name) }),
     beforeSend: function (xhr) { xhr.setRequestHeader("Authorization", globalCredentials); },
   }).done(function () {
-    globalNotify("Success", "Materialized view '" + escapeHtml(name) + "' refreshed", "success");
+    globalNotify("Success", "Materialized view '" + name + "' refreshed", "success");
     loadDatabaseMetrics();
   }).fail(function (jqXHR) {
     globalNotifyError(jqXHR.responseText);
@@ -6102,6 +6433,8 @@ function renderIndexesDataTable(indexes) {
         "'></i>" +
         name;
     }
+    // an index that is a member of a multi-label index (CREATE FULLTEXT/VECTOR INDEX ... FOR (n:A|B)) is queried by that name
+    if (idx.multiTypeIndex) name += " <span class='text-muted small'>(" + escapeHtml(idx.multiTypeIndex) + ")</span>";
     tableData.push([
       name,
       escapeHtml(idx.indexType || "-"),
@@ -6240,4 +6573,88 @@ function loadStorageDictionary() {
   }).fail(function (jqXHR) {
     globalNotifyError(jqXHR.responseText);
   });
+}
+
+// ===== Links Tab (issue #15819) =====
+
+function databaseLinkCommand(database, command) {
+  return jQuery.ajax({
+    type: "POST",
+    url: "api/v1/command/" + encodeDatabaseName(database),
+    data: JSON.stringify({ language: "sql", command: command }),
+    beforeSend: function (xhr) { xhr.setRequestHeader("Authorization", globalCredentials); },
+  }).fail(function (jqXHR) {
+    globalNotifyError(jqXHR.responseText);
+  });
+}
+
+function loadDatabaseLinks() {
+  let database = getCurrentDatabase();
+  if (!database) return;
+
+  // Never the links of the previous database under the name of this one: Drop acts on what is listed
+  $("#dbLinksList").html("");
+  databaseLinkCommand(database, "SELECT FROM schema:databaseLinks").done(function (data) {
+    if (getCurrentDatabase() === database)
+      $("#dbLinksList").html(renderDatabaseLinks(database, data.result || []));
+  });
+}
+
+function renderDatabaseLinks(database, links) {
+  if (links.length === 0)
+    return "<p>The database has no links.</p>";
+
+  let html = "<table class='table table-striped table-sm'><thead><tr><th scope='col'>Number</th>" +
+    "<th scope='col'>Database</th><th scope='col'>Status</th><th scope='col'><span class='visually-hidden'>Actions</span></th></tr></thead><tbody>";
+  for (const link of links)
+    html += "<tr><td>" + escapeHtml(String(link.id)) + "</td><td>" + escapeHtml(link.database) + "</td><td>" +
+      (link.available ? "Available" : "Not available") + "</td><td class='text-end'><button class='btn btn-sm db-action-btn'" +
+      studioAction("dropDatabaseLink", [database, link.database]) + " aria-label='Drop the link to " + escapeHtml(link.database) + "'>" +
+      "<i class='fa fa-trash'></i> Drop</button></td></tr>";
+  return html + "</tbody></table>";
+}
+
+function createDatabaseLink() {
+  let database = getCurrentDatabase();
+  if (!database) {
+    globalNotify("Error", "Database not selected", "danger");
+    return;
+  }
+
+  let options = "";
+  for (const name of globalDatabaseList || [])
+    if (name !== database)
+      options += "<option value='" + escapeHtml(name) + "'></option>";
+
+  let html = "<label for='inputLinkDatabase'>Database to link:</label>" +
+    "<input class='form-control mt-1 mb-2' id='inputLinkDatabase' list='linkDatabases' autocomplete='off' data-enter-click='globalModalConfirmBtn'>" +
+    "<datalist id='linkDatabases'>" + options + "</datalist>" +
+    "<label for='inputLinkDirection'>Direction:</label>" +
+    "<select class='form-select mt-1' id='inputLinkDirection'><option value='both' selected>Both directions</option>" +
+    "<option value='one'>Only from " + escapeHtml(database) + "</option></select>" +
+    "<div class='form-text'>Edges of a bidirectional type need both directions.</div>";
+
+  globalPrompt("Create a database link", html, "Create", function (values) {
+    let target = (values["inputLinkDatabase"] || "").trim();
+    if (target === "") {
+      globalNotify("Error", "The database to link is required", "danger");
+      return;
+    }
+
+    let oneWay = values["inputLinkDirection"] === "one";
+    databaseLinkCommand(database, "CREATE DATABASE LINK TO " + quoteSqlName(target) + (oneWay ? " UNIDIRECTIONAL" : "")).done(loadDatabaseLinks);
+  });
+}
+
+function dropDatabaseLink(database, target) {
+  globalConfirm(
+    "Drop database link",
+    "Are you sure you want to drop the link of the database <b>" + escapeHtml(database) + "</b> to <b>" + escapeHtml(target) + "</b>?<br>" +
+      "The link in the opposite direction, if there is one, stays.<br>" +
+      "The edges that cross it stay stored, and cannot be followed until a link to the same database is created again.",
+    "warning",
+    function () {
+      databaseLinkCommand(database, "DROP DATABASE LINK TO " + quoteSqlName(target)).done(loadDatabaseLinks);
+    },
+  );
 }

@@ -23,7 +23,6 @@ import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.query.sql.parser.LocalResultSet;
 import com.arcadedb.query.sql.parser.Statement;
 
-import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -33,6 +32,8 @@ public class GlobalLetQueryStep extends AbstractExecutionStep {
   private final Identifier            varName;
   private final InternalExecutionPlan subExecutionPlan;
   boolean executed = false;
+  // WHAT THE VALUE HOLDS, UNDER BOTH HEAP LIMITS, FOR AS LONG AS THE EXECUTION CAN READ IT (ISSUE #9792)
+  private       OperationHeapLimit    valueLimit;
 
   public GlobalLetQueryStep(final Identifier varName, final Statement query, final CommandContext context,
       final List<String> scriptVars) {
@@ -64,24 +65,32 @@ public class GlobalLetQueryStep extends AbstractExecutionStep {
     if (executed)
       return;
 
-    context.setVariable(varName.getStringValue(), toList(new LocalResultSet(subExecutionPlan)));
+    valueLimit = OperationHeapLimit.of(context, "LET " + varName.getStringValue() + " subquery");
+    context.setVariable(varName.getStringValue(), valueLimit.materialize(new LocalResultSet(subExecutionPlan)));
     executed = true;
   }
 
-  private List<Result> toList(final LocalResultSet oLocalResultSet) {
-    final List<Result> result = new ArrayList<>();
-    while (oLocalResultSet.hasNext())
-      result.add(oLocalResultSet.next());
-
-    oLocalResultSet.close();
-    return result;
+  @Override
+  public void close() {
+    if (valueLimit != null)
+      valueLimit.release();
+    super.close();
   }
 
   @Override
   public String prettyPrint(final int depth, final int indent) {
     final String spaces = ExecutionStepInternal.getIndent(depth, indent);
-    return spaces + "+ LET (once)\n" + spaces + "  " + varName + " = \n" + box(spaces + "    ",
-        this.subExecutionPlan.prettyPrint(0, indent));
+    return header(spaces) + " \n" + box(spaces + "    ", this.subExecutionPlan.prettyPrint(0, indent));
+  }
+
+  /** The steps of the sub-plan are nodes under this step, each described by its own: only the header lines are this step's. */
+  @Override
+  public String getOwnDescription() {
+    return header("");
+  }
+
+  private String header(final String spaces) {
+    return spaces + "+ LET (once)\n" + spaces + "  " + varName + " =";
   }
 
   @Override

@@ -24,7 +24,9 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GAVVertex;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.GraphTraversalProvider;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.executor.SelfLoops;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -68,7 +70,7 @@ public class GAVExpandAll extends AbstractPhysicalOperator {
   private final String targetVariable;
   private final Direction direction;
   private final String[] edgeTypes;
-  private String targetLabel;
+  private TargetLabels targetLabels;
   private boolean deferTargetLoad;
   // Relationship uniqueness (#8394): where this hop binds the label of the relationship it walked, and the variables
   // under which the preceding hops of the same MATCH clause bound theirs. Null when the hop cannot collide.
@@ -87,12 +89,12 @@ public class GAVExpandAll extends AbstractPhysicalOperator {
     this.edgeTypes = edgeTypes;
   }
 
-  public void setTargetLabel(final String targetLabel) {
-    this.targetLabel = targetLabel;
+  public void setTargetLabels(final TargetLabels targetLabels) {
+    this.targetLabels = targetLabels;
   }
 
-  public String getTargetLabel() {
-    return targetLabel;
+  public TargetLabels getTargetLabels() {
+    return targetLabels;
   }
 
   /**
@@ -127,6 +129,9 @@ public class GAVExpandAll extends AbstractPhysicalOperator {
     // not enough (issue #6266).
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     final ResultSet inputResults = child.execute(context, nRecords);
+    // The view as the statement reads it: every row maps, walks and maps back in one snapshot, and so do the operators the
+    // rows go on to (issue #10415). The plan holds the live view, since plans are cached
+    final GraphTraversalProvider provider = GraphViewPins.pin(context, this.provider);
 
     return new ResultSet() {
       private Result currentInputResult = null;
@@ -139,7 +144,7 @@ public class GAVExpandAll extends AbstractPhysicalOperator {
       private boolean finished = false;
       // Tracked mode (#8394): the current source's adjacency, one slice per (edge type, orientation)
       private final String[] trackedTypes = edgeTrackingVar != null ?
-          GAVEdgeRef.trackedEdgeTypes(context.getDatabase(), edgeTypes) : null;
+          GAVEdgeRef.trackedEdgeTypes(provider, context.getDatabase(), edgeTypes) : null;
       private GAVEdgeRef[] boundRefs;
       private int sourceNodeId;
       private RID sourceRID;
@@ -192,7 +197,7 @@ public class GAVExpandAll extends AbstractPhysicalOperator {
                 GhostEdgeReporter.reportSkipped(e);
                 continue;
               }
-              if (targetLabel != null && !targetVertex.getType().instanceOf(targetLabel))
+              if (targetLabels != null && !targetLabels.matches(targetVertex))
                 continue;
               addResultWithTarget(targetVertex);
               continue;
@@ -215,15 +220,11 @@ public class GAVExpandAll extends AbstractPhysicalOperator {
             }
 
             // CSR lookup: accept both GAVVertex and Vertex as source
-            final int nodeId;
-            if (sourceObj instanceof GAVVertex)
-              nodeId = ((GAVVertex) sourceObj).getNodeId();
-            else if (sourceObj instanceof Vertex)
-              nodeId = provider.getNodeId(((Vertex) sourceObj).getIdentity());
-            else {
+            if (!(sourceObj instanceof Vertex)) {
               neighborIds = null;
               continue;
             }
+            final int nodeId = GAVVertex.nodeIdIn(sourceObj, provider);
 
             if (nodeId < 0) {
               // Vertex not in GAV mapping (created after last build) — fall back to OLTP
@@ -255,10 +256,10 @@ public class GAVExpandAll extends AbstractPhysicalOperator {
 
             if (deferTargetLoad) {
               // Deferred mode: store lightweight reference, skip OLTP load
-              if (targetLabel != null) {
+              if (targetLabels != null) {
                 // Polymorphic, as the full-load branch below: a label matches its sub-types too (#8377)
                 final DocumentType targetType = context.getDatabase().getSchema().getTypeByBucketId(targetRID.getBucketId());
-                if (targetType == null || !targetType.instanceOf(targetLabel))
+                if (!targetLabels.matches(targetType))
                   continue;
               }
               addResultWithReference(new GAVVertex(targetRID, targetNodeId, provider, context.getDatabase()));
@@ -266,7 +267,7 @@ public class GAVExpandAll extends AbstractPhysicalOperator {
               // Full mode: use GAVVertex (lazy-loading proxy) instead of eager OLTP load
               final GAVVertex targetVertex = new GAVVertex(targetRID, targetNodeId, provider, context.getDatabase());
 
-              if (targetLabel != null && !targetVertex.getType().instanceOf(targetLabel))
+              if (targetLabels != null && !targetLabels.matches(targetVertex))
                 continue;
 
               addResultWithTarget(targetVertex);
@@ -335,13 +336,9 @@ public class GAVExpandAll extends AbstractPhysicalOperator {
         entryIdx = 0;
 
         final Object sourceObj = input.getProperty(sourceVariable);
-        final int nodeId;
-        if (sourceObj instanceof GAVVertex gavVertex)
-          nodeId = gavVertex.getNodeId();
-        else if (sourceObj instanceof Vertex vertex)
-          nodeId = provider.getNodeId(vertex.getIdentity());
-        else
+        if (!(sourceObj instanceof Vertex))
           return;
+        final int nodeId = GAVVertex.nodeIdIn(sourceObj, provider);
 
         boundRefs = GAVEdgeRef.collect(input, sameClausePrecedingRelVars);
 
@@ -364,11 +361,12 @@ public class GAVExpandAll extends AbstractPhysicalOperator {
           sliceOutgoing = new boolean[slices.length];
           sliceSorted = new boolean[slices.length];
         }
+        // One concrete type per slice, sub-types left out: each has its own (issue #10213)
         for (final String type : trackedTypes) {
           if (direction != Direction.IN)
-            addSlice(type, true, provider.getNeighborIds(nodeId, Vertex.DIRECTION.OUT, type));
+            addSlice(type, true, provider.getNeighborIdsOfSlice(nodeId, Vertex.DIRECTION.OUT, type));
           if (direction != Direction.OUT)
-            addSlice(type, false, provider.getNeighborIds(nodeId, Vertex.DIRECTION.IN, type));
+            addSlice(type, false, provider.getNeighborIdsOfSlice(nodeId, Vertex.DIRECTION.IN, type));
         }
       }
 
@@ -406,20 +404,20 @@ public class GAVExpandAll extends AbstractPhysicalOperator {
           GhostEdgeReporter.reportSkipped(e);
           return;
         }
-        if (targetLabel != null && !targetVertex.getType().instanceOf(targetLabel))
+        if (targetLabels != null && !targetLabels.matches(targetVertex))
           return;
         addResult(targetVertex, ref);
       }
 
       private void emitNeighbor(final int targetNodeId, final RID targetRID, final GAVEdgeRef ref) {
         final GAVVertex targetVertex = new GAVVertex(targetRID, targetNodeId, provider, context.getDatabase());
-        if (targetLabel != null) {
+        if (targetLabels != null) {
           if (deferTargetLoad) {
             // Polymorphic, as the full-load path: a label matches its sub-types too (#8377)
             final DocumentType targetType = context.getDatabase().getSchema().getTypeByBucketId(targetRID.getBucketId());
-            if (targetType == null || !targetType.instanceOf(targetLabel))
+            if (!targetLabels.matches(targetType))
               return;
-          } else if (!targetVertex.getType().instanceOf(targetLabel))
+          } else if (!targetLabels.matches(targetVertex))
             return;
         }
         addResult(targetVertex, ref);
@@ -477,8 +475,8 @@ public class GAVExpandAll extends AbstractPhysicalOperator {
     sb.append("]-");
     sb.append(direction == Direction.OUT ? ">" : direction == Direction.IN ? "<" : "");
     sb.append("(").append(targetVariable);
-    if (targetLabel != null)
-      sb.append(":").append(targetLabel);
+    if (targetLabels != null)
+      sb.append(":").append(targetLabels);
     sb.append(")");
     sb.append(" [provider=").append(provider.getName());
     if (edgeTrackingVar != null)

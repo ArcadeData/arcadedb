@@ -21,14 +21,15 @@ package com.arcadedb.remote;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.ResultSet;
-import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
@@ -53,12 +54,9 @@ public class RemoteMutableEdge extends MutableEdge {
   @Override
   public MutableEdge save() {
     dirty = true;
-    final JSONObject json = toJSON();
-    json.remove(RID_PROPERTY);  // Remove @rid to avoid SQL parsing issues
-    if (rid != null)
-      remoteDatabase.command("sql", "update " + rid + " content " + json);
-    else
-      remoteDatabase.command("sql", "insert into " + Identifier.quote(getTypeName()) + " content " + json);
+    // THE SAME WRITE THE DOCUMENT AND THE VERTEX SEND, SO A VETOED OR A MISSING EDGE IS REPORTED, AND COUNTED, AS THEIRS ARE
+    // (issue #10161): A BARE "UPDATE" OR "INSERT" COMMAND ANSWERED BOTH AS A SUCCESS, AND THE INSERT NEVER LEARNT ITS RID
+    rid = remoteDatabase.saveRecord(this);
     dirty = false;
     return this;
   }
@@ -66,14 +64,23 @@ public class RemoteMutableEdge extends MutableEdge {
   @Override
   public MutableEdge save(final String bucketName) {
     dirty = true;
-    if (rid != null)
-      throw new IllegalStateException("Cannot update a record in a custom bucket");
-    final JSONObject json = toJSON();
-    json.remove(RID_PROPERTY);  // Remove @rid to avoid SQL parsing issues
-    remoteDatabase.command("sql",
-        "insert into " + Identifier.quote(getTypeName()) + " bucket " + Identifier.quote(bucketName) + " content " + json);
+    rid = remoteDatabase.saveRecord(this, bucketName);
     dirty = false;
     return this;
+  }
+
+  /**
+   * Both remote drivers learn a listener's veto from the server, of a create and of an update alike, and raise it from
+   * {@link #save()} as a {@link RecordVetoedException}: here it is answered as {@code false} instead (issue #10161).
+   */
+  @Override
+  public boolean saveReportingVeto() {
+    return RemoteDatabase.savedUnlessVetoed(this::save);
+  }
+
+  @Override
+  public boolean saveReportingVeto(final String bucketName) {
+    return RemoteDatabase.savedUnlessVetoed(() -> save(bucketName));
   }
 
   @Override
@@ -83,7 +90,7 @@ public class RemoteMutableEdge extends MutableEdge {
 
   @Override
   public void reload() {
-    final ResultSet resultSet = remoteDatabase.query("sql", "select from " + rid);
+    final ResultSet resultSet = remoteDatabase.queryUncounted("sql", "select from " + rid, null);
     if (resultSet.hasNext()) {
       final Document document = resultSet.next().toElement();
 
@@ -123,11 +130,6 @@ public class RemoteMutableEdge extends MutableEdge {
   }
 
   @Override
-  public DocumentType getType() {
-    throw new UnsupportedOperationException("Schema API are not supported in remote database");
-  }
-
-  @Override
   public Database getDatabase() {
     throw new UnsupportedOperationException("Embedded Database API not supported in remote database");
   }
@@ -153,6 +155,11 @@ public class RemoteMutableEdge extends MutableEdge {
   }
 
   @Override
+  protected MutableEmbeddedDocument createEmbeddedDocument(final String embeddedTypeName, final String propertyName) {
+    return RemoteMutableDocument.embeddedDocument(remoteDatabase, this, embeddedTypeName, propertyName);
+  }
+
+  @Override
   public Vertex getOutVertex() {
     return loadVertex(out);
   }
@@ -171,7 +178,7 @@ public class RemoteMutableEdge extends MutableEdge {
   }
 
   private Vertex loadVertex(final RID rid) {
-    final ResultSet result = remoteDatabase.query("sql", "select from " + rid);
+    final ResultSet result = remoteDatabase.readRecordOrEmpty(rid);
     if (result.hasNext())
       return result.next().getVertex().get();
     return null;

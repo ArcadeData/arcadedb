@@ -20,17 +20,17 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
-import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.CallLog;
+import com.arcadedb.server.FakeArcadeDBServer;
+import com.arcadedb.server.TestServerHelper;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.lenient;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression tests for the leadership-transfer branch of the first-formation gate in
@@ -43,6 +43,8 @@ import static org.mockito.Mockito.when;
  * that post-transfer leader and the baseline was never committed. The widened gate accepts a positive
  * commit index when the state machine reports it has never applied an application entry, while still
  * rejecting a genuinely running cluster (issue #4800 preserved).
+ * <p>
+ * Also pins the cap and the reachability gate of the transfer to the elected source (#8714).
  */
 class BootstrapElectionTransferGateTest {
 
@@ -56,22 +58,18 @@ class BootstrapElectionTransferGateTest {
     final ContextConfiguration config = new ContextConfiguration();
     config.setValue(GlobalConfiguration.HA_BOOTSTRAP_FROM_LOCAL_DATABASE, true);
 
-    final ArcadeDBServer mockServer = mock(ArcadeDBServer.class);
-    when(mockServer.getConfiguration()).thenReturn(config);
-    when(mockServer.getDatabaseNames()).thenReturn(Set.of());
+    // No local databases: an open gate is told apart from a closed one by the outcome, SKIPPED_NO_DATABASES being the
+    // one returned only after the databases are collected
+    final FakeArcadeDBServer server = FakeArcadeDBServer.create(config);
 
-    final ArcadeStateMachine mockSm = mock(ArcadeStateMachine.class);
-    when(mockSm.hasNeverAppliedApplicationEntry()).thenReturn(true);
+    // A fresh state machine has never applied an application entry
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached().leader(true)
+        .commitIndex(2L) // post-transfer: internal no-op/config entries
+        .stateMachine(new ArcadeStateMachine());
 
-    final RaftHAServer mockHa = mock(RaftHAServer.class);
-    when(mockHa.isLeader()).thenReturn(true);
-    when(mockHa.getCommitIndex()).thenReturn(2L); // post-transfer: internal no-op/config entries
-    when(mockHa.getStateMachine()).thenReturn(mockSm);
-
-    final BootstrapElection election = new BootstrapElection(mockHa, mockServer);
+    final BootstrapElection election = new BootstrapElection(raft, server);
 
     assertThat(election.runIfEligible()).isEqualTo(BootstrapElection.Outcome.SKIPPED_NO_DATABASES);
-    verify(mockServer).getDatabaseNames();
   }
 
   /**
@@ -83,22 +81,15 @@ class BootstrapElectionTransferGateTest {
     final ContextConfiguration config = new ContextConfiguration();
     config.setValue(GlobalConfiguration.HA_BOOTSTRAP_FROM_LOCAL_DATABASE, true);
 
-    final ArcadeDBServer mockServer = mock(ArcadeDBServer.class);
-    when(mockServer.getConfiguration()).thenReturn(config);
-    lenient().when(mockServer.getDatabaseNames()).thenReturn(Set.of("alpha"));
+    // A local database: had the gate opened, it would be collected and the outcome would not be the gate's own
+    final FakeArcadeDBServer server = FakeArcadeDBServer.create(config).databaseNames("alpha");
 
-    final ArcadeStateMachine mockSm = mock(ArcadeStateMachine.class);
-    when(mockSm.hasNeverAppliedApplicationEntry()).thenReturn(false);
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached().leader(true).commitIndex(2L)
+        .stateMachine(FakeRaftHAServer.stateMachineOfARunningCluster());
 
-    final RaftHAServer mockHa = mock(RaftHAServer.class);
-    when(mockHa.isLeader()).thenReturn(true);
-    when(mockHa.getCommitIndex()).thenReturn(2L);
-    when(mockHa.getStateMachine()).thenReturn(mockSm);
-
-    final BootstrapElection election = new BootstrapElection(mockHa, mockServer);
+    final BootstrapElection election = new BootstrapElection(raft, server);
 
     assertThat(election.runIfEligible()).isEqualTo(BootstrapElection.Outcome.SKIPPED_NOT_FIRST_FORMATION);
-    verify(mockServer, never()).getDatabaseNames();
   }
 
   /**
@@ -110,18 +101,56 @@ class BootstrapElectionTransferGateTest {
     final ContextConfiguration config = new ContextConfiguration();
     config.setValue(GlobalConfiguration.HA_BOOTSTRAP_FROM_LOCAL_DATABASE, true);
 
-    final ArcadeDBServer mockServer = mock(ArcadeDBServer.class);
-    when(mockServer.getConfiguration()).thenReturn(config);
-    lenient().when(mockServer.getDatabaseNames()).thenReturn(Set.of("alpha"));
+    final FakeArcadeDBServer server = FakeArcadeDBServer.create(config).databaseNames("alpha");
 
-    final RaftHAServer mockHa = mock(RaftHAServer.class);
-    when(mockHa.isLeader()).thenReturn(true);
-    when(mockHa.getCommitIndex()).thenReturn(2L);
-    when(mockHa.getStateMachine()).thenReturn(null); // state machine not wired yet
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached().leader(true).commitIndex(2L)
+        .noStateMachine(); // state machine not wired yet
 
-    final BootstrapElection election = new BootstrapElection(mockHa, mockServer);
+    final BootstrapElection election = new BootstrapElection(raft, server);
 
     assertThat(election.runIfEligible()).isEqualTo(BootstrapElection.Outcome.SKIPPED_NOT_FIRST_FORMATION);
-    verify(mockServer, never()).getDatabaseNames();
+  }
+
+  // Regression for #8714: the transfer to the elected source is capped to a slice and only issued to a reachable source
+  /**
+   * The bootstrap election's transfer to the elected source is capped to a hand-off candidate's slice and only issued
+   * to a source proven reachable (issue #8714).
+   */
+  @Test
+  void transferIsCappedToACandidateSlice() {
+    final FakeRaftHAServer ha = FakeRaftHAServer.detached();
+    ha.returns("followerContactPeers", Set.of("peer-b"));
+    final BootstrapElection election = new BootstrapElection(ha, TestServerHelper.unstartedServer());
+
+    election.transferToElectedSource("peer-b", 120_000L);
+
+    assertThat(ha.calls("transferLeadership")).containsOnlyOnce(List.of("peer-b", RaftClusterManager.candidateTransferBudgetMs(120_000L, 120_000L)));
+  }
+
+  // Regression for #8714: the transfer to the elected source is capped to a slice and only issued to a reachable source
+  @Test
+  void aSourceThatBecomesReachableAfterAFewPollsIsTransferredTo() {
+    final FakeRaftHAServer ha = FakeRaftHAServer.detached();
+    ha.on("followerContactPeers", CallLog.inOrder(Set.of(), Set.of(), Set.of("peer-b")));
+    final BootstrapElection election = new BootstrapElection(ha, TestServerHelper.unstartedServer());
+
+    election.transferToElectedSource("peer-b", 120_000L, 5_000L);
+
+    assertThat(ha.calls("transferLeadership")).containsOnlyOnce(List.of("peer-b", RaftClusterManager.candidateTransferBudgetMs(120_000L, 120_000L)));
+  }
+
+  // Regression for #8714: the transfer to the elected source is capped to a slice and only issued to a reachable source
+  @Test
+  void unreachableSourceIsNeverTransferredTo() {
+    final FakeRaftHAServer ha = FakeRaftHAServer.detached();
+    ha.returns("followerContactPeers", Set.of("peer-c"));
+    final BootstrapElection election = new BootstrapElection(ha, TestServerHelper.unstartedServer());
+
+    final AtomicBoolean announced = new AtomicBoolean();
+    assertThatThrownBy(() -> election.transferToElectedSource("peer-b", 120_000L, 150L, () -> announced.set(true)))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(announced).as("the hold is not replaced when no transfer is issued").isFalse();
+
+    assertThat(ha.calls("transferLeadership")).isEmpty();
   }
 }

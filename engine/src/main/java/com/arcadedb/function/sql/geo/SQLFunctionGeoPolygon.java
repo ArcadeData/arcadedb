@@ -19,9 +19,9 @@
 package com.arcadedb.function.sql.geo;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.query.sql.executor.CommandContext;
-import org.locationtech.spatial4j.shape.Point;
 
 import java.util.List;
 
@@ -55,8 +55,9 @@ public class SQLFunctionGeoPolygon extends SQLFunctionAbstract {
     if (iParams == null || iParams.length < 1 || iParams[0] == null)
       return null;
 
-    @SuppressWarnings("unchecked")
-    final List<Object> points = (List<Object>) iParams[0];
+    // issue #11589: a value that is no list of points is the caller's mistake, not a ClassCastException
+    if (!(iParams[0] instanceof List<?> points))
+      throw new TypeMismatchException(getName() + "() expects a list of points, got " + iParams[0].getClass().getSimpleName());
     if (points.isEmpty())
       return null;
 
@@ -80,28 +81,13 @@ public class SQLFunctionGeoPolygon extends SQLFunctionAbstract {
   }
 
   private void appendCoord(final StringBuilder sb, final Object point) {
-    if (point instanceof Point p) {
-      sb.append(GeoUtils.formatCoord(p.getX())).append(" ").append(GeoUtils.formatCoord(p.getY()));
-    } else if (point instanceof List<?> list) {
-      sb.append(GeoUtils.formatCoord(GeoUtils.getDoubleValue(list.get(0))))
-          .append(" ")
-          .append(GeoUtils.formatCoord(GeoUtils.getDoubleValue(list.get(1))));
-    } else {
-      throw new IllegalArgumentException("Invalid point element: " + point);
-    }
-  }
-
-  private double[] extractCoords(final Object point) {
-    if (point instanceof Point p)
-      return new double[] { p.getX(), p.getY() };
-    if (point instanceof List<?> list)
-      return new double[] { GeoUtils.getDoubleValue(list.get(0)), GeoUtils.getDoubleValue(list.get(1)) };
-    throw new IllegalArgumentException("Invalid point element: " + point);
+    final double[] xy = GeoUtils.pointXY(point);
+    sb.append(GeoUtils.formatCoord(xy[0])).append(" ").append(GeoUtils.formatCoord(xy[1]));
   }
 
   private boolean coordsEqual(final Object a, final Object b) {
-    final double[] ca = extractCoords(a);
-    final double[] cb = extractCoords(b);
+    final double[] ca = GeoUtils.pointXY(a);
+    final double[] cb = GeoUtils.pointXY(b);
     return Double.compare(ca[0], cb[0]) == 0 && Double.compare(ca[1], cb[1]) == 0;
   }
 
@@ -112,6 +98,6 @@ public class SQLFunctionGeoPolygon extends SQLFunctionAbstract {
 
   @Override
   public String getSyntax() {
-    return "geo.polygon([[x1,y1],[x2,y2],...])";
+    return "geo.polygon([[x1,y1],[x2,y2],...] | [point1, point2, ...])";
   }
 }

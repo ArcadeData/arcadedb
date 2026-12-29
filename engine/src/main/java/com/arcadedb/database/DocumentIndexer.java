@@ -18,28 +18,41 @@
  */
 package com.arcadedb.database;
 
-import com.arcadedb.database.bucketselectionstrategy.BucketSelectionStrategy;
 import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.IndexKeyEquality;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
+import com.arcadedb.index.lsm.LSMTreeIndex;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.serializer.BinaryComparator;
+import com.arcadedb.serializer.BinaryTypes;
 
+import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Date;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.logging.Level;
 
 public class DocumentIndexer {
+  /** Past this many old x new tuple comparisons {@link #applyTupleDelta} hashes the tuples instead of probing them linearly. */
+  private static final int LINEAR_TUPLE_PROBE_LIMIT = 256;
+
   private final LocalDatabase database;
 
   /**
@@ -84,7 +97,34 @@ public class DocumentIndexer {
 
     final int bucketId = rid.getBucketId();
 
-    return modifiedRecord.getType().getPolymorphicBucketIndexByBucketId(bucketId, null);
+    return modifiedRecord.getType().getPolymorphicBucketIndexMaintainedInTransaction(bucketId);
+  }
+
+  /**
+   * Whether a write stages entries for {@code index} in its transaction: false for a COLUMNAR index, whose projection is filled
+   * after commit (see {@link Schema.INDEX_TYPE#isMaintainedInTransaction()}).
+   */
+  private static boolean isMaintainedInTransaction(final Index index) {
+    final Schema.INDEX_TYPE type = index.getType();
+    return type == null || type.isMaintainedInTransaction();
+  }
+
+  /**
+   * {@code indexes} without the ones no write maintains: the same list (null included) when there is none, which is always the case
+   * for a list {@link #getInvolvedIndexes} answered, so that path allocates nothing.
+   */
+  private static List<IndexInternal> maintainedInTransaction(final List<IndexInternal> indexes) {
+    if (indexes == null)
+      return null;
+    for (int i = 0; i < indexes.size(); i++)
+      if (!isMaintainedInTransaction(indexes.get(i))) {
+        final List<IndexInternal> maintained = new ArrayList<>(indexes.size() - 1);
+        for (final IndexInternal index : indexes)
+          if (isMaintainedInTransaction(index))
+            maintained.add(index);
+        return maintained;
+      }
+    return indexes;
   }
 
   public void createDocument(final Document record, final DocumentType type, final LocalBucket bucket) {
@@ -93,13 +133,25 @@ public class DocumentIndexer {
       throw new IllegalArgumentException("Cannot index a non persistent record");
 
     // INDEX THE RECORD
-    final List<IndexInternal> metadata = type.getPolymorphicBucketIndexByBucketId(bucket.getFileId(), null);
+    final List<IndexInternal> metadata = type.getPolymorphicBucketIndexMaintainedInTransaction(bucket.getFileId());
     for (final Index entry : metadata)
       addToIndex(entry, rid, record);
   }
 
   public void addToIndex(final Index entry, final RID rid, final Document record) {
+    if (!isMaintainedInTransaction(entry))
+      return;
     forEachIndexKey(entry, record, keyValues -> entry.put(keyValues, new RID[] { rid }));
+  }
+
+  /**
+   * Takes out of ONE index the entries {@link #addToIndex} puts for {@code record}: the keys it derives are the same, so what
+   * a build added for a record is exactly what this removes (issue #10490).
+   */
+  public void removeFromIndex(final Index entry, final RID rid, final Document record) {
+    if (!isMaintainedInTransaction(entry))
+      return;
+    forEachIndexKey(entry, record, keyValues -> entry.remove(keyValues, rid));
   }
 
   /**
@@ -111,30 +163,24 @@ public class DocumentIndexer {
     // Detect a collection modifier ("by item" for LIST, "by key"/"by value" for MAP) on each property.
     final String[] propertyNamesArray = new String[keyNames.size()];
     final KeyExpansion[] expansions = detectExpansions(keyNames, propertyNamesArray);
-    final KeyExpansion expansion = classify(expansions);
-    final int expansionIndex = lastExpansionIndex(expansions);
-    if (countListExpansions(expansions) > 1) {
-      if (isFullText(entry))
-        // Full-text combined index over several BY ITEM properties (issue #5181): a full-text index is an inverted per-field
-        // index, not a compound key, so each BY ITEM property is indexed as the UNION of its own list items (the lists may be
-        // different and of different lengths). No element-wise zip and no shared-root requirement.
-        forEachFullTextByItemKey(record, propertyNamesArray, expansions, keyConsumer);
-      else
-        // Multiple BY ITEM properties sharing the same root list - one compound entry per list element (issue #5181)
-        forEachMultiListItemKey(record, propertyNamesArray, expansions, keyConsumer);
-    } else if (expansion == KeyExpansion.NONE) {
+    final boolean expanded = hasExpansion(expansions);
+    if (isFullText(entry) && expanded)
+      // Full-text index over BY ITEM / BY KEY / BY VALUE properties (issues #5181, #10209): a full-text index is an inverted
+      // per-field index, not a compound key, so each expanded property is indexed as the UNION of its own elements (the lists
+      // may be different and of different lengths), ONE key per document. No element-wise zip and no shared-root requirement.
+      // UPGRADE: a single-property BM25 index built before #10209 put every item on its own, so the postings of a record not
+      // written since carry per-item term frequencies and lengths. They are found and removed exactly as before, and the corpus
+      // counters repair themselves, but only a full REBUILD INDEX (not statsOnly) rewrites those per-posting stats.
+      keyConsumer.accept(buildFullTextExpandedKey(record, propertyNamesArray, expansions));
+    else if (!expanded) {
       // Standard indexing - single entry per document
       final Object[] keyValues = new Object[keyNames.size()];
       for (int i = 0; i < keyValues.length; ++i)
-        keyValues[i] = getPropertyValue(record, propertyNamesArray[i]);
+        keyValues[i] = indexKeyValue(record, propertyNamesArray[i]);
       keyConsumer.accept(keyValues);
-    } else if (expansion == KeyExpansion.LIST_ITEM) {
-      // List indexing - one entry per list element
-      forEachListItemKey(record, propertyNamesArray, expansionIndex, keyConsumer);
-    } else {
-      // Map indexing - one entry per key or per value
-      forEachMapEntryKey(record, propertyNamesArray, expansionIndex, expansion, keyConsumer);
-    }
+    } else
+      // BY ITEM / BY KEY / BY VALUE: one entry per element, the cross product when more than one collection is expanded
+      forEachExpandedKey(record, propertyNamesArray, expansions, keyConsumer);
   }
 
   /**
@@ -152,46 +198,79 @@ public class DocumentIndexer {
     return expansions;
   }
 
-  /**
-   * Returns the single non-NONE expansion (last one wins, preserving the historical single-modifier behavior) or
-   * {@link KeyExpansion#NONE} when there is none. Only meaningful when there is at most one list expansion; the multi-list case
-   * is routed before this is consulted.
-   */
-  private static KeyExpansion classify(final KeyExpansion[] expansions) {
-    KeyExpansion result = KeyExpansion.NONE;
+  private static boolean hasExpansion(final KeyExpansion[] expansions) {
     for (final KeyExpansion e : expansions)
       if (e != KeyExpansion.NONE)
-        result = e;
-    return result;
+        return true;
+    return false;
+  }
+
+  private static boolean isMapExpansion(final KeyExpansion expansion) {
+    return expansion == KeyExpansion.MAP_KEY || expansion == KeyExpansion.MAP_VALUE;
   }
 
   /**
-   * Returns the index of the expansion selected by {@link #classify} (the last non-NONE modifier), or {@code -1} when there is
-   * none, so the single-modifier fast paths address the same property that {@code classify} describes.
+   * Expands a document into the key tuples of an index with at least one {@code BY ITEM} / {@code BY KEY} / {@code BY VALUE}
+   * property. The {@code BY ITEM} properties all descend from one list and are zipped element by element (issue #5181), every
+   * {@code BY KEY} / {@code BY VALUE} property contributes the distinct keys or values of its own map, and the entries are the
+   * cross product of those dimensions, every other property contributing its scalar value (issue #12444). A cross product, not a
+   * zip, because what the planner answers with such an index is a conjunction of independent membership tests
+   * ({@code m1 CONTAINSKEY 'a' AND m2 CONTAINSVALUE 'b'}, even on one map): the record must be found under every combination.
+   * A collection with no element (null, empty, or only null elements) leaves the record without entries, as a single
+   * expanded property always did.
+   * <p>
+   * One path for every shape, so the insert, the update diff and the delete cannot disagree on the keys: they all come from
+   * here. Before #12444 only the LAST modified property was expanded and the others were stored as whole collections.
    */
-  private static int lastExpansionIndex(final KeyExpansion[] expansions) {
-    int result = -1;
-    for (int i = 0; i < expansions.length; ++i)
-      if (expansions[i] != KeyExpansion.NONE)
-        result = i;
-    return result;
-  }
-
-  private static int countListExpansions(final KeyExpansion[] expansions) {
-    int count = 0;
+  private void forEachExpandedKey(final Document record, final String[] propertyNames, final KeyExpansion[] expansions,
+      final Consumer<Object[]> keyConsumer) {
+    int mapCount = 0;
+    boolean hasList = false;
     for (final KeyExpansion e : expansions)
       if (e == KeyExpansion.LIST_ITEM)
-        ++count;
-    return count;
+        hasList = true;
+      else if (isMapExpansion(e))
+        ++mapCount;
+
+    final int[] mapPositions = new int[mapCount];
+    final Object[][] mapElements = new Object[mapCount][];
+    for (int i = 0, m = 0; i < expansions.length; ++i)
+      if (isMapExpansion(expansions[i])) {
+        final Collection<Object> elements = mapElements(record, propertyNames[i], expansions[i]);
+        if (elements.isEmpty())
+          // nothing to pair the other dimensions with
+          return;
+        mapPositions[m] = i;
+        mapElements[m++] = elements.toArray();
+      }
+
+    if (hasList)
+      for (final Object[] tuple : buildListItemTuples(record, propertyNames, expansions))
+        crossMapElements(tuple, mapPositions, mapElements, 0, keyConsumer);
+    else {
+      final Object[] tuple = new Object[propertyNames.length];
+      for (int i = 0; i < propertyNames.length; ++i)
+        if (expansions[i] == KeyExpansion.NONE)
+          tuple[i] = indexKeyValue(record, propertyNames[i]);
+      crossMapElements(tuple, mapPositions, mapElements, 0, keyConsumer);
+    }
   }
 
-  private void forEachMapEntryKey(final Document record, final String[] propertyNames, final int mapPropertyIndex,
-      final KeyExpansion expansion, final Consumer<Object[]> keyConsumer) {
-    for (final Object element : mapElements(record, propertyNames[mapPropertyIndex], expansion)) {
-      final Object[] keyValues = new Object[propertyNames.length];
-      for (int i = 0; i < keyValues.length; ++i)
-        keyValues[i] = i == mapPropertyIndex ? element : getPropertyValue(record, propertyNames[i]);
-      keyConsumer.accept(keyValues);
+  /**
+   * Hands {@code keyConsumer} one tuple per combination of the map elements from {@code depth} on, filling the map positions of
+   * {@code tuple}. The tuple is handed as it is when there is no map to cross (it is a fresh one), and copied otherwise, since the
+   * consumer may keep it (a transaction stages the key array).
+   */
+  private static void crossMapElements(final Object[] tuple, final int[] mapPositions, final Object[][] mapElements, final int depth,
+      final Consumer<Object[]> keyConsumer) {
+    if (depth == mapPositions.length) {
+      keyConsumer.accept(depth == 0 ? tuple : tuple.clone());
+      return;
+    }
+    final int position = mapPositions[depth];
+    for (final Object element : mapElements[depth]) {
+      tuple[position] = element;
+      crossMapElements(tuple, mapPositions, mapElements, depth + 1, keyConsumer);
     }
   }
 
@@ -208,98 +287,37 @@ public class DocumentIndexer {
       throw new IndexException("Property '" + propertyName + "' is indexed with BY "
           + (expansion == KeyExpansion.MAP_KEY ? "KEY" : "VALUE") + " but is not a MAP type");
 
-    final Collection<?> source = expansion == KeyExpansion.MAP_KEY ? map.keySet() : map.values();
-    final LinkedHashSet<Object> elements = new LinkedHashSet<>(source.size());
-    for (final Object element : source)
+    final LinkedHashSet<Object> elements = new LinkedHashSet<>(map.size());
+    for (final Map.Entry<?, ?> entry : map.entrySet()) {
+      // THE SERIALIZER DROPS AN ENTRY WHOSE KEY IT CANNOT STORE AND STORES NULL FOR A VALUE IT CANNOT STORE: THE INDEX MUST NOT
+      // KEEP WHAT THE RECORD DOES NOT (ISSUE #14855)
+      final Object key = entry.getKey();
+      if (!BinaryTypes.isStorable(key))
+        continue;
+      final Object element = storable(expansion == KeyExpansion.MAP_KEY ? key : entry.getValue());
       if (element != null)
         elements.add(element);
+    }
     return elements;
   }
 
-  private void forEachListItemKey(final Document record, final String[] propertyNames, final int listPropertyIndex,
-      final Consumer<Object[]> keyConsumer) {
-    final String propertyName = propertyNames[listPropertyIndex];
-
-    // Check if this is a nested property path (e.g., "tags.id")
-    final String[] pathParts = propertyName.split("\\.");
-    final String listPropertyName = pathParts[0];
-
-    // Get the list property value (just the root property, e.g., "tags")
-    final Object listValue = record.get(listPropertyName);
-
-    if (listValue == null) {
-      // Null list - no index entries
-      return;
-    }
-
-    if (!(listValue instanceof List<?> list)) {
-      throw new IndexException("Property '" + listPropertyName +
-          "' is indexed with BY ITEM but is not a LIST type");
-    }
-
-    if (list.isEmpty()) {
-      // Empty list - no index entries
-      return;
-    }
-
-    // Create one index entry for EACH list element
-    for (final Object listItem : list) {
-      final Object[] keyValues = new Object[propertyNames.length];
-
-      for (int i = 0; i < keyValues.length; ++i) {
-        if (i == listPropertyIndex) {
-          // For nested paths (e.g., "tags.id"), extract the nested property from the list item
-          if (pathParts.length > 1) {
-            // Build the nested path without the first part (e.g., "id" from "tags.id")
-            final StringBuilder nestedPath = new StringBuilder();
-            for (int j = 1; j < pathParts.length; j++) {
-              if (j > 1)
-                nestedPath.append(".");
-              nestedPath.append(pathParts[j]);
-            }
-
-            // Extract the nested property value from the list item
-            Object nestedValue = listItem;
-            for (int j = 1; j < pathParts.length; j++) {
-              if (nestedValue == null) {
-                break;
-              }
-              if (nestedValue instanceof Document doc) {
-                nestedValue = doc.get(pathParts[j]);
-              } else if (nestedValue instanceof Map map) {
-                nestedValue = map.get(pathParts[j]);
-              } else {
-                nestedValue = null;
-                break;
-              }
-            }
-            keyValues[i] = nestedValue;
-          } else {
-            // Simple property - use the list item directly
-            keyValues[i] = listItem;
-          }
-        } else {
-          // Use normal property value for other properties
-          keyValues[i] = getPropertyValue(record, propertyNames[i]);
-        }
-      }
-
-      // Only index if we have a valid key value
-      if (keyValues[listPropertyIndex] != null)
-        keyConsumer.accept(keyValues);
-    }
+  /**
+   * Returns the value as the record serializer stores it, at any depth: {@code null} for a value of a class it cannot store (it
+   * writes a null, or drops the entry), and a list or a map holding such a value somewhere inside it as the serializer writes it,
+   * so the key an index holds is the one a reload of the record yields (issues #14855, #15391).
+   */
+  private static Object storable(final Object value) {
+    return BinaryTypes.asStored(value);
   }
 
   /**
-   * Indexes a document for an index with MULTIPLE {@code BY ITEM} properties (issue #5181), e.g.
-   * {@code (obj.hd BY ITEM, obj.tl BY ITEM)}. All list properties must share the same root list; the list is walked once and one
-   * compound key is produced per element, zipping the nested value of every list property from the SAME element (element-wise, not
-   * cross-product). Non-list properties are resolved as scalars from the record.
+   * The value a whole property (or a nested path) contributes to an index key: {@link #getPropertyValue} with a list, an array or a
+   * map taken as the serializer stores it (issue #15391), so two lists a reload answers as one are one key, in the transaction as in
+   * the index. A scalar is returned as it is: the record's property declaration already converted it, and it costs no check.
    */
-  private void forEachMultiListItemKey(final Document record, final String[] propertyNames,
-      final KeyExpansion[] expansions, final Consumer<Object[]> keyConsumer) {
-    for (final Object[] keyValues : buildMultiListItemTuples(record, propertyNames, expansions))
-      keyConsumer.accept(keyValues);
+  private static Object indexKeyValue(final Document record, final String propertyName) {
+    final Object value = getPropertyValue(record, propertyName);
+    return value instanceof Collection<?> || value instanceof Map<?, ?> || value instanceof Object[] ? BinaryTypes.asStored(value) : value;
   }
 
   private static boolean isFullText(final Index entry) {
@@ -307,49 +325,46 @@ public class DocumentIndexer {
   }
 
   /**
-   * Indexes a document for a FULL_TEXT index with several {@code BY ITEM} properties (issue #5181), e.g.
-   * {@code (title, keywords BY ITEM, `synonyms.name` BY ITEM, `creators.name` BY ITEM)}. A full-text index is an inverted per-field
-   * index (each property position is tokenized independently), so this produces ONE key per document where every {@code BY ITEM}
-   * position carries the union of that property's own list items and every plain position carries its scalar value. Unlike the
-   * compound path, the {@code BY ITEM} properties may reference different lists of different lengths.
-   */
-  private void forEachFullTextByItemKey(final Document record, final String[] propertyNames,
-      final KeyExpansion[] expansions, final Consumer<Object[]> keyConsumer) {
-    final Object[] keyValues = buildFullTextByItemKey(record, propertyNames, expansions);
-    if (!isAllEmpty(keyValues))
-      keyConsumer.accept(keyValues);
-  }
-
-  /**
-   * Updates a FULL_TEXT combined {@code BY ITEM} index (issue #5181): rebuilds the per-field key from the original and modified
-   * record and, when they differ, removes the old tokens and adds the new ones in one shot (the full-text index tokenizes each
-   * field position, so a single remove/put covers every item of every list).
+   * Updates a FULL_TEXT index over {@code BY ITEM} / {@code BY KEY} / {@code BY VALUE} properties (issues #5181, #10209): rebuilds
+   * the per-field key from the original and modified record and, when they differ, removes the old tokens and adds the new ones
+   * in one shot (the full-text index tokenizes each field position, so a single remove/put covers every element of every
+   * collection).
+   * <p>
+   * The record's key is never diffed element by element: what the index stores is the ANALYZED tokens, and several elements can
+   * analyze to the same token ({@code beta} and {@code BETA}). Removing the element {@code BETA} alone would remove the posting
+   * {@code beta} the surviving element {@code beta} still needs, and the record would vanish from the index (issue #10209).
+   * <p>
+   * An empty key (null or empty collections) is still removed and put: no posting comes of it, but a BM25 index counts the
+   * document in its corpus counters on put, exactly as it counts a document whose scalar value is null, so the record count the
+   * drift check compares against and the count the writers keep stay the same population.
    *
    * @return {@code true} if the index was changed.
    */
-  private boolean updateFullTextByItemInIndex(final Index index, final RID rid, final Document originalRecord,
+  private boolean updateFullTextExpandedInIndex(final Index index, final RID rid, final Document originalRecord,
       final Document modifiedRecord, final String[] propertyNames, final KeyExpansion[] expansions) {
-    final Object[] oldKey = buildFullTextByItemKey(originalRecord, propertyNames, expansions);
-    final Object[] newKey = buildFullTextByItemKey(modifiedRecord, propertyNames, expansions);
+    final Object[] oldKey = buildFullTextExpandedKey(originalRecord, propertyNames, expansions);
+    final Object[] newKey = buildFullTextExpandedKey(modifiedRecord, propertyNames, expansions);
     if (sameKeyTuple(oldKey, newKey))
       return false;
-    if (!isAllEmpty(oldKey))
-      index.remove(oldKey, rid);
-    if (!isAllEmpty(newKey))
-      index.put(newKey, new RID[] { rid });
+    index.remove(oldKey, rid);
+    index.put(newKey, new RID[] { rid });
     return true;
   }
 
   /**
    * Builds the single full-text key for a document: each {@code BY ITEM} position holds the list (union) of the values extracted
-   * from that property's own root list, every other position holds its scalar value.
+   * from that property's own root list, each {@code BY KEY} / {@code BY VALUE} position the distinct keys or values of its map,
+   * every other position its scalar value.
    */
-  private Object[] buildFullTextByItemKey(final Document record, final String[] propertyNames, final KeyExpansion[] expansions) {
+  private Object[] buildFullTextExpandedKey(final Document record, final String[] propertyNames, final KeyExpansion[] expansions) {
     final Object[] keyValues = new Object[propertyNames.length];
     for (int i = 0; i < propertyNames.length; ++i)
-      keyValues[i] = expansions[i] == KeyExpansion.LIST_ITEM
-          ? collectListItemValues(record, propertyNames[i])
-          : getPropertyValue(record, propertyNames[i]);
+      keyValues[i] = switch (expansions[i]) {
+        case LIST_ITEM -> collectListItemValues(record, propertyNames[i]);
+        // mapElements() answers a collection of its own, never the map's live view: no copy needed
+        case MAP_KEY, MAP_VALUE -> mapElements(record, propertyNames[i], expansions[i]);
+        case NONE -> indexKeyValue(record, propertyNames[i]);
+      };
     return keyValues;
   }
 
@@ -376,25 +391,13 @@ public class DocumentIndexer {
     return values;
   }
 
-  /** @return {@code true} when every key position is null or an empty collection (nothing to index). */
-  private static boolean isAllEmpty(final Object[] keyValues) {
-    for (final Object value : keyValues) {
-      if (value instanceof Collection<?> collection) {
-        if (!collection.isEmpty())
-          return false;
-      } else if (value != null)
-        return false;
-    }
-    return true;
-  }
-
   /**
-   * Builds one compound key tuple per element of the shared root list for a multi-{@code BY ITEM} index. Each list property
-   * contributes the nested value extracted from the current element; non-list properties contribute their scalar record value. An
-   * element is skipped only when every list-derived value is null (mirrors the single-property behavior of not indexing a null
-   * list value).
+   * Builds one key tuple per element of the shared root list of the {@code BY ITEM} properties (one or more, issue #5181). Each
+   * list property contributes the nested value extracted from the current element, each plain property its scalar record value;
+   * the map positions are left for {@link #crossMapElements} to fill. An element is skipped only when every list-derived value is
+   * null (a single list property does not index a null element).
    */
-  private List<Object[]> buildMultiListItemTuples(final Document record, final String[] propertyNames,
+  private List<Object[]> buildListItemTuples(final Document record, final String[] propertyNames,
       final KeyExpansion[] expansions) {
     final String root = requireSharedListRoot(propertyNames, expansions);
 
@@ -422,9 +425,8 @@ public class DocumentIndexer {
           keyValues[i] = value;
           if (value != null)
             allListNull = false;
-        } else {
-          keyValues[i] = getPropertyValue(record, propertyNames[i]);
-        }
+        } else if (expansions[i] == KeyExpansion.NONE)
+          keyValues[i] = indexKeyValue(record, propertyNames[i]);
       }
       if (!allListNull)
         tuples.add(keyValues);
@@ -468,70 +470,150 @@ public class DocumentIndexer {
       else
         return null;
     }
-    return value;
+    return storable(value);
   }
 
   /**
-   * Updates a multi-{@code BY ITEM} index (issue #5181) by diffing the compound tuples produced from the shared list before and
-   * after the change: tuples no longer present are removed, new tuples are added, and unchanged tuples are left untouched.
-   *
-   * @return {@code true} if at least one index entry was removed or added.
-   */
-  private boolean updateMultiListItemsInIndex(final Index index, final RID rid, final Document originalRecord,
-      final Document modifiedRecord, final String[] propertyNames, final KeyExpansion[] expansions) {
-    final List<Object[]> oldTuples = buildMultiListItemTuples(originalRecord, propertyNames, expansions);
-    final List<Object[]> newTuples = buildMultiListItemTuples(modifiedRecord, propertyNames, expansions);
-    return applyTupleDelta(index, rid, oldTuples, newTuples);
-  }
-
-  /**
-   * Updates an index with a single collection modifier ({@code BY ITEM}, {@code BY KEY} or {@code BY VALUE}) by diffing the
-   * complete key tuples the write path would produce for the original and the modified record. Diffing whole tuples rather than
-   * the collection's element membership is what keeps the non-expanded sibling properties of the same composite key honest: a
-   * change to a scalar sibling alone changes every tuple, so every stale entry is removed and re-added under the new key
-   * (issue #6934). The tuples are produced by the same builders used at insert time, so update and insert cannot disagree on
-   * the key shape.
+   * Updates an index with collection modifiers ({@code BY ITEM}, {@code BY KEY}, {@code BY VALUE}) by diffing the complete key
+   * tuples the write path produces for the original and the modified record. Diffing whole tuples rather than the collection's
+   * element membership is what keeps the non-expanded sibling properties of the same composite key honest: a change to a scalar
+   * sibling alone changes every tuple, so every stale entry is removed and re-added under the new key (issue #6934). The tuples
+   * come from {@link #forEachExpandedKey}, the builder of the insert, so update and insert cannot disagree on the key shape.
    *
    * @return {@code true} if at least one index entry was removed or added.
    */
   private boolean updateExpandedKeysInIndex(final Index index, final RID rid, final Document originalRecord,
-      final Document modifiedRecord, final String[] propertyNames, final int expansionIndex, final KeyExpansion expansion) {
-    final List<Object[]> oldTuples = collectExpandedKeys(originalRecord, propertyNames, expansionIndex, expansion);
-    final List<Object[]> newTuples = collectExpandedKeys(modifiedRecord, propertyNames, expansionIndex, expansion);
+      final Document modifiedRecord, final String[] propertyNames, final KeyExpansion[] expansions) {
+    final List<Object[]> oldTuples = new ArrayList<>();
+    forEachExpandedKey(originalRecord, propertyNames, expansions, oldTuples::add);
+    final List<Object[]> newTuples = new ArrayList<>();
+    forEachExpandedKey(modifiedRecord, propertyNames, expansions, newTuples::add);
     return applyTupleDelta(index, rid, oldTuples, newTuples);
-  }
-
-  private List<Object[]> collectExpandedKeys(final Document record, final String[] propertyNames, final int expansionIndex,
-      final KeyExpansion expansion) {
-    final List<Object[]> tuples = new ArrayList<>();
-    if (expansion == KeyExpansion.LIST_ITEM)
-      forEachListItemKey(record, propertyNames, expansionIndex, tuples::add);
-    else
-      forEachMapEntryKey(record, propertyNames, expansionIndex, expansion, tuples::add);
-    return tuples;
   }
 
   /**
    * Removes the tuples no longer produced by the record and adds the ones that are new, leaving unchanged tuples untouched.
+   * <p>
+   * The diff compares the tuples as the index stores them, not as the record holds them: on a property whose items keep their
+   * own types, {@code 1.0}, {@code 1}, {@code 1L} and {@code '1'} are one key of the index, and {@code ['A', 'a']} are one key of a
+   * {@code COLLATE ci} index. Compared as the record holds them, an update from {@code [1.0, 1]} to {@code [2, 1]} removed the
+   * "gone" {@code 1.0}, which is the entry the surviving {@code 1} shares, and did not add the "new" {@code 1}: the record left
+   * the index under that key, and a UNIQUE index accepted a second record with it. The index is still given the tuples as the
+   * record holds them, since its removal also looks for the spellings older builds wrote.
    *
    * @return {@code true} if at least one index entry was removed or added.
    */
   private static boolean applyTupleDelta(final Index index, final RID rid, final List<Object[]> oldTuples,
       final List<Object[]> newTuples) {
+    // the common update leaves the collection as it was: nothing to convert
+    if (sameTuplesInOrder(oldTuples, newTuples))
+      return false;
+
+    final List<Object[]> oldKeys = storedKeys(index, oldTuples);
+    final List<Object[]> newKeys = storedKeys(index, newTuples);
+
+    // a linear probe is cheapest for the usual handful of entries; a cross product of collections (issue #12444) or a long list
+    // would make it quadratic, so past that the membership test is hashed with the same equality
+    final boolean hashed = (long) oldKeys.size() * newKeys.size() > LINEAR_TUPLE_PROBE_LIMIT;
+    final Set<TupleKey> oldSet = hashed ? tupleKeys(oldKeys) : null;
+    final Set<TupleKey> newSet = hashed ? tupleKeys(newKeys) : null;
+
+    // an index written before 26.9.1 may still key a surviving item by its old text ("1.0"), which a seek of the item in another
+    // class (1) does not look under: an item whose spelling changed moves its entry to the canonical key, as the raw diff did
+    final boolean migrateLegacy = mayHoldLegacyKeys(index);
+    final Set<TupleKey> newRawSet = migrateLegacy && hashed ? tupleKeys(newTuples) : null;
+    Set<TupleKey> migrated = null;
+
     boolean changed = false;
-    for (final Object[] oldTuple : oldTuples) {
-      if (!containsTuple(newTuples, oldTuple)) {
-        index.remove(oldTuple, rid);
+    for (int i = 0; i < oldKeys.size(); ++i) {
+      final Object[] oldKey = oldKeys.get(i);
+      if (hashed ? !newSet.contains(new TupleKey(oldKey)) : !containsTuple(newKeys, oldKey)) {
+        index.remove(oldTuples.get(i), rid);
+        changed = true;
+      } else if (migrateLegacy && (hashed ?
+          !newRawSet.contains(new TupleKey(oldTuples.get(i))) :
+          !containsTuple(newTuples, oldTuples.get(i)))) {
+        // removed with its old text, and put back below under the canonical key
+        index.remove(oldTuples.get(i), rid);
+        if (migrated == null)
+          migrated = new HashSet<>();
+        migrated.add(new TupleKey(oldKey));
         changed = true;
       }
     }
-    for (final Object[] newTuple : newTuples) {
-      if (!containsTuple(oldTuples, newTuple)) {
-        index.put(newTuple, new RID[] { rid });
+    for (int i = 0; i < newKeys.size(); ++i) {
+      final Object[] newKey = newKeys.get(i);
+      if ((hashed ? !oldSet.contains(new TupleKey(newKey)) : !containsTuple(oldKeys, newKey)) || (migrated != null
+          && migrated.remove(new TupleKey(newKey)))) {
+        index.put(newTuples.get(i), new RID[] { rid });
         changed = true;
       }
     }
     return changed;
+  }
+
+  /**
+   * Whether the index may hold entries an older build wrote under the old text of a number or a list
+   * ({@link LSMTreeIndex#mayHoldLegacyKeys()}): an index this build created or rebuilt holds canonical keys only.
+   */
+  private static boolean mayHoldLegacyKeys(final Index index) {
+    if (index instanceof LSMTreeIndex lsm)
+      return lsm.mayHoldLegacyKeys();
+    if (index instanceof TypeIndex typeIndex)
+      for (final IndexInternal bucketIndex : typeIndex.getIndexesOnBuckets())
+        if (bucketIndex instanceof LSMTreeIndex lsm && lsm.mayHoldLegacyKeys())
+          return true;
+    return false;
+  }
+
+  private static boolean sameTuplesInOrder(final List<Object[]> a, final List<Object[]> b) {
+    if (a.size() != b.size())
+      return false;
+    for (int i = 0; i < a.size(); ++i)
+      if (!sameKeyTuple(a.get(i), b.get(i)))
+        return false;
+    return true;
+  }
+
+  /**
+   * The tuples as the index stores them: converted to its key types and folded where it folds ({@link IndexInternal#convertLookupKeys}),
+   * with a DECIMAL in one scale ({@link BinaryComparator#canonicalizeForByteEquality(Object[])}), so two tuples the index reads as one
+   * key compare equal. A tuple the index cannot convert is kept as it is: its put is refused as before.
+   */
+  private static List<Object[]> storedKeys(final Index index, final List<Object[]> tuples) {
+    if (!(index instanceof IndexInternal internal))
+      return tuples;
+    final List<Object[]> keys = new ArrayList<>(tuples.size());
+    for (final Object[] tuple : tuples) {
+      Object[] key;
+      try {
+        key = BinaryComparator.canonicalizeForByteEquality(internal.convertLookupKeys(tuple));
+      } catch (final IllegalArgumentException e) {
+        key = tuple;
+      }
+      keys.add(key);
+    }
+    return keys;
+  }
+
+  /** A key tuple as a hash-set member, with the {@link IndexKeyEquality} equality every diff of this class uses. */
+  private record TupleKey(Object[] values) {
+    @Override
+    public boolean equals(final Object o) {
+      return o instanceof TupleKey other && sameKeyTuple(values, other.values);
+    }
+
+    @Override
+    public int hashCode() {
+      return IndexKeyEquality.hashTuple(values);
+    }
+  }
+
+  private static Set<TupleKey> tupleKeys(final List<Object[]> tuples) {
+    final Set<TupleKey> keys = new HashSet<>(tuples.size() * 4 / 3 + 1);
+    for (final Object[] tuple : tuples)
+      keys.add(new TupleKey(tuple));
+    return keys;
   }
 
   private static boolean containsTuple(final List<Object[]> tuples, final Object[] tuple) {
@@ -564,7 +646,92 @@ public class DocumentIndexer {
   }
 
   /**
-   * Defensive copy for a snapshot value: scalar values are immutable and stored as-is; containers are
+   * The state of {@code record} its index entries were written from, when it is not the one the record answers: the last state the
+   * transaction indexed for a record it updated, the stored image for one modified and not saved yet or one an after-read listener
+   * rewrote (#12579). Null when the record answers what the indexes hold, or when nothing tells.
+   */
+  public Document getIndexedStateIfDifferent(final Document record) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    final Document snapshot = tx != null && record.getIdentity() != null ? tx.getLastIndexedSnapshot(record.getIdentity()) : null;
+    if (snapshot != null)
+      return snapshot;
+    if (!(record instanceof final BaseRecord base) || base.getStoredBuffer() == null)
+      return null;
+    return record instanceof MutableDocument || base.isContentRewrittenByListener() ? database.getOriginalDocument(record) : null;
+  }
+
+  /**
+   * Records, as the state a later update of the record inside this transaction diffs against, what the indexes hold for
+   * {@code pending} once {@code built} has been built over its pending state (issue #10490).
+   * <p>
+   * An update diffs against {@link TransactionContext#getLastIndexedSnapshot} when there is one and against the committed
+   * buffer otherwise, and neither knows that an index created after the record was written has been brought up to its
+   * pending state: the next update would remove and add from the committed (or the creation) values, and the entry queued for
+   * the intermediate value would stay in the index for good. The snapshot built here takes the values of the properties
+   * {@code built} indexes from {@code pending}, and those of every other index from the diff source it had, an earlier snapshot
+   * or the buffer, since the reconciliation did not touch them. Nothing is recorded for a record the transaction did not
+   * write: its buffer is its pending state.
+   */
+  public void snapshotAfterBuild(final TransactionContext tx, final Document pending, final IndexInternal built) {
+    final RID rid = pending.getIdentity();
+    if (rid == null || tx.getWrittenRecord(rid) == null || !isMaintainedInTransaction(built))
+      return;
+
+    final List<IndexInternal> indexes = getInvolvedIndexes(pending);
+    if (indexes == null || indexes.isEmpty())
+      return;
+
+    Document baseline = tx.getLastIndexedSnapshot(rid);
+    if (baseline == null)
+      try {
+        baseline = database.getOriginalDocument(pending);
+      } catch (final IllegalStateException e) {
+        // No buffer to read: the other indexes are given the pending values, the best state left to describe them. Benign: with
+        // no earlier snapshot, no index was changed by the writes that came before, so the pending values of their properties
+        // are the ones they already hold
+        LogManager.instance().log(this, Level.FINE, "No original buffer for record %s: the indexes other than '%s' are described by "
+            + "its pending values in the snapshot of the next update", rid, built.getName());
+        baseline = pending;
+      }
+
+    final Map<String, Object> values = new LinkedHashMap<>();
+    for (final IndexInternal index : indexes) {
+      final Document source = index == built ? pending : baseline;
+      final List<String> keyNames = index.getPropertyNames();
+      final String[] propertyNames = new String[keyNames.size()];
+      final KeyExpansion[] expansions = detectExpansions(keyNames, propertyNames);
+
+      for (int i = 0; i < propertyNames.length; ++i) {
+        // the same keys updateDocument() stores: the root of a list read per item, the map as a whole, the value otherwise
+        final String key;
+        final Object value;
+        if (expansions[i] == KeyExpansion.LIST_ITEM) {
+          final int dot = propertyNames[i].indexOf('.');
+          key = dot > 0 ? propertyNames[i].substring(0, dot) : propertyNames[i];
+          value = source.get(key);
+        } else if (expansions[i] == KeyExpansion.MAP_KEY || expansions[i] == KeyExpansion.MAP_VALUE) {
+          key = propertyNames[i];
+          value = source.get(key);
+        } else {
+          key = propertyNames[i];
+          value = getPropertyValue(source, key);
+        }
+        // One value per property name: the built index wins over the others for a property they share. They cannot disagree in
+        // practice, an index that existed was brought to the pending state by the update that changed it (and left a snapshot)
+        if (!values.containsKey(key) || index == built)
+          values.put(key, copyForSnapshot(value));
+      }
+    }
+    // The key the record was placed with is the baseline's, not the pending one: the transaction may have written it before any index
+    // was there to check it
+    final List<String> partitionProperties = partitionPropertiesOf(pending);
+    if (partitionProperties != null)
+      keepPartitionKey(partitionProperties, baseline, values);
+    tx.setLastIndexedSnapshot(rid, new DetachedDocument(pending, values));
+  }
+
+  /**
+   * Defensive copy for a snapshot value: immutable scalar values are stored as-is; a {@link Date} is cloned, and containers are
    * shallow-copied and embedded documents detached, so a later in-place mutation of the live value cannot
    * retroactively change the snapshot and hide an index delta.
    * <p>
@@ -587,6 +754,10 @@ public class DocumentIndexer {
     }
     if (value instanceof EmbeddedDocument embedded)
       return embedded.detach();
+    if (value instanceof Date date)
+      // mutable, and what a DATETIME is read back as under arcadedb.dateTimeImplementation=java.util.Date: the clone keeps the
+      // runtime class (a Timestamp is one), and an in-place change of the record's value cannot move the baseline with it
+      return date.clone();
     if (value instanceof Set<?> set) {
       // A Set is not an expected indexed shape (the serializer produces scalar/List/Map), but copy it anyway
       // rather than store it aliased: an in-place mutation of an aliased snapshot value would hide an index
@@ -600,8 +771,75 @@ public class DocumentIndexer {
       // Same reasoning for arrays: unexpected as an indexed value, but never stored aliased. (Array equals is
       // identity-based, so the diff already treats any deserialized array as changed; the copy doesn't worsen that.)
       return Arrays.copyOf(array, array.length);
-    // Remaining values (String, numbers, dates, RIDs) are immutable: store by reference.
+    // Remaining values (String, numbers, java.time dates, RIDs) are immutable: store by reference.
     return value;
+  }
+
+  /**
+   * @return the partition properties of the type of {@code record} when its bucket selection is partitioned, {@code null} when it
+   *     is not. One volatile read and a type test for a type that is not, which is the case of nearly every update.
+   */
+  private static List<String> partitionPropertiesOf(final Document record) {
+    return record.getType().getBucketSelectionStrategy() instanceof PartitionedBucketSelectionStrategy strategy ?
+        strategy.getProperties() :
+        null;
+  }
+
+  /**
+   * Keeps the partition key in an indexed-state snapshot whether or not an index covers it. The check of the next update of the
+   * record in the transaction reads the key from that snapshot, and a snapshot holds only what the indexes key: a partitioned
+   * type outlives the unique index it was assigned against (nothing re-checks it, and the loader keeps the strategy), so its key
+   * can be in no index at all and would read as {@code null} from the snapshot, a change of a key that never moved.
+   *
+   * @param source the record whose partition key is the one the record was placed with: the one the check just compared against
+   *     the original, or the diff source an index build starts from
+   */
+  private static void keepPartitionKey(final List<String> partitionProperties, final Document source, final Map<String, Object> values) {
+    for (int i = 0; i < partitionProperties.size(); ++i) {
+      final String name = partitionProperties.get(i);
+      if (!values.containsKey(name))
+        values.put(name, copyForSnapshot(getPropertyValue(source, name)));
+    }
+  }
+
+  /**
+   * A record of a type with partitioned bucket selection lives in the bucket its partition key hashes to, so changing the
+   * key would require moving it to another bucket under a new RID: refused. Any other property, indexed or not, may change
+   * (issue #12961: every changed index key used to be refused, because the check compared the wrong lists).
+   */
+  private static void checkPartitionKeyUnchanged(final List<String> partitionProperties, final Document originalRecord,
+      final Document modifiedRecord) {
+    for (int i = 0; i < partitionProperties.size(); ++i) {
+      final String name = partitionProperties.get(i);
+      if (!sameKeyValue(getPropertyValue(modifiedRecord, name), getPropertyValue(originalRecord, name)))
+        throw new ValidationException(
+            "Cannot modify the partition key " + partitionProperties + " of a record of type '" + modifiedRecord.getTypeName()
+                + "': its bucket selection is partitioned on it, so the record cannot move to another bucket. Delete it and insert it again");
+    }
+  }
+
+  /** A copy of {@code document} that answers every value an index keys without reading a bucket, the endpoints of an edge included. */
+  static Document withValuesLoaded(final Document document) {
+    final Map<String, Object> values = new LinkedHashMap<>(document.propertiesAsMap());
+    if (document instanceof Edge edge) {
+      values.put("@out", edge.getOut());
+      values.put("@in", edge.getIn());
+    }
+    return new DetachedDocument(document, values);
+  }
+
+  /** Whether one of {@code indexes} reads its key from one of the root properties {@code names}. */
+  static boolean isAnyIndexed(final List<IndexInternal> indexes, final Set<String> names) {
+    if (names.isEmpty())
+      return false;
+    for (final IndexInternal index : indexes)
+      for (final String key : index.getPropertyNames())
+        for (final String name : names)
+          // THE PROPERTY ITSELF, A NESTED PATH IN IT ("a.b"), OR ONE WITH A MODIFIER ("a by item")
+          if (key.startsWith(name) && (key.length() == name.length() || key.charAt(name.length()) == '.'
+              || key.charAt(name.length()) == ' '))
+            return true;
+    return false;
   }
 
   /**
@@ -617,8 +855,11 @@ public class DocumentIndexer {
    *     the root property read directly by the list delta logic. Container values are shallow-copied (embedded
    *     documents detached) so the snapshot cannot alias state the caller later mutates in place.
    */
-  public Document updateDocument(final Document originalRecord, final Document modifiedRecord, final List<IndexInternal> indexes) {
-    if (indexes == null || indexes.isEmpty())
+  public Document updateDocument(final Document originalRecord, final Document modifiedRecord, final List<IndexInternal> involved) {
+    if (involved == null || involved.isEmpty())
+      return null;
+    final List<IndexInternal> indexes = maintainedInTransaction(involved);
+    if (indexes.isEmpty())
       return null;
 
     if (originalRecord == null)
@@ -630,6 +871,11 @@ public class DocumentIndexer {
     if (rid == null)
       // RECORD IS NOT PERSISTENT
       return null;
+
+    final List<String> partitionProperties = partitionPropertiesOf(modifiedRecord);
+    if (partitionProperties != null)
+      // BEFORE ANY INDEX ENTRY IS QUEUED: A REFUSED KEY LEAVES NOTHING TO UNDO
+      checkPartitionKeyUnchanged(partitionProperties, originalRecord, modifiedRecord);
 
     final int totalIndexes = indexes.size();
     // Retained per index for the snapshot build below, so the values extracted for the diff are reused.
@@ -645,28 +891,23 @@ public class DocumentIndexer {
       // Detect a collection modifier ("by item" for LIST, "by key"/"by value" for MAP) on each property.
       final String[] propertyNamesArray = new String[keyNames.size()];
       final KeyExpansion[] expansions = detectExpansions(keyNames, propertyNamesArray);
-      final KeyExpansion expansion = classify(expansions);
-      final int expansionIndex = lastExpansionIndex(expansions);
+      final boolean expanded = hasExpansion(expansions);
 
       indexPropertyNames[indexPos] = propertyNamesArray;
       indexExpansions[indexPos] = expansions;
 
-      if (countListExpansions(expansions) > 1) {
-        if (isFullText(index))
-          // Full-text combined BY ITEM index (issue #5181): diff the per-field item unions.
-          anyIndexModified |= updateFullTextByItemInIndex(index, rid, originalRecord, modifiedRecord, propertyNamesArray, expansions);
-        else
-          // Multi-BY ITEM index: diff the compound tuples produced from the shared list (issue #5181)
-          anyIndexModified |= updateMultiListItemsInIndex(index, rid, originalRecord, modifiedRecord, propertyNamesArray, expansions);
-      } else if (expansion == KeyExpansion.NONE) {
+      if (isFullText(index) && expanded)
+        // Full-text index over expanded properties (issues #5181, #10209): replace the per-field element unions as a whole
+        anyIndexModified |= updateFullTextExpandedInIndex(index, rid, originalRecord, modifiedRecord, propertyNamesArray, expansions);
+      else if (!expanded) {
         // Standard update logic (existing code)
         final Object[] oldKeyValues = new Object[keyNames.size()];
         final Object[] newKeyValues = new Object[keyNames.size()];
 
         boolean keyValuesAreModified = false;
         for (int i = 0; i < keyNames.size(); ++i) {
-          oldKeyValues[i] = getPropertyValue(originalRecord, propertyNamesArray[i]);
-          newKeyValues[i] = getPropertyValue(modifiedRecord, propertyNamesArray[i]);
+          oldKeyValues[i] = indexKeyValue(originalRecord, propertyNamesArray[i]);
+          newKeyValues[i] = indexKeyValue(modifiedRecord, propertyNamesArray[i]);
 
           if (!keyValuesAreModified && !sameKeyValue(newKeyValues[i], oldKeyValues[i]))
             keyValuesAreModified = true;
@@ -678,23 +919,14 @@ public class DocumentIndexer {
           // SAME VALUES, SKIP INDEX UPDATE
           continue;
 
-        final BucketSelectionStrategy bucketSelectionStrategy = modifiedRecord.getType().getBucketSelectionStrategy();
-        if (bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy strategy) {
-          if (!List.of(strategy.getProperties())
-              .equals(index.getPropertyNames()))
-            throw new IndexException("Cannot modify primary key when the bucket selection is partitioned");
-        }
-
         // REMOVE THE OLD ENTRY KEYS/VALUE AND INSERT THE NEW ONE
         index.remove(oldKeyValues, rid);
         index.put(newKeyValues, new RID[] { rid });
         anyIndexModified = true;
-      } else {
-        // Single BY ITEM / BY KEY / BY VALUE modifier: diff the complete key tuples, so a change to a scalar sibling of the
-        // collection property is reflected too (issue #6934)
-        anyIndexModified |= updateExpandedKeysInIndex(index, rid, originalRecord, modifiedRecord, propertyNamesArray,
-            expansionIndex, expansion);
-      }
+      } else
+        // BY ITEM / BY KEY / BY VALUE modifiers: diff the complete key tuples, so a change to a scalar sibling of the collection
+        // property is reflected too (issue #6934), and so is a change to any of several expanded collections (issue #12444)
+        anyIndexModified |= updateExpandedKeysInIndex(index, rid, originalRecord, modifiedRecord, propertyNamesArray, expansions);
     }
 
     if (!anyIndexModified)
@@ -725,21 +957,156 @@ public class DocumentIndexer {
               newKeyValues != null ? newKeyValues[i] : getPropertyValue(modifiedRecord, propertyNames[i])));
       }
     }
+    if (partitionProperties != null)
+      keepPartitionKey(partitionProperties, modifiedRecord, values);
     return new DetachedDocument(modifiedRecord, values);
   }
 
-  public void deleteDocument(final Document record) {
+  /**
+   * Queues on {@code tx} the index changes that bring the indexes to the values {@code document} holds now, which is what an update
+   * of a record does when it is saved in a transaction. They are diffed against the state an earlier update of the record in the same
+   * transaction left (its indexed snapshot, issue #4935) and against the committed buffer when there is none: the buffer stays
+   * frozen until the commit, because the serialization is deferred, so diffing against it would leak an entry for every intermediate
+   * value. The refreshed snapshot is recorded only when an index changed: otherwise the diff source it had still describes the indexed
+   * state, and an update that touches no indexed property costs no snapshot.
+   *
+   * @param indexes the indexes {@link #getInvolvedIndexes} answered for {@code document}, not empty
+   */
+  public void updateDocumentInTransaction(final TransactionContext tx, final Document document, final List<IndexInternal> indexes) {
+    final RID rid = document.getIdentity();
+    final Document previous = tx.getLastIndexedSnapshot(rid);
+    final Document refreshedSnapshot = updateDocument(previous != null ? previous : database.getOriginalDocument(document), document,
+        indexes);
+    if (refreshedSnapshot != null)
+      tx.setLastIndexedSnapshot(rid, refreshedSnapshot);
+  }
+
+  /**
+   * Puts back, on a record the transaction has queued for its commit, the indexed values an index has just refused (issue #13130).
+   * <p>
+   * A save that an index refuses leaves the indexes as they were (the entries it queued are taken back by the caller), but the values it
+   * assigned are on the instance, and the commit writes that very instance and indexes whatever was assigned to it after its last accepted
+   * save (#11751): it would meet the refused value again, fail with it, and take every valid write of the transaction down. A record that
+   * was not queued before the refused save is taken out of the queue instead, so this is only for the one that was.
+   * <p>
+   * The values restored are the ones the indexes hold, the source {@link #updateDocumentInTransaction} diffs against: the snapshot of the
+   * last indexed state of the record in this transaction, and the committed buffer when there is none. Only the properties an index keys
+   * are touched, and only when they differ from it: the other properties assigned by the refused call stay on the record, as does
+   * anything assigned to a queued record without a save, which the commit writes as it is.
+   *
+   * @param indexes the indexes {@link #getInvolvedIndexes} answered for {@code document}
+   *
+   * @return true when every indexed property of the record is what the indexes hold again, and the commit has nothing to re-index: false
+   *     when a value could not be put back (the state the indexes hold is not kept as a whole property, as for the nested path of an
+   *     embedded document or map, or there is nothing to read it from), and the caller has to refuse the commit instead of storing a value
+   *     no index describes
+   */
+  public boolean restoreIndexedValues(final TransactionContext tx, final MutableDocument document, final List<IndexInternal> indexes) {
+    final List<IndexInternal> maintained = maintainedInTransaction(indexes);
+    if (maintained == null || maintained.isEmpty())
+      return true;
+
+    Document baseline = tx.getLastIndexedSnapshot(document.getIdentity());
+    if (baseline == null)
+      try {
+        baseline = database.getOriginalDocument(document);
+      } catch (final IllegalStateException e) {
+        // No buffer to read: nothing says what the indexes hold
+        return false;
+      }
+
+    for (final IndexInternal index : maintained) {
+      final List<String> keyNames = index.getPropertyNames();
+      final String[] propertyNames = new String[keyNames.size()];
+      final KeyExpansion[] expansions = detectExpansions(keyNames, propertyNames);
+
+      for (int i = 0; i < propertyNames.length; ++i) {
+        // the keys the snapshot of the indexed state is stored under, see updateDocument(): the root of a list read per item, the map as
+        // a whole, the value (a nested path resolved) otherwise
+        final KeyExpansion expansion = expansions[i];
+        final String key;
+        if (expansion == KeyExpansion.LIST_ITEM) {
+          final int dot = propertyNames[i].indexOf('.');
+          key = dot > 0 ? propertyNames[i].substring(0, dot) : propertyNames[i];
+        } else
+          key = propertyNames[i];
+
+        final boolean asProperty = expansion != KeyExpansion.NONE;
+        final Object indexed = asProperty ? baseline.get(key) : indexKeyValue(baseline, key);
+        if (sameKeyValue(asProperty ? document.get(key) : indexKeyValue(document, key), indexed))
+          continue;
+
+        // a nested path (the value is part of a property, which the snapshot does not keep), record metadata, and a value that holds
+        // embedded documents (detached in the snapshot) cannot be given back as a property
+        if (key.isEmpty() || key.charAt(0) == '@' || (!asProperty && key.indexOf('.') >= 0 && !document.has(key)) || holdsDocument(indexed))
+          return false;
+
+        if (indexed == null)
+          document.remove(key);
+        else
+          document.set(key, copyForRestore(indexed));
+      }
+    }
+    return true;
+  }
+
+  private static boolean holdsDocument(final Object value) {
+    if (value instanceof Document)
+      return true;
+    if (value instanceof Collection<?> collection) {
+      for (final Object element : collection)
+        if (element instanceof Document)
+          return true;
+    } else if (value instanceof Map<?, ?> map)
+      for (final Object element : map.values())
+        if (element instanceof Document)
+          return true;
+    return false;
+  }
+
+  /**
+   * The value to assign to the record from what the snapshot holds: the snapshot keeps its arrays and, for the ones of a primitive type
+   * (the {@code float[]} of a vector), by reference, so the record is given its own, or a later change to one would change the other.
+   */
+  private static Object copyForRestore(final Object value) {
+    final Class<?> type = value.getClass();
+    if (type.isArray() && type.getComponentType().isPrimitive()) {
+      final int length = Array.getLength(value);
+      final Object copy = Array.newInstance(type.getComponentType(), length);
+      System.arraycopy(value, 0, copy, 0, length);
+      return copy;
+    }
+    return copyForSnapshot(value);
+  }
+
+  /**
+   * Indexes what was assigned to a record after the last {@code save()} that queued it for the commit (issue #11751). That save brought
+   * the indexes to the values the record held then, and the commit writes the record as it is when it runs, so a later assignment
+   * reaches the record and would never reach the indexes. Queues the difference, which is empty when the assignment put back what the
+   * save had left. Only while the transaction is {@code BEGUN}, the one state an index queues an entry instead of writing it.
+   */
+  public void updateDocumentAssignedAfterSave(final TransactionContext tx, final Document document) {
+    final List<IndexInternal> indexes = getInvolvedIndexes(document);
+    if (indexes != null && !indexes.isEmpty())
+      updateDocumentInTransaction(tx, document, indexes);
+  }
+
+  /** @return whether the removal of an entry, or of a document from the corpus counters of a full-text index, is in the transaction */
+  public boolean deleteDocument(final Document record) {
     if (record.getIdentity() == null)
       // RECORD IS NOT PERSISTENT
-      return;
+      return false;
 
     final int bucketId = record.getIdentity().getBucketId();
 
     final DocumentType type = database.getSchema().getTypeByBucketId(bucketId);
     if (type == null)
-      throw new IllegalStateException("Type not found for bucket " + bucketId);
+      // A BUCKET NO TYPE OWNS ANY MORE: THE INDEXES OF THE TYPE IT LEFT DROPPED THEIR SUB-INDEX OF IT, SO THERE IS NOTHING TO REMOVE
+      // (ISSUE #11335)
+      return false;
 
-    final List<IndexInternal> metadata = type.getPolymorphicBucketIndexByBucketId(bucketId, null);
+    final List<IndexInternal> metadata = type.getPolymorphicBucketIndexMaintainedInTransaction(bucketId);
+    final long changesBefore = indexChanges();
     if (metadata != null && !metadata.isEmpty()) {
       final List<IndexInternal> allIndexes = new ArrayList(metadata);
       for (final IndexInternal index : metadata) {
@@ -748,109 +1115,58 @@ public class DocumentIndexer {
           allIndexes.add(assIndex);
       }
 
-      for (final IndexInternal index : allIndexes) {
-        final List<String> keyNames = index.getPropertyNames();
+      try {
+        for (final IndexInternal index : allIndexes) {
+          final List<String> keyNames = index.getPropertyNames();
 
-        // Detect a collection modifier ("by item" for LIST, "by key"/"by value" for MAP) on each property.
-        final String[] propertyNamesArray = new String[keyNames.size()];
-        final KeyExpansion[] expansions = detectExpansions(keyNames, propertyNamesArray);
-        final KeyExpansion expansion = classify(expansions);
-        final int expansionIndex = lastExpansionIndex(expansions);
+          // Detect a collection modifier ("by item" for LIST, "by key"/"by value" for MAP) on each property.
+          final String[] propertyNamesArray = new String[keyNames.size()];
+          final KeyExpansion[] expansions = detectExpansions(keyNames, propertyNamesArray);
+          final boolean expanded = hasExpansion(expansions);
 
-        if (countListExpansions(expansions) > 1) {
-          if (isFullText(index)) {
-            // Remove the per-field item unions of a full-text combined BY ITEM index (issue #5181)
-            final Object[] keyValues = buildFullTextByItemKey(record, propertyNamesArray, expansions);
-            if (!isAllEmpty(keyValues))
-              index.remove(keyValues, record.getIdentity());
+          if (isFullText(index) && expanded)
+            // Remove the per-field element unions of a full-text index over expanded properties (issues #5181, #10209), the one
+            // key the record was put with
+            index.remove(buildFullTextExpandedKey(record, propertyNamesArray, expansions), record.getIdentity());
+          else if (!expanded) {
+            // Standard deletion
+            final Object[] keyValues = new Object[keyNames.size()];
+            for (int i = 0; i < keyNames.size(); ++i)
+              keyValues[i] = indexKeyValue(record, propertyNamesArray[i]);
+            index.remove(keyValues, record.getIdentity());
           } else
-            // Delete all entries of a multi-BY ITEM compound index (issue #5181)
-            for (final Object[] keyValues : buildMultiListItemTuples(record, propertyNamesArray, expansions))
-              index.remove(keyValues, record.getIdentity());
-        } else if (expansion == KeyExpansion.NONE) {
-          // Standard deletion
-          final Object[] keyValues = new Object[keyNames.size()];
-          for (int i = 0; i < keyNames.size(); ++i) {
-            keyValues[i] = getPropertyValue(record, propertyNamesArray[i]);
-          }
-          index.remove(keyValues, record.getIdentity());
-        } else if (expansion == KeyExpansion.LIST_ITEM) {
-          // Delete all list item entries
-          deleteListItemsFromIndex(index, record, propertyNamesArray, expansionIndex);
-        } else {
-          // Delete all map key/value entries
-          deleteMapEntriesFromIndex(index, record, propertyNamesArray, expansionIndex, expansion);
+            // Delete every entry of an index over BY ITEM / BY KEY / BY VALUE properties: the keys the insert put
+            forEachExpandedKey(record, propertyNamesArray, expansions, keyValues -> index.remove(keyValues, record.getIdentity()));
         }
+      } catch (final RuntimeException | Error e) {
+        // the entries removed before the failure are gone: a part of the delete is in the transaction
+        if (indexChanges() != changesBefore)
+          database.getTransaction().countCompletedRecordWrite();
+        throw e;
       }
 
       // Reset dirty flag AFTER properties have been read for index deletion
       if (record instanceof RecordInternal internal)
         internal.unsetDirty();
     }
+    return indexChanges() != changesBefore;
   }
 
-  private void deleteListItemsFromIndex(final Index index, final Document record,
-      final String[] propertyNames, final int listPropertyIndex) {
-    final String propertyName = propertyNames[listPropertyIndex];
-    final String[] pathParts = propertyName.split("\\.");
-    final String listPropertyName = pathParts[0];
-
-    final Object listValue = record.get(listPropertyName);
-
-    if (listValue == null || !(listValue instanceof List)) {
-      return;
-    }
-
-    final List<?> list = (List<?>) listValue;
-
-    // Remove index entry for EACH list item
-    for (final Object listItem : list) {
-      final Object[] keyValues = new Object[propertyNames.length];
-
-      for (int i = 0; i < keyValues.length; ++i) {
-        if (i == listPropertyIndex) {
-          // For nested paths, extract the nested property value
-          if (pathParts.length > 1) {
-            Object nestedValue = listItem;
-            for (int j = 1; j < pathParts.length; j++) {
-              if (nestedValue == null)
-                break;
-              if (nestedValue instanceof Document doc) {
-                nestedValue = doc.get(pathParts[j]);
-              } else if (nestedValue instanceof Map map) {
-                nestedValue = map.get(pathParts[j]);
-              } else {
-                nestedValue = null;
-                break;
-              }
-            }
-            keyValues[i] = nestedValue;
-          } else {
-            keyValues[i] = listItem;
-          }
-        } else {
-          keyValues[i] = getPropertyValue(record, propertyNames[i]);
-        }
-      }
-
-      // Only remove if we have a valid key value
-      if (keyValues[listPropertyIndex] != null) {
-        index.remove(keyValues, record.getIdentity());
-      }
-    }
+  /**
+   * Only grows. The corpus counters count too: a BM25 index over an empty BY ITEM list has no posting to remove, yet the removal of the
+   * document is counted, and the commit would apply it.
+   */
+  private long indexChanges() {
+    final TransactionContext tx = database.getTransaction();
+    final FullTextCorpusDeltas deltas = FullTextCorpusDeltas.peek(tx);
+    return tx.getIndexChanges().getQueuedOperations() + (deltas != null ? deltas.getRecorded() : 0L);
   }
 
-  private void deleteMapEntriesFromIndex(final Index index, final Document record,
-      final String[] propertyNames, final int mapPropertyIndex, final KeyExpansion expansion) {
-    for (final Object element : mapElements(record, propertyNames[mapPropertyIndex], expansion)) {
-      final Object[] keyValues = new Object[propertyNames.length];
-      for (int i = 0; i < keyValues.length; ++i)
-        keyValues[i] = i == mapPropertyIndex ? element : getPropertyValue(record, propertyNames[i]);
-      index.remove(keyValues, record.getIdentity());
-    }
-  }
-
-  private Object getPropertyValue(final Document record, final String propertyName) {
+  /**
+   * Reads the value an index keys for {@code propertyName}: the exact property name first (names with dots are valid), then the dotted
+   * path, and the special {@code @out}/{@code @in} of an edge. Static so the columnar extractor reads a record exactly as an index does.
+   */
+  public static Object getPropertyValue(final Document record, final String propertyName) {
     if (record instanceof Edge edge) {
       // EDGE: CHECK FOR SPECIAL CASES @OUT AND @IN
       if ("@out".equals(propertyName))
@@ -882,7 +1198,7 @@ public class DocumentIndexer {
    *
    * @return The nested property value, or null if any part of the path is null
    */
-  private Object getNestedPropertyValue(final Document record, final String propertyPath) {
+  private static Object getNestedPropertyValue(final Document record, final String propertyPath) {
     final String[] pathParts = propertyPath.split("\\.", 2); // Split into at most 2 parts
     Object current = record.get(pathParts[0]);
 
@@ -897,7 +1213,7 @@ public class DocumentIndexer {
   /**
    * Helper method to recursively get nested values from objects.
    */
-  private Object getNestedValue(Object current, String path) {
+  private static Object getNestedValue(Object current, String path) {
     if (current == null) {
       return null;
     }

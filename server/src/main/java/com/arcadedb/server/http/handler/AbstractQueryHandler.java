@@ -23,12 +23,21 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.LinkedRecordsNotSupportedException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.facet.FacetResults;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -36,16 +45,29 @@ import com.arcadedb.query.sql.parser.ExplainResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalEdgeType;
 import com.arcadedb.schema.LocalVertexType;
+import com.arcadedb.serializer.JsonEncodingBudget;
 import com.arcadedb.serializer.JsonGraphSerializer;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.serializer.json.NonFiniteNumbers;
+import com.arcadedb.server.UndeclaredLinkedRIDs;
 import com.arcadedb.server.http.HttpServer;
+import com.arcadedb.server.http.RequestRefusedBeforeExecutionException;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.util.Headers;
 
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetTime;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.*;
+import java.util.function.Function;
 import java.util.logging.Level;
 
 import static com.arcadedb.schema.Property.RID_PROPERTY;
@@ -75,6 +97,11 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
   public static final String TRUNCATED_FIELD = "truncated";
 
   /**
+   * Name of the response field (and of the ndjson event) carrying the facets of a {@code SELECT ... FACETS} query.
+   */
+  public static final String FACETS_FIELD = "facets";
+
+  /**
    * What an {@code EXPLAIN} (or {@code PROFILE}) request is told when it asks for the streaming encoding.
    * <p>
    * One constant rather than one message per handler, because the two ndjson-capable query operations have to
@@ -90,6 +117,8 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    * the log: the leading characters are what identifies the query for an operator.
    */
   private static final int MAX_LOGGED_COMMAND_CHARS = 120;
+  /** How far past {@link #MAX_LOGGED_COMMAND_CHARS} the mask looks, for a value that starts before the cap and ends after it. */
+  private static final int LOGGED_COMMAND_MASKING_MARGIN = 256;
 
   /**
    * Outcome of serializing a {@link ResultSet} into an HTTP response: how many rows reached the response and
@@ -120,8 +149,9 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    * <li>the {@code limit} field of the request, when present: the caller stated the size of the page it
    * wants, and that statement wins over everything else (a value {@code <= 0} means unlimited);</li>
    * <li>otherwise the configured default, raised to the LIMIT the query itself carries when the engine
-   * exposes it on the execution plan: honoring it is what keeps the HTTP surface from silently returning
-   * fewer rows than the query asked for (issue #5711).</li>
+   * exposes it ({@link ResultSet#getStatementLimit()}: SQL from its execution plan, openCypher from its statement):
+   * honoring it is what keeps the HTTP surface from silently returning fewer rows than the query asked for (issues
+   * #5711, #12154).</li>
    * </ol>
    * The plan LIMIT can only raise the cap, never lower it. A LIMIT smaller than the default is already
    * enforced by the engine, so capping at it would be redundant - and the plan of a query whose LIMIT is a
@@ -133,9 +163,13 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    *                     does not expose it
    */
   protected int resolveLimit(final Integer requestLimit, final int planLimit) {
+    return resolveLimit(requestLimit, planLimit, getDefaultRowLimit());
+  }
+
+  /** As {@link #resolveLimit(Integer, int)}, with another default than the configured one. */
+  protected static int resolveLimit(final Integer requestLimit, final int planLimit, final int defaultLimit) {
     if (requestLimit != null)
       return requestLimit;
-    final int defaultLimit = getDefaultRowLimit();
     // A non-positive default means the operator removed the cap: nothing to raise.
     return defaultLimit > 0 ? Math.max(planLimit, defaultLimit) : defaultLimit;
   }
@@ -157,10 +191,11 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
   }
 
   /**
-   * LIMIT carried by the execution plan of the given result set, or 0 when unavailable. SQL exposes it for
-   * both single statements and single-statement scripts; languages that do not build an
-   * {@link com.arcadedb.query.sql.executor.ExecutionPlan} (e.g. Cypher on the non-EXPLAIN path) return 0, and
-   * their results are capped by the configured default with {@code truncated} reported when it bites.
+   * LIMIT the statement of the given result set declares ({@link ResultSet#getStatementLimit()}), or 0 when
+   * unavailable. SQL exposes it on its execution plan for both single statements and single-statement scripts, and
+   * openCypher from the LIMIT of its RETURN (the sum of its branches' for a UNION, issue #12154); a language that
+   * exposes none returns 0, and its results are capped by the configured default with {@code truncated} reported when
+   * it bites.
    * <p>
    * A multi-statement script reports 0 today, but a value belonging to one of its statements would be
    * harmless anyway: {@link #resolveLimit} only ever raises the cap with it, so a wrong value can widen the
@@ -170,7 +205,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
     if (qResult == null)
       return 0;
     try {
-      return qResult.getExecutionPlan().map(ExecutionPlan::getLimit).orElse(0);
+      return qResult.getStatementLimit();
     } catch (final Exception e) {
       // A language whose plan computes the limit lazily may fail here: fall back to "no limit exposed".
       LogManager.instance().log(this, Level.FINE, "Cannot read the LIMIT from the execution plan", e);
@@ -190,6 +225,31 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
   }
 
   /**
+   * Adds the {@code facets} member of a {@code SELECT ... FACETS} query, over every match of the WHERE whatever cap cut the rows (the
+   * matches the serializer did not reach are counted now), its values encoded as the rows encode theirs ({@link #facetsJson}). Absent
+   * for any other statement, so their response is unchanged. Must run after the rows are serialized and before the result set is
+   * closed, which is why {@link #serializeResultSetBounded} calls it: every buffered query operation serializes through it.
+   */
+  protected static void reportFacets(final Database database, final JSONObject response, final ResultSet qResult,
+      final boolean includeTypeHints, final ResponseHeap heap) {
+    final FacetResults facets = qResult != null ? qResult.getFacets() : null;
+    if (facets != null) {
+      final JSONObject facetsJson = facetsJson(database, facets, includeTypeHints);
+      heap.add(facetsJson);
+      response.put(FACETS_FIELD, facetsJson);
+    }
+  }
+
+  /**
+   * The JSON of the facets, the same on the buffered and the streamed encoding: {@code FacetResults.toJSON()} with every value of the
+   * data written as the row serializer writes a row's value of the same property, and, with type hints, the {@code @props} hint of the
+   * facets with a member JSON does not round-trip (final review C-I8; a STATS sum and average have entries of their own).
+   */
+  static JSONObject facetsJson(final Database database, final FacetResults facets, final boolean includeTypeHints) {
+    return JsonSerializer.createJsonSerializer().setIncludeTypeHints(includeTypeHints).serializeFacets(database, UndeclaredLinkedRIDs.checked(facets));
+  }
+
+  /**
    * Logs a warning when the result was cut by the configured default rather than by a cap the caller asked
    * for: that is the only truncation the client did not ask for, so an operator must be able to find it in
    * the log. Truncation against an explicit request {@code limit} (or against the query's own LIMIT) is the
@@ -202,39 +262,45 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
     if (!outcome.truncated() || requestLimit != null || planLimit >= limit)
       return;
 
-    // The advice deliberately leads with the request field: a LIMIT in the query text raises the cap only for a
-    // language that exposes it on the execution plan, so telling a Cypher caller to add one - it may well have
-    // one already - would send it after a fix that cannot work.
+    // The advice leads with the request field, which every language honors. A LIMIT in the query raises the cap for SQL
+    // and openCypher (issue #12154), which read it back from the statement; Gremlin, GraphQL and the other languages do
+    // not expose one.
     LogManager.instance().log(this, Level.WARNING,
         "Query on database '%s' returned more rows than the default HTTP limit of %d: the response has been truncated to %d rows. "
-            + "Set 'limit' in the request or raise '%s'; a LIMIT written in the query raises the cap only for a language that "
-            + "exposes it on the execution plan, which SQL does and Cypher does not. Query: %s", databaseName, limit,
-        outcome.returned(), GlobalConfiguration.SERVER_HTTP_QUERY_DEFAULT_LIMIT.getKey(), abbreviateForLog(command));
+            + "Set 'limit' in the request, write a LIMIT in the query (honored for SQL and openCypher) or raise '%s'. Query: %s",
+        databaseName, limit, outcome.returned(), GlobalConfiguration.SERVER_HTTP_QUERY_DEFAULT_LIMIT.getKey(),
+        abbreviateForLog(command));
   }
 
   /**
-   * Prepares a client-supplied command to be echoed in a log line: caps the length so a large payload cannot
-   * flood the log, and replaces control characters with a space so an embedded line break cannot forge log
+   * Prepares a client-supplied command to be echoed in a log line: masks the values after the keywords that introduce a
+   * credential ({@link RunningQuery#maskCredentials}), the way the running-query listing does, caps the length so a large
+   * payload cannot flood the log, and replaces control characters with a space so an embedded line break cannot forge log
    * lines of its own. Same concern - and same shape - as
-   * {@link AbstractServerHttpHandler#sanitizeRequestId(String)} for the {@code X-Request-Id} header; allocates
-   * only when the command actually needs cleaning. Package-private for direct unit testing.
+   * {@link AbstractServerHttpHandler#sanitizeRequestId(String)} for the {@code X-Request-Id} header. The mask is applied before
+   * the cap, to the start of the command and a margin past it, so the cap cannot split a value and leave its start in the line,
+   * and a command of any size costs the same; it allocates only when the command needs masking or cleaning. Package-private for
+   * direct unit testing.
    */
   static String abbreviateForLog(final String command) {
     if (command == null)
       return null;
-    final int len = Math.min(command.length(), MAX_LOGGED_COMMAND_CHARS);
+    final boolean partial = command.length() > MAX_LOGGED_COMMAND_CHARS + LOGGED_COMMAND_MASKING_MARGIN;
+    final String masked = RunningQuery.maskCredentials(
+        partial ? command.substring(0, MAX_LOGGED_COMMAND_CHARS + LOGGED_COMMAND_MASKING_MARGIN) : command);
+    final int len = Math.min(masked.length(), MAX_LOGGED_COMMAND_CHARS);
     StringBuilder cleaned = null;
     for (int i = 0; i < len; i++) {
-      final char c = command.charAt(i);
+      final char c = masked.charAt(i);
       if (c < 0x20 || c == 0x7F) {
         if (cleaned == null)
-          cleaned = new StringBuilder(len).append(command, 0, i);
+          cleaned = new StringBuilder(len).append(masked, 0, i);
         cleaned.append(' ');
       } else if (cleaned != null)
         cleaned.append(c);
     }
-    final String result = cleaned != null ? cleaned.toString() : command.substring(0, len);
-    return command.length() > MAX_LOGGED_COMMAND_CHARS ? result + "..." : result;
+    final String result = cleaned != null ? cleaned.toString() : masked.substring(0, len);
+    return partial || masked.length() > MAX_LOGGED_COMMAND_CHARS ? result + "..." : result;
   }
 
   /**
@@ -261,16 +327,30 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    * unbounded: since #5719 the cap is tested inside a row's expansion as well as around it, so a single row
    * referring to arbitrarily many elements through one collection property - what {@code SELECT collect(...)}
    * produces - is cut at the cap like any other, and the cut is reported (see {@link #analyzeResultContent}).
+   * <p>
+   * The rows are charged to {@code heap} as they are added: the row cap bounds how many rows the response holds, not how large each
+   * one is, so a response that does not fit the heap budget all the queries share is refused as it grows, with the error the other
+   * operations that buffer answer.
    */
   protected SerializationOutcome serializeResultSetBounded(final Database database, final String serializer,
       final int statedLimit, final int maxResultRows, final JSONObject response, final ResultSet qResult,
-      final boolean includeTypeHints) {
+      final boolean includeTypeHints, final ResponseHeap heap) {
+    if (qResult == null)
+      return SerializationOutcome.EMPTY;
+
     final int limit = applyMaxResultRows(statedLimit, maxResultRows);
-    final SerializationOutcome outcome = serializeResultSet(database, serializer, limit, response, qResult,
-        includeTypeHints);
-    if (limit != statedLimit && outcome.truncated())
-      throw resultSetTooLarge(maxResultRows);
-    return outcome;
+    try {
+      final SerializationOutcome outcome = serializeResultSet(database, serializer, limit, response, qResult,
+          includeTypeHints, heap);
+      if (limit != statedLimit && outcome.truncated())
+        throw resultSetTooLarge(maxResultRows);
+      // After the refusal, so a refused response computes no facets; before the close, which would discard them: the facets
+      // count the matches the cap left unread as well
+      reportFacets(database, response, qResult, includeTypeHints, heap);
+      return outcome;
+    } finally {
+      qResult.close();
+    }
   }
 
   /**
@@ -286,7 +366,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    */
   protected static JsonSerializer ndJsonRowSerializer(final String serializer, final boolean includeTypeHints) {
     if ("graph".equals(serializer) || "studio".equals(serializer))
-      throw new IllegalArgumentException("Serializer '" + serializer + "' aggregates the whole result into a single "
+      throw new RequestRefusedBeforeExecutionException("Serializer '" + serializer + "' aggregates the whole result into a single "
           + "graph document and has no row stream: request it with 'Accept: application/json', or stream with "
           + "serializer 'record'");
 
@@ -350,11 +430,20 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
     // Every write bounded (issue #7806): the stream grows with the result set, so a client that stops reading it
     // would otherwise hold this worker thread blocked in write() for as long as it keeps the connection open.
     try (final NdJsonResultStream stream = new NdJsonResultStream(streamedResponseOutput(exchange,
-        () -> "the streamed result of a query on database '" + (database != null ? database.getName() : null) + "'"))) {
+        () -> "the streamed result of a query on database '" + (database != null ? database.getName() : null) + "'"));
+         // Declared after the stream so it is closed first: the timer must be gone before the stream is (issue #8565)
+         final NdJsonKeepAlive keepAlive = NdJsonKeepAlive.start(exchange, stream, streamingKeepAliveInterval())) {
       final boolean truncated;
+      // Only the row being written is held: it is charged to the heap budget and given back before the next one is read
+      final ResponseHeap rowHeap = new ResponseHeap("streamed row");
       try {
         while (qResult != null && qResult.hasNext()) {
-          stream.writeRecord(serializerImpl.serializeResult(database, qResult.next()));
+          final JSONObject row = serializerImpl.serializeResult(database, UndeclaredLinkedRIDs.checked(database, qResult.next()),
+              rowHeap.encodingBudget(database));
+          if (refusesLinkedRIDs(database, row))
+            throw UndeclaredLinkedRIDs.refusal();
+          stream.writeRecord(row);
+          rowHeap.close();
           ++returned;
           if (effectiveLimit > 0 && returned >= effectiveLimit)
             break;
@@ -363,26 +452,73 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
         // set, and its presence is what tells a truncated stream from one that ended on its own.
         truncated = qResult != null && effectiveLimit > 0 && returned >= effectiveLimit && qResult.hasNext();
       } catch (final RuntimeException e) {
-        LogManager.instance().log(this, Level.WARNING, "Error while streaming the result of a query on database '%s'",
-            e, database != null ? database.getName() : null);
-        stream.writeError(e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
-        return new SerializationOutcome(returned, false);
+        return streamFailed(exchange, database, stream, e, returned);
+      } finally {
+        rowHeap.close();
       }
 
       if (ceilingLowered && truncated) {
         // What the buffered path answers 413 for. A 200 is already on the wire, so the refusal goes in band and
         // the stats trailer is withheld - which is exactly how a consumer tells this from a complete stream.
-        stream.writeError(resultSetTooLarge(maxResultRows).getMessage());
+        writeClassifiedError(exchange, stream, resultSetTooLarge(maxResultRows));
         return new SerializationOutcome(returned, true);
+      }
+
+      // After the probe, since computing the facets ends the rows, and after the refusal, so a refused stream computes none
+      // and their JSON: a failure in either is answered with the in-band error line, never with a stream that just stops
+      final JSONObject facetsJson;
+      try {
+        final FacetResults facets = qResult != null ? qResult.getFacets() : null;
+        facetsJson = facets != null ? facetsJson(database, facets, includeTypeHints) : null;
+        if (facetsJson != null && refusesLinkedRIDs(database, facetsJson))
+          throw UndeclaredLinkedRIDs.refusal();
+      } catch (final RuntimeException e) {
+        return streamFailed(exchange, database, stream, e, returned);
       }
 
       // statedLimit, not effectiveLimit: the buffered path reports the cap the caller stated and refuses outright
       // (413) when the ceiling actually cut the result, which the branch above answers in band. Reporting the
       // ceiling here made the two encodings disagree about the same untruncated query - 'SELECT ... LIMIT 1000000'
       // returning five rows said 1000000 buffered and the ceiling streamed (code review).
-      stream.writeStats(statedLimit, returned, truncated);
+      // the facets ride in the trailer (final review B-M2): a client that predates them reads the three numbers and ignores the
+      // member, where a line of its own would be an event it does not know and fail the stream after its last row
+      stream.writeStats(statedLimit, returned, truncated, facetsJson);
       return new SerializationOutcome(returned, truncated);
     }
+  }
+
+  /** A failure after the 200 went out: logged, answered with the in-band error line, and no {@code stats} trailer. */
+  private SerializationOutcome streamFailed(final HttpServerExchange exchange, final Database database,
+      final NdJsonResultStream stream, final RuntimeException e, final int returned) throws IOException {
+    LogManager.instance().log(this, Level.WARNING, "Error while streaming the result of a query on database '%s'",
+        e, database != null ? database.getName() : null);
+    writeClassifiedError(exchange, stream, e);
+    return new SerializationOutcome(returned, false);
+  }
+
+  /**
+   * Writes the in-band {@code error} line of a stream whose 200 is already on the wire: the body the buffered encoding
+   * would have answered the same failure with - status, classified label in {@code error}, reported exception class,
+   * {@code exceptionArgs} (issue #8235), and the {@code Retry-After} back-off as {@code retryAfter} (issue #8899) -
+   * built by {@link #buildStreamedErrorLine} from {@link #classifyError}, the one classifier every handler answers
+   * with, so the two encodings cannot disagree about what a failure is and the batch stream's line has the same members.
+   * <p>
+   * {@code message}, which the Java driver ({@code RemoteStreamingResultSet}) and older consumers read, follows the
+   * buffered encoding's concealment rule (issue #8899, was #8875): outside production mode it is the failure's own
+   * message (or its simple class name when it has none), exactly as it always was, and the cause chain travels in
+   * {@code detail}; in production mode it is the classified label, since the raw text can carry file paths and
+   * engine internals that the buffered body conceals for the same failure.
+   */
+  private void writeClassifiedError(final HttpServerExchange exchange, final NdJsonResultStream stream,
+      final Throwable failure) throws IOException {
+    final ErrorClassification classification = classifyError(failure);
+    final JSONObject error = buildStreamedErrorLine(exchange, classification);
+    // Set last, on purpose: 'message' is this stream's own member, not one of the buffered body's ('error' carries
+    // the label there), so nothing built above uses the name and this cannot overwrite it.
+    error.put("message", isVerbose(exchange, classification.reported()) ?
+        failure.getMessage() != null ? failure.getMessage() : failure.getClass().getSimpleName() :
+        classification.message());
+    stream.writeError(error);
   }
 
   /**
@@ -390,13 +526,12 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    *                         (issue #5812). Off by default on the HTTP surface: only a caller that must rebuild
    *                         the exact Java type of a projection/aggregate column - today the RemoteDatabase Java
    *                         driver - opts in by sending the {@code typeHints} request flag.
+   * @param qResult          not null, and not closed here: {@link #serializeResultSetBounded} closes it after the facets
    */
   protected SerializationOutcome serializeResultSet(final Database database, final String serializer, final int limit,
-      final JSONObject response, final ResultSet qResult, final boolean includeTypeHints) {
-    if (qResult == null)
-      return SerializationOutcome.EMPTY;
-
-    try {
+      final JSONObject response, final ResultSet qResult, final boolean includeTypeHints, final ResponseHeap heap) {
+    // Bound before the first row: the checks made while references are expanded need the command timeout of this database
+    heap.encodingBudget(database);
     switch (serializer) {
     case "graph": {
       // SERIALIZES THE GRAPH ELEMENTS IN VERTICES AND EDGES
@@ -408,7 +543,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
           .setUseCollectionSizeForEdges(false);
 
       final Set<RID> includedVertices = new HashSet<>();
-      final Set<RID> includedEdges = new HashSet<>();
+      final Set<Object> includedEdges = new HashSet<>();
       // The graph branch runs no edge-completion pass, so it does not distinguish query-result vertices from
       // edge endpoints: an unused set keeps the shared expansion helpers' signature uniform with the studio branch.
       final Set<RID> resultVertices = new HashSet<>();
@@ -419,20 +554,20 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       // result-set probe below, which cannot see it: the expansion happens entirely while its row is the
       // current one, so nothing is left behind in the result set to give it away.
       boolean expansionCut = false;
+      final ExpansionWalk walk = new ExpansionWalk(heap);
 
       while (qResult.hasNext()) {
-        final Result row = qResult.next();
+        final Result row = UndeclaredLinkedRIDs.checked(database, qResult.next());
+        walk.nextRow();
 
         if (row.isVertex()) {
           final Vertex v = row.getVertex().get();
           if (includedVertices.add(v.getIdentity()))
-            vertices.put(serializerImpl.serializeGraphElement(v));
+            putElement(vertices, serializeElement(database, serializerImpl, v, heap), heap);
         } else if (row.isEdge()) {
-          final Edge e = row.getEdge().get();
-          if (includedEdges.add(e.getIdentity()))
-            edges.put(serializerImpl.serializeGraphElement(e));
+          addEdge(database, serializerImpl, includedEdges, edges, row.getEdge().get(), heap);
         } else if (analyzeResultContent(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices,
-            edges, row, limit))
+            edges, row, limit, heap, walk))
           expansionCut = true;
 
         if (limit > 0 && vertices.length() + edges.length() >= limit)
@@ -454,7 +589,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       serializerImpl.setIncludeTypeHints(includeTypeHints);
 
       final Set<RID> includedVertices = new HashSet<>();
-      final Set<RID> includedEdges = new HashSet<>();
+      final Set<Object> includedEdges = new HashSet<>();
       // Vertices the query returned in their own right (a vertex row, or a vertex reached through a non-element
       // row's property). The edge-completion pass below auto-connects only these - NOT the endpoints pulled in
       // just because a returned row was an edge - so an edge-only result set surfaces exactly the queried edges
@@ -465,38 +600,44 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       final JSONArray records = new JSONArray();
       // See the 'graph' branch above: an expansion the cap cut short is invisible to the result-set probe.
       boolean expansionCut = false;
+      final ExpansionWalk walk = new ExpansionWalk(heap);
 
       while (qResult.hasNext()) {
-        final Result row = qResult.next();
+        final Result row = UndeclaredLinkedRIDs.checked(database, qResult.next());
+        walk.nextRow();
 
         try {
           // Always add to records without deduplication - UNWIND queries can legitimately
           // return the same RID multiple times with different values (issue #1582)
-          records.put(serializerImpl.serializeResult(database, row));
+          records.put(serializerImpl.serializeResult(database, row, heap.encodingBudget(database)));
 
           if (row.isVertex()) {
             final Vertex v = row.getVertex().get();
-            resultVertices.add(v.getIdentity());
+            if (resultVertices.add(v.getIdentity()))
+              heap.addIdentity();
             if (includedVertices.add(v.getIdentity()))
-              vertices.put(serializerImpl.serializeGraphElement(v));
+              putElement(vertices, serializeElement(database, serializerImpl, v, heap), heap);
           } else if (row.isEdge()) {
             final Edge e = row.getEdge().get();
-            if (includedEdges.add(e.getIdentity())) {
-              edges.put(serializerImpl.serializeGraphElement(e));
+            if (addEdge(database, serializerImpl, includedEdges, edges, e, heap)) {
               try {
                 if (includedVertices.add(e.getIn())) {
-                  vertices.put(serializerImpl.serializeGraphElement(e.getInVertex()));
+                  putElement(vertices, serializeElement(database, serializerImpl, e.getInVertex(), heap), heap);
                 }
                 if (includedVertices.add(e.getOut())) {
-                  vertices.put(serializerImpl.serializeGraphElement(e.getOutVertex()));
+                  putElement(vertices, serializeElement(database, serializerImpl, e.getOutVertex(), heap), heap);
                 }
               } catch (RecordNotFoundException ex) {
                 LogManager.instance().log(this, Level.SEVERE, "Record %s not found during serialization", ex.getRID());
               }
             }
           } else if (analyzeResultContent(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices,
-              edges, row, limit))
+              edges, row, limit, heap, walk))
             expansionCut = true;
+        } catch (final QueryHeapBudgetExceededException | HeapLimitExceededException | TimeoutException | QueryTerminatedException
+                       | LinkedRecordsNotSupportedException e) {
+          // The response does not fit the heap budget, or its time is over: it fails as a whole, not as an element left out of it
+          throw e;
         } catch (Exception e) {
           LogManager.instance().log(this, Level.SEVERE, "Error on serializing element (error=%s)", e.getMessage());
         }
@@ -521,20 +662,14 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
           final Vertex vertex = entry.asVertex(true);
 
           final Iterable<Edge> vEdgesOut = vertex.getEdges(Vertex.DIRECTION.OUT);
-          for (final Edge e : vEdgesOut) {
-            if (resultVertices.contains(e.getIn()) && !includedEdges.contains(e.getIdentity())) {
-              edges.put(serializerImpl.serializeGraphElement(e));
-              includedEdges.add(e.getIdentity());
-            }
-          }
+          for (final Edge e : vEdgesOut)
+            if (resultVertices.contains(e.getIn()))
+              addEdge(database, serializerImpl, includedEdges, edges, e, heap);
 
           final Iterable<Edge> vEdgesIn = vertex.getEdges(Vertex.DIRECTION.IN);
-          for (final Edge e : vEdgesIn) {
-            if (resultVertices.contains(e.getOut()) && !includedEdges.contains(e.getIdentity())) {
-              edges.put(serializerImpl.serializeGraphElement(e));
-              includedEdges.add(e.getIdentity());
-            }
-          }
+          for (final Edge e : vEdgesIn)
+            if (resultVertices.contains(e.getOut()))
+              addEdge(database, serializerImpl, includedEdges, edges, e, heap);
         } catch (RecordNotFoundException e) {
           LogManager.instance().log(this, Level.SEVERE, "Vertex %s not found during serialization", e.getRID());
         }
@@ -549,32 +684,50 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
           .setIncludeVertexEdges(false)
           .setUseCollectionSize(false)
           .setUseCollectionSizeForEdges(false)
-          .setIncludeTypeHints(includeTypeHints));
+          .setIncludeTypeHints(includeTypeHints), heap);
 
     default:
       return serializeRows(database, qResult, limit, response, JsonSerializer.createJsonSerializer()
           .setIncludeVertexEdges(true)
           .setUseCollectionSize(false)
           .setUseCollectionSizeForEdges(false)
-          .setIncludeTypeHints(includeTypeHints));
+          .setIncludeTypeHints(includeTypeHints), heap);
     }
-    } finally {
-      qResult.close();
-    }
+  }
+
+  /**
+   * A graph element of the response. It can come from a row that only names it, so what it holds is checked here too, for a client that
+   * does not read the RIDs of linked databases (issue #15819).
+   */
+  private static JSONObject serializeElement(final Database database, final JsonGraphSerializer serializerImpl, final Document element,
+      final ResponseHeap heap) {
+    UndeclaredLinkedRIDs.check(database, element);
+    return serializerImpl.serializeGraphElement(element, heap.encodingBudget(database));
+  }
+
+  /**
+   * Puts a graph element in its array, after charging the identity kept to tell it from the others to the heap budget the response is
+   * built under. The element itself was charged while it was serialized.
+   */
+  private static void putElement(final JSONArray target, final JSONObject element, final ResponseHeap heap) {
+    heap.addIdentity();
+    target.put(element);
   }
 
   /**
    * Serializes a result set as a flat array of rows, stopping at {@code limit} rows (0 or less = unlimited).
    * Exactly {@code limit} rows are emitted when the cap bites: the row that does not fit is left in the
    * result set on purpose, and is what {@link #isTruncated} probes to tell a truncated response from a
-   * complete one.
+   * complete one. Each row is charged to {@code heap} while it is serialized, so a response that does not fit the budget is
+   * refused before the rest of it is built.
    */
   private static SerializationOutcome serializeRows(final Database database, final ResultSet qResult, final int limit,
-      final JSONObject response, final JsonSerializer serializerImpl) {
+      final JSONObject response, final JsonSerializer serializerImpl, final ResponseHeap heap) {
     final JSONArray result = new JSONArray();
+    final JsonEncodingBudget budget = heap.encodingBudget(database);
     while (qResult.hasNext()) {
-      final Result r = qResult.next();
-      result.put(serializerImpl.serializeResult(database, r));
+      final Result r = UndeclaredLinkedRIDs.checked(database, qResult.next());
+      result.put(serializerImpl.serializeResult(database, r, budget));
       if (limit > 0 && result.length() >= limit)
         break;
     }
@@ -587,12 +740,52 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    * <p>
    * That pending row comes from a different place on the two surfaces, and both are exact. The GET endpoint runs
    * the query as written, so a lazy result set still has rows of its own when the cap bites. The POST endpoints
-   * rewrite the command to push a LIMIT down, which would otherwise make the engine stop at exactly the cap and
-   * leave the truncation undetectable, so what they push down is one row above it (see
+   * hand the engine the cap as a bound on the rows the caller reads, which would otherwise make the engine stop at
+   * exactly the cap and leave the truncation undetectable, so what they hand over is one row above it (see
    * {@link PostCommandHandler#truncationProbeLimit(int)}).
    */
   private static boolean isTruncated(final ResultSet qResult, final int limit, final int serialized) {
     return limit > 0 && serialized >= limit && qResult.hasNext();
+  }
+
+  /**
+   * The containers the expansion of a row went through. Each nested one is expanded once per row, since expanding it again finds only
+   * elements the response holds already. A row with no container inside another one allocates nothing.
+   */
+  protected static final class ExpansionWalk {
+    private static final int CHECK_INTERVAL_MASK = 1023;
+
+    private final ResponseHeap heap;
+    private       Set<Object>  expanded;
+    private       int          depth;
+    private       int          entered;
+
+    protected ExpansionWalk(final ResponseHeap heap) {
+      this.heap = heap;
+    }
+
+    private void nextRow() {
+      expanded = null;
+      depth = 0;
+    }
+
+    /** Whether the container has to be expanded; {@link #leave} pairs a true answer only. */
+    private boolean enter(final Object container) {
+      if ((++entered & CHECK_INTERVAL_MASK) == 0)
+        heap.checkStatement();
+      if (depth > 0) {
+        if (expanded == null)
+          expanded = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (!expanded.add(container))
+          return false;
+      }
+      ++depth;
+      return true;
+    }
+
+    private void leave() {
+      --depth;
+    }
   }
 
   /**
@@ -606,24 +799,26 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    * nothing is left behind in the result set for {@link #isTruncated} to find.
    */
   protected boolean analyzeResultContent(final Database database, final JsonGraphSerializer serializerImpl,
-      final Set<RID> includedVertices, final Set<RID> resultVertices, final Set<RID> includedEdges,
-      final JSONArray vertices, final JSONArray edges, final Result row, final int limit) {
+      final Set<RID> includedVertices, final Set<RID> resultVertices, final Set<Object> includedEdges,
+      final JSONArray vertices, final JSONArray edges, final Result row, final int limit, final ResponseHeap heap,
+      final ExpansionWalk walk) {
     for (final String prop : row.getPropertyNames()) {
       try {
         final Object value = row.getProperty(prop);
         if (value == null)
           continue;
 
-        if (limit > 0 && vertices.length() + edges.length() >= limit)
-          return true;
-
         if (RID_PROPERTY.equals(prop) && RID.is(value)) {
           if (analyzePropertyValue(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices, edges,
-              database.newRID(value.toString()), limit))
+              database.newRID(value.toString()), limit, heap, walk))
             return true;
         } else if (analyzePropertyValue(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices,
-            edges, value, limit))
+            edges, value, limit, heap, walk))
           return true;
+      } catch (final QueryHeapBudgetExceededException | HeapLimitExceededException | TimeoutException | QueryTerminatedException
+                       | LinkedRecordsNotSupportedException e) {
+        // The response does not fit the heap budget, or its time is over: it fails as a whole, not as an element left out of it
+        throw e;
       } catch (Exception e) {
         LogManager.instance().log(this, Level.SEVERE, "Error on serializing collection element (error=%s)", e.getMessage());
       }
@@ -636,8 +831,9 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    * {@link #analyzeResultContent}.
    */
   protected boolean analyzePropertyValue(final Database database, final JsonGraphSerializer serializerImpl,
-      final Set<RID> includedVertices, final Set<RID> resultVertices, final Set<RID> includedEdges,
-      final JSONArray vertices, final JSONArray edges, final Object value, final int limit) {
+      final Set<RID> includedVertices, final Set<RID> resultVertices, final Set<Object> includedEdges,
+      final JSONArray vertices, final JSONArray edges, final Object value, final int limit, final ResponseHeap heap,
+      final ExpansionWalk walk) {
     if (value instanceof Identifiable identifiable) {
 
       final DocumentType type;
@@ -649,23 +845,33 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       }
 
       if (type instanceof LocalVertexType) {
+        final RID rid = identifiable.getIdentity();
+        if (!includedVertices.contains(rid)) {
+          if (elementCapReached(vertices, edges, limit))
+            return true;
+          includedVertices.add(rid);
+          putElement(vertices, serializeElement(database, serializerImpl, identifiable.asVertex(true), heap), heap);
+        }
         // A vertex the query surfaced through a property is a result vertex, so the studio edge-completion
         // pass may connect it to the other result vertices (ops #738).
-        resultVertices.add(((Identifiable) value).getIdentity());
-        if (includedVertices.add(((Identifiable) value).getIdentity()))
-          vertices.put(serializerImpl.serializeGraphElement(((Identifiable) value).asVertex(true)));
+        if (resultVertices.add(rid))
+          heap.addIdentity();
       } else if (type instanceof LocalEdgeType) {
-        final Edge edge = ((Identifiable) value).asEdge(true);
-        if (includedEdges.add(edge.getIdentity())) {
-          edges.put(serializerImpl.serializeGraphElement(edge));
+        final Edge edge = identifiable.asEdge(true);
+        // The key addEdge() files the edge under: a lightweight edge is not found by its RID (issue #14915)
+        final Object key = edgeKey(edge);
+        if (!includedEdges.contains(key)) {
+          if (elementCapReached(vertices, edges, limit))
+            return true;
+          addEdge(database, serializerImpl, includedEdges, edges, edge, key, heap);
           try {
             if (includedVertices.add(edge.getIn())) {
               final Vertex inV = edge.getInVertex();
-              vertices.put(serializerImpl.serializeGraphElement(inV));
+              putElement(vertices, serializeElement(database, serializerImpl, inV, heap), heap);
             }
             if (includedVertices.add(edge.getOut())) {
               final Vertex outV = edge.getOutVertex();
-              vertices.put(serializerImpl.serializeGraphElement(outV));
+              putElement(vertices, serializeElement(database, serializerImpl, outV, heap), heap);
             }
           } catch (RecordNotFoundException e) {
             LogManager.instance().log(this, Level.SEVERE, "Error on loading connecting vertices for edge %s: vertex %s not found",
@@ -674,42 +880,123 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
         }
       }
     } else if (value instanceof Result result) {
-      return analyzeResultContent(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices, edges,
-          result, limit);
+      if (!walk.enter(result))
+        return false;
+      try {
+        return analyzeResultContent(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices, edges,
+            result, limit, heap, walk);
+      } finally {
+        walk.leave();
+      }
+    } else if (value instanceof TraversalPath path) {
+      // A path's nodes and relationships, so the graph view draws a returned path, whether a MATCH pattern bound it or
+      // a procedure yielded it (issue #9913)
+      return analyzePropertyValue(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices, edges,
+          path.toAlternatingList(), limit, heap, walk);
     } else if (value instanceof Collection<?> collection) {
-      for (final Iterator<?> it = collection.iterator(); it.hasNext(); ) {
-        // The cap is tested INSIDE the collection, not only between rows and between properties. One row can
-        // refer to arbitrarily many graph elements through a single property - `SELECT collect(...)` returns
-        // exactly one row whose value is the whole set - and a check that runs only outside this loop lets that
-        // one row expand whole, past the cap, with nothing left in the result set to make the overshoot
-        // detectable (issue #5719).
-        if (limit > 0 && vertices.length() + edges.length() >= limit)
-          return true;
-        try {
-          if (analyzePropertyValue(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices, edges,
-              it.next(), limit))
-            return true;
-        } catch (Exception e) {
-          LogManager.instance().log(this, Level.SEVERE, "Error on serializing collection element (error=%s)", e.getMessage());
+      // The cap is tested for each element of the collection (in the branches above), not only between rows. One row
+      // can refer to arbitrarily many graph elements through a single property - `SELECT collect(...)` returns exactly
+      // one row whose value is the whole set - and a check that runs only between rows lets that one row expand whole,
+      // past the cap, with nothing left in the result set to make the overshoot detectable (issue #5719).
+      if (!walk.enter(collection))
+        return false;
+      try {
+        for (final Iterator<?> it = collection.iterator(); it.hasNext(); ) {
+          try {
+            if (analyzePropertyValue(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices, edges,
+                it.next(), limit, heap, walk))
+              return true;
+          } catch (final QueryHeapBudgetExceededException | HeapLimitExceededException | TimeoutException | QueryTerminatedException
+                       | LinkedRecordsNotSupportedException e) {
+            // The response does not fit the heap budget, or its time is over: it fails as a whole, not as an element left out of it
+            throw e;
+          } catch (Exception e) {
+            LogManager.instance().log(this, Level.SEVERE, "Error on serializing collection element (error=%s)", e.getMessage());
+          }
         }
+      } finally {
+        walk.leave();
       }
     }
     return false;
   }
 
-  protected Object mapParams(Map<String, Object> paramMap) {
-    if (paramMap != null) {
-      if (!paramMap.isEmpty() && paramMap.containsKey("0")) {
-        // ORDINAL
-        final Object[] array = new Object[paramMap.size()];
-        for (int i = 0; i < array.length; ++i) {
-          array[i] = paramMap.get("" + i);
-        }
-        return array;
-      }
-    } else
-      paramMap = Collections.emptyMap();
-    return paramMap;
+  /**
+   * Whether the response already holds {@code limit} graph elements, so a NEW element does not fit. Asked only before an element
+   * that is not in the response yet: an element already in it adds nothing, so meeting it again cuts nothing (issue #14682).
+   */
+  private static boolean elementCapReached(final JSONArray vertices, final JSONArray edges, final int limit) {
+    return limit > 0 && vertices.length() + edges.length() >= limit;
+  }
+
+  /**
+   * The key an edge is filed under in {@code includedEdges}. A lightweight edge is keyed and sent under its element id
+   * ({@link LightEdgeRID#toElementId()}), not its RID: that is the {@code #bucket:-1} marker every lightweight edge of the type
+   * shares, so keyed by it parallel twins collapsed into one, and Studio, which keys its graph by {@code r}, drew one
+   * lightweight edge per type (issue #14915).
+   */
+  private static Object edgeKey(final Edge edge) {
+    final RID rid = edge.getIdentity();
+    return rid instanceof LightEdgeRID light ? light.toElementId() : rid;
+  }
+
+  /**
+   * Appends {@code edge} to {@code edges} unless it is already there, and answers whether it did.
+   */
+  private static boolean addEdge(final Database database, final JsonGraphSerializer serializerImpl, final Set<Object> includedEdges, final JSONArray edges,
+      final Edge edge, final ResponseHeap heap) {
+    return addEdge(database, serializerImpl, includedEdges, edges, edge, edgeKey(edge), heap);
+  }
+
+  /**
+   * @param key the {@link #edgeKey} of {@code edge}, for a caller that already computed it
+   */
+  private static boolean addEdge(final Database database, final JsonGraphSerializer serializerImpl, final Set<Object> includedEdges, final JSONArray edges,
+      final Edge edge, final Object key, final ResponseHeap heap) {
+    if (!includedEdges.add(key))
+      return false;
+    final JSONObject json = serializeElement(database, serializerImpl, edge, heap);
+    if (key instanceof String elementId)
+      json.put("r", elementId);
+    putElement(edges, json, heap);
+    return true;
+  }
+
+  /**
+   * Returns the parameters as the positional {@code Object[]} the Java remote client means by a map keyed exactly {@code "0"} to
+   * {@code "n-1"}, otherwise as the map itself. A map that mixes {@code "0"} with other keys, or has a gap, used to become an array
+   * of {@code size()} slots, so a named key was bound to {@code null} and a key past the size was lost without a word (issue
+   * #14924); as a map, the engine binds {@code ?} from {@code "0"} and refuses a placeholder with no key (#11098). An openCypher
+   * array is read as name/value pairs, so one that cannot be pairs ({@code {"0": 1}} for {@code $0}) is passed as the map too.
+   */
+  protected Object mapParams(final String language, final Map<String, Object> paramMap) {
+    if (paramMap == null)
+      return Collections.emptyMap();
+
+    final int size = paramMap.size();
+    if (size == 0)
+      return paramMap;
+
+    final Object[] array = new Object[size];
+    for (int i = 0; i < size; ++i) {
+      final String key = String.valueOf(i);
+      if (!paramMap.containsKey(key))
+        return paramMap;
+      array[i] = paramMap.get(key);
+    }
+
+    if (("opencypher".equalsIgnoreCase(language) || "cypher".equalsIgnoreCase(language)) && !isNameValuePairs(array))
+      return paramMap;
+    return array;
+  }
+
+  private static boolean isNameValuePairs(final Object[] array) {
+    if (array.length % 2 != 0)
+      return false;
+    for (int i = 0; i < array.length; i += 2)
+      if (!(array[i] instanceof String))
+        return false;
+    return true;
   }
 
   /**
@@ -722,13 +1009,30 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
   private static final int MAX_TYPED_MARKER_DEPTH = 32;
 
   /**
-   * Decodes typed JSON markers ({@code $bytes}, {@code $int8}) in {@code paramMap} into
-   * {@code byte[]} so HTTP/JSON clients can route int8 query vectors through the encoding-aware
-   * vector path (#4135). Returns the original map reference when nothing was rewritten.
+   * Decodes typed JSON markers in {@code paramMap} into the Java value JSON cannot carry, so a parameter sent over HTTP
+   * is bound with the type the embedded API binds it with. Returns the original map reference when nothing was rewritten.
+   * <ul>
+   * <li>{@code $bytes}: standard or URL-safe base64 (RFC 4648 sections 4 and 5) to {@code byte[]}</li>
+   * <li>{@code $int8}: a {@link List} of {@link Number}, {@code float[]}, {@code double[]}, {@code int[]}, or
+   * {@code long[]} of values in {@code [-128, 127]} to {@code byte[]}, to route int8 query vectors through the
+   * encoding-aware vector path (#4135)</li>
+   * <li>{@code $date}: an ISO-8601 date to {@link LocalDate} (issue #10908)</li>
+   * <li>{@code $rid}: a record id ({@code #12:0}) to a {@link RID}, so it is bound as a link rather than as text</li>
+   * <li>{@code $decimal}: the decimal text of a {@link BigDecimal}, scale included, rather than a JSON number a parser reads
+   * as a double</li>
+   * <li>{@code $datetime}: epoch milliseconds to a {@link Date}</li>
+   * <li>{@code $double}, {@code $float}: {@code NaN}, {@code PosInfinity} or {@code NegInfinity} (the spelling of
+   * {@link NonFiniteNumbers}) to the non-finite {@link Double} or {@link Float}, which JSON has no number for</li>
+   * <li>{@code $localDateTime}, {@code $instant}, {@code $zonedDateTime}: ISO-8601 text to {@link LocalDateTime},
+   * {@link Instant} and {@link ZonedDateTime}, nanoseconds and zone kept</li>
+   * <li>{@code $localTime}, {@code $offsetTime}: ISO-8601 text to {@link LocalTime} and {@link OffsetTime} (issue #13937)</li>
+   * </ul>
+   * The last five date-time markers are what the Java remote client sends for those types (issue #12187): as plain JSON they
+   * reached the engine as a STRING, a DOUBLE and LONG epoch milliseconds. The two time markers are the same for a time of day,
+   * which reached it as a STRING.
    * <p>
-   * {@code $bytes} accepts standard or URL-safe base64 (RFC 4648 sections 4 and 5); {@code $int8}
-   * accepts a {@link List} of {@link Number}, {@code float[]}, {@code double[]}, {@code int[]}, or
-   * {@code long[]} of values in {@code [-128, 127]}.
+   * A marker that does not decode is refused with a {@link RequestRefusedBeforeExecutionException}: it is read from the request
+   * alone, so it fails before a statement reaches the engine and must leave the session's transaction as it was (issue #9852).
    */
   protected static Map<String, Object> decodeTypedJsonMarkers(final Map<String, Object> paramMap) {
     if (paramMap == null || paramMap.isEmpty())
@@ -746,9 +1050,19 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
     return result != null ? result : paramMap;
   }
 
+  /**
+   * {@link #decodeTypedJsonMarkers(Map)} for one value that is not a request parameter: a marker, or a map or a list holding
+   * markers, is decoded into the Java value it stands for, and anything else is returned as it is. It is how a property of a line
+   * of the batch endpoint reads the markers the remote client writes there (issue #13936). A malformed marker is refused with a
+   * {@link RequestRefusedBeforeExecutionException}.
+   */
+  public static Object decodeTypedJsonValue(final Object value) {
+    return decodeTypedJsonMarker(value, 0);
+  }
+
   private static Object decodeTypedJsonMarker(final Object value, final int depth) {
     if (depth > MAX_TYPED_MARKER_DEPTH)
-      throw new IllegalArgumentException(
+      throw new RequestRefusedBeforeExecutionException(
           "Parameter nesting exceeds " + MAX_TYPED_MARKER_DEPTH + " levels - typed-marker decoder refuses to recurse further.");
     if (value instanceof Map<?, ?> m && m.size() == 1) {
       final Map.Entry<?, ?> only = m.entrySet().iterator().next();
@@ -756,6 +1070,29 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
         return decodeBytesMarker(only.getValue());
       if ("$int8".equals(only.getKey()))
         return decodeInt8Marker(only.getValue());
+      if ("$date".equals(only.getKey()))
+        return decodeDateMarker(only.getValue());
+      if ("$rid".equals(only.getKey()))
+        return decodeRidMarker(only.getValue());
+      if ("$decimal".equals(only.getKey()))
+        return decodeDecimalMarker(only.getValue());
+      if ("$datetime".equals(only.getKey()))
+        return decodeDateTimeMarker(only.getValue());
+      if ("$double".equals(only.getKey()))
+        return decodeNonFiniteMarker("$double", only.getValue());
+      if ("$float".equals(only.getKey()))
+        // Narrowing keeps the three values exactly: NaN stays NaN and an infinity keeps its sign
+        return decodeNonFiniteMarker("$float", only.getValue()).floatValue();
+      if ("$localDateTime".equals(only.getKey()))
+        return decodeTemporalMarker("$localDateTime", only.getValue(), LocalDateTime::parse);
+      if ("$instant".equals(only.getKey()))
+        return decodeTemporalMarker("$instant", only.getValue(), Instant::parse);
+      if ("$zonedDateTime".equals(only.getKey()))
+        return decodeTemporalMarker("$zonedDateTime", only.getValue(), ZonedDateTime::parse);
+      if ("$localTime".equals(only.getKey()))
+        return decodeTemporalMarker("$localTime", only.getValue(), LocalTime::parse);
+      if ("$offsetTime".equals(only.getKey()))
+        return decodeTemporalMarker("$offsetTime", only.getValue(), OffsetTime::parse);
     }
     if (value instanceof Map<?, ?> m) {
       Map<String, Object> rewritten = null;
@@ -763,7 +1100,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       for (final Map.Entry<?, ?> entry : m.entrySet()) {
         final Object key = entry.getKey();
         if (!(key instanceof String sk))
-          throw new IllegalArgumentException(
+          throw new RequestRefusedBeforeExecutionException(
               "Parameter map keys must be strings, found " + (key == null ? "null" : key.getClass().getSimpleName()));
         final Object original = entry.getValue();
         final Object decoded = decodeTypedJsonMarker(original, depth + 1);
@@ -801,11 +1138,94 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
     return value;
   }
 
+  /**
+   * {@code $date} carries a calendar day as ISO-8601 text ({@code 2024-01-15}) and decodes to a {@link LocalDate}. A date sent as a
+   * bare number is ambiguous (epoch days or epoch milliseconds) and a comparison reads it as days, so a {@code LocalDate} parameter
+   * of the remote client would never match a DATE (issue #10908).
+   */
+  private static LocalDate decodeDateMarker(final Object payload) {
+    if (!(payload instanceof String text))
+      throw new RequestRefusedBeforeExecutionException(
+          "Parameter '$date' value must be an ISO-8601 date string, found " + (payload == null ? "null" : payload.getClass().getSimpleName()));
+    try {
+      return LocalDate.parse(text);
+    } catch (final DateTimeParseException e) {
+      throw new RequestRefusedBeforeExecutionException("Parameter '$date' is not a valid ISO-8601 date: " + e.getMessage(), e);
+    }
+  }
+
+  private static RID decodeRidMarker(final Object payload) {
+    if (!(payload instanceof String text) || !RID.is(text))
+      throw new RequestRefusedBeforeExecutionException(
+          "Parameter '$rid' value must be a record id such as '#12:0', found " + describeMarkerPayload(payload));
+    try {
+      return new RID(text);
+    } catch (final NumberFormatException e) {
+      // RID.is() only checks for digit runs: a bucket id beyond an int or a position beyond a long gets here
+      throw new RequestRefusedBeforeExecutionException("Parameter '$rid' is not a valid record id: " + abbreviateMarkerText(text), e);
+    }
+  }
+
+  /**
+   * The decimal goes through the same limits as a JSON number token ({@link JSONObject#isSafeBigNumber(String)}): {@code 1E+999999999}
+   * is a few bytes that {@code :p + 1} would expand into a billion digits, and a request has no other way to say it.
+   */
+  private static BigDecimal decodeDecimalMarker(final Object payload) {
+    if (!(payload instanceof String text))
+      throw new RequestRefusedBeforeExecutionException(
+          "Parameter '$decimal' value must be the decimal number as a string, found " + describeMarkerPayload(payload));
+    if (!JSONObject.isSafeBigNumber(text))
+      throw new RequestRefusedBeforeExecutionException(
+          "Parameter '$decimal' is too large: " + text.length() + " characters or an exponent beyond 1000");
+    try {
+      return new BigDecimal(text);
+    } catch (final NumberFormatException e) {
+      throw new RequestRefusedBeforeExecutionException("Parameter '$decimal' is not a valid decimal number: " + abbreviateMarkerText(text), e);
+    }
+  }
+
+  /** {@code NaN}, {@code PosInfinity} or {@code NegInfinity}: the three doubles a JSON number cannot be, as {@link NonFiniteNumbers} spells them. */
+  private static Double decodeNonFiniteMarker(final String marker, final Object payload) {
+    final Double value = payload instanceof String text ? NonFiniteNumbers.decode(text) : null;
+    if (value == null)
+      throw new RequestRefusedBeforeExecutionException("Parameter '" + marker + "' value must be one of NaN, PosInfinity, NegInfinity, found "
+          + (payload instanceof String text ? abbreviateMarkerText(text) : describeMarkerPayload(payload)));
+    return value;
+  }
+
+  private static Date decodeDateTimeMarker(final Object payload) {
+    // A JSON integer beyond the long range is a BigDecimal, whose longValue() would keep only the low 64 bits
+    if (!(payload instanceof Integer || payload instanceof Long))
+      throw new RequestRefusedBeforeExecutionException(
+          "Parameter '$datetime' value must be epoch milliseconds as an integer, found " + describeMarkerPayload(payload));
+    return new Date(((Number) payload).longValue());
+  }
+
+  private static Object decodeTemporalMarker(final String marker, final Object payload, final Function<String, Object> parser) {
+    if (!(payload instanceof String text))
+      throw new RequestRefusedBeforeExecutionException(
+          "Parameter '" + marker + "' value must be an ISO-8601 string, found " + describeMarkerPayload(payload));
+    try {
+      return parser.apply(text);
+    } catch (final DateTimeParseException e) {
+      throw new RequestRefusedBeforeExecutionException("Parameter '" + marker + "' is not valid ISO-8601: " + e.getMessage(), e);
+    }
+  }
+
+  private static String describeMarkerPayload(final Object payload) {
+    return payload == null ? "null" : payload.getClass().getSimpleName();
+  }
+
+  /** A marker text as it goes into an error message: the request is bounded, but the answer need not repeat all of it. */
+  private static String abbreviateMarkerText(final String text) {
+    return text.length() <= 64 ? text : text.substring(0, 64) + "... (" + text.length() + " characters)";
+  }
+
   private static byte[] decodeBytesMarker(final Object payload) {
     if (payload == null)
-      throw new IllegalArgumentException("Parameter '$bytes' value must be a base64 string, got null");
+      throw new RequestRefusedBeforeExecutionException("Parameter '$bytes' value must be a base64 string, got null");
     if (!(payload instanceof String b64))
-      throw new IllegalArgumentException(
+      throw new RequestRefusedBeforeExecutionException(
           "Parameter '$bytes' value must be a base64 string, found " + payload.getClass().getSimpleName());
     // Try standard base64 (RFC 4648 section 4) first; on failure retry with URL-safe (section 5)
     // so clients using - and _ in place of + and / are accepted transparently.
@@ -815,7 +1235,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       try {
         return Base64.getUrlDecoder().decode(b64);
       } catch (final IllegalArgumentException urlSafeErr) {
-        throw new IllegalArgumentException(
+        throw new RequestRefusedBeforeExecutionException(
             "Parameter '$bytes' is not valid base64 (standard or URL-safe): " + standardErr.getMessage(), standardErr);
       }
     }
@@ -830,7 +1250,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       for (int i = 0; i < list.size(); i++) {
         final Object elem = list.get(i);
         if (!(elem instanceof Number n))
-          throw new IllegalArgumentException(
+          throw new RequestRefusedBeforeExecutionException(
               "Parameter '$int8' element at index " + i + " must be a number, found "
                   + (elem == null ? "null" : elem.getClass().getSimpleName()));
         out[i] = toInt8(n.doubleValue(), i);
@@ -861,7 +1281,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
         out[i] = toInt8(longs[i], i);
       return out;
     }
-    throw new IllegalArgumentException(
+    throw new RequestRefusedBeforeExecutionException(
         "Parameter '$int8' value must be an array of integers in [-128, 127], found "
             + (payload == null ? "null" : payload.getClass().getSimpleName()));
   }
@@ -872,10 +1292,10 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
     // and any value with a non-zero fractional part. Infinity slips through here but is caught by
     // the range check below since +/-Infinity exceeds [-128, 127].
     if (v != Math.floor(v))
-      throw new IllegalArgumentException(
+      throw new RequestRefusedBeforeExecutionException(
           "Parameter '$int8' element at index " + index + " is not an integer value: " + v);
     if (v < -128.0 || v > 127.0)
-      throw new IllegalArgumentException(
+      throw new RequestRefusedBeforeExecutionException(
           "Parameter '$int8' element at index " + index + " is out of byte range [-128, 127]: " + v);
     return (byte) v;
   }
@@ -893,9 +1313,10 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    * still be a status code, is what keeps the streaming encoding from being a weaker contract than the buffered
    * one.
    * <p>
-   * On the two POST operations - whose {@code requiresTransaction()} is true - it also closes two transactional
-   * hazards that {@code GET /query} does not have, since {@code GetQueryHandler.requiresTransaction()} returns
-   * false:
+   * On {@code POST /command}, and on {@code POST /query} when the request asks for the auto-commit wrapper with
+   * {@code autoCommit: true} - the wrapper is otherwise off for {@code POST /query} since #8775, like for
+   * {@code GET /query} - it also closes two transactional hazards that {@code GET /query} does not have, since
+   * {@code GetQueryHandler.requiresTransaction()} returns false:
    * <ul>
    * <li>A failure reported in band lets the auto-commit wrapper see a clean return, so it commits whatever the
    * half-executed statement already wrote. The buffered encoding propagates the exception and rolls back.</li>
@@ -941,7 +1362,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
     }
 
     if (!idempotent)
-      throw new IllegalArgumentException("The streaming encoding is available only for a read-only statement, "
+      throw new RequestRefusedBeforeExecutionException("The streaming encoding is available only for a read-only statement, "
           + "because its rows reach the client before the statement has finished: run this one with "
           + "'Accept: application/json'");
   }

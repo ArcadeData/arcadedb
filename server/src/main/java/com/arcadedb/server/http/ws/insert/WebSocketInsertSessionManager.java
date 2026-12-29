@@ -20,8 +20,10 @@ package com.arcadedb.server.http.ws.insert;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ErrorConcealment;
 import com.arcadedb.server.http.HttpSession;
 import com.arcadedb.server.http.HttpSessionManager;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -29,6 +31,7 @@ import io.undertow.websockets.core.WebSocketChannel;
 
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.UUID;
@@ -73,6 +76,15 @@ public class WebSocketInsertSessionManager {
   private final Timer                                   timer;
   /** Set by {@link #close()}, so a frame racing the shutdown cannot open a session nothing will ever roll back. */
   private volatile boolean                              closed;
+  /**
+   * Test-only hook run by {@link #start} on the calling thread right after the channel claim is released and before
+   * the session is registered - the window a concurrent {@link #closeChannelSessions} has to land in to find a claim
+   * but no session (issue #7471). {@code null} in production, where the only cost is one reference read per
+   * {@code start} frame. A regression test cannot reach that window by timing: a thread parked on the claim's map
+   * bin is not handed the bin when the claim releases it, and the starting thread usually takes it back first
+   * (issue #7975).
+   */
+  volatile Runnable                                     afterChannelClaimForTesting;
   /**
    * Notified when a session is rolled back by something other than its own client, so the client can be told.
    * Its write is one of several independent senders on a {@code /ws} channel; {@code WebSocketFrameSender}
@@ -177,8 +189,14 @@ public class WebSocketInsertSessionManager {
     final DatabaseInternal database;
     final WebSocketInsertSession session;
     try {
-      database = server.getDatabase(databaseName, false, false);
-      session = new WebSocketInsertSession(id, database, user, channelId, options, externalId, externalSession);
+      // Inside the try, so a hook that throws releases the claim like any other failure here.
+      final Runnable afterClaimHook = afterChannelClaimForTesting;
+      if (afterClaimHook != null)
+        afterClaimHook.run();
+
+      database = server.getDatabaseForRequest(databaseName);
+      session = new WebSocketInsertSession(id, database, user, channelId, options, externalId, externalSession,
+          () -> ErrorConcealment.isConcealing(server), server.getRunningQueries());
       // Before it is registered, not after: a session the sweep can see must already know where to send its
       // expiry, or the sweep would have nothing to dispatch to and would roll it back on its own thread.
       session.setChannel(channel);
@@ -261,8 +279,25 @@ public class WebSocketInsertSessionManager {
 
     if (user == null || !user.equals(session.user))
       throw new SecurityException("Insert session '" + sessionId + "' belongs to another user");
+    // (ServerSecurityUser.equals compares by name, so the check above is ownership, not authorization.)
+    // Same name, possibly a NEW object: the principal is replaced when the user is updated (issue #9311). The session
+    // writes with the grants of the live one from now on, not those it started with.
+    session.user = user;
 
     return session;
+  }
+
+  /**
+   * Applies one {@code chunk} frame. A session the chunk closed - a {@code terminate query} stopped it, issue #9838 - is
+   * forgotten at once, so the connection may open another without waiting for the idle sweep to notice it.
+   */
+  public JSONObject applyChunk(final WebSocketInsertSession session, final long chunkSeq, final JSONArray records) {
+    try {
+      return session.applyChunk(chunkSeq, records);
+    } finally {
+      if (session.isClosed())
+        unregister(session);
+    }
   }
 
   /** Ends a session the client itself terminated, and answers with the {@code committed} frame. */
@@ -433,6 +468,23 @@ public class WebSocketInsertSessionManager {
    */
   public boolean hasSessionOnChannel(final UUID channelId) {
     return channelId != null && byChannel.containsKey(channelId);
+  }
+
+  /**
+   * Whether an insert session is open on {@code databaseName}: its transaction lives in the session between two chunks, on no
+   * thread, so a server closing idle databases asks here before it closes one (issue #11068).
+   */
+  public boolean hasSessionOnDatabase(final String databaseName) {
+    for (final WebSocketInsertSession session : sessions.values())
+      if (session.databaseName.equals(databaseName))
+        return true;
+    return false;
+  }
+
+  /** Adds to {@code names} the databases an insert session is open on, read once for a whole idle check (issue #11068). */
+  public void collectSessionDatabaseNames(final Set<String> names) {
+    for (final WebSocketInsertSession session : sessions.values())
+      names.add(session.databaseName);
   }
 
   private void unregister(final WebSocketInsertSession session) {

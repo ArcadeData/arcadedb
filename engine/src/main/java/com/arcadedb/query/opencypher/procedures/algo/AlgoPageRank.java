@@ -19,10 +19,6 @@
 package com.arcadedb.query.opencypher.procedures.algo;
 
 import com.arcadedb.database.Database;
-import com.arcadedb.database.RID;
-import com.arcadedb.exception.RecordNotFoundException;
-import com.arcadedb.graph.Edge;
-import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.olap.GraphAlgorithms;
@@ -35,6 +31,7 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -51,7 +48,8 @@ import java.util.stream.Stream;
  *   <li>dampingFactor (double, default 0.85): probability of following a link</li>
  *   <li>maxIterations (int, default 20): maximum number of iterations</li>
  *   <li>tolerance (double, default 0.0001): convergence threshold</li>
- *   <li>weightProperty (string, default null): edge property to use as weight</li>
+ *   <li>weightProperty (string, default null): edge property to use as weight; every weight must be finite and
+ *       non-negative, or the call is refused</li>
  *   <li>direction (string, default "OUT"): edges rank is pushed along - "OUT", "IN", or "BOTH".
  *       Anything else is rejected rather than coerced, since the three answer different questions</li>
  * </ul>
@@ -70,8 +68,8 @@ import java.util.stream.Stream;
 public class AlgoPageRank extends AbstractAlgoProcedure {
   public static final String NAME = "algo.pagerank";
 
-  /** Starting size of the per-node adjacency buffer the OLTP fallback reuses; it doubles on demand. */
-  private static final int INITIAL_ADJACENCY_CAPACITY = 16;
+  /** The keys the config map may hold: any other is refused, so a misspelt one cannot fall back to its default (issue #11145). */
+  private static final Set<String> CONFIG_KEYS = Set.of("dampingFactor", "direction", "maxIterations", "tolerance", "weightProperty");
 
   @Override
   public String getName() {
@@ -102,7 +100,7 @@ public class AlgoPageRank extends AbstractAlgoProcedure {
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
     validateArgs(args);
 
-    final Map<String, Object> config = args.length > 0 ? extractMap(args[0], "config") : null;
+    final Map<String, Object> config = extractConfig(argOrDefault(args, 0, null), "config", CONFIG_KEYS);
 
     final double dampingFactor = config != null && config.get("dampingFactor") instanceof Number n ?
         n.doubleValue() : 0.85;
@@ -110,72 +108,40 @@ public class AlgoPageRank extends AbstractAlgoProcedure {
         extractInt(n, "maxIterations", 1) : 20;
     final double tolerance = config != null && config.get("tolerance") instanceof Number n ?
         n.doubleValue() : 0.0001;
-    final String weightProperty = config != null ? (String) config.get("weightProperty") : null;
-    final Vertex.DIRECTION direction = extractDirection(config != null ? config.get("direction") : null);
+    final String weightProperty = configString(config, "weightProperty");
+    // OUT, not the BOTH most algorithms default to: rank is pushed along the stored edges
+    final Vertex.DIRECTION direction = extractDirection(config != null ? config.get("direction") : null, Vertex.DIRECTION.OUT);
+    requireInterval("dampingFactor", dampingFactor, 0.0, 1.0);
+    requireNonNegativeFinite("tolerance", tolerance);
 
     final Database db = context.getDatabase();
     final WorkGuard guard = newWorkGuard(context);
 
     // Try CSR-accelerated path (only for unweighted PageRank)
-    final GraphTraversalProvider provider = weightProperty == null ? findProvider(db, null) : null;
+    final GraphTraversalProvider provider = weightProperty == null ? findProvider(db, null, context) : null;
     // Only while the view is not serving pending changes: the GraphAlgorithms kernel below reads its base CSR
     // arrays directly and sizes its result from the base node mapping, which is neither the current graph nor
     // as wide as the id space the view now reports - see GraphTraversalProvider#hasPendingChanges (issue #6792).
-    if (provider instanceof GraphAnalyticalView gav && !gav.hasPendingChanges()) {
+    if (provider instanceof GraphAnalyticalView.Pinned gav && !gav.hasPendingChanges()) {
       context.setVariable(CommandContext.CSR_ACCELERATED_VAR, true);
-      return executeWithCSR(context, gav, dampingFactor, maxIterations, direction, guard);
+      return executeWithCSR(gav, dampingFactor, maxIterations, tolerance, direction, guard);
     }
 
     // Fall back to OLTP path
-    return executeWithOLTP(db, dampingFactor, maxIterations, tolerance, weightProperty, direction, guard);
+    return executeWithOLTP(db, dampingFactor, maxIterations, tolerance, weightProperty, direction, guard, context);
   }
 
-  /**
-   * Resolves the {@code direction} config value, rejecting anything that is neither absent nor one of the three
-   * supported values.
-   * <p>
-   * The three directions answer genuinely different questions - OUT pushes rank along stored edges, IN along
-   * their reverse, BOTH along both - so coercing an unrecognised value to OUT, as this did before, answers a
-   * question the caller did not ask and returns a plausible-looking result rather than an error. {@code
-   * 'INCOMING'} is the case that matters: it is what someone reaching for {@code IN} types, and it used to
-   * silently produce OUT's scores. That was harmless only while IN was broken anyway (see the direction fix in
-   * PR #6956); now that IN works, the silence is the bug.
-   * <p>
-   * Absent and explicitly null both mean "use the default", which is OUT - not BOTH, whatever the shared
-   * {@code direction} note in the docs says about most algorithms.
-   * <p>
-   * Deliberately local rather than routed through {@link com.arcadedb.graph.GraphEngine#parseDirection}: that
-   * helper now rejects an unrecognised value too (issue #6976), but its default for absent/null is BOTH, not
-   * this procedure's OUT - two genuinely different defaults, not one shared behaviour with a wrapper around it.
-   */
-  private Vertex.DIRECTION extractDirection(final Object value) {
-    if (value == null)
-      return Vertex.DIRECTION.OUT;
-    if (!(value instanceof String s))
-      throw new IllegalArgumentException(
-          getName() + "(): direction must be a string, one of OUT, IN or BOTH, got " + value);
-    if ("OUT".equalsIgnoreCase(s))
-      return Vertex.DIRECTION.OUT;
-    if ("IN".equalsIgnoreCase(s))
-      return Vertex.DIRECTION.IN;
-    if ("BOTH".equalsIgnoreCase(s))
-      return Vertex.DIRECTION.BOTH;
-    throw new IllegalArgumentException(
-        getName() + "(): unknown direction '" + s + "', expected one of OUT, IN or BOTH");
-  }
-
-  private Stream<Result> executeWithCSR(final CommandContext context, final GraphAnalyticalView gav,
-      final double dampingFactor, final int maxIterations, final Vertex.DIRECTION direction, final WorkGuard guard) {
+  private Stream<Result> executeWithCSR(final GraphAnalyticalView.Pinned gav,
+      final double dampingFactor, final int maxIterations, final double tolerance, final Vertex.DIRECTION direction,
+      final WorkGuard guard) {
     final int n = gav.getNodeCount();
     if (n == 0)
       return Stream.empty();
 
-    // The CSR kernel has no convergence test at all, so maxIterations alone decides when it stops: the guard is
-    // the only thing that can end a run the caller no longer wants.
-    final double[] scores = GraphAlgorithms.pageRank(gav, dampingFactor, maxIterations, direction, guard::check);
-
-    // Set result count hint for CallStep count-only optimization
-    context.setVariable(CommandContext.RESULT_COUNT_HINT_VAR, (long) n);
+    // The kernel stops on the same convergence test as the OLTP path below, so the two answer the same scores whether a
+    // view serves the call or not (issue #9791). A graph may never converge below the tolerance, so maxIterations is
+    // what ends the run, and the guard is the only thing that can end one the caller no longer wants.
+    final double[] scores = GraphAlgorithms.pageRank(gav, dampingFactor, maxIterations, tolerance, direction, guard::check);
 
     return IntStream.range(0, n).mapToObj(i -> {
       final ResultInternal result = new ResultInternal();
@@ -187,13 +153,11 @@ public class AlgoPageRank extends AbstractAlgoProcedure {
 
   private Stream<Result> executeWithOLTP(final Database db, final double dampingFactor,
       final int maxIterations, final double tolerance, final String weightProperty,
-      final Vertex.DIRECTION direction, final WorkGuard guard) {
-    final List<Vertex> vertices = loadVertices(db, null, newMemoryBudget(db));
-    if (vertices.isEmpty())
+      final Vertex.DIRECTION direction, final WorkGuard guard, final CommandContext context) {
+    final GraphData graph = loadGraphFromRecords(db, null, context);
+    final int n = graph.nodeCount;
+    if (n == 0)
       return Stream.empty();
-
-    final int n = vertices.size();
-    final Map<RID, Integer> ridToIdx = buildRidIndex(vertices);
 
     // Build adjacency once: for each node, the dense ids it pushes rank to, and the matching weights.
     //
@@ -201,67 +165,34 @@ public class AlgoPageRank extends AbstractAlgoProcedure {
     // which to report: OUT pushes along stored edges, IN pushes along their reverse, and BOTH pushes both ways,
     // which is what makes it undirected. Before PR #6956 the OUT walk was unconditional and only BOTH added
     // the reverse one, so an IN request was answered with OUT's adjacency.
-    final int[][] outNeighbors = new int[n][];
-    final double[][] outWeights = weightProperty != null ? new double[n][] : null;
-    final Vertex.DIRECTION[] walks = direction == Vertex.DIRECTION.BOTH ?
-        new Vertex.DIRECTION[] { Vertex.DIRECTION.OUT, Vertex.DIRECTION.IN } :
-        new Vertex.DIRECTION[] { direction };
-    // One growable primitive buffer, reused across every node and copied out at its exact size, rather than a
-    // List<int[]> whose every entry was a one-element array and a List<Double> that boxed every weight: that is
-    // two allocations per EDGE on a path that walks the whole graph.
-    int[] nbrBuf = new int[INITIAL_ADJACENCY_CAPACITY];
-    double[] wtBuf = weightProperty != null ? new double[INITIAL_ADJACENCY_CAPACITY] : null;
-    int edgeStep = 0;
-    for (int i = 0; i < n; i++) {
-      final Vertex v = vertices.get(i);
-      int count = 0;
-
-      for (final Vertex.DIRECTION walk : walks) {
-        for (final Edge edge : v.getEdges(walk)) {
-          // This build walks and deserialises every edge in the graph and had no checkpoint at all: the first
-          // one a call reached was the iteration loop below, so a deadline could not be seen until the whole
-          // adjacency was already materialised. Throttled by EDGE rather than by vertex for the reason
-          // AbstractAlgoProcedure.RecordRowReader gives for the same walk - one supernode can hold millions of
-          // them, and a per-vertex checkpoint would leave that whole node unabortable.
-          guard.checkPeriodically(edgeStep++);
-          try {
-            final Integer neighborIdx = ridToIdx.get(
-                walk == Vertex.DIRECTION.OUT ? edge.getInVertex().getIdentity() : edge.getOutVertex().getIdentity());
-            if (neighborIdx == null)
-              continue;
-            if (count == nbrBuf.length) {
-              nbrBuf = Arrays.copyOf(nbrBuf, count << 1);
-              if (wtBuf != null)
-                wtBuf = Arrays.copyOf(wtBuf, count << 1);
-            }
-            nbrBuf[count] = neighborIdx;
-            if (wtBuf != null) {
-              final Object w = edge.get(weightProperty);
-              wtBuf[count] = w instanceof Number num ? num.doubleValue() : 1.0;
-            }
-            count++;
-          } catch (final RecordNotFoundException e) {
-            GhostEdgeReporter.reportSkipped(e);
-          }
-        }
-      }
-
-      outNeighbors[i] = Arrays.copyOf(nbrBuf, count);
-      if (outWeights != null)
-        outWeights[i] = Arrays.copyOf(wtBuf, count);
+    //
+    // The unweighted rows are read from the edge lists without loading an edge, and the weighted ones from the edge records, which
+    // carry the weight: both are priced against the call's budget as they are built (issue #12554). The heap this method used to
+    // take for them, a record object per vertex and a boxed map beside them, was not priced at all.
+    final int[][] outNeighbors;
+    final double[][] outWeights;
+    if (weightProperty != null) {
+      final GraphData.WeightedAdjacency weighted = graph.weightedAdjacency(guard, direction, weightProperty);
+      // one NaN or infinite weight made every score NaN through the totals it divides by (issue #12957)
+      requireFiniteNonNegativeWeights(weighted, weightProperty, guard);
+      outNeighbors = weighted.neighbors();
+      outWeights = weighted.weights();
+    } else {
+      outNeighbors = graph.adjacency(guard, direction);
+      outWeights = null;
     }
 
-    // Iterate purely in-memory
+    // The scores, which the rows are read from, and the vector the next iteration is summed in
+    graph.memory().reserve(saturatingProduct(n, 2L * DOUBLE_BYTES), "the rank vectors", n + " nodes");
     final double[] scores = new double[n];
-    final double initialScore = 1.0 / n;
-    for (int i = 0; i < n; i++)
-      scores[i] = initialScore;
+    final double[] newScores = new double[n];
+    Arrays.fill(scores, 1.0 / n);
 
     for (int iter = 0; iter < maxIterations; iter++) {
       // maxIterations is a caller-supplied knob and the tolerance break only fires if the graph converges, so the
       // outer loop carries the checkpoint. One iteration is O(n + m), which swallows a flag test whole.
       guard.check();
-      final double[] newScores = new double[n];
+      Arrays.fill(newScores, 0.0);
       double dangling = 0.0;
 
       for (int i = 0; i < n; i++) {
@@ -276,13 +207,20 @@ public class AlgoPageRank extends AbstractAlgoProcedure {
         if (neighbors.length == 0)
           continue;
         if (outWeights != null) {
+          final double[] rowWeights = outWeights[i];
           double totalWeight = 0;
-          for (final double w : outWeights[i])
+          for (final double w : rowWeights)
             totalWeight += w;
           if (totalWeight == 0)
             continue;
+          if (totalWeight == Double.POSITIVE_INFINITY) {
+            // finite weights whose sum overflows: every share became 0 and the node's rank leaked away. The shares are the same
+            // at any common scale of the row, and a power of two changes no digit of them (issue #13634)
+            pushScaledShares(scores[i], neighbors, rowWeights, newScores);
+            continue;
+          }
           for (int j = 0; j < neighbors.length; j++)
-            newScores[neighbors[j]] += scores[i] * outWeights[i][j] / totalWeight;
+            newScores[neighbors[j]] += scores[i] * rowWeights[j] / totalWeight;
         } else {
           final double contribution = scores[i] / neighbors.length;
           for (final int neighbor : neighbors)
@@ -304,9 +242,28 @@ public class AlgoPageRank extends AbstractAlgoProcedure {
 
     return IntStream.range(0, n).mapToObj(i -> {
       final ResultInternal result = new ResultInternal();
-      result.setProperty("node", vertices.get(i).getIdentity());
+      result.setProperty("node", graph.getRID(i));
       result.setProperty("score", scores[i]);
       return (Result) result;
     });
+  }
+
+  /**
+   * Pushes {@code score} along a row whose weights sum to more than a double holds, with every weight multiplied by the power of
+   * two that brings the sum back within one. Nothing is allocated: only such a row, which a graph of ordinary weights never
+   * has, pays the two extra passes.
+   */
+  private static void pushScaledShares(final double score, final int[] neighbors, final double[] rowWeights,
+      final double[] newScores) {
+    double max = 0.0;
+    for (final double w : rowWeights)
+      if (w > max)
+        max = w;
+    final double scale = powerOfTwoScale(max, rowWeights.length, Double.MAX_VALUE);
+    double totalWeight = 0;
+    for (final double w : rowWeights)
+      totalWeight += w * scale;
+    for (int j = 0; j < neighbors.length; j++)
+      newScores[neighbors[j]] += score * (rowWeights[j] * scale) / totalWeight;
   }
 }

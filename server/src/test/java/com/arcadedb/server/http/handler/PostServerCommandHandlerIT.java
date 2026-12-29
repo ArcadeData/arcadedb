@@ -20,6 +20,7 @@ package com.arcadedb.server.http.handler;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
 import org.junit.jupiter.api.Test;
@@ -33,6 +34,8 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Base64;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -179,7 +182,9 @@ class PostServerCommandHandlerIT extends BaseGraphServerTest {
         CREATE USER {"name":"shortpwuser","password":"short"}
         """);
 
-    assertThat(response.statusCode()).isEqualTo(403);
+    // 400 and not 403: a credential the policy refuses is a malformed request the caller can fix, and it is the answer
+    // POST /api/v1/server/users gives for the same body (issue #14075)
+    assertThat(response.statusCode()).isEqualTo(400);
     assertThat(response.body()).contains("User password too short");
   }
 
@@ -212,6 +217,22 @@ class PostServerCommandHandlerIT extends BaseGraphServerTest {
   }
 
   /**
+   * Issue #15541: a setting no database reads was stored in the database's configuration.json, passwords included. Refused as
+   * ALTER DATABASE refuses it, whatever the spelling of the key.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "`arcadedb.ssl.keyStorePassword`", "SSL.keystorepassword", "arcadedb.server.name", "arcadedb.profile" })
+  void databaseSettingRefusesASettingOfAnotherScope(final String key) throws Exception {
+    final HttpResponse<String> response = executeServerCommand("set database setting graph " + key + " value15541");
+
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
+    assertThat(response.body()).contains("cannot be set per database").doesNotContain("value15541");
+    final Database database = getServer(0).getDatabaseForOperator("graph");
+    assertThat(database.getConfiguration().hasValue(key.replace("`", ""))).isFalse();
+    assertThat(Files.readString(Path.of(database.getDatabasePath(), "configuration.json"))).doesNotContain("value15541");
+  }
+
+  /**
    * Test server information commands with different case variations
    */
   @ParameterizedTest
@@ -231,17 +252,13 @@ class PostServerCommandHandlerIT extends BaseGraphServerTest {
    */
   @Test
   void clusterCommandsCaseSensitivity() throws Exception {
-    // ALIGN DATABASE command is only available if the database supports it
-    // We'll test it but expect it might not be supported in all configurations
-    HttpResponse<String> response = executeServerCommand("ALIGN DATABASE graph");
-    // Could be 200 (success) or 500 (not supported)
-    assertThat(response.statusCode()).isIn(200, 500);
-
-    response = executeServerCommand("align database graph");
-    assertThat(response.statusCode()).isIn(200, 500);
-
-    response = executeServerCommand("Align Database graph");
-    assertThat(response.statusCode()).isIn(200, 500);
+    // Every case variation reaches the command: no database aligns its replicas, which is refused as the caller's error
+    // naming the statement (issue #11796), never as the 500 of a bare UnsupportedOperationException
+    for (final String command : new String[] { "ALIGN DATABASE graph", "align database graph", "Align Database graph" }) {
+      final HttpResponse<String> response = executeServerCommand(command);
+      assertThat(response.statusCode()).as(command).isEqualTo(400);
+      assertThat(response.body()).as(command).contains("ALIGN DATABASE is not supported");
+    }
   }
 
   /**

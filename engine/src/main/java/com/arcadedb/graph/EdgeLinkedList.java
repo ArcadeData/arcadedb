@@ -20,11 +20,13 @@ package com.arcadedb.graph;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.BrokenChunkChainException;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -52,9 +54,23 @@ import java.util.logging.Level;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class EdgeLinkedList {
+  /**
+   * How many chunks a removal walk passes before it records the chunks it reads in the transaction's
+   * {@link EdgeEntryLocator} (issue #13490). The first chunks of a list are its smallest (they double in size up to
+   * {@code LocalDatabase.MAX_RECOMMENDED_EDGE_LIST_CHUNK_SIZE}), so a list this short costs little to walk and nothing is
+   * recorded for the common vertex of a few edges.
+   */
+  static final int LOCATE_FROM_DEPTH = 3;
+  /** The most bytes one entry takes in a chunk: its four numbers (edge and vertex bucket and position), at most 10 bytes each. */
+  private static final int MAX_ENTRY_SIZE = 4 * 10;
+
   protected final Vertex vertex;
   protected final Vertex.DIRECTION direction;
   private EdgeSegment lastSegment;
+  // THE TWINS OF THE LIGHTWEIGHT EDGES THE ITERATIONS OF THIS LIST READ, COUNTED ONLY WHEN ASKED (ISSUE #10008). A CHAIN
+  // OF A STRIPED LIST SHARES THE ONE OF THE WHOLE LIST, WHICH IS WHAT IT COUNTS
+  private EdgeLinkedList  censusOwner;
+  private LightEdgeCensus census;
 
   public EdgeLinkedList(final Vertex vertex, final Vertex.DIRECTION direction, final EdgeSegment lastSegment) {
     this.vertex = vertex;
@@ -65,13 +81,45 @@ public class EdgeLinkedList {
   public Iterator<Pair<RID, RID>> entryIterator(final String... edgeTypes) {
     if (edgeTypes == null || edgeTypes.length == 0)
       return new EdgeVertexIterator(lastSegment, vertex.getIdentity(), direction);
-    return new EdgeVertexIteratorFilter((DatabaseInternal) vertex.getDatabase(), lastSegment, edgeTypes);
+    return new EdgeVertexIteratorFilter((DatabaseInternal) vertex.getDatabase(), lastSegment, edgeTypes, vertex.getIdentity(),
+        direction);
+  }
+
+  /**
+   * {@link #entryIterator} for a caller that takes an entry it does not find for a removed one: a part of the list that cannot be read
+   * right now is a {@link ConcurrentModificationException} to retry, never a shorter list.
+   */
+  public Iterator<Pair<RID, RID>> wholeEntryIterator() {
+    return entryIterator();
   }
 
   public Iterator<Edge> edgeIterator(final String... edgeTypes) {
-    if (edgeTypes == null || edgeTypes.length == 0)
-      return new EdgeIterator(lastSegment, vertex.getIdentity(), direction);
-    return new EdgeIteratorFilter((DatabaseInternal) vertex.getDatabase(), vertex, direction, lastSegment, edgeTypes);
+    if (isUnfiltered(edgeTypes))
+      return withCensus(new EdgeIterator(lastSegment, vertex.getIdentity(), direction));
+    return withCensus(new EdgeIteratorFilter((DatabaseInternal) vertex.getDatabase(), vertex, direction, lastSegment, edgeTypes));
+  }
+
+  /**
+   * The census of the lightweight edges of this list (see {@link LightEdgeCensus}), created on the first lightweight
+   * edge an iteration hands out: one small object per list read that holds lightweight edges, the counting itself
+   * deferred until an edge needs its occurrence twice.
+   */
+  LightEdgeCensus lightEdgeCensus() {
+    if (censusOwner != null)
+      return censusOwner.lightEdgeCensus();
+    if (census == null)
+      census = new LightEdgeCensus((DatabaseInternal) vertex.getDatabase(), vertex.getIdentity(), direction);
+    return census;
+  }
+
+  /** Makes this chain of a striped list count its twins with the whole list it belongs to. */
+  void shareCensusWith(final EdgeLinkedList owner) {
+    this.censusOwner = owner;
+  }
+
+  private <T extends ResettableIteratorBase<Edge>> T withCensus(final T iterator) {
+    iterator.setCensusSource(this);
+    return iterator;
   }
 
   /**
@@ -87,9 +135,10 @@ public class EdgeLinkedList {
    * following a ghost fails and the traversals skip it.
    */
   public Iterator<Edge> edgeIteratorKnowingEndpoints(final String... edgeTypes) {
-    if (edgeTypes == null || edgeTypes.length == 0)
-      return new EdgeIterator(lastSegment, vertex.getIdentity(), direction, true);
-    return new EdgeIteratorFilter((DatabaseInternal) vertex.getDatabase(), vertex, direction, lastSegment, edgeTypes, true);
+    if (isUnfiltered(edgeTypes))
+      return withCensus(new EdgeIterator(lastSegment, vertex.getIdentity(), direction, true));
+    return withCensus(
+        new EdgeIteratorFilter((DatabaseInternal) vertex.getDatabase(), vertex, direction, lastSegment, edgeTypes, true));
   }
 
   /**
@@ -104,7 +153,21 @@ public class EdgeLinkedList {
    * legitimately skipped on a READ - see {@code StripedEdgeList.addChain}.
    */
   public Iterator<Edge> edgeIteratorForRemoval() {
-    return edgeIterator();
+    return edgeIteratorForRemoval(null);
+  }
+
+  /**
+   * {@link #edgeIteratorForRemoval()} that passes over the self-loops {@code deletedSelfLoops} holds, on the pointers read from
+   * the segment: the incoming walk of a vertex being deleted, whose outgoing walk already deleted them (issues #10369, #10520).
+   * Only those: a self-loop entry the outgoing walk did not delete is yielded like any other.
+   *
+   * @param deletedSelfLoops the self-loops to pass over, or {@code null} to yield every entry
+   */
+  Iterator<Edge> edgeIteratorForRemoval(final DeletedSelfLoops deletedSelfLoops) {
+    final EdgeIterator iterator = withCensus(new EdgeIterator(lastSegment, vertex.getIdentity(), direction));
+    iterator.skipDeletedSelfLoops(deletedSelfLoops);
+    iterator.forRemoval();
+    return iterator;
   }
 
   /**
@@ -153,17 +216,17 @@ public class EdgeLinkedList {
    * this walk could not pin would leave the collection reading a page it never pinned, which is the exact window
    * this whole mechanism exists to close.
    * <p>
-   * The self-reference guard matches every other walk in this class: a chunk pointing at itself ends the chain
-   * instead of looping forever. A longer cycle would hang here exactly as it already hangs {@link #deleteAll},
-   * which walks the same chain immediately afterwards, so this adds no exposure that was not there.
+   * The cycle guard matches every other walk in this class: a chunk pointing at itself, or a longer cycle (#8713),
+   * ends the chain instead of looping forever.
    */
   protected final EdgeSegment anchorChain(final RID headRID) {
     final EdgeSegment head = loadChunkForWrite(headRID);
     EdgeSegment current = head;
+    final ChainCycleGuard guard = new ChainCycleGuard(headRID);
     while (true) {
       try {
         final RID previousRID = current.getPreviousRID();
-        if (previousRID == null || previousRID.equals(current.getIdentity()))
+        if (previousRID == null || previousRID.equals(current.getIdentity()) || guard.revisits(previousRID))
           return head;
         current = loadChunkForWrite(previousRID);
       } catch (final ConcurrentModificationException | BrokenChunkChainException | SerializationException
@@ -190,24 +253,44 @@ public class EdgeLinkedList {
    */
   public Iterator<Edge> edgeIteratorConnectedTo(final RID neighbor, final String... edgeTypes) {
     final ResettableIteratorBase<Edge> iterator;
-    if (edgeTypes == null || edgeTypes.length == 0)
+    if (isUnfiltered(edgeTypes))
       iterator = new EdgeIterator(lastSegment, vertex.getIdentity(), direction);
     else
       iterator = new EdgeIteratorFilter((DatabaseInternal) vertex.getDatabase(), vertex, direction, lastSegment, edgeTypes);
     iterator.setNeighborVertexFilter(neighbor);
+    iterator.setCensusSource(this);
     return iterator;
   }
 
   public Iterator<Vertex> vertexIterator(final String... edgeTypes) {
-    if (edgeTypes == null || edgeTypes.length == 0)
-      return new VertexIterator((DatabaseInternal) vertex.getDatabase(), lastSegment);
-    return new VertexIteratorFilter((DatabaseInternal) vertex.getDatabase(), lastSegment, edgeTypes);
+    if (isUnfiltered(edgeTypes))
+      return new VertexIterator((DatabaseInternal) vertex.getDatabase(), lastSegment, vertex.getIdentity(), direction);
+    return new VertexIteratorFilter((DatabaseInternal) vertex.getDatabase(), lastSegment, edgeTypes, vertex.getIdentity(),
+        direction);
   }
 
   public Iterator<RID> ridIterator(final String... edgeTypes) {
-    if (edgeTypes == null || edgeTypes.length == 0)
+    return entryRidIterator(edgeTypes);
+  }
+
+  /**
+   * {@link #ridIterator}, with the RID of the edge each entry names available on request: no record is read, and the edge pointer
+   * is decoded only if it is asked for (issue #10148, see {@link EdgeEntryRIDIterator}).
+   */
+  public EdgeEntryRIDIterator entryRidIterator(final String... edgeTypes) {
+    if (isUnfiltered(edgeTypes))
       return new RIDIterator(lastSegment);
     return new RIDIteratorFilter((DatabaseInternal) vertex.getDatabase(), lastSegment, edgeTypes);
+  }
+
+  /**
+   * Every entry of the list, one per step and in no particular order, no record read: for a caller that decides from how
+   * long the list is. Null when a part of the list cannot be loaded, where a read walk would skip it and the list would
+   * look shorter than it is (see {@code StripedEdgeList.addChain}). On the classic layout the list is one chain, and a
+   * chunk of it that cannot be loaded escapes as it does from every walk.
+   */
+  Iterator<RID> wholeEntryRidIterator() {
+    return entryRidIterator();
   }
 
   /**
@@ -217,11 +300,13 @@ public class EdgeLinkedList {
    */
   public boolean containsLightEdge(final int edgeTypeBucketId, final RID vertexRID) {
     EdgeSegment current = lastSegment;
+    final ChainCycleGuard guard = newCycleGuard();
+    final char walkMark = walkMark();
     while (current != null) {
       if (current.containsLightEdge(edgeTypeBucketId, vertexRID))
         return true;
 
-      current = previousOf(current);
+      current = previousOf(current, guard, walkMark);
     }
 
     return false;
@@ -229,11 +314,13 @@ public class EdgeLinkedList {
 
   public boolean containsEdge(final RID rid) {
     EdgeSegment current = lastSegment;
+    final ChainCycleGuard guard = newCycleGuard();
+    final char walkMark = walkMark();
     while (current != null) {
       if (current.containsEdge(rid))
         return true;
 
-      current = previousOf(current);
+      current = previousOf(current, guard, walkMark);
     }
 
     return false;
@@ -243,14 +330,16 @@ public class EdgeLinkedList {
     final JSONArray array = new JSONArray();
 
     EdgeSegment current = lastSegment;
+    final ChainCycleGuard guard = newCycleGuard();
+    final char walkMark = walkMark();
     while (current != null) {
       final JSONObject j = current.toJSON(false);
-      if (j.has("array")) {
-        final JSONArray a = j.getJSONArray("array");
+      if (j.has("entries")) {
+        final JSONArray a = j.getJSONArray("entries");
         for (int i = 0; i < a.length(); ++i)
-          array.put(a.getString(i));
+          array.put(a.getJSONObject(i));
       }
-      current = previousOf(current);
+      current = previousOf(current, guard, walkMark);
     }
 
     return array;
@@ -258,12 +347,14 @@ public class EdgeLinkedList {
 
   public RID getFirstEdgeConnectedToVertex(final RID ridVertex, final int[] edgeBucketFilter) {
     EdgeSegment current = lastSegment;
+    final ChainCycleGuard guard = newCycleGuard();
+    final char walkMark = walkMark();
     while (current != null) {
       final RID edgeConnectedToVertex = current.getFirstEdgeConnectedToVertex(ridVertex, edgeBucketFilter);
       if (edgeConnectedToVertex != null)
         return edgeConnectedToVertex;
 
-      current = previousOf(current);
+      current = previousOf(current, guard, walkMark);
     }
 
     return null;
@@ -293,15 +384,28 @@ public class EdgeLinkedList {
 
   public boolean containsVertex(final RID rid, final int[] edgeBucketFilter) {
     EdgeSegment current = lastSegment;
+    final ChainCycleGuard guard = newCycleGuard();
+    final char walkMark = walkMark();
     while (current != null) {
       final RID edgeConnectedToVertex = current.getFirstEdgeConnectedToVertex(rid, edgeBucketFilter);
       if (edgeConnectedToVertex != null)
         return true;
 
-      current = previousOf(current);
+      current = previousOf(current, guard, walkMark);
     }
 
     return false;
+  }
+
+  private ChainCycleGuard newCycleGuard() {
+    return new ChainCycleGuard(lastSegment == null ? null : lastSegment.getIdentity());
+  }
+
+  /**
+   * For the walks that delete what they visit: O(chunks) memory, allocated lazily on the first hop.
+   */
+  private ChainCycleGuard newExactCycleGuard() {
+    return ChainCycleGuard.exact(lastSegment == null ? null : lastSegment.getIdentity());
   }
 
   /**
@@ -310,18 +414,65 @@ public class EdgeLinkedList {
    * of the chain shares (see {@link ResettableIteratorBase#moveToPreviousChunk()}) and {@code CHECK DATABASE} reports.
    * Every walk in this class hops through here or {@link #previousRIDOf}, so none can be the one left without the
    * guard: {@link #count} was, and hung the thread running an ordinary degree query on such a chain (issue #8568).
+   * <p>
+   * The hop itself is {@link EdgeSegment#getPrevious(char)}, the resolver the iterators use, with the mark the walk took when it
+   * began: a chunk a concurrent commit deleted behind the walk's image is passed, or answers the retryable conflict, instead of
+   * the {@link RecordNotFoundException} a raw lookup answered to the degree count and the containment probes (issue #12019).
+   */
+  private static EdgeSegment previousOf(final EdgeSegment current, final ChainCycleGuard guard, final char walkMark) {
+    final RID previousRID = previousRIDOf(current, guard);
+    if (previousRID == null)
+      return null;
+    // THE SAME RESOLVER THE ITERATORS HOP THROUGH (#12019): A CHUNK THE OPEN TRANSACTION DELETED IS PASSED (#11234), AND ONE A COMMIT
+    // DELETED SINCE THE WALK BEGAN IS PASSED FROM THE NEWEST COMMITTED IMAGE OF CURRENT, OR ANSWERS THE RETRYABLE CONFLICT WHEN THE
+    // WALK LOST ITS PLACE (#11713). ONLY A POINTER DANGLING WITH NO COMMIT IN BETWEEN STILL ANSWERS RecordNotFoundException
+    final EdgeSegment previous = current.getPrevious(walkMark);
+    if (previous == null)
+      return null;
+    // THE CHUNK REACHED THROUGH A RELINK IS NOT THE ONE THE GUARD WAS SHOWN: IT ENDS THE WALK ON THE SAME TERMS
+    final RID reached = previous.getIdentity();
+    if (!reached.equals(previousRID) && (reached.equals(current.getIdentity()) || (guard != null && guard.revisits(reached))))
+      return null;
+    return previous;
+  }
+
+  /**
+   * The chunk before {@code current} for the callers that do not walk the chain (only the self-pointer is checked).
    */
   private EdgeSegment previousOf(final EdgeSegment current) {
-    final RID previousRID = previousRIDOf(current);
-    return previousRID == null ? null : (EdgeSegment) ((DatabaseInternal) vertex.getDatabase()).lookupByRID(previousRID, true);
+    return previousOf(current, null, walkMark());
+  }
+
+  /**
+   * The mark of a walk of this list that begins now, taken once per walk (as {@link ResettableIteratorBase} does): a chunk found
+   * gone during the walk is judged against the commits published since then (issue #12019).
+   */
+  private char walkMark() {
+    return ((DatabaseInternal) vertex.getDatabase()).graphWalkMark();
   }
 
   /**
    * {@link #previousOf} for the walks that hop by RID; null on a self-referencing chunk.
    */
-  private static RID previousRIDOf(final EdgeSegment current) {
+  private static RID previousRIDOf(final EdgeSegment current, final ChainCycleGuard guard) {
     final RID previousRID = current.getPreviousRID();
-    return previousRID == null || previousRID.equals(current.getIdentity()) ? null : previousRID;
+    if (previousRID == null || previousRID.equals(current.getIdentity()))
+      return null;
+    // A LONGER CYCLE (A -> B -> A) ENDS THE WALK TOO (#8713)
+    return guard != null && guard.revisits(previousRID) ? null : previousRID;
+  }
+
+  /**
+   * Whether a walk yields every entry. With no type asked for it does, unless the list can hold edges of a linked database the caller may
+   * not access (issue #15819): those are left out, by the filter a walk over some types has anyway.
+   */
+  private boolean isUnfiltered(final String[] edgeTypes) {
+    return (edgeTypes == null || edgeTypes.length == 0) && (direction == Vertex.DIRECTION.OUT || !DatabaseLinks.canHideEdges(
+        (DatabaseInternal) vertex.getDatabase()));
+  }
+
+  private static RID previousRIDOf(final EdgeSegment current) {
+    return previousRIDOf(current, null);
   }
 
   /**
@@ -333,40 +484,59 @@ public class EdgeLinkedList {
    *                  {@code MultiValue.getSize} - do not see a {@code SchemaException}.
    */
   public long count(final String... edgeTypes) {
-    long total = 0;
-
-    final Set<Integer> fileIdToFilter;
-    if (edgeTypes != null && edgeTypes.length > 0) {
-      fileIdToFilter = new HashSet<>();
-      final Schema schema = vertex.getDatabase().getSchema();
-      for (final String edgeType : edgeTypes) {
-        if (!schema.existsType(edgeType))
-          continue;
-        fileIdToFilter.addAll(schema.getType(edgeType).getBucketIds(true));
-      }
-      if (fileIdToFilter.isEmpty())
+    // THE SAME PRIMITIVE BUCKET MASK THE FILTERED ITERATORS USE (#8417): NO BOXED SET BUILT AND PROBED PER CALL (#9539)
+    final EdgeBucketMask mask;
+    if (!isUnfiltered(edgeTypes)) {
+      mask = EdgeBucketMask.of((DatabaseInternal) vertex.getDatabase(), edgeTypes);
+      if (mask == null)
         return 0;
     } else
-      fileIdToFilter = null;
+      mask = null;
 
+    long total = 0;
     EdgeSegment current = lastSegment;
+    final ChainCycleGuard guard = newCycleGuard();
+    final char walkMark = walkMark();
     while (current != null) {
-      total += current.count(fileIdToFilter);
-      current = previousOf(current);
+      total += current.count(mask);
+      current = previousOf(current, guard, walkMark);
     }
 
     return total;
   }
 
+  /**
+   * Counts the entries of the list against several filters in one walk of the chain: {@code counts[i]} is incremented
+   * for every entry whose edge bucket {@code edgeMasks[i]} accepts (null for any) and whose far-end vertex bucket
+   * {@code neighborMasks[i]} accepts (null for any), leaving out the self loops of the filters {@code skipSelfLoops}
+   * flags (null for none). Neither the edge nor the neighbor record is loaded, so a light edge counts like a regular
+   * one and a label on the far end is checked on the bucket the entry already carries (issue #9539). See
+   * {@link EdgeSegment#countInto}.
+   */
+  public void countInto(final EdgeBucketMask[] edgeMasks, final EdgeBucketMask[] neighborMasks, final boolean[] skipSelfLoops,
+      final long[] counts) {
+    final RID owner = skipSelfLoops != null ? vertex.getIdentity() : null;
+    EdgeSegment current = lastSegment;
+    final ChainCycleGuard guard = newCycleGuard();
+    final char walkMark = walkMark();
+    while (current != null) {
+      current.countInto(edgeMasks, neighborMasks, skipSelfLoops, owner, counts);
+      current = previousOf(current, guard, walkMark);
+    }
+  }
+
   public void add(final RID edgeRID, final RID vertexRID) {
     final DatabaseInternal database = (DatabaseInternal) vertex.getDatabase();
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null)
+      // #15840: whichever way this append is committed, the vertex must not have been deleted meanwhile
+      tx.noteEdgeListOwner(vertex.getIdentity());
     if (lastSegment.add(edgeRID, vertexRID)) {
       database.updateRecord(lastSegment);
       // Record the in-chunk append as commutative: at commit, a page-version conflict on this chunk caused only
       // by concurrent appends can be resolved by replaying the append instead of retrying the whole transaction.
-      final TransactionContext tx = database.getTransactionIfExists();
       if (tx != null)
-        tx.trackEdgeAppend(lastSegment.getIdentity(), edgeRID, vertexRID);
+        tx.trackEdgeAppend(lastSegment.getIdentity(), edgeRID, vertexRID, vertex.getIdentity(), direction == Vertex.DIRECTION.OUT);
     } else {
       // CHUNK FULL: the one place that already rewrites the vertex record, so promotion to the super-node
       // striped layout (#5156) costs no extra write here.
@@ -379,8 +549,8 @@ public class EdgeLinkedList {
       // would orphan the concurrent chunk (lost edges) - surface a retryable conflict instead.
       final MutableVertex modifiableV = vertex.modify();
       final RID reloadedHead = direction == Vertex.DIRECTION.OUT ?
-          modifiableV.getOutEdgesHeadChunk() :
-          modifiableV.getInEdgesHeadChunk();
+          modifiableV.peekOutEdgesHeadChunk() :
+          modifiableV.peekInEdgesHeadChunk();
       if (reloadedHead != null && !reloadedHead.equals(lastSegment.getIdentity()))
         throw new ConcurrentModificationException(
             "Edge list " + direction + " head of vertex " + vertex.getIdentity() + " changed by a concurrent transaction");
@@ -394,14 +564,9 @@ public class EdgeLinkedList {
       // createRecord poisons the new chunk's page for the append-merge (a new chunk cannot be rebased).
       database.createRecord(newChunk, database.getSchema().getBucketById(lastSegment.getIdentity().getBucketId()).getName());
 
-      if (direction == Vertex.DIRECTION.OUT)
-        modifiableV.setOutEdgesHeadChunk(newChunk.getIdentity());
-      else
-        modifiableV.setInEdgesHeadChunk(newChunk.getIdentity());
-
       lastSegment = newChunk;
 
-      modifiableV.save();
+      GraphEngine.writeEdgeListHead(database, modifiableV, direction, newChunk.getIdentity());
     }
   }
 
@@ -409,6 +574,10 @@ public class EdgeLinkedList {
     final Set<Record> recordsToUpdate = new HashSet<>();
 
     final DatabaseInternal database = (DatabaseInternal) vertex.getDatabase();
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null)
+      // #15840: see add()
+      tx.noteEdgeListOwner(vertex.getIdentity());
 
     Vertex currentVertex = vertex;
 
@@ -433,14 +602,16 @@ public class EdgeLinkedList {
         if (currentVertex == vertex) {
           // First flip of this batch: same stale-head guard as add() (modify() may have reloaded the record).
           final RID reloadedHead = direction == Vertex.DIRECTION.OUT ?
-              modifiableV.getOutEdgesHeadChunk() :
-              modifiableV.getInEdgesHeadChunk();
+              modifiableV.peekOutEdgesHeadChunk() :
+              modifiableV.peekInEdgesHeadChunk();
           if (reloadedHead != null && !reloadedHead.equals(lastSegment.getIdentity()))
             throw new ConcurrentModificationException(
                 "Edge list " + direction + " head of vertex " + vertex.getIdentity() + " changed by a concurrent transaction");
         }
         currentVertex = modifiableV;
 
+        // The pointer is written with the batch below, without events: the edits the instance carries are not (issue #10207)
+        GraphEngine.saveUnannouncedEdits(database, modifiableV);
         if (direction == Vertex.DIRECTION.OUT)
           modifiableV.setOutEdgesHeadChunk(newChunk.getIdentity());
         else
@@ -452,17 +623,32 @@ public class EdgeLinkedList {
       }
     }
 
-    // addAll batches its updateRecord calls and does not register individual appends: exclude every touched
-    // edge page from the append-merge so a concurrent-append rebase can never lose these edges.
-    final TransactionContext tx = database.getTransactionIfExists();
+    // addAll batches its updateRecord calls and does not register individual appends: every touched segment is
+    // written as a rewrite, excluding its page from the append-merge so a concurrent-append rebase can never lose these
+    // edges.
     for (final Record r : recordsToUpdate) {
-      database.updateRecord(r);
-      if (tx != null && r instanceof MutableEdgeSegment segment)
-        tx.poisonEdgeAppendPage(segment.getIdentity());
+      // A vertex is in the set for its head pointer only: its own bookkeeping, which no listener hears (issue #10207)
+      if (r instanceof MutableVertex)
+        database.updateRecordWithoutEvents(r);
+      else if (r instanceof EdgeSegment segment) {
+        updateRewrittenSegment(database, segment);
+        // #11590: the batch read this chunk to append to it, which is not a read of the application
+        if (tx != null && segment.getIdentity() != null)
+          tx.noteChunkAppendedInWindow(segment.getIdentity());
+      }
+      else
+        // THE SET HOLDS NOTHING BUT THE VERTEX AND THE SEGMENTS THE BATCH WROTE TO
+        throw new IllegalStateException("Unexpected record " + r.getIdentity() + " in the batch of edge list " + direction
+            + " of vertex " + vertex.getIdentity());
     }
   }
 
-  public void removeEdge(final Edge edge) {
+  /**
+   * Removes the entry of {@code edge} from this list.
+   *
+   * @return the number of entries removed: 1, or 0 when the list, as this transaction reads it, holds none
+   */
+  public int removeEdge(final Edge edge) {
     final RID rid = edge.getIdentity();
     final boolean byEdgeRID = rid.getPosition() > -1;
     // A lightweight edge has no record to point at, so it is located by (edge type bucket, far endpoint) instead -
@@ -471,8 +657,15 @@ public class EdgeLinkedList {
     final int edgeTypeBucketId = rid.getBucketId();
     final RID targetVertexRID = byEdgeRID ? null : (direction == Vertex.DIRECTION.OUT ? edge.getIn() : edge.getOut());
 
+    // #13490: a removal from a long list goes straight to the chunk an earlier walk of this transaction found the entry in
+    final TransactionContext tx = byEdgeRID ? ((DatabaseInternal) vertex.getDatabase()).getTransactionIfExists() : null;
+    if (tx != null && removeFromLocatedChunk(tx, rid))
+      return 1;
+
     RID prevBrowsedRID = null;
     EdgeSegment current = lastSegment;
+    final ChainCycleGuard guard = newCycleGuard();
+    int depth = 0;
     while (current != null) {
       // #5155: walk the chain with unanchored reads. A chunk that does not hold the target is read-only, so
       // anchoring it (loadChunkForWrite -> fetchPageInTransaction -> page.modify()) would copy its whole page
@@ -489,20 +682,94 @@ public class EdgeLinkedList {
             modifiable.removeEdge(rid) :
             modifiable.removeLightEdge(edgeTypeBucketId, targetVertexRID);
         if (deleted > 0) {
+          // What is left of the chunk is recorded too: in a list emptied oldest first, the next removals are its own entries
+          if (tx != null && depth >= LOCATE_FROM_DEPTH)
+            tx.getEdgeEntryLocator(true).record(vertex.getIdentity(), direction, modifiable);
           updateSegment(modifiable, prevBrowsedRID);
-          break;
+          return 1;
         }
       }
 
+      // #13490: a chunk this deep into the list is recorded, so that the next removal of one of its entries does not walk here
+      if (tx != null && depth >= LOCATE_FROM_DEPTH)
+        tx.getEdgeEntryLocator(true).record(vertex.getIdentity(), direction, current);
+      ++depth;
+
       prevBrowsedRID = current.getIdentity();
-      final RID prevRID = previousRIDOf(current);
+      final RID prevRID = previousRIDOf(current, guard);
       current = prevRID == null ? null : readChunk(prevRID);
     }
+    return 0;
+  }
+
+  /**
+   * Takes the entry of the edge {@code rid} out of the chunk an earlier removal walk of the transaction found it in (issue
+   * #13490), without walking the list to it.
+   * <p>
+   * The chunk is only a candidate ({@link EdgeEntryLocator}): it is read and must still hold the entry, or the removal walks as
+   * it always did.
+   *
+   * @return true when the entry was taken out
+   */
+  private boolean removeFromLocatedChunk(final TransactionContext tx, final RID rid) {
+    final EdgeEntryLocator locator = tx.getEdgeEntryLocator(false);
+    if (locator == null || lastSegment == null)
+      return false;
+    final RID chunkRID = locator.chunkOf(vertex.getIdentity(), direction, rid);
+    if (chunkRID == null || tx.isDeletedInTransaction(chunkRID))
+      return false;
+
+    final EdgeSegment chunk;
+    try {
+      if (!(((DatabaseInternal) vertex.getDatabase()).lookupByRID(chunkRID, true) instanceof EdgeSegment segment))
+        return false;
+      chunk = segment;
+    } catch (final RecordNotFoundException e) {
+      // Deleted since it was recorded: the walk answers
+      return false;
+    }
+    if (!chunk.containsEdge(rid))
+      return false;
+
+    // Read-only probe above, anchored write below: the same two steps as the walk (#5155)
+    final EdgeSegment modifiable = loadChunkForWrite(chunkRID);
+    // A chunk the removal empties is deleted and the chain relinked around it, from the chunk in front of it (see updateSegment),
+    // which has to be found in THIS chain: a striped list keeps several chains for one vertex, and the located chunk can be in
+    // another one, whose own removal then takes the entry out. Whether it empties is read on the anchored copy, which a
+    // concurrent commit may have changed since the probe, and the entries are counted only when they can be a single one.
+    RID inFront = null;
+    if (!chunkRID.equals(lastSegment.getIdentity())
+        && modifiable.getUsed() - MutableEdgeSegment.CONTENT_START_POSITION <= MAX_ENTRY_SIZE && modifiable.count(null) < 2) {
+      inFront = chunkInFrontOf(chunkRID);
+      if (inFront == null)
+        return false;
+    }
+    if (modifiable.removeEdge(rid) == 0)
+      return false;
+    updateSegment(modifiable, inFront);
+    return true;
+  }
+
+  /**
+   * The chunk of this chain whose previous pointer names {@code chunkRID}, found by following the pointers from the head without
+   * reading any entry, or {@code null} when the chain does not reach it.
+   */
+  private RID chunkInFrontOf(final RID chunkRID) {
+    EdgeSegment current = lastSegment;
+    final ChainCycleGuard guard = newCycleGuard();
+    while (current != null) {
+      final RID prevRID = previousRIDOf(current, guard);
+      if (chunkRID.equals(prevRID))
+        return current.getIdentity();
+      current = prevRID == null ? null : readChunk(prevRID);
+    }
+    return null;
   }
 
   public void removeEdgeRID(final RID edge) {
     RID prevBrowsedRID = null;
     EdgeSegment current = lastSegment;
+    final ChainCycleGuard guard = newCycleGuard();
     while (current != null) {
       // #5155: probe read-only, anchor only the chunk that actually holds the edge (see removeEdge).
       if (current.containsEdge(edge)) {
@@ -513,7 +780,7 @@ public class EdgeLinkedList {
         }
       }
       prevBrowsedRID = current.getIdentity();
-      final RID prevRID = previousRIDOf(current);
+      final RID prevRID = previousRIDOf(current, guard);
       current = prevRID == null ? null : readChunk(prevRID);
     }
   }
@@ -521,8 +788,9 @@ public class EdgeLinkedList {
   public void removeVertex(final RID vertexRID) {
     RID prevBrowsedRID = null;
     EdgeSegment current = lastSegment;
+    final ChainCycleGuard guard = newExactCycleGuard();
     while (current != null) {
-      final RID nextRID = previousRIDOf(current);
+      final RID nextRID = previousRIDOf(current, guard);
       // #5155: a chunk with no edge to the vertex is read-only during this removal - probe unanchored and skip
       // anchoring it. Only when the chunk holds at least one matching edge do we anchor and drain it.
       if (current.getFirstEdgeConnectedToVertex(vertexRID, null) != null) {
@@ -566,6 +834,13 @@ public class EdgeLinkedList {
     if (tx != null && tx.getWrittenRecord(chunkRID) instanceof EdgeSegment written)
       return written;
     final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(chunkRID.getBucketId());
+    // #12644: a chunk the committed page has and the transaction's own image of its page does not (the image predates the commit
+    // that created it) can be read, but not written: the write goes through that image. Refused here, at the statement, rather
+    // than at the commit, and with the reason: a retry starts from the current page
+    if (bucket.isRecordHiddenByOwnPageImage(chunkRID))
+      throw new ConcurrentModificationException(
+          "Edge list " + direction + " chunk " + chunkRID + " of vertex " + vertex.getIdentity()
+              + " is not in the transaction's own copy of its page, which predates the commit that created it. Please retry the operation");
     try {
       bucket.fetchPageInTransaction(chunkRID);
       // Read THROUGH the anchored page, bypassing the record cache: a cached copy read before the anchor can be
@@ -614,9 +889,11 @@ public class EdgeLinkedList {
       // accumulated bytes already exceed any practical threshold anyway (4096 cap-size chunks ~= 4M edges).
       long totalBytes = 0;
       EdgeSegment segment = lastSegment;
+      final ChainCycleGuard guard = newCycleGuard();
+      final char walkMark = walkMark();
       for (int walked = 0; segment != null && walked < 4096; ++walked) {
         totalBytes += segment.getRecordSize();
-        segment = previousOf(segment);
+        segment = previousOf(segment, guard, walkMark);
       }
       estimatedEdges = totalBytes / 8;
       if (estimatedEdges < threshold)
@@ -631,12 +908,16 @@ public class EdgeLinkedList {
       // POOL NOT READY (ON SERVER/HA IT IS CREATED OUTSIDE THIS TRANSACTION): PROMOTE AT A LATER CHUNK-FULL
       return false;
 
+    if (!coverStripePoolWithExplicitLock(database, vertex.getTypeName(), stripes))
+      // A STRIPE THIS EXPLICITLY LOCKED TRANSACTION CANNOT HAVE NOW: STAY CLASSIC, PROMOTE AT A LATER CHUNK-FULL
+      return false;
+
     // The promotion rewrites the vertex record: materialise the mutable copy and re-validate the head (same
     // stale-head guard as the flip path above) BEFORE creating the directory and stripe chunks.
     final MutableVertex modifiableV = vertex.modify();
     final RID reloadedHead = direction == Vertex.DIRECTION.OUT ?
-        modifiableV.getOutEdgesHeadChunk() :
-        modifiableV.getInEdgesHeadChunk();
+        modifiableV.peekOutEdgesHeadChunk() :
+        modifiableV.peekInEdgesHeadChunk();
     if (reloadedHead != null && !reloadedHead.equals(lastSegment.getIdentity()))
       throw new ConcurrentModificationException(
           "Edge list " + direction + " head of vertex " + vertex.getIdentity() + " changed by a concurrent transaction");
@@ -655,15 +936,42 @@ public class EdgeLinkedList {
     }
     database.createRecord(directory, database.getSchema().getBucketById(lastSegment.getIdentity().getBucketId()).getName());
 
-    if (direction == Vertex.DIRECTION.OUT)
-      modifiableV.setOutEdgesHeadChunk(directory.getIdentity());
-    else
-      modifiableV.setInEdgesHeadChunk(directory.getIdentity());
-    modifiableV.save();
+    GraphEngine.writeEdgeListHead(database, modifiableV, direction, directory.getIdentity());
 
     // APPEND THE PENDING EDGE THROUGH THE STRIPED LAYOUT (ALLOCATES ITS STRIPE'S FIRST CHUNK LAZILY)
     new StripedEdgeList(modifiableV, direction, directory).add(edgeRID, vertexRID);
     return true;
+  }
+
+  /**
+   * Issue #15542: a transaction that took an explicit lock ({@code LOCK TYPE}) commits only the files it locked, and the
+   * promotion writes the stripe pool of the vertex's type, which the lock could not name when the pool did not exist yet (this
+   * promotion creating it, or a server's helper thread having created it since). The pool takes over the appends of this
+   * vertex's edge list, so it is taken into the explicit lock when that lock holds the file of the list, which is what locking
+   * the vertex's type locked: the application asked for the type, the pool is part of it (issue #9780). A lock that does not
+   * hold the list's file is left alone (its commit is refused for that file anyway), and a stripe another transaction holds is
+   * not waited for: either way the vertex stays in the classic layout, which promotion only ever optimises.
+   *
+   * @return whether the promotion can write the pool: always for a transaction with no explicit lock
+   */
+  private boolean coverStripePoolWithExplicitLock(final DatabaseInternal database, final String typeName, final int stripes) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx == null || !tx.holdsExplicitLocks())
+      return true;
+
+    if (!tx.holdsExplicitLockOn(lastSegment.getIdentity().getBucketId()))
+      return false;
+
+    // ensureStripePool answered every slot ready; a slot gone since (a concurrent drop) is no pool to promote into
+    final Schema schema = database.getSchema();
+    final int[] pool = new int[stripes];
+    for (int i = 0; i < stripes; i++) {
+      final Bucket stripe = schema.getBucketByNameIfExists(StripedEdgeList.stripeBucketName(typeName, i));
+      if (stripe == null)
+        return false;
+      pool[i] = stripe.getFileId();
+    }
+    return tx.tryExtendExplicitLock(pool);
   }
 
   /**
@@ -698,36 +1006,66 @@ public class EdgeLinkedList {
     final TransactionContext tx = database.getTransactionIfExists();
     // The guarded predecessor: a chunk whose previous pointer names itself ends the chain like a tail does, so it is
     // never deleted and relinked around - that would point the chunk in front of it at the chunk just deleted (#8568)
+    // (single hops below: nothing to loop on, so the self-pointer check is all they need)
     if (prevBrowsedRID != null && current.isEmpty() && previousRIDOf(current) != null) {
       // SEGMENT EMPTY: DELETE ONLY IF IT IS NOT THE FIRST SEGMENT. DELETE CURRENT SEGMENT AND REATTACH THE LINKED LIST.
       // #5155: the previous-browsed chunk was only read unanchored during the walk; anchor it now, before its
       // relink write, so the modification lands on a tx-retained page and is MVCC-version-checked at commit.
       final EdgeSegment prevBrowsed = loadChunkForWrite(prevBrowsedRID);
-      prevBrowsed.setPrevious(previousOf(current));
-      database.updateRecord(prevBrowsed);
-      if (tx != null) {
-        tx.poisonEdgeAppendPage(prevBrowsed.getIdentity());
-        tx.poisonEdgeAppendPage(current.getIdentity());
-      }
-      current.delete();
-    } else {
-      database.updateRecord(current);
+      final EdgeSegment relinkedTo = previousOf(current);
+      prevBrowsed.setPrevious(relinkedTo);
+      // The pages are excluded BEFORE the writes: a write to a segment on an excluded page is replayed by the
+      // disjoint-slot merge, which keeps two transactions touching different segments of one page from failing (#9208)
       if (tx != null)
         tx.poisonEdgeAppendPage(current.getIdentity());
-    }
+      updateRewrittenSegment(database, prevBrowsed);
+      database.getGraphEngine().deleteEdgeListRecord(current);
+      // A WALK OF THIS LIST STILL GOING MAY HOLD THE SEGMENT IN FRONT AS IT WAS BEFORE THE RELINK: IT GOES ON WHERE THE CHAIN NOW
+      // GOES (#11234)
+      if (tx != null)
+        tx.edgeSegmentDeleted(current.getIdentity(), relinkedTo.getIdentity());
+    } else
+      updateRewrittenSegment(database, current);
+  }
+
+  /**
+   * Writes a segment this transaction changed in any way but an in-chunk append of {@link #add} - an entry taken out, a
+   * relink, a batch of entries nobody tracked - and excludes its page from the commit-time edge-append merge first.
+   * Every such write goes through here, never through {@code updateRecord} directly ({@code Issue10375} pins it with a
+   * census of the callers).
+   * <p>
+   * The exclusion is not optional, and the coverage proof of #5596 does not make it so. The merge rebases a conflicting
+   * page as committed image plus this transaction's TRACKED appends, and {@code LocalBucket.updateRecord} declares a
+   * segment write replayable when the segment has tracked appends and its page is not excluded. The declaration covers
+   * the segment's final buffer as a whole, so a buffer carrying this transaction's appends AND a removal looks exactly
+   * like an append-only one: without the exclusion the removal is rebased away at commit, while the edge record it named
+   * stays deleted (#10375). Excluded, the page is left to the disjoint-slot merge, whose pre-image check of the slot
+   * turns a concurrent change of the same segment into a retryable conflict (#9208).
+   */
+  static void updateRewrittenSegment(final DatabaseInternal database, final EdgeSegment segment) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null)
+      tx.poisonEdgeAppendPage(segment.getIdentity());
+    database.updateRecord(segment);
   }
 
   public void deleteAll() {
-    final TransactionContext tx = ((DatabaseInternal) vertex.getDatabase()).getTransactionIfExists();
+    final DatabaseInternal database = (DatabaseInternal) vertex.getDatabase();
+    final TransactionContext tx = database.getTransactionIfExists();
     EdgeSegment current = lastSegment;
+    final ChainCycleGuard guard = newExactCycleGuard();
+    final char walkMark = walkMark();
     while (current != null) {
-      final EdgeSegment prev = previousOf(current);
+      final EdgeSegment prev = previousOf(current, guard, walkMark);
       // Deleting a chunk does not commute with a concurrent append on its page: exclude the page from the
       // append-merge so a rebase can never re-derive it from committed-state + appends and lose the deletion
       // (uniformly enforces the "every non-append edge-list write poisons its page" invariant).
       if (tx != null)
         tx.poisonEdgeAppendPage(current.getIdentity());
-      current.delete();
+      database.getGraphEngine().deleteEdgeListRecord(current);
+      // THE WHOLE LIST GOES: A WALK OF IT STILL GOING ENDS WHERE IT WOULD HAVE STEPPED ONTO A DELETED SEGMENT (#11234)
+      if (tx != null)
+        tx.edgeSegmentDeleted(current.getIdentity(), null);
       current = prev;
     }
   }

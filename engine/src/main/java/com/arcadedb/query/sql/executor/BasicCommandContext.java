@@ -23,8 +23,12 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.sql.parser.RecordAttribute;
 import com.arcadedb.utility.TimeBoundRegex;
 
 import java.util.HashMap;
@@ -50,6 +54,15 @@ public class BasicCommandContext implements CommandContext {
   protected          ContextConfiguration configuration           = new ContextConfiguration();
   protected final    Set<String>          declaredScriptVariables = new HashSet<>();
   protected          boolean              profiling               = false;
+  /**
+   * Whether no record a row of the command holds can be older than the transaction's own copy of it: true only for a
+   * command that writes nothing and is not nested in one that does, so no row can hold a record from before a write of it.
+   * Lets a sort, an aggregation or the eager barrier hand its rows out without looking up the transaction's written copy of
+   * every record they hold (issue #12565). False, the safe answer, unless the command's planner sets it.
+   */
+  protected          boolean              currentRecordsOnly      = false;
+  /** Whether the statement runs for a query, which only reads. See {@link #isReadOnly()}. */
+  protected          boolean              readOnly                = false;
   /**
    * {@link Long#MIN_VALUE} means "not resolved yet" for the two fields below.
    * <p>
@@ -80,6 +93,29 @@ public class BasicCommandContext implements CommandContext {
   private volatile   QueryHeapTracker     queryHeapTracker;
   /** Created by the root context on first use. See {@link #getIncomingEdgeLookup()}. */
   private volatile   IncomingEdgeLookup   incomingEdgeLookup;
+  /** Set by the statement that opens a scope. See {@link #getGraphViewPins()}. */
+  private volatile   GraphViewPins        graphViewPins;
+  /** Set on the root context of a SQL script. See {@link #getScriptCallerTransactionLevels()}. */
+  private            int                  scriptCallerTransactionLevels = -1;
+  /**
+   * The registry entry of the statement, captured from the thread that builds the context (issue #9680). Captured at
+   * construction rather than resolved on first use: a root context can be read first by a parallel worker, on a thread
+   * that has no entry published. See {@link #getRunningQuery()}.
+   */
+  private            RunningQuery         runningQuery            = RunningQuery.current();
+  /**
+   * The budget published with {@link CommandTimeoutOverride} on the thread that builds the context, captured at construction for
+   * the same reason as {@link #runningQuery}: the budget is resolved lazily, and a root context can be resolved first by a
+   * parallel worker, on a thread that publishes none, which then resolved "no timeout" for the whole command (issue #10609).
+   * {@code -1} for none. Only a root context reads it: a derived one takes its parent's.
+   */
+  private final      long                 forwardedTimeout        = CommandTimeoutOverride.get();
+  /**
+   * The statement whose function or trigger the thread that builds the context is running, captured at construction like
+   * {@link #runningQuery}: what the body of a function or of a trigger runs is part of that statement and ends with its deadline.
+   * {@code null} outside user code, or when that statement has no deadline. Only a root context reads it.
+   */
+  private final      CommandContext       userCodeStatement       = StatementDeadlineScope.ofUserCode();
 
   @Override
   public Object getVariablePath(final String name) {
@@ -136,21 +172,17 @@ public class BasicCommandContext implements CommandContext {
         otherParts = pos > -1 ? otherParts.substring(pos + 1) : "";
 
         if (result instanceof Result result1) {
-          // Handle special metadata properties for Result objects
-          if ("@rid".equals(firstPart))
-            result = result1.getIdentity().orElse(null);
-          else if ("@type".equals(firstPart))
-            result = result1.getElement().map(Document::getTypeName).orElse(null);
+          // Record attributes as the projection reads them: off the record, or off the row when it wraps none (issue #11131)
+          if (RecordAttribute.isRowAttribute(firstPart))
+            result = RecordAttribute.resolve(result1, firstPart);
           else
             result = result1.getProperty(firstPart);
         } else if (result instanceof Map map)
           result = map.get(firstPart);
         else if (result instanceof Document document) {
           // Handle special metadata properties that are not stored in the document
-          if ("@rid".equals(firstPart))
-            result = document.getIdentity();
-          else if ("@type".equals(firstPart))
-            result = document.getTypeName();
+          if (RecordAttribute.isRowAttribute(firstPart))
+            result = RecordAttribute.evaluateOnRecord(document, firstPart);
           else
             result = document.get(firstPart);
         }
@@ -213,8 +245,9 @@ public class BasicCommandContext implements CommandContext {
       result = database.getGlobalVariable(name);
 
     if (fieldName != null) {
+      // record attributes as getVariablePath() reads them: off the record, or off the row when it wraps none (issue #11131)
       if (result instanceof Result result1)
-        result = result1.getProperty(fieldName);
+        result = RecordAttribute.isRowAttribute(fieldName) ? RecordAttribute.resolve(result1, fieldName) : result1.getProperty(fieldName);
     }
     return result != null ? result : defaultValue;
   }
@@ -269,6 +302,20 @@ public class BasicCommandContext implements CommandContext {
     return null;
   }
 
+  /**
+   * The value this context itself binds to {@code name}, null when it binds none. Unlike {@link #getVariable(String)}, it does
+   * not fall back to the child, the parent contexts or the database's global variables: it is the binding
+   * {@link #setVariable(String, Object)} replaces, so a caller that binds a name for a while saves it with this method and
+   * gives it back with {@code setVariable}, leaving the context as it was (issue #13766).
+   */
+  Object getOwnVariable(String name) {
+    if (variables == null || name == null)
+      return null;
+    if (name.startsWith("$"))
+      name = name.substring(1);
+    return variables.get(name);
+  }
+
   public CommandContext setVariable(String name, final Object value) {
     if (name == null)
       return null;
@@ -290,12 +337,16 @@ public class BasicCommandContext implements CommandContext {
   @Override
   public long getCommandTimeout() {
     if (commandTimeout == UNRESOLVED) {
-      if (parent != null)
-        commandTimeout = parent.getCommandTimeout();
-      else
+      if (parent != null) {
+        final long inherited = parent.getCommandTimeout();
+        // The contexts above know no database, so they could not read the setting: this one can
+        commandTimeout = inherited <= 0 && readsBudgetFromItsOwnDatabase() ?
+            CommandTimeoutOverride.effectiveTimeout(database, forwardedTimeout) :
+            inherited;
+      } else
         // The budget a peer forwarded this request with takes the place of this node's own setting, so the node that
         // forwarded it and this one enforce the same number (issue #8313).
-        commandTimeout = CommandTimeoutOverride.effectiveTimeout(getDatabase());
+        commandTimeout = CommandTimeoutOverride.effectiveTimeout(getDatabase(), forwardedTimeout);
     }
     return commandTimeout;
   }
@@ -305,15 +356,42 @@ public class BasicCommandContext implements CommandContext {
     if (commandDeadline == UNRESOLVED) {
       if (parent != null) {
         commandDeadlinePartial = parent.isCommandDeadlinePartial();
-        commandDeadline = parent.getCommandDeadline();
+        final long inherited = parent.getCommandDeadline();
+        if (inherited == Long.MAX_VALUE && readsBudgetFromItsOwnDatabase()) {
+          // The contexts above know no database, so nothing they hold is a bound: this context starts the clock
+          final long timeout = getCommandTimeout();
+          if (timeout > 0) {
+            commandDeadlineDescription = GlobalConfiguration.COMMAND_TIMEOUT.getKey() + " of " + timeout + "ms";
+            commandDeadline = StatementTimeouts.deadlineIn(timeout);
+          } else
+            commandDeadline = Long.MAX_VALUE;
+        } else
+          commandDeadline = inherited;
       } else {
         final long timeout = getCommandTimeout();
         // The clock is read here and never again: everything downstream compares against this one instant, so
-        // a statement cannot buy itself more time by nesting.
-        commandDeadline = timeout > 0 ? System.currentTimeMillis() + timeout : Long.MAX_VALUE;
+        // a statement cannot buy itself more time by nesting. The sum saturates: a timeout of Long.MAX_VALUE is a
+        // deadline that never comes, not one already past (issue #15056).
+        final long deadline = timeout > 0 ? StatementTimeouts.deadlineIn(timeout) : Long.MAX_VALUE;
+        if (userCodeStatement != null && userCodeStatement.getCommandDeadline() < deadline) {
+          // Never partial: the TIMEOUT clause that asked for the rows produced so far is not one of this statement
+          commandDeadlineDescription = userCodeStatement.getCommandDeadlineDescription();
+          commandDeadline = userCodeStatement.getCommandDeadline();
+        } else
+          commandDeadline = deadline;
       }
     }
     return commandDeadline;
+  }
+
+  /**
+   * Whether this context knows a database that the contexts above it do not: a statement run under a root context that was
+   * never given one. Such a root resolves every setting against no database, which reads as "no bound" for the command
+   * timeout, so a context in that position resolves the budgets itself instead of inheriting them. A context that has a
+   * database above it inherits as always, so the command still has one clock, started at its root.
+   */
+  private boolean readsBudgetFromItsOwnDatabase() {
+    return database != null && parent != null && parent.getDatabase() == null;
   }
 
   @Override
@@ -349,7 +427,7 @@ public class BasicCommandContext implements CommandContext {
   @Override
   public long getRegexDeadline() {
     if (regexDeadline == UNRESOLVED) {
-      if (parent != null)
+      if (parent != null && !readsBudgetFromItsOwnDatabase())
         regexDeadline = parent.getRegexDeadline();
       else
         // Same lazy check-then-set on a volatile as the two resolvers above, and tolerated for the same reason.
@@ -459,6 +537,43 @@ public class BasicCommandContext implements CommandContext {
   }
 
   /**
+   * Makes this context the statement scope of the graph views its statement reads (issue #10415): the one an enclosing context
+   * already holds - a sub-query is part of its statement - or a new one. Called by the statements that open a scope, on the
+   * context they execute with, after it was given its parent.
+   */
+  public void openGraphViewPins() {
+    if (getGraphViewPins() == null)
+      graphViewPins = new GraphViewPins();
+  }
+
+  /** Makes this context read the graph views through {@code pins}, for a nested plan run on a context of its own. */
+  public void setGraphViewPins(final GraphViewPins pins) {
+    this.graphViewPins = pins;
+  }
+
+  /** Makes this context the root of a SQL script run under {@code levels} transaction levels of its caller (issue #14961). */
+  public void setScriptCallerTransactionLevels(final int levels) {
+    this.scriptCallerTransactionLevels = levels;
+  }
+
+  /** This context's own when it is the root of a script, otherwise the one of the context it derives from. */
+  @Override
+  public int getScriptCallerTransactionLevels() {
+    if (scriptCallerTransactionLevels >= 0)
+      return scriptCallerTransactionLevels;
+    return parent != null ? parent.getScriptCallerTransactionLevels() : -1;
+  }
+
+  /** This context's scope, or the one of the context it derives from; null when no statement opened one. */
+  @Override
+  public GraphViewPins getGraphViewPins() {
+    final GraphViewPins pins = graphViewPins;
+    if (pins != null)
+      return pins;
+    return parent != null ? parent.getGraphViewPins() : null;
+  }
+
+  /**
    * The tracker of the query: the parent's, or this context's own when it is the root. A derived context has to be given
    * its parent before its first call, since a context that has none yet creates and keeps a tracker of its own, and
    * would then account the query's buffers apart from the rest of it.
@@ -475,9 +590,58 @@ public class BasicCommandContext implements CommandContext {
     }
     synchronized (this) {
       if (queryHeapTracker == null)
-        queryHeapTracker = new QueryHeapTracker();
+        queryHeapTracker = new QueryHeapTracker(getRunningQuery(), this::getTransactionHeapTracker);
       return queryHeapTracker;
     }
+  }
+
+  private QueryHeapTracker getTransactionHeapTracker() {
+    final TransactionContext tx = database != null ? database.getTransactionIfExists() : null;
+    return tx != null && tx.isActive() ? tx.getHeapTracker() : null;
+  }
+
+  /**
+   * The statement's registry entry: this context's own, captured from the thread that built it, otherwise the parent's,
+   * so a context derived on a worker thread still obeys the termination of the statement it works for.
+   */
+  @Override
+  public RunningQuery getRunningQuery() {
+    final RunningQuery query = runningQuery;
+    if (query != null)
+      return query;
+    return parent != null ? parent.getRunningQuery() : null;
+  }
+
+  /**
+   * A bare row (no record, no value, no property) does not count: it is the row a SELECT without a target runs its projection on,
+   * so {@code SELECT expand(vector.neighbors(..., { filter: (SELECT ...) }))} would otherwise scan its filter on one thread
+   * though there is nothing a worker could read concurrently (issue #12537). A real row further up the chain still counts.
+   * <p>
+   * A partial MATCH row bound as {@code $matched}, on this context or above it, counts too: the root of a node that reads another alias
+   * of the pattern is fetched for every row (a correlated level of a {@link CartesianProductStep}, a {@link MatchJoinRootStep}), and the
+   * workers of a parallel scan read the records of that row concurrently with each other and with the thread that holds it, which
+   * answered rows of other candidates or none (issue #13415).
+   */
+  @Override
+  public boolean isUnderEnclosingRow() {
+    return holdsVariable(MatchBindMatchedStep.MATCHED_VARIABLE) || (parent != null && parent.holdsEnclosingRow());
+  }
+
+  @Override
+  public boolean holdsEnclosingRow() {
+    if (holdsVariable("current") && !(variables.get("current") instanceof ResultInternal row && row.isBare()))
+      return true;
+    return isUnderEnclosingRow();
+  }
+
+  /** Whether this context itself, not one above it, holds a value for the variable. */
+  private boolean holdsVariable(final String name) {
+    return variables != null && variables.get(name) != null;
+  }
+
+  /** Binds this context to the registry entry of a statement, for a context built apart from the statement's tree. */
+  public void setRunningQuery(final RunningQuery runningQuery) {
+    this.runningQuery = runningQuery;
   }
 
   public CommandContext setParent(final CommandContext iParentContext) {
@@ -506,6 +670,17 @@ public class BasicCommandContext implements CommandContext {
   @Override
   public BasicCommandContext setProfiling(final boolean profiling) {
     this.profiling = profiling;
+    return this;
+  }
+
+  /** @see #currentRecordsOnly */
+  public boolean isCurrentRecordsOnly() {
+    return currentRecordsOnly;
+  }
+
+  /** @see #currentRecordsOnly */
+  public BasicCommandContext setCurrentRecordsOnly(final boolean currentRecordsOnly) {
+    this.currentRecordsOnly = currentRecordsOnly;
     return this;
   }
 
@@ -554,6 +729,17 @@ public class BasicCommandContext implements CommandContext {
   }
 
   @Override
+  public boolean isReadOnly() {
+    return readOnly || (parent != null && parent.isReadOnly());
+  }
+
+  /** Marks the statement that runs in this context as one of a query. A context nested in this one is marked by it. */
+  public BasicCommandContext setReadOnly(final boolean readOnly) {
+    this.readOnly = readOnly;
+    return this;
+  }
+
+  @Override
   public CommandContext copy() {
     return copyInto(new BasicCommandContext());
   }
@@ -573,6 +759,8 @@ public class BasicCommandContext implements CommandContext {
     copy.parent = parent;
     copy.child = child;
     copy.profiling = profiling;
+    copy.currentRecordsOnly = currentRecordsOnly;
+    copy.readOnly = readOnly;
     // The deadline is the command's, not the context's: a parallel bucket-scan worker that gets its own copy
     // must share the budget rather than restart it. Resolved here rather than copied as-is, because copying an
     // unresolved deadline is the same thing as not copying one - every worker would then read the clock for
@@ -592,6 +780,12 @@ public class BasicCommandContext implements CommandContext {
     copy.queryHeapTracker = getQueryHeapTracker();
     // And for the incoming-edge lookup, so the workers share the one scan the query builds (issue #8625)
     copy.incomingEdgeLookup = getIncomingEdgeLookup();
+    // And for the graph views, so the workers read the snapshots the statement pinned (issue #10415)
+    copy.graphViewPins = getGraphViewPins();
+    // And for the script's caller levels, so a COMMIT run on a copy still knows which transactions are not the script's (#14961)
+    copy.scriptCallerTransactionLevels = getScriptCallerTransactionLevels();
+    // And for the termination switch, so a worker stops with the statement it works for (issue #9680)
+    copy.runningQuery = getRunningQuery();
     return copy;
   }
 

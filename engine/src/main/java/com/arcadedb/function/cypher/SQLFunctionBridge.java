@@ -18,22 +18,41 @@
  */
 package com.arcadedb.function.cypher;
 
+import com.arcadedb.function.HeapBufferingFunction;
 import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.function.sql.SQLAggregatedFunction;
+import com.arcadedb.function.sql.math.SQLFunctionSum;
+import com.arcadedb.function.sql.vector.SQLFunctionVectorDequantizeInt8;
+import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.SQLFunction;
 
 /**
  * Bridge from Cypher function to SQL function.
  * For aggregation functions, we configure them to enable proper state accumulation.
  */
-public class SQLFunctionBridge implements StatelessFunction {
+public class SQLFunctionBridge implements StatelessFunction, HeapBufferingFunction {
   private final SQLFunction sqlFunction;
   private final String cypherFunctionName;
   private final boolean isAggregation;
+  // AN SQL AGGREGATE THAT KEEPS EVERY VALUE (list(), percentile(), mode()...) IS CHARGED THE SAME FROM CYPHER AS FROM SQL
+  // (ISSUE #9793). NULL FOR ANY OTHER FUNCTION, WHOSE STATE DOES NOT GROW WITH ITS INPUT
+  private final SQLAggregatedFunction heldValuesFunction;
+  private OperationHeapLimit limit;
+  // TRUE WHEN NO STEP HANDED AN OPERATION: THE CHARGE IS THEN THIS FUNCTION'S TO GIVE BACK
+  private boolean ownLimit;
+  private static final String DEQUANTIZE_INT8 = SQLFunctionVectorDequantizeInt8.NAME;
+  private final boolean isVectorFunction;
+  private long held;
 
   public SQLFunctionBridge(final SQLFunction sqlFunction, final String cypherFunctionName) {
     this.sqlFunction = sqlFunction;
     this.cypherFunctionName = cypherFunctionName;
+    // KEYED ON THE SQL FUNCTION'S OWN NAME, NOT THE CYPHER SPELLING: sql.vector.add() REACHES THE SAME FUNCTION. dequantizeInt8() TAKES
+    // A QUANTIZED byte[] BY DESIGN, SO IT IS THE ONE VECTOR FUNCTION THAT MUST SEE THE BYTES AS THEY ARE
+    final String sqlName = sqlFunction.getName();
+    this.isVectorFunction = sqlName != null && sqlName.startsWith("vector.") && !sqlName.equals(DEQUANTIZE_INT8);
 
     // Configure the function to enable aggregation mode
     // SQL aggregation functions check configuredParameters in aggregateResults()
@@ -42,6 +61,16 @@ public class SQLFunctionBridge implements StatelessFunction {
 
     // Cache whether this is an aggregation function
     this.isAggregation = sqlFunction.aggregateResults();
+    this.heldValuesFunction =
+        isAggregation && sqlFunction instanceof SQLAggregatedFunction function && function.holdsEveryValue() ? function : null;
+  }
+
+  @Override
+  public void setHeapLimit(final OperationHeapLimit owner) {
+    if (heldValuesFunction != null) {
+      limit = owner.child(cypherFunctionName + "()");
+      ownLimit = false;
+    }
   }
 
   @Override
@@ -78,7 +107,32 @@ public class SQLFunctionBridge implements StatelessFunction {
     checkArity(args);
     // SQL functions expect (self, currentRecord, currentResult, params, context)
     // For now, we pass nulls for self, currentRecord, currentResult
-    return sqlFunction.execute(null, null, null, args, context);
+    final Object result = sqlFunction.execute(null, null, null, isVectorFunction ? widenInt8Vectors(args) : args, context);
+    // CHARGED AFTER THE FUNCTION TOOK THE VALUE: WHAT IT HOLDS NOW IS WHAT IT REPORTS, AND A CAP TRIPPED HERE FAILS THE
+    // QUERY WITH ONE VALUE OVER IT, AS FunctionAggregationContext DOES
+    if (heldValuesFunction != null) {
+      if (limit == null) {
+        limit = OperationHeapLimit.of(context, cypherFunctionName + "()");
+        ownLimit = true;
+      }
+      held = heldValuesFunction.chargeHeld(limit, held, args.length == 1 ? args[0] : args);
+    }
+    return result;
+  }
+
+  /**
+   * A Cypher INT8 vector is a {@code byte[]} of plain integer coordinates (#10917), which the SQL vector functions would read as
+   * a quantized one and refuse: it is widened to the {@code float[]} they take.
+   */
+  private static Object[] widenInt8Vectors(final Object[] args) {
+    Object[] widened = args;
+    for (int i = 0; i < args.length; i++)
+      if (args[i] instanceof byte[]) {
+        if (widened == args)
+          widened = args.clone();
+        widened[i] = VectorUtils.toFloatArrayOfCoordinates(args[i]);
+      }
+    return widened;
   }
 
   @Override
@@ -88,6 +142,32 @@ public class SQLFunctionBridge implements StatelessFunction {
 
   @Override
   public Object getAggregatedResult() {
-    return sqlFunction.getResult();
+    if (ownLimit) {
+      // THE VALUES GO TO THE CALLER, WHICH HOLDS THEM FROM NOW ON
+      limit.release();
+      limit = null;
+      ownLimit = false;
+    }
+    // THE FUNCTION STARTS OVER FROM NOTHING HELD IF IT IS FED AGAIN
+    held = 0L;
+    final Object result = sqlFunction.getResult();
+    // Cypher's sum() over no value is 0 (Neo4j), while the SQL function answers NULL since issue #9351. An explicit
+    // sql.sum() keeps the SQL answer.
+    if (result == null && sqlFunction instanceof SQLFunctionSum && !cypherFunctionName.regionMatches(true, 0, "sql.", 0, 4))
+      return 0;
+    return result;
+  }
+
+  @Override
+  public boolean canMergePartials() {
+    return isAggregation && sqlFunction instanceof SQLAggregatedFunction function && function.canMergePartials();
+  }
+
+  @Override
+  public void mergePartial(final StatelessFunction other) {
+    if (!(sqlFunction instanceof SQLAggregatedFunction function) || !(other instanceof SQLFunctionBridge bridge)
+        || !(bridge.sqlFunction instanceof SQLAggregatedFunction otherFunction))
+      throw new UnsupportedOperationException("Function '" + cypherFunctionName + "' cannot merge partial aggregations");
+    function.mergePartial(otherFunction);
   }
 }

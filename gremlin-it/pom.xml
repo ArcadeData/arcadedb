@@ -25,7 +25,7 @@
     <parent>
         <groupId>com.arcadedb</groupId>
         <artifactId>arcadedb-parent</artifactId>
-        <version>26.10.1-SNAPSHOT</version>
+        <version>27.1.1-SNAPSHOT</version>
         <relativePath>../pom.xml</relativePath>
     </parent>
 
@@ -43,9 +43,15 @@
     </description>
 
     <properties>
+        <!-- Nothing here is published to Maven Central, so no SBOM is built for it. -->
+        <cyclonedx.skip>true</cyclonedx.skip>
         <!-- This module ships nothing; do not deploy or install its near-empty jar. -->
         <maven.deploy.skip>true</maven.deploy.skip>
         <maven.install.skip>true</maven.install.skip>
+        <!-- Default for the surefire guard below. A project property, not a literal in the plugin
+             configuration, so -DfailIfNoTests=false still overrides it for a run that deliberately
+             selects no test (a dependency warm-up such as -Dtest=*#noSuchMethod). -->
+        <failIfNoTests>true</failIfNoTests>
     </properties>
 
     <!-- NOTE: because the shaded/tests arcadedb-gremlin artifacts below use a wildcard (*:*)
@@ -121,6 +127,20 @@
             <scope>test</scope>
             <type>test-jar</type>
         </dependency>
+        <!-- Issue11182GremlinWriteThroughFollowerIT starts a Raft cluster: test scope only, as in the other protocol modules. -->
+        <dependency>
+            <groupId>com.arcadedb</groupId>
+            <artifactId>arcadedb-ha-raft</artifactId>
+            <version>${project.parent.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.arcadedb</groupId>
+            <artifactId>arcadedb-ha-raft</artifactId>
+            <version>${project.parent.version}</version>
+            <scope>test</scope>
+            <type>test-jar</type>
+        </dependency>
 
         <!-- Importer/Exporter, used by the com.arcadedb.gremlin.integration.* tests. A real consumer
              gets it transitively (arcadedb-gremlin declares it at compile scope for the GraphML and
@@ -186,14 +206,17 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <configuration>
+                    <!-- groupId:artifactId:type:classifier:version, so only the test-jar is scanned. The bare
+                         coordinate also matches the shaded uber-jar, and a -Dtest class pattern such as
+                         "*#method" then hands every bundled library class to JUnit discovery. -->
                     <dependenciesToScan>
-                        <dependency>com.arcadedb:arcadedb-gremlin</dependency>
+                        <dependency>com.arcadedb:arcadedb-gremlin:jar:tests:*</dependency>
                     </dependenciesToScan>
                     <!-- The migrated unit tests exist ONLY in the scanned test-jar; since the gremlin
                          module skips its own tests, fail loudly if the scan resolves nothing (test-jar
                          not attached, classifier/coordinate mismatch) instead of silently passing with
                          zero tests. -->
-                    <failIfNoTests>true</failIfNoTests>
+                    <failIfNoTests>${failIfNoTests}</failIfNoTests>
                     <!-- ShadedJarLayoutTest checks the Jackson bundled in the uber-jar against the BOM
                          version the parent pom manages (issue #7097). Appended, so the parent's own
                          variables survive the merge. -->
@@ -206,8 +229,11 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-failsafe-plugin</artifactId>
                 <configuration>
+                    <!-- groupId:artifactId:type:classifier:version, so only the test-jar is scanned. The bare
+                         coordinate also matches the shaded uber-jar, and a -Dtest class pattern such as
+                         "*#method" then hands every bundled library class to JUnit discovery. -->
                     <dependenciesToScan>
-                        <dependency>com.arcadedb:arcadedb-gremlin</dependency>
+                        <dependency>com.arcadedb:arcadedb-gremlin:jar:tests:*</dependency>
                     </dependenciesToScan>
                 </configuration>
             </plugin>

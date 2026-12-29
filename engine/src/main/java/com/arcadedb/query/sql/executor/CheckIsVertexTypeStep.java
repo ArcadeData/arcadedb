@@ -19,7 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.Database;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalVertexType;
@@ -60,14 +60,14 @@ public class CheckIsVertexTypeStep extends AbstractExecutionStep {
 
       final DocumentType targettypez = schema.getType(this.targetClass);
       if (targettypez == null) {
-        throw new CommandExecutionException("Type not found: " + this.targetClass);
+        throw new SchemaException("Type not found: " + this.targetClass);
       }
 
       if (targettypez instanceof LocalVertexType) {
         found = true;
       }
       if (!found) {
-        throw new CommandExecutionException("Type ' '" + this.targetClass + "' is not a Vertex type");
+        throw new SchemaException("Type '" + this.targetClass + "' is not a vertex type");
       }
 
       return new InternalResultSet();

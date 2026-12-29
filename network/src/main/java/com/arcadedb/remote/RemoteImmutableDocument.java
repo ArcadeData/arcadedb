@@ -23,6 +23,10 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
@@ -47,7 +51,7 @@ public class RemoteImmutableDocument extends ImmutableDocument {
   private final   Set<String>         propertyNames;
 
   public RemoteImmutableDocument(final RemoteDatabase remoteDatabase, final Map<String, Object> attributes) {
-    super(null, remoteDatabase.getSchema().getType((String) attributes.get(Property.TYPE_PROPERTY)), null, null);
+    super(null, typeOf(remoteDatabase, attributes), null, null);
     this.remoteDatabase = remoteDatabase;
 
     // LinkedHashMap, not HashMap: Document.getPropertyNames() promises the order the properties were set in, and
@@ -70,7 +74,15 @@ public class RemoteImmutableDocument extends ImmutableDocument {
         final Type elementType;
         if (property != null) {
           propType = property.getType();
-          elementType = property.getOfType() != null ? Type.getTypeByName(property.getOfType()) : null;
+          if (property.getOfType() != null)
+            elementType = Type.getTypeByName(property.getOfType());
+          else if (propType == Type.LIST || propType == Type.MAP) {
+            // Issue #12598: a LIST or MAP declared with no element type says nothing of its items, so the @props hint
+            // names them, as it does for a schemaless field (links, non-finite numbers)
+            final RemoteDatabase.ColumnTypeHint hint = propTypes.get(fieldName);
+            elementType = hint != null ? hint.elementType() : null;
+          } else
+            elementType = null;
         } else {
           // Schemaless field: the @props hint is all there is, element type included (e.g. "dates:9(6)").
           final RemoteDatabase.ColumnTypeHint hint = propTypes.get(fieldName);
@@ -89,14 +101,20 @@ public class RemoteImmutableDocument extends ImmutableDocument {
         // convertOrKeep: this READS what the server sent, with no Database in scope and therefore no access to the
         // schema's date patterns, so a value the server formatted with a custom one cannot be typed here. Keeping it
         // hands the caller the value intact; refusing would fail the whole read over a single column (issue #8090).
-        value = Type.convertOrKeep(null, value, javaImplementation, property);
-
         // ISSUE #4735: for LIST/MAP properties with a declared primitive ofType (e.g. `MAP OF LONG`), the JSON parser
-        // hydrates nested numbers using the smallest fitting type (Integer), losing the declared schema type. Convert the
-        // nested entries to the declared ofType so the remote client matches what the schema promises.
-        // The same holds for a schemaless collection whose @props hint names its element type.
-        if (propType == Type.MAP || propType == Type.LIST)
+        // hydrates nested numbers using the smallest fitting type (Integer), losing the declared schema type, so the nested
+        // entries are converted to the declared ofType; the same holds for a schemaless collection whose @props hint names
+        // its element type.
+        // Issue #10909: a collection with a known element type is converted item by item to the client's configured
+        // implementation. Converting it as a whole first, with the declared property, rebuilt a LIST OF DATE as
+        // java.util.Date items (the zone-dependent midnight), which the item pass below then read as the previous day
+        // wherever the zone is ahead of UTC.
+        // Issue #12603: a link is bound to the remote database, as the embedded API answers it, so rid.asDocument() follows it on
+        // a thread with no embedded database active
+        if ((propType == Type.MAP || propType == Type.LIST) && elementType != null && (value instanceof List || value instanceof Map))
           value = convertNestedOfType(value, elementType);
+        else
+          value = RemoteDatabase.bindLink(remoteDatabase, Type.convertOrKeep(null, value, javaImplementation, property));
 
         map.put(fieldName, value);
       }
@@ -104,16 +122,50 @@ public class RemoteImmutableDocument extends ImmutableDocument {
 
     this.propertyNames = Collections.unmodifiableSet(new LinkedHashSet<>(map.keySet()));
 
-    final String ridAsString = (String) attributes.get(RID_PROPERTY);
-    if (ridAsString != null)
-      this.rid = remoteDatabase.newRID(ridAsString);
+    // The rid text over HTTP; a RID when a gRPC row carries @rid as a property, since gRPC decodes a link as one (#12195)
+    final Object ridValue = attributes.get(RID_PROPERTY);
+    if (ridValue instanceof RID ridObject)
+      this.rid = RemoteDatabase.bindRID(remoteDatabase, ridObject);
+    else if (ridValue != null)
+      this.rid = remoteDatabase.newRID((String) ridValue);
     else
       this.rid = null;
+  }
+
+  /**
+   * The type of the record. One of a linked database (issue #15819) is not looked up in the schema of this database, which does not have
+   * it or has another type of the same name: its type has the name only, so its values are converted by the {@code @props} hints alone.
+   */
+  private static DocumentType typeOf(final RemoteDatabase remoteDatabase, final Map<String, Object> attributes) {
+    final String typeName = (String) attributes.get(TYPE_PROPERTY);
+    if (!isLinked(attributes.get(RID_PROPERTY)))
+      return remoteDatabase.getSchema().getType(typeName);
+
+    final ResultInternal record = new ResultInternal(
+        Map.of("name", typeName, "buckets", List.of(), "parentTypes", List.of(), "properties", List.of(), "indexes", List.of()));
+    return "v".equals(attributes.get(CAT_PROPERTY)) ?
+        new RemoteVertexType(remoteDatabase, record) :
+        new RemoteDocumentType(remoteDatabase, record);
+  }
+
+  /** Whether the {@code @rid} of a record, a RID or its text, belongs to a linked database. */
+  public static boolean isLinked(final Object rid) {
+    final RID identity = rid instanceof RID r ? r : rid instanceof String text && RID.is(text) ? new RID(text) : null;
+    return identity != null && RID.linkOf(identity.getBucketId()) > 0;
   }
 
   @Override
   public String getTypeName() {
     return type.getName();
+  }
+
+  /**
+   * A document the server sent with no {@code @rid} is an embedded document of the result: it has no identity and is equal by
+   * content to another embedded document, as it is in the embedded API (issue #15280). A vertex or an edge is never embedded.
+   */
+  @Override
+  protected boolean isEmbeddedContent() {
+    return rid == null && !(this instanceof Vertex) && !(this instanceof Edge);
   }
 
   @Override
@@ -207,6 +259,15 @@ public class RemoteImmutableDocument extends ImmutableDocument {
     throw new UnsupportedOperationException("Unable to reload an immutable document");
   }
 
+  /**
+   * Through the driver: the inherited {@code delete()} calls the embedded {@code database}, which a remote record does not have,
+   * and failed with a {@link NullPointerException} for every record (issue #10230).
+   */
+  @Override
+  public void delete() {
+    remoteDatabase.deleteRecord(this);
+  }
+
   @Override
   protected boolean checkForLazyLoading() {
     return false;
@@ -230,12 +291,12 @@ public class RemoteImmutableDocument extends ImmutableDocument {
     if (value instanceof Map<?, ?> mapValue) {
       final Map<Object, Object> converted = new LinkedHashMap<>(mapValue.size());
       for (final Map.Entry<?, ?> entry : mapValue.entrySet())
-        converted.put(entry.getKey(), Type.convertOrKeep(null, entry.getValue(), javaType));
+        converted.put(entry.getKey(), RemoteDatabase.bindLink(remoteDatabase, Type.convertOrKeep(null, entry.getValue(), javaType)));
       return converted;
     } else if (value instanceof List<?> listValue) {
       final List<Object> converted = new ArrayList<>(listValue.size());
       for (final Object item : listValue)
-        converted.add(Type.convertOrKeep(null, item, javaType));
+        converted.add(RemoteDatabase.bindLink(remoteDatabase, Type.convertOrKeep(null, item, javaType)));
       return converted;
     }
 

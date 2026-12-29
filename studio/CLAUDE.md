@@ -44,16 +44,17 @@ Tabs: Query | Database | Server | Cluster | API | Info | Logout
 
 All modules are loaded via `<script>` tags in `index.html` (no ES modules, no imports). **Order matters**:
 
-1. Vendor libraries (jQuery, Bootstrap, SweetAlert2, CodeMirror, DataTables, Cytoscape, ApexCharts)
+1. Vendor libraries (jQuery, Bootstrap, SweetAlert2, CodeMirror, DataTables, Cytoscape, Apache ECharts + `studio-charts.js`)
 2. Compatibility shims (Bootstrap 4 -> 5 data attribute mapping, Toast init)
 3. `studio-utils.js` - Must load first (other modules depend on its globals)
 4. `studio-database.js` - Database operations
 5. `studio-server.js` - Server monitoring
 6. `studio-cluster.js` - Cluster management
 7. `studio-table.js` - Table rendering
-8. `studio-graph.js` - Graph setup
+8. `studio-graph.js` - Graph setup (owns the graph settings model and the live physics defaults)
 9. `studio-graph-widget.js` - Graph interactions
-10. `studio-graph-functions.js` - Graph utilities
+10. `studio-graph-physics.js` - Live physics of the graph view (d3-force simulation)
+11. `studio-graph-functions.js` - Graph utilities
 
 ## Server API Integration
 
@@ -124,4 +125,10 @@ Backend integration with the Studio is tested through the server module's Java t
 - **jQuery 4.0**: Some jQuery 3.x patterns may not work. `.on()` preferred over deprecated shortcuts.
 - **Bootstrap 5**: Use `data-bs-*` attributes, not `data-*` (Bootstrap 4 style).
 - **Security**: Always escape user input with `escapeHtml()` before rendering to DOM.
+- **No inline script**: the server sends Studio with a Content-Security-Policy whose `script-src` refuses inline code
+  (issue #9681), so an `onclick="..."` (any `on*=` attribute), a `javascript:` URL or an inline `<script>` block silently
+  does nothing. Page scripts live in `js/`. Bind a handler with `data-on-click="fn"` (also `data-on-change`,
+  `data-on-input`, `data-on-keydown`, `data-on-enter`) plus `data-args='[...]'` in static HTML, or with
+  `studioAction("fn", [args])` in HTML built in JavaScript, and add `fn` to `STUDIO_ACTIONS` in `js/studio-actions.js`.
+  `test/content-security-policy.test.js` fails on anything left inline.
 - **No System.out equivalent**: Don't leave `console.log()` debug statements in production code.

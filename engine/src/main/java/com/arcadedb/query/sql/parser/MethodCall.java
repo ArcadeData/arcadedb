@@ -22,33 +22,61 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.UnknownFunctionException;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.SQLFunction;
 import com.arcadedb.query.sql.executor.SQLFunctionFiltered;
 import com.arcadedb.query.sql.executor.SQLMethod;
+import com.arcadedb.query.sql.method.DefaultSQLMethodFactory;
+import com.arcadedb.query.sql.method.collection.SQLMethodField;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsRecord;
+import com.arcadedb.query.sql.method.misc.SQLMethodExclude;
+import com.arcadedb.query.sql.method.misc.SQLMethodInclude;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.utility.FileUtils;
 
 import java.util.*;
 import java.util.stream.Collectors;
 
 public class MethodCall extends SimpleNode {
 
+  // A vertex-to-edge step reverses into the edge-to-vertex step that leads back, and vice versa: bothE() from a vertex is undone by
+  // bothV() from the edge, not by another bothE(), which an edge cannot answer (issue #10215)
   static final Map<String, String> bidirectionalMethods = Map.of(//
       "out", "in",//
       "in", "out", //
       "both", "both", //
       "oute", "outv", //
       "ine", "inv", //
-      "bothe", "bothe", //
-      "bothv", "bothv", //
+      "bothe", "bothv", //
+      "bothv", "bothe", //
       "outv", "oute", //
       "inv", "ine");
+
+  /** The steps from a vertex to its edges, whose parameters are edge types. */
+  private static final Set<String> VERTEX_TO_EDGE_METHODS = Set.of("oute", "ine", "bothe");
+
+  /**
+   * The methods that, applied to a record by its RID, load the record and read it, and answer the same for the RID and for the record
+   * itself: an edge endpoint they are applied to is handed over as its vertex (issue #15596, see {@link Modifier#readsVertex}). A
+   * method that answers something of the RID ({@code asString()}, {@code type()}, {@code asRID()}), or that reads a record and
+   * answers something else when none is there ({@code size()}), is not one.
+   */
+  private static final Set<String> RECORD_READING_METHODS = Set.of(SQLMethodField.NAME, SQLMethodInclude.NAME, SQLMethodExclude.NAME,
+      SQLMethodAsRecord.NAME);
 
   public Identifier       methodName;
   public List<Expression> params = new ArrayList<Expression>();
 
   private Boolean calculatedIsGraph = null;
+  // DERIVED FROM THE NAME ON FIRST USE; TRANSIENT SO THE AST INSPECTOR DOES NOT WALK IT
+  private transient Boolean calculatedReadsRecord;
+  private String  lowerCaseName     = null;
 
   public MethodCall() {
   }
@@ -84,10 +112,19 @@ public class MethodCall extends SimpleNode {
       final Iterable<Identifiable> iPossibleResults) {
     final List<Object> paramValues = new ArrayList<Object>();
     Object val = context.getVariable("current");
+    // Asked what the call reads with no record (issue #13423), its arguments are read from no row: not from the implicit $current (in a
+    // sub-query, the row of the enclosing statement), not from a receiver that is a record, and before a null receiver ends the call,
+    // since evaluated per record they are read from the record. Only arguments read it, so a call with none pays nothing for the question
+    final boolean probing = !params.isEmpty() && SuffixIdentifier.probesEveryRead(context);
+    if (probing) {
+      val = null;
+      for (final Expression expr : params)
+        paramValues.add(expr.execute((Identifiable) null, context));
+    }
     if (val == null && targetObjects == null) {
       return null;
     }
-    for (final Expression expr : params) {
+    for (final Expression expr : probing ? List.<Expression>of() : params) {
       if (val instanceof Identifiable identifiable) {
         paramValues.add(expr.execute(identifiable, context));
       } else if (val instanceof Result result) {
@@ -105,7 +142,7 @@ public class MethodCall extends SimpleNode {
     if (isGraphFunction()) {
       final SQLFunction function = ((SQLQueryEngine) context.getDatabase().getQueryEngine("sql")).getFunction(name);
       if (function == null)
-        throw new CommandExecutionException("Function not found: " + name);
+        throw new UnknownFunctionException(name, "Function not found: " + name);
 
       final Object[] functionParams = paramValues.toArray();
       function.checkArity(functionParams);
@@ -159,10 +196,35 @@ public class MethodCall extends SimpleNode {
     final String straightName = methodName.getStringValue().toLowerCase(Locale.ENGLISH);
     final String inverseMethodName = bidirectionalMethods.get(straightName);
 
-    if (inverseMethodName != null)
-      return execute(targetObjects, context, inverseMethodName, params, null);
+    if (inverseMethodName == null)
+      throw new UnsupportedOperationException("Invalid reverse traversal: " + methodName);
 
-    throw new UnsupportedOperationException("Invalid reverse traversal: " + methodName);
+    if (VERTEX_TO_EDGE_METHODS.contains(straightName)) {
+      // outE(T...) reversed starts from the EDGE it reached: the edge types it names select that edge, and outV() takes no edge
+      // type at all (it ignored them), so no step checked the edge bound to the alias was a T (issue #10215)
+      if (!params.isEmpty() && !isEdgeOfTypes(targetObjects, context))
+        return null;
+      return execute(targetObjects, context, inverseMethodName, List.of(), null);
+    }
+    return execute(targetObjects, context, inverseMethodName, params, null);
+  }
+
+  /**
+   * Whether {@code target} is an edge of one of the types this call's parameters name, polymorphically, as the forward
+   * {@code outE(T...)} selects it.
+   */
+  private boolean isEdgeOfTypes(final Object target, final CommandContext context) {
+    if (!(target instanceof Identifiable identifiable) || !(identifiable.getRecord() instanceof Edge edge))
+      return false;
+    final Schema schema = context.getDatabase().getSchema();
+    final DocumentType edgeType = edge.getType();
+    for (final Expression param : params) {
+      final String[] types = MultiValue.array(param.execute(identifiable, context), String.class, FileUtils::getStringContent);
+      for (final String type : types)
+        if (type != null && schema.existsType(type) && edgeType.instanceOf(schema.getType(type).getName()))
+          return true;
+    }
+    return false;
   }
 
   public MethodCall copy() {
@@ -215,11 +277,42 @@ public class MethodCall extends SimpleNode {
     return true;
   }
 
+  /**
+   * Whether a statement holding this call can have its execution plan cached: a graph method always can, any other method when it
+   * declares itself {@link SQLMethod#isDeterministic() deterministic} and every argument is itself cacheable, as
+   * {@link FunctionCall#isCacheable()} decides for a function (#12466). Resolved against the registry the call is executed against,
+   * without invoking the method, so a name nothing answers is not cacheable.
+   */
   public boolean isCacheable() {
-    return isGraphFunction();
+    if (isGraphFunction())
+      return true;
+
+    if (!isDeterministicMethod())
+      return false;
+
+    for (final Expression param : params)
+      if (!param.isCacheable())
+        return false;
+
+    return true;
   }
 
-  private boolean isGraphFunction() {
+  /**
+   * The registry is asked on every call, not remembered per name as {@link FunctionCall} does: {@link DefaultSQLMethodFactory#register}
+   * is public and may replace a built-in, which a remembered answer would not see. Only the implementation the factory registered
+   * itself is trusted to say it is deterministic ({@link DefaultSQLMethodFactory#isBuiltInDeterministic}): a replacement or an added
+   * method is not cacheable, whatever it inherits. What IS remembered is the lower-cased name, which this check needs on every
+   * execution of a statement holding the call and which allocates a new string for every camel-cased method ({@code toUpperCase}).
+   */
+  private boolean isDeterministicMethod() {
+    String name = lowerCaseName;
+    if (name == null)
+      lowerCaseName = name = methodName.getStringValue().toLowerCase(Locale.ENGLISH);
+    return DefaultSQLMethodFactory.getInstance().isBuiltInDeterministic(name);
+  }
+
+  /** Whether the call walks the graph from the record it is applied to ({@code out()}, {@code inE()}, ...), so it reads that record. */
+  boolean isGraphFunction() {
     if (calculatedIsGraph != null)
       return calculatedIsGraph;
 
@@ -236,6 +329,16 @@ public class MethodCall extends SimpleNode {
       calculatedIsGraph = false;
 
     return calculatedIsGraph;
+  }
+
+  /** Whether the call loads and reads the record it is applied to: see {@link #RECORD_READING_METHODS}. */
+  boolean readsRecord() {
+    Boolean reads = calculatedReadsRecord;
+    if (reads == null) {
+      reads = RECORD_READING_METHODS.contains(methodName.getStringValue().toLowerCase(Locale.ENGLISH));
+      calculatedReadsRecord = reads;
+    }
+    return reads;
   }
 
   /**

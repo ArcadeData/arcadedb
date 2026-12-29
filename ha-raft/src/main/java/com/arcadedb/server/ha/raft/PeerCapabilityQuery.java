@@ -23,18 +23,19 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.PeerRequest;
 import com.arcadedb.server.http.handler.LeaderDial;
 
 import java.io.IOException;
-import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 
 /**
@@ -78,19 +79,58 @@ public final class PeerCapabilityQuery {
    * peer's state, not its build - and it rides on this poll only because the leader already asks every peer this
    * question every few seconds, over an authenticated route that binds the answer to its author. A peer that predates
    * the field omits it, which reads as no gap: the pre-#8665 behaviour, where a peer's gap was invisible.
+   * <p>
+   * {@code quarantined} is the set of databases the peer holds quarantined (issue #9553), carried for the same reason:
+   * a node that has quarantined a database can then tell whether any voter still holds a copy it could resync from.
+   * A peer that predates the field omits it, which reads as "nothing quarantined" - so the all-voters-quarantined
+   * alert never fires on its account, the safe side for an alert that tells the operator to force-accept a copy.
+   * <p>
+   * {@code peerHttpAddresses} are the HTTP addresses the peer holds for the OTHER members, declared by an operator or
+   * confirmed by a probe they answered (issue #9255). They are relayed, not believed: the caller offers each one as a
+   * candidate and records it only once the member it names answers a probe on it. A peer that predates the field
+   * omits it, which relays nothing.
+   * <p>
+   * {@code applyBacklogBudget} is the byte budget the peer resolved for its own apply backlog (issue #11508), or
+   * {@code -1} when it advertises none: the leader then holds it to the leader's budget alone.
    */
-  public record Advertisement(String peerId, String version, Set<String> capabilities, boolean serviceGap) {
+  public record Advertisement(String peerId, String version, Set<String> capabilities, boolean serviceGap,
+      Set<String> quarantined, Map<String, String> peerHttpAddresses, long appliedIndex, long applyBacklogBudget) {
+    public Advertisement {
+      if (quarantined == null)
+        quarantined = Set.of();
+      if (peerHttpAddresses == null)
+        peerHttpAddresses = Map.of();
+    }
+
+    public Advertisement(final String peerId, final String version, final Set<String> capabilities,
+        final boolean serviceGap, final Set<String> quarantined, final Map<String, String> peerHttpAddresses,
+        final long appliedIndex) {
+      this(peerId, version, capabilities, serviceGap, quarantined, peerHttpAddresses, appliedIndex, -1L);
+    }
+
+    public Advertisement(final String peerId, final String version, final Set<String> capabilities,
+        final boolean serviceGap, final Set<String> quarantined, final Map<String, String> peerHttpAddresses) {
+      this(peerId, version, capabilities, serviceGap, quarantined, peerHttpAddresses, -1L);
+    }
+
     public Advertisement(final String peerId, final String version, final Set<String> capabilities) {
-      this(peerId, version, capabilities, false);
+      this(peerId, version, capabilities, false, Set.of(), Map.of());
+    }
+
+    public Advertisement(final String peerId, final String version, final Set<String> capabilities,
+        final boolean serviceGap) {
+      this(peerId, version, capabilities, serviceGap, Set.of(), Map.of());
+    }
+
+    public Advertisement(final String peerId, final String version, final Set<String> capabilities,
+        final boolean serviceGap, final Set<String> quarantined) {
+      this(peerId, version, capabilities, serviceGap, quarantined, Map.of());
     }
   }
 
   private static final HttpClient HTTP = HttpClient.newBuilder()
       .connectTimeout(Duration.ofSeconds(5))
       .build();
-
-  /** One-time warning that SSL is enabled but the probe fell back to plain HTTP for lack of an HTTPS address. */
-  private static final AtomicBoolean PLAIN_HTTP_FALLBACK_WARNED = new AtomicBoolean(false);
 
   private PeerCapabilityQuery() {
   }
@@ -113,8 +153,21 @@ public final class PeerCapabilityQuery {
   public static Advertisement fetch(final String expectedPeerId, final String httpAddr, final String httpsAddr,
       final String clusterToken, final long timeoutMs, final ArcadeDBServer server,
       final TrustedHttpClientCache httpsClients) throws IOException, InterruptedException {
+    return fetch(expectedPeerId, httpAddr, httpsAddr, clusterToken, timeoutMs, server, httpsClients, null);
+  }
+
+  /**
+   * As {@link #fetch(String, String, String, String, long, ArcadeDBServer, TrustedHttpClientCache)}, sending
+   * {@code caller} as request headers: the calling node's own id and HTTP endpoint, which the peer offers as a candidate
+   * address for it (issue #9255). A peer that predates them ignores the headers.
+   *
+   * @param caller the calling node's self-description as header name to value, or {@code null} to send none
+   */
+  public static Advertisement fetch(final String expectedPeerId, final String httpAddr, final String httpsAddr,
+      final String clusterToken, final long timeoutMs, final ArcadeDBServer server,
+      final TrustedHttpClientCache httpsClients, final Map<String, String> caller) throws IOException, InterruptedException {
     return ask(Objects.requireNonNull(expectedPeerId, "expectedPeerId"), httpAddr, httpsAddr, clusterToken, timeoutMs,
-        server, httpsClients);
+        server, httpsClients, caller);
   }
 
   /**
@@ -129,37 +182,34 @@ public final class PeerCapabilityQuery {
   public static Advertisement fetchFromSharedEndpoint(final String httpAddr, final String httpsAddr,
       final String clusterToken, final long timeoutMs, final ArcadeDBServer server,
       final TrustedHttpClientCache httpsClients) throws IOException, InterruptedException {
-    return ask(null, httpAddr, httpsAddr, clusterToken, timeoutMs, server, httpsClients);
+    return fetchFromSharedEndpoint(httpAddr, httpsAddr, clusterToken, timeoutMs, server, httpsClients, null);
+  }
+
+  /** As {@link #fetchFromSharedEndpoint(String, String, String, long, ArcadeDBServer, TrustedHttpClientCache)}, sending {@code caller}. */
+  public static Advertisement fetchFromSharedEndpoint(final String httpAddr, final String httpsAddr,
+      final String clusterToken, final long timeoutMs, final ArcadeDBServer server,
+      final TrustedHttpClientCache httpsClients, final Map<String, String> caller) throws IOException, InterruptedException {
+    return ask(null, httpAddr, httpsAddr, clusterToken, timeoutMs, server, httpsClients, caller);
   }
 
   private static Advertisement ask(final String expectedPeerId, final String httpAddr, final String httpsAddr,
       final String clusterToken, final long timeoutMs, final ArcadeDBServer server,
-      final TrustedHttpClientCache httpsClients) throws IOException, InterruptedException {
+      final TrustedHttpClientCache httpsClients, final Map<String, String> caller) throws IOException, InterruptedException {
 
     final boolean useSSL = server != null && server.getConfiguration().getValueAsBoolean(GlobalConfiguration.NETWORK_USE_SSL);
     final String url = chooseUrl(httpAddr, httpsAddr, useSSL);
     if (url == null)
       throw new IOException("no peer address available for a capability query");
-    if (useSSL && !url.startsWith("https://") && PLAIN_HTTP_FALLBACK_WARNED.compareAndSet(false, true))
-      // The same one-time warning LeaderDatabaseQuery emits on the same fallback, and it matters MORE here: that
-      // query runs at a join or on an operator's request, while this one repeats every
-      // PeerCapabilityRegistry.REFRESH_PERIOD_MS for as long as the node leads. On a cluster that enables SSL but
-      // declares no 'https' ports, the cluster token would otherwise go out in clear text on this RPC
-      // indefinitely with nothing in the log to point at it. Named for the peer that first hit it, because the
-      // remedy is per-peer configuration; one line, because the cause is a configuration fact and not an event.
-      LogManager.instance().log(PeerCapabilityQuery.class, Level.WARNING,
-          "SSL is enabled but no HTTPS address is known for peer '%s'; its capability query - and the cluster "
-              + "token it carries - go over plain HTTP. Declare each node's 'https' port in %s.",
-          expectedPeerId != null ? expectedPeerId : httpAddr, GlobalConfiguration.HA_SERVER_LIST.getKey());
-
-    final HttpRequest.Builder builder = HttpRequest.newBuilder()
-        .uri(URI.create(url))
+    // A plain URL under SSL is said by PeerRequest, and matters most here: this query repeats for as long as the node
+    // leads (issue #9999 moved it off a latch of its own).
+    final HttpRequest.Builder builder = PeerRequest.newRequest(url, useSSL, PeerCapabilityQuery.class,
+            "asking '" + (expectedPeerId != null ? expectedPeerId : httpAddr) + "' for its capabilities", clusterToken)
         .timeout(Duration.ofMillis(timeoutMs))
         .header("Content-Type", "application/json")
         .POST(HttpRequest.BodyPublishers.ofString("{}"));
-    if (clusterToken != null && !clusterToken.isBlank())
-      builder.header("X-ArcadeDB-Cluster-Token", clusterToken);
-    builder.header("X-ArcadeDB-Forwarded-User", RaftHAServer.FORWARDED_ROOT_USER);
+    if (caller != null)
+      for (final Map.Entry<String, String> header : caller.entrySet())
+        builder.header(header.getKey(), header.getValue());
     final HttpRequest request = builder.build();
 
     // The client carrying the cluster trust context, built once per server and reused until its truststore changes
@@ -186,9 +236,34 @@ public final class PeerCapabilityQuery {
 
   private static Advertisement parse(final String expectedPeerId, final HttpResponse<String> response, final String url)
       throws IOException {
-    if (response.statusCode() != 200)
-      throw new IOException("capability query to " + url + " returned HTTP " + response.statusCode());
+    checkStatus(response.statusCode(), url);
     return parse(expectedPeerId, response.body(), url);
+  }
+
+  /**
+   * Refuses any status but 200, raising a 404 as {@link RouteMissingException} so the caller can tell a peer whose
+   * build has no capability route from one it could not get a usable answer from (issue #8655). The message is the
+   * same for both, so nothing an operator reads changes. Package-private and pure for unit testing.
+   */
+  // @VisibleForTesting
+  static void checkStatus(final int statusCode, final String url) throws IOException {
+    if (statusCode == 200)
+      return;
+    final String message = "capability query to " + url + " returned HTTP " + statusCode;
+    if (statusCode == 404)
+      throw new RouteMissingException(message);
+    throw new IOException(message);
+  }
+
+  /**
+   * The peer answered, and its answer is that the capability route does not exist: a build that predates it
+   * (issue #8655). Unlike every other probe failure this is a property of the PEER rather than of the path to it, so
+   * every node that asks gets it - which is what lets a follower report it as the leader's verdict too.
+   */
+  public static final class RouteMissingException extends IOException {
+    public RouteMissingException(final String message) {
+      super(message);
+    }
   }
 
   /**
@@ -213,7 +288,76 @@ public final class PeerCapabilityQuery {
     for (int i = 0; i < array.length(); i++)
       capabilities.add(array.getString(i));
 
+    final JSONArray quarantinedArray = json.has(PostCapabilitiesHandler.QUARANTINED) ?
+        json.getJSONArray(PostCapabilitiesHandler.QUARANTINED) : null;
+    Set<String> quarantined = Set.of();
+    if (quarantinedArray != null && quarantinedArray.length() > 0) {
+      quarantined = new LinkedHashSet<>();
+      for (int i = 0; i < quarantinedArray.length(); i++)
+        quarantined.add(quarantinedArray.getString(i));
+    }
+
     return new Advertisement(peerId, json.getString("version", ""), capabilities,
-        json.getBoolean(PostCapabilitiesHandler.SERVICE_GAP, false));
+        json.getBoolean(PostCapabilitiesHandler.SERVICE_GAP, false), quarantined, readPeerHttpAddresses(json, url),
+        json.getLong(PostCapabilitiesHandler.APPLIED_INDEX, -1L), readApplyBacklogBudget(json));
+  }
+
+  /**
+   * The byte budget the peer advertises for its own apply backlog, or {@code -1} when it advertises none (issue #11508).
+   * Lenient on purpose: the figure can only make the leader hold entries back from the very peer that sent it, so a
+   * value that is not a positive number is read as "none" and costs the peer its budget, never the capabilities it
+   * answered with. A number past what a long holds is the largest long, which no leader's budget exceeds.
+   * Package-private and pure for unit testing.
+   */
+  // @VisibleForTesting
+  static long readApplyBacklogBudget(final JSONObject json) {
+    final Object value;
+    try {
+      value = json.opt(PostCapabilitiesHandler.APPLY_BACKLOG_BUDGET);
+    } catch (final RuntimeException e) {
+      // A number token the JSON decoder refuses
+      return -1L;
+    }
+    if (!(value instanceof Number number))
+      return -1L;
+    final double magnitude = number.doubleValue();
+    if (Double.isNaN(magnitude) || magnitude < 1D)
+      return -1L;
+    return magnitude >= Long.MAX_VALUE ? Long.MAX_VALUE : number.longValue();
+  }
+
+  /**
+   * The {@link PostCapabilitiesHandler#PEER_HTTP_ADDRESSES} a peer relayed, keeping only well-formed {@code host:port}
+   * values (issue #9255). A malformed entry is dropped rather than failing the whole answer: the capabilities it came
+   * with are still the peer's, and the relay is only ever a hint.
+   */
+  private static Map<String, String> readPeerHttpAddresses(final JSONObject json, final String url) {
+    final JSONObject relayed = json.has(PostCapabilitiesHandler.PEER_HTTP_ADDRESSES) ?
+        json.getJSONObject(PostCapabilitiesHandler.PEER_HTTP_ADDRESSES, null) : null;
+    if (relayed == null || relayed.length() == 0)
+      return Map.of();
+    final Map<String, String> addresses = new LinkedHashMap<>();
+    for (final String peerId : relayed.keySet()) {
+      final String address = relayed.getString(peerId, "");
+      if (peerId.isEmpty() || !isPeerAddress(address)) {
+        LogManager.instance().log(PeerCapabilityQuery.class, Level.FINE,
+            "Ignoring the HTTP address relayed for peer '%s' by %s: '%s' is not a host:port", peerId, url, address);
+        continue;
+      }
+      addresses.put(peerId, address);
+    }
+    return addresses;
+  }
+
+  /** Whether {@code address} passes the {@code host:port} rules every other peer address of this module is held to. */
+  static boolean isPeerAddress(final String address) {
+    if (address == null || address.isEmpty())
+      return false;
+    try {
+      RaftPeerAddressResolver.validatePeerAddress(address);
+      return true;
+    } catch (final RuntimeException e) {
+      return false;
+    }
   }
 }

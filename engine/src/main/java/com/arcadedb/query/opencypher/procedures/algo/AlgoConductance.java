@@ -82,7 +82,7 @@ public class AlgoConductance extends AbstractAlgoProcedure {
     validateArgs(args);
 
     final String communityProperty = extractString(args[0], "communityProperty");
-    final String[] relTypes = args.length > 1 ? extractRelTypes(args[1]) : null;
+    final String[] relTypes = extractRelTypes(argOrDefault(args, 1, null), context);
 
     final Database db = context.getDatabase();
 
@@ -101,7 +101,9 @@ public class AlgoConductance extends AbstractAlgoProcedure {
     int numCommunities = 0;
 
     for (int i = 0; i < n; i++) {
-      final Object commVal = graph.getVertex(i).get(communityProperty);
+      // A vertex deleted since the graph was loaded has no community, as one without the property
+      final Vertex vertex = graph.getVertex(i);
+      final Object commVal = vertex != null ? vertex.get(communityProperty) : null;
       communityValues[i] = commVal;
       if (commVal != null && !communityToIndex.containsKey(commVal))
         communityToIndex.put(commVal, numCommunities++);
@@ -132,10 +134,9 @@ public class AlgoConductance extends AbstractAlgoProcedure {
     }
 
     // Count edges: internal vs boundary
-    // Use BOTH adjacency — each undirected edge is counted twice (once from each end)
-    // To avoid double-counting for internal edges, we count directed edges and divide by 2
-    // For boundary edges, each directed crossing counts once at each side, also divide by 2
-    // Simpler: iterate all directed edges, classify as internal or boundary
+    // BOTH adjacency lists every edge under each of its two endpoints. An internal edge is therefore seen twice by its
+    // community (halved below); a crossing edge is seen once by each of its two communities, so boundaryEdges[c]
+    // already holds the cut of c.
     for (int u = 0; u < n; u++) {
       final int cu = vertexCommunity[u];
       if (cu < 0)
@@ -156,7 +157,7 @@ public class AlgoConductance extends AbstractAlgoProcedure {
       internalEdges[c] /= 2;
 
     // conductance(C) = cut(C, V\C) / min(vol(C), vol(V\C))
-    // cut(C, V\C) = boundaryEdges[c] (each directed edge from C to outside counted once per direction — halve)
+    // cut(C, V\C) = boundaryEdges[c]
     // vol(V\C) = totalEdges - vol(C)  (we don't track this separately)
     // Compute total degree across all communities
     long totalAllDegree = 0;
@@ -171,7 +172,9 @@ public class AlgoConductance extends AbstractAlgoProcedure {
     final List<Result> results = new ArrayList<>(numCommunities);
     for (int c = 0; c < numCommunities; c++) {
       // cut(C) = boundary edges from C (each undirected cut edge counted once from each side)
-      final long cut = boundaryEdges[c] / 2;
+      // BOTH adjacency lists a crossing edge once under each of its two endpoints, and each endpoint sits in a different
+      // community, so boundaryEdges[c] already counts every edge leaving c exactly once
+      final long cut = boundaryEdges[c];
       final long volC = totalDegree[c];
       final long volComplement = totalAllDegree - volC;
       final long minVol = Math.min(volC, volComplement);

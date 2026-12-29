@@ -18,10 +18,17 @@
  */
 package com.arcadedb.function.sql;
 
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.query.sql.executor.SQLFunction;
+import com.arcadedb.serializer.BinaryComparator;
+import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.NumberUtils;
+
+import java.util.List;
+import java.util.Map;
 
 /**
  * Abstract class to extend to build Custom SQL Functions.
@@ -102,12 +109,13 @@ public abstract class SQLFunctionAbstract implements SQLFunction {
    *
    * @return the value as a {@link Number}, or {@code null}
    *
-   * @throws IllegalArgumentException if the value is neither null nor a number
+   * @throws TypeMismatchException if the value is neither null nor a number: a client error, reported as Neo4j's TypeError, the code of
+   *                                a value of the wrong type found while the query runs (issue #13892)
    */
   protected Number requireNumericOrNull(final Object value) {
     if (value == null || value instanceof Number)
       return (Number) value;
-    throw new IllegalArgumentException(
+    throw new TypeMismatchException(
         getName() + "() requires numeric input, but received a value of type " + value.getClass().getSimpleName());
   }
 
@@ -117,6 +125,12 @@ public abstract class SQLFunctionAbstract implements SQLFunction {
    * threw for something as ordinary as {@code max([1, 'a'])} (issue #6389). Numeric widening is the caller's job -
    * both functions run {@code Type.castComparableNumber} first, so this only ever sees values already brought to a
    * common numeric class, or values of genuinely different kinds.
+   * <p>
+   * The order is {@link BinaryComparator#compareTo}, the one of {@code ORDER BY}, the index keys and the comparison operators,
+   * so a BINARY value orders by its unsigned bytes, a map or a list by its entries, and two Java representations of one instant
+   * by that instant, where a raw cast refused them all: the aggregate answered over one row and threw over two (issue #10697).
+   * The comparator answers every pair, ordering unrelated kinds by class name so an index stays total; an aggregate has no
+   * such need, and two values of different kinds stay refused here, as before.
    *
    * @param left  the value to place
    * @param right the value to place it against
@@ -125,15 +139,33 @@ public abstract class SQLFunctionAbstract implements SQLFunction {
    *
    * @throws IllegalArgumentException if the two values cannot be compared with each other
    */
-  @SuppressWarnings("unchecked")
   protected int compareValues(final Object left, final Object right) {
-    try {
-      return ((Comparable<Object>) left).compareTo(right);
-    } catch (final ClassCastException e) {
+    if (!isSameKind(left, right))
       throw new IllegalArgumentException(
+          getName() + "() cannot compare a value of type " + left.getClass().getSimpleName() + " with a value of type "
+              + right.getClass().getSimpleName());
+    try {
+      if (left instanceof Identifiable leftRecord && right instanceof Identifiable rightRecord && left.getClass() != right.getClass())
+        // a record against its RID, or two kinds of record: by identity, which the comparator would answer by class name
+        return BinaryComparator.compareTo(leftRecord.getIdentity(), rightRecord.getIdentity());
+      return BinaryComparator.compareTo(left, right);
+    } catch (final ClassCastException | IllegalArgumentException e) {
+      // two values of one class that has no order (an embedded document), or a pair the comparator refuses
+      throw new IllegalArgumentException(left.getClass() == right.getClass() ?
+          getName() + "() cannot compare values of type " + left.getClass().getSimpleName() + ": the type has no order" :
           getName() + "() cannot compare a value of type " + left.getClass().getSimpleName() + " with a value of type "
               + right.getClass().getSimpleName(), e);
     }
+  }
+
+  /**
+   * Whether two values are of one kind {@link BinaryComparator#compareTo} orders as such, rather than by the name of their class.
+   * Kept in step with the arms of that method: a kind added there that relates two classes belongs here too.
+   */
+  private static boolean isSameKind(final Object left, final Object right) {
+    return left.getClass() == right.getClass() || left instanceof Number && right instanceof Number
+        || DateUtils.isDate(left) && DateUtils.isDate(right) || left instanceof Map && right instanceof Map
+        || left instanceof List && right instanceof List || left instanceof Identifiable && right instanceof Identifiable;
   }
 
   /**
@@ -175,26 +207,76 @@ public abstract class SQLFunctionAbstract implements SQLFunction {
   }
 
   /**
-   * Reads a scalar CONFIGURATION argument as an int, saturating rather than wrapping: {@code Number.intValue()} on a
-   * value outside the int range silently returns an unrelated number, which for an offset or a window size drives a
-   * degenerate computation that still looks plausible. The {@link com.arcadedb.query.sql.method.AbstractSQLMethod}
-   * side of the same batch takes the same care with character indexes.
+   * Reads a scalar CONFIGURATION argument that counts rows or values - an offset, a limit - as an int, saturating rather
+   * than wrapping: {@code Number.intValue()} on a value outside the int range silently returns an unrelated number, which
+   * drives a degenerate computation that still looks plausible, while a saturated one still means "further than any row".
+   * A value that is not a whole number ({@code 2.5}, {@code -0.5}, NaN, an infinity) is refused rather than truncated into a
+   * different, plausible int (issue #13596); {@code 7.0} and {@code '7'} are accepted. Use
+   * {@link #requireWholeIntArgument(Object, String)} where a value past the int range must be refused too.
    *
    * @param value        the argument value
    * @param argumentName the argument's name, for the error message
    *
    * @return the value as an int, saturated to the int range
    *
-   * @throws IllegalArgumentException if the value is null or not a number
+   * @throws IllegalArgumentException if the value is null or is not a whole number
    */
   protected int requireIntArgument(final Object value, final String argumentName) {
-    final Integer number = NumberUtils.saturateToIntOrNull(value);
+    final Integer number = NumberUtils.saturateWholeToIntOrNull(value);
     if (number != null)
       return number;
 
     throw new IllegalArgumentException(
-        getName() + "() requires a numeric <" + argumentName + ">, but received " + NumberUtils.describeRejectedNumber(
+        getName() + "() requires a whole number <" + argumentName + ">, but received " + NumberUtils.describeRejectedNumber(
             value));
+  }
+
+  /**
+   * The strict counterpart of {@link #requireIntArgument(Object, String)}, for an argument whose value IS the request -
+   * a bound, a count, a size - where saturating would answer a question the caller did not ask: a number that is not a
+   * whole number in the int range ({@code 2.5}, {@code 3000000000}, NaN) is refused, as is a text that does not parse as
+   * one, instead of being read as a different, plausible int (issue #10699). {@code 7.0} and {@code '7'} are accepted.
+   *
+   * @param value        the argument value
+   * @param argumentName the argument's name, for the error message
+   *
+   * @return the value as an int
+   *
+   * @throws IllegalArgumentException if the value is null or is not a whole number in the int range
+   */
+  protected int requireWholeIntArgument(final Object value, final String argumentName) {
+    try {
+      if (value instanceof Number number)
+        return NumberUtils.toIntWhole(number);
+      if (value instanceof CharSequence text && text.length() <= NumberUtils.MAX_NUMERIC_LITERAL_LENGTH)
+        return Integer.parseInt(text.toString().trim());
+    } catch (final ArithmeticException | NumberFormatException e) {
+      // FALL THROUGH TO THE TYPED ERROR BELOW
+    }
+    throw new IllegalArgumentException(
+        getName() + "() requires a whole number <" + argumentName + "> in the int range, but received "
+            + NumberUtils.describeRejectedNumber(value));
+  }
+
+  /**
+   * The long counterpart of {@link #requireWholeIntArgument(Object, String)}, for a number argument read as a long - an
+   * amount, an epoch instant, an encoded id: {@code Number.longValue()} truncates {@code 2.5} to 2, so a fraction the
+   * caller wrote was answered as a different, plausible value (issue #10850). {@code 7.0} is accepted.
+   *
+   * @param functionName the function's name, for the error message
+   * @param value        the argument value
+   * @param argumentName the argument's name, for the error message
+   *
+   * @throws IllegalArgumentException if the value is not a whole number in the long range
+   */
+  protected static long requireWholeLongArgument(final String functionName, final Number value, final String argumentName) {
+    try {
+      return NumberUtils.toLongWhole(value);
+    } catch (final ArithmeticException e) {
+      throw new IllegalArgumentException(
+          functionName + "() requires a whole number <" + argumentName + "> in the long range, but received "
+              + NumberUtils.describeRejectedNumber(value));
+    }
   }
 
   /**

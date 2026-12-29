@@ -23,8 +23,10 @@ import com.arcadedb.database.BaseDocument;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.OutsideCallerTransaction;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
@@ -36,9 +38,12 @@ import com.arcadedb.graph.GraphDatabaseChecker;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.columnar.ColumnarSchemaEvent;
+import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.InPlaceIndexRebuild;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalEdgeType;
@@ -72,6 +77,8 @@ public class DatabaseChecker {
    */
   private static final int          LOGGED_UNREFERENCED_FILES = 20;
   private final DatabaseInternal    database;
+  // the type indexes checkIndexes() found lacking the bucket index of some bucket of their type
+  private final List<TypeIndex>     incompleteTypeIndexes = new ArrayList<>();
   private       int                 verboseLevel = 1;
   private       boolean             fix          = false;
   private       boolean             compress     = false;
@@ -168,11 +175,29 @@ public class DatabaseChecker {
   private long             stepTotal;
   private int              lastReportedPct;
 
+  /** Null when the database has no links (#15819). */
+  private GraphDatabaseChecker linkedEdges;
+
+  /**
+   * Builds a checker on the database's current wrapper, NOT on the instance passed in: the checker commits its fixes,
+   * and under HA a commit on the inner instance applies its pages on this node only (issue #8292). The wrapper is
+   * resolved once, here, so a check that outlives a wrapper replacement keeps committing through the one it started on.
+   */
   public DatabaseChecker(final Database database) {
-    this.database = (DatabaseInternal) database;
+    // CHECK DATABASE already passes the wrapper; this covers the embedded API and a wrapper a plugin restart replaced.
+    this.database = ((DatabaseInternal) database).getEmbedded().getWrappedDatabaseInstance();
   }
 
+  /**
+   * Runs the check. The check opens and commits transactions of its own (its repairs, COMPRESS), so with the caller's transaction
+   * open it runs outside it, leaving it untouched (issue #11781): it used to be rolled back, losing the writes made before the
+   * statement.
+   */
   public Map<String, Object> check() {
+    return OutsideCallerTransaction.execute(database, "CheckDatabase", fix || compress, this::checkOutsideAnyTransaction);
+  }
+
+  private Map<String, Object> checkOutsideAnyTransaction() {
     result.clear();
     missingReferences.clear();
     missingReferenceErrors.clear();
@@ -198,6 +223,15 @@ public class DatabaseChecker {
     result.put("removedRecords", 0L);
     result.put("prunedDanglingEntries", 0L);
     result.put("reconnectedEdges", 0L);
+    // Issue #10377: a rebuilt edge list cannot get its LIGHTWEIGHT edges back from edge records - they have none - so
+    // they are carried over from the dropped list. salvagedLightEdges is how many were; unsalvageableEdgeLists is how
+    // many dropped lists could not be read in full, i.e. how many may have lost lightweight edges for good.
+    result.put("salvagedLightEdges", 0L);
+    // Issue #10406: a lightweight edge of a BIDIRECTIONAL type in the unreadable part of a dropped list is also stored in
+    // the far endpoint's list, and is rebuilt from there. recoveredLightEdges is how many were; what unsalvageableEdgeLists
+    // still counts may have lost only lightweight edges of unidirectional types, which have no such copy.
+    result.put("recoveredLightEdges", 0L);
+    result.put("unsalvageableEdgeLists", 0L);
     result.put("invalidLinks", 0L);
     // Issue #6090: the ORPHAN EDGE RECORD findings, seeded so a clean run publishes zeros rather than omitting the
     // keys - "does this database hold any?" must be answerable from the result of every run, not only from one that
@@ -213,9 +247,21 @@ public class DatabaseChecker {
     // per-direction detail behind it plus the half-linked edges that are still reachable from one side.
 
     result.put("unreachableEdgeRecords", 0L);
+    // Issue #10741: how many of them a plain FIX linked back into their vertices' lists (their entries are counted in
+    // reconnectedEdges too, one or two per record by direction)
+    result.put("relinkedOrphanEdgeRecords", 0L);
+    // and how many a run left for the next one, to bound the memory of its relink plan
+    result.put("orphanEdgeRecordsLeftToRelink", 0L);
     result.put("edgesMissingOutReference", 0L);
     result.put("edgesMissingInReference", 0L);
     result.put("unreachableEdgeRecordsFound", new LinkedHashSet<RID>());
+    // Issue #15819: the edges between this database and its linked ones. An edge stored here is compared with the vertex it ends in, and an
+    // entry of an incoming list with the edge the other database stores. linkedEdgesNotChecked counts the ones whose other database cannot
+    // be asked: they are neither broken nor certified
+    result.put("linkedEdgesChecked", 0L);
+    result.put("linkedEdgesNotChecked", 0L);
+    result.put("brokenLinkedEdges", 0L);
+    result.put("repairedLinkedEdges", 0L);
     // Issue #6062: what the back-reference probes cost, seeded so a run always answers "why was this slow" rather
     // than answering it only when a graph pass happened to run. adjacencyProbes is how many times the check asked an
     // endpoint whether its adjacency list references an edge - structurally two per edge, per pass;
@@ -237,7 +283,21 @@ public class DatabaseChecker {
     result.put("reclaimedUnreferencedFiles", new LinkedHashSet<String>());
     result.put("deletedRecordsAfterFix", new LinkedHashSet<>());
     result.put("corruptedRecords", new LinkedHashSet<>());
+    // Issue #9266: stripe directories (a super-node's edge list head) this release cannot read - an unknown placement
+    // hash version or a truncated header/body - one RID each, the reason in the warning that names it. Seeded like
+    // every other family. NOT folded into corruptedRecords, which fix mode deletes raw and turns into affectedBuckets:
+    // the repair is the rebuild of the owning vertex's edge list from the surviving edge records, the same one any
+    // unreadable list gets, after which the full-scope orphan reclaim removes the superseded directory.
+    result.put("unreadableStripeDirectories", new LinkedHashSet<RID>());
     result.put("corruptedIndexes", new LinkedHashSet<>());
+    // Issue #11734: index entries compared with the records they point at, per LSM-Tree bucket index. danglingIndexEntries names a
+    // record that does not exist, staleIndexEntries one that does not hold the entry's key, missingIndexEntries counts the keys a
+    // record holds that have no entry. An index with any of them is in corruptedIndexes, and FIX rebuilds it
+    result.put("danglingIndexEntries", 0L);
+    result.put("staleIndexEntries", 0L);
+    result.put("missingIndexEntries", 0L);
+    // type indexes that lack the bucket index of some bucket of their type (left by an interrupted rebuild of an earlier version)
+    result.put("incompleteIndexes", new LinkedHashSet<String>());
     // Issue #6340: the TimeSeries pass, seeded like every other family so a clean run publishes zeros rather than
     // omitting the keys - "did this run look at the TimeSeries files at all?" has to be answerable from the result
     // of every run, and a database with no TimeSeries type answers it with zeros rather than with silence.
@@ -310,6 +370,14 @@ public class DatabaseChecker {
         documentTypes.add(type);
     }
 
+    // #9975: a LIGHTWEIGHT edge type with a MANDATORY or default-valued property it can never apply, which only a database
+    // written before #9846 can hold. A finding of the schema, answered without reading a record, so no step of its own
+    for (final DocumentType edgeType : edgeTypes) {
+      final String warning = LocalEdgeType.unenforcedConstraintWarning(edgeType);
+      if (warning != null)
+        addWarning(warning);
+    }
+
     // #7952: the types this run has an existence-constraint question to ask about. Resolved from the SCHEMA alone,
     // before a single record is read, which is what keeps the pass free for the databases that declare no such
     // constraint - the large majority - rather than costing them a scan that can only report nothing. A TimeSeries
@@ -336,10 +404,16 @@ public class DatabaseChecker {
       // for; an intersection would be a third semantics nobody asked for either. Refuse and say so.
       throw new IllegalArgumentException(RECORD_SCOPE_CONFLICT_ERROR);
 
+    // #7981: one answer for the whole run - it decides the step plan, whether the repair pass runs, and whether the record
+    // content pass asks the existence question instead, and the three must agree
+    final boolean repairsInvalidRecords = fix && deleteInvalidRecords;
+
     final boolean reclaimOrphanedSegments = fix && !recordScope //
         && (types == null || types.isEmpty()) && (buckets == null || buckets.isEmpty());
 
     final Set<Index> corruptMetadataIndexes;
+
+    linkedEdges = DatabaseLinks.hasLinks(database) ? new GraphDatabaseChecker(database).collectLinkedEdges(fix, this::addWarning) : null;
 
     if (recordScope) {
       // #5680: RECORD scope - visit the listed records only. The database-wide passes (buckets, external
@@ -364,13 +438,14 @@ public class DatabaseChecker {
         addWarning("one or more of the records given did not resolve to a RID and were not checked");
 
       if (compress)
-        // COMPRESS is not scoped and cannot be: it works on buckets, not records. Legal and meaningful ("check
+        // COMPRESS cannot be narrowed to a RECORD: it works on buckets, not records. Legal and meaningful ("check
         // this record, then compress the database"), so it is not refused - but naming a record sets an
         // expectation of a bounded run, and this is the one clause that breaks it. Say so rather than surprise.
         addWarning(
             "COMPRESS is not limited by the RECORD scope: the whole database will be compressed after the check");
 
       checkScopedRecords(scoped);
+      finishLinkedEdges();
 
       checkScopedConstraints(scoped, constrainedTypes);
 
@@ -384,9 +459,10 @@ public class DatabaseChecker {
           // change the plan of every database that has none, which is what every existing progress expectation
           // was written against; a step that is not there costs nobody anything.
           + (timeSeriesTypes.isEmpty() ? 0 : 1)
-          // #7952: ONE step for the existence-constraint pass over every type that declares one, and only when the
-          // database declares any - same reasoning as the TimeSeries step just above.
-          + (constrainedTypes.isEmpty() ? 0 : 1)
+          // #7952: ONE step for the existence-constraint REPAIR pass over every type that declares one, and only when the
+          // database declares any - same reasoning as the TimeSeries step just above. A report-only run asks the question
+          // during the record-content step instead, so it has no step of its own (#7981)
+          + (constrainedTypes.isEmpty() || !repairsInvalidRecords ? 0 : 1)
           + (reclaimOrphanedSegments ? 1 : 0)
           + (fix ? 1 : 0) // rebuild affected indexes
           + (compress ? 1 : 0)
@@ -395,6 +471,7 @@ public class DatabaseChecker {
       checkEdges(edgeTypes);
 
       checkVertices(vertexTypes);
+      finishLinkedEdges();
 
       if (reclaimOrphanedSegments) {
         // AFTER checkVertices: the chain rebuilds have already re-attached every recoverable segment, so what
@@ -413,15 +490,17 @@ public class DatabaseChecker {
 
       // AFTER the three record passes above: a record they removed as corrupt is gone, so it is not reported a
       // second time here under a second vocabulary. BEFORE checkBuckets, which recomputes the record counters this
-      // pass's own removals change.
-      checkConstraints(constrainedTypes);
+      // pass's own removals change. Only a run that REMOVES the violating records walks the constrained types again:
+      // a report-only run asks the question in checkRecordContent below, during the read it makes anyway (#7981)
+      if (repairsInvalidRecords)
+        checkConstraints(constrainedTypes);
 
       checkBuckets(result);
 
       // AFTER the bucket pass: what a FIX repaired or removed is decoded in the shape it left. On every run, not only
       // DEEP: content that no longer decodes is the corruption nothing structural can see, and the cost is one read
       // of every record's properties - small next to the graph pass every run already makes.
-      checkRecordContent(edgeTypes, vertexTypes, documentTypes);
+      checkRecordContent(repairsInvalidRecords ? List.of() : constrainedTypes, edgeTypes, vertexTypes, documentTypes);
 
       checkExternalProperties();
 
@@ -455,6 +534,10 @@ public class DatabaseChecker {
     // modes, does not name an index no run would ever rebuild. The message is therefore phrased for both: it states
     // what this check does not cover, not what a repair attempt failed to do.
     affectedIndexes.removeIf(index -> {
+      // R19: an index the transaction does not maintain (COLUMNAR) holds no entry to rebuild; dropping and re-creating it would give it
+      // a new file id, which its projection would read as a new column. The projection is rebuilt by the check_fix event of the bucket
+      if (index.getType() != null && !index.getType().isMaintainedInTransaction())
+        return true;
       if (index.isAutomatic())
         return false;
       addWarning("index '" + index.getName() + "': it is a manual index. Its entries are not derived from any record, "
@@ -471,8 +554,20 @@ public class DatabaseChecker {
     if (fix)
       stepBegin("Rebuilding indexes", affectedIndexes.size());
 
+    // The type indexes some bucket indexes of which were rebuilt in place below: each one is completed once at the end (the type-wide
+    // work of its kind and, for a UNIQUE one, the check for a key two buckets share), as REBUILD INDEX * does
+    final Set<TypeIndex> typeIndexesToComplete = new LinkedHashSet<>();
+
     if (fix)
       for (final Index idx : affectedIndexes) {
+        // IN PLACE whenever the index kind allows it (InPlaceIndexRebuild): the bucket index keeps its name and its object, is never
+        // missing, and the rebuild blocks only the writes to its own bucket instead of every query of the database. What follows is
+        // the drop-and-create left for the other kinds
+        if (rebuildInPlace(idx, rebuildIndexes, typeIndexesToComplete)) {
+          stepTick();
+          continue;
+        }
+
         // bucketName/indexType/unique/propNames/typeName/pageSize/nullStrategy are all read once here, before the
         // retry loop below, rather than recomputed per attempt the way RebuildIndexStatement.buildIndex() does.
         // That is safe: every one of them is a plain, idempotent read off idx/schema state fixed before the first
@@ -494,6 +589,9 @@ public class DatabaseChecker {
         // explicitly-named TypeIndex wrapper. Safe to read once, outside the retry loop below: it is a plain name
         // read off idx, unaffected by how many attempts the rebuild takes.
         final TypeIndex ownerTypeIndex = ((IndexInternal) idx).getTypeIndex();
+        // Re-created through the type that DECLARES the index, as REBUILD INDEX does (issue #10734): through the sub type that
+        // owns the bucket it minted a wrapper of its own under the declaring index's name
+        final String declaringTypeName = ownerTypeIndex != null ? ownerTypeIndex.getTypeName() : typeName;
 
         // Same file-locking coverage AND retry-on-contention as RebuildIndexStatement.buildIndex(): holding the
         // lock across both the drop and the create prevents a concurrent writer from observing the index
@@ -536,8 +634,8 @@ public class DatabaseChecker {
               // still held - so a single outer attempt can now take noticeably longer than before (up to
               // LOCK_MAX_ATTEMPTS internal retries with their own backoff) before it either succeeds or falls
               // through to the outer catch below.
-              database.getSchema().buildBucketIndex(typeName, bucketName, propNames.toArray(new String[propNames.size()]))
-                  .withType(indexType).withUnique(unique).withPageSize(pageSize).withNullStrategy(nullStrategy)
+              database.getSchema().buildBucketIndex(declaringTypeName, bucketName, propNames.toArray(new String[propNames.size()]))
+                  .withType(indexType).withPuttingBack(true).withUnique(unique).withPageSize(pageSize).withNullStrategy(nullStrategy)
                   .withMetadata(rebuildMetadata)
                   .withIndexName(ownerTypeIndex != null ? ownerTypeIndex.getName() : null)
                   .withMaxAttempts(LOCK_MAX_ATTEMPTS)
@@ -598,24 +696,24 @@ public class DatabaseChecker {
         // quotes lastFailure.getMessage() so the operator can see the underlying cause in every case.
         if (!rebuilt) {
           rebuildIndexes.remove(idx.getName());
-          // Named by the OWNING TypeIndex where there is one, because that is the name the operator created and
-          // the only one they can act on: idx.getName() is the internal per-bucket sub-index ("Doc_0_<nanos>"),
-          // which nobody typed and which makes the follow-up query below return nothing. The sub-index name is
-          // still quoted when the two differ, since a multi-bucket type has several and this says which failed.
-          final String reportedName = ownerTypeIndex != null ? ownerTypeIndex.getName() : idx.getName();
-          final String bucketSubIndex = reportedName.equals(idx.getName()) ? "" : " (bucket sub-index '" + idx.getName() + "')";
-          addWarning("index '" + reportedName + "'" + bucketSubIndex + " " + (lastFailureRetryable ?
-              "did not finish rebuilding after " + attemptsUsed + " attempts" :
-              "could not be rebuilt") + " (" + rebuildFailureStatus(indexDropped, lastFailureRetryable)
-              + ", error: " + lastFailure.getMessage() + "). Verify with `SELECT FROM schema:indexes WHERE name = '"
-              + reportedName + "'` and run CHECK DATABASE FIX again if it is missing");
+          warnRebuildFailure(idx, ownerTypeIndex, lastFailureRetryable, attemptsUsed,
+              rebuildFailureStatus(indexDropped, lastFailureRetryable), lastFailure);
         }
 
         stepTick();
       }
 
-    if (fix)
+    if (fix) {
+      for (final TypeIndex typeIndex : typeIndexesToComplete)
+        try {
+          InPlaceIndexRebuild.completeBucketRebuilds(database, typeIndex, LOCK_MAX_ATTEMPTS);
+        } catch (final RuntimeException e) {
+          addWarning("index '" + typeIndex.getName() + "' was rebuilt but could not be completed (error: " + e.getMessage()
+              + "). A UNIQUE index refused here holds a key two records share: remove the duplicate and run CHECK DATABASE FIX again");
+        }
+      repairIncompleteTypeIndexes(rebuildIndexes);
       stepComplete();
+    }
 
     if (compress)
       compress();
@@ -639,6 +737,84 @@ public class DatabaseChecker {
    * between the two ways of not being dropped: exhausting the lock-acquisition budget, or failing outright before
    * the drop.
    */
+  /**
+   * Rebuilds {@code idx}, a bucket index, in place when its kind and the database allow it ({@link InPlaceIndexRebuild#refusal}).
+   *
+   * @return false when it has to be dropped and re-created instead, true when the in-place rebuild ran, whatever its outcome (a
+   * failure is reported, and leaves the index with its previous content)
+   */
+  private boolean rebuildInPlace(final Index idx, final Set<String> rebuildIndexes, final Set<TypeIndex> typeIndexesToComplete) {
+    final String refusal = InPlaceIndexRebuild.refusal(database, idx);
+    if (refusal != null) {
+      LogManager.instance().log(this, Level.FINE, "Index '%s' is rebuilt by dropping and creating it again: %s", null, idx.getName(),
+          refusal);
+      return false;
+    }
+
+    final TypeIndex owner = ((IndexInternal) idx).getTypeIndex();
+    try {
+      InPlaceIndexRebuild.rebuild(database, idx, null, LOCK_MAX_ATTEMPTS);
+      if (owner != null)
+        typeIndexesToComplete.add(owner);
+    } catch (final RuntimeException e) {
+      // nothing of the index is dropped by the rebuild in place: whatever failed, it still holds its previous content
+      final boolean retryable = e instanceof NeedRetryException || e.getCause() instanceof NeedRetryException;
+      rebuildIndexes.remove(idx.getName());
+      warnRebuildFailure(idx, owner, retryable, LOCK_MAX_ATTEMPTS, inPlaceRebuildFailureStatus(retryable), e);
+    }
+    return true;
+  }
+
+  /**
+   * Repairs the type indexes {@link #checkIndexes} found lacking the bucket index of some bucket of their type: the missing bucket
+   * indexes are created and filled in place, the others are left as they are. A kind that is not rebuilt in place is reported with
+   * the statement that repairs it.
+   */
+  private void repairIncompleteTypeIndexes(final Set<String> rebuildIndexes) {
+    for (final TypeIndex typeIndex : incompleteTypeIndexes) {
+      if (typeIndex.isDropped() || typeIndex.getBucketsWithoutIndex().isEmpty())
+        continue;
+      final String refusal = InPlaceIndexRebuild.refusal(database, typeIndex);
+      if (refusal != null) {
+        addWarning("index '" + typeIndex.getName() + "' lacks the bucket index of some buckets of its type and this check cannot "
+            + "repair it in place (" + refusal + "): run `REBUILD INDEX `" + typeIndex.getName() + "`` to repair it");
+        continue;
+      }
+      try {
+        InPlaceIndexRebuild.repairMissingBucketIndexes(database, typeIndex, LOCK_MAX_ATTEMPTS);
+        rebuildIndexes.add(typeIndex.getName());
+      } catch (final RuntimeException e) {
+        addWarning("index '" + typeIndex.getName() + "' lacks the bucket index of some buckets of its type and could not be repaired "
+            + "(error: " + e.getMessage() + "). It stays reported as not valid: run CHECK DATABASE FIX again, or `REBUILD INDEX `"
+            + typeIndex.getName() + "``");
+      }
+    }
+  }
+
+  /**
+   * The warning of an index FIX could not rebuild. Named by the OWNING TypeIndex where there is one, because that is the name the
+   * operator created and the only one they can act on: idx.getName() is the internal per-bucket sub-index ("Doc_0_<nanos>"), which
+   * nobody typed and which makes the follow-up query below return nothing. The sub-index name is still quoted when the two differ,
+   * since a multi-bucket type has several and this says which failed.
+   */
+  private void warnRebuildFailure(final Index idx, final TypeIndex ownerTypeIndex, final boolean retryable, final int attemptsUsed,
+      final String status, final RuntimeException failure) {
+    final String reportedName = ownerTypeIndex != null ? ownerTypeIndex.getName() : idx.getName();
+    final String bucketSubIndex = reportedName.equals(idx.getName()) ? "" : " (bucket sub-index '" + idx.getName() + "')";
+    addWarning("index '" + reportedName + "'" + bucketSubIndex + " " + (retryable ?
+        "did not finish rebuilding after " + attemptsUsed + " attempts" :
+        "could not be rebuilt") + " (" + status + ", error: " + failure.getMessage()
+        + "). Verify with `SELECT FROM schema:indexes WHERE name = '" + reportedName
+        + "'` and run CHECK DATABASE FIX again if it is missing");
+  }
+
+  /** {@link #rebuildFailureStatus} of a rebuild in place, which never drops the index. */
+  private static String inPlaceRebuildFailureStatus(final boolean retryable) {
+    return retryable ?
+        "the index lock could not be acquired; the index itself is unchanged" :
+        "the rebuild in place failed; the index keeps its previous content";
+  }
+
   private static String rebuildFailureStatus(final boolean indexDropped, final boolean retryable) {
     if (indexDropped)
       return "the index was dropped but the rebuild could not complete; it is now missing";
@@ -656,6 +832,17 @@ public class DatabaseChecker {
     final Collection<RID> unreachable = (Collection<RID>) stats.get("unreachableEdgeRecordsFound");
     if (unreachable != null)
       ((LinkedHashSet<RID>) result.get("unreachableEdgeRecordsFound")).addAll(unreachable);
+  }
+
+  /**
+   * Issue #9266: the vertex and the edge passes can both meet the same unreadable directory (the edge pass through a
+   * back-reference probe, the vertex pass through the owner itself), so the merge is a set union and the result
+   * reports each directory once.
+   */
+  private void mergeUnreadableStripeDirectories(final Map<String, Object> stats) {
+    final Collection<RID> directories = (Collection<RID>) stats.get("unreadableStripeDirectories");
+    if (directories != null)
+      ((LinkedHashSet<RID>) result.get("unreadableStripeDirectories")).addAll(directories);
   }
 
   /**
@@ -722,9 +909,21 @@ public class DatabaseChecker {
    * record keeps when part of its chain was overwritten by another record's bytes (a chunk shared by two records, see
    * {@code LocalBucket.check}). Such records are counted as errors and listed, never deleted: part of their content
    * still reads, and nothing here can tell which part is wrong, so the answer is to restore them from their source.
+   * <p>
+   * The same read answers the existence-constraint question of a report-only run (issue #7981): {@code constrainedTypes}
+   * names the types with a {@code MANDATORY}/{@code NOTNULL} property, and each of their records that decodes is checked
+   * against them here, rather than by a second walk of every one of those records in {@link #checkConstraints}. That pass
+   * remains for the run that REMOVES what it finds, whose bounded delete passes need a scan they own, and this one is then
+   * handed no type, so a record is never reported twice. A record that does not decode is reported as undecodable and not
+   * asked the question too: one finding per record, in the vocabulary that tells the operator what to do about it.
    */
   @SafeVarargs
-  private void checkRecordContent(final List<DocumentType>... typeGroups) {
+  private void checkRecordContent(final List<ConstrainedType> constrainedTypes, final List<DocumentType>... typeGroups) {
+    // Keyed by NAME, for the reason checkScopedConstraints gives: two schema lookups need not hand back the same instance
+    final Map<String, Property[]> constraintsByType = new HashMap<>();
+    for (final ConstrainedType constrained : constrainedTypes)
+      constraintsByType.put(constrained.type().getName(), constrained.properties());
+
     long total = 0;
     for (final List<DocumentType> types : typeGroups)
       for (final DocumentType type : types)
@@ -735,9 +934,11 @@ public class DatabaseChecker {
     database.begin();
     try {
       for (final List<DocumentType> types : typeGroups)
-        for (final DocumentType type : types)
+        for (final DocumentType type : types) {
+          final Property[] constrained = constraintsByType.get(type.getName());
           for (final Bucket bucket : type.getBuckets(false))
             bucket.scan((rid, view) -> {
+              Document decoded = null;
               try {
                 final Document document = database.getRecordFactory().newImmutableRecord(database, type, rid, view, null)
                     .asDocument(true);
@@ -746,6 +947,7 @@ public class DatabaseChecker {
                   content.position(base.getPropertiesStartingPosition());
                   database.getSerializer().deserializePropertiesStrict(database, content, rid);
                 }
+                decoded = document;
               } catch (final Exception e) {
                 // A record an earlier pass already reported as corrupted is not reported again under a second name
                 if (!((Collection<RID>) result.get("corruptedRecords")).contains(rid)
@@ -757,14 +959,41 @@ public class DatabaseChecker {
                   addWarning("record " + rid + " cannot be decoded (" + e.getMessage() + "): restore it from its source");
                 }
               }
+              if (constrained != null && decoded != null)
+                checkExistenceConstraints(rid, decoded, constrained);
               stepTick();
               return true;
             }, null);
+        }
     } finally {
       database.commit();
     }
 
+    if (!constraintsByType.isEmpty() && (Long) result.get("totalConstraintViolations") > 0)
+      // The summary checkConstraints prints, for the same reason: nothing was removed, so every finding still stands
+      addWarning(CONSTRAINT_VIOLATIONS_REMAIN_WARNING);
+
     stepComplete();
+  }
+
+  /**
+   * Reports {@code record} when it does not satisfy one of the existence constraints {@code constrained} its type declares:
+   * ONE finding per record, like the write path, since a record missing two mandatory properties is one incomplete record.
+   */
+  private void checkExistenceConstraints(final RID rid, final Document record, final Property[] constrained) {
+    try {
+      for (final Property property : constrained) {
+        final String violation = DocumentValidator.describeUnmetExistenceConstraint(record, property);
+        if (violation != null) {
+          addConstraintViolation(rid, violation);
+          return;
+        }
+      }
+    } catch (final Exception e) {
+      // The content decoded a moment ago, so this is not expected; if it happens the record is left to the next run rather
+      // than reported in a vocabulary that would misdescribe it
+      LogManager.instance().log(this, Level.FINE, "Skipped %s in the existence-constraint check: it cannot be read", e, rid);
+    }
   }
 
   private void checkDocuments(final List<DocumentType> documentTypes) {
@@ -979,13 +1208,46 @@ public class DatabaseChecker {
     }
   }
 
+  /**
+   * Compresses the pages of every bucket in the {@link #setTypes}/{@link #setBuckets} scope, committing a batch of pages at a time,
+   * outside the caller's transaction (issue #11781): it used to roll that transaction back.
+   */
   public void compress() {
-    if (database.isTransactionActive())
-      database.rollback();
+    OutsideCallerTransaction.execute(database, "CompressDatabase", true, () -> {
+      compressOutsideAnyTransaction();
+      return null;
+    });
+  }
+
+  /**
+   * The buckets {@code COMPRESS} rewrites (it used to rewrite all of them, whatever the scope). {@code TYPE} covers every bucket
+   * holding the storage of a named type: its own, the external-property ones and, for a vertex type, the edge-list and super-node
+   * stripe ones. {@code BUCKET} covers the named buckets only. Both together intersect, as in the bucket check.
+   */
+  private List<LocalBucket> bucketsToCompress() {
+    final Schema schema = database.getSchema();
+    final List<LocalBucket> result = new ArrayList<>();
+    for (final Bucket bucket : schema.getBuckets()) {
+      if (buckets != null && !buckets.isEmpty() && !buckets.contains(bucket.getName()))
+        continue;
+
+      if (types != null && !types.isEmpty()) {
+        final DocumentType type = schema.getInvolvedTypeByBucketId(bucket.getFileId());
+        if (type == null || !types.contains(type.getName()))
+          continue;
+      }
+
+      result.add((LocalBucket) bucket);
+    }
+    return result;
+  }
+
+  private void compressOutsideAnyTransaction() {
+    final List<LocalBucket> bucketsToCompress = bucketsToCompress();
 
     long totalPagesToCompress = 0;
-    for (final Bucket b : database.getSchema().getBuckets())
-      totalPagesToCompress += ((LocalBucket) b).getTotalPages();
+    for (final LocalBucket bucket : bucketsToCompress)
+      totalPagesToCompress += bucket.getTotalPages();
     stepBegin("Compressing buckets", totalPagesToCompress);
 
     // Issue #6128 (4): the hardcoded 10 made COMPRESS unusable on a replicated database. Every commit is a Raft
@@ -1000,9 +1262,7 @@ public class DatabaseChecker {
     final int pageTxBatch = budget > 0 ? budget : 10;
     int pageBatch = 0;
 
-    for (final Bucket b : database.getSchema().getBuckets()) {
-      final LocalBucket bucket = (LocalBucket) b;
-
+    for (final LocalBucket bucket : bucketsToCompress) {
       database.begin();
 
       final int pages = bucket.getTotalPages();
@@ -1087,7 +1347,7 @@ public class DatabaseChecker {
 
       final int currentWarnings = ((LinkedHashSet<String>) result.get("warnings")).size();
       final int currentCorrupted = ((LinkedHashSet<RID>) result.get("corruptedRecords")).size();
-      final GraphDatabaseChecker graphChecker = new GraphDatabaseChecker(database)
+      final GraphDatabaseChecker graphChecker = new GraphDatabaseChecker(database).setLinkedEdgesCollector(linkedEdges)
           .setProgress(progressCallback, "Checking records of '" + type.getName() + "'", currentStep, totalSteps);
 
       final Map<String, Object> stats;
@@ -1102,6 +1362,7 @@ public class DatabaseChecker {
       ((LinkedHashSet<String>) result.get("warnings")).addAll((Collection<String>) stats.get("warnings"));
       ((LinkedHashSet<RID>) result.get("corruptedRecords")).addAll((Collection<RID>) stats.get("corruptedRecords"));
       mergeUnreachableEdgeRecords(stats);
+      mergeUnreadableStripeDirectories(stats);
       mergeDeletedRecords(stats);
       mergeMissingReferences((Map<RID, Long>) stats.get("missingReferences"),
           (Map<RID, String>) stats.get("missingReferenceErrors"));
@@ -1199,6 +1460,13 @@ public class DatabaseChecker {
     stepComplete();
   }
 
+  private void finishLinkedEdges() {
+    if (linkedEdges == null)
+      return;
+    result.putAll(linkedEdges.finishLinkedEdges());
+    linkedEdges = null;
+  }
+
   private void checkEdges(final List<DocumentType> edgeTypes) {
     if (verboseLevel > 0)
       LogManager.instance().log(this, Level.INFO, "Checking edges...");
@@ -1208,7 +1476,7 @@ public class DatabaseChecker {
 
       final int currentWarnings = ((LinkedHashSet<String>) result.get("warnings")).size();
       final int currentCorrupted = ((LinkedHashSet<RID>) result.get("corruptedRecords")).size();
-      final Map<String, Object> stats = new GraphDatabaseChecker(database)
+      final Map<String, Object> stats = new GraphDatabaseChecker(database).setLinkedEdgesCollector(linkedEdges)
           .setProgress(progressCallback, "Checking edges '" + type.getName() + "'", currentStep, totalSteps)
           .checkEdges(type.getName(), null, fix, deleteOrphanEdgeRecords, verboseLevel,
               Math.max(0, maxWarnings - currentWarnings), Math.max(0, maxWarnings - currentCorrupted));
@@ -1218,6 +1486,7 @@ public class DatabaseChecker {
       ((LinkedHashSet<String>) result.get("warnings")).addAll((Collection<String>) stats.get("warnings"));
       ((LinkedHashSet<RID>) result.get("corruptedRecords")).addAll((Collection<RID>) stats.get("corruptedRecords"));
       mergeUnreachableEdgeRecords(stats);
+      mergeUnreadableStripeDirectories(stats);
       mergeDeletedRecords(stats);
       mergeMissingReferences((Map<RID, Long>) stats.get("missingReferences"),
           (Map<RID, String>) stats.get("missingReferenceErrors"));
@@ -1233,7 +1502,7 @@ public class DatabaseChecker {
 
       final int currentWarnings = ((LinkedHashSet<String>) result.get("warnings")).size();
       final int currentCorrupted = ((LinkedHashSet<RID>) result.get("corruptedRecords")).size();
-      final Map<String, Object> stats = new GraphDatabaseChecker(database)
+      final Map<String, Object> stats = new GraphDatabaseChecker(database).setLinkedEdgesCollector(linkedEdges)
           .setProgress(progressCallback, "Checking vertices '" + type.getName() + "'", currentStep, totalSteps)
           .checkVertices(type.getName(), fix, verboseLevel,
               Math.max(0, maxWarnings - currentWarnings), Math.max(0, maxWarnings - currentCorrupted));
@@ -1242,6 +1511,7 @@ public class DatabaseChecker {
 
       ((LinkedHashSet<String>) result.get("warnings")).addAll((Collection<String>) stats.get("warnings"));
       ((LinkedHashSet<RID>) result.get("corruptedRecords")).addAll((Collection<RID>) stats.get("corruptedRecords"));
+      mergeUnreadableStripeDirectories(stats);
       mergeDeletedRecords(stats);
       mergeMissingReferences((Map<RID, Long>) stats.get("missingReferences"),
           (Map<RID, String>) stats.get("missingReferenceErrors"));
@@ -1346,6 +1616,12 @@ public class DatabaseChecker {
    * adjacency and the thing {@code RESTORE VERTEX} rebuilds it from, so a repair that deletes them by default
    * would turn a recoverable database into an unrecoverable one. Reporting is therefore always on; removing is
    * always asked for.
+   * <p>
+   * Without this opt-in a plain {@code FIX} RELINKS them instead (issue #10741): an orphan's {@code @out} and
+   * {@code @in} name live vertices, so the record goes back into the OUT list of the first and, for a bidirectional
+   * type, the IN list of the second. That is right in both cases the detection cannot tell apart - the committed edges of
+   * a {@code GraphBatch} killed before {@code close()} linked them, and the edges of a vertex that lost its head-chunk
+   * pointer - and loses nothing even for garbage, which {@code countType()} and a scan of the type already return.
    */
   public DatabaseChecker setDeleteOrphanEdgeRecords(final boolean deleteOrphanEdgeRecords) {
     this.deleteOrphanEdgeRecords = deleteOrphanEdgeRecords;
@@ -1562,7 +1838,7 @@ public class DatabaseChecker {
    * <p>
    * Package-private rather than private: the seam a test needs to drive this exact race deterministically, by
    * handing it a finding whose fileId has since gained a real component, instead of only documenting the residual
-   * window in a comment (see {@code Issue6189ReclaimUnreferencedFilesTest}).
+   * window in a comment (see {@code UnreferencedFilesTest.ReclaimUnreferencedFiles}).
    * <p>
    * The "is it still gone from the schema" check and the "actually drop it" step are two separate calls rather
    * than one, and cannot be otherwise: unregistering a schema component and removing a file are different
@@ -1617,8 +1893,8 @@ public class DatabaseChecker {
 
   /**
    * Reports every record that loads perfectly well but does not satisfy its own type's existence constraints
-   * ({@code MANDATORY}, {@code NOTNULL}), and - only under {@code FIX DELETE INVALID RECORDS} - removes it
-   * (issue #7952).
+   * ({@code MANDATORY}, {@code NOTNULL}), and removes it: the pass of a {@code FIX DELETE INVALID RECORDS} run
+   * (issue #7952). A run that only reports asks the same question in {@link #checkRecordContent} (issue #7981).
    * <p>
    * <b>Why this pass exists.</b> Until #7945 the state it looks for was structurally impossible: every write path
    * validated before committing, so a record violating its own type's constraints could not reach a bucket. Three
@@ -1648,12 +1924,11 @@ public class DatabaseChecker {
    * {@link #check()}, before a record is read: a type with no {@code MANDATORY}/{@code NOTNULL} property is not in
    * it, contributes no step to the plan, and costs nothing. A database with none runs no pass at all.
    * <p>
-   * What it is NOT free for, stated plainly: a type that DOES declare one is read and deserialised twice in the same
-   * run, because {@link #checkDocuments} and {@code GraphDatabaseChecker}'s vertex and edge arms have already walked
-   * every one of those records. Issue #7981 covers folding the question into those scans so the report-only run -
-   * the routine one - stops paying for the extra walk. It is not folded in here because the question would then be
-   * asked from two classes, and because the REPAIR cannot ride those scans anyway: the bounded delete passes below
-   * need a scan they own.
+   * <b>Only the repair walks the constrained types again</b> (issue #7981). A report-only run - the routine one - asks
+   * the question during {@link #checkRecordContent}, which decodes every record of every type on every full-scope run
+   * anyway, so it costs one property lookup per constrained property of a record already in memory rather than a second
+   * read-and-deserialise of every record of those types. The REPAIR cannot ride that read: the bounded delete passes
+   * below need a scan they own, and they run before {@link #checkBuckets}, which recomputes the counters they change.
    * <p>
    * <b>A finding is NOT corruption</b> and is deliberately kept out of {@code corruptedRecords}: that set feeds
    * {@code affectedBuckets}, so filing it there would drop and rebuild every index on the record's bucket for a
@@ -2243,13 +2518,27 @@ public class DatabaseChecker {
     if (verboseLevel > 0)
       LogManager.instance().log(this, Level.INFO, "Checking index metadata...");
 
-    stepBegin("Checking indexes", database.getSchema().getIndexes().length);
+    // Issue #11734: the LSM-Tree bucket indexes whose entries are compared with the records, grouped by bucket so one scan of the
+    // bucket serves all of them. Counted into the step up front: the comparison reads every record of those buckets and walks
+    // every entry, the bulk of the step
+    final Index[] allIndexes = database.getSchema().getIndexes();
+    final Map<Integer, List<LSMTreeIndex>> contentChecked = new LinkedHashMap<>();
+    long contentWork = 0;
+    for (final Index index : allIndexes)
+      if (isContentCheckable(index))
+        contentChecked.computeIfAbsent(index.getAssociatedBucketId(), k -> new ArrayList<>()).add((LSMTreeIndex) index);
+    for (final Map.Entry<Integer, List<LSMTreeIndex>> entry : contentChecked.entrySet()) {
+      final long records = database.getSchema().getBucketById(entry.getKey()).count();
+      contentWork += records * (1 + entry.getValue().size());
+    }
+
+    stepBegin("Checking indexes", allIndexes.length + contentWork);
 
     final List<String> warnings = new ArrayList<>();
     final Set<String>  corruptedIndexNames = new LinkedHashSet<>();
     final Set<Index>   corruptedIndexes    = new HashSet<>();
 
-    for (final Index index : database.getSchema().getIndexes()) {
+    for (final Index index : allIndexes) {
       stepTick();
       if (types != null && !types.isEmpty()) {
         final String typeName = index.getTypeName();
@@ -2275,12 +2564,107 @@ public class DatabaseChecker {
       }
     }
 
+    checkIndexContent(contentChecked, corruptedIndexes, corruptedIndexNames);
+
+    // A type index that lacks the bucket index of a bucket of its type misses every record of that bucket and, for a UNIQUE one, does
+    // not refuse a duplicate there (the state a rebuild interrupted by an earlier version left behind). FIX repairs it at the end
+    incompleteTypeIndexes.clear();
+    for (final DocumentType type : database.getSchema().getTypes()) {
+      if (types != null && !types.isEmpty() && !types.contains(type.getName()))
+        continue;
+      for (final TypeIndex typeIndex : type.getAllIndexes(false)) {
+        if (typeIndex.isDropped() || !type.getName().equals(typeIndex.getTypeName()))
+          continue;
+        final List<Bucket> missing = typeIndex.getBucketsWithoutIndex();
+        if (missing.isEmpty())
+          continue;
+        incompleteTypeIndexes.add(typeIndex);
+        ((LinkedHashSet<String>) result.get("incompleteIndexes")).add(typeIndex.getName());
+        final List<String> bucketNames = new ArrayList<>(missing.size());
+        for (final Bucket bucket : missing)
+          bucketNames.add(bucket.getName());
+        warnings.add("index '" + typeIndex.getName() + "': no bucket index for buckets " + bucketNames
+            + ", the index is not valid and is not used by queries" + (fix ? "" : ". Run CHECK DATABASE FIX to repair it"));
+      }
+    }
+
     ((LinkedHashSet<String>) result.get("corruptedIndexes")).addAll(corruptedIndexNames);
     ((LinkedHashSet<String>) result.get("warnings")).addAll(warnings);
 
     stepComplete();
 
     return corruptedIndexes;
+  }
+
+  /**
+   * Whether {@code CHECK DATABASE} compares the entries of {@code index} with the records of its bucket (issue #11734): an
+   * automatic LSM-Tree bucket index of a type in scope, the kind whose entries an insert derives from the record. A FULL_TEXT,
+   * vector, geospatial or columnar index derives other things than the property values (tokens, a graph, cells, a projection),
+   * a MANUAL index has no record to derive from, and a HASH index has no entry walk yet.
+   */
+  private boolean isContentCheckable(final Index index) {
+    if (!(index instanceof LSMTreeIndex) || index.getType() != Schema.INDEX_TYPE.LSM_TREE || !index.isAutomatic()
+        || index.getAssociatedBucketId() < 0 || index.getTypeName() == null || !((LSMTreeIndex) index).isValid())
+      return false;
+    return types == null || types.isEmpty() || types.contains(index.getTypeName());
+  }
+
+  /**
+   * Compares the entries of every index of {@code contentChecked} with the records of its bucket, see {@link IndexContentChecker}.
+   * An index whose structure is already reported corrupt is not compared: its rebuild is due anyway, and a walk of broken pages
+   * would only add noise.
+   */
+  private void checkIndexContent(final Map<Integer, List<LSMTreeIndex>> contentChecked, final Set<Index> corruptedIndexes,
+      final Set<String> corruptedIndexNames) {
+    if (contentChecked.isEmpty())
+      return;
+
+    final IndexContentChecker checker = new IndexContentChecker((DatabaseInternal) database, maxWarnings);
+    database.begin();
+    try {
+      for (final Map.Entry<Integer, List<LSMTreeIndex>> entry : contentChecked.entrySet()) {
+        final List<LSMTreeIndex> indexes = new ArrayList<>(entry.getValue());
+        indexes.removeIf(corruptedIndexes::contains);
+        if (indexes.isEmpty())
+          continue;
+
+        final Bucket bucket = database.getSchema().getBucketById(entry.getKey());
+        final Map<LSMTreeIndex, IndexContentChecker.Report> reports;
+        try {
+          reports = checker.check(bucket, indexes, this::stepTick);
+        } catch (final RuntimeException e) {
+          // a bucket or an index that cannot be read here is reported by the passes that read it for what it is
+          addWarning("bucket '" + bucket.getName() + "': index entries could not be compared with the records: " + e.getMessage());
+          continue;
+        }
+
+        for (final Map.Entry<LSMTreeIndex, IndexContentChecker.Report> found : reports.entrySet()) {
+          final LSMTreeIndex index = found.getKey();
+          final IndexContentChecker.Report report = found.getValue();
+          if (report.inconclusive > 0)
+            addWarning("index '" + index.getName() + "': " + report.inconclusive + " entries or keys that look out of step with the "
+                + "records of bucket '" + bucket.getName() + "' could not be confirmed, because the bucket was too busy to lock: run "
+                + "CHECK DATABASE again when it is quieter");
+          if (!report.isInconsistent())
+            continue;
+          corruptedIndexes.add(index);
+          corruptedIndexNames.add(index.getName());
+          result.put("danglingIndexEntries", (Long) result.get("danglingIndexEntries") + report.dangling);
+          result.put("staleIndexEntries", (Long) result.get("staleIndexEntries") + report.stale);
+          result.put("missingIndexEntries", (Long) result.get("missingIndexEntries") + report.missing);
+          final Long errors = (Long) result.get("totalErrors");
+          result.put("totalErrors", (errors != null ? errors : 0L) + report.dangling + report.stale + report.missing);
+
+          addWarning("index '" + index.getName() + "': its entries do not match the records of bucket '" + bucket.getName() + "' ("
+              + report.dangling + " for records that do not exist, " + report.stale + " with a key the record does not hold, "
+              + report.missing + " keys of records with no entry)" + (fix ? "" : ". Run CHECK DATABASE FIX to rebuild it"));
+          for (final String example : report.examples)
+            addWarning("index '" + index.getName() + "': " + example);
+        }
+      }
+    } finally {
+      database.rollback();
+    }
   }
 
   private void checkBuckets(final Map<String, Object> result) {
@@ -2328,6 +2712,11 @@ public class DatabaseChecker {
       // arrives with one open, so the bucket repairs of a production CHECK DATABASE FIX would never have been bounded.
       final Map<String, Object> stats = bucket.check(verboseLevel, fix);
 
+      // spec 6.4: a repair may have changed records without the commits a projection follows; the projection of a repaired bucket is
+      // rebuilt
+      if (fix && repaired(bucket.getFileId(), stats) && database.getColumnarIndexManager() != null)
+        database.getColumnarIndexManager().onSchemaEvent(ColumnarSchemaEvent.rebuild(bucket.getFileId(), ColumnarSchemaEvent.CHECK_FIX));
+
       updateStats(stats);
 
       // Through addWarning, not addAll: the bucket walk is the one pass whose warnings used to bypass BOTH the
@@ -2345,6 +2734,23 @@ public class DatabaseChecker {
         0F);
 
     stepComplete();
+  }
+
+  /**
+   * Whether the FIX changed records of the bucket: its walk deleted records, reclaimed or repaired chunks, or fixed placeholder
+   * pointers, or an earlier pass of this run found a corrupted record in it.
+   */
+  private boolean repaired(final int bucketId, final Map<String, Object> stats) {
+    final Object deleted = stats.get("deletedRecordsAfterFix");
+    if (deleted instanceof Collection<?> c && !c.isEmpty())
+      return true;
+    for (final String counter : new String[] { "orphanedChunksReclaimed", "crossLinkedChunksRepaired", "danglingPlaceholderPointersFixed" })
+      if (stats.get(counter) instanceof Long n && n > 0)
+        return true;
+    for (final RID rid : (Collection<RID>) result.get("corruptedRecords"))
+      if (rid != null && rid.getBucketId() == bucketId)
+        return true;
+    return false;
   }
 
   /**

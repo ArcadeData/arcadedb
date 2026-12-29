@@ -19,6 +19,7 @@
 package com.arcadedb.server.monitor;
 
 import com.arcadedb.Profiler;
+import com.arcadedb.query.opencypher.planner.OptimizerFailures;
 import com.arcadedb.serializer.json.JSONObject;
 import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.Gauge;
@@ -61,6 +62,8 @@ public final class EngineMetricsBinder implements MeterBinder {
 
   /** The engine times the t0 barrier in milliseconds; a {@code _seconds} series is what Prometheus expects (#6125). */
   private static final double MILLIS_TO_SECONDS = 0.001d;
+  /** The commit lock times are in microseconds (#10509). */
+  private static final double MICROS_TO_SECONDS = 0.000001d;
 
   /**
    * The memoized {@link Profiler} snapshot every meter reads through.
@@ -86,6 +89,17 @@ public final class EngineMetricsBinder implements MeterBinder {
     counter(registry, "arcadedb.engine.pages.read", "Pages read from disk", "pagesRead");
     counter(registry, "arcadedb.engine.pages.written", "Pages written to disk", "pagesWritten");
     counter(registry, "arcadedb.engine.wal.bytes.written", "WAL bytes written", "walBytesWritten");
+    // #10509: with arcadedb.txWalGroupCommit, the commits per shared WAL flush (commits rate / syncs rate)
+    counter(registry, "arcadedb.engine.wal.group.commits", "Commits whose WAL flush was shared (group commit)", "walGroupCommits");
+    counter(registry, "arcadedb.engine.wal.group.commit.syncs", "Shared WAL flushes of the group commit", "walGroupCommitSyncs");
+    // #10509: the commit file locks. The average hold (time rate / holds rate) is what a queue of commits on one type grows
+    // on, the average hand-off is how long a contended lock stays idle between two commits
+    counter(registry, "arcadedb.engine.commit.lock.holds", "Releases of the commit file locks", "commitLockHolds");
+    counter(registry, "arcadedb.engine.commit.lock.hold.seconds", "Total time the commit file locks were held",
+        "commitLockHoldTime", MICROS_TO_SECONDS);
+    counter(registry, "arcadedb.engine.commit.lock.handoffs", "Commit file locks handed to a waiting commit", "commitLockHandOffs");
+    counter(registry, "arcadedb.engine.commit.lock.handoff.seconds",
+        "Total time from a commit file lock's release to the waiting commit running", "commitLockHandOffTime", MICROS_TO_SECONDS);
     counter(registry, "arcadedb.engine.mvcc.conflicts", "Concurrent modification exceptions",
         "concurrentModificationExceptions");
     // #5608: the commit-time page merges are what keeps the conflict counter above from exploding under contention
@@ -94,6 +108,8 @@ public final class EngineMetricsBinder implements MeterBinder {
     counter(registry, "arcadedb.engine.page.merges.edge.append", "Commit-time edge-append page merges",
         "edgeAppendMerges");
     counter(registry, "arcadedb.engine.page.merges.slot", "Commit-time disjoint-slot page merges", "txPageSlotMerges");
+    counter(registry, "arcadedb.engine.page.merges.edge.list.head", "Commit-time merges of concurrent vertex edge-list head moves",
+        "edgeListHeadMerges");
     counter(registry, "arcadedb.engine.page.merges.declined", "Page merges declined for lack of declared coverage",
         "mergesDeclinedByCoverage");
     // #6217: the read-path twin of the merges above. A record too big for its page is read by walking its chunk
@@ -110,6 +126,16 @@ public final class EngineMetricsBinder implements MeterBinder {
     // batching collapsing toward one commit per task.
     counter(registry, "arcadedb.engine.async.boundary.commits",
         "Async batch transactions closed early by a durability-flag change", "asyncForcedBoundaryCommits");
+    // #9235: a count() recompute a bucket could not cache because a replicated apply wrote it without its lock while
+    // it scanned (#8649). One or two are the normal cost of a catch-up; a rate that never returns to zero is a
+    // follower on which every count(*) is a full scan.
+    counter(registry, "arcadedb.engine.bucket.recount.publishes.refused",
+        "Bucket count() recomputes not cached because a replicated apply ran under the scan", "recountPublishesRefused");
+    // #10100: a lightweight-edge list the census could not count, so every edge of it resolves its occurrence by walking the
+    // list alone (the per-vertex quadratic cost the census removes). The first of each list is logged at WARNING and the
+    // rest are not, so this is where a persistent failure shows: a rate that never returns to zero.
+    counter(registry, "arcadedb.engine.graph.light.edge.census.fallbacks",
+        "Lightweight-edge lists the census could not count, whose edges each walk the list alone", "lightEdgeCensusFallbacks");
     counter(registry, "arcadedb.engine.tx.write", "Write transactions", "writeTx");
     counter(registry, "arcadedb.engine.tx.read", "Read transactions", "readTx");
     counter(registry, "arcadedb.engine.tx.rollbacks", "Transaction rollbacks", "txRollbacks");
@@ -159,6 +185,12 @@ public final class EngineMetricsBinder implements MeterBinder {
     // READING HERE THAT STAYS A GAUGE
     gauge(registry, "arcadedb.engine.snapshot.barrier.max.seconds",
         "Longest snapshot t0 barrier observed", "snapshotBarrierMaxTime", MILLIS_TO_SECONDS);
+
+    // #15585: a query whose optimization throws is answered without the optimizer, so nothing but this and a throttled WARNING
+    // tells it from a slow query. Any value above zero is an optimizer bug. Read directly: it is not in the Profiler snapshot
+    FunctionCounter.builder("arcadedb.cypher.optimizer.failures", CACHE, c -> OptimizerFailures.getCount())
+        .description("openCypher queries the optimizer failed on, answered without it")
+        .register(registry);
 
     // Instantaneous readings: these go up AND down, so they are the only ones that stay gauges.
     gauge(registry, "arcadedb.engine.wal.files", "WAL files", "walTotalFiles");

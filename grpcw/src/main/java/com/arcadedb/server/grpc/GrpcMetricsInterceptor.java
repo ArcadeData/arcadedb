@@ -18,7 +18,13 @@
  */
 package com.arcadedb.server.grpc;
 
+import com.google.protobuf.Descriptors.FieldDescriptor;
+import com.google.protobuf.DynamicMessage;
+import com.google.protobuf.Message;
+import io.grpc.Context;
+import io.grpc.Contexts;
 import io.grpc.ForwardingServerCall;
+import io.grpc.ForwardingServerCallListener;
 import io.grpc.Metadata;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
@@ -27,6 +33,8 @@ import io.grpc.Status;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Metrics interceptor for gRPC requests using Micrometer.
@@ -39,6 +47,7 @@ import io.micrometer.core.instrument.Timer;
  * slice request/error/duration by gRPC method and gRPC status code.
  */
 class GrpcMetricsInterceptor implements ServerInterceptor {
+  private static final String ARCADEDB_MESSAGE_PACKAGE = "com.arcadedb.server.grpc.";
 
   static final String REQUESTS_METER = "grpc.requests.total";
   static final String ERRORS_METER   = "grpc.errors.total";
@@ -65,46 +74,106 @@ class GrpcMetricsInterceptor implements ServerInterceptor {
         .register(meterRegistry)
         .increment();
 
+    // Whichever of the two ends of a call comes first records it, and only once: the application closing the call (close) or the
+    // transport ending it under the application (onCancel). A call the client cancelled, or whose deadline passed, may never be closed
+    // by the application - the handlers of ArcadeDbGrpcService return without answering once they see the cancel, and one still
+    // waiting has nothing to close - so recording in close() alone counted it in the request meter and in neither the duration nor
+    // the error one.
+    final AtomicBoolean finished = new AtomicBoolean();
+
     final ServerCall<ReqT, RespT> wrappedCall = new ForwardingServerCall.SimpleForwardingServerCall<ReqT, RespT>(call) {
       // gRPC may invoke sendMessage and close on different threads, so publish the flag with
       // volatile to guarantee the value written in sendMessage is visible in close.
-      private volatile boolean inBandFailure = false;
+      private volatile boolean           inBandFailure = false;
+      // The response type of a call never changes, so its "success" field is looked up once, at the first message. The
+      // calls into a ServerCall are serialised by the gRPC contract, so these two need no publication of their own
+      private          boolean           successFieldResolved;
+      private          FieldDescriptor   successField;
 
       @Override
       public void sendMessage(final RespT message) {
-        // executeCommand reports execution failures in-band as ExecuteCommandResponse.success=false
-        // while still closing the RPC with status OK (unlike executeQuery/createRecord, which call
-        // onError). Without this check every command failure would be counted as a success. Detect
-        // the in-band failure here so it is reflected in the error counter at close() time.
-        if (message instanceof ExecuteCommandResponse response && !response.getSuccess())
+        // Some RPCs answer a failure in-band, with success=false in a response closed with status OK: a vetoed
+        // updateRecord or deleteRecord does (issue #11054), and executeCommand used to. Without this check each of them
+        // would be counted as a success. The check is not a list of message types, which went stale as soon as a second
+        // one joined the set: any response whose type declares a top-level boolean "success" field and sends it false is
+        // an in-band failure, so an RPC added later is covered without being listed here.
+        if (!inBandFailure && message instanceof Message response && isInBandFailure(response))
           inBandFailure = true;
 
         super.sendMessage(message);
       }
 
+      private boolean isInBandFailure(final Message response) {
+        if (!successFieldResolved) {
+          successField = successField(response);
+          successFieldResolved = true;
+        }
+        return successField != null && !(Boolean) response.getField(successField);
+      }
+
       @Override
       public void close(final Status status, final Metadata trailers) {
-        final String statusCode = status.getCode().toString();
-
-        sample.stop(Timer.builder(DURATION_METER)
-            .description("gRPC request duration")
-            .tag("method", methodName)
-            .tag("status", statusCode)
-            .register(meterRegistry));
-
-        if (!status.isOk() || inBandFailure)
-          Counter.builder(ERRORS_METER)
-              .description("Total number of gRPC errors")
-              .tag("method", methodName)
-              .tag("status", statusCode)
-              .register(meterRegistry)
-              .increment();
+        if (finished.compareAndSet(false, true))
+          record(sample, methodName, status, inBandFailure);
 
         super.close(status, trailers);
       }
     };
 
-    return next.startCall(wrappedCall, headers);
+    final ServerCall.Listener<ReqT> listener = next.startCall(wrappedCall, headers);
+    return new ForwardingServerCallListener.SimpleForwardingServerCallListener<ReqT>(listener) {
+      @Override
+      public void onCancel() {
+        try {
+          if (finished.compareAndSet(false, true))
+            record(sample, methodName, cancellationStatus(), false);
+        } finally {
+          super.onCancel();
+        }
+      }
+    };
+  }
+
+  /**
+   * The status a call the transport ended is recorded with: {@code DEADLINE_EXCEEDED} when its deadline passed, {@code CANCELLED}
+   * for everything else (the client gave up, the connection dropped). {@code onCancel()} carries no status, but gRPC runs it inside
+   * the call's {@link Context}, which the server cancels with the reason. Only these two codes are told apart, so a dropped
+   * connection is not tagged with whatever its I/O error maps to.
+   */
+  private static Status cancellationStatus() {
+    final Status status = Contexts.statusFromCancelled(Context.current());
+    return status != null && status.getCode() == Status.Code.DEADLINE_EXCEEDED ? Status.DEADLINE_EXCEEDED : Status.CANCELLED;
+  }
+
+  private void record(final Timer.Sample sample, final String methodName, final Status status, final boolean inBandFailure) {
+    final String statusCode = status.getCode().toString();
+
+    sample.stop(Timer.builder(DURATION_METER)
+        .description("gRPC request duration")
+        .tag("method", methodName)
+        .tag("status", statusCode)
+        .register(meterRegistry));
+
+    if (!status.isOk() || inBandFailure)
+      Counter.builder(ERRORS_METER)
+          .description("Total number of gRPC errors")
+          .tag("method", methodName)
+          .tag("status", statusCode)
+          .register(meterRegistry)
+          .increment();
+  }
+
+  /**
+   * The top-level, non-repeated boolean {@code success} field of {@code response}'s type, or {@code null} when it has none. Only the
+   * ArcadeDB messages are inspected: {@code getDescriptorForType()} makes protobuf build the message's field-accessor table
+   * reflectively, which the native image registers for the ArcadeDB messages only, so asking a foreign response (the gRPC reflection
+   * or health services') failed the RPC there with "Generated message class ... missing method".
+   */
+  static FieldDescriptor successField(final Message response) {
+    if (!(response instanceof DynamicMessage) && !response.getClass().getName().startsWith(ARCADEDB_MESSAGE_PACKAGE))
+      return null;
+    final FieldDescriptor field = response.getDescriptorForType().findFieldByName("success");
+    return field != null && !field.isRepeated() && field.getJavaType() == FieldDescriptor.JavaType.BOOLEAN ? field : null;
   }
 
   /**

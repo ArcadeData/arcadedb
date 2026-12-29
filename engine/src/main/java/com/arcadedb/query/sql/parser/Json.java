@@ -24,6 +24,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.Property;
 
@@ -59,48 +60,70 @@ public class Json extends SimpleNode {
     } else {
       doc = context.getDatabase().newDocument(null);
     }
-    for (final JsonItem item : items) {
-      final String name = item.getLeftValue();
-      if (name == null) {
-        continue;
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final JsonItem item : items) {
+        final String name = item.getLeftValue();
+        if (name == null) {
+          continue;
+        }
+        final Object value;
+        if (item.right.value instanceof Json json) {
+          value = json.toDocument(source, context);
+        } else {
+          value = item.right.execute(source, context);
+        }
+        doc.set(name, value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "map literal", items.size(), doc, value);
       }
-      final Object value;
-      if (item.right.value instanceof Json json) {
-        value = json.toDocument(source, context);
-      } else {
-        value = item.right.execute(source, context);
-      }
-      doc.set(name, value);
+    } finally {
+      if (limit != null)
+        limit.release();
     }
-
     return doc;
   }
 
   public Map<String, Object> toMap(final Identifiable source, final CommandContext context) {
     final Map<String, Object> doc = new HashMap<String, Object>();
-    for (final JsonItem item : items) {
-      final String name = item.getLeftValue();
-      if (name == null) {
-        continue;
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final JsonItem item : items) {
+        final String name = item.getLeftValue();
+        if (name == null) {
+          continue;
+        }
+        final Object value = item.right.execute(source, context);
+        doc.put(name, value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "map literal", items.size(), doc, value);
       }
-      final Object value = item.right.execute(source, context);
-      doc.put(name, value);
+      if (limit != null)
+        limit.completeLiteral(doc);
+    } finally {
+      if (limit != null)
+        limit.release();
     }
-
     return doc;
   }
 
   public Map<String, Object> toMap(final Result source, final CommandContext context) {
     final Map<String, Object> doc = new HashMap<String, Object>();
-    for (final JsonItem item : items) {
-      final String name = item.getLeftValue();
-      if (name == null) {
-        continue;
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final JsonItem item : items) {
+        final String name = item.getLeftValue();
+        if (name == null) {
+          continue;
+        }
+        final Object value = item.right.execute(source, context);
+        doc.put(name, value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "map literal", items.size(), doc, value);
       }
-      final Object value = item.right.execute(source, context);
-      doc.put(name, value);
+      if (limit != null)
+        limit.completeLiteral(doc);
+    } finally {
+      if (limit != null)
+        limit.release();
     }
-
     return doc;
   }
 
@@ -164,10 +187,18 @@ public class Json extends SimpleNode {
     return true;
   }
 
+  /**
+   * A value of the map can read the outer row ({@code {'v': $parent.$current.id}}): a sub-query holding such a map is
+   * correlated, and the planner must lift it into a per-record LET, not into a global one computed once (issue #12714).
+   */
   @Override
   public boolean refersToParent() {
+    for (final JsonItem item : items)
+      if (item.refersToParent())
+        return true;
     return false;
   }
+
   @Override
   public Map<String, Object> toJSON() {
     final Map<String, Object> json = super.toJSON();

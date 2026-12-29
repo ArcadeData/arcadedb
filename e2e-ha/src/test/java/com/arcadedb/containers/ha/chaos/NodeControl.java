@@ -26,6 +26,28 @@ import java.time.Duration;
  * {@code FakeNodeControl}.
  */
 public interface NodeControl {
+  /**
+   * How many times a node restarted Ratis in place since the run started, by storage outcome: {@code recovered} kept
+   * the log (the health monitor's CLOSED/EXCEPTION recovery), {@code reformatted} discarded it (divergence reformat).
+   */
+  record InPlaceRestarts(int recovered, int reformatted) {
+  }
+
+  /**
+   * A node's Raft indexes from {@code GET /api/v1/cluster}: what it has applied and what it knows to be committed, and whether the
+   * same answer says it leads and is ready to (its {@code leaderReady}, issue #11566). A leader is ready once it has committed an
+   * entry of its own term, which commits every earlier entry a quorum holds: before that, or on a node read while it was still a
+   * follower, the commit is clamped below the entries the leader will commit, and is no authority to measure followers against.
+   */
+  record RaftPosition(long applied, long commit, boolean leaderReady) {
+  }
+
+  /**
+   * Every node's {@link RaftPosition}, indexed by node, with {@code null} for a node that does not answer or does not report
+   * its indexes (issue #11378). Never a zero in place of a missing value: a node that cannot be read must not look caught up.
+   */
+  RaftPosition[] raftPositions();
+
   void kill(int node) throws Exception;
 
   void stopGracefully(int node) throws Exception;
@@ -74,4 +96,10 @@ public interface NodeControl {
    * heap usually keeps running, so {@link #unexpectedExit} cannot see it
    */
   String outOfMemory();
+
+  /**
+   * @return the in-place Ratis restarts the node's server process reports (its {@code localInPlaceRestarts} cluster status
+   * member, issue #9429), counted since that process started
+   */
+  InPlaceRestarts inPlaceRestarts(int node);
 }

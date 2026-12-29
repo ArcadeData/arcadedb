@@ -20,15 +20,21 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.Dictionary;
+import com.arcadedb.engine.NodeLocalFiles;
 import com.arcadedb.engine.PageSnapshot;
 import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.engine.timeseries.ListedSealedStore;
 import com.arcadedb.engine.timeseries.TimeSeriesCompactionPause;
 import com.arcadedb.engine.timeseries.TimeSeriesSealedStore;
 import com.arcadedb.exception.PageSnapshotException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.DatabaseIdleCloser.KeepOpen;
 import com.arcadedb.server.LeaderForwardContext;
+import com.arcadedb.server.PeerRequest;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.http.handler.ExecutionResponse;
@@ -42,7 +48,6 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.net.HttpURLConnection;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -55,7 +60,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.logging.Level;
-import java.util.regex.Pattern;
 import java.util.zip.CRC32;
 
 /**
@@ -103,8 +107,6 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
    * are read from, or {@code null} on the flush-suspension fallback.
    */
   static volatile Consumer<PageSnapshot> whileChecksummingForTesting;
-  /** Valid database name: alphanumeric, underscore, hyphen, dot. No path traversal sequences. */
-  static final         Pattern VALID_DATABASE_NAME     = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_\\-.]*");
 
   private final RaftHAPlugin    plugin;
   /**
@@ -141,6 +143,23 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
     peerQueryExecutor.shutdownNow();
   }
 
+  /**
+   * Whether the server accepts {@code databaseName} as the name of a database: the rule of every HA endpoint that reads a name
+   * from its path (verify, resync, accept-copy), which is the server's own ({@link ArcadeDBServer#checkDatabaseNameIsValid}) and
+   * no stricter one (issue #15643). A rule of their own refused the names the server lets a database be created under (a space,
+   * a {@code #}, a {@code ;}, a {@code %}, a letter outside ASCII), so such a database replicated and could not be verified,
+   * resynced or accepted. What is still refused is what the server refuses everywhere: an empty name, a path separator, a
+   * {@code ..}, a null byte, a {@code *}, and a name that resolves outside the databases directory.
+   */
+  static boolean isServedDatabaseName(final ArcadeDBServer server, final String databaseName) {
+    try {
+      server.checkDatabaseNameIsValid(databaseName);
+      return true;
+    } catch (final IllegalArgumentException e) {
+      return false;
+    }
+  }
+
   @Override
   protected boolean mustExecuteOnWorkerThread() {
     return true;
@@ -157,24 +176,29 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
 
     // Extract database name from path: /api/v1/cluster/verify/{database}
     final String path = exchange.getRelativePath();
-    final String databaseName = (path.startsWith("/") ? path.substring(1) : path).trim();
+    // The name as it was sent, never trimmed: ' a' is not 'a' (issues #15630, #15643)
+    final String databaseName = path.startsWith("/") ? path.substring(1) : path;
 
     if (databaseName.isEmpty())
       return new ExecutionResponse(400, "{ \"error\" : \"Database name is required in path\"}");
 
-    if (!VALID_DATABASE_NAME.matcher(databaseName).matches())
+    final var server = httpServer.getServer();
+    if (!isServedDatabaseName(server, databaseName))
       return new ExecutionResponse(400, "{ \"error\" : \"Invalid database name\"}");
 
-    final var server = httpServer.getServer();
-    if (!server.existsDatabase(databaseName))
-      return new ExecutionResponse(404, "{ \"error\" : \"Database '" + databaseName + "' not found\"}");
-
-    final var db = (DatabaseInternal) server.getDatabase(databaseName);
+    if (!server.isDatabaseOpenOrIdle(databaseName))
+      // Built as JSON: a name the server accepts can hold a quote
+      return new ExecutionResponse(404, new JSONObject().put("error", "Database '" + databaseName + "' not found").toString());
 
     // Compute local checksums with file type categorization
     final JSONObject localChecksums = new JSONObject();
     final JSONArray localFiles = new JSONArray();
-    final boolean sealedStoresCovered = computeLocalChecksums(db, localChecksums, localFiles);
+    final boolean sealedStoresCovered;
+    // Reading every file is long and moves no activity count (issue #15621)
+    try (final KeepOpen ignored = server.getDatabaseIdleCloser().keepOpen(databaseName)) {
+      sealedStoresCovered = computeLocalChecksums((DatabaseInternal) server.getDatabaseForOperator(databaseName), localChecksums,
+          localFiles);
+    }
 
     final JSONObject response = new JSONObject();
 
@@ -218,7 +242,7 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
     // futures themselves never fail; join() below is safe.
     final List<CompletableFuture<JSONObject>> futures = new ArrayList<>();
     final boolean useSsl = server.getConfiguration().getValueAsBoolean(GlobalConfiguration.NETWORK_USE_SSL);
-    for (final RaftPeer peer : raftHAServer.getRaftGroup().getPeers()) {
+    for (final RaftPeer peer : raftHAServer.knownPeers()) {
       // This node is not a peer of itself: skipped here rather than refused in queryPeer so it is absent from the
       // report instead of listed as a peer that could not be verified. Every OTHER peer is dialled through the
       // guard, because an id that is not ours says nothing about where the address resolved for it points.
@@ -341,8 +365,13 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
       }
 
       final String url = (https ? "https" : "http") + "://" + endpoint
-          + "/api/v1/cluster/verify/" + databaseName;
-      final var conn = (HttpURLConnection) new URI(url).toURL().openConnection();
+          + "/api/v1/cluster/verify/" + PeerRequest.pathSegment(databaseName);
+      // The initiating user's identity is forwarded so that authorization on the peer evaluates against the actual
+      // caller (the same substitution LeaderCommandForwarder makes for a session token), together with the token or not
+      // at all; and a plain dial on an SSL cluster is said, like every other peer dial (issue #9999).
+      final String clusterToken = raftHAServer.getClusterToken();
+      final HttpURLConnection conn = PeerRequest.openConnection(url, useSsl, PostVerifyDatabaseHandler.class,
+          "asking it to verify database '" + databaseName + "'", clusterToken, user.getName());
       // Validate the peer certificate against the configured trust store, consistent with the
       // snapshot download path.
       if (conn instanceof HttpsURLConnection httpsConn)
@@ -353,17 +382,11 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
         conn.setConnectTimeout(PEER_CONNECT_TIMEOUT_MS);
         conn.setReadTimeout(PEER_READ_TIMEOUT_MS);
 
-        final String clusterToken = raftHAServer.getClusterToken();
-        if (clusterToken != null) {
-          conn.setRequestProperty("X-ArcadeDB-Cluster-Token", clusterToken);
-          // Forward the initiating user's identity so that authorization on the peer evaluates
-          // against the actual caller (the same substitution LeaderCommandForwarder makes for a session token).
-          conn.setRequestProperty("X-ArcadeDB-Forwarded-User", user.getName());
+        if (PeerRequest.hasToken(clusterToken))
           // One hop, whatever this address turns out to name: the node that serves this query answers with its
-          // own checksums instead of fanning out again (issue #6221). Set inside the token branch because the
+          // own checksums instead of fanning out again (issue #6221). Set only with the token because the
           // marker is only honored on a token-authenticated request.
           conn.setRequestProperty(LeaderForwardContext.FORWARDED_TO_LEADER_HEADER, "true");
-        }
 
         conn.setDoOutput(true);
         try (final var os = conn.getOutputStream()) {
@@ -475,6 +498,10 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
    * is the difference from how the page files above are treated. A missing page file is the same on every node; a
    * sealed store this node could not read leaves its answer silently short of one, and a leader comparing only
    * its own checksum keys would report that as agreement.
+   * <p>
+   * The same goes for a store whose path names a DIFFERENT file by the time it is read - a TimeSeries type dropped
+   * and recreated under the same name after t0 (issue #8738): its bytes read cleanly but describe nothing at t0, so
+   * they are left out and the answer says it is short of them.
    *
    * <p>
    * The LISTING is a separate step, {@link #listSealedStores}, because on the window path it has to be taken in the
@@ -487,7 +514,7 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
    * caller can say the answer does not cover them rather than implying it does
    */
   private static boolean collectSealedStores(final JSONObject checksums, final JSONArray files,
-      final DatabaseInternal db, final File[] sealedFiles) {
+      final DatabaseInternal db, final List<ListedSealedStore> sealedFiles) {
     if (sealedFiles == null) {
       LogManager.instance().log(PostVerifyDatabaseHandler.class, Level.WARNING,
           "Could not list the database directory of '%s' to checksum its TimeSeries sealed stores", null, db.getName());
@@ -495,17 +522,17 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
     }
 
     boolean complete = true;
-    for (final File sealedFile : sealedFiles)
+    for (final ListedSealedStore sealedFile : sealedFiles)
       try {
         final SealedImage image = readSealedImage(sealedFile);
-        collectFileInfo(checksums, files, sealedFile.getName(), image.crc(), image.size());
+        collectFileInfo(checksums, files, sealedFile.name(), image.crc(), image.size());
       } catch (final Exception e) {
         // Reported rather than swallowed. A page file that cannot be read is skipped silently above, and that is
         // survivable there because the page enumeration is the same on every node; a sealed store that cannot be
         // read is NOT, because this node then answers a checksum set that silently omits it while still claiming
         // to cover sealed stores - a leader comparing only its own keys would roll that up as ALL_CONSISTENT.
         LogManager.instance().log(PostVerifyDatabaseHandler.class, Level.WARNING,
-            "Could not checksum the TimeSeries sealed store '%s' of database '%s': %s", null, sealedFile.getName(),
+            "Could not checksum the TimeSeries sealed store '%s' of database '%s': %s", null, sealedFile.name(),
             db.getName(), e.getMessage());
         complete = false;
       }
@@ -513,14 +540,18 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
   }
 
   /**
-   * Lists the TimeSeries sealed stores of {@code db}, or returns {@code null} when the directory cannot be listed.
+   * Lists the TimeSeries sealed stores of {@code db} with the identity of each file at this moment, or returns
+   * {@code null} when the directory cannot be listed. The identity is what lets the read, taken later, tell the listed
+   * file from a same-named one that replaced it (issue #8738).
    * <p>
    * {@code listSealedFiles} turns an unreadable directory into an EMPTY array, which reads exactly like "this database
    * has no sealed store" - and the difference decides whether this answer covers them. The ...OrNull variant keeps
    * that distinction while still listing the directory ONCE (code review on PR #7474).
    */
-  private static File[] listSealedStores(final DatabaseInternal db) {
-    return TimeSeriesSealedStore.listSealedFilesOrNull(new File(db.getDatabasePath()));
+  static List<ListedSealedStore> listSealedStores(final DatabaseInternal db) {
+    // #14339: not the sealed file of a dropped type that is still on disk and that the schema no longer names, which the snapshot ship
+    // leaves out too: a follower installed from it does not have it
+    return ListedSealedStore.listOrNull(new File(db.getDatabasePath()), db.getSchema().getEmbedded().getPublishedDropPaths());
   }
 
   /** One sealed store's checksum and the number of bytes it was computed over. */
@@ -542,24 +573,32 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
    * repair of a type whose engine never loaded takes no shard lock (issue #7475), and nothing at all excludes an
    * operator replacing the file by hand - which, on an endpoint whose job is to detect exactly that, is not a
    * case to reason away.
+   * <p>
+   * Checked against the identity the file had when it was listed, before and after the read (issue #8738): the path
+   * resolving to a complete file is not the same as it resolving to the LISTED one.
    */
-  private static SealedImage readSealedImage(final File file) throws IOException {
+  private static SealedImage readSealedImage(final ListedSealedStore file) throws IOException {
     final CRC32 crc = new CRC32();
     final byte[] buffer = new byte[8192];
     long size = 0;
-    try (final FileInputStream in = new FileInputStream(file)) {
+    try (final FileInputStream in = file.open()) {
       int read;
       while ((read = in.read(buffer)) != -1) {
         crc.update(buffer, 0, read);
         size += read;
       }
     }
+    file.verifyUnchanged(size);
     return new SealedImage(crc.getValue(), size);
   }
 
-  /** Records one file's checksum in both shapes the response carries: the flat map peers compare, and the detail list. */
-  private static void collectFileInfo(final JSONObject checksums, final JSONArray files, final String name, final long crc,
+  /**
+   * Records one file's checksum in both shapes the response carries: the flat map peers compare, and the detail list. A dictionary
+   * is recorded under the format label every build knows: two nodes holding the same bytes can disagree on it (issue #12234).
+   */
+  private static void collectFileInfo(final JSONObject checksums, final JSONArray files, final String fileName, final long crc,
       final long size) {
+    final String name = Dictionary.comparableFileName(fileName);
     checksums.put(name, crc);
 
     final JSONObject fileInfo = new JSONObject();
@@ -607,7 +646,7 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
    * worth having - but it is reported as incomplete sealed-store coverage rather than passed off as a full one.
    * <p>
    * Both page-file enumerations skip an index-compaction temporary (#7955). This handler reads the REGISTERED files
-   * rather than the directory, so none of the scratch families {@code SnapshotManager.isNodeLocalScratchFileName}
+   * rather than the directory, so none of the scratch families {@code SnapshotManager.isNodeLocalFileName}
    * excludes can reach it - a {@code .tmp} or a {@code .ts.sealed.incoming} is never a {@code ComponentFile}. A
    * {@code temp_*} compaction output is the one exception: {@code PaginatedComponent}'s constructor registers it,
    * so it is in {@code getFiles()} and in every window opened while the compaction runs, and only on the node doing
@@ -650,7 +689,7 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
             try {
               // #7955: AN INDEX COMPACTION IN FLIGHT HAS A REGISTERED temp_* COMPONENT FILE, SO THE WINDOW CARRIES
               // IT - AND ONLY THE NODE THAT HAPPENS TO BE COMPACTING HAS ONE. SEE isTemporaryFileName
-              if (PaginatedComponent.isTemporaryFileName(file.fileName()))
+              if (isNotCompared(file.fileName()))
                 continue;
               collectFileInfo(snapshotChecksums, snapshotFiles, file.fileName(), snapshot.calculateChecksum(file.fileId()),
                   file.size());
@@ -689,7 +728,7 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
       db.getPageManager().suspendFlushAndExecute(db, () -> {
         runChecksummingHook(null);
         for (final var file : db.getFileManager().getFiles())
-          if (file != null && !PaginatedComponent.isTemporaryFileName(file.getFileName())) {
+          if (file != null && !isNotCompared(file.getFileName())) {
             try {
               collectFileInfo(localChecksums, localFiles, file.getFileName(), file.calculateChecksum(), file.getSize());
             } catch (final Exception e) {
@@ -710,13 +749,23 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
   }
 
   /**
+   * Whether a registered page file is left out of the comparison because only this node has it, or only this node's
+   * copy of it: an index-compaction temporary (#7955), or a component the engine declares node-local - in practice an
+   * LSM vector index's {@code .vecgraph}, which every node builds for itself without the WAL, so its pages differ on a
+   * healthy cluster (#9751). The vectors it is built from live in the index's own pages, which ARE compared. The same
+   * declaration {@code SnapshotManager.computeFileChecksums} applies, so the two collectors cannot disagree on it.
+   */
+  static boolean isNotCompared(final String fileName) {
+    return PaginatedComponent.isTemporaryFileName(fileName) || NodeLocalFiles.isNodeLocalFileName(fileName);
+  }
+
+  /**
    * The image one verify reads on the window path: the point-in-time page window, and the TimeSeries sealed stores as
    * they were listed in the same read-locked frame as its t0. {@code sealedFiles} is {@code null} when the compaction
    * pause was not held (the sealed stores are then left out of the answer) or when the directory could not be listed.
-   * A carrier only, never compared: the array component makes the generated {@code equals}/{@code hashCode}
-   * identity-based.
+   * A carrier only, never compared.
    */
-  private record WindowImage(PageSnapshot snapshot, File[] sealedFiles) {
+  private record WindowImage(PageSnapshot snapshot, List<ListedSealedStore> sealedFiles) {
   }
 
   /**
@@ -729,8 +778,8 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
    * read. What it still protects is the pairing of the window with the sealed-store LISTING: a sealed store is not a
    * registered page file, so the window cannot carry it, and {@code TimeSeriesCompactionPause} excludes a compaction,
    * not a {@code CREATE}/{@code DROP} of a TimeSeries type. Listing inside the frame keeps the answer's sealed set the
-   * t0 one. A store listed here and deleted before it is read is REPORTED as not covered by
-   * {@link #collectSealedStores}, never silently dropped.
+   * t0 one. A store listed here and deleted - or replaced by a same-named one (issue #8738) - before it is read is
+   * REPORTED as not covered by {@link #collectSealedStores}, never silently dropped or silently passed off as t0.
    *
    * @return the image, or {@code null} when the window could not be opened and the caller must fall back
    */
@@ -740,12 +789,12 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
         final PageSnapshot window = db.getPageManager().openSnapshot(db);
         try {
           return new WindowImage(window, compactionPaused ? listSealedStores(db) : null);
-        } catch (final RuntimeException e) {
+        } catch (final RuntimeException | Error e) {
           // A WINDOW THAT NEVER REACHES THE CALLER IS NEVER CLOSED BY IT. SUPPRESSED RATHER THAN REPLACED: THE
           // EXCEPTION THAT GOT US HERE IS THE ONE THAT SAYS WHAT WENT WRONG
           try {
             window.close();
-          } catch (final RuntimeException closeFailure) {
+          } catch (final RuntimeException | Error closeFailure) {
             e.addSuppressed(closeFailure);
           }
           throw e;

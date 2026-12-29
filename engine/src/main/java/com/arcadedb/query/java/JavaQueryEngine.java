@@ -20,11 +20,14 @@ package com.arcadedb.query.java;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.CallerUser;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.function.java.JavaMethodFunctionDefinition;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -32,9 +35,10 @@ import com.arcadedb.query.sql.executor.ResultSet;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.lang.reflect.Parameter;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.*;
@@ -42,6 +46,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public class JavaQueryEngine implements QueryEngine {
   public static final String                       ENGINE_NAME       = "java";
+  private final       DatabaseInternal             database;
   private final       long                         timeout;
   private final       ThreadPoolExecutor           userCodeExecutor;
   private final       ArrayBlockingQueue<Runnable> userCodeExecutorQueue;
@@ -50,6 +55,8 @@ public class JavaQueryEngine implements QueryEngine {
 
   /** #5418: names the user-code workers and marks them DAEMON (see the constructor). */
   private static final AtomicLong USER_CODE_THREAD_SEQ = new AtomicLong();
+
+  private static final Object[] NO_ARGUMENTS = new Object[0];
 
   private static final AnalyzedQuery ANALYZED_QUERY = new AnalyzedQuery() {
     @Override
@@ -103,6 +110,7 @@ public class JavaQueryEngine implements QueryEngine {
   }
 
   protected JavaQueryEngine(final DatabaseInternal database) {
+    this.database = database;
     this.userCodeExecutorQueue = new ArrayBlockingQueue<>(1_000);
     // #5418: named DAEMON workers. With the JDK default factory these were non-daemon core threads that never
     // time out, so a single java-language query on a Database the embedder later leaks pinned its JVM alive.
@@ -138,19 +146,19 @@ public class JavaQueryEngine implements QueryEngine {
 
         final Class<?> impl = Class.forName(parts[0]);
 
-        final Object[] parameterArray = new Object[parameters.length];
+        final Object[] args = parameters != null ? parameters : NO_ARGUMENTS;
 
         // LOOK FOR THE RIGHT METHOD TO INVOKE
-        final Method rightMethod = searchMethod(parts, impl, parameterArray, parameters);
+        final Method rightMethod = searchMethod(impl, parts[1], args);
 
         if (rightMethod == null)
           throw new NoSuchMethodException(
               "Java function '" + query + "' not found on classpath (class '" + parts[0] + "' method '" + parts[1] + "' with parameters " + Arrays.toString(
-                  parameters) + ")");
+                  args) + ")");
 
         final Object instance = Modifier.isStatic(rightMethod.getModifiers()) ? null : impl.getConstructor().newInstance();
 
-        final Object result = rightMethod.invoke(instance, parameterArray);
+        final Object result = rightMethod.invoke(instance, JavaMethodFunctionDefinition.toInvokeArgs(rightMethod, args));
 
         final InternalResultSet resultSet;
         if (result instanceof ResultSet)
@@ -179,77 +187,37 @@ public class JavaQueryEngine implements QueryEngine {
 
   }
 
-  private Method searchMethod(final String[] parts, final Class<?> impl, final Object[] parameterArray, final Object[] parameters) {
-    Method rightMethod = null;
-    for (final Method method : impl.getMethods()) {
-      if (method.getName().equals(parts[1])) {
-        if (method.getParameterCount() == parameters.length) {
+  /**
+   * The public method of {@code impl} named {@code methodName} that a call with {@code parameters} binds to, or
+   * {@code null} when no method of that name accepts that many arguments. The choice among overloads is delegated to
+   * {@link JavaMethodFunctionDefinition#selectOverload}, so this engine and a registered Java function library resolve
+   * the same call to the same method (issue #7880): every overload is considered rather than the first one
+   * {@link Class#getMethods()} happens to list, a reference parameter accepts an argument that is an instance of it,
+   * a primitive one a boxed argument that unboxes and widens into it, and an argument no overload accepts, or several
+   * accept equally, is refused with a message saying so.
+   * <p>
+   * Bridge and synthetic methods are left out, as {@code JavaClassFunctionLibraryDefinition} does: the bridge javac
+   * emits for a generic interface method accepts the same arguments as the method it bridges, and would make the
+   * call ambiguous.
+   */
+  private static Method searchMethod(final Class<?> impl, final String methodName, final Object[] parameters) {
+    final List<Method> overloads = new ArrayList<>();
+    for (final Method method : impl.getMethods())
+      if (method.getName().equals(methodName) && !method.isBridge() && !method.isSynthetic())
+        overloads.add(method);
 
-          // RESET PARAMETER ARRAY
-          Arrays.fill(parameterArray, null);
+    if (overloads.isEmpty())
+      return null;
 
-          boolean allParamsMatch = true;
-          final Parameter[] methodParameters = method.getParameters();
-          for (int i = 0; i < methodParameters.length; i++) {
-            final Object parameterValue = parameters[i];
-            if (parameterValue == null)
-              continue;
-
-            final Parameter methodParameter = methodParameters[i];
-
-            parameterArray[i] = parameterValue;
-
-            final Class<?> methodParameterType = methodParameter.getType();
-            final Class<?> parameterValueClass = parameterValue.getClass();
-
-            if (!parameterValueClass.isAssignableFrom(methodParameterType)) {
-              if (methodParameterType.isPrimitive()) {
-                // CHECK FOR AUTOBOXING
-                if (methodParameterType.equals(Integer.TYPE)) {
-                  if (!parameterValueClass.equals(Integer.class))
-                    allParamsMatch = false;
-                } else if (methodParameterType.equals(Long.TYPE)) {
-                  if (!parameterValueClass.equals(Long.class))
-                    allParamsMatch = false;
-                } else if (methodParameterType.equals(Float.TYPE)) {
-                  if (!parameterValueClass.equals(Float.class))
-                    allParamsMatch = false;
-                } else if (methodParameterType.equals(Double.TYPE)) {
-                  if (!parameterValueClass.equals(Double.class))
-                    allParamsMatch = false;
-                } else if (methodParameterType.equals(Byte.TYPE)) {
-                  if (!parameterValueClass.equals(Byte.class))
-                    allParamsMatch = false;
-                } else if (methodParameterType.equals(Character.TYPE)) {
-                  if (!parameterValueClass.equals(Character.class))
-                    allParamsMatch = false;
-                } else if (methodParameterType.equals(Short.TYPE)) {
-                  if (!parameterValueClass.equals(Short.class))
-                    allParamsMatch = false;
-                }
-              }
-            } else
-              allParamsMatch = false;
-
-            if (!allParamsMatch)
-              break;
-          }
-
-          if (allParamsMatch)
-            rightMethod = method;
-
-          break;
-        }
-      }
-    }
-
-    return rightMethod;
+    return JavaMethodFunctionDefinition.selectOverload(impl.getName() + "::" + methodName, overloads, parameters);
   }
 
   @Override
   public ResultSet command(final String query, ContextConfiguration configuration, final Map<String, Object> parameters) {
+    // Explicitly the positional overload: command(query, null) resolves to QueryEngine's no-parameter default, which
+    // comes straight back here with an empty map, so every java command without arguments overflowed the stack.
     if (parameters == null || parameters.size() == 0)
-      return command(query, null);
+      return command(query, configuration, NO_ARGUMENTS);
     throw new UnsupportedOperationException("Execution of a command with parameters referenced by name is not supported for Java engine");
   }
 
@@ -276,17 +244,20 @@ public class JavaQueryEngine implements QueryEngine {
 
   @Override
   public ResultSet query(final String query, ContextConfiguration configuration, final Map<String, Object> parameters) {
-    throw new UnsupportedOperationException("Execution of a query (idempotent) is not supported for polyglot engine. Use command instead");
+    throw new QueryNotIdempotentException("Execution of a query (idempotent) is not supported for polyglot engine. Use command instead");
   }
 
   @Override
   public ResultSet query(final String query, ContextConfiguration configuration, final Object... parameters) {
-    throw new UnsupportedOperationException("Execution of a query (idempotent) is not supported for polyglot engine. Use command instead");
+    throw new QueryNotIdempotentException("Execution of a query (idempotent) is not supported for polyglot engine. Use command instead");
   }
 
   private ResultSet executeUserCode(final Callable task, final long executionTimeoutMs) throws Exception {
+    // What the method does with the database is checked against the user who issued the command, not against a pool thread
+    // that has none
+    final Callable asCaller = CallerUser.bind(database, task);
     // IF NOT INITIALIZED, EXECUTE AS SOON AS THE SERVICE STARTS
-    final Future future = userCodeExecutor.submit(task);
+    final Future future = userCodeExecutor.submit(asCaller);
 
     try {
       final Object result = executionTimeoutMs > 0 ? future.get(executionTimeoutMs, TimeUnit.MILLISECONDS) : future.get();

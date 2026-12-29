@@ -22,19 +22,28 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.SimpleCypherStatement;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.LabelReplacements;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
 import com.arcadedb.query.sql.executor.*;
 import com.arcadedb.utility.CollectionUtils;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -44,6 +53,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.Spliterator;
+import java.util.Spliterators;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
 
 /**
@@ -64,17 +76,65 @@ import java.util.stream.Stream;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class CallStep extends AbstractExecutionStep {
-  private boolean countOnlyOptimization = false;
+  /** What an invocation held ahead of a write takes beside its rows: the pair, the list of the rows with its array, its iterator. */
+  private static final int HELD_INVOCATION_BYTES = 160;
+
+  /** The heap of the invocations read is given back once it reaches this many bytes, not one invocation at a time. */
+  private static final int GIVE_BACK_BYTES = 16 * 1024;
+
+  /** An invocation held ahead of a write: its input row with its rows, and the bytes charged for them. */
+  private record HeldInvocation(Map.Entry<Result, Iterator<?>> pair, long chargedBytes) {
+  }
+
+  /** The namespace of an explicit call to a built-in SQL function, {@code CALL sql.abs(-1)}. */
+  private static final String SQL_NAMESPACE = "sql";
 
   /**
-   * Enables count-only optimization: when the downstream only needs count(*),
-   * the procedure's result stream can be replaced with a fast-counting ResultSet
-   * that skips per-row Result object creation.
+   * What a procedure call answers in count-only mode when its stream knows its exact size: the number of rows, with
+   * no row materialized.
    */
-  public void setCountOnlyOptimization(final boolean enabled) {
-    this.countOnlyOptimization = enabled;
+  private record KnownRowCount(long rows) {
   }
+
+  /**
+   * What a void call answers: a procedure that declares no output column, or a function called with no YIELD that answered
+   * nothing (null). It adds no column and leaves the row count alone, so its input row goes on unchanged when another clause
+   * follows (issue #13537). Only a call that succeeded answers it: a failure under OPTIONAL CALL keeps answering null.
+   */
+  private static final Object VOID_CALL = new Object();
+
+  /**
+   * Marks, in the (input row, rows) pairs of a chained call, an input row a void call passes on unchanged. Its own instance,
+   * compared by identity: {@link Collections#emptyIterator()} is a shared singleton that already means "no row" there.
+   */
+  private static final Iterator<Object> PASS_INPUT_ROW = new Iterator<>() {
+    @Override
+    public boolean hasNext() {
+      return false;
+    }
+
+    @Override
+    public Object next() {
+      throw new NoSuchElementException();
+    }
+  };
+
+  private boolean countOnlyOptimization = false;
+  /** Whether another clause follows this CALL, which is when a void call passes its input rows on (issue #13537). */
+  private boolean voidCallKeepsRows     = false;
+  /** Whether a chained call runs as its rows are read rather than for every input row up front, see {@link #setRunsAsRowsAreRead}. */
+  private boolean runsAsRowsAreRead     = false;
   private final CallClause callClause;
+  /**
+   * What a chained call that only reads holds when it runs for every input row up front, under the per-operation cap and the heap
+   * budget of all the queries (issue #15499). On the step: the close() of a query reaches the steps, not their result sets.
+   */
+  private OperationHeapLimit heldRowsLimit;
+  /**
+   * The procedure streams this step has opened and nobody has read to the end. Concurrent because {@link #close()} may be called
+   * from a thread other than the one reading the rows.
+   */
+  private final Set<ProcedureRows> openRows = ConcurrentHashMap.newKeySet();
   /**
    * Computed on first use and reused: one CALL names one procedure and one YIELD (issue #7976). Volatile, and always
    * an immutable set, because an execution plan can be cached and replayed: a racing reader of a plain field could
@@ -93,6 +153,107 @@ public class CallStep extends AbstractExecutionStep {
     this.evaluator = new ExpressionEvaluator(functionFactory);
   }
 
+  /** Registers the rows of a procedure's stream with the step, so that {@link #close()} reaches them. */
+  private ProcedureRows track(final Stream<ResultInternal> stream, final Iterator<ResultInternal> rows) {
+    final ProcedureRows procedureRows = new ProcedureRows(stream, rows);
+    openRows.add(procedureRows);
+    return procedureRows;
+  }
+
+  /**
+   * The rows of one procedure's stream, which the step closes: the stream holds whatever the procedure registered with
+   * {@link Stream#onClose} (the {@code path.*} walks hold the heap of their frontier) until somebody closes it, and nothing
+   * else in the engine does, because the rows are read through an iterator and the stream object is let go (issue #10150).
+   * <p>
+   * The stream is closed as soon as its rows run out, or reading them fails, so a step that calls a procedure for every input
+   * row keeps only the streams still being read; one the consumer abandons (a {@code LIMIT}, a ResultSet closed early) is
+   * closed by {@link CallStep#close()}.
+   */
+  private final class ProcedureRows implements Iterator<ResultInternal> {
+    private final Stream<ResultInternal>   stream;
+    private final Iterator<ResultInternal> rows;
+
+    private ProcedureRows(final Stream<ResultInternal> stream, final Iterator<ResultInternal> rows) {
+      this.stream = stream;
+      this.rows = rows;
+    }
+
+    @Override
+    public boolean hasNext() {
+      final boolean more;
+      try {
+        more = rows.hasNext();
+      } catch (final RuntimeException e) {
+        closeAfterFailure(stream, e);
+        openRows.remove(this);
+        throw e;
+      }
+      if (!more)
+        close();
+      return more;
+    }
+
+    @Override
+    public ResultInternal next() {
+      try {
+        return rows.next();
+      } catch (final RuntimeException e) {
+        closeAfterFailure(stream, e);
+        openRows.remove(this);
+        throw e;
+      }
+    }
+
+    /** Idempotent: the stream is closed by whoever gets here first. */
+    private void close() {
+      if (openRows.remove(this))
+        stream.close();
+    }
+  }
+
+  /**
+   * Enables count-only optimization: when the downstream only needs count(*),
+   * the procedure's result stream can be replaced with a fast-counting ResultSet
+   * that skips per-row Result object creation.
+   * <p>
+   * The count is the exact size the procedure's own {@link Stream} reports ({@link Spliterator#SIZED}), taken per
+   * invocation. It used to be a hint the procedure left in a query-wide context variable, which a chained CALL
+   * overwrote on every input row, so only the rows of the LAST invocation were counted, and which outlived its CALL,
+   * so a later CALL could count the rows of an earlier procedure (issue #9453).
+   * <p>
+   * Contract: enable it only when nothing downstream reads a row's content, its input-row variables or the row
+   * order - only how many rows there are, as {@code CypherExecutionPlan#isFollowedByCountOnlyReturn} establishes (a
+   * RETURN made of plain {@code count(*)} items and no other clause after the CALL). The counted rows are empty
+   * shared placeholders, emitted ahead of the materialized ones.
+   */
+  public void setCountOnlyOptimization(final boolean enabled) {
+    this.countOnlyOptimization = enabled;
+  }
+
+  /**
+   * Makes a chained call run for an input row when the rows of the one before it were read, instead of for every input row
+   * before the first row is handed on. For a call that only reads (issue #15421): run for every input row up front, it held the
+   * rows of every invocation at once, charged to no limit - 3.6 million of them for a procedure answering 36 rows over 100,000
+   * input rows, which ended the JVM with an {@code OutOfMemoryError} before any step that counts its rows had seen one. The
+   * planner asks for it when no later clause writes, or when an eager barrier stands between the call and the next write: the
+   * barrier then has the call read for every row before that write, with the rows it holds under both heap limits. A call that
+   * can write, and one a later clause writes behind with no barrier, keep running up front: the second holds its rows under the
+   * same limits itself (see {@link #holdRowsOfEveryInputRow}).
+   */
+  public void setRunsAsRowsAreRead(final boolean runsAsRowsAreRead) {
+    this.runsAsRowsAreRead = runsAsRowsAreRead;
+  }
+
+  /**
+   * Tells the step that another clause follows the CALL. A void call (a procedure that declares no output column, or a function
+   * with no YIELD that answered null) then passes every input row on once, unchanged, as Neo4j does: {@code CALL
+   * apoc.util.sleep(10) RETURN 1 AS x} answers one row, where it used to answer none (issue #13537). A void call that ends the
+   * query answers no row, as a standalone {@code CALL voidProcedure()} does in Neo4j.
+   */
+  public void setVoidCallKeepsRows(final boolean keepsRows) {
+    this.voidCallKeepsRows = keepsRows;
+  }
+
   @Override
   public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
     // Check if this is a chained CALL with a previous step
@@ -102,6 +263,13 @@ public class CallStep extends AbstractExecutionStep {
 
     // Standalone CALL - execute once
     final Object result = executeCall(context);
+
+    if (result == VOID_CALL) {
+      // The CALL starts the query: the row a following clause starts from is the one empty row a void call leaves alone
+      if (!voidCallKeepsRows)
+        return createEmptyResultSet();
+      return new IteratorResultSet(Collections.singletonList(new ResultInternal()).iterator());
+    }
 
     // Convert result to ResultSet
     return convertToResultSet(result, context);
@@ -119,108 +287,133 @@ public class CallStep extends AbstractExecutionStep {
    */
   private ResultSet executeChainedCall(final CommandContext context, final int nRecords) {
     // Pull rows from previous step
+    // A write procedure can move a node to another type (a label write: apoc.refactor.mergeNodes does when the labels differ),
+    // which deletes the record an input row still names. Like the other label-writing steps, the CALL of one creates the
+    // statement's map when it is first pulled, and points the rows it answers at the live records. A read procedure or a
+    // function moves nothing, and its rows are passed on as they are
+    final CypherProcedure procedure = callClause.resolveProcedure();
+    final LabelReplacements replacements = procedure != null && procedure.isWriteProcedure() ? LabelReplacements.of(context) : null;
     final ResultSet prevResults = prev.syncPull(context, nRecords);
     final boolean hasYield = callClause.hasYield() && !callClause.isYieldAll();
-    final boolean yieldHasWhere = hasYield && callClause.getYieldWhere() != null;
 
-    // Each entry pairs the originating inputRow with the procedure's result iterator.
-    // Pairing is required so variables carried in from preceding WITH/MATCH clauses
-    // can be merged into every yielded result (issue #3996).
-    // Capacity is bounded by nRecords (the upstream batch limit); capped at 1M to guard
-    // against Integer.MAX_VALUE being passed as a "fetch all" sentinel.
-    final List<Map.Entry<Result, Iterator<?>>> allPairs = new ArrayList<>(nRecords > 0 && nRecords < 1000000 ? nRecords : 10);
-    while (prevResults.hasNext()) {
-      final Result inputRow = prevResults.next();
-      final long begin = context.isProfiling() ? System.nanoTime() : 0;
-      try {
-        if (context.isProfiling())
-          rowCount++;
-
-        final Object callResult = executeCall(context, inputRow);
-
-        if (callResult == null) {
-          if (callClause.isOptional())
-            // Use an empty result so YIELD only sees the procedure's outputs (null for every
-            // field). Pre-merging inputRow here would let YIELD incorrectly read outer-scope
-            // variables if they share a name with a YIELD field. The lazy iterator merges
-            // inputRow later, after YIELD filtering.
-            allPairs.add(Map.entry(inputRow,
-                Collections.singletonList((Object) new ResultInternal()).iterator()));
+    // A call that can write runs for every input row before the first of its rows is handed on: a consumer that stops reading
+    // (a LIMIT) must not stop the writes, and the rows are pointed at the records as every call left them. A call that only
+    // reads runs for an input row when the rows of the one before it were read (see setRunsAsRowsAreRead)
+    final Iterator<Map.Entry<Result, Iterator<?>>> pairIter;
+    // Rows of the invocations answered by a count alone (count-only mode), emitted ahead of the materialized ones
+    long countedRows = 0;
+    if (!runsAsRowsAreRead && !SimpleCypherStatement.isWriteProcedureCall(callClause)) {
+      pairIter = holdRowsOfEveryInputRow(context, prevResults);
+    } else if (!runsAsRowsAreRead) {
+      // Each entry pairs the originating inputRow with the procedure's result iterator.
+      // Pairing is required so variables carried in from preceding WITH/MATCH clauses
+      // can be merged into every yielded result (issue #3996).
+      // Capacity is bounded by nRecords (the upstream batch limit); capped at 1M to guard
+      // against Integer.MAX_VALUE being passed as a "fetch all" sentinel.
+      final List<Map.Entry<Result, Iterator<?>>> allPairs = new ArrayList<>(nRecords > 0 && nRecords < 1000000 ? nRecords : 10);
+      while (prevResults.hasNext()) {
+        final Map.Entry<Result, Iterator<?>> pair = invokeFor(context, prevResults.next());
+        if (pair == null)
           continue;
-        }
-
-        final Iterator<?> iter;
-        if (callResult instanceof Iterator) {
-          iter = (Iterator<?>) callResult;
-        } else if (callResult instanceof Collection) {
-          iter = ((Collection<?>) callResult).iterator();
-        } else {
-          iter = Collections.singletonList(callResult).iterator();
-        }
-        allPairs.add(Map.entry(inputRow, iter));
-      } finally {
-        if (context.isProfiling())
-          cost += System.nanoTime() - begin;
+        if (pair.getValue() instanceof CountedRows counted)
+          // Summed per invocation: every input row runs the procedure once and contributes its own rows
+          countedRows += counted.rows;
+        else
+          allPairs.add(pair);
       }
-    }
-
-    // Check for result count hint (set by CSR-accelerated algorithm procedures)
-    // Only activate when countOnlyOptimization is enabled (detected during plan compilation)
-    final Object countHint = countOnlyOptimization ? context.getVariable(CommandContext.RESULT_COUNT_HINT_VAR) : null;
-    if (countHint instanceof Long resultCount && resultCount > 0 && !yieldHasWhere) {
-      // Fast path: return a ResultSet that yields `resultCount` shared empty results.
-      // The procedure already computed the algorithm; downstream only needs the row count.
-      final ResultInternal sharedResult = new ResultInternal();
-      return new ResultSet() {
-        private long remaining = resultCount;
+      pairIter = allPairs.iterator();
+    } else {
+      pairIter = new Iterator<>() {
+        private Map.Entry<Result, Iterator<?>> nextPair;
 
         @Override
         public boolean hasNext() {
-          return remaining > 0;
+          while (nextPair == null && prevResults.hasNext())
+            nextPair = invokeFor(context, prevResults.next());
+          return nextPair != null;
         }
 
         @Override
-        public Result next() {
-          if (remaining-- <= 0)
+        public Map.Entry<Result, Iterator<?>> next() {
+          if (!hasNext())
             throw new NoSuchElementException();
-          return sharedResult;
-        }
-
-        @Override
-        public void close() {
+          final Map.Entry<Result, Iterator<?>> pair = nextPair;
+          nextPair = null;
+          return pair;
         }
       };
+      // The call of the first input row runs with the pull, as every call used to: a call that is refused (an unknown index, a
+      // null argument) fails the statement when it is run, whether or not its caller reads a row
+      pairIter.hasNext();
     }
 
     // Standard path: lazily iterate through all (inputRow, resultIterator) pairs.
     // Each yielded result is merged with its originating inputRow so that variables
     // from a preceding WITH/MATCH clause remain visible after CALL ... YIELD.
-    final Iterator<Map.Entry<Result, Iterator<?>>> pairIter = allPairs.iterator();
+    final boolean optional = callClause.isOptional();
     final Iterator<Result> lazyIter = new Iterator<>() {
       private Result currentInputRow = null;
       private Iterator<?> currentIter = null;
+      private boolean currentYielded = false;
       private Result next = null;
+      // The rows left of an invocation answered by a count alone, when the call runs as its rows are read: one shared row each
+      private long counted = 0;
+      private ResultInternal countedRow = null;
 
       @Override
       public boolean hasNext() {
         while (next == null) {
+          if (counted > 0) {
+            --counted;
+            if (countedRow == null)
+              countedRow = new ResultInternal();
+            next = countedRow;
+            return true;
+          }
           if (currentIter != null && currentIter.hasNext()) {
             final ResultInternal converted = convertItemToResult(currentIter.next());
             if (hasYield) {
-              final ResultInternal filtered = applyYieldToSingleResult(converted);
-              if (filtered != null) {
-                next = mergeWithInputRow(currentInputRow, filtered);
+              // YIELD ... WHERE sees every variable in scope, not only the yielded ones, so it is evaluated against
+              // the merged row: evaluated against the yielded fields alone, a predicate on an outer variable read it
+              // as null and dropped every row (issue #11008)
+              final ResultInternal merged = mergeWithInputRow(currentInputRow, projectYield(converted), replacements);
+              if (passesYieldWhere(merged)) {
+                currentYielded = true;
+                next = merged;
                 return true;
               }
             } else {
-              next = mergeWithInputRow(currentInputRow, converted);
+              currentYielded = true;
+              next = mergeWithInputRow(currentInputRow, converted, replacements);
               return true;
             }
+          } else if (optional && currentIter != null && !currentYielded) {
+            currentYielded = true;
+            next = mergeWithInputRow(currentInputRow, nullYieldRow(), replacements);
+            return true;
           } else if (pairIter.hasNext()) {
             final Map.Entry<Result, Iterator<?>> pair = pairIter.next();
+            if (pair.getValue() instanceof CountedRows countedRows) {
+              currentInputRow = null;
+              currentIter = null;
+              counted = countedRows.rows;
+              continue;
+            }
+            if (pair.getValue() == PASS_INPUT_ROW) {
+              // A void call: the input row itself, with no column added
+              currentInputRow = null;
+              currentIter = null;
+              next = pair.getKey();
+              return true;
+            }
             currentInputRow = pair.getKey();
             currentIter = pair.getValue();
+            currentYielded = false;
           } else {
+            // Every row was handed on: nothing is held anymore, even if the consumer keeps the result set open
+            currentInputRow = null;
+            currentIter = null;
+            releaseHeldRows();
             return false;
           }
         }
@@ -237,14 +430,208 @@ public class CallStep extends AbstractExecutionStep {
       }
     };
 
-    return new IteratorResultSet(lazyIter);
+    return countedRows > 0 ? countedRowsThen(countedRows, lazyIter) : new IteratorResultSet(lazyIter);
+  }
+
+  /**
+   * Runs a call that only reads for every input row before the first of its rows is handed on, for a later clause that writes with
+   * no eager barrier in between: a procedure may read anything, and it reads for every row before that write. The rows of an
+   * invocation are read, and its stream closed, as soon as another input row follows, and they are held under both heap limits,
+   * with the input row they are merged with: a statement that holds too many is refused instead of exhausting the heap (issue
+   * #15499). The rows of the last invocation are read as they are handed on, as those of a call that streams are: they are not
+   * held behind another's, and the only call of a statement can answer any number of them.
+   *
+   * @return the (input row, rows) pairs, each let go of once it is read, with the heap charged for it: a later step that holds the
+   * rows charges them itself
+   */
+  private Iterator<Map.Entry<Result, Iterator<?>>> holdRowsOfEveryInputRow(final CommandContext context, final ResultSet prevResults) {
+    final ArrayDeque<HeldInvocation> held = new ArrayDeque<>();
+    final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+    if (heldRowsLimit == null)
+      heldRowsLimit = OperationHeapLimit.of(context, "procedure call rows ahead of a write");
+    // Charged to an operation of their own, under the limits of the rows the calls answer
+    final OperationHeapLimit inputRowsLimit = heldRowsLimit.child("input rows of a procedure call");
+    try {
+      long rowsHeld = 0;
+      while (prevResults.hasNext()) {
+        guard.check();
+        final Map.Entry<Result, Iterator<?>> pair = invokeFor(context, prevResults.next());
+        if (pair == null)
+          continue;
+        final Iterator<?> rows = pair.getValue();
+        if (rows instanceof CountedRows || !prevResults.hasNext()) {
+          held.add(new HeldInvocation(pair, 0L));
+          continue;
+        }
+
+        final long chargedBefore = heldRowsLimit.getChargedBytes();
+
+        if (rows == PASS_INPUT_ROW) {
+          heldRowsLimit.check(++rowsHeld);
+          inputRowsLimit.chargeElement(pair.getKey(), HELD_INVOCATION_BYTES);
+          held.add(new HeldInvocation(pair, heldRowsLimit.getChargedBytes() - chargedBefore));
+          continue;
+        }
+
+        final long begin = context.isProfiling() ? System.nanoTime() : 0;
+        final List<Object> read = new ArrayList<>();
+        while (rows.hasNext()) {
+          guard.check();
+          final Object row = rows.next();
+          read.add(row);
+          heldRowsLimit.add(++rowsHeld, row);
+        }
+        if (context.isProfiling())
+          cost += System.nanoTime() - begin;
+
+        if (read.isEmpty()) {
+          if (!callClause.isOptional())
+            continue;
+          // The input row goes on once, with the null row
+          ++rowsHeld;
+        }
+        heldRowsLimit.check(rowsHeld);
+        inputRowsLimit.chargeElement(pair.getKey(), HELD_INVOCATION_BYTES);
+        held.add(new HeldInvocation(Map.entry(pair.getKey(), read.iterator()), heldRowsLimit.getChargedBytes() - chargedBefore));
+      }
+    } catch (final RuntimeException e) {
+      held.clear();
+      releaseHeldRows();
+      for (final ProcedureRows rows : openRows)
+        if (openRows.remove(rows))
+          closeAfterFailure(rows.stream, e);
+      throw e;
+    }
+
+    return new Iterator<>() {
+      // The invocation being read, and those read before it whose heap was not given back yet
+      private long bytesInUse = 0;
+      private long bytesRead  = 0;
+
+      @Override
+      public boolean hasNext() {
+        return !held.isEmpty();
+      }
+
+      @Override
+      public Map.Entry<Result, Iterator<?>> next() {
+        // Asked for once the rows of the invocation before were all read
+        final HeldInvocation next = held.remove();
+        bytesRead += bytesInUse;
+        bytesInUse = next.chargedBytes();
+        if (bytesRead >= GIVE_BACK_BYTES) {
+          heldRowsLimit.release(bytesRead);
+          bytesRead = 0;
+        }
+        return next.pair();
+      }
+    };
+  }
+
+  private void releaseHeldRows() {
+    if (heldRowsLimit != null)
+      heldRowsLimit.release();
+  }
+
+  /**
+   * Runs the call for one input row of a chained call.
+   *
+   * @return the input row paired with the rows the call answered for it ({@link #PASS_INPUT_ROW} for a void call that passes the
+   * row on, a {@link CountedRows} for a call answered by its row count alone), or {@code null} when the row yields nothing
+   */
+  private Map.Entry<Result, Iterator<?>> invokeFor(final CommandContext context, final Result inputRow) {
+    final long begin = context.isProfiling() ? System.nanoTime() : 0;
+    try {
+      if (context.isProfiling())
+        rowCount++;
+
+      final Object callResult = executeCall(context, inputRow);
+
+      if (callResult == VOID_CALL)
+        // The input row goes on unchanged, once, OPTIONAL or not: there is no yield column to bind
+        return voidCallKeepsRows ? Map.entry(inputRow, PASS_INPUT_ROW) : null;
+
+      if (callResult instanceof KnownRowCount known)
+        return known.rows() > 0 ? Map.entry(inputRow, new CountedRows(known.rows())) : null;
+
+      if (callResult == null)
+        // No rows: the lazy iterator answers the input row's null row
+        return callClause.isOptional() ? Map.entry(inputRow, Collections.emptyIterator()) : null;
+
+      final Iterator<?> iter;
+      if (callResult instanceof Iterator)
+        iter = (Iterator<?>) callResult;
+      else if (callResult instanceof Collection)
+        iter = ((Collection<?>) callResult).iterator();
+      else
+        iter = Collections.singletonList(callResult).iterator();
+      return Map.entry(inputRow, iter);
+    } finally {
+      if (context.isProfiling())
+        cost += System.nanoTime() - begin;
+    }
+  }
+
+  /**
+   * Stands, in the (input row, rows) pairs of a chained call, for the rows of an invocation answered by their count alone
+   * (count-only mode): no row to read, only how many there are.
+   */
+  private static final class CountedRows implements Iterator<Object> {
+    private final long rows;
+
+    private CountedRows(final long rows) {
+      this.rows = rows;
+    }
+
+    @Override
+    public boolean hasNext() {
+      return false;
+    }
+
+    @Override
+    public Object next() {
+      throw new NoSuchElementException();
+    }
+  }
+
+  /**
+   * Count-only fast path: {@code rows} shared empty results, then whatever {@code rest} yields. Downstream only counts
+   * the rows (see {@code CypherExecutionPlan#isFollowedByCountOnlyReturn}), so one shared result stands for all of
+   * them instead of one Result object per row.
+   */
+  private static ResultSet countedRowsThen(final long rows, final Iterator<Result> rest) {
+    final ResultInternal sharedResult = new ResultInternal();
+    return new ResultSet() {
+      private long remaining = rows;
+
+      @Override
+      public boolean hasNext() {
+        return remaining > 0 || rest.hasNext();
+      }
+
+      @Override
+      public Result next() {
+        if (remaining > 0) {
+          --remaining;
+          return sharedResult;
+        }
+        return rest.next();
+      }
+
+      @Override
+      public void close() {
+      }
+    };
   }
 
   /**
    * Merges the call result with the input row properties.
    * The input row properties are preserved, and call result properties are added.
+   *
+   * @param replacements the statement's label replacements when the CALL runs a write procedure, else {@code null}
    */
-  private ResultInternal mergeWithInputRow(final Result inputRow, final ResultInternal callResult) {
+  private static ResultInternal mergeWithInputRow(final Result inputRow, final ResultInternal callResult,
+      final LabelReplacements replacements) {
     final ResultInternal merged = new ResultInternal();
 
     // Copy input row properties
@@ -260,6 +647,12 @@ public class CallStep extends AbstractExecutionStep {
         merged.setProperty(prop, callResult.getProperty(prop));
       }
     }
+
+    // The call has run for every input row of this pull by now, so the row follows every move the pull made, as a row does after
+    // SET n:Label: the clauses after the CALL read the live node under the alias they were matched by. A row of an earlier pull,
+    // already handed downstream, is pointed at the live records when the write statement ends (redirectHeldRows)
+    if (replacements != null)
+      replacements.redirect(merged);
 
     return merged;
   }
@@ -287,7 +680,7 @@ public class CallStep extends AbstractExecutionStep {
 
     // Check the procedure registry first (built-in Neo4j-compatible procedures like db.labels() are registered
     // here too, so their declared yield fields are available to CypherSemanticValidator for YIELD * - issue #6148)
-    final CypherProcedure procedure = CypherProcedureRegistry.get(procedureName);
+    final CypherProcedure procedure = callClause.resolveProcedure();
     if (procedure != null)
       return executeProcedure(procedure, args.toArray(), inputRow, context);
 
@@ -296,17 +689,26 @@ public class CallStep extends AbstractExecutionStep {
     if (function != null)
       return executeFunction(function, args.toArray(), context);
 
-    // Try to call as custom function (DEFINE FUNCTION) first
-    if (!namespace.isEmpty()) {
-      final Object customResult = callCustomFunction(namespace, simpleName, args, context);
-      if (customResult != null)
-        return customResult;
-    }
+    // The ArcadeDB SQL function the CALL names in full ("vector.neighbors", or "abs" unqualified), or the one the explicit "sql."
+    // prefix names ("sql.abs", "sql.geo.asText"), as in expression position, answers before a user-defined function: a built-in is
+    // always the one a call by its name runs. Never the last segment of any other qualified name: CALL apoc.atomic.concat(n, 'p',
+    // 'x') ran the SQL concat() and answered no row without writing anything, and CALL nosuch.max(1, 2) answered 2, where Neo4j
+    // refuses both with ProcedureNotFound (issue #12110)
+    final String sqlFunctionName = procedureName.regionMatches(true, 0, SQL_NAMESPACE + ".", 0, SQL_NAMESPACE.length() + 1) ?
+        procedureName.substring(SQL_NAMESPACE.length() + 1) :
+        procedureName;
+    if (functionFactory.getSQLFunctionFactory().hasFunction(sqlFunctionName))
+      return callSQLFunction(sqlFunctionName, args, context);
 
-    // Fall back to ArcadeDB SQL function (try full name first, e.g. "vector.neighbors", then simple name)
-    if (functionFactory.getSQLFunctionFactory().hasFunction(procedureName))
-      return callSQLFunction(procedureName, args, context);
-    return callSQLFunction(simpleName, args, context);
+    // Try to call as custom function (DEFINE FUNCTION)
+    // Decided by whether the function exists, not by what it returned: a defined function answering null used to fall through
+    // to the SQL functions and be refused as unknown
+    if (!namespace.isEmpty() && context.getDatabase().getSchema().hasFunctionLibrary(namespace)
+        && context.getDatabase().getSchema().getFunctionLibrary(namespace).hasFunction(simpleName))
+      return callCustomFunction(namespace, simpleName, args, context);
+
+    // A name nothing answers is refused as unknown
+    return callSQLFunction(sqlFunctionName, args, context);
   }
 
   /**
@@ -346,55 +748,84 @@ public class CallStep extends AbstractExecutionStep {
 
   /**
    * Executes a registered procedure.
-   * Returns an Iterator for lazy evaluation to avoid materializing large result sets into memory - except on
-   * the auto-commit path (see below), which fully materializes before returning.
+   * Returns an Iterator for lazy evaluation to avoid materializing large result sets into memory.
    * <p>
    * A write procedure (e.g. merge.node, apoc.refactor.mergeNodes) mutates the graph synchronously inside
-   * {@link CypherProcedure#execute}, the same way {@code SetStep}/{@code DeleteStep}/etc. mutate it - but unlike
-   * those steps it was never wrapped in an auto-commit, so a top-level {@code CALL} to a write procedure with no
-   * transaction already open failed with "Transaction not active" (issue #6073). Auto-commit here mirrors
-   * {@code SetStep.applySetOperations}: begin only when no transaction is already active, so a caller-managed
-   * transaction around the CALL is left untouched.
+   * {@link CypherProcedure#execute}, the same way {@code SetStep}/{@code DeleteStep}/etc. mutate it, and like them it
+   * runs in the statement's transaction: a statement that calls one is a write statement, which
+   * {@code OpenCypherQueryEngine} runs in one transaction when the caller has none open (issues #6073, #10190).
    */
   private Object executeProcedure(final CypherProcedure procedure, final Object[] args,
                                    final Result inputRow, final CommandContext context) {
-    final boolean autoCommit = procedure.isWriteProcedure() && !context.getDatabase().isTransactionActive();
+    // The stream the procedure answered, for the paths out of here that leave it open: a failure, and a call answered by a count
+    Stream<ResultInternal> resultStream = null;
     try {
       procedure.validateArgs(args);
 
-      if (autoCommit)
-        context.getDatabase().begin();
-
-      final Stream<ResultInternal> resultStream = procedure.execute(args, inputRow, context, requestedYieldFields(procedure))
+      resultStream = procedure.execute(args, inputRow, context, requestedYieldFields(procedure))
           .map(this::convertProcedureResultToInternal);
 
-      // .map()/.iterator() are lazy, so without forcing it here commit() would run before the stream is ever
-      // drained. Every current write procedure happens to mutate and materialize its Stream eagerly inside
-      // execute() (see the contract documented on CypherProcedure#execute), so this only pays the list-copy
-      // cost on the auto-commit path - the no-active-transaction path is exactly where a future write
-      // procedure returning a lazily-generated Stream would otherwise commit before it ever mutates anything.
-      // Everywhere else, keep the iterator for lazy evaluation instead of collecting to list - this prevents
-      // memory exhaustion for procedures that yield many results.
-      final Iterator<ResultInternal> result = autoCommit ? resultStream.toList().iterator() : resultStream.iterator();
+      if (declaresNoOutput(procedure)) {
+        // A void procedure: whatever its stream holds is drained, for the work a lazy stream does while it is read, then the
+        // stream is closed. Not answered by a count either: the rows a void call leaves are its input rows (issue #13537)
+        final Iterator<ResultInternal> rows = resultStream.iterator();
+        while (rows.hasNext())
+          rows.next();
+        resultStream.close();
+        return VOID_CALL;
+      }
 
-      if (autoCommit)
-        context.getDatabase().commit();
+      // Count-only mode: a stream that knows its exact size answers the count without producing a single row. Only
+      // for a read procedure, whose rows carry no side effect, and only without YIELD WHERE, which drops rows the
+      // size still counts. An empty stream takes the ordinary path, where OPTIONAL CALL turns it into its null row.
+      if (countOnlyOptimization && !procedure.isWriteProcedure() && callClause.getYieldWhere() == null) {
+        final Spliterator<ResultInternal> rows = resultStream.spliterator();
+        final long size = rows.getExactSizeIfKnown();
+        if (size > 0) {
+          // The rows are never read: the stream is done with
+          resultStream.close();
+          return new KnownRowCount(size);
+        }
+        return track(resultStream, Spliterators.iterator(rows));
+      }
 
-      return result;
-    } catch (final CommandParsingException clientError) {
+      // Kept lazy instead of collected to a list, so a procedure that yields many results does not exhaust the memory: the
+      // statement's transaction is committed only once the write statement has been drained to its end
+      return track(resultStream, resultStream.iterator());
+    } catch (final NeedRetryException | HeapLimitExceededException | QueryHeapBudgetExceededException refusal) {
+      closeAfterFailure(resultStream, refusal);
+      // a conflict is not "no rows" either: it keeps its type, OPTIONAL or not, for Database.transaction(..., retries) (#9487).
+      // Nor is a refusal of the heap limits, which says the query asked for too much, not that the call found nothing (#10160)
+      throw refusal;
+    } catch (final CommandParsingException | UnknownProcedureException clientError) {
+      closeAfterFailure(resultStream, clientError);
       // OPTIONAL suppresses "no rows", not "your call is malformed": a wrong argument count or a bad argument type is
       // the same mistake inside OPTIONAL CALL as outside it, and answering null there would hide it behind a result
-      // that looks legitimately empty. Matches Neo4j, where OPTIONAL CALL is about cardinality (issue #5602).
-      if (autoCommit && context.getDatabase().isTransactionActive())
-        context.getDatabase().rollback();
+      // that looks legitimately empty. Matches Neo4j, where OPTIONAL CALL is about cardinality (issue #5602). So is a
+      // procedure nothing answers, named by the statement a procedure such as apoc.do.when runs: it is not a
+      // CommandParsingException, and it is rethrown as it is too (issue #13808).
       throw clientError;
     } catch (final Exception e) {
-      if (autoCommit && context.getDatabase().isTransactionActive())
-        context.getDatabase().rollback();
+      closeAfterFailure(resultStream, e);
       if (callClause.isOptional())
         return null;
-      throw new CommandExecutionException("Error executing procedure: " + procedure.getName(), e);
+      throw new CommandExecutionException("Error executing procedure: " + procedure.getName() + causeMessage(e), e);
     }
+  }
+
+  /** A void procedure, in Neo4j's terms: one that declares no output column. */
+  private static boolean declaresNoOutput(final CypherProcedure procedure) {
+    final List<String> fields = procedure.getYieldFields();
+    return fields == null || fields.isEmpty();
+  }
+
+  /**
+   * What a function call answers: {@link #VOID_CALL} for a call with no YIELD that answered null (a function such as
+   * {@code apoc.util.sleep} that has nothing to answer), otherwise the value. A YIELD asks for a column that a null answer does
+   * not hold, so a call under YIELD that answered null keeps answering no row.
+   */
+  private Object functionResult(final Object value) {
+    return value == null && !callClause.hasYield() ? VOID_CALL : value;
   }
 
   /**
@@ -418,17 +849,37 @@ public class CallStep extends AbstractExecutionStep {
                                   final CommandContext context) {
     try {
       function.validateArgs(args);
-      return function.execute(args, context);
-    } catch (final CommandParsingException clientError) {
+      final Object value = function.execute(args, context);
+      // The function of a void procedure ran for what it checks or does: what it answers in expression position is not a row of the
+      // call (issue #13798). A call that names YIELD asks for that value: answering nothing there would drop every input row, and
+      // with them the clauses behind the call, a write included.
+      return functionResult(function.isVoidProcedure() && !callClause.hasYield() ? null : value);
+    } catch (final CommandParsingException | TypeMismatchException clientError) {
       // OPTIONAL suppresses "no rows", not "your call is malformed": a wrong argument count or a bad argument type is
       // the same mistake inside OPTIONAL CALL as outside it, and answering null there would hide it behind a result
-      // that looks legitimately empty. Matches Neo4j, where OPTIONAL CALL is about cardinality (issue #5602).
+      // that looks legitimately empty. Matches Neo4j, where OPTIONAL CALL is about cardinality (issue #5602). A bad argument
+      // type known only at run time is a TypeMismatchException, which is not a CommandParsingException: it is rethrown as it
+      // is too, so it keeps the class every protocol maps to its type error (issue #13726).
       throw clientError;
+    } catch (final NeedRetryException | HeapLimitExceededException | QueryHeapBudgetExceededException refusal) {
+      // a conflict keeps its type, OPTIONAL or not: Database.transaction(..., retries) retries on it (#9487). So does a refusal of
+      // the heap limits (#10160)
+      throw refusal;
     } catch (final Exception e) {
       if (callClause.isOptional())
         return null;
-      throw new CommandExecutionException("Error executing function: " + function.getName(), e);
+      throw new CommandExecutionException("Error executing function: " + function.getName() + causeMessage(e), e);
     }
+  }
+
+  /**
+   * The message of the failure a procedure or function raised, for the error that wraps it: a driver shows the wrapper's
+   * message only, and the cause is often the whole point - {@code apoc.util.validate}'s is the text the query itself chose
+   * to abort with (issue #11114). Neo4j reports it the same way ({@code Failed to invoke procedure ...: Caused by: ...}).
+   */
+  private static String causeMessage(final Exception e) {
+    final String message = e.getMessage();
+    return message != null && !message.isEmpty() ? ": " + message : "";
   }
 
   /**
@@ -451,10 +902,12 @@ public class CallStep extends AbstractExecutionStep {
         return null;
 
       // Execute the function with arguments
-      final Object result = function.execute(args.toArray());
+      final Object result = StatementDeadlineScope.call(function, args.toArray(), context);
+      if (result == null)
+        return functionResult(null);
 
       // If the function returns a scalar and YIELD is specified, wrap it with the expected field name
-      if (result != null && callClause.hasYield() && !callClause.isYieldAll()) {
+      if (callClause.hasYield() && !callClause.isYieldAll()) {
         // Check if result is already structured (Map, Document, Result)
         if (!(result instanceof Map) && !(result instanceof Document) &&
             !(result instanceof Result) && !(result instanceof Collection) &&
@@ -468,6 +921,13 @@ public class CallStep extends AbstractExecutionStep {
       }
 
       return result;
+    } catch (final NeedRetryException | HeapLimitExceededException | QueryHeapBudgetExceededException refusal) {
+      // a conflict keeps its type, OPTIONAL or not: Database.transaction(..., retries) retries on it (#9487). So does a refusal of
+      // the heap limits (#10160)
+      throw refusal;
+    } catch (final TimeoutException | QueryTerminatedException stopped) {
+      // the statement has to stop, OPTIONAL or not: it is not a failure of the function
+      throw stopped;
     } catch (final Exception e) {
       if (callClause.isOptional())
         return null;
@@ -481,39 +941,42 @@ public class CallStep extends AbstractExecutionStep {
   private Object callSQLFunction(final String functionName, final List<Object> args,
                                   final CommandContext context) {
     // Try to get the function from factory
-    if (!functionFactory.getSQLFunctionFactory().hasFunction(functionName)) {
-      if (callClause.isOptional())
-        return null;
-      throw new CommandExecutionException("Unknown procedure/function: " + callClause.getProcedureName());
-    }
-    final SQLFunction function = functionFactory.getSQLFunctionFactory().getFunctionInstance(functionName);
-    if (function == null) {
-      if (callClause.isOptional())
-        return null;
-      throw new CommandExecutionException("Unknown procedure/function: " + callClause.getProcedureName());
-    }
+    // A name nothing answers is the caller's mistake, which Neo4j refuses with ProcedureNotFound, OPTIONAL or not: OPTIONAL CALL
+    // suppresses "no rows", not "your call names nothing", the same reasoning that refuses a malformed argument above (issue
+    // #5602). It was a plain CommandExecutionException, a server fault on every protocol (Bolt UnknownError, Postgres XX000), and
+    // answered null under OPTIONAL as if the procedure had found no row (issue #11384)
+    final SQLFunction function = functionFactory.getSQLFunctionFactory().hasFunction(functionName) ?
+        functionFactory.getSQLFunctionFactory().getFunctionInstance(functionName) :
+        null;
+    if (function == null)
+      throw new UnknownProcedureException(callClause.getProcedureName(), "Unknown procedure/function: " + callClause.getProcedureName());
 
-    // Execute the function
-    return function.execute(null, null, null, args.toArray(), context);
+    // Execute the function: a null answer with no YIELD is a void call
+    return functionResult(function.execute(null, null, null, args.toArray(), context));
   }
 
   /**
    * Converts the call result to a ResultSet.
    */
   private ResultSet convertToResultSet(final Object result, final CommandContext context) {
-    if (result == null) {
-      // OPTIONAL CALL returned null - return empty result
+    final boolean optional = callClause.isOptional();
+    if (result == null && !optional)
       return createEmptyResultSet();
-    }
 
     if (result instanceof ResultSet) {
       // Already a ResultSet
       return (ResultSet) result;
     }
 
+    if (result instanceof KnownRowCount known)
+      return countedRowsThen(known.rows(), Collections.emptyIterator());
+
     // Build a lazy iterator that converts items on demand without pre-materializing
     final Iterator<?> sourceIter;
-    if (result instanceof Iterator) {
+    if (result == null) {
+      // OPTIONAL CALL with no rows: the lazy iterator below answers the null row
+      sourceIter = Collections.emptyIterator();
+    } else if (result instanceof Iterator) {
       sourceIter = (Iterator<?>) result;
     } else if (result instanceof Collection) {
       sourceIter = ((Collection<?>) result).iterator();
@@ -522,40 +985,11 @@ public class CallStep extends AbstractExecutionStep {
       sourceIter = Collections.singletonList(result).iterator();
     }
 
-    // Optimization: when the procedure has set a result count hint and YIELD has no WHERE filter,
-    // return a fast-counting ResultSet that reuses a single shared Result object instead of
-    // creating one per row. This makes count(*) queries O(1) in memory instead of O(n).
     final boolean hasYield = callClause.hasYield() && !callClause.isYieldAll();
-    final boolean yieldHasWhere = hasYield && callClause.getYieldWhere() != null;
-    final Object countHint = countOnlyOptimization ? context.getVariable(CommandContext.RESULT_COUNT_HINT_VAR) : null;
-
-    if (countHint instanceof Long resultCount && resultCount > 0 && !yieldHasWhere) {
-      // Fast path: return a ResultSet that yields `resultCount` shared empty results.
-      // The procedure already computed the algorithm; downstream only needs the count.
-      final ResultInternal sharedResult = new ResultInternal();
-      return new ResultSet() {
-        private long remaining = resultCount;
-
-        @Override
-        public boolean hasNext() {
-          return remaining > 0;
-        }
-
-        @Override
-        public Result next() {
-          if (remaining-- <= 0)
-            throw new NoSuchElementException();
-          return sharedResult;
-        }
-
-        @Override
-        public void close() {
-        }
-      };
-    }
 
     // Standard path: apply YIELD filtering lazily
     final Iterator<Result> lazyIter = new Iterator<>() {
+      private boolean yielded = false;
       private Result next = null;
 
       @Override
@@ -565,13 +999,19 @@ public class CallStep extends AbstractExecutionStep {
           if (hasYield) {
             final ResultInternal filtered = applyYieldToSingleResult(converted);
             if (filtered != null) {
+              yielded = true;
               next = filtered;
               return true;
             }
           } else {
+            yielded = true;
             next = converted;
             return true;
           }
+        }
+        if (next == null && optional && !yielded) {
+          yielded = true;
+          next = nullYieldRow();
         }
         return next != null;
       }
@@ -590,25 +1030,44 @@ public class CallStep extends AbstractExecutionStep {
   }
 
   /**
+   * The row an OPTIONAL CALL answers for an input row the procedure yielded no row for - none at all, or none that
+   * passed YIELD WHERE - the way OPTIONAL MATCH answers a pattern with no match: every yielded name bound to null.
+   * It deliberately skips YIELD WHERE, which a row of nulls can never pass; the caller merges it with the input row.
+   * {@code YIELD *} (and no YIELD) names no field, so the null row binds every field the procedure declares.
+   */
+  private ResultInternal nullYieldRow() {
+    final ResultInternal row = new ResultInternal();
+    if (callClause.hasYield() && !callClause.isYieldAll()) {
+      for (final CallClause.YieldItem yieldItem : callClause.getYieldItems())
+        row.setProperty(yieldItem.getOutputName(), null);
+    } else {
+      final CypherProcedure procedure = callClause.resolveProcedure();
+      if (procedure != null && procedure.getYieldFields() != null)
+        for (final String field : procedure.getYieldFields())
+          row.setProperty(field, null);
+    }
+    return row;
+  }
+
+  /**
    * Applies YIELD field filtering to a single result.
    * Returns null if the result is filtered out by YIELD WHERE.
    */
   private ResultInternal applyYieldToSingleResult(final ResultInternal input) {
+    final ResultInternal output = projectYield(input);
+    return passesYieldWhere(output) ? output : null;
+  }
+
+  /** Renames the yielded fields to their output names, dropping the fields YIELD does not name. */
+  private ResultInternal projectYield(final ResultInternal input) {
     final ResultInternal output = new ResultInternal();
-
-    for (final CallClause.YieldItem yieldItem : callClause.getYieldItems()) {
-      final Object value = input.getProperty(yieldItem.getFieldName());
-      output.setProperty(yieldItem.getOutputName(), value);
-    }
-
-    // Apply YIELD WHERE if present
-    if (callClause.getYieldWhere() != null) {
-      final boolean matches = callClause.getYieldWhere().getConditionExpression().evaluate(output, context);
-      if (!matches)
-        return null;
-    }
-
+    for (final CallClause.YieldItem yieldItem : callClause.getYieldItems())
+      output.setProperty(yieldItem.getOutputName(), input.getProperty(yieldItem.getFieldName()));
     return output;
+  }
+
+  private boolean passesYieldWhere(final Result row) {
+    return callClause.getYieldWhere() == null || callClause.getYieldWhere().getConditionExpression().evaluate(row, context);
   }
 
   /**
@@ -675,6 +1134,46 @@ public class CallStep extends AbstractExecutionStep {
       public void close() {
       }
     };
+  }
+
+  /**
+   * Closes the streams of the procedures this step called whose rows were not read to the end, which gives back what they hold
+   * (issue #10150), gives back the heap of the rows held ahead of a later write, then closes the steps before it.
+   */
+  @Override
+  public void close() {
+    releaseHeldRows();
+    RuntimeException failure = null;
+    for (final ProcedureRows rows : openRows)
+      try {
+        rows.close();
+      } catch (final RuntimeException e) {
+        if (failure == null)
+          failure = e;
+        else
+          failure.addSuppressed(e);
+      }
+    try {
+      super.close();
+    } catch (final RuntimeException e) {
+      if (failure == null)
+        failure = e;
+      else
+        failure.addSuppressed(e);
+    }
+    if (failure != null)
+      throw failure;
+  }
+
+  /** Closes {@code stream} after {@code failure}, which is the error the caller gets: one more from the close is suppressed into it. */
+  private static void closeAfterFailure(final Stream<?> stream, final Throwable failure) {
+    if (stream == null)
+      return;
+    try {
+      stream.close();
+    } catch (final RuntimeException e) {
+      failure.addSuppressed(e);
+    }
   }
 
   @Override

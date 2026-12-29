@@ -58,7 +58,8 @@ import java.util.logging.Level;
  * position, or one this node holds quarantined (its position may be overstated), cannot be ordered, so it refuses.
  * <p>
  * Every refusal is recorded for the {@code unverified-closed-copy-refused} cluster alert, and dropped once the copy is
- * reopened or its marker is gone.
+ * reopened or its marker is gone. A refusal no peer can ever lift - a peer permanently gone but still in the
+ * configuration, a copy that cannot be ordered - is overridden by an operator through {@link #accept} (issue #8641).
  */
 final class UnverifiedClosedCopyCheck {
 
@@ -66,6 +67,14 @@ final class UnverifiedClosedCopyCheck {
   static final String COPY_OF = "copyOf";
   /** Response member carrying the {@link CopyState} of the database {@link #COPY_OF} named. */
   static final String COPY    = "copy";
+  /**
+   * Response member beside {@link #COPY}: whether the answering node's snapshot endpoint would serve the database
+   * {@link #COPY_OF} named - it holds it registered ({@code SnapshotHttpHandler} answers 404 otherwise) and not
+   * quarantined (refused there too, issue #8468). A follower asks its leader before reinstalling a copy it keeps closed
+   * and unverified (issue #8606). Absent from the answer of a server that predates it, which reads as {@code false}: no
+   * install is attempted on it.
+   */
+  static final String SERVES = "serves";
 
   /**
    * Budget of one round: every peer is asked at once, and the round ends when all have answered or this much time has
@@ -96,10 +105,13 @@ final class UnverifiedClosedCopyCheck {
     }
   }
 
-  /** How a peer is asked, without blocking the caller; an asynchronous HTTP round trip in production. */
+  /**
+   * How a peer is asked, without blocking the caller; an asynchronous HTTP round trip in production. {@code peerId} is
+   * the peer the question is meant for: an answer written by any other node is not that peer's (issue #8703).
+   */
   @FunctionalInterface
   interface PeerQuestion {
-    CompletableFuture<CopyState> ask(String url, String databaseName);
+    CompletableFuture<CopyState> ask(String peerId, String url, String databaseName);
   }
 
   private record Refusal(String reason, long atMs) {
@@ -139,17 +151,15 @@ final class UnverifiedClosedCopyCheck {
 
     final boolean useSSL = server.getConfiguration().getValueAsBoolean(GlobalConfiguration.NETWORK_USE_SSL);
     final Map<RaftPeerId, String> urls = election.peerProbeUrls(useSSL);
-    if (useSSL && urls.values().stream().anyMatch(url -> url != null && url.startsWith("http://")))
-      PlainHttpFallbackNotice.sayOnce(UnverifiedClosedCopyCheck.class, "asking about an unverified closed copy");
 
     final String clusterToken = raftHAServer.getClusterToken();
-    return check(databaseName, localCopyState(server, stateMachine, databaseName), urls, (url, name) -> {
+    return check(databaseName, localCopyState(server, stateMachine, databaseName), urls, (peerId, url, name) -> {
       try {
         // The node's cached peer clients (issue #7301): this runs on the request path, so no client is built per call.
         final HttpClient client = url.startsWith("https://") ?
             raftHAServer.getHttpsClients().clientFor(server) :
             BootstrapElection.HTTP;
-        return askOverHttp(client, url, name, clusterToken);
+        return askOverHttp(client, peerId, url, useSSL, name, clusterToken);
       } catch (final IOException e) {
         return CompletableFuture.failedFuture(e);
       }
@@ -187,7 +197,7 @@ final class UnverifiedClosedCopyCheck {
       if (entry.getValue() == null)
         unanswered.add(peer + " (no HTTP address this node may dial)");
       else
-        pending.put(peer, question.ask(entry.getValue(), databaseName));
+        pending.put(peer, question.ask(peer, entry.getValue(), databaseName));
     }
 
     // Every peer is asked at once and the round shares ONE deadline, so the worst case is one budget rather than one
@@ -281,6 +291,56 @@ final class UnverifiedClosedCopyCheck {
   }
 
   /**
+   * What {@link #accept} did: the applied index of the copy accepted (or {@code -1} when it cannot be ordered), and the
+   * refusal that was standing for it when the operator accepted it, or {@code null} when none was recorded.
+   */
+  record Acceptance(long appliedIndex, String standingRefusal) {
+  }
+
+  /**
+   * The operator's override of issue #8641: accepts this leader's closed copy of {@code databaseName} as it is, without
+   * the peers' confirmation, by removing its {@link ArcadeDBServer#UNVERIFIED_CLOSED_COPY_FILE} marker. The next request
+   * that names the database reopens it, and with that it becomes the copy every follower installs from.
+   * <p>
+   * The way out of a refusal no peer can ever lift: a peer that is permanently gone but still in the configuration
+   * never answers, and a copy with no recorded applied index can never be ordered. Removing the marker by hand did the
+   * same and left no trace; this records who accepted which copy, at which index, over which standing refusal.
+   * <p>
+   * Taken under the database's round lock, so it never races a round in flight: a round that is asking the peers
+   * finishes first, and its verdict stands for the requests that waited on it. The role is checked again under the
+   * lock, right before the marker goes: on a follower
+   * the marker is what keeps a copy the leader does not hold from being reopened (issue #8589), so it is never removed
+   * there.
+   *
+   * @param acceptedBy who accepted it, for the log: the user, and where the request came from when known
+   *
+   * @return what was accepted, or {@code null} when this node holds no marked copy of {@code databaseName}
+   *
+   * @throws IllegalStateException when this node is not the leader
+   * @throws IOException           when the marker cannot be removed: the copy stays closed and marked
+   */
+  Acceptance accept(final String databaseName, final String acceptedBy) throws IOException {
+    synchronized (rounds.computeIfAbsent(databaseName, k -> new Object())) {
+      if (!hasMarker(databaseName))
+        return null;
+      if (!raftHAServer.isLeader())
+        throw new IllegalStateException("this server is not the leader");
+
+      final long appliedIndex = localCopyState(server, raftHAServer.getStateMachine(), databaseName).appliedIndex();
+      Files.delete(markerOf(databaseName));
+
+      final Refusal standing = refusals.remove(databaseName);
+      lastLogged.remove(databaseName);
+      LogManager.instance().log(this, Level.WARNING,
+          "Database '%s': %s accepted this leader's copy, which the last resync could not verify, as the cluster's copy "
+              + "WITHOUT the other servers' confirmation (applied index %d). The refusal standing for it was: %s. The "
+              + "next request that names the database reopens it, and every follower then installs it (issue #8641)",
+          null, databaseName, acceptedBy, appliedIndex, standing != null ? standing.reason() : "none recorded");
+      return new Acceptance(appliedIndex, standing != null ? standing.reason() : null);
+    }
+  }
+
+  /**
    * The databases a refusal is standing for, with its reason, for the cluster alert. A refusal whose marker has gone
    * since - an install replaced the copy, a drop removed it, an operator accepted it - no longer stands.
    */
@@ -296,8 +356,12 @@ final class UnverifiedClosedCopyCheck {
   }
 
   private boolean hasMarker(final String databaseName) {
-    return Files.exists(Path.of(server.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY),
-        databaseName, ArcadeDBServer.UNVERIFIED_CLOSED_COPY_FILE));
+    return Files.exists(markerOf(databaseName));
+  }
+
+  private Path markerOf(final String databaseName) {
+    return Path.of(server.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY), databaseName,
+        ArcadeDBServer.UNVERIFIED_CLOSED_COPY_FILE);
   }
 
   private String record(final String databaseName, final String refusal) {
@@ -309,9 +373,9 @@ final class UnverifiedClosedCopyCheck {
       lastLogged.put(databaseName, now);
       LogManager.instance().log(this, Level.SEVERE,
           "Database '%s' is NOT reopened on this leader: its copy was closed here and the last resync could not verify "
-              + "it, and %s. Transfer the leadership to the server holding the newer copy, or remove this node's '%s' "
-              + "marker to accept this copy as it is (issue #8605)", null, databaseName, refusal,
-          ArcadeDBServer.UNVERIFIED_CLOSED_COPY_FILE);
+              + "it, and %s. Transfer the leadership to the server holding the newer copy, or, only if this copy is known to be "
+              + "the right one, accept it as it is with POST %s%s on this node (issues #8605, #8641)", null,
+          databaseName, refusal, PostAcceptCopyHandler.ROUTE, databaseName);
     }
     return refusal;
   }
@@ -321,13 +385,13 @@ final class UnverifiedClosedCopyCheck {
    * 21-25 stops at the response headers; the round's deadline in {@link #round} bounds a body that stalls after them.
    * Package-private for tests.
    */
-  static CompletableFuture<CopyState> askOverHttp(final HttpClient client, final String url, final String databaseName,
-      final String clusterToken) {
-    final HttpRequest request = BootstrapElection.bootstrapStateRequestTo(url, clusterToken, ROUND_TIMEOUT_MS,
+  static CompletableFuture<CopyState> askOverHttp(final HttpClient client, final String peerId, final String url,
+      final boolean sslEnabled, final String databaseName, final String clusterToken) {
+    final HttpRequest request = BootstrapElection.bootstrapStateRequestTo(url, sslEnabled, clusterToken, ROUND_TIMEOUT_MS,
         new JSONObject().put(COPY_OF, databaseName).toString());
     return client.sendAsync(request, HttpResponse.BodyHandlers.ofString()).thenApply(response -> {
       try {
-        return parseAnswer(response.statusCode(), response.body());
+        return parseAnswer(response.statusCode(), response.body(), peerId, url);
       } catch (final IOException e) {
         throw new CompletionException(e);
       }
@@ -335,13 +399,54 @@ final class UnverifiedClosedCopyCheck {
   }
 
   /**
-   * A peer's answer. One that predates issue #8605 ignores {@link #COPY_OF} and lists its open databases instead, which
-   * says nothing about a closed copy, so an answer without {@link #COPY} is not an answer. Package-private for tests.
+   * Asks one peer, expected to be {@code expectedPeerId}, whether it would serve {@code databaseName}'s snapshot: see
+   * {@link #SERVES}. Answered from the peer's registry alone, nothing opened or hashed there. Package-private for
+   * tests.
    */
-  static CopyState parseAnswer(final int statusCode, final String body) throws IOException {
+  static CompletableFuture<Boolean> askWhetherServed(final HttpClient client, final String expectedPeerId,
+      final String url, final boolean sslEnabled, final String databaseName, final String clusterToken) {
+    final HttpRequest request = BootstrapElection.bootstrapStateRequestTo(url, sslEnabled, clusterToken, ROUND_TIMEOUT_MS,
+        new JSONObject().put(COPY_OF, databaseName).toString());
+    return client.sendAsync(request, HttpResponse.BodyHandlers.ofString()).thenApply(response -> {
+      try {
+        return parseServes(response.statusCode(), response.body(), expectedPeerId, url);
+      } catch (final IOException e) {
+        throw new CompletionException(e);
+      }
+    });
+  }
+
+  /**
+   * The {@link #SERVES} member of a peer's answer, refused unless the answer names {@code expectedPeerId} as its
+   * author (issue #8658): the address may reach a node other than the one this follower would install from.
+   * Package-private for tests.
+   */
+  static boolean parseServes(final int statusCode, final String body, final String expectedPeerId,
+      final String url) throws IOException {
     if (statusCode != 200)
       throw new IOException("HTTP " + statusCode);
-    final JSONObject copy = new JSONObject(body).getJSONObject(COPY, null);
+    final JSONObject json = new JSONObject(body);
+    LeaderDatabaseQuery.requireAnsweredBy(json, expectedPeerId, url);
+    return json.getBoolean(SERVES, false);
+  }
+
+  /**
+   * A peer's answer. One that predates issue #8605 ignores {@link #COPY_OF} and lists its open databases instead, which
+   * says nothing about a closed copy, so an answer without {@link #COPY} is not an answer. Package-private for tests.
+   * <p>
+   * The answer must also be written by {@code expectedPeerId} (issue #8703), the check every other reader of the
+   * endpoint makes ({@link LeaderDatabaseQuery#requireAnsweredBy}). The round files answers under the peer it meant to
+   * ask, so an address that resolves to another node - or to this leader, which would answer with its own copy at its
+   * own index - would otherwise pass as that peer's answer, and the peer that may hold the newer copy is never asked.
+   * The refusal fails this peer's question, so the round counts it as unanswered and the copy is not reopened.
+   */
+  static CopyState parseAnswer(final int statusCode, final String body, final String expectedPeerId, final String url)
+      throws IOException {
+    if (statusCode != 200)
+      throw new IOException("HTTP " + statusCode);
+    final JSONObject json = new JSONObject(body);
+    LeaderDatabaseQuery.requireAnsweredBy(json, expectedPeerId, url);
+    final JSONObject copy = json.getJSONObject(COPY, null);
     if (copy == null)
       throw new IOException("the server does not report a single database's copy (older version)");
     return CopyState.fromJSON(copy);

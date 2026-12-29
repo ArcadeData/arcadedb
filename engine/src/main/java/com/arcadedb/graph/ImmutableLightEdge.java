@@ -18,15 +18,15 @@
  */
 package com.arcadedb.graph;
 
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.schema.DocumentType;
-import com.arcadedb.schema.Property;
-import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
@@ -43,9 +43,35 @@ public class ImmutableLightEdge extends ImmutableDocument implements LightEdge {
    */
   public ImmutableLightEdge(final Database graph, final DocumentType type, final int edgeTypeBucketId, final RID out,
                             final RID in) {
-    super(graph, type, new LightEdgeRID(graph, edgeTypeBucketId, out, in), null);
-    this.out = out;
-    this.in = in;
+    this(graph, type, new LightEdgeRID(graph, edgeTypeBucketId, out, in));
+  }
+
+  /** Builds the edge {@code identity} names, for a subclass that has its own kind of identity. */
+  protected ImmutableLightEdge(final Database graph, final DocumentType type, final LightEdgeRID identity) {
+    super(graph, type, identity, null);
+    this.out = identity.getOutRID();
+    this.in = identity.getInRID();
+  }
+
+  /**
+   * Builds the edge as it is read off the edge list of {@code direction} at {@code position} of {@code segment}, so
+   * that its identity can tell it from a twin of the same triple (see {@link LightEdgeRID#getOccurrence()}).
+   */
+  public ImmutableLightEdge(final Database graph, final DocumentType type, final int edgeTypeBucketId, final RID out,
+                            final RID in, final RID segment, final int position, final Vertex.DIRECTION direction) {
+    this(graph, type, edgeTypeBucketId, out, in, segment, position, direction, -1, null);
+  }
+
+  /**
+   * Same as above, for an iteration that offers the census of the list it reads (see {@link LightEdgeCensus}), so that
+   * resolving the occurrence of many of its edges walks the list once rather than once per edge.
+   */
+  ImmutableLightEdge(final Database graph, final DocumentType type, final int edgeTypeBucketId, final RID out,
+      final RID in, final RID segment, final int position, final Vertex.DIRECTION direction, final int chunkUsed,
+      final LightEdgeCensus census) {
+    this(graph, type, edgeTypeBucketId, out, in);
+    // THE PRIMARY CONSTRUCTOR ALWAYS BUILDS A LightEdgeRID
+    ((LightEdgeRID) getIdentity()).readFrom(segment, position, direction, chunkUsed, census);
   }
 
   @Override
@@ -68,10 +94,30 @@ public class ImmutableLightEdge extends ImmutableDocument implements LightEdge {
     return absentValue;
   }
 
-  public MutableEdge modify() {
-    throw new IllegalStateException("Lightweight edges cannot be modified");
+  @Override
+  public Binary locateProperties(final int[] slotByNameId, final int[] positions, final int wanted) {
+    // NO CONTENT TO LOCATE IN: THE CALLER ASKS getIfPresent(), WHICH ANSWERS EVERY PROPERTY ABSENT
+    return null;
   }
 
+  /**
+   * A lightweight edge has no record, so there is nothing to make mutable. A caller of {@code modify()} on an edge is about to
+   * change a property (SET, REMOVE, UPDATE, onMatchProps), and {@code modify()} cannot know that the change turns out to be empty,
+   * so it is refused like any property write on a lightweight edge (issue #12871).
+   */
+  public MutableEdge modify() {
+    throw GraphEngine.lightweightEdgeCannotHaveProperties(getTypeName());
+  }
+
+
+  /**
+   * The mark the endpoints of this edge are looked up with: the walk's that reached this edge, whose references they are, or one
+   * taken now for an edge the caller looked up itself (issue #11713, see {@link DatabaseInternal#lookupThroughGraph(RID, char)}).
+   */
+  private char endpointMark() {
+    final char walkMark = getReachedAtCommit();
+    return walkMark != 0 ? walkMark : database.graphWalkMark();
+  }
   @Override
   public RID getOut() {
     checkForLazyLoading();
@@ -81,7 +127,7 @@ public class ImmutableLightEdge extends ImmutableDocument implements LightEdge {
   @Override
   public Vertex getOutVertex() {
     checkForLazyLoading();
-    return (Vertex) database.lookupByRID(out, false);
+    return (Vertex) database.lookupThroughGraph(out, endpointMark());
   }
 
   @Override
@@ -93,16 +139,16 @@ public class ImmutableLightEdge extends ImmutableDocument implements LightEdge {
   @Override
   public Vertex getInVertex() {
     checkForLazyLoading();
-    return (Vertex) database.lookupByRID(in, false);
+    return (Vertex) database.lookupThroughGraph(in, endpointMark());
   }
 
   @Override
   public Vertex getVertex(final Vertex.DIRECTION iDirection) {
     checkForLazyLoading();
     if (iDirection == Vertex.DIRECTION.OUT)
-      return (Vertex) database.lookupByRID(out, false);
+      return (Vertex) database.lookupThroughGraph(out, endpointMark());
     else
-      return (Vertex) database.lookupByRID(in, false);
+      return (Vertex) database.lookupThroughGraph(in, endpointMark());
   }
 
   @Override
@@ -122,7 +168,12 @@ public class ImmutableLightEdge extends ImmutableDocument implements LightEdge {
 
   @Override
   public Map<String, Object> toMap(final boolean includeMetadata) {
-    return Collections.emptyMap();
+    return includeMetadata ? lightEdgeMetadata() : new LinkedHashMap<>();
+  }
+
+  @Override
+  public Map<String, Object> toMapReportingDamage(final String[] damage) {
+    return new LinkedHashMap<>();
   }
 
   @Override
@@ -141,16 +192,7 @@ public class ImmutableLightEdge extends ImmutableDocument implements LightEdge {
    */
   @Override
   public JSONObject toJSON(final boolean includeMetadata) {
-    final JSONObject json = new JsonSerializer(database).map2json(Collections.emptyMap(), type, includeMetadata);
-    if (includeMetadata) {
-      // SAME KEY ORDER THE INHERITED IMPLEMENTATION PRODUCED: @cat FIRST, WHICH IT WROTE AS "d" AND THIS OVERRIDE
-      // REPLACED IN PLACE WITH "e"
-      json.put(Property.CAT_PROPERTY, "e");
-      json.put(Property.TYPE_PROPERTY, type.getName());
-      json.put(Property.RID_PROPERTY, getIdentity().toString());
-      json.put("@in", in).put("@out", out);
-    }
-    return json;
+    return includeMetadata ? new JSONObject(lightEdgeMetadata()) : new JSONObject();
   }
 
   @Override

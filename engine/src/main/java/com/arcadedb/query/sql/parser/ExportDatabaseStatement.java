@@ -22,23 +22,29 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.LocalOnlyScope;
+import com.arcadedb.database.OutsideCallerTransaction;
 import com.arcadedb.engine.MaintenanceCoordinator;
 import com.arcadedb.engine.MaintenanceCoordinator.Operation;
 import com.arcadedb.engine.MaintenanceCoordinator.Reservation;
 import com.arcadedb.engine.OperationProgress;
 import com.arcadedb.engine.OperationProgressRegistry;
+import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
-import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityDatabaseUser.DATABASE_ACCESS;
 import com.arcadedb.utility.DateUtils;
+import com.arcadedb.utility.FileUtils;
 
 import java.io.File;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.time.LocalDateTime;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 
@@ -46,21 +52,23 @@ public class ExportDatabaseStatement extends SimpleExecStatement {
 
   public          Url                         url;
   protected       Identifier                  format    = new Identifier("jsonl");
-  protected       BooleanExpression           overwrite = BooleanExpression.FALSE;
   protected       Expression                  key;
   protected       Expression                  value;
-  public final    Map<Expression, Expression> settings  = new HashMap<>();
+  public final    Map<Expression, Expression> settings  = new LinkedHashMap<>();
 
   public ExportDatabaseStatement() {
   }
 
   @Override
   public ResultSet executeSimple(final CommandContext context) {
-    // EXPORT DATABASE reads the ENTIRE database - every type and bucket - bypassing the per-type read grants the
-    // identity actually holds, and writes the dump to the server filesystem (data exfiltration). Like its sibling
-    // whole-database operation IMPORT DATABASE (which requires UPDATE_SECURITY), it is restricted to administrative
-    // users (GHSA / arcadedb-operations#654). In embedded mode (no security configured) this check is a no-op.
-    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
+    LocalOnlyScope.check("EXPORT DATABASE");
+    // EXPORT DATABASE writes a dump of the whole database to the server filesystem (data exfiltration), so it takes an explicit
+    // grant (GHSA / arcadedb-operations#654): BACKUP_DATABASE, which allows nothing else (issue #11334), or UPDATE_SECURITY, the
+    // one its sibling IMPORT DATABASE requires, and which 'overwrite' takes (see checkOverwriteAllowed). The records are then read
+    // through the per-type grants of the user, so BACKUP_DATABASE alone does not export a type the user cannot read. In embedded
+    // mode (no security configured) this check is a no-op.
+    checkWholeDatabaseStatementAllowed(context, "EXPORT DATABASE", DATABASE_ACCESS.BACKUP_DATABASE,
+        DATABASE_ACCESS.UPDATE_SECURITY);
 
     // THE DEFAULT NAME IS RESOLVED INTO A LOCAL, NEVER BACK INTO this.url. THE PARSED STATEMENT IS HELD IN
     // StatementCache AND THE SAME INSTANCE IS HANDED TO EVERY LATER EXECUTION OF THE SAME TEXT, SO ASSIGNING IT
@@ -105,8 +113,6 @@ public class ExportDatabaseStatement extends SimpleExecStatement {
         final Class<?> clazz = Class.forName("com.arcadedb.integration.exporter.Exporter");
         final Object exporter = clazz.getConstructor(Database.class, String.class).newInstance(context.getDatabase(), fileName);
 
-        clazz.getMethod("setOverwrite", Boolean.TYPE).invoke(exporter, overwrite == BooleanExpression.TRUE);
-
         String formatExport = format.getStringValue();
         if ((formatExport.startsWith("'") && formatExport.endsWith("'")) ||//
             formatExport.startsWith("\"") && formatExport.endsWith("\"")) {
@@ -114,24 +120,45 @@ public class ExportDatabaseStatement extends SimpleExecStatement {
         }
         clazz.getMethod("setFormat", String.class).invoke(exporter, formatExport);
 
-        // TRANSFORM SETTINGS
+        // TRANSFORM SETTINGS. 'overwrite' IS ONE OF THEM AND ITS VALUE IS READ THERE, STRICTLY; A NAME THE EXPORTER DOES NOT
+        // KNOW IS REFUSED, AND THE TARGET RESOLVED ABOVE CANNOT BE REPLACED FROM HERE (issue #11523)
         final Map<String, String> settingsToString = new HashMap<>();
         for (final Map.Entry<Expression, Expression> entry : settings.entrySet()) {
           final Object executedValue = entry.getValue().execute((Identifiable) null, context);
-          settingsToString.put(entry.getKey().toString(), executedValue != null ? executedValue.toString() : entry.getValue().toString());
+          final String value = executedValue != null ? executedValue.toString() : entry.getValue().toString();
+          // THE NAME IS READ AS THE EXPORTER READS IT, SO A QUOTED ONE IS CHECKED TOO
+          if ("overwrite".equals(FileUtils.getStringContent(entry.getKey())) && !"false".equalsIgnoreCase(value.trim()))
+            checkOverwriteAllowed(context);
+          settingsToString.put(entry.getKey().toString(), value);
         }
         clazz.getMethod("setSettings", Map.class).invoke(exporter, settingsToString);
 
-        if (context.getDatabase().isTransactionActive())
-          context.getDatabase().rollbackAllNested();
-
-        final Map<String, Object> exportResult = (Map<String, Object>) clazz.getMethod("exportDatabase").invoke(exporter);
+        // THE DUMP HOLDS THE DATABASE AS COMMITTED, NEVER THE CALLER'S PENDING CHANGES, SO IT IS WRITTEN OUTSIDE THE CALLER'S
+        // TRANSACTION, WHICH STAYS AS IT WAS (issue #11781 did the same for BACKUP DATABASE). IT USED TO ROLL THAT TRANSACTION BACK
+        // FIRST: THE WRITES MADE BEFORE THE STATEMENT WERE LOST AND THE NEXT STATEMENT FAILED WITH "Transaction not begun".
+        // ONLY THE STATEMENT IS COVERED: Exporter CALLED DIRECTLY FROM JAVA ON A THREAD WITH A TRANSACTION OPEN STILL ENDS IT.
+        // THE METHOD IS LOOKED UP HERE, NOT INSIDE THE LAMBDA, FOR THE SAME native-image REASON AS IN BackupDatabaseStatement
+        final Method exportDatabase = clazz.getMethod("exportDatabase");
+        final Map<String, Object> exportResult;
+        try {
+          exportResult = (Map<String, Object>) OutsideCallerTransaction.call(context.getDatabase(), "ExportDatabase", false,
+              () -> exportDatabase.invoke(exporter));
+        } catch (final InvocationTargetException | RuntimeException e) {
+          throw e;
+        } catch (final Exception e) {
+          throw new CommandExecutionException("Error on exporting database", e);
+        }
 
         result.setPropertiesFromMap(exportResult);
 
       } catch (final ClassNotFoundException | NoSuchMethodException | IllegalAccessException | InstantiationException e) {
         throw new CommandExecutionException("Error on exporting database, exporter libs not found in classpath", e);
       } catch (final InvocationTargetException e) {
+        // UNLIKE A BACKUP, AN EXPORT READS THE RECORDS THROUGH THE GRANTS OF THE USER: A TYPE THE USER CANNOT READ IS A REFUSAL, NOT A
+        // FAILURE OF THE EXPORT (issue #11334)
+        final SecurityException refused = CauseChain.find(e, SecurityException.class);
+        if (refused != null)
+          throw refused;
         throw new CommandExecutionException("Error on exporting database", e.getTargetException());
       } finally {
         OperationProgressRegistry.instance().unregister(progress);
@@ -143,6 +170,21 @@ public class ExportDatabaseStatement extends SimpleExecStatement {
     final InternalResultSet rs = new InternalResultSet();
     rs.add(result);
     return rs;
+  }
+
+  /**
+   * Replacing an existing file takes {@code UPDATE_SECURITY}: every database of the server exports into the same directory, so the
+   * file can be the export of a database the user has no access to. {@code BACKUP_DATABASE} creates new files only (issue #11334).
+   */
+  private static void checkOverwriteAllowed(final CommandContext context) {
+    try {
+      context.getDatabase().checkPermissionsOnDatabase(DATABASE_ACCESS.UPDATE_SECURITY);
+    } catch (final SecurityException ignored) {
+      // NOT CHAINED, AS IN checkWholeDatabaseStatementAllowed
+      throw new SecurityException("User '" + context.getDatabase().getCurrentUserName()
+          + "' is not allowed to run EXPORT DATABASE with 'overwrite': it can replace the export of another database, so it requires the '"
+          + DATABASE_ACCESS.UPDATE_SECURITY.name + "' database permission");
+    }
   }
 
   /**
@@ -195,7 +237,6 @@ public class ExportDatabaseStatement extends SimpleExecStatement {
     // DEFECT BackupDatabaseStatement HAD (#6080). COPY THE WHOLE STATE, NOT THE URL ALONE, SO THE COPY STAYS CORRECT
     // THE MOMENT THIS STATEMENT REACHES A PATH THAT COPIES IT
     result.format = this.format;
-    result.overwrite = this.overwrite;
     result.settings.putAll(this.settings);
     return result;
   }

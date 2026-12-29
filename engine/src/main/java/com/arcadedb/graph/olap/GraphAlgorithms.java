@@ -19,6 +19,7 @@
 package com.arcadedb.graph.olap;
 
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.graph.EdgeWeight;
 import com.arcadedb.graph.NodeEdgeWeights;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.Vertex.DIRECTION;
@@ -36,6 +37,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.DoubleAccumulator;
 import java.util.function.BiConsumer;
 
 /**
@@ -49,9 +51,10 @@ import java.util.function.BiConsumer;
  * Algorithms:
  * <ul>
  *   <li>{@link #pageRank} — pull-based parallel PageRank with configurable damping and iterations</li>
- *   <li>{@link #connectedComponents} — parallel min-label propagation for weakly connected components</li>
+ *   <li>{@link #connectedComponents} — parallel union-find (Afforest) for weakly connected components</li>
  *   <li>{@link #shortestPath} — BFS-based unweighted shortest path (returns hop count)</li>
  *   <li>{@link #shortestPathAll} — parallel BFS for single-source shortest paths to all nodes</li>
+ *   <li>{@link #breadthFirst} — the same BFS, depth-bounded, returning the reached nodes in BFS order</li>
  *   <li>{@link #labelPropagation} — synchronous parallel community detection via label propagation</li>
  *   <li>{@link #localClusteringCoefficient} — parallel triangle counting for LCC</li>
  * </ul>
@@ -92,10 +95,16 @@ public final class GraphAlgorithms {
   private static final int PARALLEL_BFS_THRESHOLD = 4096;
   private static final double ALPHA              = 8.0;  // edge ratio for push->pull switch
   private static final int PULL_ENTER_DIVISOR    = 8;    // push->pull when frontier > n/8
+  // First capacity of a BFS result, grown by doubling: a search bounded to a few hops allocates by what it reaches (issue #10539)
+  private static final int BFS_INITIAL_CAPACITY  = 1024;
   private static final int PULL_EXIT_DIVISOR     = 512;  // pull->push when frontier < n/512
 
   // VarHandle for lock-free CAS on long[] bitmap in parallel push mode
   private static final VarHandle LONG_ARRAY_VH = MethodHandles.arrayElementVarHandle(long[].class);
+  // VarHandle for the parallel union-find parent[] used by connectedComponents
+  private static final VarHandle PARENT_ARRAY_VH = MethodHandles.arrayElementVarHandle(int[].class);
+  private static final int WCC_SAMPLE_ROUNDS = 2;
+  private static final int WCC_DOMINANT_SAMPLES = 1024;
 
   private GraphAlgorithms() {
   }
@@ -335,7 +344,8 @@ public final class GraphAlgorithms {
   /**
    * {@link #pageRank(GraphAnalyticalView, double, int, DIRECTION, String...)} with a cooperative abort hook.
    * <p>
-   * This kernel has no convergence test - it always runs the full {@code iterations} count - and that count comes
+   * Without a tolerance this kernel has no convergence test - it always runs the full {@code iterations} count - and even
+   * with one a graph may never converge below it, so the count decides when a run ends; and that count comes
    * straight from a caller-supplied knob, so without a checkpoint {@code algo.pageRank({maxIterations: 2000000000})}
    * spins with nothing able to stop it. The hook is called once per power iteration at minimum, which bounds abort
    * latency by one sweep of the graph and costs one virtual call per O(n + m) of work.
@@ -350,6 +360,19 @@ public final class GraphAlgorithms {
    */
   public static double[] pageRank(final GraphAnalyticalView view, final double damping,
       final int iterations, final DIRECTION direction, final WorkCheckpoint checkpoint, final String... edgeTypes) {
+    return pageRank(view, damping, iterations, 0.0, direction, checkpoint, edgeTypes);
+  }
+
+  /**
+   * {@link #pageRank(GraphAnalyticalView, double, int, DIRECTION, WorkCheckpoint, String...)} that stops as soon as an
+   * iteration moves no rank by {@code tolerance} or more: the convergence test {@code algo.pagerank}'s OLTP path has, so
+   * the two paths stop at the same iteration and answer the same scores (issue #9791). A non-positive {@code tolerance}
+   * never stops early, and costs nothing: the change is not even measured.
+   *
+   * @param tolerance the largest change of any rank in one iteration below which the ranks are taken as converged
+   */
+  public static double[] pageRank(final GraphAnalyticalView.Pinned view, final double damping, final int iterations,
+      final double tolerance, final DIRECTION direction, final WorkCheckpoint checkpoint, final String... edgeTypes) {
     final int n = view.getNodeMapping().size();
     if (n == 0)
       return new double[0];
@@ -414,6 +437,8 @@ public final class GraphAlgorithms {
       if (outDeg[u] == 0)
         danglingNodes[dIdx++] = u;
 
+    final boolean measureChange = tolerance > 0.0;
+    final double[] contrib = new double[n];
     for (int iter = 0; iter < iterations; iter++) {
       checkpoint.check();
       final double base = (1.0 - damping) / n;
@@ -422,14 +447,27 @@ public final class GraphAlgorithms {
 
       // Pre-compute contribution per node: rank[v] / outDeg[v].
       // This turns the inner loop into a single gather+accumulate with no arithmetic.
-      final double[] contrib = new double[n];
       parallelForRangeCheckpointed(n, checkpoint, (s, e) -> {
         for (int u = s; u < e; u++)
           contrib[u] = currentRank[u] * invDeg[u];
       });
 
+      // Dangling nodes (no out-degree) spread their rank evenly. Their sum reads the ranks of the previous iteration only,
+      // so it is known before the pull, which then adds the share in the same pass instead of a second one over every node
+      double danglingSum = 0.0;
+      for (int i = 0; i < danglingNodes.length; i++) {
+        if ((i & PERIODIC_CHECKPOINT_MASK) == PERIODIC_CHECKPOINT_MASK)
+          checkpoint.check();
+        danglingSum += currentRank[danglingNodes[i]];
+      }
+      final double danglingContrib = damping * danglingSum / n;
+
+      // The largest change of a rank in this iteration, folded once per chunk rather than once per node
+      final DoubleAccumulator maxChange = measureChange ? new DoubleAccumulator(Math::max, 0.0) : null;
+
       // PULL: each node sums contributions from neighbors — parallel, zero sync
       parallelForRangeCheckpointed(n, checkpoint, (start, end) -> {
+        double chunkMaxChange = 0.0;
         for (int u = start; u < end; u++) {
           double sum = 0;
           for (int t = 0; t < typeCount; t++) {
@@ -448,31 +486,29 @@ public final class GraphAlgorithms {
                 sum += contrib[fwdNeighbors[j]];
             }
           }
-          nextRank[u] = base + damping * sum;
+          nextRank[u] = base + damping * sum + danglingContrib;
+          if (measureChange)
+            chunkMaxChange = Math.max(chunkMaxChange, Math.abs(nextRank[u] - currentRank[u]));
         }
+        if (measureChange)
+          maxChange.accumulate(chunkMaxChange);
       });
-
-      // Handle dangling nodes: distribute their rank evenly
-      double danglingSum = 0.0;
-      for (int i = 0; i < danglingNodes.length; i++) {
-        if ((i & PERIODIC_CHECKPOINT_MASK) == PERIODIC_CHECKPOINT_MASK)
-          checkpoint.check();
-        danglingSum += currentRank[danglingNodes[i]];
-      }
-      if (danglingSum > 0.0) {
-        final double danglingContrib = damping * danglingSum / n;
-        parallelForRangeCheckpointed(n, checkpoint, (s, e) -> {
-          for (int u = s; u < e; u++)
-            nextRank[u] += danglingContrib;
-        });
-      }
 
       // Swap
       final double[] tmp = rank;
       rank = next;
       next = tmp;
+
+      if (measureChange && maxChange.get() < tolerance)
+        break;
     }
     return rank;
+  }
+
+  /** On the snapshot {@code view} serves now, {@linkplain GraphAnalyticalView#pinned() pinned} for the whole kernel (issue #10350). */
+  public static double[] pageRank(final GraphAnalyticalView view, final double damping, final int iterations,
+      final double tolerance, final DIRECTION direction, final WorkCheckpoint checkpoint, final String... edgeTypes) {
+    return pageRank(view.pinned(), damping, iterations, tolerance, direction, checkpoint, edgeTypes);
   }
 
   /**
@@ -490,32 +526,35 @@ public final class GraphAlgorithms {
     return pageRank(view, 0.85, 20, DIRECTION.OUT, edgeTypes);
   }
 
-  // --- Connected Components (Parallel Min-Label Propagation) ---
+  // --- Connected Components (Parallel Union-Find with neighbour sampling) ---
 
   /**
-   * Computes weakly connected components using synchronous min-label propagation.
-   * Each node starts with its own ID as label; in each iteration, each node takes the
-   * minimum label among itself and all its neighbors (both directions).
-   * Converges in O(diameter) iterations. Each iteration is fully parallelizable since
-   * threads write to disjoint ranges of newLabel[].
+   * Computes weakly connected components with a lock-free parallel union-find (Afforest, Sutton et al. 2018).
+   * <ol>
+   *   <li>Sampling: every node is unioned with its first {@link #WCC_SAMPLE_ROUNDS} forward neighbours per edge
+   *   type. On graphs with one giant component this already connects most of it.</li>
+   *   <li>The most frequent root among a fixed random sample of nodes is taken as the giant component.</li>
+   *   <li>Finish: every node still outside that component unions with all of its remaining forward edges and all
+   *   of its backward edges. The backward direction is required because an edge skipped from a giant-component
+   *   source would otherwise leave a target that is only reachable through an incoming edge disconnected.</li>
+   * </ol>
+   * Roots are always hooked larger-under-smaller by CAS, so the final root of a component is its minimum node id
+   * and the output contract (component id = min node id) is unchanged. Each edge is visited at most twice (once per
+   * direction, and only for nodes outside the dominant component), versus once per pass for label propagation, whose
+   * pass count grows with the diameter. Memory is a single {@code int[n]}.
    *
    * @param view      the analytical view (must be built)
    * @param edgeTypes edge types to consider (null or empty = all)
    * @return int[] of component IDs indexed by dense node ID (component ID = min node ID in component)
    */
-  public static int[] connectedComponents(final GraphAnalyticalView view, final String... edgeTypes) {
+  public static int[] connectedComponents(final GraphAnalyticalView.Pinned view, final String... edgeTypes) {
     final int n = view.getNodeMapping().size();
     if (n == 0)
       return new int[0];
 
-    final int[] label = new int[n];
-    final int[] newLabel = new int[n];
-    for (int i = 0; i < n; i++)
-      label[i] = i;
-
     final String[] types = resolveEdgeTypes(view, edgeTypes);
 
-    // Pre-hoist CSR arrays outside the convergence loop to avoid repeated HashMap lookups
+    // Pre-hoist CSR arrays to avoid repeated HashMap lookups
     final int typeCount = types.length;
     final int[][] allFwdOffsets = new int[typeCount][];
     final int[][] allFwdNeighbors = new int[typeCount][];
@@ -530,49 +569,130 @@ public final class GraphAlgorithms {
       allBwdOffsets[t] = csr.getBackwardOffsets();
       allBwdNeighbors[t] = csr.getBackwardNeighbors();
     }
+    return connectedComponents(n, allFwdOffsets, allFwdNeighbors, allBwdOffsets, allBwdNeighbors);
+  }
 
-    boolean changed = true;
-    while (changed) {
-      System.arraycopy(label, 0, newLabel, 0, n);
+  /** On the snapshot {@code view} serves now, {@linkplain GraphAnalyticalView#pinned() pinned} for the whole kernel (issue #10350). */
+  public static int[] connectedComponents(final GraphAnalyticalView view, final String... edgeTypes) {
+    return connectedComponents(view.pinned(), edgeTypes);
+  }
 
-      final AtomicBoolean anyChanged = new AtomicBoolean(false);
+  /**
+   * Union-find kernel over raw CSR arrays (one entry per edge type, a null entry means the type has no CSR).
+   * The four arrays must all have one entry per edge type. Package-private so tests can drive it with hand-built
+   * adjacency and exact node ids.
+   */
+  static int[] connectedComponents(final int n, final int[][] allFwdOffsets, final int[][] allFwdNeighbors,
+      final int[][] allBwdOffsets, final int[][] allBwdNeighbors) {
+    final int typeCount = allFwdOffsets.length;
+    final int[] parent = new int[n];
+    for (int i = 0; i < n; i++)
+      parent[i] = i;
+
+    // Phase 1: sampling, forward edges only
+    for (int round = 0; round < WCC_SAMPLE_ROUNDS; round++) {
+      final int r = round;
       parallelForRange(n, (start, end) -> {
-        boolean localChanged = false;
-        for (int u = start; u < end; u++) {
-          int minLabel = label[u];
+        for (int u = start; u < end; u++)
           for (int t = 0; t < typeCount; t++) {
-            if (allFwdOffsets[t] != null) {
-              final int[] fwdOffsets = allFwdOffsets[t];
-              final int[] fwdNeighbors = allFwdNeighbors[t];
-              for (int j = fwdOffsets[u]; j < fwdOffsets[u + 1]; j++) {
-                final int nl = label[fwdNeighbors[j]];
-                if (nl < minLabel)
-                  minLabel = nl;
-              }
-            }
-            if (allBwdOffsets[t] != null) {
-              final int[] bwdOffsets = allBwdOffsets[t];
-              final int[] bwdNeighbors = allBwdNeighbors[t];
-              for (int j = bwdOffsets[u]; j < bwdOffsets[u + 1]; j++) {
-                final int nl = label[bwdNeighbors[j]];
-                if (nl < minLabel)
-                  minLabel = nl;
-              }
+            final int[] fwdOffsets = allFwdOffsets[t];
+            if (fwdOffsets != null) {
+              final int j = fwdOffsets[u] + r;
+              if (j < fwdOffsets[u + 1])
+                wccUnion(parent, u, allFwdNeighbors[t][j]);
             }
           }
-          newLabel[u] = minLabel;
-          if (minLabel != label[u])
-            localChanged = true;
-        }
-        if (localChanged)
-          anyChanged.set(true);
       });
-
-      System.arraycopy(newLabel, 0, label, 0, n);
-      changed = anyChanged.get();
     }
 
-    return label;
+    // Phase 2: find the dominant component from a deterministic sample of roots
+    final int giant = wccDominantRoot(parent);
+
+    // Phase 3: finish every node outside the dominant component
+    parallelForRange(n, (start, end) -> {
+      for (int u = start; u < end; u++) {
+        // giant is only a member of the dominant component: its root can be re-hooked under a smaller id by this very
+        // phase, so compare against its current root rather than the id captured above
+        if (wccFind(parent, u) == wccFind(parent, giant))
+          continue;
+        for (int t = 0; t < typeCount; t++) {
+          final int[] fwdOffsets = allFwdOffsets[t];
+          if (fwdOffsets != null) {
+            final int[] fwdNeighbors = allFwdNeighbors[t];
+            // the first WCC_SAMPLE_ROUNDS forward neighbours were already unioned in phase 1
+            for (int j = fwdOffsets[u] + WCC_SAMPLE_ROUNDS; j < fwdOffsets[u + 1]; j++)
+              wccUnion(parent, u, fwdNeighbors[j]);
+          }
+          final int[] bwdOffsets = allBwdOffsets[t];
+          if (bwdOffsets != null) {
+            final int[] bwdNeighbors = allBwdNeighbors[t];
+            for (int j = bwdOffsets[u]; j < bwdOffsets[u + 1]; j++)
+              wccUnion(parent, u, bwdNeighbors[j]);
+          }
+        }
+      }
+    });
+
+    // Phase 4: flatten, so every entry holds its final root (= min node id of the component)
+    parallelForRange(n, (start, end) -> {
+      for (int u = start; u < end; u++)
+        PARENT_ARRAY_VH.setOpaque(parent, u, wccFind(parent, u));
+    });
+
+    return parent;
+  }
+
+  /** Root of {@code x} with path halving. Concurrent halving only ever re-points a node to one of its own ancestors. */
+  private static int wccFind(final int[] parent, final int x) {
+    int cur = x;
+    int p = (int) PARENT_ARRAY_VH.getOpaque(parent, cur);
+    while (p != cur) {
+      final int gp = (int) PARENT_ARRAY_VH.getOpaque(parent, p);
+      if (gp != p)
+        PARENT_ARRAY_VH.setOpaque(parent, cur, gp);
+      cur = gp;
+      p = (int) PARENT_ARRAY_VH.getOpaque(parent, cur);
+    }
+    return cur;
+  }
+
+  /** Links the components of {@code a} and {@code b}, always hooking the larger root under the smaller one. */
+  private static void wccUnion(final int[] parent, final int a, final int b) {
+    int ra = wccFind(parent, a);
+    int rb = wccFind(parent, b);
+    while (ra != rb) {
+      final int hi = Math.max(ra, rb);
+      final int lo = Math.min(ra, rb);
+      // hi can only be hooked while it is still a root; on a lost race re-resolve both roots and retry
+      if (PARENT_ARRAY_VH.compareAndSet(parent, hi, hi, lo))
+        return;
+      ra = wccFind(parent, hi);
+      rb = wccFind(parent, lo);
+    }
+  }
+
+  /** Most frequent root among {@link #WCC_DOMINANT_SAMPLES} deterministically chosen nodes. */
+  private static int wccDominantRoot(final int[] parent) {
+    final int n = parent.length;
+    final int samples = Math.min(WCC_DOMINANT_SAMPLES, n);
+    final int[] roots = new int[samples];
+    long seed = 0x9E3779B97F4A7C15L;
+    for (int i = 0; i < samples; i++) {
+      seed = seed * 6364136223846793005L + 1442695040888963407L;
+      roots[i] = wccFind(parent, (int) ((seed >>> 33) % n));
+    }
+    Arrays.sort(roots);
+    int best = roots[0];
+    int bestCount = 0;
+    int run = 0;
+    for (int i = 0; i < samples; i++) {
+      run = i > 0 && roots[i] == roots[i - 1] ? run + 1 : 1;
+      if (run > bestCount) {
+        bestCount = run;
+        best = roots[i];
+      }
+    }
+    return best;
   }
 
   /**
@@ -605,7 +725,7 @@ public final class GraphAlgorithms {
    * @param edgeTypes edge types to traverse (null or empty = all)
    * @return hop count, or -1 if no path exists
    */
-  public static int shortestPath(final GraphAnalyticalView view, final int source, final int target,
+  public static int shortestPath(final GraphAnalyticalView.Pinned view, final int source, final int target,
       final Vertex.DIRECTION direction, final String... edgeTypes) {
     if (source == target)
       return 0;
@@ -699,6 +819,12 @@ public final class GraphAlgorithms {
     return -1;
   }
 
+  /** On the snapshot {@code view} serves now, {@linkplain GraphAnalyticalView#pinned() pinned} for the whole kernel (issue #10350). */
+  public static int shortestPath(final GraphAnalyticalView view, final int source, final int target,
+      final Vertex.DIRECTION direction, final String... edgeTypes) {
+    return shortestPath(view.pinned(), source, target, direction, edgeTypes);
+  }
+
   /**
    * Returns the full distance array from a source node to all reachable nodes.
    * Unreachable nodes have distance -1.
@@ -707,15 +833,100 @@ public final class GraphAlgorithms {
    * hysteresis thresholds (separate enter/exit), and parallel pull mode.
    * Push mode uses VarHandle CAS on the visited bitmap for lock-free thread safety.
    */
+  public static int[] shortestPathAll(final GraphAnalyticalView.Pinned view, final int source,
+      final Vertex.DIRECTION direction, final String... edgeTypes) {
+    return shortestPathAll(view, source, Integer.MAX_VALUE, direction, edgeTypes);
+  }
+
+  /**
+   * {@link #shortestPathAll(GraphAnalyticalView.Pinned, int, Vertex.DIRECTION, String...)} that stops expanding at
+   * {@code maxDepth}: a node further than that from the source is reported unreachable (-1), and the search never reads
+   * its edges (issue #10539). The answer is dense, one entry per node of the view: a caller that only needs the nodes
+   * reached should call {@link #breadthFirst} instead, which allocates by what it reaches.
+   *
+   * @see #breadthFirst
+   */
+  public static int[] shortestPathAll(final GraphAnalyticalView.Pinned view, final int source, final int maxDepth,
+      final Vertex.DIRECTION direction, final String... edgeTypes) {
+    final int[] dist = new int[view.getNodeMapping().size()];
+    Arrays.fill(dist, -1);
+    final BFSLevels bfs = breadthFirst(view, source, maxDepth, direction, edgeTypes);
+    final int[] order = bfs.order();
+    final int[] levelStarts = bfs.levelStarts();
+    for (int d = 0; d < bfs.levels(); d++)
+      for (int i = levelStarts[d], end = levelStarts[d + 1]; i < end; i++)
+        dist[order[i]] = d;
+    return dist;
+  }
+
+  /** On the snapshot {@code view} serves now, {@linkplain GraphAnalyticalView#pinned() pinned} for the whole kernel (issue #10350). */
   public static int[] shortestPathAll(final GraphAnalyticalView view, final int source,
+      final Vertex.DIRECTION direction, final String... edgeTypes) {
+    return shortestPathAll(view.pinned(), source, direction, edgeTypes);
+  }
+
+  /** On the snapshot {@code view} serves now, {@linkplain GraphAnalyticalView#pinned() pinned} for the whole kernel (issue #10350). */
+  public static int[] shortestPathAll(final GraphAnalyticalView view, final int source, final int maxDepth,
+      final Vertex.DIRECTION direction, final String... edgeTypes) {
+    return shortestPathAll(view.pinned(), source, maxDepth, direction, edgeTypes);
+  }
+
+  /**
+   * The nodes a breadth-first search reached from its source, in the order it reached them and grouped by depth: the source
+   * is {@code order[0]}, and the nodes at depth {@code d} are {@code order[levelStarts[d] .. levelStarts[d + 1])}. Sized by
+   * what the search reached, not by the graph (issue #10539).
+   *
+   * @param order       the reached node ids in BFS order; only the first {@code size} entries are meaningful
+   * @param size        how many nodes were reached, the source included
+   * @param levelStarts where each depth begins in {@code order}, with {@code levelStarts[levels] == size}
+   * @param levels      how many depths were reached, depth 0 (the source) included; 0 when the source is not a node
+   */
+  public record BFSLevels(int[] order, int size, int[] levelStarts, int levels) {
+    /** The depth of the node at {@code index} in {@link #order()}. */
+    public int depthAt(final int index) {
+      return depthAt(levelStarts, levels, index);
+    }
+
+    /** The depth of the node at {@code index} of a BFS order whose depths begin at {@code levelStarts}, by binary search. */
+    public static int depthAt(final int[] levelStarts, final int levels, final int index) {
+      int lo = 0;
+      int hi = levels - 1;
+      while (lo < hi) {
+        final int mid = (lo + hi + 1) >>> 1;
+        if (levelStarts[mid] <= index)
+          lo = mid;
+        else
+          hi = mid - 1;
+      }
+      return lo;
+    }
+  }
+
+  /** On the snapshot {@code view} serves now, {@linkplain GraphAnalyticalView#pinned() pinned} for the whole kernel (issue #10350). */
+  public static BFSLevels breadthFirst(final GraphAnalyticalView view, final int source, final int maxDepth,
+      final Vertex.DIRECTION direction, final String... edgeTypes) {
+    return breadthFirst(view.pinned(), source, maxDepth, direction, edgeTypes);
+  }
+
+  /**
+   * Breadth-first search from {@code source} that expands no node at depth {@code maxDepth} or deeper, returning the nodes it
+   * reached in BFS order (issue #10539). {@link Integer#MAX_VALUE} means unbounded.
+   * <p>
+   * Uses Beamer's direction-optimizing push/pull BFS with edge-count heuristic, hysteresis thresholds (separate enter/exit),
+   * and parallel pull mode. Push mode uses VarHandle CAS on the visited bitmap for lock-free thread safety.
+   * <p>
+   * What a call allocates beside its result is two bitmaps of the node count (the visited set and, only once the search
+   * switches to pull mode, the frontier): a node's degree is read off the CSR offsets of the nodes the search reaches rather
+   * than precomputed for every node of the graph, and the frontier of a level is the slice of the result the previous level
+   * appended, so the result itself grows with what was reached. A search bounded to a few hops of a large graph therefore
+   * costs the edges of the hops it walks, not a pass over the whole graph.
+   */
+  public static BFSLevels breadthFirst(final GraphAnalyticalView.Pinned view, final int source, final int maxDepth,
       final Vertex.DIRECTION direction, final String... edgeTypes) {
     final int n = view.getNodeMapping().size();
 
-    if (source < 0 || source >= n) {
-      final int[] result = new int[n];
-      Arrays.fill(result, -1);
-      return result;
-    }
+    if (source < 0 || source >= n)
+      return new BFSLevels(new int[0], 0, new int[] { 0 }, 0);
 
     final String[] types = resolveEdgeTypes(view, edgeTypes);
 
@@ -739,44 +950,42 @@ public final class GraphAlgorithms {
       allBwdNeighbors[t] = csr.getBackwardNeighbors();
     }
 
-    // Precompute push-direction degree per node for edge-count heuristic
-    final int[] degree = new int[n];
+    // The push-direction offsets of every type, which the edge-count heuristic reads a node's degree from when the search
+    // reaches it. The total is the last offset of each, so neither needs a pass over the nodes (issue #10539).
+    final int[][] degreeOffsets = new int[typeCount * 2][];
+    int degreeArrayCount = 0;
     long totalEdges = 0;
     for (int t = 0; t < typeCount; t++) {
       if (useFwd && allFwdOffsets[t] != null) {
-        final int[] off = allFwdOffsets[t];
-        for (int i = 0; i < n; i++)
-          degree[i] += off[i + 1] - off[i];
+        degreeOffsets[degreeArrayCount++] = allFwdOffsets[t];
+        totalEdges += allFwdOffsets[t][n] - allFwdOffsets[t][0];
       }
       if (useBwd && allBwdOffsets[t] != null) {
-        final int[] off = allBwdOffsets[t];
-        for (int i = 0; i < n; i++)
-          degree[i] += off[i + 1] - off[i];
+        degreeOffsets[degreeArrayCount++] = allBwdOffsets[t];
+        totalEdges += allBwdOffsets[t][n] - allBwdOffsets[t][0];
       }
     }
-    for (int i = 0; i < n; i++)
-      totalEdges += degree[i];
-
-    // dist[] for output, bitmap for fast visited check in hot loop
-    final int[] dist = new int[n];
-    Arrays.fill(dist, -1);
-    dist[source] = 0;
+    final int degreeArrays = degreeArrayCount;
 
     // Bitmap visited set: n/64 longs (~80KB for 633K nodes) fits in L2 cache
     final long[] visited = new long[(n + 63) >>> 6];
     visited[source >>> 6] |= 1L << (source & 63);
 
-    // Pre-allocate frontiers at full capacity, swap references between levels
-    int[] frontier = new int[n];
-    int[] nextFrontier = new int[n];
-    frontier[0] = source;
-    int frontierSize = 1;
-    int depth = 0;
+    // Frontier bitmap for pull mode: tracks which nodes are in the CURRENT frontier (separate from the visited bitmap,
+    // which tracks all ever-seen nodes). Only a pull level reads it, so it is allocated the first time the search pulls.
+    long[] frontierBitmap = null;
 
-    // Frontier bitmap for pull mode: tracks which nodes are in the CURRENT frontier
-    // (separate from visited bitmap which tracks all ever-seen nodes)
-    final long[] frontierBitmap = new long[(n + 63) >>> 6];
-    frontierBitmap[source >>> 6] |= 1L << (source & 63);
+    // The result doubles as the frontier: the nodes of the level being expanded are order[frontierStart .. frontierEnd),
+    // and the level they discover is appended behind them. n >= 1 here (source is a valid node), so the array holds it
+    int[] order = new int[Math.min(n, BFS_INITIAL_CAPACITY)];
+    order[0] = source;
+    int size = 1;
+    int[] levelStarts = new int[16];
+    levelStarts[1] = 1;
+    int levels = 1;
+    int frontierStart = 0;
+    int frontierEnd = 1;
+    int depth = 0;
 
     // Pre-hoist pull-mode CSR arrays: pull checks reverse direction neighbors
     // OUT direction pull: check backward neighbors (who points to me?)
@@ -805,12 +1014,13 @@ public final class GraphAlgorithms {
     final int pullEnterThreshold = n / PULL_ENTER_DIVISOR;
     final int pullExitThreshold = n / PULL_EXIT_DIVISOR;
     boolean inPullMode = false;
-    long visitedEdges = degree[source];
-    long edgesInFrontier = degree[source];
+    long visitedEdges = degreeOf(degreeOffsets, degreeArrays, source);
+    long edgesInFrontier = visitedEdges;
     int prevFrontierSize = 1;
 
-    while (frontierSize > 0) {
+    while (frontierEnd > frontierStart && depth < maxDepth) {
       depth++;
+      final int frontierSize = frontierEnd - frontierStart;
 
       // Direction-optimizing switch using edge-count heuristic with hysteresis
       final long edgesUnexplored = totalEdges - visitedEdges;
@@ -829,15 +1039,23 @@ public final class GraphAlgorithms {
       long nextEdgesInFrontier = 0;
 
       if (inPullMode) {
+        if (frontierBitmap == null)
+          frontierBitmap = new long[(n + 63) >>> 6];
+        else
+          Arrays.fill(frontierBitmap, 0L);
+        for (int i = frontierStart; i < frontierEnd; i++) {
+          final int v = order[i];
+          frontierBitmap[v >>> 6] |= 1L << (v & 63);
+        }
+        final long[] inFrontier = frontierBitmap;
+
         // PULL mode: scan ALL unvisited nodes, check if any reverse-neighbor is in frontier.
         // Parallelized: each thread handles a disjoint node range — no synchronization needed.
         // Breaks early after finding one parent per node.
-        final int currentDepth = depth;
         final int numThreads = Math.min(PARALLELISM, Math.max(1, (n + PARALLEL_THRESHOLD - 1) / PARALLEL_THRESHOLD));
 
         if (numThreads <= 1) {
           // Sequential pull (small graph)
-          int nextSize = 0;
           for (int v = 0; v < n; v++) {
             final int vWord = v >>> 6;
             final long vBit = 1L << (v & 63);
@@ -850,7 +1068,7 @@ public final class GraphAlgorithms {
                 final int[] offsets = pullOffsets1[t];
                 final int[] neighbors = pullNeighbors1[t];
                 for (int j = offsets[v], end = offsets[v + 1]; j < end; j++) {
-                  if ((frontierBitmap[neighbors[j] >>> 6] & (1L << (neighbors[j] & 63))) != 0) {
+                  if ((inFrontier[neighbors[j] >>> 6] & (1L << (neighbors[j] & 63))) != 0) {
                     found = true;
                     break;
                   }
@@ -860,7 +1078,7 @@ public final class GraphAlgorithms {
                 final int[] offsets = pullOffsets2[t];
                 final int[] neighbors = pullNeighbors2[t];
                 for (int j = offsets[v], end = offsets[v + 1]; j < end; j++) {
-                  if ((frontierBitmap[neighbors[j] >>> 6] & (1L << (neighbors[j] & 63))) != 0) {
+                  if ((inFrontier[neighbors[j] >>> 6] & (1L << (neighbors[j] & 63))) != 0) {
                     found = true;
                     break;
                   }
@@ -869,21 +1087,12 @@ public final class GraphAlgorithms {
             }
             if (found) {
               visited[vWord] |= vBit;
-              dist[v] = currentDepth;
-              nextFrontier[nextSize++] = v;
-              nextEdgesInFrontier += degree[v];
+              if (size == order.length)
+                order = grownOrder(order, size + 1, n);
+              order[size++] = v;
+              nextEdgesInFrontier += degreeOf(degreeOffsets, degreeArrays, v);
             }
           }
-
-          Arrays.fill(frontierBitmap, 0L);
-          for (int i = 0; i < nextSize; i++) {
-            final int v = nextFrontier[i];
-            frontierBitmap[v >>> 6] |= 1L << (v & 63);
-          }
-          final int[] tmp = frontier;
-          frontier = nextFrontier;
-          nextFrontier = tmp;
-          frontierSize = nextSize;
 
         } else {
           // Parallel pull: each thread scans a disjoint range of unvisited nodes
@@ -917,7 +1126,7 @@ public final class GraphAlgorithms {
                     final int[] offsets = pullOffsets1[t];
                     final int[] neighbors = pullNeighbors1[t];
                     for (int j = offsets[v], end = offsets[v + 1]; j < end; j++) {
-                      if ((frontierBitmap[neighbors[j] >>> 6] & (1L << (neighbors[j] & 63))) != 0) {
+                      if ((inFrontier[neighbors[j] >>> 6] & (1L << (neighbors[j] & 63))) != 0) {
                         found = true;
                         break;
                       }
@@ -927,7 +1136,7 @@ public final class GraphAlgorithms {
                     final int[] offsets = pullOffsets2[t];
                     final int[] neighbors = pullNeighbors2[t];
                     for (int j = offsets[v], end = offsets[v + 1]; j < end; j++) {
-                      if ((frontierBitmap[neighbors[j] >>> 6] & (1L << (neighbors[j] & 63))) != 0) {
+                      if ((inFrontier[neighbors[j] >>> 6] & (1L << (neighbors[j] & 63))) != 0) {
                         found = true;
                         break;
                       }
@@ -935,11 +1144,10 @@ public final class GraphAlgorithms {
                   }
                 }
                 if (found) {
-                  dist[v] = currentDepth;
                   if (localSize >= localNext.length)
                     localNext = Arrays.copyOf(localNext, Math.min(n, localNext.length * 2));
                   localNext[localSize++] = v;
-                  localEdgeSum += degree[v];
+                  localEdgeSum += degreeOf(degreeOffsets, degreeArrays, v);
                 }
               }
               localNexts[tIdx] = localNext;
@@ -956,7 +1164,8 @@ public final class GraphAlgorithms {
             callerTask.run();
           awaitFutures(futures, launched);
 
-          // Merge thread-local results
+          // Merge thread-local results behind the frontier, then mark them visited (sequential, no atomics)
+          final int levelStart = size;
           int totalNext = 0;
           for (int t = 0; t < numThreads; t++) {
             if (localNexts[t] == null)
@@ -964,37 +1173,25 @@ public final class GraphAlgorithms {
             totalNext += localSizes[t];
             nextEdgesInFrontier += localEdges[t];
           }
-          int pos = 0;
+          if (size + totalNext > order.length)
+            order = grownOrder(order, size + totalNext, n);
           for (int t = 0; t < numThreads; t++)
             if (localNexts[t] != null && localSizes[t] > 0) {
-              System.arraycopy(localNexts[t], 0, nextFrontier, pos, localSizes[t]);
-              pos += localSizes[t];
+              System.arraycopy(localNexts[t], 0, order, size, localSizes[t]);
+              size += localSizes[t];
             }
-
-          // Update visited and frontier bitmaps after merge (sequential, no atomics)
-          for (int i = 0; i < totalNext; i++) {
-            final int v = nextFrontier[i];
+          for (int i = levelStart; i < size; i++) {
+            final int v = order[i];
             visited[v >>> 6] |= 1L << (v & 63);
           }
-          Arrays.fill(frontierBitmap, 0L);
-          for (int i = 0; i < totalNext; i++) {
-            final int v = nextFrontier[i];
-            frontierBitmap[v >>> 6] |= 1L << (v & 63);
-          }
-
-          final int[] tmp = frontier;
-          frontier = nextFrontier;
-          nextFrontier = tmp;
-          frontierSize = totalNext;
         }
 
       } else if (frontierSize > PARALLEL_BFS_THRESHOLD) {
         // PUSH mode (parallel): expand frontier using VarHandle CAS on visited bitmap
-        final int fSize = frontierSize;
-        final int[] currentFrontier = frontier;
-        final int currentDepth = depth;
-        final int numThreads = Math.min(PARALLELISM, (fSize + PARALLEL_BFS_THRESHOLD - 1) / PARALLEL_BFS_THRESHOLD);
-        final int chunkSize = (fSize + numThreads - 1) / numThreads;
+        final int[] currentFrontier = order;
+        final int fStart = frontierStart;
+        final int numThreads = Math.min(PARALLELISM, (frontierSize + PARALLEL_BFS_THRESHOLD - 1) / PARALLEL_BFS_THRESHOLD);
+        final int chunkSize = (frontierSize + numThreads - 1) / numThreads;
         final int[][] localNexts = new int[numThreads][];
         final int[] localSizes = new int[numThreads];
         final long[] localEdges = new long[numThreads];
@@ -1005,9 +1202,9 @@ public final class GraphAlgorithms {
         Runnable callerTask = null;
         for (int t = 0; t < numThreads; t++) {
           final int tIdx = t;
-          final int tStart = t * chunkSize;
-          final int tEnd = Math.min(tStart + chunkSize, fSize);
-          if (tStart >= fSize)
+          final int tStart = fStart + t * chunkSize;
+          final int tEnd = Math.min(tStart + chunkSize, fStart + frontierSize);
+          if (tStart >= fStart + frontierSize)
             break;
           final Runnable task = () -> {
             int[] localNext = new int[Math.min(n, (tEnd - tStart) * 8)];
@@ -1030,11 +1227,10 @@ public final class GraphAlgorithms {
                         break;
                     } while (!LONG_ARRAY_VH.compareAndSet(visited, word, oldVal, oldVal | bit));
                     if ((oldVal & bit) == 0) {
-                      dist[v] = currentDepth;
                       if (localSize >= localNext.length)
                         localNext = Arrays.copyOf(localNext, Math.min(n, localNext.length * 2));
                       localNext[localSize++] = v;
-                      localEdgeSum += degree[v];
+                      localEdgeSum += degreeOf(degreeOffsets, degreeArrays, v);
                     }
                   }
                 }
@@ -1052,11 +1248,10 @@ public final class GraphAlgorithms {
                         break;
                     } while (!LONG_ARRAY_VH.compareAndSet(visited, word, oldVal, oldVal | bit));
                     if ((oldVal & bit) == 0) {
-                      dist[v] = currentDepth;
                       if (localSize >= localNext.length)
                         localNext = Arrays.copyOf(localNext, Math.min(n, localNext.length * 2));
                       localNext[localSize++] = v;
-                      localEdgeSum += degree[v];
+                      localEdgeSum += degreeOf(degreeOffsets, degreeArrays, v);
                     }
                   }
                 }
@@ -1076,37 +1271,25 @@ public final class GraphAlgorithms {
           callerTask.run();
         awaitFutures(futures, launched);
 
-        // Merge thread-local frontiers
+        // Merge thread-local frontiers behind the current one
         int totalNext = 0;
         for (int t = 0; t < numThreads; t++)
           if (localNexts[t] != null) {
             totalNext += localSizes[t];
             nextEdgesInFrontier += localEdges[t];
           }
-        int pos = 0;
+        if (size + totalNext > order.length)
+          order = grownOrder(order, size + totalNext, n);
         for (int t = 0; t < numThreads; t++)
           if (localNexts[t] != null && localSizes[t] > 0) {
-            System.arraycopy(localNexts[t], 0, nextFrontier, pos, localSizes[t]);
-            pos += localSizes[t];
+            System.arraycopy(localNexts[t], 0, order, size, localSizes[t]);
+            size += localSizes[t];
           }
-
-        // Update frontier bitmap for potential pull mode next iteration
-        Arrays.fill(frontierBitmap, 0L);
-        for (int i = 0; i < totalNext; i++) {
-          final int v = nextFrontier[i];
-          frontierBitmap[v >>> 6] |= 1L << (v & 63);
-        }
-
-        final int[] tmp = frontier;
-        frontier = nextFrontier;
-        nextFrontier = tmp;
-        frontierSize = totalNext;
 
       } else {
         // PUSH mode (sequential): expand frontier outward — uses plain long[] bitmap
-        int nextSize = 0;
-        for (int f = 0; f < frontierSize; f++) {
-          final int u = frontier[f];
+        for (int f = frontierStart; f < frontierEnd; f++) {
+          final int u = order[f];
           for (int t = 0; t < typeCount; t++) {
             if (useFwd && allFwdOffsets[t] != null) {
               final int[] offsets = allFwdOffsets[t];
@@ -1117,9 +1300,10 @@ public final class GraphAlgorithms {
                 final long bit = 1L << (v & 63);
                 if ((visited[word] & bit) == 0) {
                   visited[word] |= bit;
-                  dist[v] = depth;
-                  nextFrontier[nextSize++] = v;
-                  nextEdgesInFrontier += degree[v];
+                  if (size == order.length)
+                    order = grownOrder(order, size + 1, n);
+                  order[size++] = v;
+                  nextEdgesInFrontier += degreeOf(degreeOffsets, degreeArrays, v);
                 }
               }
             }
@@ -1132,26 +1316,24 @@ public final class GraphAlgorithms {
                 final long bit = 1L << (v & 63);
                 if ((visited[word] & bit) == 0) {
                   visited[word] |= bit;
-                  dist[v] = depth;
-                  nextFrontier[nextSize++] = v;
-                  nextEdgesInFrontier += degree[v];
+                  if (size == order.length)
+                    order = grownOrder(order, size + 1, n);
+                  order[size++] = v;
+                  nextEdgesInFrontier += degreeOf(degreeOffsets, degreeArrays, v);
                 }
               }
             }
           }
         }
+      }
 
-        // Update frontier bitmap for potential pull mode next iteration
-        Arrays.fill(frontierBitmap, 0L);
-        for (int i = 0; i < nextSize; i++) {
-          final int v = nextFrontier[i];
-          frontierBitmap[v >>> 6] |= 1L << (v & 63);
-        }
-
-        final int[] tmp = frontier;
-        frontier = nextFrontier;
-        nextFrontier = tmp;
-        frontierSize = nextSize;
+      // The level just discovered is the next frontier
+      frontierStart = frontierEnd;
+      frontierEnd = size;
+      if (frontierEnd > frontierStart) {
+        if (++levels >= levelStarts.length)
+          levelStarts = Arrays.copyOf(levelStarts, levelStarts.length * 2);
+        levelStarts[levels] = frontierEnd;
       }
 
       // Update edge-count tracking for next iteration
@@ -1159,7 +1341,20 @@ public final class GraphAlgorithms {
       edgesInFrontier = nextEdgesInFrontier;
     }
 
-    return dist;
+    return new BFSLevels(order, size, levelStarts, levels);
+  }
+
+  /** The push-direction degree of {@code node}: the sum of its offset spans over the first {@code count} arrays. */
+  private static int degreeOf(final int[][] offsets, final int count, final int node) {
+    int degree = 0;
+    for (int i = 0; i < count; i++)
+      degree += offsets[i][node + 1] - offsets[i][node];
+    return degree;
+  }
+
+  /** {@code order} grown to hold at least {@code required} entries, doubling, never past the node count {@code n}. */
+  private static int[] grownOrder(final int[] order, final int required, final int n) {
+    return Arrays.copyOf(order, (int) Math.min(n, Math.max(required, (long) order.length * 2)));
   }
 
   // --- Dijkstra Single-Source Shortest Path (weighted) ---
@@ -1191,14 +1386,14 @@ public final class GraphAlgorithms {
    * @return double[] of distances indexed by dense node ID (POSITIVE_INFINITY = unreachable), or {@code null}
    * if a node reached along the way cannot be answered exactly
    */
-  public static double[] dijkstraSingleSource(final GraphAnalyticalView view, final int source,
+  public static double[] dijkstraSingleSource(final GraphAnalyticalView.Pinned view, final int source,
       final String weightProperty, final Vertex.DIRECTION direction, final String... edgeTypes) {
     // One snapshot for the whole kernel, not one accessor call per part of it. Checking for an overlay and
     // then fetching the offsets, the neighbours and the weight columns through four more reads of the field
     // would let a commit land between any two of them, and the arrays either side of it are halves of two
     // different graphs - out of which this would compute a plausible wrong distance rather than fail, which is
     // the failure class issue #6315 exists to close, not to move.
-    final GraphAnalyticalView.Snapshot snap = view.captureSnapshot();
+    final GraphAnalyticalView.Snapshot snap = view.snapshot();
 
     // dist is indexed by dense node id, and while an overlay is active that space runs past nodeMapping.size():
     // the overlay allocates every added node's id above the base mapping and never reclaims a deleted one's
@@ -1280,7 +1475,7 @@ public final class GraphAlgorithms {
           for (int j = start; j < end; j++) {
             final double w = getWeight(j, weightDoubleArrays[t], weightIntArrays[t],
                 weightLongArrays[t], weightNullBitsets[t]);
-            if (w < 0)
+            if (!EdgeWeight.isWalkable(w))
               continue;
             final double newDist = d + w;
             final int v = fwdNeighbors[j];
@@ -1300,7 +1495,7 @@ public final class GraphAlgorithms {
             final int fwdIdx = bwdToFwds[t] != null ? bwdToFwds[t][j] : j;
             final double w = getWeight(fwdIdx, weightDoubleArrays[t], weightIntArrays[t],
                 weightLongArrays[t], weightNullBitsets[t]);
-            if (w < 0)
+            if (!EdgeWeight.isWalkable(w))
               continue;
             final double newDist = d + w;
             final int v = bwdNeighbors[j];
@@ -1316,19 +1511,24 @@ public final class GraphAlgorithms {
     return dist;
   }
 
+  /** On the snapshot {@code view} serves now, {@linkplain GraphAnalyticalView#pinned() pinned} for the whole kernel (issue #10350). */
+  public static double[] dijkstraSingleSource(final GraphAnalyticalView view, final int source,
+      final String weightProperty, final Vertex.DIRECTION direction, final String... edgeTypes) {
+    return dijkstraSingleSource(view.pinned(), source, weightProperty, direction, edgeTypes);
+  }
+
   /**
    * Same Dijkstra as {@link #dijkstraSingleSource}, run while a delta overlay is active: each popped node's
    * neighbours and weights come from {@link com.arcadedb.graph.GraphTraversalProvider#edgeWeightsOf}, which
    * resolves the overlay against the columns, instead of the raw CSR arrays the overlay-free path indexes
    * directly. {@code dist} arrives with {@code dist[source] = 0} already set by the caller.
    * <p>
-   * {@code dist} is sized once, against the id-space upper bound the caller's snapshot reported at the start of
-   * the search - but this method reads the live {@code view} once per popped node, not that pinned snapshot, so
-   * a commit that widens the overlay further while a long search is still in flight could hand back a neighbour
-   * id past the end of {@code dist}. Refusing that node the same way an unresolvable one is refused, rather than
-   * indexing past the array, is what keeps that race a refusal instead of an {@code ArrayIndexOutOfBoundsException}.
+   * {@code dist} is sized once, against the id-space upper bound of the pinned snapshot, and every popped node is read
+   * from that same snapshot, so a commit that widens the overlay while a long search is in flight cannot hand back a
+   * neighbour id past the end of {@code dist} (issue #10350). A neighbour past it is still refused the way an unresolvable
+   * one is, rather than indexed past the array.
    */
-  private static double[] dijkstraSingleSourceViaProvider(final GraphAnalyticalView view, final int source,
+  private static double[] dijkstraSingleSourceViaProvider(final GraphAnalyticalView.Pinned view, final int source,
       final double[] dist, final String weightProperty, final Vertex.DIRECTION direction, final String... edgeTypes) {
     final PriorityQueue<double[]> heap = new PriorityQueue<>((a, b) -> Double.compare(a[0], b[0]));
     heap.offer(new double[]{ 0.0, source });
@@ -1340,7 +1540,7 @@ public final class GraphAlgorithms {
       if (d > dist[u])
         continue;
 
-      final NodeEdgeWeights edges = view.edgeWeightsOf(u, direction, weightProperty, 1.0, edgeTypes);
+      final NodeEdgeWeights edges = view.edgeWeightsOf(u, direction, weightProperty, EdgeWeight.MISSING, edgeTypes);
       if (edges == null)
         return null; // one node the overlay cannot resolve exactly makes the whole answer refuse, not guess
 
@@ -1349,9 +1549,9 @@ public final class GraphAlgorithms {
       for (int j = 0; j < neighbors.length; j++) {
         final int v = neighbors[j];
         if (v >= dist.length)
-          return null; // a concurrent commit widened the id space past this search's pinned bound; refuse rather than overrun it
+          return null; // past the bound of the pinned snapshot: refused rather than overrun
         final double w = weights[j];
-        if (w < 0)
+        if (!EdgeWeight.isWalkable(w))
           continue;
         final double newDist = d + w;
         if (newDist < dist[v]) {
@@ -1364,18 +1564,21 @@ public final class GraphAlgorithms {
     return dist;
   }
 
-  /** Extracts edge weight from the appropriate typed array. Returns 1.0 if no weight column. */
+  /**
+   * Extracts edge weight from the appropriate typed array: {@link EdgeWeight#MISSING} for an edge without a value or a
+   * view without a numeric weight column, the same rule every weighted path finder reads the records by (issue #9443).
+   */
   private static double getWeight(final int fwdIdx, final double[] doubleData, final int[] intData,
       final long[] longData, final long[] nullBitset) {
     if (nullBitset != null && (nullBitset[fwdIdx >>> 6] & (1L << (fwdIdx & 63))) != 0)
-      return 1.0;
+      return EdgeWeight.MISSING;
     if (doubleData != null)
       return doubleData[fwdIdx];
     if (intData != null)
       return intData[fwdIdx];
     if (longData != null)
       return longData[fwdIdx];
-    return 1.0;
+    return EdgeWeight.MISSING;
   }
 
   // --- Label Propagation (Synchronous, Parallel) ---
@@ -1411,14 +1614,80 @@ public final class GraphAlgorithms {
    */
   public static int[] labelPropagation(final GraphAnalyticalView view, final int maxIters,
       final WorkCheckpoint checkpoint, final String... edgeTypes) {
+    return labelPropagation(view, maxIters, null, checkpoint, edgeTypes);
+  }
+
+  /**
+   * {@link #labelPropagation(GraphAnalyticalView, int, WorkCheckpoint, String...)} with a caller-defined tie-break order.
+   * <p>
+   * When several labels are equally frequent among a node's neighbours the plain kernel adopts the one with the smallest
+   * dense index, which follows load order. Benchmarks that fix the tie-break on an external identifier (LDBC Graphalytics
+   * CDLP: the smallest vertex id wins) need the order of that identifier instead. {@code rank[i]} is the position of dense
+   * node {@code i} in that order, and must be a permutation of {@code 0..n-1}. The result is still expressed as the dense
+   * index of the node whose label was adopted, so it is directly comparable with the plain kernel's output.
+   *
+   * @param rank tie-break rank of every dense node (lower wins), or {@code null} for the dense index order
+   */
+  public static int[] labelPropagation(final GraphAnalyticalView view, final int maxIters, final int[] rank,
+      final WorkCheckpoint checkpoint, final String... edgeTypes) {
+    return labelPropagation(view, maxIters, rank, DIRECTION.BOTH, checkpoint, edgeTypes);
+  }
+
+  /**
+   * {@link #labelPropagation(GraphAnalyticalView, int, int[], WorkCheckpoint, String...)} over a directed adjacency: a
+   * node adopts the most frequent label among the neighbours its edges in {@code direction} reach - OUT its successors, IN
+   * its predecessors, BOTH all of them. The direction {@code algo.labelpropagation}'s OLTP path honours, so the two paths
+   * answer the same communities (issue #9767).
+   *
+   * @param direction the edges whose far end a node reads labels from
+   */
+  public static int[] labelPropagation(final GraphAnalyticalView.Pinned view, final int maxIters, final int[] rank,
+      final DIRECTION direction, final WorkCheckpoint checkpoint, final String... edgeTypes) {
     final int n = view.getNodeMapping().size();
     if (n == 0)
       return new int[0];
 
-    final int[] labels = new int[n];
-    final int[] newLabels = new int[n];
+    // Labels live in rank space so the sorted-mode search below keeps picking the smallest label on ties; the result is
+    // translated back to dense indexes at the end.
+    if (rank != null && rank.length != n)
+      throw new IllegalArgumentException("rank has " + rank.length + " entries, expected " + n);
+    final int[] nodeOfRank = rank != null ? invertRank(rank) : null;
+
+    final int[] initialLabels = new int[n];
     for (int i = 0; i < n; i++)
-      labels[i] = i;
+      initialLabels[i] = rank != null ? rank[i] : i;
+
+    final int[] labels = labelPropagation(view, maxIters, initialLabels, null, direction, checkpoint, edgeTypes);
+    if (nodeOfRank != null)
+      for (int i = 0; i < n; i++)
+        labels[i] = nodeOfRank[labels[i]];
+    return labels;
+  }
+
+  /**
+   * Label propagation from caller-defined starting labels: the kernel the other overloads run, and the one
+   * {@code algo.labelpropagation({seedProperty})} runs directly (issue #11145). Several nodes may start with the same label
+   * (the seeds of one class), and a node marked in {@code fixed} keeps its starting label for the whole run while still
+   * spreading it to its neighbours, which is what semi-supervised classification asks for. Ties between equally frequent
+   * labels go to the smallest label, so the order of the label values is the tie-break order.
+   *
+   * @param initialLabels the starting label of every dense node; not modified
+   * @param fixed         the nodes whose label never changes, or {@code null} for none
+   *
+   * @return the final label of every dense node, in the same space as {@code initialLabels}
+   */
+  public static int[] labelPropagation(final GraphAnalyticalView.Pinned view, final int maxIters, final int[] initialLabels,
+      final boolean[] fixed, final DIRECTION direction, final WorkCheckpoint checkpoint, final String... edgeTypes) {
+    final int n = view.getNodeMapping().size();
+    if (initialLabels.length != n)
+      throw new IllegalArgumentException("initialLabels has " + initialLabels.length + " entries, expected " + n);
+    if (fixed != null && fixed.length != n)
+      throw new IllegalArgumentException("fixed has " + fixed.length + " entries, expected " + n);
+    if (n == 0)
+      return new int[0];
+
+    final int[] labels = initialLabels.clone();
+    final int[] newLabels = new int[n];
 
     final String[] types = resolveEdgeTypes(view, edgeTypes);
 
@@ -1432,10 +1701,15 @@ public final class GraphAlgorithms {
       final CSRAdjacencyIndex csr = view.getCSRIndex(types[t]);
       if (csr == null)
         continue;
-      allFwdOffsets[t] = csr.getForwardOffsets();
-      allFwdNeighbors[t] = csr.getForwardNeighbors();
-      allBwdOffsets[t] = csr.getBackwardOffsets();
-      allBwdNeighbors[t] = csr.getBackwardNeighbors();
+      // A side the direction does not read stays null, which every loop below already skips
+      if (direction != DIRECTION.IN) {
+        allFwdOffsets[t] = csr.getForwardOffsets();
+        allFwdNeighbors[t] = csr.getForwardNeighbors();
+      }
+      if (direction != DIRECTION.OUT) {
+        allBwdOffsets[t] = csr.getBackwardOffsets();
+        allBwdNeighbors[t] = csr.getBackwardNeighbors();
+      }
     }
 
     // Pre-compute max degree using pre-hoisted arrays (avoid method calls in loop)
@@ -1474,6 +1748,9 @@ public final class GraphAlgorithms {
         boolean localChanged = false;
 
         for (int u = start; u < end; u++) {
+          // A seed keeps its label: newLabels already holds it from the copy above
+          if (fixed != null && fixed[u])
+            continue;
           // Collect neighbor labels into thread-local buffer
           int pos = 0;
           for (int t = 0; t < typeCount; t++) {
@@ -1531,6 +1808,30 @@ public final class GraphAlgorithms {
     return labels;
   }
 
+  /** On the snapshot {@code view} serves now, {@linkplain GraphAnalyticalView#pinned() pinned} for the whole kernel (issue #10350). */
+  public static int[] labelPropagation(final GraphAnalyticalView view, final int maxIters, final int[] rank,
+      final DIRECTION direction, final WorkCheckpoint checkpoint, final String... edgeTypes) {
+    return labelPropagation(view.pinned(), maxIters, rank, direction, checkpoint, edgeTypes);
+  }
+
+  /**
+   * Inverts a tie-break rank: {@code result[rank[i]] == i}.
+   *
+   * @throws IllegalArgumentException if {@code rank} is not a permutation of {@code 0..rank.length-1}
+   */
+  public static int[] invertRank(final int[] rank) {
+    final int n = rank.length;
+    final int[] nodeOfRank = new int[n];
+    Arrays.fill(nodeOfRank, -1);
+    for (int i = 0; i < n; i++) {
+      final int r = rank[i];
+      if (r < 0 || r >= n || nodeOfRank[r] != -1)
+        throw new IllegalArgumentException("rank is not a permutation of 0.." + (n - 1));
+      nodeOfRank[r] = i;
+    }
+    return nodeOfRank;
+  }
+
   /**
    * Label propagation with default max iterations of 100.
    */
@@ -1569,7 +1870,7 @@ public final class GraphAlgorithms {
    *
    * @param checkpoint called periodically; throws to abort. {@link WorkCheckpoint#NONE} to run unbounded
    */
-  public static double[] localClusteringCoefficient(final GraphAnalyticalView view, final WorkCheckpoint checkpoint,
+  public static double[] localClusteringCoefficient(final GraphAnalyticalView.Pinned view, final WorkCheckpoint checkpoint,
       final String... edgeTypes) {
     final int n = view.getNodeMapping().size();
     if (n == 0)
@@ -1580,15 +1881,22 @@ public final class GraphAlgorithms {
     return lccBuildAndIntersect(view, types, n, checkpoint);
   }
 
+  /** On the snapshot {@code view} serves now, {@linkplain GraphAnalyticalView#pinned() pinned} for the whole kernel (issue #10350). */
+  public static double[] localClusteringCoefficient(final GraphAnalyticalView view, final WorkCheckpoint checkpoint,
+      final String... edgeTypes) {
+    return localClusteringCoefficient(view.pinned(), checkpoint, edgeTypes);
+  }
+
   /**
    * Builds a flat merged undirected adjacency from CSR arrays, then counts triangles via
    * sorted-merge intersection. For single edge type, uses merge (O(d)) instead of sort (O(d log d))
    * since CSR forward and backward arrays are already individually sorted.
    * Multi-type sort phase and triangle counting are both parallelized.
    */
-  private static double[] lccBuildAndIntersect(final GraphAnalyticalView view, final String[] types, final int n,
+  private static double[] lccBuildAndIntersect(final GraphAnalyticalView.Pinned view, final String[] types, final int n,
       final WorkCheckpoint checkpoint) {
-    final boolean singleType = types.length == 1;
+    // A type with no edges has no CSR slice: with only that one type there is nothing to merge, and the general branch below skips it
+    final CSRAdjacencyIndex singleCsr = types.length == 1 ? view.getCSRIndex(types[0]) : null;
     // First pass: compute degree per node
     final int[] degree = new int[n];
     for (final String edgeType : types) {
@@ -1619,13 +1927,12 @@ public final class GraphAlgorithms {
       pos[i] = offsets[i];
     }
 
-    if (singleType) {
+    if (singleCsr != null) {
       // Single edge type: merge forward + backward (both already sorted) -> O(d) per node
-      final CSRAdjacencyIndex csr = view.getCSRIndex(types[0]);
-      final int[] fwdOffsets = csr.getForwardOffsets();
-      final int[] fwdNeighbors = csr.getForwardNeighbors();
-      final int[] bwdOffsets = csr.getBackwardOffsets();
-      final int[] bwdNeighbors = csr.getBackwardNeighbors();
+      final int[] fwdOffsets = singleCsr.getForwardOffsets();
+      final int[] fwdNeighbors = singleCsr.getForwardNeighbors();
+      final int[] bwdOffsets = singleCsr.getBackwardOffsets();
+      final int[] bwdNeighbors = singleCsr.getBackwardNeighbors();
       for (int u = 0; u < n; u++) {
         if ((u & PERIODIC_CHECKPOINT_MASK) == PERIODIC_CHECKPOINT_MASK)
           checkpoint.check();
@@ -1766,7 +2073,7 @@ public final class GraphAlgorithms {
 
   // --- Helpers ---
 
-  private static String[] resolveEdgeTypes(final GraphAnalyticalView view, final String... edgeTypes) {
+  private static String[] resolveEdgeTypes(final GraphAnalyticalView.Pinned view, final String... edgeTypes) {
     // A requested type brings its materialized sub-types along: the view keeps one slice per concrete type (#8426)
     if (edgeTypes != null && edgeTypes.length > 0)
       return view.resolveEdgeTypes(edgeTypes);

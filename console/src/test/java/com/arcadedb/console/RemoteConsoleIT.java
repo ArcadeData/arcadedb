@@ -19,6 +19,7 @@
 package com.arcadedb.console;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.TransactionException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
@@ -33,23 +34,24 @@ import java.io.IOException;
 import static org.assertj.core.api.Assertions.*;
 
 public class RemoteConsoleIT extends BaseGraphServerTest {
-  private static final String URL_SHORT         = "remote:localhost/console root " + DEFAULT_PASSWORD_FOR_TESTS;
-  private static final String URL_NOCREDENTIALS = "remote:localhost/console";
-  private static final String URL_WRONGPASSWD   = "remote:localhost/console root wrong";
-  private static final String URL_NEW_DB        = "remote:localhost/consoleNew root " + DEFAULT_PASSWORD_FOR_TESTS;
-
   private static Console console;
 
   /**
-   * The connect URL carrying the port the test server ACTUALLY bound, rather than the 2480 the configured range
-   * starts at: anything else already listening there answers instead, and the console reports an authentication
-   * failure rather than a port conflict.
-   * <p>
-   * The {@code URL_*} constants below deliberately keep the port-less form, because the default-port shorthand is
-   * what those tests are about.
+   * The address of a database on the port the test server ACTUALLY bound, rather than the 2480 the configured range
+   * starts at: anything else already listening there answers instead, and the test fails on whatever the stranger
+   * replies, or creates a database on it (issue #15803). The port-less shorthand is covered by {@link ConsoleTest},
+   * without a connection.
    */
+  private String address(final String databaseName) {
+    return "remote:localhost:" + getServerHttpPort() + "/" + databaseName;
+  }
+
   private String url() {
-    return "remote:localhost:" + getServerHttpPort() + "/console root " + DEFAULT_PASSWORD_FOR_TESTS;
+    return url(getDatabaseName());
+  }
+
+  private String url(final String databaseName) {
+    return address(databaseName) + " root " + DEFAULT_PASSWORD_FOR_TESTS;
   }
 
   public void setTestConfiguration() {
@@ -59,7 +61,12 @@ public class RemoteConsoleIT extends BaseGraphServerTest {
 
   @Test
   void createDatabase() throws Exception {
-    assertThat(console.parse("create database " + URL_NEW_DB)).isTrue();
+    assertThat(console.parse("create database " + url("consoleNew"))).isTrue();
+    assertThat(getServer(0).existsDatabase("consoleNew")).as("the database is created on the server of this test").isTrue();
+
+    assertThat(console.parse("close")).isTrue();
+    assertThat(console.parse("drop database " + url("consoleNew"))).isTrue();
+    assertThat(getServer(0).existsDatabase("consoleNew")).isFalse();
   }
 
   @Test
@@ -68,18 +75,13 @@ public class RemoteConsoleIT extends BaseGraphServerTest {
   }
 
   @Test
-  void connectShortURL() throws Exception {
-    assertThat(console.parse("connect " + URL_SHORT)).isTrue();
-  }
-
-  @Test
   void connectNoCredentials() throws Exception {
-    assertThatThrownBy(() -> assertThat(console.parse("connect " + URL_NOCREDENTIALS + ";create document type VVVV")).isTrue()).isInstanceOf(ConsoleException.class);
+    assertThatThrownBy(() -> assertThat(console.parse("connect " + address(getDatabaseName()) + ";create document type VVVV")).isTrue()).isInstanceOf(ConsoleException.class);
   }
 
   @Test
   void connectWrongPassword() throws Exception {
-    assertThatThrownBy(() -> assertThat(console.parse("connect " + URL_WRONGPASSWD + ";create document type VVVV")).isTrue()).isInstanceOf(SecurityException.class);
+    assertThatThrownBy(() -> assertThat(console.parse("connect " + address(getDatabaseName()) + " root wrong;create document type VVVV")).isTrue()).isInstanceOf(SecurityException.class);
   }
 
   @Test
@@ -148,11 +150,11 @@ public class RemoteConsoleIT extends BaseGraphServerTest {
     assertThat(console.parse("create document type Person")).isTrue();
     assertThat(console.parse("insert into Person set name = 'Jay', lastname='Miner'")).isTrue();
     Thread.sleep(5000);
-    // The idle sweep has removed the session by now. A commit carrying an unresolvable session id
-    // degrades to a session-less no-op rather than failing, so that an idempotent retry of a commit
-    // that already succeeded still reports success (#5026). What matters is that nothing was persisted,
-    // which the query below asserts.
-    assertThat(console.parse("commit")).isTrue();
+    // The idle sweep has rolled the session back and removed it by now. The commit must say so rather than report
+    // success: nothing it names is committed (issue #10164). Only a retry of a commit that did succeed answers 204
+    // again (#5026).
+    assertThatThrownBy(() -> console.parse("commit")).isInstanceOf(TransactionException.class)
+        .hasStackTraceContaining("not found or expired");
 
     final StringBuilder buffer = new StringBuilder();
     console.setOutput(buffer::append);

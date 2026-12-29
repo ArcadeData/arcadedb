@@ -21,7 +21,6 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
-import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.CreateVertexExecutionPlanner;
@@ -121,14 +120,24 @@ public class CreateVertexStatement extends Statement {
     }
   }
 
+  /** Its plan is the one of an INSERT, which runs on its first pull: nested, it runs once, or once per outer row when it names it. */
+  @Override
+  public boolean refersToParent() {
+    return namesParentVariable();
+  }
+
+  /**
+   * Creates the empty instance {@link #copy()} fills in. A subclass that inherits {@code copy()} overrides it to keep the
+   * runtime type of the copy. It replaces a reflective lookup of the no-arg constructor, which fails in the GraalVM native
+   * image, where no parser constructor is registered for reflection (#9495).
+   */
+  protected CreateVertexStatement newInstance() {
+    return new CreateVertexStatement();
+  }
+
   @Override
   public CreateVertexStatement copy() {
-    CreateVertexStatement result;
-    try {
-      result = getClass().getConstructor().newInstance();
-    } catch (final Exception e) {
-      throw new ArcadeDBException(e);
-    }
+    final CreateVertexStatement result = newInstance();
     result.targetType = targetType == null ? null : targetType.copy();
     result.targetBucketName = targetBucketName == null ? null : targetBucketName.copy();
     result.targetBucket = targetBucket == null ? null : targetBucket.copy();
@@ -188,8 +197,15 @@ public class CreateVertexStatement extends Statement {
   }
 
   @Override
-  public Set<OperationType> getOperationTypes() {
+  protected Set<OperationType> getOperationTypesItself() {
     return CollectionUtils.singletonSet(OperationType.CREATE);
   }
+
+  /** The vertices a CREATE VERTEX with no RETURN clause wrote only echo the write (issue #11017). */
+  @Override
+  public boolean returnsAcknowledgementOnly() {
+    return getReturnStatement() == null;
+  }
+
 }
 /* JavaCC - OriginalChecksum=0ac3d3f09a76b9924a17fd05bc293863 (do not edit this line) */

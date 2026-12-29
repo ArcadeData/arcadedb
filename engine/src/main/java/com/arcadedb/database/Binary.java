@@ -19,6 +19,7 @@
 package com.arcadedb.database;
 
 import com.arcadedb.exception.SerializationException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.UnsignedBytesComparator;
@@ -28,6 +29,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.Charset;
 import java.util.Arrays;
 import java.util.logging.Level;
 
@@ -46,6 +49,8 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
   public static final  int FLOAT_SERIALIZED_SIZE    = 4;
   public static final  int DOUBLE_SERIALIZED_SIZE   = 8;
   private final static int DEFAULT_ALLOCATION_CHUNK = 512;
+  // The largest array the JVM reliably allocates: a geometric growth is clamped to it, never below what is needed
+  private final static int MAX_ARRAY_SIZE           = Integer.MAX_VALUE - 8;
 
   protected       boolean       autoResizable       = true;
   protected       byte[]        content;
@@ -286,6 +291,77 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
     buffer.putFloat(value);
   }
 
+  /**
+   * Writes {@code values} at the current position as raw little-endian IEEE-754 floats, 4 bytes each, in one bulk copy. Little
+   * endian because it is the order of every CPU this runs on, so the copy needs no byte swap (issue #10856).
+   */
+  public void putFloatArray(final float[] values) {
+    final int bytes = arrayBytes(values.length, FLOAT_SERIALIZED_SIZE);
+    final int position = buffer.position();
+    checkForAllocation(position, bytes);
+    buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().put(values);
+    buffer.position(position + bytes);
+  }
+
+  /** Reads {@code count} floats written by {@link #putFloatArray(float[])}. */
+  public float[] getFloatArray(final int count) {
+    final int bytes = arrayBytes(count, FLOAT_SERIALIZED_SIZE);
+    checkForFetching(bytes);
+    if (readableBytes() < bytes)
+      throw new BufferUnderflowException();
+    final float[] values = new float[count];
+    buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(values);
+    buffer.position(buffer.position() + bytes);
+    return values;
+  }
+
+  /**
+   * Reads {@code count} floats written by {@link #putFloatArray(float[])} at {@code index} into {@code values}, without
+   * moving the position, so a reader sharing the buffer with other threads reads it in place (issue #11298).
+   */
+  public void getFloatArrayAt(final int index, final float[] values, final int count) {
+    final int bytes = arrayBytes(count, FLOAT_SERIALIZED_SIZE);
+    if (index < 0 || count > values.length || (long) index + bytes > Math.min(size, buffer.limit()))
+      throw new BufferUnderflowException();
+    buffer.slice(index, bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(values, 0, count);
+  }
+
+  /** The double twin of {@link #putFloatArray(float[])}: raw little-endian IEEE-754 doubles, 8 bytes each. */
+  public void putDoubleArray(final double[] values) {
+    final int bytes = arrayBytes(values.length, DOUBLE_SERIALIZED_SIZE);
+    final int position = buffer.position();
+    checkForAllocation(position, bytes);
+    buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN).asDoubleBuffer().put(values);
+    buffer.position(position + bytes);
+  }
+
+  /** Reads {@code count} doubles written by {@link #putDoubleArray(double[])}. */
+  public double[] getDoubleArray(final int count) {
+    final int bytes = arrayBytes(count, DOUBLE_SERIALIZED_SIZE);
+    checkForFetching(bytes);
+    if (readableBytes() < bytes)
+      throw new BufferUnderflowException();
+    final double[] values = new double[count];
+    buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN).asDoubleBuffer().get(values);
+    buffer.position(buffer.position() + bytes);
+    return values;
+  }
+
+  private static int arrayBytes(final int count, final int elementSize) {
+    final long bytes = (long) count * elementSize;
+    if (count < 0 || bytes > Integer.MAX_VALUE)
+      throw new IllegalArgumentException("Invalid array length " + count);
+    return (int) bytes;
+  }
+
+  /**
+   * The bytes a bulk read may consume: up to the logical content ({@code size}) as well as the buffer's limit, so a count
+   * read from corrupt content cannot pull in the bytes of a backing array that lie past the content.
+   */
+  private int readableBytes() {
+    return Math.min(size, buffer.limit()) - buffer.position();
+  }
+
   @Override
   public void putDouble(final int index, final double value) {
     checkForAllocation(index, DOUBLE_SERIALIZED_SIZE);
@@ -294,12 +370,38 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
 
   @Override
   public int putString(final int index, final String value) {
-    return putBytes(index, value.getBytes(DatabaseFactory.getDefaultCharset()));
+    return putBytes(index, encodeString(value));
   }
 
   @Override
   public int putString(final String value) {
-    return putBytes(value.getBytes(DatabaseFactory.getDefaultCharset()));
+    return putBytes(encodeString(value));
+  }
+
+  /**
+   * Encodes the string with the database charset (a constant, UTF-8, see {@link DatabaseFactory#getDefaultCharset()}), refusing a value the charset cannot represent (a lone UTF-16 surrogate, or a
+   * character outside the charset). {@link String#getBytes(java.nio.charset.Charset)} silently replaces those with '?', which
+   * would store a different string and make it collide with a real "?" (issue #9054). The check costs one scan of the encoded
+   * bytes for '?'; only when one is found the characters are counted too and, if the counts differ, the charset encoder decides exactly. The charset is UTF-8, where a 0x3F byte is always a '?'.
+   */
+  private static byte[] encodeString(final String value) {
+    final Charset charset = DatabaseFactory.getDefaultCharset();
+    final byte[] bytes = value.getBytes(charset);
+    int questionMarksInBytes = 0;
+    for (final byte b : bytes)
+      if (b == '?')
+        questionMarksInBytes++;
+    if (questionMarksInBytes > 0) {
+      int questionMarksInChars = 0;
+      for (int i = value.indexOf('?'); i >= 0; i = value.indexOf('?', i + 1))
+        questionMarksInChars++;
+      // more '?' bytes than '?' chars only suspects a replacement (a replacement is the only way a '?' byte can exceed the '?' chars), so the encoder confirms it
+      if (questionMarksInBytes > questionMarksInChars && !charset.newEncoder().canEncode(value))
+        throw new ValidationException(ValidationException.Kind.ENCODING, "The string cannot be stored with the " + charset
+            + " charset because it holds a lone UTF-16 surrogate or a character the charset cannot encode: it would be stored as '?' (string length "
+            + value.length() + ")");
+    }
+    return bytes;
   }
 
   @Override
@@ -446,6 +548,75 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
     // treating negative results from read unsigned methods as like unsigned values
     // Must re-flip the top bit if the original read value had it set.
     return temp ^ (raw & (1L << 63));
+  }
+
+  /**
+   * Reads a signed number at {@code index} without moving the position: only the bytes of the backing array are read, so
+   * many threads can call it on one instance at once (#10930). The number of bytes it occupies is
+   * {@link #getNumberSizeAt(int)}. Out-of-range bytes throw {@link IllegalArgumentException}, as {@link #position(int)}
+   * does for the relative read.
+   */
+  public long getNumberAt(final int index) {
+    final long raw = getUnsignedNumberAt(index);
+    final long temp = (((raw << 63) >> 63) ^ raw) >> 1;
+    return temp ^ (raw & (1L << 63));
+  }
+
+  /**
+   * Reads an unsigned number at {@code index} without moving the position (see {@link #getNumberAt(int)}).
+   */
+  public long getUnsignedNumberAt(final int index) {
+    try {
+      final long b0 = buffer.get(index);
+      // Fast path: single-byte varint (high bit clear). Dominates in practice.
+      if ((b0 & 0x80L) == 0L)
+        return b0;
+
+      long value = b0 & 0x7FL;
+      int i = 7;
+      int pos = index + 1;
+      long b;
+      while (((b = buffer.get(pos++)) & 0x80L) != 0) {
+        value |= (b & 0x7FL) << i;
+        i += 7;
+        if (i > 63)
+          throw new IllegalArgumentException(
+              "Variable length quantity is too long (must be <= 63) at position " + index + " in buffer of size " + size);
+      }
+      return value | (b << i);
+    } catch (final IndexOutOfBoundsException e) {
+      throw new IllegalArgumentException("Invalid position " + index + " (size=" + buffer.limit() + ")", e);
+    }
+  }
+
+  /**
+   * The number of bytes the variable-length number at {@code index} occupies, without decoding it and without moving the
+   * position (#10930). Bounded like {@link #skipNumber()}: a number longer than 10 bytes cannot be valid.
+   */
+  public int getNumberSizeAt(final int index) {
+    try {
+      int pos = index;
+      while ((buffer.get(pos++) & 0x80) != 0)
+        if (pos - index >= 10)
+          throw new IllegalArgumentException(
+              "Variable length quantity is too long (must be <= 10 bytes) at position " + index + " in buffer of size " + size);
+      return pos - index;
+    } catch (final IndexOutOfBoundsException e) {
+      throw new IllegalArgumentException("Invalid position " + index + " (size=" + buffer.limit() + ")", e);
+    }
+  }
+
+  /**
+   * Advances past one variable-length number without decoding it, for a reader that only needs to step over it. Bounded
+   * like {@link #getUnsignedNumber()}: a number longer than 10 bytes cannot be valid.
+   */
+  public void skipNumber() {
+    final int startPos = buffer.position();
+    int length = 1;
+    while ((getByte() & 0x80) != 0)
+      if (++length > 10)
+        throw new IllegalArgumentException(
+            "Variable length quantity is too long (must be <= 10 bytes) at position " + startPos + " in buffer of size " + size);
   }
 
   @Override
@@ -664,11 +835,9 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
    * @return the binary copy
    */
   public Binary slice() {
-    // Use duplicate() to create independent ByteBuffer with own position/limit
-    // This fixes issue #1509: prevents concurrent threads from interfering with each other
-    final ByteBuffer duplicate = buffer.duplicate();
-    duplicate.rewind();
-    return new Binary(duplicate.slice());
+    // The absolute slice allocates one buffer and never touches the position of the shared one, so concurrent readers do not
+    // interfere with each other (#1509, #14033)
+    return new Binary(buffer.slice(0, buffer.limit()));
   }
 
   /**
@@ -679,11 +848,9 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
    * @return the binary copy
    */
   public Binary slice(final int position) {
-    // Use duplicate() to create independent ByteBuffer with own position/limit
-    // This fixes issue #1509: prevents concurrent threads from interfering with each other
-    final ByteBuffer duplicate = buffer.duplicate();
-    duplicate.position(position);
-    return new Binary(duplicate.slice());
+    if (position < 0 || position > buffer.limit())
+      throw new IllegalArgumentException("Invalid slice: position=" + position + " limit=" + buffer.limit());
+    return new Binary(buffer.slice(position, buffer.limit() - position));
   }
 
   /**
@@ -695,14 +862,11 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
    * @return the binary copy
    */
   public Binary slice(final int position, final int length) {
-    // Use duplicate() to create independent ByteBuffer with own position/limit
-    // This fixes issue #1509: prevents concurrent threads from interfering with each other
-    final ByteBuffer duplicate = buffer.duplicate();
-    duplicate.position(position);
-    final ByteBuffer result = duplicate.slice();
-    result.position(length);
-    result.flip();
-    return new Binary(result);
+    // Written as a subtraction because position + length can overflow
+    if (position < 0 || length < 0 || length > buffer.limit() - position)
+      throw new IllegalArgumentException(
+          "Invalid slice: position=" + position + " length=" + length + " limit=" + buffer.limit());
+    return new Binary(buffer.slice(position, length));
   }
 
   @Override
@@ -798,10 +962,16 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
       if (!autoResizable)
         throw new IllegalArgumentException("Cannot resize the buffer (autoResizable=false)");
 
+      // At least half again the current capacity, rounded up to the allocation chunk. Rounding up to the chunk alone
+      // copied the whole buffer once per chunk written, so writing or assembling N bytes in small pieces cost O(N^2 / chunk):
+      // a multi-page record read or a large record written took about the square of its size (issue #11709)
+      final int needed = offset + bytesToWrite;
+      final int currentCapacity = content.length - buffer.arrayOffset();
+      final long wanted = Math.max(needed, (long) currentCapacity + (currentCapacity >> 1));
       final int newSize;
-      if (offset + bytesToWrite > allocationChunkSize) {
-        newSize = (((offset + bytesToWrite) / allocationChunkSize) + 1) * allocationChunkSize;
-      } else
+      if (wanted > allocationChunkSize)
+        newSize = (int) Math.max(needed, Math.min(MAX_ARRAY_SIZE, ((wanted / allocationChunkSize) + 1) * allocationChunkSize));
+      else
         newSize = allocationChunkSize;
 
       final byte[] newContent = new byte[newSize];

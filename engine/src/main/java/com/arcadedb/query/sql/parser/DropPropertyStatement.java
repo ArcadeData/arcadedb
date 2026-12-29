@@ -22,16 +22,15 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.CommandExecutionException;
-import com.arcadedb.index.Index;
-import com.arcadedb.index.TypeIndex;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.security.SecurityDatabaseUser;
 
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -55,15 +54,20 @@ public class DropPropertyStatement extends DDLStatement {
 
   @Override
   public ResultSet executeDDL(final CommandContext context) {
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final InternalResultSet rs = new InternalResultSet();
     final Database database = context.getDatabase();
     final DocumentType sourceClass = database.getSchema().getType(typeName.getStringValue());
     if (sourceClass == null)
-      throw new CommandExecutionException("Source class '" + typeName + "' not found");
+      throw new SchemaException("Source class '" + typeName + "' not found");
 
     // getPropertyIfExists(), NOT getProperty(): the latter throws SchemaException instead of returning null when the
     // property is missing, which made the IF EXISTS no-op branch below unreachable dead code (issue #7871).
-    if (sourceClass.getPropertyIfExists(propertyName.getStringValue()) == null) {
+    // a property the schema file declares but the last load could not create is dropped too: it is the one way to remove its
+    // definition from the file (issue #11301)
+    if (sourceClass.getPropertyIfExists(propertyName.getStringValue()) == null && !(sourceClass instanceof LocalDocumentType local
+        && local.isUnrestorableProperty(propertyName.getStringValue()))) {
       if (ifExists) {
         final ResultInternal result = new ResultInternal(database);
         result.setProperty("operation", "drop property");
@@ -73,39 +77,18 @@ public class DropPropertyStatement extends DDLStatement {
         rs.add(result);
         return rs;
       }
-      throw new CommandExecutionException("Property '" + propertyName + "' not found on class " + typeName);
+      throw new SchemaException("Property '" + propertyName + "' not found on class " + typeName);
     }
-    final List<TypeIndex> indexes = sourceClass.getIndexesByProperties(propertyName.getStringValue());
-    if (!indexes.isEmpty()) {
-      if (force) {
-        for (final Index index : indexes) {
-          database.getSchema().dropIndex(index.getName());
-          final ResultInternal result = new ResultInternal(database);
-          result.setProperty("operation", "cascade drop index");
-          result.setProperty("indexName", index.getName());
-          rs.add(result);
-        }
-      } else {
-        final StringBuilder indexNames = new StringBuilder();
-
-        boolean first = true;
-        for (final TypeIndex index : indexes) {
-          if (!first) {
-            indexNames.append(", ");
-          } else {
-            first = false;
-          }
-          indexNames.append(index.getName());
-        }
-
-        throw new CommandExecutionException(
-            "Property used in indexes (" + indexNames
-                + "). Please drop these indexes before removing property or use FORCE parameter.");
-      }
+    // The indexes on the property (the type's own and the ones a SUBTYPE declared on the inherited property), the refusals and the
+    // drops are ONE schema change of the type (issue #12034): a refusal of the property found after FORCE had dropped its indexes left
+    // the property in place and its UNIQUE index gone. Without FORCE an index on the property refuses with an ObjectInUseException
+    final LocalDocumentType type = database.getSchema().getEmbedded().getType(sourceClass.getName());
+    for (final String indexName : type.dropPropertyAndItsIndexes(propertyName.getStringValue(), force)) {
+      final ResultInternal result = new ResultInternal(database);
+      result.setProperty("operation", "cascade drop index");
+      result.setProperty("indexName", indexName);
+      rs.add(result);
     }
-
-    // REMOVE THE PROPERTY
-    sourceClass.dropProperty(propertyName.getStringValue());
 
     final ResultInternal result = new ResultInternal(context.getDatabase());
     result.setProperty("operation", "drop property");

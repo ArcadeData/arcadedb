@@ -24,10 +24,13 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.function.sql.FunctionOptions;
+import com.arcadedb.index.vector.GroupAdmissionState;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -62,7 +65,9 @@ import java.util.Set;
  * {@code groupSize}. The {@code filter} option is intentionally <b>not</b> forwarded -
  * {@code vector.neighbors}'s filter is an allow-list, while what recommendation actually wants
  * is the inverse (an exclusion of the example RIDs themselves). Examples are excluded by
- * post-filtering the result set; an explicit filter would compose unsafely with that.
+ * post-filtering the result set; an explicit filter would compose unsafely with that. The answer is the one
+ * {@code vector.neighbors} gives over every record except the examples: with {@code groupBy}, {@code k} groups of up to
+ * {@code groupSize} records, none of which is an example.
  * <p>
  * Vector source: each example RID's record must carry the same property the index was built on
  * (parsed from the {@code Type[property]} index spec). Records that were deleted between
@@ -73,9 +78,9 @@ import java.util.Set;
  * <b>Zero-vector edge case.</b> When the positive and negative centroids cancel out (e.g. the
  * surviving positives and negatives mean to the same point in the embedding space, or the
  * negatives are exactly the additive inverse of the positives), the resulting query vector is
- * zero or near-zero. KNN against a zero vector is well-defined for {@code COSINE} similarity
- * (every candidate has the same similarity, so the order is unstable) but practically useless;
- * the function does not currently detect this case. Callers worried about it should check the
+ * zero or near-zero. The cosine to a zero vector is undefined, so a {@code COSINE} index refuses it
+ * with an {@code IllegalArgumentException}; the function does not replace the query with another
+ * one, since no direction is left to recommend from. Callers worried about it should check the
  * dispersion of their positives/negatives upstream, or use {@code vector.discover} (which scores
  * by per-pair margin sum and so degrades gracefully when the centroid signal cancels).
  *
@@ -92,11 +97,22 @@ public class SQLFunctionVectorRecommend extends SQLFunctionVectorAbstract {
   }
 
   @Override
+  public int getMinArgs() {
+    return 4;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 5;
+  }
+
+  @Override
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
       final CommandContext context) {
-    if (params == null || params.length < 4 || params.length > 5)
-      throw new CommandSQLParsingException(getSyntax());
+    checkArity(params);
 
+    // An index is not a value a row can lack: a NULL one is the caller's mistake, refused rather than a NullPointerException
+    validateNotNull(params[0], NAME + " index name");
     final String indexSpec = params[0].toString();
 
     final List<RID> positives = parseRidList(params[1], "positives");
@@ -105,8 +121,8 @@ public class SQLFunctionVectorRecommend extends SQLFunctionVectorAbstract {
 
     final List<RID> negatives = parseRidList(params[2], "negatives");
 
-    final int k = params[3] instanceof Number n ? n.intValue() : Integer.parseInt(params[3].toString());
-    if (k <= 0)
+    final int k = parseNeighborCount(params[3]);
+    if (k == 0)
       return new ArrayList<>(0);
 
     // Index spec must be in {@code Type[property]} form so we know which property to read off
@@ -121,8 +137,8 @@ public class SQLFunctionVectorRecommend extends SQLFunctionVectorAbstract {
     final BasicDatabase db = context.getDatabase();
     final float[] posCentroid = centroidFromRids(db, positives, propertyName, "positives");
     if (posCentroid == null)
-      // Every positive's record was deleted between selection and this call. KNN against a zero
-      // vector is well-defined for cosine but produces noise; returning empty is the contract.
+      // Every positive's record was deleted between selection and this call: there is nothing to search from, and returning
+      // empty is the contract.
       return new ArrayList<>(0);
 
     final float[] negCentroid = negatives.isEmpty() ? null : centroidFromRids(db, negatives, propertyName, "negatives");
@@ -139,13 +155,39 @@ public class SQLFunctionVectorRecommend extends SQLFunctionVectorAbstract {
       queryVector = posCentroid;
     }
 
-    // Over-fetch by the example count so post-filtering still has K rows once examples are
-    // dropped. Worst case every example sits in the top-K window of the unfiltered result; the
-    // over-fetch covers that exactly.
-    final int totalExamples = positives.size() + negatives.size();
-    final int fetchK = k + totalExamples;
+    // The examples are dropped after the search, so the search is widened to make room for them. Without groupBy each example
+    // can take one of the k rows. With groupBy k is a number of groups (issue #14911): an example takes a member slot of its own
+    // group, and can take one of the k group places when it ranks its group ahead of where the group's other records would, so
+    // the group budget is widened by the groups the examples belong to, and the member budget by the most examples one group
+    // holds. Every group of the answer then still holds its groupSize nearest records that are not examples.
+    final HashSet<RID> exclude = new HashSet<>(positives.size() + negatives.size());
+    exclude.addAll(positives);
+    exclude.addAll(negatives);
 
     final LinkedHashMap<String, Object> innerOpts = buildInnerOptions(params.length == 5 ? params[4] : null);
+    final FunctionOptions opts = new FunctionOptions(NAME, innerOpts, FORWARDED_OPTIONS);
+    final String groupBy = opts.getString("groupBy", null);
+    final int groupSize = opts.getInt("groupSize", 1);
+    final int fetchK;
+    if (groupBy != null) {
+      // Checked here: the widened value the inner search sees would hide a groupSize below 1
+      if (groupSize < 1)
+        throw new CommandSQLParsingException(NAME + " groupSize must be >= 1, got " + groupSize);
+      final HashMap<Object, Integer> examplesPerGroup = new HashMap<>();
+      int mostInOneGroup = 0;
+      for (final RID rid : exclude) {
+        final Document example;
+        try {
+          example = (Document) db.lookupByRID(rid, true);
+        } catch (final RecordNotFoundException e) {
+          continue;
+        }
+        mostInOneGroup = Math.max(mostInOneGroup, examplesPerGroup.merge(readNestedField(example, groupBy), 1, Integer::sum));
+      }
+      fetchK = saturatedAdd(k, examplesPerGroup.size());
+      innerOpts.put("groupSize", saturatedAdd(groupSize, mostInOneGroup));
+    } else
+      fetchK = saturatedAdd(k, exclude.size());
 
     final SQLFunctionVectorNeighbors neighbors = new SQLFunctionVectorNeighbors();
     final Object rawResult = neighbors.execute(self, currentRecord, currentResult,
@@ -154,28 +196,31 @@ public class SQLFunctionVectorRecommend extends SQLFunctionVectorAbstract {
     if (!(rawResult instanceof List<?> rawList))
       return rawResult;
 
-    // Post-filter: drop the example RIDs and truncate to k. {@code vector.neighbors} returns a
-    // list of LinkedHashMaps with an {@code @rid} entry; we read it directly rather than
-    // resolving the record again to keep this hop cheap.
-    final HashSet<RID> exclude = new HashSet<>(totalExamples);
-    exclude.addAll(positives);
-    exclude.addAll(negatives);
-
+    // Post-filter: drop the example RIDs and cap the rest as vector.neighbors caps its answer, at k rows, or at k groups of
+    // groupSize. The rows come nearest first, so the groups are ranked by their nearest record that is not an example. The RID
+    // is read off the row by the shared extractor rather than by resolving the record again, to keep this hop cheap.
+    final GroupAdmissionState groups = groupBy != null ? new GroupAdmissionState(k, groupSize) : null;
     final List<Object> filtered = new ArrayList<>(Math.min(k, rawList.size()));
     for (final Object row : rawList) {
-      if (filtered.size() >= k)
+      if (groups == null ? filtered.size() >= k : groups.isFull())
         break;
-      if (row instanceof Map<?, ?> m) {
-        // RID extends Identifiable, so a single instanceof check covers both the
-        // {@code RID r -> exclude.contains(r)} fast path and the rarer
-        // {@code Identifiable id -> exclude.contains(id.getIdentity())} indirection. The
-        // earlier two-branch version had unreachable second branch on a {@code RID} value.
-        if (m.get("@rid") instanceof Identifiable id && exclude.contains(id.getIdentity()))
-          continue;
-      }
+      final RID rid = extractRidFromRow(row);
+      if (rid != null && exclude.contains(rid))
+        continue;
+      // The grouped search reads every row's record, and the row carries it
+      if (groups != null && !groups.admit(readNestedField(rid != null ? heldRecord(row, rid) : null, groupBy)))
+        continue;
       filtered.add(row);
     }
     return filtered;
+  }
+
+  /**
+   * {@code a + b} capped at {@link Integer#MAX_VALUE}, for a {@code b} that is a count (never negative). Computed in int, with no
+   * narrowing conversion that the census of {@code WholeNumberArgumentsTest} would have to review.
+   */
+  private static int saturatedAdd(final int a, final int b) {
+    return a > Integer.MAX_VALUE - b ? Integer.MAX_VALUE : a + b;
   }
 
   public String getSyntax() {
@@ -243,12 +288,14 @@ public class SQLFunctionVectorRecommend extends SQLFunctionVectorAbstract {
    * that fail to look up (deleted between selection and this call) or are missing the property
    * are silently skipped. Returns {@code null} when every RID was dropped - the caller decides
    * whether that condition produces empty results (positives) or falls through (negatives).
+   * <p>
+   * The sum is kept in double and narrowed once, as {@code vector.avg} does (issue #12852): a float sum overflows to Infinity
+   * for a mean that fits a float. Package-private for the regression test.
    */
-  private float[] centroidFromRids(final BasicDatabase db, final List<RID> rids, final String propertyName,
-      final String role) {
+  float[] centroidFromRids(final BasicDatabase db, final List<RID> rids, final String propertyName, final String role) {
     if (rids.isEmpty())
       return null;
-    float[] sum = null;
+    double[] sum = null;
     int count = 0;
     int expectedDim = -1;
     for (final RID rid : rids) {
@@ -264,7 +311,7 @@ public class SQLFunctionVectorRecommend extends SQLFunctionVectorAbstract {
       final float[] v = toFloatArray(raw);
       if (expectedDim == -1) {
         expectedDim = v.length;
-        sum = new float[expectedDim];
+        sum = new double[expectedDim];
       } else if (v.length != expectedDim) {
         throw new CommandSQLParsingException(NAME + " " + role + " example " + rid
             + " has embedding dimension " + v.length + ", expected " + expectedDim);
@@ -277,7 +324,7 @@ public class SQLFunctionVectorRecommend extends SQLFunctionVectorAbstract {
       return null;
     final float[] mean = new float[expectedDim];
     for (int i = 0; i < expectedDim; i++)
-      mean[i] = sum[i] / count;
+      mean[i] = (float) (sum[i] / count);
     return mean;
   }
 

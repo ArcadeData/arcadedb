@@ -38,10 +38,29 @@ public class LogicalExpression implements BooleanExpression {
   private final BooleanExpression left;
   private final BooleanExpression right; // null for NOT
 
+  /**
+   * How much subquery or pattern traversal an operand runs per row (see {@link ExpressionCost}). Fixed at construction:
+   * the tree is immutable, and the answer decides the operand order on every evaluation of every row.
+   */
+  private final int leftCost;
+  private final int rightCost;
+
+  /**
+   * AND and OR are commutative, nulls included, so the operand order is free: the one that runs the least traversal goes
+   * first and may make the other unnecessary (issues #9579, #13191). Operands of the same rank keep the order written.
+   */
+  private final BooleanExpression first;
+  private final BooleanExpression second;
+
   public LogicalExpression(final Operator operator, final BooleanExpression left, final BooleanExpression right) {
     this.operator = operator;
     this.left = left;
     this.right = right;
+    this.leftCost = ExpressionCost.of(left);
+    this.rightCost = ExpressionCost.of(right);
+    final boolean swap = leftCost > rightCost;
+    this.first = swap ? right : left;
+    this.second = swap ? left : right;
   }
 
   public LogicalExpression(final Operator operator, final BooleanExpression operand) {
@@ -64,14 +83,21 @@ public class LogicalExpression implements BooleanExpression {
     };
   }
 
-  private Object evaluateAnd(final Result result, final CommandContext context) {
-    final Boolean leftBool = toBoolean(left.evaluateTernary(result, context));
+  /**
+   * What this node can run at most, the two operands added up, so an enclosing {@code AND}/{@code OR} knows where to put it.
+   */
+  int cost() {
+    return ExpressionCost.add(leftCost, rightCost);
+  }
 
-    // false AND anything = false: the right operand is result-irrelevant, do not evaluate it.
+  private Object evaluateAnd(final Result result, final CommandContext context) {
+    final Boolean leftBool = toBoolean(first.evaluateTernary(result, context));
+
+    // false AND anything = false: the other operand is result-irrelevant, do not evaluate it.
     if (Boolean.FALSE.equals(leftBool))
       return false;
 
-    final Boolean rightBool = toBoolean(right.evaluateTernary(result, context));
+    final Boolean rightBool = toBoolean(second.evaluateTernary(result, context));
     if (Boolean.FALSE.equals(rightBool))
       return false;
     if (leftBool == null || rightBool == null)
@@ -80,13 +106,13 @@ public class LogicalExpression implements BooleanExpression {
   }
 
   private Object evaluateOr(final Result result, final CommandContext context) {
-    final Boolean leftBool = toBoolean(left.evaluateTernary(result, context));
+    final Boolean leftBool = toBoolean(first.evaluateTernary(result, context));
 
-    // true OR anything = true: the right operand is result-irrelevant, do not evaluate it.
+    // true OR anything = true: the other operand is result-irrelevant, do not evaluate it.
     if (Boolean.TRUE.equals(leftBool))
       return true;
 
-    final Boolean rightBool = toBoolean(right.evaluateTernary(result, context));
+    final Boolean rightBool = toBoolean(second.evaluateTernary(result, context));
     if (Boolean.TRUE.equals(rightBool))
       return true;
     if (leftBool == null || rightBool == null)
@@ -111,11 +137,7 @@ public class LogicalExpression implements BooleanExpression {
   }
 
   private static Boolean toBoolean(final Object value) {
-    if (value == null)
-      return null;
-    if (value instanceof Boolean)
-      return (Boolean) value;
-    return true;
+    return BooleanCoercionExpression.toPredicate(value);
   }
 
   @Override
@@ -138,5 +160,20 @@ public class LogicalExpression implements BooleanExpression {
 
   public BooleanExpression getRight() {
     return right;
+  }
+
+  /**
+   * The inequality {@code a <> b} of {@code NOT (a <> b)} (wrapped in any number of parentheses), or null for any other expression.
+   * The negation holds on exactly the rows where {@code a = b} does, and is null where that is null, so a seek of the equality finds
+   * every row the negation keeps (issue #12281). Allocates nothing: an input row asks it for every candidate set.
+   */
+  public ComparisonExpression getNegatedInequality() {
+    if (operator != Operator.NOT)
+      return null;
+    BooleanExpression negated = left;
+    while (negated instanceof BooleanWrapperExpression wrapper)
+      negated = wrapper.getBooleanExpression();
+    return negated instanceof ComparisonExpression comparison && comparison.getOperator() == ComparisonExpression.Operator.NOT_EQUALS
+        ? comparison : null;
   }
 }

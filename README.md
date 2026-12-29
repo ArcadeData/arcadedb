@@ -25,26 +25,16 @@
     <img src="https://github.com/ArcadeData/arcadedb/actions/workflows/mvn-deploy.yml/badge.svg">
   </a>
 
- <a href="https://github.com/ArcadeData/arcadedb/actions/workflows/ha-resilience-tests.yml">
-      <img src="https://github.com/ArcadeData/arcadedb/actions/workflows/ha-resilience-tests.yml/badge.svg">
-    </a>
- <a href="https://github.com/ArcadeData/arcadedb/actions/workflows/load-tests.yml">
-      <img src="https://github.com/ArcadeData/arcadedb/actions/workflows/load-tests.yml/badge.svg">
-    </a>
- <a href="https://github.com/ArcadeData/arcadedb/actions/workflows/native-image.yml">
-      <img src="https://github.com/ArcadeData/arcadedb/actions/workflows/native-image.yml/badge.svg">
-    </a>
-
   <a href="https://codecov.io/github/ArcadeData/arcadedb">
    <img src="https://codecov.io/github/ArcadeData/arcadedb/graph/badge.svg?token=0690JAJHIO"/>
   </a>
   &nbsp;
-  <a href="https://www.codacy.com/gh/ArcadeData/arcadedb/dashboard?utm_source=github.com&utm_medium=referral&utm_content=ArcadeData/arcadedb&utm_campaign=Badge_Coverage">
-    <img src="https://app.codacy.com/project/badge/Coverage/1f971260db1e46638bd3fd91e3ebf668">
+  <a href="https://app.codacy.com/gh/ArcadeData/arcadedb/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_coverage">
+    <img src="https://app.codacy.com/project/badge/Coverage/1f971260db1e46638bd3fd91e3ebf668" alt="Codacy Badge">
   </a>
   &nbsp;
-  <a href="https://app.codacy.com/gh/ArcadeData/arcadedb?utm_source=github.com&utm_medium=referral&utm_content=ArcadeData/arcadedb&utm_campaign=Badge_Grade_Settings">
-    <img src="https://api.codacy.com/project/badge/Grade/d40cc721f39b49eb81408307960f145b">
+  <a href="https://app.codacy.com/gh/ArcadeData/arcadedb/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade">
+    <img src="https://app.codacy.com/project/badge/Grade/1f971260db1e46638bd3fd91e3ebf668" alt="Codacy Badge">
   </a>
   &nbsp;
   <a href="https://www.meterian.io/report/gh/ArcadeData/arcadedb">
@@ -55,6 +45,21 @@
     <img src="https://www.meterian.io/badge/gh/ArcadeData/arcadedb/stability?branch=main">
   </a>
 </p>
+
+<div align="center">
+<table>
+  <tr><th>Test suite</th><th>Runs</th><th>Status</th></tr>
+  <tr><td>Java CI - test</td><td>every push to main</td><td><a href="https://github.com/ArcadeData/arcadedb/actions/workflows/mvn-test.yml"><img src="https://github.com/ArcadeData/arcadedb/actions/workflows/mvn-test.yml/badge.svg?branch=main" alt="Java CI - test"></a></td></tr>
+  <tr><td>HA integration (Raft, embedded)</td><td>daily</td><td><a href="https://github.com/ArcadeData/arcadedb/actions/workflows/ha-integration-tests.yml"><img src="https://github.com/ArcadeData/arcadedb/actions/workflows/ha-integration-tests.yml/badge.svg?branch=main" alt="HA integration (Raft, embedded)"></a></td></tr>
+  <tr><td>HA resilience (Docker, fault injection)</td><td>daily</td><td><a href="https://github.com/ArcadeData/arcadedb/actions/workflows/ha-resilience-tests.yml"><img src="https://github.com/ArcadeData/arcadedb/actions/workflows/ha-resilience-tests.yml/badge.svg?branch=main" alt="HA resilience (Docker, fault injection)"></a></td></tr>
+  <tr><td>HA chaos (randomized faults)</td><td>on demand; 8 h weekly on a dedicated host</td><td><a href="https://github.com/ArcadeData/arcadedb/actions/workflows/ha-chaos-tests.yml"><img src="https://github.com/ArcadeData/arcadedb/actions/workflows/ha-chaos-tests.yml/badge.svg?branch=main" alt="HA chaos (randomized faults)"></a></td></tr>
+  <tr><td>Jepsen (consistency, fault injection)</td><td>daily</td><td><a href="https://github.com/ArcadeData/arcadedb-jepsen/actions/workflows/jepsen.yml"><img src="https://github.com/ArcadeData/arcadedb-jepsen/actions/workflows/jepsen.yml/badge.svg" alt="Jepsen (consistency, fault injection)"></a></td></tr>
+  <tr><td>Load tests</td><td>daily</td><td><a href="https://github.com/ArcadeData/arcadedb/actions/workflows/load-tests.yml"><img src="https://github.com/ArcadeData/arcadedb/actions/workflows/load-tests.yml/badge.svg?branch=main" alt="Load tests"></a></td></tr>
+  <tr><td>Bolt driver-version matrix</td><td>daily</td><td><a href="https://github.com/ArcadeData/arcadedb/actions/workflows/bolt-nightly.yml"><img src="https://github.com/ArcadeData/arcadedb/actions/workflows/bolt-nightly.yml/badge.svg?branch=main" alt="Bolt driver-version matrix"></a></td></tr>
+  <tr><td>Native image build</td><td>daily</td><td><a href="https://github.com/ArcadeData/arcadedb/actions/workflows/native-image.yml"><img src="https://github.com/ArcadeData/arcadedb/actions/workflows/native-image.yml/badge.svg?branch=main" alt="Native image build"></a></td></tr>
+  <tr><td>Benchmarks</td><td>weekly</td><td><a href="https://github.com/ArcadeData/arcadedb/actions/workflows/benchmark-tests.yml"><img src="https://github.com/ArcadeData/arcadedb/actions/workflows/benchmark-tests.yml/badge.svg?branch=main" alt="Benchmarks"></a></td></tr>
+</table>
+</div>
 
 <p align="center">
   <a href="https://discord.gg/w2Npx2B7hZ"><img width="208" height="97" src="https://arcadedb.com/assets/images/discord_button.png" alt="Join Discord"></a>
@@ -128,14 +133,16 @@ ArcadeDB key capabilities:
 ArcadeDB can be used as:
 
 - Embedded from any language on top of the Java Virtual Machine
-- Embedded from Python via bindings: [arcadedb-embedded-python](https://github.com/humemai/arcadedb-embedded-python)
+- Embedded from Python via bindings: [arcadedb-python](https://github.com/ArcadeData/arcadedb-python) ([documentation](https://docs.arcadedb.com/arcadedb-python/))
 - Remotely by using [HTTP/JSON](https://docs.arcadedb.com#http-json-api)
 - Remotely by using a [Postgres driver](https://docs.arcadedb.com#postgres-driver) (ArcadeDB implements Postgres Wire protocol)
 - Remotely by using a [Redis driver](https://docs.arcadedb.com#redis-query-language) (only a subset of the operations are
   implemented)
 - Remotely by using a [MongoDB driver](https://docs.arcadedb.com#mongodb-query-language) (only a subset of the operations are
   implemented)
-- By AI assistants via the built-in [MCP Server](https://docs.arcadedb.com/#mcp-server) (Model Context Protocol)
+- By AI assistants via the built-in [MCP Server](https://docs.arcadedb.com/arcadedb/reference/mcp/mcp) (Model Context Protocol). For
+  Claude Code there is a ready-made [plugin](claude-plugin/README.md):
+  `/plugin marketplace add ArcadeData/arcadedb` then `/plugin install arcadedb@arcadedb`
 
 For more information, see the [documentation](https://docs.arcadedb.com).
 
@@ -158,17 +165,24 @@ Start ArcadeDB Server with Docker:
 
 ```
 docker run --rm -p 2480:2480 \
+           -v arcadedb-config:/home/arcadedb/config \
+           -v arcadedb-databases:/home/arcadedb/databases \
            -e ARCADEDB_SETTINGS="-Darcadedb.server.rootPassword=playwithdata -Darcadedb.server.defaultDatabases=Imported[root]{import:https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz}" \
            arcadedata/arcadedb:latest
 ```
+
+`--rm` deletes the container's anonymous volumes with it, so the two named volumes keep the imported `OpenBeer` database
+(`databases`) and the users, groups and API tokens the server writes at runtime (`config`) across runs. For a fresh start, remove
+them with `docker volume rm arcadedb-config arcadedb-databases`.
 
 Pass database settings in `ARCADEDB_SETTINGS` and any extra JVM flags in `JAVA_OPTS`: Docker replaces
 an environment variable rather than appending to it, so keeping the two apart leaves the image's own
 garbage collector and heap sizing (`ARCADEDB_OPTS_GC` and `ARCADEDB_OPTS_MEMORY`) intact. The heap is
 sized as a percentage of the container memory limit, so `docker run -m 512m` and a multi-GB
 production container both work without further tuning.
-On Java 25 and later `server.sh` also enables compact object headers (`-XX:+UseCompactObjectHeaders`), after
-checking that the JVM accepts the flag; set `ARCADEDB_OPTS_HEADERS` to override it, or to an empty value to opt out.
+The image runs on Java 25, where `server.sh` also enables compact object headers (`-XX:+UseCompactObjectHeaders`),
+after checking that the JVM accepts the flag (a bare distribution on Java 25 or later does the same); set
+`ARCADEDB_OPTS_HEADERS` to override it, or to an empty value to opt out.
 
 Now open your browser on http://localhost:2480 and play with [ArcadeDB Studio](https://docs.arcadedb.com/#studio) and the
 imported `OpenBeer` database to find your favorite beer.
@@ -334,18 +348,25 @@ mvn verify -Pintegration -pl e2e,load-tests,e2e-ha
 
 #### Test Suites at a Glance
 
-The codebase is covered by several complementary test suites, each with a distinct scope:
+The codebase is covered by several complementary test suites, each with a distinct scope. The "CI" column says when each one
+runs; the scheduled ones have a status badge at the top of this page.
 
-| Suite | How it runs | Scope |
-|-------|-------------|-------|
-| **Unit tests** | `mvn test` (`*Test`) | Fast, in-process tests of a single component in isolation: engine internals (storage, pages, WAL, indexes, serialization), query parsing and execution (SQL, Cypher, Gremlin, GraphQL), schema, graph traversals, and security. The bulk of coverage; no external services required. Tagged `slow`/`benchmark` tests can be excluded. |
-| **Integration tests** | `mvn verify -Pintegration` (`*IT`) | Tests spanning multiple components or a running server within the same JVM/module: HTTP/REST API, wire protocols (Postgres, MongoDB, Redis, Bolt, gRPC), cross-module behavior, and embedded multi-server clustering. Some require Docker. |
-| **End-to-end (`e2e`)** | `mvn verify -Pintegration -pl e2e` | Black-box tests against a real ArcadeDB server in a Docker container (Testcontainers), exercising it the way external clients do: JDBC/Postgres queries, the remote Java API, server-side JavaScript functions, and the Bolt and gRPC drivers. |
-| **Load tests (`load-tests`)** | `mvn verify -Pintegration -pl load-tests` | Throughput and stability under sustained concurrent workloads against single-server and three-node clusters in containers, including high-volume document and time-series ingestion. Verifies no data loss or corruption under contention. |
-| **HA end-to-end (`e2e-ha`)** | `mvn verify -Pintegration -pl e2e-ha` | Resilience and correctness of the high-availability (Raft) cluster under failure: leader failover, rolling restarts, split-brain, network partitions/delay/packet loss, replication convergence, and cluster-wide operations (backup/restore, import, drop database, user management). Uses Testcontainers and fault injection (Toxiproxy). |
-| **Python client (`e2e-python`)** | `cd e2e-python && pytest tests/` | Verifies the Postgres wire protocol against real Python clients (`psycopg2`, `asyncpg`) and the SQLAlchemy ORM, running against a server in a Docker container (Testcontainers). |
-| **JavaScript client (`e2e-js`)** | `cd e2e-js && npm install && npm test` | Verifies Node.js client compatibility over the Bolt (`neo4j-driver`) and Postgres (`pg`) protocols, running against a server in a Docker container (Jest + Testcontainers). |
-| **C# client (`e2e-csharp`)** | `cd e2e-csharp/ArcadeDB.E2ETests && dotnet test` | Verifies the Postgres wire protocol against a .NET client (`Npgsql`), running against a server in a Docker container (xUnit + Testcontainers). |
+| Suite | How it runs | CI | Scope |
+|-------|-------------|----|-------|
+| **Unit tests** | `mvn test` (`*Test`) | every PR | Fast, in-process tests of a single component in isolation: engine internals (storage, pages, WAL, indexes, serialization), query parsing and execution (SQL, Cypher, Gremlin, GraphQL), schema, graph traversals, and security. The bulk of coverage; no external services required. CI splits them into lanes by JUnit tag: `slow` (long functional tests) and `vector` (LSM vector-index rebuilds) run in their own lanes, `benchmark` is excluded by default. |
+| **Integration tests** | `mvn verify -Pintegration` (`*IT`) | every PR | Tests spanning multiple components or a running server within the same JVM/module: HTTP/REST API, wire protocols (Postgres, MongoDB, Redis, Bolt, gRPC), and cross-module behavior. Some require Docker. |
+| **HA integration (`ha-raft`)** | `mvn verify -Pintegration -pl ha-raft` | daily | Raft high-availability clusters of several servers started inside one JVM: replication, leader election, schema and security propagation, snapshot install, and catch-up of lagging followers. Moved out of the PR pipeline because of its length. |
+| **End-to-end (`e2e`)** | `mvn verify -Pintegration -pl e2e` | every PR | Black-box tests against a real ArcadeDB server in a Docker container (Testcontainers), exercising it the way external clients do: JDBC/Postgres queries, the remote Java API, server-side JavaScript functions, and the Bolt and gRPC drivers. |
+| **Load tests (`load-tests`)** | `mvn verify -Pintegration -pl load-tests` | daily | Throughput and stability under sustained concurrent workloads against single-server and three-node clusters in containers, including high-volume document and time-series ingestion. Verifies no data loss or corruption under contention. |
+| **HA end-to-end (`e2e-ha`)** | `mvn verify -Pintegration -pl e2e-ha` | daily | Resilience and correctness of the Raft cluster under scripted failures: leader failover, rolling restarts, split-brain, network partitions/delay/packet loss, replication convergence, and cluster-wide operations (backup/restore, import, drop database, user management). Uses Testcontainers and fault injection (Toxiproxy). |
+| **HA chaos (`HaChaosIT`)** | `mvn verify -Pintegration -pl e2e-ha -Dit.test=HaChaosIT -Dfailsafe.excludedGroups=` | weekly | Long randomized run (60 minutes by default) against a containerized cluster: concurrent writers while a seeded scheduler injects faults (kill, stop, rolling restart, pause, isolate, split, latency, packet loss, and a follower frozen for more than 60 s that must recover without reformatting its Raft storage), and every acknowledged write is checked against all replicas after each step. Each run prints its seed so a failure can be replayed with `-Dchaos.seed=...`; tune with `-Dchaos.nodes`, `-Dchaos.duration`, `-Dchaos.faults`, `-Dchaos.writers`. Tagged `chaos`, so the plain `e2e-ha` run skips it. |
+| **Benchmarks** | `mvn verify -Dgroups=benchmark -DexcludedGroups=` | weekly | Microbenchmarks and comparison runs (`@Tag("benchmark")`). They measure rather than assert, and are excluded from every other run. |
+| **Python client (`e2e-python`)** | `cd e2e-python && pytest tests/` | every PR | Verifies the Postgres wire protocol against real Python clients (`psycopg2`, `asyncpg`) and the SQLAlchemy ORM, and the Bolt protocol against the official `neo4j` driver, running against a server in a Docker container (Testcontainers). |
+| **JavaScript client (`e2e-js`)** | `cd e2e-js && npm install && npm test` | every PR | Verifies Node.js client compatibility over the Bolt (`neo4j-driver`) and Postgres (`pg`) protocols, running against a server in a Docker container (Jest + Testcontainers). |
+| **C# client (`e2e-csharp`)** | `cd e2e-csharp/ArcadeDB.E2ETests && dotnet test` | every PR | Verifies the Postgres wire protocol (`Npgsql`) and the Bolt protocol (`Neo4j.Driver`, plain and TLS) from .NET, running against a server in a Docker container (xUnit + Testcontainers). |
+| **Go client (`e2e-go`)** | `cd e2e-go && go test ./...` | every PR | Bolt conformance with the official `neo4j-go-driver`, plain and TLS, against a server in a Docker container. Implements the shared scenario spec in [`bolt/conformance/spec.yaml`](bolt/conformance/spec.yaml), like the other client suites. |
+| **Bolt driver matrix** | `bolt-nightly.yml` workflow | daily | Reruns the Bolt tests of the JavaScript, Python, C# and Go suites against several released versions of each official driver, and publishes the result in [COMPATIBILITY.md](bolt/conformance/COMPATIBILITY.md). |
+| **Studio (`e2e-studio`)** | `cd e2e-studio && npm install && npm test` | every PR | Browser tests of the Studio web UI with Playwright: database creation, queries and charts, graph view (styling, context menu, export), table views, and vector search. |
 
 
 ### Community
@@ -393,4 +414,10 @@ The ArcadeDB Team
 
 ## Stargazers over time
 
-[![Stargazers over time](https://starchart.cc/ArcadeData/arcadedb.svg?variant=adaptive)](https://starchart.cc/ArcadeData/arcadedb)
+<a href="https://www.star-history.com/#arcadedata/arcadedb&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=arcadedata/arcadedb&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=arcadedata/arcadedb&type=Date" />
+    <img alt="Stargazers over time" src="https://api.star-history.com/svg?repos=arcadedata/arcadedb&type=Date" />
+  </picture>
+</a>

@@ -1,5 +1,22 @@
 #!/usr/bin/env python3
 #
+# Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+# SPDX-License-Identifier: Apache-2.0
+#
 # Drops Meterian's "[stability] <pkg> is outdated" findings from a SARIF report before it is
 # uploaded to GitHub code scanning.
 #
@@ -12,9 +29,9 @@
 #
 # Meterian has no flag for this. --report-console takes a security|stability|licensing filter but
 # --report-sarif takes a filename only, and the .meterian exclusions file is documented as acting
-# on the scores rather than on report contents - which would be a no-op here, since the workflow
-# already runs the scan with continue-on-error and gates nothing on the score. Filtering the
-# report between the scan and the upload is the part that is ours to control.
+# on the scores rather than on report contents (the workflow already keeps stability out of the
+# gate with --min-stability=0). Filtering the report between the scan and the upload is the part
+# that is ours to control.
 #
 # The findings are not lost: they stay in the Meterian report linked from every alert, and the
 # dependencies themselves stay under Dependabot. What changes is that the GitHub security tab

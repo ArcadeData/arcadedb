@@ -18,10 +18,12 @@
  */
 package com.arcadedb.server.ha.raft;
 
+import com.arcadedb.engine.WALFile;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -40,7 +42,7 @@ class DeserializeWalTransactionCorruptionTest {
     // changesFrom=100, changesTo=48 -> deltaSize = 48 - 100 + 1 = -51 (the exact value reported in issue #4420)
     final byte[] entry = buildSinglePageEntry(100, 48);
 
-    assertThatThrownBy(() -> ArcadeStateMachine.deserializeWalTransaction(entry))
+    assertThatThrownBy(() -> CommittedEntryDecoding.deserializeWalTransaction(entry))
         .isInstanceOf(ReplicationException.class)
         .hasMessageContaining("invalid delta range");
   }
@@ -50,7 +52,7 @@ class DeserializeWalTransactionCorruptionTest {
     // A delta claiming far more bytes than the entry actually contains is corruption too.
     final byte[] entry = buildSinglePageEntry(0, 1_000_000);
 
-    assertThatThrownBy(() -> ArcadeStateMachine.deserializeWalTransaction(entry))
+    assertThatThrownBy(() -> CommittedEntryDecoding.deserializeWalTransaction(entry))
         .isInstanceOf(ReplicationException.class)
         .hasMessageContaining("invalid delta range");
   }
@@ -63,13 +65,30 @@ class DeserializeWalTransactionCorruptionTest {
     buf.putInt(-7);   // pageCount (corrupted)
     buf.putInt(0);    // segmentSize
 
-    assertThatThrownBy(() -> ArcadeStateMachine.deserializeWalTransaction(buf.array()))
+    assertThatThrownBy(() -> CommittedEntryDecoding.deserializeWalTransaction(buf.array()))
         .isInstanceOf(ReplicationException.class)
         .hasMessageContaining("invalid page count");
   }
 
+  @Test
+  void theDeltasAreViewsOfTheEntryAndNotCopies() {
+    final ByteBuffer buf = ByteBuffer.allocate(2 * Long.BYTES + 2 * Integer.BYTES + 2 * (6 * Integer.BYTES + 3));
+    buf.putLong(1L).putLong(0L).putInt(2).putInt(0);
+    buf.putInt(7).putInt(0).putInt(100).putInt(102).putInt(1).putInt(0).put(new byte[] { 1, 2, 3 });
+    buf.putInt(7).putInt(1).putInt(200).putInt(202).putInt(1).putInt(0).put(new byte[] { 4, 5, 6 });
+
+    final WALFile.WALTransaction tx = CommittedEntryDecoding.deserializeWalTransaction(buf.array());
+
+    assertThat(tx.pages).hasSize(2);
+    assertThat(tx.pages[0].currentContent.toByteArray()).containsExactly(1, 2, 3);
+    assertThat(tx.pages[1].currentContent.toByteArray()).containsExactly(4, 5, 6);
+    assertThat(tx.pages[1].pageNumber).isEqualTo(1);
+    for (final WALFile.WALPage page : tx.pages)
+      assertThat(page.currentContent.getContent()).isSameAs(buf.array());
+  }
+
   /**
-   * Builds a one-page WAL transaction entry in the format read by {@code ArcadeStateMachine.deserializeWalTransaction}:
+   * Builds a one-page WAL transaction entry in the format read by {@code CommittedEntryDecoding.deserializeWalTransaction}:
    * txId(long), timestamp(long), pageCount(int), segmentSize(int), then per page fileId, pageNumber, changesFrom,
    * changesTo, version, contentSize (6 ints). No delta bytes are appended (the corrupted range is rejected first).
    */

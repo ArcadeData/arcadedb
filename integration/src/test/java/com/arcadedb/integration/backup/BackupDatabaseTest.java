@@ -19,6 +19,7 @@
 package com.arcadedb.integration.backup;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.FileUtils;
@@ -46,6 +47,31 @@ class BackupDatabaseTest extends TestHelper {
     assertThat(result.<String>getProperty("backupFile")).isEqualTo("file://test-backup.zip");
   }
 
+  /**
+   * Issue #11781: a backup taken inside a transaction with pending changes rolled that transaction back first, losing its
+   * writes. The archive holds the committed database and the caller's transaction is left as it was.
+   */
+  @Test
+  void backupInsideATransactionKeepsIt() {
+    database.command("sql", "CREATE DOCUMENT TYPE BackupTx");
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO BackupTx SET id = 1").close();
+      try (final ResultSet resultSet = database.command("sql", "backup database file://test-backup-tx.zip")) {
+        assertThat(resultSet.next().<String>getProperty("result")).isEqualTo("OK");
+      }
+      assertThat(database.isTransactionActive()).isTrue();
+      database.command("sql", "INSERT INTO BackupTx SET id = 2").close();
+    });
+
+    database.command("sqlscript",
+        "BEGIN; INSERT INTO BackupTx SET id = 3; backup database file://test-backup-script.zip; INSERT INTO BackupTx SET id = 4; COMMIT;")
+        .close();
+
+    try (final ResultSet resultSet = database.query("sql", "SELECT count() AS c FROM BackupTx")) {
+      assertThat(resultSet.next().<Number>getProperty("c").longValue()).isEqualTo(4L);
+    }
+  }
+
   @Test
   void backupWithHttpUrlShouldFail() {
     assertThatThrownBy(() -> database.command("sql", "backup database http://example.com/backup.zip"))
@@ -69,5 +95,20 @@ class BackupDatabaseTest extends TestHelper {
     Result result = resultSet.next();
     assertThat(result.<String>getProperty("result")).isEqualTo("OK");
     assertThat(result.<String>getProperty("backupFile")).isEqualTo("file://test-backup.zip");
+  }
+
+  // Regression: #15032
+  @Test
+  void aSettingTheStatementGetsWrongIsAnInvalidArgument() {
+    // the caller's mistake, so a client error (HTTP 400), not the plain CommandExecutionException a failed backup answers
+    assertThatThrownBy(() -> database.command("sql", "backup database file://test-backup.zip with nope = 1"))
+        .isInstanceOf(InvalidArgumentException.class).hasMessageContaining("Unsupported backup setting 'nope'");
+    assertThatThrownBy(() -> database.command("sql", "backup database file://test-backup.zip with compressionLevel = 'high'"))
+        .isInstanceOf(InvalidArgumentException.class).hasMessageContaining("requires an integer")
+        .hasCauseInstanceOf(NumberFormatException.class);
+    // the setter of the integration module rejects the value: its reason is the message and it stays in the cause chain
+    assertThatThrownBy(() -> database.command("sql", "backup database file://test-backup.zip with compressionLevel = 42"))
+        .isInstanceOf(InvalidArgumentException.class).hasMessageContaining("compressionLevel").hasCauseInstanceOf(
+            IllegalArgumentException.class);
   }
 }

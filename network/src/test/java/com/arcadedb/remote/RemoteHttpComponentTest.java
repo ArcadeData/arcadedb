@@ -20,7 +20,10 @@ package com.arcadedb.remote;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.DatabaseNotAvailableException;
+import com.arcadedb.exception.DatabaseNotFoundException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -241,6 +244,36 @@ class RemoteHttpComponentTest {
     assertThat(result).isInstanceOf(RecordNotFoundException.class);
   }
 
+  /**
+   * Issue #10872: a database that is there and held (503) and a name that is no database (404) come back as their own types,
+   * with the state of the first, rather than as the NeedRetryException an untyped 503 becomes and a generic RemoteException.
+   */
+  @Test
+  void manageExceptionTellsAnUnavailableDatabaseFromAMissingOne() {
+    final Exception unavailable = component.manageException(503, new JSONObject().put("error", "Database is closed")
+        .put("exception", DatabaseNotAvailableException.class.getName()).put("exceptionArgs", "CLOSED").toString(), "test");
+    assertThat(unavailable).isExactlyInstanceOf(DatabaseNotAvailableException.class);
+    assertThat(((DatabaseNotAvailableException) unavailable).getReason()).isEqualTo(DatabaseNotAvailableException.Reason.CLOSED);
+
+    // a reason this client does not know yet, from a newer server: still the type, with the generic state
+    final Exception newer = component.manageException(503, new JSONObject().put("exception",
+        DatabaseNotAvailableException.class.getName()).put("exceptionArgs", "SOMETHING_NEW").toString(), "test");
+    assertThat(((DatabaseNotAvailableException) newer).getReason()).isEqualTo(DatabaseNotAvailableException.Reason.UNAVAILABLE);
+
+    // an older server sends no reason at all, or an empty one
+    for (final String args : new String[] { null, "" }) {
+      final JSONObject body = new JSONObject().put("exception", DatabaseNotAvailableException.class.getName());
+      if (args != null)
+        body.put("exceptionArgs", args);
+      final Exception older = component.manageException(503, body.toString(), "test");
+      assertThat(((DatabaseNotAvailableException) older).getReason()).isEqualTo(DatabaseNotAvailableException.Reason.UNAVAILABLE);
+    }
+
+    final Exception missing = component.manageException(404, new JSONObject().put("error", "Database not found")
+        .put("exception", DatabaseNotFoundException.class.getName()).toString(), "test");
+    assertThat(missing).isExactlyInstanceOf(DatabaseNotFoundException.class);
+  }
+
   // Issue #7716: the untyped-fallback envelope. The TimeSeries endpoints answer a refusal as {"error": "..."}
   // with no 'exception' member, so this arm is the one a caller actually meets - and what it puts FIRST is
   // what an application logging getMessage() logs. Tested directly rather than only through the ITs'
@@ -398,6 +431,65 @@ class RemoteHttpComponentTest {
     assertThat(result).isInstanceOf(DuplicatedKeyException.class);
   }
 
+  // Issue #9473: the buffered path (httpCommand and every other manageException caller) read parts [0], [1] and [2] of
+  // the DuplicatedKeyException exceptionArgs without checking them, so a malformed value escaped as an
+  // ArrayIndexOutOfBoundsException / IllegalArgumentException and the caller never saw the server's failure
+
+  private static String duplicatedKeyBody(final String exceptionArgs) {
+    return new JSONObject().put("exception", DuplicatedKeyException.class.getName())
+        .put("detail", "Found duplicate key in index").put("exceptionArgs", exceptionArgs).toString();
+  }
+
+  @Test
+  void manageExceptionDuplicatedKeyWithTooFewArgsFallsBackToTheGenericMapping() {
+    final Exception result = component.manageException(409, duplicatedKeyBody("only-one-part"), "command");
+
+    assertThat(result).isExactlyInstanceOf(RemoteException.class);
+    assertThat(result.getMessage()).contains(DuplicatedKeyException.class.getName()).contains("Found duplicate key in index");
+  }
+
+  @Test
+  void manageExceptionDuplicatedKeyWithTwoArgsFallsBackToTheGenericMapping() {
+    final Exception result = component.manageException(409, duplicatedKeyBody("Account[id]|[42]"), "command");
+
+    assertThat(result).isExactlyInstanceOf(RemoteException.class);
+  }
+
+  @Test
+  void manageExceptionDuplicatedKeyWithANonRidLastArgFallsBackToTheGenericMapping() {
+    final Exception result = component.manageException(409, duplicatedKeyBody("Account[id]|[42]|not-a-rid"), "command");
+
+    assertThat(result).isExactlyInstanceOf(RemoteException.class);
+  }
+
+  /** The generic mapping keeps its status-code contract: a malformed duplicate answered 503 is still retry-worthy. */
+  @Test
+  void manageExceptionDuplicatedKeyWithMalformedArgsOn503StaysRetryable() {
+    final Exception result = component.manageException(503, duplicatedKeyBody("only-one-part"), "command");
+
+    assertThat(result).isExactlyInstanceOf(NeedRetryException.class);
+  }
+
+  @Test
+  void manageExceptionDuplicatedKeyWithoutArgsFallsBackToTheGenericMapping() {
+    final String body = new JSONObject().put("exception", DuplicatedKeyException.class.getName())
+        .put("detail", "Found duplicate key in index").toString();
+
+    assertThat(component.manageException(409, body, "command")).isExactlyInstanceOf(RemoteException.class);
+  }
+
+  /** A key VALUE containing the '|' separator used to shift the RID out of parts[2]. */
+  @Test
+  void manageExceptionDuplicatedKeyWithAPipeInTheKeysKeepsItsType() {
+    final Exception result = component.manageException(409, duplicatedKeyBody("Account[name]|[a|b]|#7:1"), "command");
+
+    assertThat(result).isInstanceOf(DuplicatedKeyException.class);
+    final DuplicatedKeyException dup = (DuplicatedKeyException) result;
+    assertThat(dup.getIndexName()).isEqualTo("Account[name]");
+    assertThat(dup.getKeys()).isEqualTo("[a|b]");
+    assertThat(dup.getCurrentIndexedRID()).isEqualTo(new RID(7, 1L));
+  }
+
   @Test
   void manageExceptionConcurrentModification() {
     final JSONObject json = new JSONObject();
@@ -515,6 +607,53 @@ class RemoteHttpComponentTest {
     assertThat(result).isInstanceOf(SecurityException.class);
   }
 
+  // Issue #10075: a taken user, database or API token name arrives as a 409 naming a server-side class this client does
+  // not depend on, so it is matched by name and rebuilt as ONE typed exception a caller can catch.
+
+  @Test
+  void manageExceptionTakenUserNameIsTypedAlreadyExists() {
+    final Exception result = component.manageException(createMockResponse(409,
+        alreadyExistsBody("com.arcadedb.server.security.UserAlreadyExistsException", "User 'bob' already exists")), "create user");
+
+    assertThat(result).isInstanceOf(RemoteAlreadyExistsException.class)
+        .isInstanceOf(RemoteException.class)
+        .isNotInstanceOf(SecurityException.class)
+        .isNotInstanceOf(DuplicatedKeyException.class);
+    assertThat(result.getMessage()).isEqualTo("User 'bob' already exists");
+  }
+
+  @Test
+  void manageExceptionTakenDatabaseNameIsTypedAlreadyExists() {
+    final Exception result = component.manageException(createMockResponse(409,
+        alreadyExistsBody("com.arcadedb.server.DatabaseAlreadyExistsException", "Database 'db' already exists")), "create database");
+
+    assertThat(result).isInstanceOf(RemoteAlreadyExistsException.class);
+    assertThat(result.getMessage()).isEqualTo("Database 'db' already exists");
+  }
+
+  @Test
+  void manageExceptionTakenApiTokenNameIsTypedAlreadyExists() {
+    final Exception result = component.manageException(createMockResponse(409,
+        alreadyExistsBody("com.arcadedb.server.ServerControlPlane$AlreadyExistsException", "A token with name 'ci' already exists")),
+        "create api token");
+
+    assertThat(result).isInstanceOf(RemoteAlreadyExistsException.class);
+    assertThat(result.getMessage()).isEqualTo("A token with name 'ci' already exists");
+  }
+
+  @Test
+  void manageExceptionOtherConflictsAreNotAlreadyExists() {
+    // 409 is also a lost update, a duplicate key and a running backup: the type comes from the exception name, never the status
+    final Exception result = component.manageException(createMockResponse(409,
+        alreadyExistsBody("com.arcadedb.server.SomeOtherConflictException", "Cannot execute command")), "test");
+
+    assertThat(result).isInstanceOf(RemoteException.class).isNotInstanceOf(RemoteAlreadyExistsException.class);
+  }
+
+  private static String alreadyExistsBody(final String exception, final String detail) {
+    return new JSONObject().put("error", "Already exists").put("detail", detail).put("exception", exception).toString();
+  }
+
   @Test
   void manageExceptionConnectException() {
     final JSONObject json = new JSONObject();
@@ -585,8 +724,9 @@ class RemoteHttpComponentTest {
     final HttpResponse<String> response = createMockResponse(500, "not valid json {{{");
     final Exception result = component.manageException(response, "test");
 
-    // When JSON parsing fails, it returns the parsing exception
-    assertThat(result).isNotNull();
+    // A body that is not JSON is mapped on the status code, never returned as the parser's exception (issue #11387)
+    assertThat(result).isExactlyInstanceOf(RemoteException.class);
+    assertThat(result.getMessage()).contains("httpErrorCode=500").contains("not valid json {{{");
   }
 
   @Test
@@ -805,7 +945,7 @@ class RemoteHttpComponentTest {
     }
 
     // Replica server: accepts one connection and returns HTTP/1.1 200 OK with JSON body
-    try (final ServerSocket replicaSocket = new ServerSocket(0)) {
+    try (final ServerSocket replicaSocket = LoopbackStubListener.bind()) {
       final int replicaPort = replicaSocket.getLocalPort();
 
       final Thread serverThread = new Thread(() -> {
@@ -899,10 +1039,27 @@ class RemoteHttpComponentTest {
     assertThat(component.getUrl("command")).isEqualTo("http://localhost:2480/api/v1/command");
   }
 
+  // Regression for issue #13330: the node that holds a remote transaction is the route of every request of it, whatever the strategy
+
   @Test
-  void roundRobinStrategyIgnoresStickyServer() {
+  void roundRobinStrategyUrlUsesTheTransactionServer() {
     component.setConnectionStrategy(RemoteHttpComponent.CONNECTION_STRATEGY.ROUND_ROBIN);
     component.setStickyTransactionServer(new Pair<>("leader-host", 2480));
+
+    assertThat(component.getUrl("command")).isEqualTo("http://leader-host:2480/api/v1/command");
+    assertThat(component.getRoutedServer()).isEqualTo(new Pair<>("leader-host", 2480));
+    assertThat(component.getWebSocketUrl()).isEqualTo("ws://leader-host:2480/ws");
+  }
+
+  @Test
+  void roundRobinStrategyUrlUsesCurrentServerOutsideATransaction() {
+    component.setConnectionStrategy(RemoteHttpComponent.CONNECTION_STRATEGY.ROUND_ROBIN);
+
+    assertThat(component.getUrl("command")).isEqualTo("http://localhost:2480/api/v1/command");
+    assertThat(component.getWebSocketUrl()).isEqualTo("ws://localhost:2480/ws");
+
+    component.setStickyTransactionServer(new Pair<>("leader-host", 2480));
+    component.setStickyTransactionServer(null);
 
     assertThat(component.getUrl("command")).isEqualTo("http://localhost:2480/api/v1/command");
   }
@@ -1155,6 +1312,16 @@ class RemoteHttpComponentTest {
     assertThat(RemoteHttpComponent.computeWatchdogMs(0)).isEqualTo(30_000L);
   }
 
+  // Issue #8565: a streamed answer gets the same silence floor as a buffered call
+
+  @Test
+  void streamSilenceBudgetHasTheBufferedPathFloor() {
+    component.setTimeout(100);
+    assertThat(component.streamSilenceMs()).isEqualTo(30_000L);
+    component.setTimeout(120_000);
+    assertThat(component.streamSilenceMs()).isEqualTo(120_000L);
+  }
+
   /**
    * A server that accepts the connection, reads the request, and never responds exercises the case
    * the watchdog exists for (the per-request {@code HttpRequest} timeout does not cover it once
@@ -1163,7 +1330,7 @@ class RemoteHttpComponentTest {
    */
   @Test
   void sendWithWatchdogFiresWithinConfiguredWindowNotAThousandTimesLonger() throws Exception {
-    try (final ServerSocket serverSocket = new ServerSocket(0)) {
+    try (final ServerSocket serverSocket = LoopbackStubListener.bind()) {
       final int port = serverSocket.getLocalPort();
 
       final Thread serverThread = new Thread(() -> {
@@ -1219,7 +1386,7 @@ class RemoteHttpComponentTest {
    * {@code action} against its port. Used to exercise the client's retry loop across multiple attempts.
    */
   private void withHttpServer(final List<StubResponse> responses, final ServerAction action) throws Exception {
-    try (final ServerSocket serverSocket = new ServerSocket(0)) {
+    try (final ServerSocket serverSocket = LoopbackStubListener.bind()) {
       final int port = serverSocket.getLocalPort();
 
       final Thread serverThread = new Thread(() -> {
@@ -1260,7 +1427,7 @@ class RemoteHttpComponentTest {
    * before writing the response so the client does not block on the request body.
    */
   private void withOneShotHttp200Server(final String responseBody, final ServerAction action) throws Exception {
-    try (final ServerSocket serverSocket = new ServerSocket(0)) {
+    try (final ServerSocket serverSocket = LoopbackStubListener.bind()) {
       final int port = serverSocket.getLocalPort();
 
       final Thread serverThread = new Thread(() -> {

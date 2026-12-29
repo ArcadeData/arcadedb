@@ -25,9 +25,11 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.LeaderForwardContext;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.http.HttpServer;
+import com.arcadedb.server.security.ApiTokenTrustedProxies;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.utility.IPAddressBlocklist;
 import io.undertow.server.HttpServerExchange;
+import io.undertow.util.HeaderMap;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -53,8 +55,11 @@ import java.util.logging.Level;
  * Issue #7804 settled the two questions that left open: Studio renders the 412 through
  * {@code apiTokenTransportRefusal()} in {@code studio-security.js}, and a TLS-terminating reverse proxy can
  * vouch for the leg it terminated, but only from a peer address the operator listed in
- * {@link GlobalConfiguration#SERVER_API_TOKEN_TRUSTED_PROXIES} - see {@link #isTransportSafeForSecrets}.
- * With both in place the default is on since 26.10.1 (issue #7823); setting it back to false is the
+ * {@link GlobalConfiguration#SERVER_API_TOKEN_TRUSTED_PROXIES} - see {@link #isTransportSafeForSecrets}. The proxy
+ * reports the scheme through {@code X-Forwarded-Proto} or the RFC 7239 {@code Forwarded} header (issue #7822). The gRPC
+ * mint reads the same list, through the {@code x-forwarded-proto} and {@code forwarded} metadata keys, with the same
+ * {@link ApiTokenTrustedProxies} helpers (issue #7821).
+ * With both in place the default is on since 27.1.1 (issue #7823); setting it back to false is the
  * operator's explicit opt-out.
  * <p>
  * <b>On an HA cluster the mint is forwarded to the leader</b>, as {@code /server/users} is (issue #8109), and the
@@ -69,6 +74,8 @@ import java.util.logging.Level;
  */
 public class PostApiTokenHandler extends AbstractServerHttpHandler {
   static final String X_FORWARDED_PROTO = "X-Forwarded-Proto";
+  /** The RFC 7239 header, read with the same rule as {@link #X_FORWARDED_PROTO} (issue #7822). */
+  static final String FORWARDED         = "Forwarded";
 
   private final ServerControlPlane controlPlane;
 
@@ -82,17 +89,10 @@ public class PostApiTokenHandler extends AbstractServerHttpHandler {
       final JSONObject payload) throws IOException {
     checkRootUser(user);
 
-    final ContextConfiguration configuration = httpServer.getServer().getConfiguration();
-
-    // Parsed per request rather than cached so SET SERVER SETTING takes effect on the next mint. Minting is
-    // an administrative operation measured in units per day, and the list is a handful of entries, so the
-    // parse is not on any path where it could be measured.
-    final ExecutionResponse refusal = checkTransport(exchange.getRequestScheme(), exchange.getSourceAddress(),
-        joinForwardedProto(exchange.getRequestHeaders().get(X_FORWARDED_PROTO)),
-        parseTrustedProxies(configuration.getValueAsString(GlobalConfiguration.SERVER_API_TOKEN_TRUSTED_PROXIES)),
-        configuration.getValueAsBoolean(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT));
+    final ExecutionResponse refusal = transportRefusal(exchange, httpServer.getServer().getConfiguration(),
+        SecretOperation.API_TOKEN_MINT);
     if (refusal != null)
-      return refusalForThisLeg(refusal);
+      return refusal;
 
     // After the transport check, which is about the client's own connection and only this node can see it, and
     // before any validation of the request, which the leader does (issue #8109).
@@ -113,7 +113,10 @@ public class PostApiTokenHandler extends AbstractServerHttpHandler {
           payload.getLong("expiresAt", 0),
           payload.getJSONObject("permissions", new JSONObject()));
     } catch (final ServerControlPlane.AlreadyExistsException e) {
-      return new ExecutionResponse(409, new JSONObject().put("error", e.getMessage()).toString());
+      // Names the exception like every other error body does: 409 alone cannot tell a taken name from a lost update, so
+      // without it a remote client has nothing to type the conflict from (issue #10075)
+      return new ExecutionResponse(409, new JSONObject().put("error", e.getMessage()).put("detail", e.getMessage())
+          .put("exception", e.getClass().getName()).toString());
     } catch (final IllegalArgumentException e) {
       return new ExecutionResponse(400, new JSONObject().put("error", e.getMessage()).toString());
     }
@@ -124,23 +127,51 @@ public class PostApiTokenHandler extends AbstractServerHttpHandler {
   }
 
   /**
+   * The refusal to answer a request with when the connection it arrived on is not safe for what {@code operation} carries, or
+   * {@code null} to let it proceed. Shared by every route that carries secrets (issue #15716).
+   * <p>
+   * The settings are parsed per request rather than cached so SET SERVER SETTING takes effect on the next one. These are
+   * administrative operations measured in units per day, and the list is a handful of entries, so the parse is not on any path
+   * where it could be measured.
+   */
+  static ExecutionResponse transportRefusal(final HttpServerExchange exchange, final ContextConfiguration configuration,
+      final SecretOperation operation) {
+    final ExecutionResponse refusal = checkTransport(exchange.getRequestScheme(), exchange.getSourceAddress(),
+        forwardedProtoOf(exchange.getRequestHeaders()),
+        parseTrustedProxies(configuration.getValueAsString(GlobalConfiguration.SERVER_API_TOKEN_TRUSTED_PROXIES)),
+        operation.requiresSafeTransport(configuration), operation);
+    return refusal != null ? refusalForThisLeg(refusal, operation) : null;
+  }
+
+  /**
    * The transport refusal to answer on the connection this mint arrived on: {@code refusal} as {@link #checkTransport}
    * built it for a client, or - when that connection is a trusted hop from a follower that forwarded the mint - the
    * refusal the leader answers a mint a follower forwarded to it over a connection that is not safe for secrets
    * (issue #8109). The client's own leg was already checked by the follower, so "connect over TLS" would send the
    * client after the wrong connection: what is unprotected is the hop between the two nodes.
    */
-  static ExecutionResponse refusalForThisLeg(final ExecutionResponse refusal) {
-    return LeaderForwardContext.isAlreadyForwarded() ? forwardedHopRefusal() : refusal;
+  static ExecutionResponse refusalForThisLeg(final ExecutionResponse refusal, final SecretOperation operation) {
+    return LeaderForwardContext.isAlreadyForwarded() ? forwardedHopRefusal(operation) : refusal;
   }
 
-  private static ExecutionResponse forwardedHopRefusal() {
+  /**
+   * The answer of a follower that does not send a request to the leader, because its body carries the secret and the connection
+   * between the two nodes is not safe for it. The leader refuses it too, but only once the body has crossed the network.
+   */
+  static ExecutionResponse unsafeForwardRefusal(final SecretOperation operation) {
     return new ExecutionResponse(412, new JSONObject().put("error",
-        "API tokens can only be minted over HTTPS or from a loopback client, and this mint reached the cluster "
-            + "leader from another node over a connection that is neither: the token would cross the network between "
-            + "the two nodes in the clear. Enable HTTPS between the cluster nodes, send the request to the leader "
-            + "directly, or set " + GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey()
-            + "=false to allow it").toString());
+        operation.requirement + " over HTTPS or from a loopback client, and this " + operation.request + " would be forwarded to "
+            + "the cluster leader over a connection that is neither: " + operation.secret
+            + " would cross the network between the two nodes in the clear. "
+            + operation.remedies("Enable HTTPS between the cluster nodes", "send the request to the leader directly")).toString());
+  }
+
+  private static ExecutionResponse forwardedHopRefusal(final SecretOperation operation) {
+    return new ExecutionResponse(412, new JSONObject().put("error",
+        operation.requirement + " over HTTPS or from a loopback client, and this " + operation.request + " reached the cluster "
+            + "leader from another node over a connection that is neither: " + operation.secret
+            + " would cross the network between the two nodes in the clear. "
+            + operation.remedies("Enable HTTPS between the cluster nodes", "send the request to the leader directly")).toString());
   }
 
   /**
@@ -160,11 +191,16 @@ public class PostApiTokenHandler extends AbstractServerHttpHandler {
    * As above, additionally letting a reverse proxy the operator has listed vouch for the leg it terminated
    * (issue #7804).
    *
-   * @param forwardedProto the {@code X-Forwarded-Proto} header as received, or null
+   * @param forwardedProto every scheme the proxies reported, as {@link #forwardedProtoOf} flattens it, or null
    * @param trustedProxies the peers whose {@code forwardedProto} is worth reading, or null for none
    */
   static ExecutionResponse checkTransport(final String scheme, final InetSocketAddress peer,
       final String forwardedProto, final IPAddressBlocklist trustedProxies, final boolean requireSecure) {
+    return checkTransport(scheme, peer, forwardedProto, trustedProxies, requireSecure, SecretOperation.API_TOKEN_MINT);
+  }
+
+  private static ExecutionResponse checkTransport(final String scheme, final InetSocketAddress peer, final String forwardedProto,
+      final IPAddressBlocklist trustedProxies, final boolean requireSecure, final SecretOperation operation) {
     if (isTransportSafeForSecrets(scheme, peer, forwardedProto, trustedProxies))
       return null;
 
@@ -173,10 +209,10 @@ public class PostApiTokenHandler extends AbstractServerHttpHandler {
       // What is wrong is the connection it arrived on, which is the caller's to fix by reconnecting, not an
       // authorization decision to appeal.
       return new ExecutionResponse(412, new JSONObject().put("error",
-          "API tokens can only be minted over HTTPS or from a loopback client. Connect over TLS, set "
-              + GlobalConfiguration.SERVER_API_TOKEN_TRUSTED_PROXIES.getKey()
-              + " if a reverse proxy terminates TLS in front of this server, or set "
-              + GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey() + "=false to allow it")
+          operation.requirement + " over HTTPS or from a loopback client. "
+              + operation.remedies("Connect over TLS", "set " + GlobalConfiguration.SERVER_API_TOKEN_TRUSTED_PROXIES.getKey()
+              + " if a reverse proxy terminates TLS in front of this server") + ". "
+              + "If the request carries a Forwarded header, every element of it must include proto=https")
           .toString());
 
     LogManager.instance().log(PostApiTokenHandler.class, Level.WARNING,
@@ -187,79 +223,30 @@ public class PostApiTokenHandler extends AbstractServerHttpHandler {
     return null;
   }
 
-  /**
-   * Parses {@link GlobalConfiguration#SERVER_API_TOKEN_TRUSTED_PROXIES} into the matcher
-   * {@link #isTransportSafeForSecrets} consults. A list that does not parse yields an empty matcher, which
-   * trusts nobody: a typo in an allow-list has to deny, never widen. The operator is told at SEVERE, because
-   * the symptom on its own - mints refused from behind the proxy they did configure - does not point here.
-   * <p>
-   * {@link IPAddressBlocklist} is reused rather than copied: it is the codebase's one CIDR parser, it already
-   * rejects hostnames instead of resolving them, and duplicating a second matcher is how GHSA-67m7-7w7g-mpmh
-   * got its bypass. Read {@code isBlocked} here as "this address is in the set" - the class is a set matcher;
-   * only its callers decide whether membership allows or denies.
-   * <p>
-   * One consequence of that reuse is worth stating, since the class was written for a block-list and this is
-   * the one allow-list using it: it also matches an IPv6 address that merely <em>encodes</em> a listed IPv4
-   * one (IPv4-mapped, 6to4, Teredo, NAT64), so an entry of {@code 10.0.0.5} matches a peer arriving as
-   * {@code ::ffff:10.0.0.5}. That is the intended reading - it is the same host - and it does not widen the
-   * trust boundary, because a peer still has to complete a TCP handshake from the address it claims; an
-   * attacker able to do that from the operator's proxy address is already on the path and can read the
-   * cleartext leg without forging anything.
-   */
+  /** @see ApiTokenTrustedProxies#parse(String) */
   static IPAddressBlocklist parseTrustedProxies(final String csv) {
-    try {
-      return IPAddressBlocklist.parse(csv);
-    } catch (final IllegalArgumentException e) {
-      LogManager.instance().log(PostApiTokenHandler.class, Level.SEVERE,
-          "Ignoring the whole of %s ('%s'): %s. No reverse proxy is trusted to vouch for the transport of an API "
-              + "token mint until the list parses", null, GlobalConfiguration.SERVER_API_TOKEN_TRUSTED_PROXIES.getKey(),
-          csv, e.getMessage());
-      return IPAddressBlocklist.parse(null);
-    }
+    return ApiTokenTrustedProxies.parse(csv);
   }
 
   /**
-   * Flattens every {@code X-Forwarded-Proto} header on the request into the one comma-separated list
-   * {@link #forwardedProtoIsFullyEncrypted} checks, so that all of them are read and not just the first.
-   * <p>
-   * This is the difference between trusting the proxy and trusting whoever reached it. A proxy configured to
-   * <em>append</em> rather than overwrite leaves a client-supplied header in place and adds its own after it,
-   * so the request arrives carrying two values and the client wrote the first one. Reading only that first
-   * value would let a cleartext client send {@code X-Forwarded-Proto: https} and have it believed, which is
-   * the exact forgery the trusted-proxy list exists to prevent. Requiring every value instead makes an
-   * injected one useless: an injected {@code https} still leaves the proxy's own honest {@code http} in the
-   * list, and the mint is refused.
+   * Every scheme the request's proxies reported, from {@code X-Forwarded-Proto} and from the RFC 7239
+   * {@code Forwarded} header alike, as the one comma-separated list {@link #forwardedProtoIsFullyEncrypted} checks.
+   * The handler reads the headers through this method, so a test that drives it drives the live path.
    *
-   * @param values every value of the header, in order, or null when the header is absent
+   * @see ApiTokenTrustedProxies#reportedForwardedProto(Iterable, Iterable)
    */
-  static String joinForwardedProto(final Collection<String> values) {
-    if (values == null || values.isEmpty())
-      return null;
-
-    return String.join(",", values);
+  static String forwardedProtoOf(final HeaderMap headers) {
+    return ApiTokenTrustedProxies.reportedForwardedProto(headers.get(X_FORWARDED_PROTO), headers.get(FORWARDED));
   }
 
-  /**
-   * Whether every hop that reported a scheme in {@code X-Forwarded-Proto} encrypted its leg. The header carries
-   * one entry per proxy, oldest (the client's own leg) first; one cleartext hop anywhere in the chain put the
-   * response on a wire in the clear, and it does not matter which one. A blank or absent header reports nothing,
-   * and nothing is not https.
-   * <p>
-   * The {@code -1} limit is load-bearing, not tidiness. {@code String.split} discards trailing empty strings by
-   * default, so {@code "https,"} would come back as a single {@code ["https"]} and read as one fully-encrypted
-   * hop - while the interior form {@code "https,,https"} was refused. A client can send that trailing comma and
-   * a pass-through proxy forwards it unchanged, so the default limit turned an empty hop into a way past the
-   * check depending only on where in the string it sat (found reviewing PR #7824).
-   */
+  /** @see ApiTokenTrustedProxies#joinForwardedProto(Iterable) */
+  static String joinForwardedProto(final Collection<String> values) {
+    return ApiTokenTrustedProxies.joinForwardedProto(values);
+  }
+
+  /** @see ApiTokenTrustedProxies#forwardedProtoIsFullyEncrypted(String) */
   static boolean forwardedProtoIsFullyEncrypted(final String forwardedProto) {
-    if (forwardedProto == null || forwardedProto.isBlank())
-      return false;
-
-    for (final String hop : forwardedProto.split(",", -1))
-      if (!"https".equalsIgnoreCase(hop.trim()))
-        return false;
-
-    return true;
+    return ApiTokenTrustedProxies.forwardedProtoIsFullyEncrypted(forwardedProto);
   }
 
   /**
@@ -267,7 +254,8 @@ public class PostApiTokenHandler extends AbstractServerHttpHandler {
    * Either the transport is encrypted, or the peer is on the loopback interface, where the bytes never
    * reach a network - the same pair of conditions {@code GrpcTransportSecurityInterceptor} applies.
    * <p>
-   * Read from the live connection, and from {@code X-Forwarded-Proto} only when the peer that sent it is one
+   * Read from the live connection, and from {@code X-Forwarded-Proto} or {@code Forwarded} (see
+   * {@link #forwardedProtoOf}) only when the peer that sent it is one
    * the operator listed in {@link GlobalConfiguration#SERVER_API_TOKEN_TRUSTED_PROXIES}. The header is written
    * by whoever connected, and a caller asking for a token is exactly the caller who would forge it, so on its
    * own it proves nothing; what the list adds is an operator saying which peers are their own infrastructure
@@ -282,7 +270,7 @@ public class PostApiTokenHandler extends AbstractServerHttpHandler {
   }
 
   /**
-   * @param forwardedProto the {@code X-Forwarded-Proto} header as received, or null
+   * @param forwardedProto every scheme the proxies reported, as {@link #forwardedProtoOf} flattens it, or null
    * @param trustedProxies the peers whose {@code forwardedProto} is worth reading, or null for none
    *
    * @see #isTransportSafeForSecrets(String, InetSocketAddress)

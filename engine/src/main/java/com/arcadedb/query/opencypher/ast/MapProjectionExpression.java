@@ -19,8 +19,11 @@
 package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.database.Document;
+import com.arcadedb.function.geo.CypherPointFunction;
+import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.LinkedHashMap;
@@ -38,6 +41,12 @@ import java.util.Map;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class MapProjectionExpression implements Expression {
+
+  private final String variableName;
+  private final List<ProjectionElement> elements;
+  private final String text;
+  // True when any element is .*: all properties are copied once, before every other item, wherever .* is written (issue #14017)
+  private final boolean includeAllProperties;
 
   /**
    * Represents a single element in the map projection.
@@ -97,14 +106,17 @@ public class MapProjectionExpression implements Expression {
     }
   }
 
-  private final String variableName;
-  private final List<ProjectionElement> elements;
-  private final String text;
-
   public MapProjectionExpression(final String variableName, final List<ProjectionElement> elements, final String text) {
     this.variableName = variableName;
     this.elements = elements;
     this.text = text;
+    boolean all = false;
+    for (final ProjectionElement element : elements)
+      if (element.isAllProperties()) {
+        all = true;
+        break;
+      }
+    this.includeAllProperties = all;
   }
 
   @Override
@@ -114,21 +126,34 @@ public class MapProjectionExpression implements Expression {
     if (variable == null)
       return null;
 
+    DeletedEntityMarker.checkNotDeleted(variable);
+
     final Map<String, Object> projectedMap = new LinkedHashMap<>();
 
-    for (final ProjectionElement element : elements) {
-      if (element.isAllProperties()) {
-        // Add all properties from the source
-        addAllProperties(variable, projectedMap);
-      } else if (element.isPropertySelector()) {
-        // Add single property: .propertyName
-        final Object value = getProperty(variable, element.getPropertyName());
-        projectedMap.put(element.getPropertyName(), value);
-      } else if (element.isKeyExpression()) {
-        // Add computed value: key: expression
-        final Object value = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(element.getExpression(), result, context);
-        projectedMap.put(element.getKey(), value);
+    // .* is applied before every other item, wherever it is written: the explicit entries and the selectors after it override it, and one written before it
+    // is not overwritten by it, as in Neo4j (n {a: 9, .*} keeps a = 9, issue #14017)
+    // A repeated .* is copied once: the flag is computed in the constructor, so a row pays no pre-pass over the elements
+    if (includeAllProperties)
+      addAllProperties(variable, projectedMap);
+
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final ProjectionElement element : elements) {
+        if (element.isPropertySelector()) {
+          // Add single property: .propertyName
+          final Object value = getProperty(variable, element.getPropertyName());
+          projectedMap.put(element.getPropertyName(), value);
+          limit = ExpressionHeapLimit.addToLiteral(limit, context, "map projection", elements.size(), projectedMap, value);
+        } else if (element.isKeyExpression()) {
+          // Add computed value: key: expression
+          final Object value = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(element.getExpression(), result, context);
+          projectedMap.put(element.getKey(), value);
+          limit = ExpressionHeapLimit.addToLiteral(limit, context, "map projection", elements.size(), projectedMap, value);
+        }
       }
+    } finally {
+      if (limit != null)
+        limit.release();
     }
 
     return projectedMap;
@@ -154,7 +179,8 @@ public class MapProjectionExpression implements Expression {
     if (source instanceof Document)
       return ((Document) source).get(propertyName);
     else if (source instanceof Map)
-      return ((Map<?, ?>) source).get(propertyName);
+      // a point answers its field names in any letter case, as p.X does (issue #15385)
+      return CypherPointFunction.readField((Map<?, ?>) source, propertyName);
     else if (source instanceof Result)
       return ((Result) source).getProperty(propertyName);
     return null;
@@ -164,6 +190,18 @@ public class MapProjectionExpression implements Expression {
   public boolean isAggregation() {
     for (final ProjectionElement element : elements)
       if (element.isKeyExpression() && element.getExpression().isAggregation())
+        return true;
+    return false;
+  }
+
+  /**
+   * An aggregate in a computed entry, direct or nested ({@code p{.name, friends: collect(f.name)}}), makes the projection
+   * an aggregation too (issue #11770).
+   */
+  @Override
+  public boolean containsAggregation() {
+    for (final ProjectionElement element : elements)
+      if (element.isKeyExpression() && element.getExpression().containsAggregation())
         return true;
     return false;
   }

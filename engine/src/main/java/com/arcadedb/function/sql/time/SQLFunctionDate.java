@@ -27,6 +27,7 @@ import com.arcadedb.utility.DateUtils;
 import java.time.DateTimeException;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.Map;
@@ -55,9 +56,12 @@ public class SQLFunctionDate extends SQLFunctionAbstract {
     final LocalDateTime date;
 
     if (params.length == 0 || params[0] == null)
-      date = LocalDateTime.now();
+      // the instant as a UTC wall clock, which is how the engine stores a DATETIME - the same reading as sysdate() (issue #8892)
+      date = LocalDateTime.now(ZoneOffset.UTC);
     else if (params[0] instanceof Number number)
-      date = DateUtils.millisToLocalDateTime(number.longValue(), null);
+      // issue #10850: a whole number of milliseconds - longValue() read 1.9 as 1. Issue #14649: the instant as a UTC wall
+      // clock, as date() and number.asDateTime() read it; the JVM's zone moved it by that zone's offset
+      date = DateUtils.localDateTimeFromEpochMillis(requireWholeLongArgument(NAME, number, "millis"));
     else if (params[0] instanceof String dateAsString) {
       try {
         // params[1] can be a format string (positional) or a full options map { format, timezone }.
@@ -81,17 +85,19 @@ public class SQLFunctionDate extends SQLFunctionAbstract {
           // INSERT accepts - including the SQL timestamp with a fractional second. This used to guess the pattern
           // from the string's LENGTH and answer null for anything that matched neither, which is how
           // date('2024-02-29 13:45:10.123456') became an empty result (issue #8090). The `timezone` option keeps
-          // the effect it had here before: none, since neither this chain nor a zone-less pattern reads a zone out
-          // of the text - it applies to a pattern that carries zone fields, which is the explicit-format path below.
+          // the effect it had here before: none, since this chain reads no zone out of a text that names none - it is
+          // the zone such a text was written in on the explicit-format path below (issue #10596).
           // It is still CHECKED, though. Before this chain existed, a length-matched string went through
           // formatterFor(), so an unknown zone id was reported as a client error even on this path; an id that
           // cannot exist is a mistake in the call whether or not this branch has anything to apply it to, and
           // quietly ignoring it is the thing issue #6388 set out to stop.
           validateZone(timezone);
 
-          date = DateUtils.parseDateTimeKeepingWallClock(context.getDatabase(), dateAsString);
+          date = DateUtils.parseDateTime(context.getDatabase(), dateAsString);
         } else
-          date = LocalDateTime.parse(dateAsString, formatterFor(format, timezone, context));
+          // The same rule as the chain above, for the pattern the caller named (issue #10596): a text that names an offset or a
+          // zone is stored as the instant it names, and `timezone` is where a text that names none was written
+          date = DateUtils.parseDateTimeWithFormat(dateAsString, formatterFor(format), timezone == null ? null : zoneOf(timezone));
       } catch (final DateTimeParseException e) {
         // THE VALUE DOES NOT MATCH THE FORMAT: NOT AN ERROR, THE DOCUMENTED ANSWER IS NULL. THE ARGUMENTS THEMSELVES
         // BEING WRONG IS A DIFFERENT STORY AND IS RAISED BY formatterFor() BELOW.
@@ -104,29 +110,19 @@ public class SQLFunctionDate extends SQLFunctionAbstract {
   }
 
   /**
-   * Builds the formatter for the requested pattern and zone. A malformed pattern ({@code IllegalArgumentException}
-   * out of {@code appendPattern}) and an unknown zone id ({@code ZoneRulesException}, a {@link DateTimeException} but
-   * NOT a {@link DateTimeParseException}) both escaped the caller's catch and surfaced as raw JDK exceptions - an
+   * Builds the formatter for the requested pattern. A malformed pattern ({@code IllegalArgumentException} out of
+   * {@code appendPattern}) and an unknown zone id ({@code ZoneRulesException}, a {@link DateTimeException} but NOT a
+   * {@link DateTimeParseException}, see {@link #zoneOf}) both escaped the caller's catch and surfaced as raw JDK exceptions - an
    * HTTP 500 for what is a mistake in the call (issue #6388). They are raised here as a typed client error instead,
    * deliberately NOT folded into the {@code return null} above: a value that does not match its format is an
    * ordinary miss, a format that cannot exist is a query to fix.
    */
-  private static DateTimeFormatter formatterFor(final String format, final String timezone, final CommandContext context) {
-    final DateTimeFormatter formatter;
+  private static DateTimeFormatter formatterFor(final String format) {
     try {
-      formatter = DateUtils.getFormatter(format);
+      return DateUtils.getFormatter(format);
     } catch (final IllegalArgumentException e) {
       throw new IllegalArgumentException(NAME + "() received an invalid date format '" + format + "': " + e.getMessage(), e);
     }
-
-    return formatter.withZone(zoneFor(timezone, context));
-  }
-
-  /**
-   * Resolves the zone the call named, falling back to the schema's.
-   */
-  private static ZoneId zoneFor(final String timezone, final CommandContext context) {
-    return timezone == null ? context.getDatabase().getSchema().getZoneId() : zoneOf(timezone);
   }
 
   /**
@@ -145,6 +141,15 @@ public class SQLFunctionDate extends SQLFunctionAbstract {
     } catch (final DateTimeException e) {
       throw new IllegalArgumentException(NAME + "() received an unknown time zone id '" + timezone + "'", e);
     }
+  }
+
+  /**
+   * A date built from an argument depends on that argument and on the database's datetime format and zone, which stay fixed while
+   * a statement executes; with no argument, or a null one, it is the clock (issue #13523).
+   */
+  @Override
+  public boolean isConstantForArguments(final Object[] arguments) {
+    return arguments.length > 0 && arguments[0] != null;
   }
 
   public String getSyntax() {

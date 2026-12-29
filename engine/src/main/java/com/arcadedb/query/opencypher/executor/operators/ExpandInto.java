@@ -20,13 +20,17 @@ package com.arcadedb.query.opencypher.executor.operators;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.EdgeIdentitySet;
+import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
+import com.arcadedb.query.opencypher.InternalVariables;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.executor.SelfLoops;
+import com.arcadedb.query.opencypher.executor.SubqueryPlans;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -44,11 +48,11 @@ import java.util.Set;
 /**
  * Physical operator that walks the relationships between two vertices the plan has already bound.
  * <p>
- * KEY OPTIMIZATION: the edge list of the source is filtered on the neighbour pointer stored beside
- * each edge pointer in the segment ({@code GraphEngine.getEdgesConnectedTo}), so an edge that does
- * not reach the target is rejected by two primitive comparisons instead of a record load. On a hub
- * vertex that is the difference between answering a question about one edge and reading its whole
- * edge list.
+ * KEY OPTIMIZATION: the edge list is filtered on the neighbour pointer stored beside each edge
+ * pointer in the segment ({@code GraphEngine.getEdgesConnectedTo}), so an edge that does not reach
+ * the other end is rejected by two primitive comparisons instead of a record load, and the list read
+ * is the shorter of the two ends' (issue #11699). On a hub vertex that is the difference between
+ * answering a question about one edge and reading its whole edge list.
  * <p>
  * Example query:
  * MATCH (a:Person {id: 1}), (b:Person {id: 2})
@@ -60,7 +64,8 @@ import java.util.Set;
  * relationship. Answering it once per input row under-counts every cycle and every multigraph pattern
  * (issue #5663).
  * <p>
- * Cost: O(degree(source)) pointer comparisons plus one record load per emitted row
+ * Cost: O(min(degree(source), degree(target))) pointer comparisons plus one record load per emitted
+ * row; O(degree(source)) over an edge type that stores no incoming side, read from the source only
  * Cardinality: input rows * the number of relationships joining the pair
  */
 public class ExpandInto extends AbstractPhysicalOperator {
@@ -75,6 +80,10 @@ public class ExpandInto extends AbstractPhysicalOperator {
   // Synthetic row property name under which to stash this hop's edge when edgeVariable is null but
   // the edge is still needed by later same-clause hops for the uniqueness check.
   private String          edgeTrackingVar;
+  // See setStatementWrites()
+  private boolean         statementWrites;
+  // See setRelationshipFilter()
+  private RelationshipFilter relationshipFilter;
 
   public ExpandInto(final PhysicalOperator child, final String sourceVariable,
                     final String targetVariable, final String edgeVariable,
@@ -100,23 +109,56 @@ public class ExpandInto extends AbstractPhysicalOperator {
     this.edgeTrackingVar = edgeTrackingVar;
   }
 
+  /**
+   * Makes the hop load each relationship it binds to a name, as {@link ExpandAll} and the steps do by reaching its other end. The walk
+   * of a bound pair hands the relationship over unread, and a DELETE of an earlier row may have removed its record by the time a
+   * later clause asks for its ends: {@code UNWIND [1, 1] AS k MATCH (n {id: k})-[r]->(n) DETACH DELETE endNode(r)} (issue #15960).
+   * A statement that only reads loads a relationship where it is read. The body of a subquery that only reads may be one of a statement
+   * that writes, which the hop asks its context (#15593).
+   */
+  public void setStatementWrites(final boolean statementWrites) {
+    this.statementWrites = statementWrites;
+  }
+
+  /** Makes the hop keep only the relationships that pass the property map and the {@code WHERE} of their pattern (#15593); null for none. */
+  public void setRelationshipFilter(final RelationshipFilter relationshipFilter) {
+    this.relationshipFilter = relationshipFilter;
+  }
+
+  public RelationshipFilter getRelationshipFilter() {
+    return relationshipFilter;
+  }
+
   @Override
   public ResultSet execute(final CommandContext context, final int nRecords) {
+    return expand(context, nRecords, child.execute(context, nRecords));
+  }
+
+  /**
+   * Expands the pairs of {@code inputResults} instead of the rows of the child, which is not executed: an operator that
+   * decides per row how the hop is answered hands this hop the pairs it sought (issue #11715). Closing the result closes
+   * {@code inputResults}.
+   */
+  public ResultSet expand(final CommandContext context, final int nRecords, final ResultSet inputResults) {
     // Bounds this operator's row loop by the command deadline - see WorkGuard for why between-batches is
     // not enough (issue #6266).
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
-    final ResultSet inputResults = child.execute(context, nRecords);
     // Both ends are bound, so an edge no vertex stores on its incoming side is still found from the end that stores it
     // (issue #8625)
     final boolean fromEachSource = IncomingEdgeLookup.isIncomingSideMissing(context.getDatabase().getSchema(),
         direction.toArcadeDirection(), edgeTypes);
+    final boolean loadsRelationships = edgeVariable != null && (statementWrites || SubqueryPlans.inAStatementThatWrites(context));
 
     return new ResultSet() {
       private       Result         currentInputResult       = null;
       private       Iterator<Edge> edgeIterator             = null;
       // Edge RIDs already bound by same-clause preceding rel vars in the current input row.
-      // Computed once per input row, queried per edge.
+      // Computed at most once per input row, when the pair yields its first relationship, and queried per edge:
+      // most rows of a pattern closing a cycle join no relationship at all, and collecting the set for each of
+      // them cost about a fifth of the hop (issue #15427).
       private       EdgeIdentitySet currentInputUsedEdgeRids = null;
+      private       boolean         usedEdgeRidsCollected    = false;
+      private RelationshipFilter.RowTest relationshipTest      = null; // of the current input row, null without a filter
       private final List<Result>   buffer                   = new ArrayList<>();
       private       int            bufferIndex              = 0;
       private       boolean        finished                 = false;
@@ -167,16 +209,36 @@ public class ExpandInto extends AbstractPhysicalOperator {
             edgeIterator = fromEachSource ?
                 connectingEdgesFromEachSource(sourceVertex, targetVertex) :
                 connectingEdges(sourceVertex, targetVertex);
-            currentInputUsedEdgeRids = collectUsedEdgeRids(currentInputResult);
+            currentInputUsedEdgeRids = null;
+            usedEdgeRidsCollected = false;
             continue;
           }
 
           final Edge edge = edgeIterator.next();
 
+          if (!usedEdgeRidsCollected) {
+            currentInputUsedEdgeRids = collectUsedEdgeRids(currentInputResult);
+            usedEdgeRidsCollected = true;
+            // The row binds both ends, which the WHERE of the relationship may read
+            relationshipTest = relationshipFilter != null ? relationshipFilter.forRow(currentInputResult, null, context) : null;
+          }
+
           // Cypher path isomorphism: each relationship of a MATCH pattern must be a distinct edge.
           // The set is null when no same-clause rel var is bound, so the check is free.
           if (currentInputUsedEdgeRids != null && currentInputUsedEdgeRids.contains(edge.getIdentity()))
             continue;
+
+          if (relationshipTest != null && !relationshipTest.test(edge, null))
+            continue;
+
+          if (loadsRelationships)
+            try {
+              edge.getOut();
+            } catch (final RecordNotFoundException e) {
+              // Ghost edge, as in ExpandAll: a pointer to a relationship that is gone cannot contribute a row
+              GhostEdgeReporter.reportSkipped(e);
+              continue;
+            }
 
           final ResultInternal result = ResultInternal.copyBindings(currentInputResult, 2);
 
@@ -200,8 +262,8 @@ public class ExpandInto extends AbstractPhysicalOperator {
    * Returns the relationships joining the two bound vertices, in the pattern's direction and of the
    * pattern's types, each one exactly once.
    * <p>
-   * The engine walks the source's edge segments rejecting on the neighbour pointer, so only the edges
-   * that actually reach the target are materialised.
+   * The engine walks the edge segments of whichever end has the shorter list (issue #11699), rejecting
+   * on the neighbour pointer, so only the edges that actually join the pair are materialised.
    * <p>
    * The {@link Vertex#getEdges} branch is for a source handle that is not a {@link VertexInternal},
    * which the plan does not produce today - every vertex an operator binds comes from a scan, a seek
@@ -222,7 +284,7 @@ public class ExpandInto extends AbstractPhysicalOperator {
       connecting = ((DatabaseInternal) source.getDatabase()).getGraphEngine()
           .getEdgesConnectedTo(internalSource, arcadeDirection, target.getIdentity(), edgeTypes);
     else
-      connecting = reachingTarget(source.getEdges(arcadeDirection, edgeTypes).iterator(),
+      connecting = reachingTarget(source.getEdges(arcadeDirection, edgeTypes).iterator(), source.getIdentity(),
           target.getIdentity(), arcadeDirection);
 
     return arcadeDirection == Vertex.DIRECTION.BOTH ? SelfLoops.deduplicatingEdges(connecting) : connecting;
@@ -252,14 +314,15 @@ public class ExpandInto extends AbstractPhysicalOperator {
     if (from instanceof VertexInternal internal)
       return ((DatabaseInternal) from.getDatabase()).getGraphEngine()
           .getEdgesConnectedTo(internal, Vertex.DIRECTION.OUT, to.getIdentity(), edgeTypes);
-    return reachingTarget(from.getEdges(Vertex.DIRECTION.OUT, edgeTypes).iterator(), to.getIdentity(),
+    return reachingTarget(from.getEdges(Vertex.DIRECTION.OUT, edgeTypes).iterator(), from.getIdentity(), to.getIdentity(),
         Vertex.DIRECTION.OUT);
   }
 
   /**
-   * Lazily keeps the edges whose far endpoint is {@code target}, one at a time.
+   * Lazily keeps the edges whose far endpoint is {@code target}, one at a time. For an undirected hop the far end is
+   * the one that is not {@code source}, so a source that is also the target matches only its self-loops (issue #9349).
    */
-  private static Iterator<Edge> reachingTarget(final Iterator<Edge> edges, final RID target,
+  private static Iterator<Edge> reachingTarget(final Iterator<Edge> edges, final RID source, final RID target,
       final Vertex.DIRECTION direction) {
     return new Iterator<>() {
       private Edge nextEdge = null;
@@ -271,7 +334,8 @@ public class ExpandInto extends AbstractPhysicalOperator {
         while (edges.hasNext()) {
           final Edge candidate = edges.next();
           final boolean reaches = direction == Vertex.DIRECTION.BOTH ?
-              candidate.getOut().equals(target) || candidate.getIn().equals(target) :
+              (candidate.getOut().equals(source) && candidate.getIn().equals(target)) ||
+                  (candidate.getIn().equals(source) && candidate.getOut().equals(target)) :
               (direction == Vertex.DIRECTION.OUT ? candidate.getIn() : candidate.getOut()).equals(target);
           if (reaches) {
             nextEdge = candidate;
@@ -314,7 +378,7 @@ public class ExpandInto extends AbstractPhysicalOperator {
     sb.append(indent).append("+ ExpandInto");
     sb.append("(").append(sourceVariable);
     sb.append(")-[");
-    if (edgeVariable != null) {
+    if (edgeVariable != null && !InternalVariables.isInternal(edgeVariable)) {
       sb.append(edgeVariable);
     }
     if (edgeTypes != null && edgeTypes.length > 0) {
@@ -323,6 +387,8 @@ public class ExpandInto extends AbstractPhysicalOperator {
     sb.append("]-");
     sb.append(direction == Direction.OUT ? ">" : direction == Direction.IN ? "<" : "");
     sb.append("(").append(targetVariable).append(")");
+    if (relationshipFilter != null)
+      sb.append(" [filter: ").append(relationshipFilter.describe()).append("]");
     sb.append(" [cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);
     sb.append("] ⭐ BOUND-TARGET\n");

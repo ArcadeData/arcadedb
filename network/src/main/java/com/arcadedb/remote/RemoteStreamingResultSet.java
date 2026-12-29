@@ -18,7 +18,9 @@
  */
 package com.arcadedb.remote;
 
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
@@ -35,22 +37,31 @@ import java.util.logging.Level;
  * instead of the whole result.
  * <p>
  * The stream is self-delimiting. A {@code record} line is a row; the {@code stats} line is the trailer and ends
- * the iteration; an {@code error} line is a failure the server raised after it had already answered 200, and is
+ * the iteration (for a {@code SELECT ... FACETS} query it carries the facets, kept for {@link #getFacets()}); an {@code error} line is a failure the server raised after it had already answered 200, and is
  * rethrown here because the status code could no longer carry it. A stream that ends without any of the three -
  * a dropped connection - is reported as such rather than silently read as an empty or complete result, which is
  * the failure mode a bare line-per-row encoding would have.
+ * <p>
+ * The {@code error} line carries the {@code status}, {@code exception} and {@code exceptionArgs} the buffered encoding
+ * would have answered the same failure with (issue #8235). An error mapper rebuilds the typed exception from them
+ * (issue #8874), so a caller of the streamed encoding catches a retryable conflict as a {@link NeedRetryException}
+ * exactly as on the buffered one. A line the mapper cannot type - a server that predates #8235 sends only
+ * {@code message} - keeps the generic {@link RemoteException} it always raised.
  * <p>
  * {@link #close()} closes the underlying connection, so a caller that stops early does not leave it hanging;
  * it is idempotent, and reaching the trailer closes it too. Not thread-safe - a {@link ResultSet} never is.
  */
 public class RemoteStreamingResultSet implements ResultSet {
-  private final BufferedReader               reader;
-  private final Function<JSONObject, Result> rowMapper;
-  private final boolean                      warnOnTruncation;
+  private final BufferedReader                         reader;
+  private final Function<JSONObject, Result>           rowMapper;
+  private final boolean                                warnOnTruncation;
+  private final Function<JSONObject, RuntimeException> errorMapper;
+  private final Function<JSONObject, FacetResults>     facetsMapper;
 
-  private Result  next;
-  private boolean closed;
-  private boolean trailerSeen;
+  private Result       next;
+  private boolean      closed;
+  private boolean      trailerSeen;
+  private FacetResults facets;
 
   /**
    * @param reader    the response body, one JSON event per line
@@ -63,9 +74,31 @@ public class RemoteStreamingResultSet implements ResultSet {
    */
   public RemoteStreamingResultSet(final BufferedReader reader, final Function<JSONObject, Result> rowMapper,
       final boolean warnOnTruncation) {
+    this(reader, rowMapper, warnOnTruncation, null);
+  }
+
+  /**
+   * @param errorMapper turns the payload of an {@code error} line into the typed exception it stands for, or returns
+   *                    null when the line carries nothing to type it by. Then, and when the mapper itself is null, the
+   *                    failure is raised as a generic {@link RemoteException}
+   */
+  public RemoteStreamingResultSet(final BufferedReader reader, final Function<JSONObject, Result> rowMapper,
+      final boolean warnOnTruncation, final Function<JSONObject, RuntimeException> errorMapper) {
+    this(reader, rowMapper, warnOnTruncation, errorMapper, FacetResults::fromJSON);
+  }
+
+  /**
+   * @param facetsMapper turns the {@code facets} member of the trailer into the facets, decoding their values as
+   *                     {@code rowMapper} decodes a row's
+   */
+  public RemoteStreamingResultSet(final BufferedReader reader, final Function<JSONObject, Result> rowMapper,
+      final boolean warnOnTruncation, final Function<JSONObject, RuntimeException> errorMapper,
+      final Function<JSONObject, FacetResults> facetsMapper) {
     this.reader = reader;
     this.rowMapper = rowMapper;
     this.warnOnTruncation = warnOnTruncation;
+    this.errorMapper = errorMapper;
+    this.facetsMapper = facetsMapper;
   }
 
   @Override
@@ -75,8 +108,9 @@ public class RemoteStreamingResultSet implements ResultSet {
     if (closed)
       return false;
 
-    // A loop rather than a recursive call: a stream of blank lines is not something the server produces, but a
-    // proxy or a hostile peer can, and recursing once per line would turn that into a StackOverflowError.
+    // A loop rather than a recursive call: blank lines are how the server says it is alive while the next row is slow to
+    // produce (issue #8565), and a proxy or a hostile peer can send any number of them, so recursing once per line would
+    // turn that into a StackOverflowError.
     String line;
     while (true) {
       try {
@@ -124,19 +158,42 @@ public class RemoteStreamingResultSet implements ResultSet {
 
     if (event.has("stats")) {
       trailerSeen = true;
-      warnIfTruncated(event.getJSONObject("stats"));
+      final JSONObject stats = event.getJSONObject("stats");
+      if (stats.has("facets"))
+        try {
+          // the facets of a SELECT ... FACETS query ride in the trailer: kept for getFacets()
+          facets = facetsMapper.apply(stats.getJSONObject("facets"));
+        } catch (final RuntimeException e) {
+          close();
+          throw new RemoteException("Error while reading the facets of the streamed result", e);
+        }
+      warnIfTruncated(stats);
       close();
       return false;
     }
     if (event.has("error")) {
       trailerSeen = true;
-      final String message = event.getJSONObject("error").getString("message", "unknown error");
+      final JSONObject error = event.getJSONObject("error");
       close();
+      final RuntimeException typed = errorMapper != null ? errorMapper.apply(error) : null;
+      if (typed != null)
+        throw typed;
+      final String message = error.getString("message", "unknown error");
       throw new RemoteException("The server failed while streaming the result: " + message);
     }
 
     close();
     throw new RemoteException("Unrecognized event in the streamed result: " + line);
+  }
+
+  /**
+   * The facets of a {@code SELECT ... FACETS} query, from the {@code stats} trailer the server sends after the last row. Null until
+   * the rows have been consumed up to that line (this result set never reads ahead of the caller to find it), and null for any
+   * other statement.
+   */
+  @Override
+  public FacetResults getFacets() {
+    return facets;
   }
 
   @Override

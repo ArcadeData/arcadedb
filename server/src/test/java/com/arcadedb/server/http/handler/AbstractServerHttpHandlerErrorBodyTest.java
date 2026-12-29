@@ -19,8 +19,13 @@
 package com.arcadedb.server.http.handler;
 
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.ErrorConcealment;
 import com.arcadedb.server.http.HttpServer;
+import com.arcadedb.server.http.handler.AbstractServerHttpHandler.ErrorClassification;
+import com.arcadedb.server.http.handler.AbstractServerHttpHandler.ErrorLogKind;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.server.HttpServerExchange;
 import org.junit.jupiter.api.Test;
@@ -89,8 +94,54 @@ class AbstractServerHttpHandlerErrorBodyTest {
     assertThat(json.has("detail")).isFalse();
   }
 
+  /**
+   * Issue #15691: where a syntax error is, is three bounded numbers about the caller's own text, so they are sent in every
+   * mode, production included, while the message (the {@code detail}) stays concealed there. Studio marks the failing
+   * token from them.
+   */
   @Test
-  void buildDetailChainTerminatesOnDeepCycle() {
+  void aSyntaxErrorSendsItsPositionEvenWhereTheDetailIsConcealed() {
+    final CommandParsingException syntaxError = new CommandParsingException("Syntax error at line 2:4 - mismatched input 'return'")
+        .setPosition("MATCH (e\nreturn e", 2, 4, 6);
+
+    final JSONObject production = new JSONObject(handler.buildErrorBody(false, "Cannot execute command", syntaxError, null, null));
+    assertThat(production.has("detail")).isFalse();
+    assertThat(production.getString("exception")).isEqualTo(CommandParsingException.class.getName());
+    assertThat(production.getJSONObject("position").getInt("line")).isEqualTo(2);
+    assertThat(production.getJSONObject("position").getInt("column")).isEqualTo(4);
+    assertThat(production.getJSONObject("position").getInt("length")).isEqualTo(6);
+
+    final JSONObject development = new JSONObject(handler.buildErrorBody(true, "Cannot execute command", syntaxError, null, null));
+    assertThat(development.has("detail")).isTrue();
+    assertThat(development.getJSONObject("position").getInt("line")).isEqualTo(2);
+  }
+
+  @Test
+  void aSyntaxErrorWrappedInAnotherExceptionStillSendsItsPosition() {
+    final CommandSQLParsingException syntaxError = new CommandSQLParsingException("SQL syntax error at line 1, column 7: x");
+    syntaxError.setPosition("select 1 wher x", 1, 7, 1);
+    final CommandExecutionException wrapped = new CommandExecutionException("Error executing the command", syntaxError);
+
+    final JSONObject json = new JSONObject(handler.buildErrorBody(false, "Cannot execute command", wrapped, null, null));
+
+    assertThat(json.getString("exception")).isEqualTo(CommandExecutionException.class.getName());
+    assertThat(json.getJSONObject("position").getInt("column")).isEqualTo(7);
+  }
+
+  @Test
+  void aParsingFailureWithoutAPositionSaysSoAndAnyOtherFailureSaysNothing() {
+    // a null says the server knows the member and has none, which tells a current server from one that predates it
+    final CommandParsingException validation = new CommandParsingException("Unknown function 'nosuchfunction'");
+    final JSONObject body = new JSONObject(handler.buildErrorBody(false, "Cannot execute command", validation, null, null));
+    assertThat(body.has("position")).isTrue();
+    assertThat(body.isNull("position")).isTrue();
+
+    final IllegalArgumentException other = new IllegalArgumentException("not a syntax error");
+    assertThat(new JSONObject(handler.buildErrorBody(true, "Cannot execute command", other, null, null)).has("position")).isFalse();
+  }
+
+  @Test
+  void detailChainTerminatesOnDeepCycle() {
     // e -> a -> b -> a : the cycle closes back on an intermediate cause, not on the root or a direct
     // self-reference. The identity-based visited set must stop the walk instead of looping forever.
     final Throwable a = new RuntimeException("a-msg");
@@ -99,14 +150,45 @@ class AbstractServerHttpHandlerErrorBodyTest {
     a.initCause(b);
     b.initCause(a);
 
-    final String chain = AbstractServerHttpHandler.buildDetailChain(e);
+    final String chain = ErrorConcealment.detailChain(e);
 
     assertThat(chain).isEqualTo("e-msg -> a-msg -> b-msg");
+  }
+
+  /**
+   * Issue #8899: the streamed error line carries the classification's Retry-After as an integer {@code retryAfter},
+   * and a value that is not a number of seconds (HTTP also allows a date in the header) is left out rather than
+   * thrown, since a throw there would cut a stream whose 200 is already on the wire instead of reporting the failure.
+   */
+  @Test
+  void streamedErrorLineCarriesNumericRetryAfterAndSkipsANonNumericOne() {
+    final HttpServerExchange exchange = new HttpServerExchange(null);
+    final IllegalStateException failure = new IllegalStateException("busy");
+
+    final JSONObject numeric = handler.buildStreamedErrorLine(exchange,
+        new ErrorClassification(503, "Cannot execute command", failure, "7", ErrorLogKind.RETRYABLE, "7"));
+    assertThat(numeric.getInt("status")).isEqualTo(503);
+    assertThat(numeric.getLong("retryAfter")).isEqualTo(7L);
+
+    final JSONObject date = handler.buildStreamedErrorLine(exchange,
+        new ErrorClassification(503, "Cannot execute command", failure, null, ErrorLogKind.RETRYABLE,
+            "Wed, 21 Oct 2026 07:28:00 GMT"));
+    assertThat(date.getInt("status")).isEqualTo(503);
+    assertThat(date.has("retryAfter")).isFalse();
+
+    final JSONObject none = handler.buildStreamedErrorLine(exchange,
+        new ErrorClassification(500, "Internal error", failure, null, ErrorLogKind.INTERNAL_COMMAND));
+    assertThat(none.has("retryAfter")).isFalse();
   }
 
   private static class TestHandler extends AbstractServerHttpHandler {
     TestHandler(final HttpServer httpServer) {
       super(httpServer);
+    }
+
+    @Override
+    protected boolean isProductionMode() {
+      return true;
     }
 
     @Override

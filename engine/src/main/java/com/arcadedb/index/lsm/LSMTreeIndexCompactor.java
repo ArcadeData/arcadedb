@@ -20,14 +20,20 @@ package com.arcadedb.index.lsm;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
+import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.ImmutablePage;
 import com.arcadedb.engine.PageId;
+import com.arcadedb.exception.PageCorruptionException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.BinarySerializer;
+import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
+import com.arcadedb.utility.LockManager;
 
 import java.io.IOException;
 import java.util.*;
@@ -37,6 +43,8 @@ public class LSMTreeIndexCompactor {
   private static final ThreadLocal<CompactionTestHook> COMPACTION_TEST_HOOK = new ThreadLocal<>();
 
   private boolean debug = false;
+  // The commit lock of the mutable file while this compaction holds it, -1 otherwise (issue #12206)
+  private int     lockedMutableFileId = -1;
 
   static void setCompactionTestHook(final CompactionTestHook hook) {
     if (hook == null)
@@ -68,10 +76,147 @@ public class LSMTreeIndexCompactor {
     // reclaim compacted files retired by previous full compactions once their readers are gone
     mainIndex.dropRetiredCompactedIndexes();
 
+    // Before the commit lock below (issue #14339): the wait for the flush can last twice arcadedb.flushAllPagesTimeout, and no commit
+    // writes to the compacted file, which only this compaction changes
+    final LSMTreeIndexCompacted compactedIndex = mutableIndex.getSubIndex();
+    if (compactedIndex != null)
+      settleOwedRollback(mainIndex, compactedIndex);
+
+    // The pages up to the last SEALED one are merged without a lock: a commit writes only into the last page of the file, a
+    // sealed page never changes again, and the swap copies the pages after it under the commit lock. With no sealed page (the
+    // state every swap leaves behind: the empty first page that keeps the header and the open page it carried over) the merge
+    // has to take the open page, which commits are still writing into, and the swap then copies nothing. So the commit lock is
+    // held from before that page is read until the swap: without it, what a commit wrote to the page in between reached
+    // neither the compacted series nor the new mutable file, and went with the old file (issue #12206)
+    final int lastSealedPage = findLastSealedPage(mutableIndex, totalPages);
+    if (lastSealedPage < 0)
+      lockMutableFile(mainIndex, mutableIndex);
+    try {
+      // under the lock no commit writes to the file: every page is merged, the open one included
+      final int lastPageToMerge = lastSealedPage < 0 ? mutableIndex.getTotalPages() - 1 : lastSealedPage;
+      return compactPages(mainIndex, mutableIndex, lastPageToMerge, startTime);
+    } finally {
+      releaseMutableFileLock(database);
+    }
+  }
+
+  /**
+   * The last page of the mutable file no commit can write to any more, or -1 when there is none. A commit writes only into
+   * the last page and seals it once it is full, before it adds the next one, so every page before the last sealed one is
+   * sealed too, but for the empty first page a swap leaves behind, which is never written.
+   */
+  private static int findLastSealedPage(final LSMTreeIndexMutable mutableIndex, final int totalPages) throws IOException {
+    final DatabaseInternal database = mutableIndex.getDatabase();
+    for (int pageIndex = totalPages - 1; pageIndex > -1; --pageIndex) {
+      final ImmutablePage page = database.getPageManager()
+          .getImmutablePage(new PageId(database, mutableIndex.getFileId(), pageIndex), mutableIndex.getPageSize(), false, false);
+      // a blank page reads as not mutable: it would be taken for the last sealed page, and the open page above it would never be merged
+      requireWrittenPage(mutableIndex, page);
+      if (!mutableIndex.isMutable(page))
+        return pageIndex;
+    }
+    return -1;
+  }
+
+  /**
+   * Fails when {@code page} of the index reads as one nobody wrote (issue #14428). A compaction merges the pages it reads and then
+   * drops them, and a page that reads as all zeros has no entries and raises no error, so merging it loses what the page held
+   * for good: the records stay with no entry in the index, and the unique lookups miss keys that exist. An index file has no
+   * never-written holes (see {@link LSMTreeIndexAbstract#isBlankPage}), so a blank page means the storage returned wrong bytes.
+   * Refusing to go on keeps the old files, which is the only copy of what the storage still returns correctly, and tells the
+   * operator at SEVERE with the file and the page number.
+   * <p>
+   * Costs two integer reads of a page the caller has already loaded.
+   *
+   * @throws PageCorruptionException when the page reads as blank
+   */
+  static void requireWrittenPage(final LSMTreeIndexAbstract index, final BasePage page) throws PageCorruptionException {
+    if (!index.isBlankPage(page))
+      return;
+
+    final String message = String.format(
+        "Refusing to compact index '%s': page %d of its file '%s' (fileId=%d) reads as blank (version=%d, valuesFreePosition=%d). "
+            + "No page of an index file is ever left unwritten, so the storage returned wrong bytes for a region that held data. "
+            + "Merging it would drop its entries for good, so the old files are kept and the compaction fails. "
+            + "Check the storage, then rebuild the index",
+        index.getName(), page.getPageId().getPageNumber(), index.getComponentFile().getFileName(), index.getFileId(),
+        page.getVersion(), index.getValuesFreePosition(page));
+    LogManager.instance().log(index, Level.SEVERE, message);
+    throw new PageCorruptionException(message);
+  }
+
+  /**
+   * The cursor of a page of the mutable file, which fails on a page that reads as blank (see {@link #requireWrittenPage}). The page
+   * that is checked is the one the cursor reads: it is loaded once.
+   */
+  private static LSMTreeIndexUnderlyingPageCursor newCheckedPageIterator(final LSMTreeIndexMutable mutableIndex,
+      final int pageNumber) throws IOException {
+    final DatabaseInternal database = mutableIndex.getDatabase();
+    final BasePage page = database.getTransaction()
+        .getPageForAbsoluteReads(new PageId(database, mutableIndex.getFileId(), pageNumber), mutableIndex.getPageSize());
+    requireWrittenPage(mutableIndex, page);
+    return mutableIndex.newPageIterator(page, -1, true);
+  }
+
+  /**
+   * Takes the lock commits take on the mutable file, waiting as long as a commit waits for it. The swap and the drop of the
+   * replaced file ask for it on the same thread and find it held.
+   *
+   * @throws TimeoutException when the commits did not leave the file free in time: {@link LSMTreeIndex#compact()} leaves the
+   *                          compaction to a later round
+   */
+  private void lockMutableFile(final LSMTreeIndex mainIndex, final LSMTreeIndexMutable mutableIndex) {
+    final DatabaseInternal database = mutableIndex.getDatabase();
+    final int fileId = mutableIndex.getFileId();
+    final LockManager.LOCK_STATUS locked = database.getTransactionManager().tryLockFile(fileId,
+        database.getConfiguration().getValueAsLong(GlobalConfiguration.COMMIT_LOCK_TIMEOUT), Thread.currentThread());
+    if (locked == LockManager.LOCK_STATUS.NO)
+      throw new TimeoutException("Cannot compact index '" + mainIndex.getName() + "': timeout locking file " + fileId);
+    if (locked == LockManager.LOCK_STATUS.YES)
+      lockedMutableFileId = fileId;
+  }
+
+  /**
+   * Lets the commits of the index in again, as soon as the swap is in: what follows it (the retirement of the compacted file a
+   * full compaction replaced) takes the lock of another file of the index, which a commit waiting for this one may already
+   * hold. Idempotent.
+   */
+  private void releaseMutableFileLock(final DatabaseInternal database) {
+    if (lockedMutableFileId < 0)
+      return;
+    final int fileId = lockedMutableFileId;
+    lockedMutableFileId = -1;
+    database.getTransactionManager().unlockFile(fileId, Thread.currentThread());
+  }
+
+  /**
+   * Swaps the result of the round in, unless another thread has the database to itself (issue #14339, see
+   * {@link LocalDatabase#tryLockForIndexSwap()}).
+   *
+   * @throws TimeoutException when it has: nothing was published, the caller undoes the round and {@link LSMTreeIndex#compact()}
+   *                          schedules another one
+   */
+  private static LSMTreeIndexMutable swap(final LSMTreeIndex mainIndex, final int startingFromPage,
+      final LSMTreeIndexCompacted compactedIndex) {
+    final LocalDatabase database = (LocalDatabase) mainIndex.getMutableIndex().getDatabase().getEmbedded();
+    if (!database.tryLockForIndexSwap()) {
+      mainIndex.setSwapRefused();
+      throw new TimeoutException("Cannot compact index '" + mainIndex.getName() + "' now: a schema change is in progress");
+    }
+    try {
+      return mainIndex.splitIndex(startingFromPage, compactedIndex);
+    } finally {
+      database.unlockAfterIndexSwap();
+    }
+  }
+
+  private boolean compactPages(final LSMTreeIndex mainIndex, final LSMTreeIndexMutable mutableIndex, final int lastPageToMerge,
+      final long startTime) throws IOException, InterruptedException {
+    final DatabaseInternal database = mutableIndex.getDatabase();
     LSMTreeIndexCompacted compactedIndex = mutableIndex.getSubIndex();
 
-    if (compactedIndex != null && isFullCompactionDue(database, compactedIndex)) {
-      final Boolean fullResult = compactFull(mainIndex, mutableIndex, compactedIndex, startTime);
+    if (compactedIndex != null && isFullCompactionDue(database, mainIndex, compactedIndex)) {
+      final Boolean fullResult = compactFull(mainIndex, mutableIndex, compactedIndex, lastPageToMerge, startTime);
       if (fullResult != null)
         return fullResult;
       // the full merge could not run in a single pass (RAM bound): fall back to an incremental round
@@ -82,6 +227,7 @@ public class LSMTreeIndexCompactor {
       // CREATE A NEW INDEX
       compactedIndex = mutableIndex.createNewForCompaction();
       mutableIndex.getDatabase().getSchema().getEmbedded().registerFile(compactedIndex);
+      compactedIndex.setEntryCount(0);
       createdCompactedIndex = true;
       LogManager.instance()
           .log(mainIndex, Level.WARNING, "- Creating sub-index '%s' with fileId=%d (threadId=%d)...", null, compactedIndex,
@@ -97,12 +243,28 @@ public class LSMTreeIndexCompactor {
     // compaction), also drop it, or every failed first-compaction would leak a registered TEMP file.
     final int preCompactionPages = compactedIndex.getTotalPages();
     try {
-      return compactInternal(mainIndex, mutableIndex, compactedIndex);
+      return compactInternal(mainIndex, mutableIndex, compactedIndex, lastPageToMerge);
     } catch (final Throwable e) {
+      if (mainIndex.getMutableIndex() != mutableIndex)
+        // Issue #12348: the swap is done, so the new mutable file already names this compacted file and its pages: rolling them
+        // back (dropping the file of a first compaction) left an index whose header names a file that is gone, which every
+        // later load reported as "File with id N was not found" and served without its sub-index
+        throw e;
       // Drain in-flight flushes of the orphan pages FIRST: the flush path's updatePageCount would otherwise
-      // race this rollback and re-raise the count right after it was reset.
-      mutableIndex.getDatabase().getPageManager().waitAllPagesOfDatabaseAreFlushed(mutableIndex.getDatabase());
-      compactedIndex.rollbackPageCountTo(preCompactionPages);
+      // race this rollback and re-raise the count right after it was reset. The wait covers the copies finishSeries superseded
+      // (issue #14339): it writes the data pages of a series again synchronously while the flush thread can still be writing one
+      if (mutableIndex.getDatabase().getPageManager().waitAllPagesOfDatabaseAreFlushed(mutableIndex.getDatabase()))
+        compactedIndex.rollbackPageCountTo(preCompactionPages);
+      else if (!createdCompactedIndex) {
+        // A page of the round can still raise the count after a rollback, and the next round would start past it and publish it: the
+        // rollback is owed instead, and no round appends to the file before the writes are on disk (see settleOwedRollback)
+        compactedIndex.oweRollbackTo(preCompactionPages);
+        LogManager.instance().log(mainIndex, Level.WARNING,
+            "Index '%s': the flush made no progress for %s ms (arcadedb.flushAllPagesTimeout), the page count of '%s' is owed a rollback "
+                + "to %d and the file is not compacted into again before the pages of this round are on disk",
+            mainIndex.getName(), mutableIndex.getDatabase().getConfiguration().getValueAsLong(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT),
+            compactedIndex.getName(), preCompactionPages);
+      }
       // #5517: the rolled-back page range is reused by the next round, so a filter published for a series that lived
       // there must go with it - the new series at the same root page would otherwise be filtered by the old one's keys.
       final LSMTreeIndexBloomFilter bloomFilter = compactedIndex.getBloomFilter();
@@ -124,9 +286,56 @@ public class LSMTreeIndexCompactor {
     }
   }
 
-  private static boolean isFullCompactionDue(final DatabaseInternal database, final LSMTreeIndexCompacted compactedIndex) {
+  /**
+   * Makes the rollback a round that gave up on its wait for the flush owes the compacted file (issue #14339), once the pages that round
+   * wrote are on disk: from then on none of them can raise the count again.
+   *
+   * @throws TimeoutException when they are still not: {@link LSMTreeIndex#compact()} leaves the compaction to a later round
+   */
+  private static void settleOwedRollback(final LSMTreeIndex mainIndex, final LSMTreeIndexCompacted compactedIndex) {
+    if (compactedIndex.getOwedRollback() < 0)
+      return;
+    FailPoints.hit(FailPoints.INDEX_SETTLING_OWED_ROLLBACK);
+    final DatabaseInternal database = compactedIndex.getDatabase();
+    if (!database.getPageManager().waitAllPagesOfDatabaseAreFlushed(database))
+      throw new TimeoutException("Cannot compact index '" + mainIndex.getName() + "' now: the pages of a round that gave up on '"
+          + compactedIndex.getName() + "' are not on disk yet");
+    compactedIndex.settleOwedRollback();
+  }
+
+  /**
+   * A full compaction is due when the compacted sub-index holds too many series, or when the range scans have already
+   * paid for the dead entries what dropping them costs (#10919). Incremental rounds keep every tombstone and the entry it
+   * kills, so the dead keys of a delete-heavy index pile up until the series threshold, and every scan crossing them
+   * skips them all. The skipped keys since the last full compaction are what the dead entries have cost so far, the
+   * entries of the compacted sub-index what a full compaction reads on top of the incremental round it replaces: buying
+   * the compaction once the rent paid equals its price keeps the total within twice the best choice made in hindsight,
+   * whatever the workload. A deleted key that no scan crosses costs nothing and starts nothing.
+   */
+  private static boolean isFullCompactionDue(final DatabaseInternal database, final LSMTreeIndex mainIndex,
+      final LSMTreeIndexCompacted compactedIndex) {
     final int threshold = database.getConfiguration().getValueAsInteger(GlobalConfiguration.INDEX_COMPACTION_FULL_SERIES);
-    return threshold > 0 && compactedIndex.getSeriesCount() >= threshold;
+    final int seriesCount = compactedIndex.getSeriesCount();
+    if (threshold > 0 && seriesCount >= threshold)
+      return true;
+
+    final float ratio = database.getConfiguration().getValueAsFloat(GlobalConfiguration.INDEX_COMPACTION_FULL_DEAD_ENTRIES_RATIO);
+    if (ratio <= 0)
+      return false;
+
+    final long deadEntriesSkipped = mainIndex.getDeadEntriesSkippedSinceFullCompaction();
+    // every data page holds at least one entry: below this bound the count cannot be reached, so it is not even taken
+    // (the first time it can walk the page headers of the whole file)
+    if (deadEntriesSkipped < 1 || deadEntriesSkipped < ratio * (compactedIndex.getTotalPages() - seriesCount))
+      return false;
+
+    final long entries = compactedIndex.getEntryCount();
+    final boolean due = deadEntriesSkipped >= ratio * entries;
+    if (due)
+      LogManager.instance().log(mainIndex, Level.FINE,
+          "Index '%s': scans skipped %d dead keys since the last full compaction against %d compacted entries (ratio=%s): full compaction due",
+          null, mainIndex.getName(), deadEntriesSkipped, entries, ratio);
+    return due;
   }
 
   /**
@@ -150,7 +359,8 @@ public class LSMTreeIndexCompactor {
    * @return TRUE on success, null when the merge cannot run in a single pass (caller falls back)
    */
   private Boolean compactFull(final LSMTreeIndex mainIndex, final LSMTreeIndexMutable mutableIndex,
-      final LSMTreeIndexCompacted oldCompacted, final long startTime) throws IOException, InterruptedException {
+      final LSMTreeIndexCompacted oldCompacted, final int lastPageToMerge, final long startTime)
+      throws IOException, InterruptedException {
     final DatabaseInternal database = mutableIndex.getDatabase();
     final int pageSize = mutableIndex.getPageSize();
 
@@ -159,45 +369,39 @@ public class LSMTreeIndexCompactor {
     if (indexCompactionRAM > maxUsableRAM)
       indexCompactionRAM = maxUsableRAM;
 
-    // FIND LAST IMMUTABLE PAGE TO COMPACT (the pages after it stay in the new mutable file)
-    final int totalPages = mutableIndex.getTotalPages();
-    int lastImmutablePage = totalPages - 1;
-    for (int pageIndex = totalPages - 1; pageIndex > -1; --pageIndex) {
-      final ImmutablePage page = database.getPageManager()
-          .getImmutablePage(new PageId(database, mutableIndex.getFileId(), pageIndex), pageSize, false, false);
-      if (!mutableIndex.isMutable(page)) {
-        lastImmutablePage = pageIndex;
-        break;
-      }
-    }
-
     final int seriesCount = oldCompacted.getSeriesCount();
-    final long ramNeeded = (seriesCount + lastImmutablePage + 1L) * pageSize;
+    final long ramNeeded = (seriesCount + lastPageToMerge + 1L) * pageSize;
     if (ramNeeded > indexCompactionRAM) {
       LogManager.instance().log(mainIndex, Level.INFO,
           "Full compaction of index '%s' needs %s for a single-pass merge (%d series + %d mutable pages) but only %s are configured: falling back to incremental compaction",
-          null, mainIndex.getName(), FileUtils.getSizeAsString(ramNeeded), seriesCount, lastImmutablePage + 1,
+          null, mainIndex.getName(), FileUtils.getSizeAsString(ramNeeded), seriesCount, lastPageToMerge + 1,
           FileUtils.getSizeAsString(indexCompactionRAM));
       return null;
     }
 
     LogManager.instance().log(mainIndex, Level.INFO,
-        "Full compaction of index '%s' (series=%d mutablePagesToCompact=%d threadId=%d)...", null, mainIndex.getName(),
-        seriesCount, lastImmutablePage + 1, Thread.currentThread().threadId());
+        "Full compaction of index '%s' (series=%d mutablePagesToCompact=%d deadKeysSkippedByScans=%d threadId=%d)...", null,
+        mainIndex.getName(), seriesCount, lastPageToMerge + 1, mainIndex.getDeadEntriesSkippedSinceFullCompaction(),
+        Thread.currentThread().threadId());
+
+    // The cursors of the mutable pages are opened first: a page that reads as blank fails the compaction (issue #14428) before a
+    // series cursor is registered with the compacted file, and before any file is created
+    final LSMTreeIndexUnderlyingPageCursor[] pageCursors = new LSMTreeIndexUnderlyingPageCursor[lastPageToMerge + 1];
+    for (int i = 0; i <= lastPageToMerge; ++i)
+      pageCursors[i] = newCheckedPageIterator(mutableIndex, i);
 
     // INPUT CURSORS ORDERED OLDEST -> NEWEST: the compacted series first (newIterators returns them newest
     // first, so reverse), then the mutable immutable pages (page 0 is the oldest). The per-key merge below
     // consumes contributors in array order and moves duplicates to the end, so the LAST occurrence of a RID
-    // (or tombstone) in the merged sequence is its most recent operation.
-    final List<LSMTreeIndexUnderlyingCompactedSeriesCursor> seriesCursors = oldCompacted.newIterators(true, null, null);
+    // (or tombstone) in the merged sequence is its most recent operation. A series page that reads as blank fails the walk too
+    final List<LSMTreeIndexUnderlyingCompactedSeriesCursor> seriesCursors = oldCompacted.newIteratorsForCompaction();
     Collections.reverse(seriesCursors);
 
-    final int totalCursors = seriesCursors.size() + lastImmutablePage + 1;
+    final int totalCursors = seriesCursors.size() + lastPageToMerge + 1;
     final LSMTreeIndexUnderlyingAbstractCursor[] iterators = new LSMTreeIndexUnderlyingAbstractCursor[totalCursors];
     for (int i = 0; i < seriesCursors.size(); ++i)
       iterators[i] = seriesCursors.get(i);
-    for (int i = 0; i <= lastImmutablePage; ++i)
-      iterators[seriesCursors.size() + i] = mutableIndex.newPageIterator(i, -1, true);
+    System.arraycopy(pageCursors, 0, iterators, seriesCursors.size(), pageCursors.length);
 
     final byte[] keyTypes = mutableIndex.getBinaryKeyTypes();
     final Object[][] keys = new Object[totalCursors][];
@@ -322,7 +526,13 @@ public class LSMTreeIndexCompactor {
       if (testHook != null)
         testHook.afterSeriesWritten(newCompacted);
 
-      mainIndex.splitIndex(lastImmutablePage + 1, newCompacted);
+      // Issue #14462: the swap drops the source files, so the new file must be on the disk first. A failure here is before the
+      // swap and drops the new file below
+      mainIndex.makeCompactedFileDurable(newCompacted, 0);
+      swap(mainIndex, lastPageToMerge + 1, newCompacted);
+      releaseMutableFileLock(database);
+      newCompacted.setEntryCount(streamWriter.getWrittenEntries());
+      mainIndex.resetDeadEntriesSkippedSinceFullCompaction();
 
       // Register the compacted-file migration so a transaction that resolved the OLD compacted file id
       // before the swap converges transparently at commit: lockFilesInOrder re-resolves a locked-but-missing
@@ -335,6 +545,11 @@ public class LSMTreeIndexCompactor {
       for (final LSMTreeIndexUnderlyingAbstractCursor iterator : iterators)
         if (iterator != null)
           iterator.close();
+
+      if (mainIndex.getMutableIndex() != mutableIndex)
+        // Issue #12348: past the swap the new mutable file names the new compacted file: dropping it would leave the index
+        // naming a file that is gone
+        throw e;
 
       // mirror the incremental failure handling (#4946): drain in-flight flushes, then drop the
       // aborted new file entirely so nothing of the failed merge survives
@@ -352,21 +567,25 @@ public class LSMTreeIndexCompactor {
     }
 
     // the swap is published: no new cursor can reach the old file, but live ones may still read it
-    // lazily - defer the physical drop until they are gone
-    mainIndex.retireCompactedIndex(oldCompacted);
+    // lazily - defer the physical drop until they are gone, and on an HA leader until the compaction is published too
+    // (issue #11240)
+    // A swap whose schema could not be saved keeps the old file: the schema on disk still reaches it through the old mutable
+    database.getWrappedDatabaseInstance().runOnceCompactionIsPublished(oldCompacted.getFileId(), () -> {
+      if (!mainIndex.isSwapNotPersisted())
+        mainIndex.retireCompactedIndex(oldCompacted);
+    });
 
     LogManager.instance().log(mainIndex, Level.INFO,
-        "Index '%s' fully compacted in %dms (keys=%d values=%d droppedKeys=%d droppedValues=%d mergedSeries=%d newFile=%s(%d) threadId=%d)".formatted(
-            mainIndex.getName(), System.currentTimeMillis() - startTime, totalKeys, totalValues, droppedKeys, droppedValues,
-            seriesCount, newCompacted.getName(), newCompacted.getFileId(), Thread.currentThread().threadId()));
+        "Index '%s' fully compacted in %dms (keys=%d values=%d droppedKeys=%d droppedValues=%d mergedSeries=%d newFile=%s(%d) threadId=%d)",
+        null, mainIndex.getName(), System.currentTimeMillis() - startTime, totalKeys, totalValues, droppedKeys, droppedValues,
+        seriesCount, newCompacted.getName(), newCompacted.getFileId(), Thread.currentThread().threadId());
 
     return true;
   }
 
   private boolean compactInternal(final LSMTreeIndex mainIndex, final LSMTreeIndexMutable mutableIndex,
-      final LSMTreeIndexCompacted compactedIndex) throws IOException, InterruptedException {
+      final LSMTreeIndexCompacted compactedIndex, final int lastPageToMerge) throws IOException, InterruptedException {
     final DatabaseInternal database = mutableIndex.getDatabase();
-    final int totalPages = mutableIndex.getTotalPages();
     final long startTime = System.currentTimeMillis();
 
     final byte[] keyTypes = mutableIndex.getBinaryKeyTypes();
@@ -388,6 +607,8 @@ public class LSMTreeIndexCompactor {
     long totalMergedValues = 0;
 
     final LSMTreeIndexCompactedStreamWriter streamWriter = new LSMTreeIndexCompactedStreamWriter(mainIndex, compactedIndex);
+    // the series of this round are appended from here on (issue #14462)
+    final int firstWrittenPage = compactedIndex.getTotalPages();
 
     int pagesToCompact;
     int compactedPages = 0;
@@ -397,22 +618,11 @@ public class LSMTreeIndexCompactor {
       LSMTreeIndexDebugger.printIndex(mainIndex);
     }
 
-    // FIND LAST IMMUTABLE PAGE TO COMPACT
-    int lastImmutablePage = totalPages - 1;
-    for (int pageIndex = totalPages - 1; pageIndex > -1; --pageIndex) {
-      final ImmutablePage page = database.getPageManager()
-          .getImmutablePage(new PageId(database, mutableIndex.getFileId(), pageIndex), mutableIndex.getPageSize(), false, false);
-      if (!mutableIndex.isMutable(page)) {
-        lastImmutablePage = pageIndex;
-        break;
-      }
-    }
-
-    LogManager.instance().log(mainIndex, Level.FINE, "- Compacting pages 0-%d (threadId=%d)", null, lastImmutablePage,
+    LogManager.instance().log(mainIndex, Level.FINE, "- Compacting pages 0-%d (threadId=%d)", null, lastPageToMerge,
         Thread.currentThread().threadId());
 
-    for (int pageIndex = 0; pageIndex <= lastImmutablePage; ) {
-      final long totalRAMNeeded = (lastImmutablePage - pageIndex + 1L) * mutableIndex.getPageSize();
+    for (int pageIndex = 0; pageIndex <= lastPageToMerge; ) {
+      final long totalRAMNeeded = (lastPageToMerge - pageIndex + 1L) * mutableIndex.getPageSize();
 
       if (totalRAMNeeded > indexCompactionRAM) {
         pagesToCompact = (int) (indexCompactionRAM / mutableIndex.getPageSize());
@@ -423,7 +633,13 @@ public class LSMTreeIndexCompactor {
                 null, pagesToCompact, FileUtils.getSizeAsString(indexCompactionRAM), FileUtils.getSizeAsString(totalRAMNeeded),
                 Thread.currentThread().threadId());
       } else
-        pagesToCompact = lastImmutablePage - pageIndex + 1;
+        pagesToCompact = lastPageToMerge - pageIndex + 1;
+
+      // Before the series is started: a page of the turn that reads as blank fails the compaction (issue #14428) with nothing of the
+      // turn written
+      final LSMTreeIndexUnderlyingPageCursor[] iterators = new LSMTreeIndexUnderlyingPageCursor[pagesToCompact];
+      for (int i = 0; i < pagesToCompact; ++i)
+        iterators[i] = newCheckedPageIterator(mutableIndex, pageIndex + i);
 
       final var rootPage = streamWriter.startSeries();
 
@@ -431,10 +647,6 @@ public class LSMTreeIndexCompactor {
           .log(mainIndex, Level.FINE, "- This turn compacting %d pages using root page %s v.%d (threadId=%d)", null,
               pagesToCompact, rootPage.getPageId(),
               rootPage.getVersion(), Thread.currentThread().threadId());
-
-      final LSMTreeIndexUnderlyingPageCursor[] iterators = new LSMTreeIndexUnderlyingPageCursor[pagesToCompact];
-      for (int i = 0; i < pagesToCompact; ++i)
-        iterators[i] = mutableIndex.newPageIterator(pageIndex + i, -1, true);
 
       final Object[][] keys = new Object[pagesToCompact][keyTypes.length];
 
@@ -566,7 +778,7 @@ public class LSMTreeIndexCompactor {
       LogManager.instance().log(mainIndex, Level.FINE,
           "- compacted %d pages, remaining %d pages (totalKeys=%d totalValues=%d totalMergedKeys=%d totalMergedValues=%d, threadId=%d)",
           null, compactedPages,
-          lastImmutablePage - compactedPages + 1, totalKeys, totalValues, totalMergedKeys, totalMergedValues,
+          lastPageToMerge - compactedPages + 1, totalKeys, totalValues, totalMergedKeys, totalMergedValues,
           Thread.currentThread().threadId());
 
       pageIndex += pagesToCompact;
@@ -575,15 +787,20 @@ public class LSMTreeIndexCompactor {
     final String oldMutableFileName = mutableIndex.getName();
     final int oldMutableFileId = mutableIndex.getFileId();
 
-    final LSMTreeIndexMutable newIndex = mainIndex.splitIndex(lastImmutablePage + 1, compactedIndex);
+    // Issue #14462: the swap drops the previous mutable file, so the series written above must be on the disk first. A failure
+    // here is before the swap and rolls the round back (compactPages). The pages before the round were forced by their own
+    mainIndex.makeCompactedFileDurable(compactedIndex, firstWrittenPage);
+    final LSMTreeIndexMutable newIndex = swap(mainIndex, lastPageToMerge + 1, compactedIndex);
+    releaseMutableFileLock(database);
+    compactedIndex.addEntries(streamWriter.getWrittenEntries());
 
+    // Formatted by the logger, only when FINE is on: an eager format allocated on every compaction, past the swap
     LogManager.instance().log(mainIndex, Level.FINE,
-        "Index '%s' compacted in %dms (keys=%d values=%d mutablePages=%d immutablePages=%d iterations=%d oldLevel0File=%s(%d) newLevel0File=%s(%d) newLevel1File=%s(%d) threadId=%d)".formatted(
-            mainIndex.getName(), System.currentTimeMillis() - startTime, totalKeys, totalValues, newIndex.getTotalPages(),
-            compactedIndex.getTotalPages(),
-            iterations, oldMutableFileName, oldMutableFileId, mainIndex.getMutableIndex().getName(),
-            mainIndex.getMutableIndex().getFileId(),
-            compactedIndex.getName(), compactedIndex.getFileId(), Thread.currentThread().threadId()));
+        "Index '%s' compacted in %dms (keys=%d values=%d mutablePages=%d immutablePages=%d iterations=%d oldLevel0File=%s(%d) newLevel0File=%s(%d) newLevel1File=%s(%d) threadId=%d)",
+        null, mainIndex.getName(), System.currentTimeMillis() - startTime, totalKeys, totalValues, newIndex.getTotalPages(),
+        compactedIndex.getTotalPages(), iterations, oldMutableFileName, oldMutableFileId, mainIndex.getMutableIndex().getName(),
+        mainIndex.getMutableIndex().getFileId(), compactedIndex.getName(), compactedIndex.getFileId(),
+        Thread.currentThread().threadId());
 
     if (debug) {
       System.out.println("AFTER COMPACTING:");

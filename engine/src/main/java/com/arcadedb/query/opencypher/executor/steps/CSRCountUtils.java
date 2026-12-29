@@ -21,11 +21,18 @@ package com.arcadedb.query.opencypher.executor.steps;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.graph.GraphViewPins;
+import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.NeighborView;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.executor.SelfLoops;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.VertexType;
 import com.arcadedb.utility.IntHashSet;
 
 import java.util.Arrays;
@@ -38,6 +45,26 @@ import java.util.List;
 public final class CSRCountUtils {
 
   private CSRCountUtils() {
+  }
+
+  /**
+   * Loads the vertex {@code rid} names, or answers {@code null} when a commit deleted it since the scan, or the adjacency, that
+   * named it was read. A count answered by a push-down is not a snapshot under READ_COMMITTED: a vertex the statement no longer
+   * finds adds no path, as the scan itself skips it and as {@link VertexPredicate} treats it, instead of failing the whole count
+   * with a {@link RecordNotFoundException} that nothing retries (issue #14052). Only the lookup is guarded, so an error raised
+   * while the caller walks the vertex it got still reaches the statement.
+   *
+   * @param db  the database the count runs on
+   * @param rid the vertex to load
+   *
+   * @return the vertex, or {@code null} when it no longer exists
+   */
+  public static Vertex lookupVertexOrNull(final Database db, final RID rid) {
+    try {
+      return (Vertex) db.lookupByRID(rid, true);
+    } catch (final RecordNotFoundException e) {
+      return null;
+    }
   }
 
   /**
@@ -57,20 +84,30 @@ public final class CSRCountUtils {
     final NeighborView view = provider.getNeighborView(dir, edgeType);
     if (view != null) {
       final int[] nbrs = view.neighbors();
+      final boolean undirected = dir == Vertex.DIRECTION.BOTH;
       for (int v = 0; v < nodeCount; v++) {
         if (current[v] == 0)
           continue;
         final long pathCount = current[v];
-        for (int j = view.offset(v), end = view.offsetEnd(v); j < end; j++)
-          next[nbrs[j]] += pathCount;
+        if (undirected) {
+          // A SELF LOOP IS TWO ENTRIES OF THE MERGED RANGE AND ONE RELATIONSHIP: EACH PAIR CARRIES THE PATHS ONCE
+          int selfEntries = 0;
+          for (int j = view.offset(v), end = view.offsetEnd(v); j < end; j++)
+            if (nbrs[j] == v)
+              ++selfEntries;
+            else
+              next[nbrs[j]] += pathCount;
+          next[v] += pathCount * (selfEntries / 2);
+        } else
+          for (int j = view.offset(v), end = view.offsetEnd(v); j < end; j++)
+            next[nbrs[j]] += pathCount;
       }
     } else {
       for (int v = 0; v < nodeCount; v++) {
         if (current[v] == 0)
           continue;
         final long pathCount = current[v];
-        final int[] neighbors = provider.getNeighborIds(v, dir, edgeType);
-        for (final int neighbor : neighbors)
+        for (final int neighbor : hopNeighborIds(provider, v, dir, edgeType))
           next[neighbor] += pathCount;
       }
     }
@@ -134,15 +171,18 @@ public final class CSRCountUtils {
    * the two ends of this one overload. Every consumer here now branches on {@code null} alone and lets an empty set
    * fall through to the membership test, which keeps nothing.
    *
-   * @return null when no label was given, otherwise the label's bucket ids - empty when it is not a declared type
+   * A label names vertices only: the name of an edge or document type (one namespace holds them all) carries no vertex, so
+   * its buckets are not handed out either (issue #14076).
+   *
+   * @return null when no label was given, otherwise the label's bucket ids - empty when it is not a declared vertex type
    */
   public static IntHashSet buildValidBuckets(final Database db, final String label) {
     if (label == null)
       return null;
     final IntHashSet buckets = new IntHashSet();
-    if (!db.getSchema().existsType(label))
+    if (!(db.getSchema().getTypeOrNull(label) instanceof VertexType type))
       return buckets;
-    for (final var b : db.getSchema().getType(label).getBuckets(true))
+    for (final var b : type.getBuckets(true))
       buckets.add(b.getFileId());
     return buckets;
   }
@@ -158,7 +198,8 @@ public final class CSRCountUtils {
    * the edge types, and the count has to come off the edge lists (issue #5757).
    */
   public static GraphTraversalProvider findAcceleratingProvider(final Database db, final String... edgeTypes) {
-    final GraphTraversalProvider provider = GraphTraversalProviderRegistry.findProvider(db, edgeTypes);
+    // Pinned: the walk asks it per vertex, and every answer has to come from one snapshot (issue #10415)
+    final GraphTraversalProvider provider = GraphViewPins.pinAlone(GraphTraversalProviderRegistry.findProvider(db, edgeTypes));
     return provider != null && provider.coversVertexType(null) ? provider : null;
   }
 
@@ -200,17 +241,28 @@ public final class CSRCountUtils {
   public static int[] walkArm(final GraphTraversalProvider provider, final int startId,
       final String[] edgeTypes, final Vertex.DIRECTION[] directions,
       final IntHashSet[] intermediateValidBuckets) {
+    return walkArm(provider, startId, edgeTypes, directions, intermediateValidBuckets, null);
+  }
+
+  /**
+   * {@link #walkArm(GraphTraversalProvider, int, String[], Vertex.DIRECTION[], IntHashSet[])} that also keeps, at each hop,
+   * only the nodes the property predicate of the position reached accepts (issue #9608). A null array, or a null entry, is no
+   * predicate.
+   */
+  public static int[] walkArm(final GraphTraversalProvider provider, final int startId,
+      final String[] edgeTypes, final Vertex.DIRECTION[] directions,
+      final IntHashSet[] intermediateValidBuckets, final VertexPredicate.Evaluation[] filters) {
     int[] current = new int[]{startId};
     for (int hop = 0; hop < edgeTypes.length; hop++) {
       int totalNext = 0;
       for (final int nid : current)
-        totalNext += provider.getNeighborIds(nid, directions[hop], edgeTypes[hop]).length;
+        totalNext += hopNeighborIds(provider, nid, directions[hop], edgeTypes[hop]).length;
       if (totalNext == 0)
         return new int[0];
       final int[] next = new int[totalNext];
       int pos = 0;
       for (final int nid : current) {
-        final int[] neighbors = provider.getNeighborIds(nid, directions[hop], edgeTypes[hop]);
+        final int[] neighbors = hopNeighborIds(provider, nid, directions[hop], edgeTypes[hop]);
         System.arraycopy(neighbors, 0, next, pos, neighbors.length);
         pos += neighbors.length;
       }
@@ -228,8 +280,113 @@ public final class CSRCountUtils {
       } else {
         current = pos < next.length ? Arrays.copyOf(next, pos) : next;
       }
+      if (filters != null && filters[hop] != null)
+        current = filters[hop].retain(current);
     }
     return current;
+  }
+
+  /**
+   * The neighbors one relationship pattern reaches from a node. An undirected hop reads both adjacency lists of the node
+   * and a self loop sits in both, so the provider answers it twice; the pattern matches it once, as the row pipeline and
+   * Neo4j do, so one of the two copies is dropped (issue #9539). A directed hop is answered as the provider gives it.
+   */
+  public static int[] hopNeighborIds(final GraphTraversalProvider provider, final int nodeId,
+      final Vertex.DIRECTION direction, final String... edgeTypes) {
+    final int[] neighbors = provider.getNeighborIds(nodeId, direction, edgeTypes);
+    return direction == Vertex.DIRECTION.BOTH ? SelfLoops.deduplicate(neighbors, nodeId) : neighbors;
+  }
+
+  /**
+   * The number of relationships one pattern hop matches from a node: {@link GraphTraversalProvider#countEdges}, with a
+   * self loop counted once on an undirected hop, where the provider counts it in both of the lists it sits in (issues
+   * #8750, #9540).
+   */
+  public static long hopDegree(final GraphTraversalProvider provider, final int nodeId,
+      final Vertex.DIRECTION direction, final String... edgeTypes) {
+    final long degree = provider.countEdges(nodeId, direction, edgeTypes);
+    return direction == Vertex.DIRECTION.BOTH && degree > 0 ? degree - selfLoops(provider, nodeId, edgeTypes) : degree;
+  }
+
+  /**
+   * {@link #hopDegree}, counting only the relationships whose far end carries {@code label} when it is not null. The
+   * neighbour's type is read from the bucket of its RID, so no record is loaded (issue #11583).
+   */
+  public static long hopDegree(final GraphTraversalProvider provider, final Schema schema, final int nodeId,
+      final Vertex.DIRECTION direction, final String label, final String... edgeTypes) {
+    if (label == null)
+      return hopDegree(provider, nodeId, direction, edgeTypes);
+    long count = 0;
+    for (final int neighbor : hopNeighborIds(provider, nodeId, direction, edgeTypes))
+      if (Labels.carriesLabel(schema, provider.getRID(neighbor), label))
+        ++count;
+    return count;
+  }
+
+  /**
+   * The relationships one pattern hop matches from {@code vertex} through its own edge lists, counting only those whose
+   * far end carries {@code label} when it is not null (issue #11583). The incoming side of a unidirectional edge type
+   * comes from the query's lookup (issue #8625); an undirected self loop is one relationship (issue #8750).
+   */
+  public static long patternDegree(final CommandContext context, final Vertex vertex, final Vertex.DIRECTION direction,
+      final String label, final String... edgeTypes) {
+    if (label == null)
+      return IncomingEdgeLookup.countPatternEdges(context, vertex, direction, edgeTypes);
+    final Iterator<Vertex> adjacent = IncomingEdgeLookup.getVertices(context, vertex, direction, edgeTypes);
+    long count = 0;
+    for (final Iterator<Vertex> neighbors = direction == Vertex.DIRECTION.BOTH ?
+        SelfLoops.deduplicating(adjacent, vertex.getIdentity()) : adjacent; neighbors.hasNext(); )
+      if (Labels.hasLabel(neighbors.next(), label))
+        ++count;
+    return count;
+  }
+
+  /**
+   * The self loops of a node: the equal range of its own id in its sorted outgoing adjacency when the provider can
+   * answer it exactly, otherwise counted off the outgoing neighbors. Every self loop is in the outgoing list, whatever
+   * the edge type declares.
+   */
+  public static long selfLoops(final GraphTraversalProvider provider, final int nodeId, final String... edgeTypes) {
+    final long exact = provider.countEdgesBetween(nodeId, nodeId, Vertex.DIRECTION.OUT, edgeTypes);
+    if (exact >= 0)
+      return exact;
+    long count = 0;
+    for (final int neighbor : provider.getNeighborIds(nodeId, Vertex.DIRECTION.OUT, edgeTypes))
+      if (neighbor == nodeId)
+        ++count;
+    return count;
+  }
+
+  /**
+   * The {@link NeighborView} of one pattern hop over a whole graph. A directed hop is the provider's own view. The merged
+   * view of an undirected hop holds every self loop twice, once per list it sits in, and the pattern matches it once
+   * (issues #8750, #9283, #9540): {@link NeighborView#withSelfLoopsOnce()} keeps one entry of each pair, built once per
+   * view and memoized on it, so the operators that run once per query reuse the copy for as long as the provider keeps
+   * the view. A per-row caller reads the provider's view and drops the copies itself ({@link #appendHopNeighbors}),
+   * rather than paying for a copy of the whole graph to read the few nodes a row reaches.
+   *
+   * @return null when the provider has no view for the hop
+   */
+  public static NeighborView patternView(final GraphTraversalProvider provider, final Vertex.DIRECTION direction,
+      final String... edgeTypes) {
+    final NeighborView view = provider.getNeighborView(direction, edgeTypes);
+    return view != null && direction == Vertex.DIRECTION.BOTH ? view.withSelfLoopsOnce() : view;
+  }
+
+  /**
+   * Copies the neighbors a pattern hop reaches from {@code node} out of {@code view} into {@code target} from
+   * {@code pos}, keeping one entry of the two a self loop has in the merged range of an undirected hop.
+   *
+   * @return the position after the last entry copied
+   */
+  public static int appendHopNeighbors(final NeighborView view, final int node, final boolean undirected,
+      final int[] target, final int pos) {
+    if (undirected)
+      return view.copyNeighborsWithSelfLoopsOnce(node, target, pos);
+    final int from = view.offset(node);
+    final int length = view.offsetEnd(node) - from;
+    System.arraycopy(view.neighbors(), from, target, pos, length);
+    return pos + length;
   }
 
   /**

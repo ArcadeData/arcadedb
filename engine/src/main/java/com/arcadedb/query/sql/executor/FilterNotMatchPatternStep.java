@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 
 public class FilterNotMatchPatternStep extends AbstractExecutionStep {
+  private static final String HEADER = "+ NOT";
 
   private final List<AbstractExecutionStep> subSteps;
 
@@ -164,7 +165,11 @@ public class FilterNotMatchPatternStep extends AbstractExecutionStep {
         return result;
       }
     });
-    subSteps.forEach(step -> plan.chain(step));
+    // The sub-steps are shared by every row tested: their cursor state belongs to the previous row (issue #9201)
+    for (final AbstractExecutionStep step : subSteps) {
+      step.reset();
+      plan.chain(step);
+    }
     return plan;
   }
 
@@ -178,10 +183,16 @@ public class FilterNotMatchPatternStep extends AbstractExecutionStep {
     final String spaces = ExecutionStepInternal.getIndent(depth, indent);
     final StringBuilder result = new StringBuilder();
     result.append(spaces);
-    result.append("+ NOT (\n");
+    result.append(HEADER).append(" (\n");
     this.subSteps.forEach(x -> result.append(x.prettyPrint(depth + 1, indent)).append("\n"));
     result.append(spaces);
     result.append("  )");
     return result.toString();
+  }
+
+  /** The steps of the pattern are nodes under this step, each described by its own: only the header is this step's. */
+  @Override
+  public String getOwnDescription() {
+    return HEADER;
   }
 }

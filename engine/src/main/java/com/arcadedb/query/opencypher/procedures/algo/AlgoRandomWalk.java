@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.procedures.algo;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.sql.executor.Result;
@@ -28,7 +29,6 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Random;
 import java.util.stream.Stream;
 
@@ -36,9 +36,9 @@ import java.util.stream.Stream;
  * Procedure: algo.randomWalk(startNode, steps, relTypes?, direction?, seed?)
  * <p>
  * Performs a uniform random walk of exactly {@code steps} hops from {@code startNode},
- * stopping early if a dead-end is reached. The full graph adjacency is materialised once
- * using primitive {@code int[][]} arrays; the walk itself uses only a single {@code int[]}
- * (no heap allocation in the inner loop).
+ * stopping early if a dead-end is reached. The walk reads the neighbours of the vertices it steps
+ * on, each once, from the Graph Analytical View when one covers the graph and from the records
+ * otherwise, so its cost follows the steps and not the size of the database (issue #12176).
  * </p>
  * <p>
  * Example:
@@ -91,25 +91,20 @@ public class AlgoRandomWalk extends AbstractAlgoProcedure {
     validateArgs(args);
 
     final Vertex startVertex = extractVertex(args[0], "startNode");
-    final int steps = extractInt((Number) args[1], "steps");
-    final String[] relTypes   = args.length > 2 ? extractRelTypes(args[2]) : null;
-    final Vertex.DIRECTION dir = args.length > 3 ? parseDirection(extractString(args[3], "direction")) : Vertex.DIRECTION.BOTH;
-    final long seed = args.length > 4 ? ((Number) args[4]).longValue() : System.currentTimeMillis();
+    final int steps = extractInt(requiredNumberArg(args, 1, "steps"), "steps");
+    final String[] relTypes   = extractRelTypes(argOrDefault(args, 2, null), context);
+    final Vertex.DIRECTION dir = parseDirection(extractString(argOrDefault(args, 3, "BOTH"), "direction"));
+    final long seed = optionalNumberArg(args, 4, "seed", System.currentTimeMillis()).longValue();
 
     if (steps <= 0)
       return Stream.empty();
 
     final Database db = context.getDatabase();
 
-    final GraphData graph = loadGraph(db, null, relTypes, context);
+    // The walk reads the rows of the vertices it steps on and nothing else: no view, no loading of the whole graph (issue #12176)
+    final Neighbourhood graph = openNeighbourhood(db, relTypes, context, startVertex.getIdentity());
 
-
-    final int n = graph.nodeCount;
-    if (n == 0)
-      return Stream.empty();
-    final int[][] adj = graph.adjacency(dir, relTypes);
-
-    final int srcIdx = graph.indexOf(startVertex.getIdentity());
+    final int srcIdx = graph.nodeOf(startVertex.getIdentity());
     if (srcIdx < 0)
       return Stream.empty();
 
@@ -135,7 +130,7 @@ public class AlgoRandomWalk extends AbstractAlgoProcedure {
       // accepts "negative = no limit". A memory bound is not a time bound, so the walk carries its own
       // checkpoint rather than a caveat saying it does not.
       guard.checkPeriodically(step);
-      final int[] neighbors = adj[cur];
+      final int[] neighbors = graph.neighbors(cur, dir);
       if (neighbors.length == 0)
         break;
       cur = neighbors[rnd.nextInt(neighbors.length)];
@@ -145,9 +140,10 @@ public class AlgoRandomWalk extends AbstractAlgoProcedure {
     // Build RID list from walk (one ArrayList allocation)
     final List<RID> rids = new ArrayList<>(walkLen);
     for (int i = 0; i < walkLen; i++)
-      rids.add(graph.getVertex(walk[i]).getIdentity());
+      rids.add(graph.ridOf(walk[i]));
 
-    final Map<String, Object> path = buildPath(rids, db);
+    // The walk knows the vertices it stepped on; the edges it stepped over are attached so the path is one (issue #9913)
+    final TraversalPath path = buildPath(attachEdges(rids, relTypes, dir, null).ridsWithEdges(), db);
     final ResultInternal result = new ResultInternal();
     result.setProperty("path", path);
     result.setProperty("steps", walkLen - 1);

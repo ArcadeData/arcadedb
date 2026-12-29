@@ -33,6 +33,11 @@ public class MatchStep extends AbstractExecutionStep {
   private         Result             lastUpstreamRecord;
   private         MatchEdgeTraverser traverser;
   private         Result             nextResult;
+  /**
+   * The previous step answered an empty batch: it has no more rows. Without it every probe of this step's end re-probed the
+   * previous step twice (the drained batch, then a fresh one), so the end of an n-hop chain cost 2^n (issue #14853).
+   */
+  private         boolean            upstreamDrained;
 
   public MatchStep(final CommandContext context, final EdgeTraversal edge) {
     super(context);
@@ -41,10 +46,25 @@ public class MatchStep extends AbstractExecutionStep {
 
   @Override
   public void reset() {
+    closeTraverser();
     this.upstream = null;
     this.lastUpstreamRecord = null;
-    this.traverser = null;
     this.nextResult = null;
+    this.upstreamDrained = false;
+  }
+
+  @Override
+  public void close() {
+    closeTraverser();
+    super.close();
+  }
+
+  /** A traverser stopped before its end still holds the heap of its walk (issue #11501). */
+  private void closeTraverser() {
+    if (traverser != null) {
+      traverser.close();
+      traverser = null;
+    }
   }
 
   @Override
@@ -93,17 +113,24 @@ public class MatchStep extends AbstractExecutionStep {
    */
   private void fetchNext(final CommandContext context, final int nRecords, final WorkGuard guard) {
     nextResult = null;
+    if (upstreamDrained)
+      return;
     while (true) {
       guard.check();
       if (traverser != null && traverser.hasNext(context)) {
         nextResult = traverser.next(context);
-        break;
+        // null: a candidate whose end point disagrees with the alias an earlier hop bound (a hop that closes a cycle). It is skipped, as the
+        // loop below skips it, not taken for the end of the stream
+        if (nextResult != null)
+          break;
+        continue;
       }
 
       if (upstream == null || !upstream.hasNext()) {
         upstream = getPrev().syncPull(context, nRecords);
       }
       if (!upstream.hasNext()) {
+        upstreamDrained = true;
         return;
       }
 
@@ -127,6 +154,10 @@ public class MatchStep extends AbstractExecutionStep {
   }
 
   protected MatchEdgeTraverser createTraverser(final Result lastUpstreamRecord) {
+    return traverserFor(lastUpstreamRecord, edge);
+  }
+
+  static MatchEdgeTraverser traverserFor(final Result lastUpstreamRecord, final EdgeTraversal edge) {
     if (edge.edge.item instanceof MultiMatchPathItem) {
       return new MatchMultiEdgeTraverser(lastUpstreamRecord, edge);
     } else if (edge.edge.item instanceof FieldMatchPathItem) {
@@ -152,7 +183,7 @@ public class MatchStep extends AbstractExecutionStep {
     result.append(spaces);
     result.append("  ");
     result.append("{").append(edge.edge.out.alias).append("}");
-    result.append(edge.edge.item.getMethod());
+    edge.edge.item.traversalToString(null, result);
     result.append("{").append(edge.edge.in.alias).append("}");
     return result.toString();
   }

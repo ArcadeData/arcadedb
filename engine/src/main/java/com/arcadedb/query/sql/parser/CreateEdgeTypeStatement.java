@@ -20,8 +20,10 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.graph.Edge;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TypeBuilder;
 
@@ -39,28 +41,33 @@ public class CreateEdgeTypeStatement extends CreateTypeAbstractStatement {
   }
 
   @Override
-  protected DocumentType createType(final Schema schema) {
+  protected byte newTypeRecordKind() {
+    return Edge.RECORD_TYPE;
+  }
+
+  @Override
+  protected DocumentType createType(final Schema schema, final String typeName) {
     final EdgeType type;
     if (totalBucketNo != null) {
       var builder = applyFlags(
-          schema.buildEdgeType().withName(name.getStringValue()).withTotalBuckets(totalBucketNo.getValue().intValue()));
+          schema.buildEdgeType().withName(typeName).withTotalBuckets(totalBucketNo.getValue().intValue()));
       if (pageSize != null)
         builder = builder.withPageSize(pageSize.getValue().intValue());
       type = builder.create();
     } else {
       if (buckets == null || buckets.isEmpty()) {
         if (pageSize != null || unidirectional || lightweight || unique) {
-          var builder = applyFlags(schema.buildEdgeType().withName(name.getStringValue()));
+          var builder = applyFlags(schema.buildEdgeType().withName(typeName));
           if (pageSize != null)
             builder = builder.withPageSize(pageSize.getValue().intValue());
           type = builder.create();
         } else {
-          type = schema.createEdgeType(name.getStringValue());
+          type = schema.createEdgeType(typeName);
         }
       } else {
         // CHECK THE BUCKETS FIRST
         var builder = applyFlags(
-            schema.buildEdgeType().withName(name.getStringValue()).withBuckets(getBuckets(schema)));
+            schema.buildEdgeType().withName(typeName).withBuckets(getBuckets(schema)));
         if (pageSize != null)
           builder = builder.withPageSize(pageSize.getValue().intValue());
         type = builder.create();
@@ -69,8 +76,34 @@ public class CreateEdgeTypeStatement extends CreateTypeAbstractStatement {
     return type;
   }
 
+  @Override
+  protected boolean createsAnIndex() {
+    return unique;
+  }
+
+  @Override
+  protected void checkSuperTypesBeforeCreate(final String typeName, final DocumentType[] superclasses) {
+    // The refusals of every type (a TIMESERIES super type, issue #10394, a super type of another kind of record, issue #12029) and the
+    // one only a LIGHTWEIGHT edge has: it has no record, so it cannot honour a MANDATORY or default-valued property of a super type
+    // (#9846)
+    for (final DocumentType superclass : superclasses)
+      if (superclass instanceof LocalDocumentType local)
+        LocalDocumentType.checkSuperTypeOfNewType(typeName, newTypeRecordKind(), local, lightweight);
+  }
+
   private TypeBuilder<EdgeType> applyFlags(final TypeBuilder<EdgeType> builder) {
     return builder.withBidirectional(!unidirectional).withLightweight(lightweight).withUnique(unique);
+  }
+
+  @Override
+  protected void toStringTypeModifiers(final StringBuilder builder) {
+    // in the grammar's order: UNIDIRECTIONAL? (LIGHTWEIGHT | UNIQUE)*
+    if (unidirectional)
+      builder.append(" UNIDIRECTIONAL");
+    if (lightweight)
+      builder.append(" LIGHTWEIGHT");
+    if (unique)
+      builder.append(" UNIQUE");
   }
 
   @Override
@@ -80,6 +113,23 @@ public class CreateEdgeTypeStatement extends CreateTypeAbstractStatement {
     copy.lightweight = lightweight;
     copy.unique = unique;
     return copy;
+  }
+
+  @Override
+  public boolean equals(final Object o) {
+    if (!super.equals(o))
+      return false;
+    final CreateEdgeTypeStatement that = (CreateEdgeTypeStatement) o;
+    return unidirectional == that.unidirectional && lightweight == that.lightweight && unique == that.unique;
+  }
+
+  @Override
+  public int hashCode() {
+    int result = super.hashCode();
+    result = 31 * result + (unidirectional ? 1 : 0);
+    result = 31 * result + (lightweight ? 1 : 0);
+    result = 31 * result + (unique ? 1 : 0);
+    return result;
   }
 }
 /* JavaCC - OriginalChecksum=4043013624f55fdf0ea8fee6d4f211b0 (do not edit this line) */

@@ -82,7 +82,7 @@ public class AlgoModularityScore extends AbstractAlgoProcedure {
     validateArgs(args);
 
     final String communityProperty = extractString(args[0], "communityProperty");
-    final String[] relTypes        = args.length > 1 ? extractRelTypes(args[1]) : null;
+    final String[] relTypes        = extractRelTypes(argOrDefault(args, 1, null), context);
 
     final Database db = context.getDatabase();
 
@@ -105,7 +105,9 @@ public class AlgoModularityScore extends AbstractAlgoProcedure {
     int numCommunities = 0;
 
     for (int i = 0; i < n; i++) {
-      final Object communityLabel = graph.getVertex(i).get(communityProperty);
+      // A vertex deleted since the graph was loaded has no community, as one without the property
+      final Vertex vertex = graph.getVertex(i);
+      final Object communityLabel = vertex != null ? vertex.get(communityProperty) : null;
       final Object key = communityLabel != null ? communityLabel : "__null__";
       Integer idx = communityToIdx.get(key);
       if (idx == null) {
@@ -116,7 +118,7 @@ public class AlgoModularityScore extends AbstractAlgoProcedure {
     }
 
     // L_c[c] = number of edges within community c (directed: both endpoints in c)
-    // d_c[c] = sum of out-degrees of nodes in community c
+    // d_c[c] = sum of the degrees (out + in) of nodes in community c, so the score does not depend on edge direction
     final long[] internalEdges = new long[numCommunities];
     final long[] totalDegree   = new long[numCommunities];
     long totalEdges = 0L;
@@ -127,12 +129,13 @@ public class AlgoModularityScore extends AbstractAlgoProcedure {
       totalDegree[ci] += deg;
       totalEdges += deg;
       for (final int j : adjOut[i]) {
+        totalDegree[vertexCommunity[j]]++;
         if (vertexCommunity[j] == ci)
           internalEdges[ci]++;
       }
     }
 
-    // m = total edges (directed count)
+    // m = total number of edges (each stored edge once; the degrees above count both of its ends)
     final long m = totalEdges;
     if (m == 0) {
       final ResultInternal r = new ResultInternal();

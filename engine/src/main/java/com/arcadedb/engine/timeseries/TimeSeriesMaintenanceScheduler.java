@@ -21,10 +21,12 @@ package com.arcadedb.engine.timeseries;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.LocalTimeSeriesType;
 
 import java.lang.ref.WeakReference;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -44,6 +46,13 @@ import java.util.logging.Level;
 public class TimeSeriesMaintenanceScheduler {
 
   private static final long DEFAULT_CHECK_INTERVAL_MS = 60_000; // 1 minute
+
+  /**
+   * A merge of small sealed blocks rewrites the whole sealed file, so a pass is only run once it removes at least this
+   * many blocks (issue #8794). Bounds the small blocks a shard carries to about this many per shard, and the rewrite to
+   * once per that many maintenance passes of a slow feed.
+   */
+  static final int MERGE_MIN_BLOCKS_SAVED = 8;
 
   private final ScheduledExecutorService executor;
   private final Map<String, ScheduledFuture<?>> tasks = new ConcurrentHashMap<>();
@@ -65,6 +74,7 @@ public class TimeSeriesMaintenanceScheduler {
    * Schedules automatic compaction, retention, and downsampling for a TimeSeries type.
    * Compaction is always scheduled to prevent unbounded mutable-bucket growth.
    * Retention and downsampling steps are only executed when policies are configured.
+   * Nothing is scheduled for a database open {@code READ_ONLY}.
    */
   public void schedule(final Database database, final LocalTimeSeriesType tsType) {
     final String typeName = tsType.getName();
@@ -76,6 +86,10 @@ public class TimeSeriesMaintenanceScheduler {
     final ScheduledFuture<?> existing = tasks.remove(typeName);
     if (existing != null)
       existing.cancel(false);
+
+    // Compaction, retention and downsampling all write: a READ_ONLY database gets none of them (issue #15516)
+    if (database.getMode() == ComponentFile.MODE.READ_ONLY)
+      return;
 
     tasks.put(typeName, executor.scheduleAtFixedRate(() -> {
       final Database db = dbRef.get();
@@ -106,17 +120,12 @@ public class TimeSeriesMaintenanceScheduler {
     // engine operations also self-gate via runWithCompactionReplication, but skipping here avoids
     // the wasted DatabaseContext init + transaction churn on every follower tick.
     //
-    // The two flags MUST be read off getWrappedDatabaseInstance() and not off the scheduled reference
-    // (issue #6948). Every schedule() call site hands over the instance LocalSchema was built with, and
-    // LocalSchema's `database` field is final and captured inside LocalDatabase.openInternal() - before the
-    // server has wrapped the database for HA, and never updated afterwards. So the scheduled reference is the
-    // raw LocalDatabase, whose isReplicated() is the DatabaseInternal default `false`, and this skip could
-    // never fire for anyone. getWrappedDatabaseInstance() resolves the CURRENT wrapper on every tick, which is
-    // the same idiom the operations below already use to reach runWithCompactionReplication - which is why the
-    // consequence was wasted work on every follower tick rather than divergence.
+    // The scheduled reference is the raw LocalDatabase LocalSchema was built with, captured before the server wrapped the
+    // database for HA (issue #6948): isFollower() resolves the CURRENT wrapper on every tick, where the reference's own
+    // isReplicated() is false forever. The operations below resolve it the same way to reach runWithCompactionReplication,
+    // which is why the consequence was wasted work on every follower tick rather than divergence.
     final DatabaseInternal dbInternal = (DatabaseInternal) db;
-    final DatabaseInternal replicationView = dbInternal.getWrappedDatabaseInstance();
-    if (replicationView != null && replicationView.isReplicated() && !replicationView.isLeader())
+    if (dbInternal.isFollower())
       return;
 
     // The maintenance thread is created by a ScheduledExecutorService and does not
@@ -134,15 +143,42 @@ public class TimeSeriesMaintenanceScheduler {
       // all samples are in the sealed store and subject to truncation.
       engine.compactAll();
 
-      // Apply retention policy
-      if (type.getRetentionMs() > 0) {
-        final long cutoff = nowMs - type.getRetentionMs();
-        engine.applyRetention(cutoff);
+      // A feed slower than a block per pass seals a small block per pass; fold them into full ones (issue #8794).
+      // Its own guard: a store that cannot be merged must not take retention and downsampling down with it.
+      try {
+        engine.mergeSmallBlocks(MERGE_MIN_BLOCKS_SAVED);
+      } catch (final Exception e) {
+        LogManager.instance().log(TimeSeriesMaintenanceScheduler.class, Level.WARNING,
+            "Error merging small sealed blocks of TimeSeries type '%s'", e, typeName);
       }
 
+      // Each setting is read ONCE: the type can be altered concurrently, and a retention checked as positive but
+      // re-read as 0 would compute a cutoff of "now" and drop every sample (issue #7866).
+      final long retentionMs = type.getRetentionMs();
+      final List<DownsamplingTier> tiers = type.getDownsamplingTiers();
+      if (retentionMs <= 0 && tiers.isEmpty())
+        return;
+
+      // Both cutoffs are milliseconds. A type declared with another precision before issue #9800 holds timestamps
+      // whose unit nothing established - the declared one when written by SQL, milliseconds when ingested through
+      // line protocol, Prometheus or gRPC - and comparing a millisecond cutoff with SECOND data deleted every sample
+      // at the first pass. Nothing destructive runs on such a type until its owner confirms the unit
+      if (!type.isPrecisionHonoured()) {
+        if (type.firstLegacyPrecisionWarning())
+          LogManager.instance().log(TimeSeriesMaintenanceScheduler.class, Level.WARNING,
+              "Retention and downsampling of TimeSeries type '%s' are suspended: it declares PRECISION %s, which was "
+                  + "never honoured (every time computation counts in milliseconds). If its timestamps are milliseconds, "
+                  + "run 'ALTER TIMESERIES TYPE `%s` PRECISION MILLISECOND' to resume them (issue #9800)", typeName,
+              type.getPrecision(), typeName);
+        return;
+      }
+
+      if (retentionMs > 0)
+        engine.applyRetention(nowMs - retentionMs, retentionMs);
+
       // Apply downsampling tiers
-      if (!type.getDownsamplingTiers().isEmpty())
-        engine.applyDownsampling(type.getDownsamplingTiers(), nowMs);
+      if (!tiers.isEmpty())
+        engine.applyDownsampling(tiers, nowMs);
 
     } catch (final Throwable e) {
       LogManager.instance().log(TimeSeriesMaintenanceScheduler.class, Level.WARNING,

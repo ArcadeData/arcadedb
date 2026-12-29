@@ -108,7 +108,7 @@ public class RemoteSchema implements Schema {
    */
   @Override
   public boolean existsBucket(final String bucketName) {
-    return remoteDatabase.command("sql", "select from schema:buckets where name = :name", Map.of("name", bucketName)).hasNext();
+    return remoteDatabase.commandUncounted("sql", "select from schema:buckets where name = :name", Map.of("name", bucketName)).hasNext();
   }
 
   @Override
@@ -116,7 +116,15 @@ public class RemoteSchema implements Schema {
     // The name must be compared against a string parameter: quoting it as an identifier resolved it as a (missing) property of the
     // record, so this always answered false. Index names routinely carry characters - the comma of the auto-derived
     // `Type[propA,propB]` form - that cannot be inlined unescaped either.
-    return remoteDatabase.command("sql", "select from schema:indexes where name = :name", Map.of("name", indexName)).hasNext();
+    // The definition of an index a truncate dropped and did not create again is listed too (issue #14339): it is no index, as the
+    // embedded existsIndex answers
+    try (final ResultSet rows = remoteDatabase.commandUncounted("sql", "select from schema:indexes where name = :name",
+        Map.of("name", indexName))) {
+      while (rows.hasNext())
+        if (!RemoteTypeIndex.isPendingRebuildRow(rows.next()))
+          return true;
+    }
+    return false;
   }
 
   @Override
@@ -140,7 +148,7 @@ public class RemoteSchema implements Schema {
 
   @Override
   public boolean existsTrigger(final String triggerName) {
-    final ResultSet result = remoteDatabase.command("sql", "select from schema:triggers where name = :name",
+    final ResultSet result = remoteDatabase.commandUncounted("sql", "select from schema:triggers where name = :name",
         Map.of("name", triggerName));
     return result.hasNext();
   }
@@ -172,14 +180,14 @@ public class RemoteSchema implements Schema {
 
   @Override
   public boolean existsMaterializedView(final String viewName) {
-    final ResultSet result = remoteDatabase.command("sql",
+    final ResultSet result = remoteDatabase.commandUncounted("sql",
         "SELECT FROM schema:materializedViews WHERE name = :name", Map.of("name", viewName));
     return result.hasNext();
   }
 
   @Override
   public MaterializedView getMaterializedView(final String viewName) {
-    final ResultSet result = remoteDatabase.command("sql",
+    final ResultSet result = remoteDatabase.commandUncounted("sql",
         "SELECT FROM schema:materializedViews WHERE name = :name", Map.of("name", viewName));
     if (result.hasNext())
       return new RemoteMaterializedView(result.next());
@@ -188,7 +196,7 @@ public class RemoteSchema implements Schema {
 
   @Override
   public MaterializedView[] getMaterializedViews() {
-    final ResultSet result = remoteDatabase.command("sql", "SELECT FROM schema:materializedViews");
+    final ResultSet result = remoteDatabase.commandUncounted("sql", "SELECT FROM schema:materializedViews", null);
     final List<MaterializedView> views = new ArrayList<>();
     while (result.hasNext())
       views.add(new RemoteMaterializedView(result.next()));
@@ -200,11 +208,19 @@ public class RemoteSchema implements Schema {
     remoteDatabase.command("sql", "DROP MATERIALIZED VIEW " + Identifier.quote(viewName));
   }
 
+  /**
+   * Renders the call as {@code ALTER MATERIALIZED VIEW} (issue #8726). Every argument the statement has no expression
+   * for - a null mode, a negative interval, an interval on a mode other than PERIODIC, a PERIODIC interval that is not a
+   * whole number of seconds - is refused here, before anything reaches the server. The first three are refused by the
+   * embedded schema too; sub-second precision is the one thing only the embedded call can carry.
+   */
   @Override
   public void alterMaterializedView(final String viewName, final MaterializedViewRefreshMode newMode,
       final long newIntervalMs) {
-    throw new UnsupportedOperationException(
-        "alterMaterializedView() is not supported in remote database. Use SQL ALTER MATERIALIZED VIEW instead.");
+    if (viewName == null || viewName.isEmpty())
+      throw new IllegalArgumentException("Materialized view name is required");
+    final String refreshClause = MaterializedViewBuilder.renderRefreshClause(newMode, newIntervalMs);
+    remoteDatabase.command("sql", "ALTER MATERIALIZED VIEW " + Identifier.quote(viewName) + " " + refreshClause);
   }
 
   /**
@@ -219,7 +235,7 @@ public class RemoteSchema implements Schema {
 
   @Override
   public boolean existsContinuousAggregate(final String name) {
-    final ResultSet result = remoteDatabase.command("sql",
+    final ResultSet result = remoteDatabase.commandUncounted("sql",
         "SELECT FROM schema:continuousaggregates WHERE name = :name", Map.of("name", name));
     return result.hasNext();
   }
@@ -230,7 +246,7 @@ public class RemoteSchema implements Schema {
    */
   @Override
   public ContinuousAggregate getContinuousAggregate(final String name) {
-    final ResultSet result = remoteDatabase.command("sql",
+    final ResultSet result = remoteDatabase.commandUncounted("sql",
         "SELECT FROM schema:continuousaggregates WHERE name = :name", Map.of("name", name));
     if (result.hasNext())
       return new RemoteContinuousAggregate(result.next());
@@ -239,7 +255,7 @@ public class RemoteSchema implements Schema {
 
   @Override
   public ContinuousAggregate[] getContinuousAggregates() {
-    final ResultSet result = remoteDatabase.command("sql", "SELECT FROM schema:continuousaggregates");
+    final ResultSet result = remoteDatabase.commandUncounted("sql", "SELECT FROM schema:continuousaggregates", null);
     final List<ContinuousAggregate> aggregates = new ArrayList<>();
     while (result.hasNext())
       aggregates.add(new RemoteContinuousAggregate(result.next()));
@@ -272,10 +288,40 @@ public class RemoteSchema implements Schema {
       final String... propertyNames) {
     final String propList = Arrays.stream(propertyNames).map(RemoteSchema::quoteIndexProperty)
         .collect(Collectors.joining(","));
-    remoteDatabase.command("sql", "create index on " + Identifier.quote(typeName) +//
+    final ResultSet result = remoteDatabase.command("sql", "create index on " + Identifier.quote(typeName) +//
         "(" + propList + ") " +//
         (unique ? "UNIQUE" : "NOTUNIQUE") +//
         " ENGINE " + indexType.name());
+    return createdIndex(result, typeName);
+  }
+
+  /**
+   * The index a CREATE INDEX answered, as the server lists it (issue #12193): the methods creating an index returned null, so
+   * {@code createTypeIndex(...).setNullStrategy(...)} threw a {@link NullPointerException}.
+   * <p>
+   * The index is the one the statement names, which for {@code CREATE INDEX IF NOT EXISTS} can be one a super type of
+   * {@code typeName} declares: it is described by the type the listing names. Null only when the server does not list the index
+   * afterwards: another client dropped it in between, or the user may create indexes on the type but not read it (the listing
+   * hides the indexes of a type the user cannot read), never for an index that is there for the caller to see.
+   */
+  private TypeIndex createdIndex(final ResultSet result, final String typeName) {
+    final String indexName;
+    try (result) {
+      indexName = result.hasNext() ? result.next().getProperty("name") : null;
+    }
+    if (indexName == null)
+      return null;
+
+    try (final ResultSet rows = remoteDatabase.commandUncounted("sql", "select from schema:indexes where name = :name",
+        Map.of("name", indexName))) {
+      while (rows.hasNext()) {
+        final Result row = rows.next();
+        if (RemoteTypeIndex.isTypeIndexRow(row)) {
+          final String declaringTypeName = row.getProperty("typeName");
+          return new RemoteTypeIndex(remoteDatabase, getType(declaringTypeName != null ? declaringTypeName : typeName), row);
+        }
+      }
+    }
     return null;
   }
 
@@ -303,11 +349,11 @@ public class RemoteSchema implements Schema {
       final String... propertyNames) {
     final String propList = Arrays.stream(propertyNames).map(RemoteSchema::quoteIndexProperty)
         .collect(Collectors.joining(","));
-    remoteDatabase.command("sql", "create index if not exists on " + Identifier.quote(typeName) +//
+    final ResultSet result = remoteDatabase.command("sql", "create index if not exists on " + Identifier.quote(typeName) +//
         "(" + propList + ") " +//
         (unique ? "UNIQUE" : "NOTUNIQUE") +//
         " ENGINE " + indexType.name());
-    return null;
+    return createdIndex(result, typeName);
   }
 
   @Override
@@ -832,7 +878,7 @@ public class RemoteSchema implements Schema {
     // Bound rather than interpolated into the string literal, like every other exists*/getBy* in this class: a
     // bucket name carrying a quote used to end the literal early and have its remainder parsed as more SQL. The
     // same defect as the back-tick sites #7914 fixed, with the other quote character (PR #7942 review).
-    final ResultSet resultSet = remoteDatabase.command("sql",
+    final ResultSet resultSet = remoteDatabase.commandUncounted("sql",
         "select from schema:types where buckets contains :bucketName", Map.of("bucketName", bucketName));
 
     final Result result = resultSet.nextIfAvailable();
@@ -863,7 +909,7 @@ public class RemoteSchema implements Schema {
    * either the previous snapshot or the new one, never a partially populated map.
    */
   public synchronized RemoteSchema reload() {
-    final ResultSet result = remoteDatabase.command("sql", "select from schema:types");
+    final ResultSet result = remoteDatabase.commandUncounted("sql", "select from schema:types", null);
 
     final List<Result> cached = new ArrayList<>();
     while (result.hasNext())
@@ -878,7 +924,7 @@ public class RemoteSchema implements Schema {
     // rather than the type list (issue #7031) - but this cache fed getBucketByName()/getBuckets() from the type
     // walk alone, so a standalone bucket was never visible through either, no matter how fresh the reload
     // (issue #7797 follow-up).
-    try (final ResultSet bucketsResult = remoteDatabase.command("sql", "select from schema:buckets")) {
+    try (final ResultSet bucketsResult = remoteDatabase.commandUncounted("sql", "select from schema:buckets", null)) {
       while (bucketsResult.hasNext()) {
         final String bucketName = bucketsResult.next().getProperty("name");
         newBuckets.computeIfAbsent(bucketName, RemoteBucket::new);

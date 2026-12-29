@@ -48,10 +48,16 @@ public class TextCapitalize extends AbstractTextFunction {
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
-    final String str = asString(args[0]);
+    final String str = requireString(args[0]);
     if (str == null || str.isEmpty())
       return str;
 
-    return Character.toUpperCase(str.charAt(0)) + str.substring(1);
+    // The first character is a code point (issue #10484): a cased letter outside the BMP (Deseret, Adlam) is two UTF-16 units, and
+    // neither of them has a case
+    final int first = str.codePointAt(0);
+    final int upper = Character.toUpperCase(first);
+    if (upper == first)
+      return str;
+    return new StringBuilder(str.length()).appendCodePoint(upper).append(str, Character.charCount(first), str.length()).toString();
   }
 }

@@ -1,5 +1,22 @@
 #!/usr/bin/env python3
 #
+# Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+# SPDX-License-Identifier: Apache-2.0
+#
 # Fails when a Maven dependency in the reactor declares a license that is not on
 # ArcadeDB's allow-list (CLAUDE.md's "General design principles" section).
 #
@@ -85,6 +102,8 @@ ALLOWED_CLAUSES = {
     "BSD New license",
     "The BSD License",
     "Go License",  # com.google.re2j:re2j - the Go project's own BSD-3-Clause-style license.
+    "Revised BSD",  # com.jcraft:jsch - JCraft's BSD-3-Clause-style license.
+    "BSD 3-clause",  # org.threeten:threeten-extra - BSD-3-Clause.
     # EPL 1.0 / 2.0.
     "EPL 1.0",
     "EPL-1.0",
@@ -132,6 +151,7 @@ ALLOWED_CLAUSES = {
     # GPL-2.0 WITH Classpath Exception specifically - never a bare GPL/AGPL/SSPL (see the
     # module docstring above).
     "GNU General Public License (GPL), version 2, with the Classpath exception",
+    "GNU General Public License, version 2, with the Classpath Exception",
     "GPL2 w/ CPE",
     "GPL-2.0-with-classpath-exception",
 }

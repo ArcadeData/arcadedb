@@ -19,6 +19,7 @@
 package com.arcadedb.index.vector;
 
 import com.arcadedb.database.RID;
+import com.arcadedb.engine.FileManager;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -177,13 +178,18 @@ public class LSMVectorIndexGraphManifest {
    * that record would fingerprint the same.
    */
   static long fingerprintAccumulate(final long hash, final int vectorId, final RID rid) {
-    long next = mixInt(hash, vectorId);
-    if (rid == null) {
-      next = mixInt(next, -1);
-      return mixLong(next, -1L);
-    }
-    next = mixInt(next, rid.getBucketId());
-    return mixLong(next, rid.getPosition());
+    if (rid == null)
+      return fingerprintAccumulate(hash, vectorId, -1, -1L);
+    return fingerprintAccumulate(hash, vectorId, rid.getBucketId(), rid.getPosition());
+  }
+
+  /**
+   * {@link #fingerprintAccumulate(long, int, RID)} for a caller holding the two words of the RID, which spares it one
+   * allocation per ordinal (issue #8852). {@code -1, -1} is the unresolvable-RID marker.
+   */
+  static long fingerprintAccumulate(final long hash, final int vectorId, final int bucketId, final long position) {
+    final long next = mixInt(hash, vectorId);
+    return mixLong(mixInt(next, bucketId), position);
   }
 
   private static long mixInt(long hash, final int value) {
@@ -206,6 +212,11 @@ public class LSMVectorIndexGraphManifest {
     return path;
   }
 
+  /** Where the ordinal map this manifest owns lives, whether or not it exists. */
+  Path getOrdinalMapFilePath() {
+    return ordinalMap.getFilePath();
+  }
+
   public boolean exists() {
     return Files.exists(path);
   }
@@ -222,6 +233,19 @@ public class LSMVectorIndexGraphManifest {
     } catch (final IOException e) {
       LogManager.instance().log(this, Level.WARNING, "Could not remove the vector graph manifest '%s': %s", path,
           e.getMessage());
+    }
+  }
+
+  /**
+   * Deletes the manifest and the ordinal map of an index that is being dropped: in a schema change only once the schema without the
+   * index is on disk (issue #14339), since until then a crash brings the index back with the graph they vouch for.
+   */
+  void drop(final FileManager fileManager) throws IOException {
+    try {
+      fileManager.deleteSideFile(ordinalMap.getFilePath());
+    } finally {
+      // Not kept back by a map that cannot be deleted (issue #15871)
+      fileManager.deleteSideFile(path);
     }
   }
 
@@ -251,8 +275,11 @@ public class LSMVectorIndexGraphManifest {
    *
    * @param unreachableOrdinals see {@link Content#unreachableOrdinals()}; {@code null} is read as none
    * @param graphBytes          see {@link Content#graphBytes()}; {@code 0} records none
+   *
+   * @return the fingerprint just recorded, so a caller pairing something else with this graph (its PQ codes, issue
+   * #10584) can name the graph by the value certified for it rather than by re-reading this file later
    */
-  public void write(final int[] ordinalToVectorId, final IntFunction<RID> ridOfVector,
+  public long write(final int[] ordinalToVectorId, final IntFunction<RID> ridOfVector,
       final boolean recordOrdinalMap, final int[] unreachableOrdinals, final long graphBytes) {
     // The map first, the certificate second: a manifest is what makes the pages usable, so it must never be on disk
     // vouching for a generation whose map is still the previous one (issue #7842). The reverse order - map after
@@ -271,6 +298,7 @@ public class LSMVectorIndexGraphManifest {
       fingerprint = fingerprintOf(ordinalToVectorId, ridOfVector);
     }
     write(ordinalToVectorId.length, fingerprint, null, false, unreachableOrdinals, graphBytes);
+    return fingerprint;
   }
 
   /**

@@ -23,6 +23,12 @@ on:
   # Allow manual triggering
   workflow_dispatch:
 
+# Cancel this PR's superseded run on a new push; other events are keyed by SHA and never cancel
+# each other. Rationale in mvn-test.yml.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   security-audit:
     name: "Frontend Security Audit"
@@ -39,7 +45,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: "Setup Node.js"
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # Must match the node.version pinned in studio/pom.xml: the "Test Build Process" step below runs
           # the same webpack build Maven runs, and copy-webpack-plugin 14 calls Array.prototype.toSorted,
@@ -131,16 +137,12 @@ jobs:
       - name: "License Compliance Check"
         run: |
           echo "🏷️ Checking license compliance..."
-          # Use npx for license-checker
-          if npx license-checker --version &> /dev/null; then
-            echo "Running license compliance check with npx..."
-            npx license-checker --summary --excludePrivatePackages
-
-            # Check for problematic licenses
-            npx license-checker --excludePrivatePackages --onlyAllow "MIT;Apache-2.0;BSD-2-Clause;BSD-3-Clause;ISC;0BSD" || echo "⚠️ Non-standard licenses detected - review required"
-          else
-            echo "ℹ️ license-checker not available, skipping detailed license analysis"
-          fi
+          # The gate: every package Studio ships (package-lock.json, non-dev entries) must be under a licence on the
+          # root CLAUDE.md allow-list. This step used to be `license-checker --onlyAllow ... || echo`, which could never
+          # fail (issue #10626), and that also counted devDependencies, which are not shipped. license-checker stays
+          # below as an informational summary of the shipped tree only.
+          node --test test/dependency-licenses.test.js
+          npx --yes license-checker@25.0.1 --summary --production --excludePrivatePackages || true
 
       - name: "Security Summary"
         if: always()
@@ -168,7 +170,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: "Dependency Review"
-        uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           # The whole policy (severity, scopes, denied licences, denied packages) lives in the config file, which is
           # written in the flat schema the action actually reads. Nothing else is passed here on purpose: an inline
@@ -179,23 +181,5 @@ jobs:
           # here failed the action's own input validation and the job errored out before reviewing anything.
           config-file: ".github/dependency-review-config.yml"
 
-  codeql-analysis:
-    name: "CodeQL Security Analysis"
-    runs-on: ubuntu-latest
-    if: github.event_name == 'push' || github.event_name == 'schedule'
-    permissions:
-      contents: read
-      security-events: write
-
-    steps:
-      - name: "Checkout Repository"
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: "Initialize CodeQL"
-        uses: github/codeql-action/init@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2 # v3.29.5
-        with:
-          languages: javascript
-          queries: security-and-quality
-
-      - name: "Perform CodeQL Analysis"
-        uses: github/codeql-action/analyze@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2 # v3.29.5
+  # No CodeQL job here: GitHub's default setup already scans the JavaScript of the whole repository on every push and pull
+  # request, and while it is enabled code scanning refuses the results a workflow uploads.

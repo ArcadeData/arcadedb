@@ -82,12 +82,45 @@ public abstract class BasePage {
   }
 
   /**
-   * Reads an unsigned number.
+   * Reads a signed variable-length number without allocating (#10656). The number of bytes it occupies on the page is
+   * {@link #readNumberSize(int)}. Neither moves the buffer position nor keeps any state on the page, so the pair is safe on
+   * a view shared by many threads ({@link SharedImmutablePage}, #10930).
+   */
+  public long readNumber(final int index) {
+    return this.content.getNumberAt(PAGE_HEADER_SIZE + index);
+  }
+
+  /**
+   * The number of bytes the variable-length number at {@code index} occupies on the page, without decoding it.
+   */
+  public int readNumberSize(final int index) {
+    return this.content.getNumberSizeAt(PAGE_HEADER_SIZE + index);
+  }
+
+  /**
+   * Reads an unsigned variable-length number without allocating or moving the position, the twin of {@link #readNumber(int)}
+   * for the numbers a record header holds. It occupies {@link #readNumberSize(int)} bytes.
+   */
+  public long readUnsignedNumber(final int index) {
+    return this.content.getUnsignedNumberAt(PAGE_HEADER_SIZE + index);
+  }
+
+  /**
+   * Reads {@code count} little-endian floats, as a fixed-width float array is stored, into {@code values}, without moving the
+   * position (issue #11298).
+   */
+  public void readFloatArray(final int index, final float[] values, final int count) {
+    this.content.getFloatArrayAt(PAGE_HEADER_SIZE + index, values, count);
+  }
+
+  /**
+   * Reads a signed variable-length number. Allocates the returned pair on every call: a hot path uses
+   * {@link #readNumber(int)} and {@link #readNumberSize(int)} instead.
    *
-   * @return An array of longs with the unsigned number in the 1st position and the occupied bytes on the 2nd position.
+   * @return An array of longs with the number in the 1st position and the occupied bytes on the 2nd position.
    */
   public long[] readNumberAndSize(final int index) {
-    return this.content.getNumberAndSize(PAGE_HEADER_SIZE + index);
+    return new long[] { readNumber(index), readNumberSize(index) };
   }
 
   public long readLong(final int index) {
@@ -132,6 +165,21 @@ public abstract class BasePage {
     return this.content.isSameRegionAs(PAGE_HEADER_SIZE + index, other, otherIndex, length);
   }
 
+  /**
+   * Scans {@code count} bytes of the page, the first at {@code index} and each next one {@code stride} bytes BELOW the
+   * previous, and returns the ordinal of the first one equal to {@code value} (0 for the byte at {@code index}), or -1 when
+   * none is. It reads the backing array at absolute positions: no call and no buffer bounds check per byte, no allocation and
+   * no position moved, so it is safe on a view shared by many threads (#13020).
+   */
+  public int findByteDownwards(final int index, final int stride, final int count, final byte value) {
+    final byte[] bytes = this.content.getContent();
+    int at = this.content.getByteBuffer().arrayOffset() + PAGE_HEADER_SIZE + index;
+    for (int i = 0; i < count; i++, at -= stride)
+      if (bytes[at] == value)
+        return i;
+    return -1;
+  }
+
   public void readByteArray(final int index, final byte[] buffer) {
     this.content.getByteArray(PAGE_HEADER_SIZE + index, buffer);
   }
@@ -153,7 +201,8 @@ public abstract class BasePage {
   }
 
   public String readString(final int index) {
-    return new String(readBytes(PAGE_HEADER_SIZE + index), DatabaseFactory.getDefaultCharset());
+    // readBytes(int) ALREADY SKIPS THE PAGE HEADER
+    return new String(readBytes(index), DatabaseFactory.getDefaultCharset());
   }
 
   public PageId getPageId() {
@@ -174,11 +223,10 @@ public abstract class BasePage {
    */
   public ByteBuffer slice() {
     final ByteBuffer buffer = content.getByteBuffer();
-    // Use duplicate() to create a new ByteBuffer with independent position/limit
+    // slice(index, length) creates a new ByteBuffer with independent position/limit
     // This prevents concurrent threads from interfering with each other's buffer position
-    final ByteBuffer duplicate = buffer.duplicate();
-    duplicate.position(PAGE_HEADER_SIZE);
-    return duplicate.slice();
+    // #10654: one buffer, where duplicate().position(PAGE_HEADER_SIZE).slice() built two (the same bytes, the same limit)
+    return buffer.slice(PAGE_HEADER_SIZE, buffer.limit() - PAGE_HEADER_SIZE);
   }
 
   public int getBufferPosition() {

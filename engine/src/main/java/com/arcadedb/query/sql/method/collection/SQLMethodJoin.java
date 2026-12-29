@@ -20,6 +20,7 @@ package com.arcadedb.query.sql.method.collection;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
 
 import java.util.List;
@@ -33,13 +34,15 @@ import java.util.stream.Collectors;
  * used to accept a {@code List} only, so {@code 'a,b'.split(',').join('-')} answered the array's identity
  * {@code toString()} and {@code ['b','a'].asSet().join('-')} answered the set's own {@code toString()} with the
  * separator ignored (issue #7027).
+ * <p>
+ * The separator is optional and defaults to {@code ','} (issue #12083).
  */
 public class SQLMethodJoin extends AbstractSQLMethod {
 
   public static final String NAME = "join";
 
   public SQLMethodJoin() {
-    super(NAME, 1);
+    super(NAME, 0, 1);
   }
 
   @Override
@@ -60,6 +63,9 @@ public class SQLMethodJoin extends AbstractSQLMethod {
           .filter(p -> p[0] != null)
           .map(p -> p[0].toString())
           .orElse(",");
+
+      ExpressionHeapLimit.checkText(context, "join()",
+          ExpressionHeapLimit.textLength(context, list) + (long) separator.length() * list.size());
 
       // String::valueOf, not Object::toString: a null element in the list is rendered, not an NPE (issue #6389).
       return list.stream()

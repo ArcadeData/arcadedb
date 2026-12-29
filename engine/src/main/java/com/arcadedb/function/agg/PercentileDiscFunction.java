@@ -18,12 +18,14 @@
  */
 package com.arcadedb.function.agg;
 
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.HeapBufferingFunction;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.serializer.BinaryComparator;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -67,10 +69,10 @@ public class PercentileDiscFunction implements StatelessFunction, HeapBufferingF
     checkArity(args);
     if (percentile < 0) {
       if (args[1] == null)
-        throw new CommandExecutionException("percentileDisc() percentile argument must not be null");
+        throw new InvalidArgumentException("percentileDisc() percentile argument must not be null");
       percentile = CypherFunctionHelper.requireNumberArgument(args[1], getName()).doubleValue();
       if (percentile < 0.0 || percentile > 1.0)
-        throw new CommandExecutionException("NumberOutOfRange: percentile must be between 0.0 and 1.0, got: " + percentile);
+        throw new InvalidArgumentException("NumberOutOfRange: percentile must be between 0.0 and 1.0, got: " + percentile);
     }
     if (args[0] instanceof Number number) {
       values.add(number);
@@ -78,7 +80,13 @@ public class PercentileDiscFunction implements StatelessFunction, HeapBufferingF
         limit = OperationHeapLimit.of(context, "percentileDisc()");
         ownLimit = true;
       }
-      limit.chargeElement(number, 0);
+      limit.add(values.size(), number);
+    } else if (args[0] != null) {
+      // A null is skipped; a value that is not a number is not: Neo4j raises a type error for it, where ignoring it answered a
+      // number computed from the other values, or null (issue #13832, the gap #5799 closed for sum() and avg()).
+      throw new TypeMismatchException(
+          "TypeError: percentileDisc() can only handle numerical values or null, but received a " + CypherFunctionHelper.cypherTypeName(args[0])
+              + " value");
     }
     return null;
   }
@@ -94,12 +102,12 @@ public class PercentileDiscFunction implements StatelessFunction, HeapBufferingF
       limit.release();
     if (values.isEmpty())
       return null;
-    values.sort((a, b) -> Double.compare(a.doubleValue(), b.doubleValue()));
+    // by value, not as doubles: an INTEGER past 2^53 is not the double it rounds to, and the percentile is one of the values
+    // (issue #12673)
+    values.sort(BinaryComparator::compareNumbers);
     final int index = (int) Math.ceil(percentile * values.size()) - 1;
     final Number result = values.get(Math.max(0, Math.min(index, values.size() - 1)));
-    // Return as long if it's an integer type
-    if (result instanceof Long || result instanceof Integer)
-      return result.longValue();
-    return result.doubleValue();
+    // a Cypher INTEGER or FLOAT, whatever Java type the value was stored with (issue #13794)
+    return CypherFunctionHelper.asCypherNumber(result);
   }
 }

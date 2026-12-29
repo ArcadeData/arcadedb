@@ -35,10 +35,11 @@ options {
 // ============================================================================
 
 /**
- * Main entry point - parses a single SQL statement
+ * Main entry point - parses a single SQL statement, or no statement at all: an empty text, a lone ';' and a text that holds
+ * only comments (which the lexer hides) are an empty statement, as they are in PostgreSQL and MySQL
  */
 parse
-    : statement SEMICOLON? EOF
+    : statement? SEMICOLON? EOF
     ;
 
 /**
@@ -98,6 +99,7 @@ statement
     | CREATE TIMESERIES TYPE createTimeSeriesTypeBody       # createTimeSeriesTypeStmt
     | CREATE CONTINUOUS AGGREGATE createContinuousAggregateBody  # createContinuousAggregateStmt
     | CREATE GRAPH ANALYTICAL VIEW createGraphAnalyticalViewBody  # createGraphAnalyticalViewStmt
+    | CREATE DATABASE LINK createDatabaseLinkBody    # createDatabaseLinkStmt
 
     // DDL Statements - ALTER variants
     | ALTER TYPE alterTypeBody                       # alterTypeStmt
@@ -118,6 +120,7 @@ statement
     | DROP MATERIALIZED VIEW dropMaterializedViewBody       # dropMaterializedViewStmt
     | DROP CONTINUOUS AGGREGATE dropContinuousAggregateBody # dropContinuousAggregateStmt
     | DROP GRAPH ANALYTICAL VIEW dropGraphAnalyticalViewBody   # dropGraphAnalyticalViewStmt
+    | DROP DATABASE LINK dropDatabaseLinkBody        # dropDatabaseLinkStmt
 
     // DDL Statements - TRUNCATE variants
     | TRUNCATE TYPE truncateTypeBody                 # truncateTypeStmt
@@ -208,9 +211,14 @@ selectStatement
       groupBy?
       orderBy?
       unwind?
+      facets=facetsClause?
       (
-          skip limit?
-        | limit skip?
+        (
+            skip limit?
+          | limit skip?
+        )
+        // only to raise "FACETS must come before SKIP and LIMIT" (SQLASTBuilder): a clear message beats the parser's
+        lateFacets=facetsClause?
       )?
       timeout?
       PARALLEL?
@@ -337,7 +345,10 @@ nestedProjectionItem
 /**
  * INSERT statement
  * INSERT INTO target [(fields)] VALUES (values) | SET field=value | CONTENT {...} | FROM query
- * [ON DUPLICATE KEY SKIP] [RETURN projection] [UNSAFE]
+ * [ON DUPLICATE KEY SKIP] [RETURN projection] [UNSAFE] [RETURNING projection]
+ *
+ * RETURNING (issue #11392) is PostgreSQL's spelling of RETURN, at the end of the statement where PostgreSQL writes it: what
+ * pgjdbc appends for RETURN_GENERATED_KEYS, and Hibernate IDENTITY, Spring KeyHolder and jOOQ rely on. The two cannot be combined.
  *
  * ON DUPLICATE KEY SKIP (issue #4918): a record whose unique-index key already exists is silently skipped
  * instead of aborting the whole batch - useful for bulk-inserting a CONTENT array where some rows may already
@@ -351,6 +362,15 @@ insertStatement
       (RETURN projection)?
       (FROM? (selectStatement | LPAREN selectStatement RPAREN))?
       UNSAFE?
+      returningClause?
+    ;
+
+/**
+ * RETURNING projection (issue #11392): PostgreSQL's trailing form of RETURN on INSERT, UPDATE and DELETE. The records as the
+ * statement left them for INSERT and UPDATE (RETURN AFTER), as they were before it for DELETE (RETURN BEFORE).
+ */
+returningClause
+    : RETURNING projection
     ;
 
 insertBody
@@ -373,6 +393,7 @@ jsonArray
  * UPDATE statement
  * UPDATE target [SET...] [ADD...] [PUT...] [REMOVE...] [INCREMENT...] [CONTENT...]
  * [UPSERT] [APPLY DEFAULTS] [RETURN BEFORE|AFTER|COUNT projection] [WHERE condition] [LIMIT n] [TIMEOUT n]
+ * [RETURNING projection]
  */
 updateStatement
     : UPDATE fromClause
@@ -384,6 +405,7 @@ updateStatement
       limit?
       (BATCH expression)?
       timeout?
+      returningClause?
     ;
 
 updateOperation
@@ -414,7 +436,7 @@ updateIncrementItem
 
 /**
  * DELETE statement
- * DELETE [VERTEX] FROM target [RETURN BEFORE] [WHERE condition] [LIMIT n] [UNSAFE]
+ * DELETE [VERTEX] FROM target [RETURN BEFORE] [WHERE condition] [LIMIT n] [UNSAFE] [RETURNING projection]
  */
 deleteStatement
     : DELETE VERTEX?
@@ -423,7 +445,9 @@ deleteStatement
       (WHERE whereClause)?
       limit?
       (BATCH expression)?
+      timeout?
       UNSAFE?
+      returningClause?
     ;
 
 /**
@@ -556,15 +580,18 @@ tsCodecClause
 /**
  * ALTER TIMESERIES TYPE body - add or drop downsampling policy
  * Example: ALTER TIMESERIES TYPE SensorData ADD DOWNSAMPLING POLICY AFTER 7 DAYS GRANULARITY 1 HOURS AFTER 30 DAYS GRANULARITY 1 DAYS
+ * Example: ALTER TIMESERIES TYPE SensorData ADD DOWNSAMPLING POLICY AFTER 30 DAYS GRANULARITY 1 DAYS OFFSET -8 HOURS  (days start at local midnight in UTC+8, issue #8798)
  * Example: ALTER TIMESERIES TYPE SensorData DROP DOWNSAMPLING POLICY
+ * Example: ALTER TIMESERIES TYPE SensorData PRECISION MILLISECOND  (confirms a legacy type's unit, issue #9800)
  */
 alterTimeSeriesTypeBody
     : identifier ADD DOWNSAMPLING POLICY downsamplingTierClause+
     | identifier DROP DOWNSAMPLING POLICY
+    | identifier PRECISION tsPrecision
     ;
 
 downsamplingTierClause
-    : AFTER INTEGER_LITERAL tsTimeUnit GRANULARITY INTEGER_LITERAL tsTimeUnit
+    : AFTER INTEGER_LITERAL tsTimeUnit GRANULARITY INTEGER_LITERAL tsTimeUnit (OFFSET MINUS? INTEGER_LITERAL tsTimeUnit)?
     ;
 
 tsTimeUnit
@@ -683,8 +710,7 @@ createEdgeBody
       (SET updateItem (COMMA updateItem)*)?
       (CONTENT expression)?
       UNIDIRECTIONAL?
-      (RETRY INTEGER_LITERAL)?
-      (WAIT INTEGER_LITERAL)?
+      (RETRY INTEGER_LITERAL (WAIT INTEGER_LITERAL)?)?
     ;
 
 // ============================================================================
@@ -802,6 +828,22 @@ dropTriggerBody
     : (IF EXISTS)? identifier
     ;
 
+/**
+ * CREATE DATABASE LINK statement
+ * Syntax: CREATE DATABASE LINK [IF NOT EXISTS] TO database [UNIDIRECTIONAL]
+ */
+createDatabaseLinkBody
+    : (IF NOT EXISTS)? TO identifier UNIDIRECTIONAL?
+    ;
+
+/**
+ * DROP DATABASE LINK statement
+ * Syntax: DROP DATABASE LINK [IF EXISTS] TO database
+ */
+dropDatabaseLinkBody
+    : (IF EXISTS)? TO identifier
+    ;
+
 // ============================================================================
 // DDL STATEMENTS - MATERIALIZED VIEW
 // ============================================================================
@@ -892,19 +934,21 @@ refreshContinuousAggregateBody
  * Syntax: CREATE GRAPH ANALYTICAL VIEW [IF NOT EXISTS] name
  *         [VERTEX TYPES (type1, type2, ...)]
  *         [EDGE TYPES (type1, type2, ...)]
- *         [PROPERTIES (prop1, prop2, ...)]
+ *         [PROPERTIES ([prop1, prop2, ...])]     -- an empty list copies no vertex property
  *         [EDGE PROPERTIES (prop1, prop2, ...)]
  *         [UPDATE MODE OFF|SYNCHRONOUS|ASYNCHRONOUS]
  *         [COMPACTION THRESHOLD n]
+ *         [CCH (weightProperty, ...)]
  */
 createGraphAnalyticalViewBody
     : (IF NOT EXISTS)? viewName=identifier
       (VERTEX TYPES LPAREN vertexTypeList=gavTypeList RPAREN)?
       (EDGE TYPES LPAREN edgeTypeList=gavTypeList RPAREN)?
-      (PROPERTIES LPAREN propertyList=gavTypeList RPAREN)?
+      (props=PROPERTIES LPAREN propertyList=gavTypeList? RPAREN)?
       (EDGE PROPERTIES LPAREN edgePropertyList=gavTypeList RPAREN)?
       (UPDATE MODE updateModeName=identifier)?
       (COMPACTION THRESHOLD INTEGER_LITERAL)?
+      (CCH LPAREN cchWeightList=gavTypeList RPAREN)?
     ;
 
 gavTypeList: identifier (COMMA identifier)*;
@@ -1235,6 +1279,11 @@ fromClause
     : fromItem
     ;
 
+// The guard on a bare alias: "FROM T FACETS facets: brand TERMS" also reads as the alias FACETS followed by a facet on the
+// parameter :brand. That is the only text both readings accept (with any other facet alias X, "alias FACETS, then X :p" dies
+// on the facet body, and UNWIND is no identifier), so the guard refuses the alias only for FACETS FACETS ':'. The predicate
+// runs whenever the alias alternative is predicted or entered; the decision already used adaptivePredict (WHERE, LIMIT and
+// SKIP are identifiers too) and LA(1) != FACETS settles it at once for every other alias
 fromItem
     : rid (COMMA rid)*                                               # fromRids
     | LBRACKET RBRACKET                                              # fromEmptyArray
@@ -1248,9 +1297,9 @@ fromItem
     | bucketList                                                    # fromBucketList
     | indexIdentifier                                               # fromIndex
     | schemaIdentifier                                              # fromSchema
-    | LPAREN statement RPAREN (modifier)* (AS? identifier)?         # fromSubquery
-    | functionCall (AS? identifier)?                                 # fromFunctionCall
-    | identifier (modifier)* (AS? identifier)?                      # fromIdentifier
+    | LPAREN statement RPAREN (modifier)* ({_input.LA(1) != FACETS || _input.LA(2) != FACETS || _input.LA(3) != COLON}? AS? identifier)?         # fromSubquery
+    | functionCall ({_input.LA(1) != FACETS || _input.LA(2) != FACETS || _input.LA(3) != COLON}? AS? identifier)?                                 # fromFunctionCall
+    | identifier (modifier)* ({_input.LA(1) != FACETS || _input.LA(2) != FACETS || _input.LA(3) != COLON}? AS? identifier)?                      # fromIdentifier
     ;
 
 bucketList
@@ -1355,21 +1404,104 @@ orderDirection
  * UNWIND clause
  */
 unwind
-    : UNWIND expression (AS? identifier)? (COMMA expression (AS? identifier)?)*
+    // the FACETS guard of the FROM aliases, see fromItem
+    : UNWIND expression ({_input.LA(1) != FACETS || _input.LA(2) != FACETS || _input.LA(3) != COLON}? AS? identifier)?
+      (COMMA expression ({_input.LA(1) != FACETS || _input.LA(2) != FACETS || _input.LA(3) != COLON}? AS? identifier)?)*
     ;
 
 /**
- * SKIP_KW clause
+ * SKIP_KW clause. OFFSET is the PostgreSQL spelling of the same clause and is accepted as its alias: the Postgres wire
+ * protocol speaks PostgreSQL, and OFFSET is a reserved word there, so a client can only write it as this clause
+ * (issue #12973). The word stays an identifier as well, so a column named OFFSET is still readable. OFFSET takes the optional
+ * ROW / ROWS noise word of SQL:2008 and PostgreSQL (OFFSET n ROWS), the shape ORMs emit in front of FETCH FIRST (issue #13772).
  */
 skip
     : SKIP_KW expression
+    | OFFSET expression (ROW | ROWS)?
     ;
 
 /**
- * LIMIT clause
+ * LIMIT clause, in the three spellings PostgreSQL clients and ORMs emit (issue #13772):
+ * - LIMIT n
+ * - LIMIT ALL, no limit at all: the statement carries no LIMIT. ALL is an identifier too, and this alternative comes first so it
+ *   wins the ambiguity; a property named ALL as the row count would have been an error at run time anyway
+ * - FETCH { FIRST | NEXT } [n] { ROW | ROWS } ONLY, the SQL:2008 form: LIMIT n, and n defaults to 1. FETCH ... WITH TIES is not
+ *   supported. The statement rules accept it wherever they accept LIMIT, in the same position: SELECT takes it before or after
+ *   SKIP / OFFSET, MATCH (skip? limit?) only after
  */
 limit
-    : LIMIT expression
+    : LIMIT ALL
+    | LIMIT expression
+    | FETCH (FIRST | NEXT) expression? (ROW | ROWS) ONLY
+    ;
+
+/**
+ * FACETS clause (columnar faceting), on the outermost SELECT only:
+ * FACETS [alias:] expression TERMS|RANGES|HISTOGRAM|HIERARCHY|DISTINCT|STATS options [, ...]
+ * facetBody is a labeled-alternative rule so that further facet kinds can be appended as new alternatives.
+ */
+facetsClause
+    : FACETS facetItem (COMMA facetItem)*
+    ;
+
+facetItem
+    : (identifier COLON)? expression facetBody
+    ;
+
+facetBody
+    : TERMS facetTermsOption*                                                                     # termsFacet
+    | RANGES LPAREN facetRange (COMMA facetRange)* RPAREN (DEFAULT STRING_LITERAL)? facetFilter?    # rangesFacet
+    | HISTOGRAM (CALENDAR | FIXED) facetInterval facetHistogramOption*                            # histogramFacet
+    | HIERARCHY facetHierarchyOption*                                                             # hierarchyFacet
+    | DISTINCT (PRECISION INTEGER_LITERAL)? facetFilter?                                          # distinctFacet
+    | STATS facetFilter?                                                                          # statsFacet
+    ;
+
+facetTermsOption
+    : TOP pInteger
+    | MIN_COUNT pInteger
+    | ORDER_BY (COUNT | VALUE) (ASC | DESC)?
+    | INCLUDE arrayLiteral
+    | MISSING
+    | AFTER expression
+    | facetFilter
+    ;
+
+facetHierarchyOption
+    : TOP pInteger
+    | MIN_COUNT pInteger
+    | facetFilter
+    ;
+
+facetHistogramOption
+    : TIMEZONE STRING_LITERAL
+    | OFFSET STRING_LITERAL
+    | MIN_COUNT pInteger
+    | BOUNDS LBRACKET facetBound COMMA facetBound RBRACKET
+    | facetFilter
+    ;
+
+facetFilter
+    : FILTER whereClause
+    ;
+
+// a half-open range [from, to), with an optional key
+facetRange
+    : LBRACKET facetBound COMMA facetBound RPAREN (AS STRING_LITERAL)?
+    ;
+
+// STAR is an unbounded end
+facetBound
+    : STAR
+    | MINUS? (INTEGER_LITERAL | FLOATING_POINT_LITERAL)
+    | STRING_LITERAL
+    | inputParameter
+    ;
+
+facetInterval
+    : STRING_LITERAL
+    | INTEGER_LITERAL
+    | FLOATING_POINT_LITERAL
     ;
 
 /**
@@ -1380,10 +1512,11 @@ timeout
     ;
 
 /**
- * Projection - list of expressions to return
+ * Projection - list of expressions to return. STAR may appear at any position (issue #11570): the builder places every STAR
+ * first, which is how Projection.toString renders it, so an explicit item wins over a same-named column of the record.
  */
 projection
-    : DISTINCT? (STAR | projectionItem) (COMMA projectionItem)*
+    : DISTINCT? (STAR | projectionItem) (COMMA (STAR | projectionItem))*
     ;
 
 projectionItem
@@ -1422,9 +1555,14 @@ expression
  * 5. &
  * 6. ^
  * 7. |
+ * The cast x::type binds tighter than all of them, as in PostgreSQL ('-x::int' is '-(x::int)'). It is two adjacent COLON tokens, not
+ * a token of its own, so the lexer reads every existing text as before (bucket::x is still one token, {a::x} still a map entry
+ * whose value is the parameter :x): no existing rule can be followed by two colons.
  */
 mathExpression
-    : (PLUS | MINUS) mathExpression                                    # unary
+    : mathExpression COLON COLON {_input.LT(-2).getStopIndex() + 1 == _input.LT(-1).getStartIndex()}? identifier
+      ({_input.LT(-1).getText().equalsIgnoreCase("DOUBLE") && _input.LT(1).getText().equalsIgnoreCase("PRECISION")}? identifier)? # castSuffix
+    | (PLUS | MINUS) mathExpression                                    # unary
     | mathExpression (STAR | SLASH | REM) mathExpression               # multiplicative
     | mathExpression (PLUS | MINUS) mathExpression                     # additive
     | mathExpression (LSHIFT | RSHIFT | RUNSIGNEDSHIFT) mathExpression # shift
@@ -1446,6 +1584,8 @@ baseExpression
     | ELLIPSIS_INTEGER_RANGE                                            # ellipsisIntegerRange
     | THIS                                                              # thisLiteral
     | identifier (DOT propertyName)* methodCall* arraySelector* modifier* # identifierChain
+    | {_input.LT(1).getText().equalsIgnoreCase("cast") && _input.LA(2) == LPAREN}?
+      identifier LPAREN expression AS identifier identifier? RPAREN     # castFunction
     | functionCall                                                      # functionCallExpr
     | inputParameter modifier*                                          # inputParam
     | LPAREN statement RPAREN modifier*                                 # parenthesizedStmt
@@ -1485,13 +1625,14 @@ extendedCaseAlternative
 /**
  * Function call
  * Allows STAR (*) as parameter for aggregate functions like COUNT(*), SUM(*), etc.
+ * Allows DISTINCT before the arguments of an aggregate function: COUNT(DISTINCT x), SUM(DISTINCT x), etc. (issue #8889)
  * Supports method call chains: out('Follows').out('Follows')
  * Supports array selectors: someFunc()[0]
  * Supports modifiers: someFunc().asString()
  * Supports nested projections: list({x:1}):{x} (processed before methodCall/arraySelector/modifier)
  */
 functionCall
-    : identifier LPAREN (STAR | expression (COMMA expression)*)? RPAREN nestedProjection* methodCall* arraySelector* modifier*
+    : identifier LPAREN (STAR | DISTINCT? expression (COMMA expression)*)? RPAREN nestedProjection* methodCall* arraySelector* modifier*
     ;
 
 /**
@@ -1535,10 +1676,14 @@ modifier
 
 /**
  * Input parameter (?, :name, $1)
+ *
+ * Any word names a parameter after the colon, the keywords included: nothing else in the grammar puts a keyword right after
+ * a colon that begins an expression, and ":before" beside a working ":after" was a syntax error (#12140). The keywords the
+ * identifier rule does not take are those of mapKeyword, which a map key admits for the same reason, and MAXDEPTH.
  */
 inputParameter
     : HOOK
-    | COLON (identifier | FROM)
+    | COLON (identifier | MAXDEPTH | mapKeyword)
     | DOLLAR INTEGER_LITERAL
     ;
 
@@ -1552,12 +1697,45 @@ arrayLiteral
 /**
  * Map literal {key: value, ...}
  */
+// "@rid" is lexed as RID_STRING, for the {"@rid": expr} RID form, so a plain map entry cannot spell it, and no map literal
+// could carry the key every document read back as JSON has: the MERGE/CONTENT of one failed to parse (#9971). It is admitted
+// in a map of two entries or more, which the RID form never is - a single-entry {"@rid": expr} must stay a RID, and an
+// expression reaches mapLit (through mathExpr) before ridLiteral. The two alternatives part on the token after the brace, so
+// an ordinary map literal costs the prediction nothing more than before
 mapLiteral
-    : LBRACE (mapEntry (COMMA mapEntry)*)? RBRACE
+    : LBRACE (mapEntry (COMMA mapEntryOrRid)*)? RBRACE
+    | LBRACE RID_STRING COLON expression (COMMA mapEntryOrRid)+ RBRACE
     ;
 
 mapEntry
-    : (identifier | STRING_LITERAL) COLON expression
+    // MAXDEPTH is a keyword of TRAVERSE, not a general identifier (it would be swallowed as a projection alias there),
+    // but it is a documented option key of the path functions, so a map key may spell it unquoted (#9148)
+    : (identifier | MAXDEPTH | STRING_LITERAL | mapKeyword) COLON expression
+    // "index:" is one token (the target of SELECT FROM index:...), so {index: 1} reaches here as that token and the value
+    | INDEX_COLON expression
+    // so are "bucket:1", "bucket:x" and "schema:x" written without a space: one token holding the key and the value
+    | (BUCKET_NUMBER_IDENTIFIER | BUCKET_IDENTIFIER | SCHEMA_IDENTIFIER)
+    ;
+
+/**
+ * The keywords the identifier rule does not take. Between the brace or comma of a map literal and its colon a word can only be
+ * a key, so every keyword is one there: the option bags of the functions are keyed by plain words ({parallel: true} for astar(),
+ * {timeout: ...}, {unique: ...}), and a key that happened to be a keyword was a syntax error that only quoting avoided (#10788).
+ * MapKeyKeywordsTest walks the lexer's vocabulary, so a keyword added to the lexer and to neither rule fails it.
+ */
+mapKeyword
+    : SELECT | TRAVERSE | MATCH | INSERT | CREATE | DELETE | UPDATE | UPSERT | FROM | INTO | INCREMENT
+    | AND | OR | NOT | IS | NULL | TRUE | FALSE | DEFINED | DEFINE | BY | COLLATE | ASC | DESC | TIMEOUT
+    | FOR | FOREACH | BREAK | RETURN | CASE | WHEN | THEN | END | BUCKET | PAGESIZE | SCHEMA | POLYMORPHIC
+    | NULL_STRATEGY | LET | UNWIND | DEFAULTS | APPLY | UNIQUE | NOTUNIQUE | FULL_TEXT | STRATEGY | DEPTH_FIRST
+    | BREADTH_FIRST | BACKUP | WAIT | RETRY | UNSAFE | BEFORE | PARALLEL | COMPRESS | GLOBAL | TRIGGER
+    | FIX | BATCH | LIKE | ILIKE | BETWEEN | CONTAINSALL | CONTAINSANY | CONTAINSKEY | CONTAINSVALUE | CONTAINSTEXT
+    | MATCHES | INSTANCEOF
+    ;
+
+mapEntryOrRid
+    : mapEntry
+    | RID_STRING COLON expression
     ;
 
 /**
@@ -1572,13 +1750,16 @@ json
 // ============================================================================
 
 /**
- * Record ID: #bucket:position or {rid: expression}
+ * Record ID: #bucket:position, #link:bucket:position for a record of a linked database, or {rid: expression}
  * Supports negative cluster IDs: #-1:-1
+ * <p>
+ * The two numbers of a RID are tokens of the rule itself, not a rule each: a list of thousands of RIDs is the FROM target of a
+ * statement that is parsed on every execution (issue #13239), and a rule context per number is more than the number costs.
  */
 rid
     : LBRACE (RID_ATTR | RID_STRING) COLON expression RBRACE
-    | integer COLON integer
-    | HASH integer COLON integer
+    | HASH? bucketSign=MINUS? bucket=INTEGER_LITERAL COLON positionSign=MINUS? position=INTEGER_LITERAL
+    | HASH link=INTEGER_LITERAL COLON bucket=INTEGER_LITERAL COLON positionSign=MINUS? position=INTEGER_LITERAL
     ;
 
 /**
@@ -1586,13 +1767,6 @@ rid
  */
 pInteger
     : INTEGER_LITERAL
-    ;
-
-/**
- * Integer (positive or negative)
- */
-integer
-    : MINUS? INTEGER_LITERAL
     ;
 
 /**
@@ -1641,6 +1815,7 @@ identifier
     | RID_ID_ATTR
     | RID_POS_ATTR
     | PROPS_ATTR
+    | CAT_ATTR
     | OUT_ATTR
     | IN_ATTR
     | TYPE_ATTR
@@ -1716,6 +1891,7 @@ identifier
     | POLICY
     | GRANULARITY
     | CODEC
+    | CCH
     // Additional keywords allowed as identifiers (matching JavaCC parser)
     | PROPERTY
     | BUCKETS
@@ -1746,6 +1922,12 @@ identifier
     | TO
     | OF
     | OFFSET
+    | FETCH
+    | FIRST
+    | NEXT
+    | ROW
+    | ROWS
+    | ONLY
     | WITH
     | WITHIN
     | NEAR
@@ -1805,4 +1987,22 @@ identifier
     | COMPACT
     | THRESHOLD
     | OVERWRITE
+    // FACETS clause keywords (columnar faceting): still valid property names
+    | FACETS
+    | TERMS
+    | TOP
+    | FILTER
+    | INCLUDE
+    | MIN_COUNT
+    | MISSING
+    | RANGES
+    | HISTOGRAM
+    | HIERARCHY
+    | STATS
+    | AFTER
+    | CALENDAR
+    | FIXED
+    | TIMEZONE
+    | BOUNDS
+    | RETURNING
     ;

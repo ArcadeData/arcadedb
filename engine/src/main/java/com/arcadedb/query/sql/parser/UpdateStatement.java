@@ -23,6 +23,7 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.DmlSourcePlanKey;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.UpdateExecutionPlan;
 import com.arcadedb.query.sql.executor.UpdateExecutionPlanner;
@@ -34,6 +35,8 @@ import java.util.*;
 import java.util.stream.Collectors;
 
 public class UpdateStatement extends Statement {
+
+  private final DmlSourcePlanKey sourcePlanKey = new DmlSourcePlanKey(this);
   public FromClause             target;
   public List<UpdateOperations> operations     = new ArrayList<UpdateOperations>();
   public boolean                upsert         = false;
@@ -96,6 +99,16 @@ public class UpdateStatement extends Statement {
     return "UPDATE ";
   }
 
+  public DmlSourcePlanKey getSourcePlanKey() {
+    return sourcePlanKey;
+  }
+
+  /** A statement that writes: the quota caps the rows its plan answers, not the records it writes (see {@link Statement#takesProfiledLimit}). */
+  @Override
+  protected boolean takesProfiledLimit() {
+    return false;
+  }
+
   @Override
   public UpdateStatement copy() {
     final UpdateStatement result = new UpdateStatement();
@@ -111,6 +124,8 @@ public class UpdateStatement extends Statement {
     result.limit = limit == null ? null : limit.copy();
     result.batch = batch == null ? null : batch.copy();
     result.timeout = timeout == null ? null : timeout.copy();
+    // the copy holds the same literals (issue #12605)
+    result.excludedFromPlanCache = excludedFromPlanCache;
     return result;
   }
 
@@ -126,6 +141,8 @@ public class UpdateStatement extends Statement {
     boolean success = false;
     try {
       final UpdateExecutionPlan executionPlan = createExecutionPlan(context);
+      // The quota of the user caps the rows the statement answers, where a SELECT applies it: when it is executed (issue #12888)
+      executionPlan.capAnswerAtQuota(context);
       executionPlan.executeInternal();
       success = true;
       return new LocalResultSet(executionPlan);
@@ -146,6 +163,8 @@ public class UpdateStatement extends Statement {
     boolean success = false;
     try {
       final UpdateExecutionPlan executionPlan = createExecutionPlan(context);
+      // The quota of the user caps the rows the statement answers, where a SELECT applies it: when it is executed (issue #12888)
+      executionPlan.capAnswerAtQuota(context);
       executionPlan.executeInternal();
       success = true;
       return new LocalResultSet(executionPlan);
@@ -248,10 +267,17 @@ public class UpdateStatement extends Statement {
   }
 
   @Override
-  public Set<OperationType> getOperationTypes() {
+  protected Set<OperationType> getOperationTypesItself() {
     if (upsert)
       return Set.of(OperationType.UPDATE, OperationType.CREATE);
     return CollectionUtils.singletonSet(OperationType.UPDATE);
   }
+
+  /** The count of an UPDATE with no RETURN clause only acknowledges the write (issue #11017). */
+  @Override
+  public boolean returnsAcknowledgementOnly() {
+    return !isReturnBefore() && !isReturnAfter() && getReturnProjection() == null;
+  }
+
 }
 /* JavaCC - OriginalChecksum=093091d7273f1073ad49f2a2bf709a53 (do not edit this line) */

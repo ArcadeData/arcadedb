@@ -19,12 +19,17 @@
 package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.function.coll.SizeFunction;
+import com.arcadedb.function.misc.CoalesceFunction;
 import com.arcadedb.query.opencypher.LoadCSVRowContext;
+import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
+import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.function.Function;
 
 /**
@@ -45,6 +50,19 @@ public class FunctionCallExpression implements Expression {
    */
   private transient volatile StatelessFunction cachedFunction;
 
+  /**
+   * Whether this call aggregates, resolved on the first {@link #isAggregation()}: the registry lookup behind it is not free. Like
+   * {@link #cachedFunction}, it is a property of the call site for the life of the AST: a function registered after a plan was
+   * built is not asked again, which the plan's own function lookup would not do either.
+   */
+  private transient volatile Boolean aggregation;
+
+  /**
+   * Set once {@link #finishCoalesce} has checked the argument count, which is a property of the call site. Volatile because
+   * the workers of a parallel scan share the call (issue #11873); the check is idempotent, so a racing second run is harmless.
+   */
+  private transient volatile boolean arityValidated;
+
   public FunctionCallExpression(final String functionName, final List<Expression> arguments, final boolean distinct) {
     this.originalFunctionName = functionName;
     // Cypher functions are case-insensitive. Locale.ROOT and not the default locale: under a Turkish default,
@@ -63,6 +81,17 @@ public class FunctionCallExpression implements Expression {
 
   @Override
   public Object evaluate(final Result result, final CommandContext context) {
+    // Inside the flush of an aggregation an aggregate is the value it accumulated, whichever expression evaluates it: IN,
+    // IS NULL, STARTS WITH, NOT or AND above it evaluate their operands themselves (issue #11597)
+    if (isAggregation()) {
+      final Map<String, Object> overrides = ExpressionEvaluator.currentAggregationOverrides();
+      if (overrides != null) {
+        final String key = getText();
+        if (overrides.containsKey(key))
+          return overrides.get(key);
+      }
+    }
+
     // Try to resolve the function through the context-stored resolver
     if (context != null) {
       @SuppressWarnings("unchecked")
@@ -71,6 +100,15 @@ public class FunctionCallExpression implements Expression {
       if (resolver != null) {
         final StatelessFunction function = resolver.apply(functionName);
         if (function != null) {
+          if (function instanceof CoalesceFunction) {
+            Object value = null;
+            for (int i = 0; i < arguments.size() && value == null; i++)
+              value = arguments.get(i).evaluate(result, context);
+            return finishCoalesce(function, value, result, context);
+          }
+          final Long size = sizeWithoutList(function, result, context);
+          if (size != null)
+            return size;
           final Object[] args = new Object[arguments.size()];
           for (int i = 0; i < args.length; i++)
             args[i] = arguments.get(i).evaluate(result, context);
@@ -79,6 +117,43 @@ public class FunctionCallExpression implements Expression {
       }
     }
     throw new UnsupportedOperationException("Function evaluation requires StatelessFunction: " + functionName);
+  }
+
+  /**
+   * {@code size([(p)-[:K]->(q) | q])} answered as the degree it is, without building the list (issue #11891), for both
+   * evaluation paths; null when this call is not that, or when the row needs the list built.
+   */
+  public Long sizeWithoutList(final StatelessFunction function, final Result result, final CommandContext context) {
+    if (!(function instanceof SizeFunction) || arguments.size() != 1
+        || !(arguments.getFirst() instanceof PatternComprehensionExpression comprehension))
+      return null;
+    final long count = comprehension.countElements(result, context);
+    return count != OneHopPattern.NOT_ANSWERED ? count : null;
+  }
+
+  /**
+   * Evaluates {@code coalesce()} one argument at a time and stops at the first non-null one, as the openCypher
+   * reference does: an argument after it is never evaluated, so {@code coalesce(null, 0, COUNT { ... })} does not run the
+   * COUNT (issue #9580), and {@code coalesce(1, 1/0)} does not raise. Every other function takes all of its arguments
+   * evaluated up front. The two evaluation paths - the AST's own and the {@code ExpressionEvaluator}'s, with its
+   * aggregation overrides - each loop over {@link #getArguments()} resolving one argument at a time, and call this once
+   * they have the value, so the arity check and the row-scoped state publication live in one place and the hot path
+   * allocates nothing.
+   * <p>
+   * This bypasses {@code CoalesceFunction.execute()}, which stays the contract for callers that already hold evaluated
+   * arguments; a change to what coalesce means has to be made in both.
+   *
+   * @param value the first non-null argument, or {@code null} when every argument was null
+   */
+  public Object finishCoalesce(final StatelessFunction function, final Object value, final Result result,
+      final CommandContext context) {
+    // The argument count is fixed by the call site, so it is checked on the first row only
+    if (!arityValidated) {
+      validateArity(function);
+      arityValidated = true;
+    }
+    LoadCSVRowContext.bind(result, context);
+    return value;
   }
 
   /**
@@ -99,14 +174,30 @@ public class FunctionCallExpression implements Expression {
    */
   public static Object invoke(final StatelessFunction function, final Object[] args, final Result result,
       final CommandContext context) {
+    function.checkArity(args);
     LoadCSVRowContext.bind(result, context);
     return function.execute(args, context);
   }
 
+  /**
+   * Validates this call's argument count against the declared bounds of {@code function}. The count is a property of the call
+   * site, so an aggregation step checks it once when it builds the aggregator, before any row (an empty input included),
+   * instead of on every row.
+   */
+  public void validateArity(final StatelessFunction function) {
+    function.checkArity(new Object[arguments.size()]);
+  }
+
   @Override
   public boolean isAggregation() {
-    // Check if this is an aggregation function
-    return isAggregationFunction(functionName);
+    Boolean result = aggregation;
+    if (result == null) {
+      // The Cypher aggregates by name, then any namespaced function that says it aggregates (vector.sum): a call the planner
+      // does not see as an aggregation is called once per row and answers a NULL for each (issue #9768)
+      result = isAggregationFunction(functionName) || CypherFunctionFactory.isNamespacedAggregation(functionName, arguments.size());
+      aggregation = result;
+    }
+    return result;
   }
 
   @Override

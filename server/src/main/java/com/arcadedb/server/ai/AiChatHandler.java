@@ -22,7 +22,9 @@ import com.arcadedb.Constants;
 import com.arcadedb.Profiler;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.BoundedHttpExchange;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.http.HttpServer;
@@ -31,10 +33,12 @@ import com.arcadedb.server.http.handler.ExecutionResponse;
 import com.arcadedb.server.info.SchemaInfo;
 import com.arcadedb.server.info.ServerInfo;
 import com.arcadedb.server.security.ServerSecurityUser;
+import com.arcadedb.server.support.SupportLineReader;
+import com.arcadedb.server.support.SupportPortalClient;
+import com.arcadedb.server.support.SupportPortalException;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.util.HttpString;
 
-import java.io.BufferedReader;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -97,12 +101,63 @@ public class AiChatHandler extends AbstractServerHttpHandler {
    */
   static volatile long streamSilenceMs = 5 * 60_000L;
 
+  /**
+   * The most of a buffered answer of the gateway that is read, body of a refusal included: the request deadline bounds the time,
+   * not the bytes, and 120 seconds of bytes on a LAN is no bound on a heap (issue #9627). Same cap as the support calls to the
+   * portal. Mutable and package-private only so a test can shorten it; JVM-wide, so such a test restores it afterwards.
+   */
+  static volatile long maxResponseBytes = SupportPortalClient.MAX_RESPONSE_BYTES;
+
+  /** The most of a refusal's body that is read on a streamed call, as {@link SupportPortalClient#openStream} does. */
+  static final int MAX_ERROR_BODY_BYTES = 64 * 1024;
+
+  /** The most of a gateway's error body that goes into an exception message or a log line. */
+  static final int MAX_ERROR_EXCERPT_CHARS = 1024;
+
+  /** The start of a gateway's error body, for a message or a log line: the body itself is peer text of up to the cap. */
+  static String excerpt(final String body) {
+    if (body == null)
+      return "";
+    return body.length() <= MAX_ERROR_EXCERPT_CHARS ? body : body.substring(0, MAX_ERROR_EXCERPT_CHARS) + "...";
+  }
+
+  /**
+   * The JSON body of a 401/403 of the gateway, or an empty object when it is not one (a body cut at the cap, or plain text), so
+   * the caller falls back to its default {@code code} and message instead of failing on the parse.
+   */
+  static JSONObject refusalBody(final String body) {
+    try {
+      return new JSONObject(body);
+    } catch (final JSONException e) {
+      return new JSONObject();
+    }
+  }
+
+  /**
+   * The JSON answer of the gateway. A body that is not JSON fails with only its {@link #excerpt}: the parser's own message
+   * carries the whole input, up to {@link #maxResponseBytes}, into the log line that reports it.
+   */
+  static JSONObject parseAnswer(final String body) {
+    try {
+      return new JSONObject(body);
+    } catch (final JSONException e) {
+      throw new IllegalStateException("The AI gateway answered with a body that is not a JSON object: " + excerpt(body));
+    }
+  }
+
+  /** A buffered answer of the gateway, cancelled once it exceeds {@link #maxResponseBytes}. */
+  static HttpResponse.BodyHandler<String> limitedBody() {
+    final long max = maxResponseBytes;
+    return info -> new SupportPortalClient.LimitedStringBody(max, "The AI gateway");
+  }
+
   private static final byte[] HEARTBEAT_FRAME = ": keepalive\n\n".getBytes(StandardCharsets.UTF_8);
 
   private final ArcadeDBServer server;
   private final AiConfiguration config;
   private final ChatStorage     chatStorage;
   private final boolean         streaming;
+  private final AiPortal        portal;
 
   /**
    * @param streaming {@code true} to back {@code POST /api/v1/ai/chat/stream} (always SSE),
@@ -110,11 +165,18 @@ public class AiChatHandler extends AbstractServerHttpHandler {
    */
   public AiChatHandler(final HttpServer httpServer, final ArcadeDBServer server, final AiConfiguration config,
       final ChatStorage chatStorage, final boolean streaming) {
+    this(httpServer, server, config, chatStorage, streaming, new AiPortal(server, config));
+  }
+
+  /** @param portal where the answers come from when the server is connected to the customer portal */
+  public AiChatHandler(final HttpServer httpServer, final ArcadeDBServer server, final AiConfiguration config,
+      final ChatStorage chatStorage, final boolean streaming, final AiPortal portal) {
     super(httpServer);
     this.server = server;
     this.config = config;
     this.chatStorage = chatStorage;
     this.streaming = streaming;
+    this.portal = portal;
   }
 
   @Override
@@ -124,7 +186,8 @@ public class AiChatHandler extends AbstractServerHttpHandler {
 
   @Override
   protected ExecutionResponse execute(final HttpServerExchange exchange, final ServerSecurityUser user, final JSONObject payload) {
-    if (!config.isConfigured())
+    final AiPortal.Source source = portal.source();
+    if (source == AiPortal.Source.NONE)
       return new ExecutionResponse(400,
           new JSONObject().put("error", "AI assistant is not configured. Please configure config/ai.json.").toString());
 
@@ -185,6 +248,9 @@ public class AiChatHandler extends AbstractServerHttpHandler {
       for (int i = start; i < messages.length() - 1; i++)
         history.put(messages.getJSONObject(i));
 
+      if (source == AiPortal.Source.PORTAL)
+        return handlePortalRequest(exchange, user, payload, database, message, chat, messages, history, username);
+
       // Forward to gateway
       final JSONObject gatewayRequest = new JSONObject();
       gatewayRequest.put("message", message);
@@ -201,11 +267,12 @@ public class AiChatHandler extends AbstractServerHttpHandler {
         gatewayRequest.put("schema", new JSONObject()); // gateway still validates presence
         gatewayRequest.put("stream", true);
 
-        final ToolDispatcher dispatcher = new ToolDispatcher(server, user, database);
+        final ToolDispatcher dispatcher = new ToolDispatcher(server, user, database, AiRunningQuery.clientOf(exchange));
         return handleStreamingRequest(exchange, gatewayRequest, chat, messages, username, dispatcher);
       } else {
         // Review-first path: embed schema/serverInfo in prompt
-        final JSONObject schema = SchemaInfo.forUser(server, user, database);
+        final JSONObject schema = AiRunningQuery.run(server, user, AiRunningQuery.clientOf(exchange), database, false,
+            AiRunningQuery.PROTOCOL, "get_schema", () -> SchemaInfo.forUser(server, user, database));
         final JSONObject serverInfo = ServerInfo.toJSON(server, user::canAccessToDatabase, false);
         serverInfo.put("metrics", Profiler.INSTANCE.toJSON());
         gatewayRequest.put("schema", schema);
@@ -219,6 +286,8 @@ public class AiChatHandler extends AbstractServerHttpHandler {
       throw e; // Let AbstractServerHttpHandler handle security exceptions
     } catch (final AiTokenException e) {
       return new ExecutionResponse(e.getHttpStatus(), e.getJsonResponse());
+    } catch (final SupportPortalException e) {
+      return portalError(e);
     } catch (final ConnectException | HttpConnectTimeoutException e) {
       LogManager.instance().log(this, Level.WARNING, "AI gateway unreachable: %s", e.getMessage());
       return new ExecutionResponse(503, new JSONObject()//
@@ -274,8 +343,7 @@ public class AiChatHandler extends AbstractServerHttpHandler {
 
     if (response.statusCode() == 401 || response.statusCode() == 403) {
       try (InputStream body = responseBody) {
-        final String bodyStr = new String(body.readAllBytes(), StandardCharsets.UTF_8);
-        final JSONObject errBody = new JSONObject(bodyStr);
+        final JSONObject errBody = refusalBody(new String(body.readNBytes(MAX_ERROR_BODY_BYTES), StandardCharsets.UTF_8));
         final String code = errBody.getString("code", "token_invalid");
         final String errorMsg = errBody.getString("error", "Invalid or expired subscription token");
         final JSONObject errorResponse = new JSONObject();
@@ -287,8 +355,8 @@ public class AiChatHandler extends AbstractServerHttpHandler {
 
     if (response.statusCode() != 200) {
       try (InputStream body = responseBody) {
-        final String bodyStr = new String(body.readAllBytes(), StandardCharsets.UTF_8);
-        throw new RuntimeException("Gateway returned status " + response.statusCode() + ": " + bodyStr);
+        final String bodyStr = new String(body.readNBytes(MAX_ERROR_BODY_BYTES), StandardCharsets.UTF_8);
+        throw new RuntimeException("Gateway returned status " + response.statusCode() + ": " + excerpt(bodyStr));
       }
     }
 
@@ -305,7 +373,9 @@ public class AiChatHandler extends AbstractServerHttpHandler {
     boolean finished = false;
 
     try (InputStream body = responseBody;
-         BufferedReader reader = new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8))) {
+         InputStreamReader input = new InputStreamReader(body, StandardCharsets.UTF_8)) {
+      // Each line capped (issue #9627): the silence bound does not end a gateway that keeps sending without a newline
+      final SupportLineReader reader = SupportLineReader.failingOver(input, AiPortalChat.maxEventChars);
       String line;
       while ((line = reader.readLine()) != null) {
         if (line.startsWith(":")) {
@@ -340,45 +410,7 @@ public class AiChatHandler extends AbstractServerHttpHandler {
             gatewaySessionId = event.getString("sessionId", null);
             // Internal control event - do not forward to Studio.
           }
-          case "tool_call" -> {
-            final String toolId = event.getString("id", null);
-            final String toolName = event.getString("name", "");
-            final JSONObject toolArgs = event.getJSONObject("arguments", new JSONObject());
-
-            // Synthesize tool_start for Studio's live UI (keeps Studio's existing renderer happy).
-            forwardEvent(output, new JSONObject()
-                .put("type", "tool_start")
-                .put("tool", toolName)
-                .put("args", toolArgs));
-
-            // Execute locally. Returns JSON string (success or {"error":"..."}).
-            final String toolResult = dispatcher.execute(toolName, toolArgs);
-
-            // Synthesize tool_end. If the result encodes an error, propagate it.
-            final JSONObject toolEnd = new JSONObject()
-                .put("type", "tool_end")
-                .put("tool", toolName)
-                .put("args", toolArgs);
-            String toolError = null;
-            try {
-              final JSONObject parsed = new JSONObject(toolResult);
-              toolError = parsed.getString("error", null);
-            } catch (final Exception ignored) { /* result is not a JSON object */ }
-            if (toolError != null && !toolError.isEmpty()) {
-              toolEnd.put("error", toolError);
-              LogManager.instance().log(this, Level.WARNING,
-                  "AI tool '%s' failed locally: %s", toolName, toolError);
-            }
-            forwardEvent(output, toolEnd);
-
-            // POST the result back to the gateway so the paused LLM loop resumes.
-            if (gatewaySessionId == null) {
-              LogManager.instance().log(this, Level.WARNING,
-                  "AI gateway sent tool_call before session event; cannot deliver result");
-              break;
-            }
-            postToolResult(gatewaySessionId, toolId, toolResult);
-          }
+          case "tool_call" -> relayToolCall(output, event, gatewaySessionId, dispatcher);
           case "done" -> {
             // Inject chatId before forwarding the done event
             event.put("chatId", chat.getString("id"));
@@ -439,6 +471,176 @@ public class AiChatHandler extends AbstractServerHttpHandler {
   }
 
   /**
+   * The answer through the customer portal (stateless turns, see {@link AiPortalChat}). The first round is sent before anything
+   * is written, so a refusal (plan without the AI Assistant, allowance used) is an ordinary HTTP answer; what fails after the
+   * stream has started is reported in band, as for the gateway.
+   */
+  private ExecutionResponse handlePortalRequest(final HttpServerExchange exchange, final ServerSecurityUser user,
+      final JSONObject payload, final String database, final String message, final JSONObject chat, final JSONArray messages,
+      final JSONArray history, final String username) throws Exception {
+    final AiPortalClient client = portal.client();
+    if (client == null)
+      return new ExecutionResponse(400, new JSONObject().put("error", "AI assistant is not configured.").toString());
+
+    final JSONObject request = new JSONObject().put("message", message).put("database", database)
+        .put("history", portalHistory(history)).put("mode", "chat");
+    // The compact schema summary goes with EVERY round (most questions need it; the model asks get_type for the rest). Built once per
+    // answer here, reused across questions for a short while. A failure to build it must not stop the assistant from answering.
+    final RunningQuery.Client requester = AiRunningQuery.clientOf(exchange);
+    try {
+      request.put("schemaDigest", AiRunningQuery.run(server, user, requester, database, false, AiRunningQuery.PROTOCOL, "schema summary",
+          () -> AiSchemaDigest.forUser(server, user, database)));
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING, "AI Assistant: could not build the schema summary of '%s': %s", database,
+          e.getMessage());
+    }
+
+    // Auto: the tools run here, as the user. Review first: the model may read the schema and the server, but a query is
+    // refused with the sentence that makes it hand the command back to the user to review and run (the portal's tools are
+    // the same in both modes, so the difference is made here, where the tools run)
+    final ToolDispatcher dispatcher = streaming ? new ToolDispatcher(server, user, database, requester)
+        : new ToolDispatcher(server, user, database, requester) {
+          @Override
+          public String execute(final String toolName, final JSONObject args) {
+            if (toolName.equals("query_database"))
+              return new JSONObject().put("error", "Review-first mode: queries are not run for the user. Return the command as a "
+                  + "fenced code block for the user to review and run.").toString();
+            return super.execute(toolName, args);
+          }
+        };
+
+    final AiPortalChat turns = new AiPortalChat(client, streamSilenceMs);
+    if (!streaming) {
+      final AiPortalChat.Answer answer = turns.run(request, dispatcher, new AiPortalChat.Sink() {
+        @Override
+        public void open() {
+        }
+
+        @Override
+        public void event(final JSONObject event) {
+        }
+
+        @Override
+        public void heartbeat() {
+        }
+      });
+      final JSONObject gatewayLike = new JSONObject().put("response", answer.response());
+      if (answer.commands().length() > 0)
+        gatewayLike.put("commands", answer.commands());
+      if (answer.charts().length() > 0)
+        gatewayLike.put("charts", answer.charts());
+      return buildResponse(gatewayLike, chat, messages, username);
+    }
+
+    final OutputStream[] output = new OutputStream[1];
+    final String chatId = chat.getString("id", null);
+    try {
+      final AiPortalChat.Answer answer = turns.run(request, dispatcher, new AiPortalChat.Sink() {
+        @Override
+        public void open() {
+          exchange.getResponseHeaders().put(new HttpString("Content-Type"), "text/event-stream");
+          exchange.getResponseHeaders().put(new HttpString("Cache-Control"), "no-cache");
+          exchange.getResponseHeaders().put(new HttpString("X-Accel-Buffering"), "no");
+          exchange.setStatusCode(200);
+          output[0] = streamedResponseOutput(exchange, () -> "the streamed AI chat answer");
+        }
+
+        @Override
+        public void event(final JSONObject event) throws IOException {
+          forwardEvent(output[0], event);
+        }
+
+        @Override
+        public void heartbeat() throws IOException {
+          output[0].write(HEARTBEAT_FRAME);
+          output[0].flush();
+        }
+      });
+
+      final JSONObject done = new JSONObject().put("type", "done").put("response", answer.response()).put("chatId", chatId);
+      if (answer.commands().length() > 0)
+        done.put("commands", answer.commands());
+      if (answer.charts().length() > 0)
+        done.put("charts", answer.charts());
+      if (answer.usage().length() > 0)
+        done.put("usage", answer.usage());
+
+      // Saved BEFORE the stream ends: the client may read the chat list the moment it sees 'done'
+      final JSONObject assistantMsg = new JSONObject().put("role", "assistant").put("content", answer.response())
+          .put("timestamp", Instant.now().toString());
+      if (answer.commands().length() > 0)
+        assistantMsg.put("commands", answer.commands());
+      if (answer.charts().length() > 0)
+        assistantMsg.put("charts", answer.charts());
+      messages.put(assistantMsg);
+      chat.put("messages", messages);
+      chat.put("updated", Instant.now().toString());
+      try {
+        chatStorage.saveChat(username, chat);
+      } catch (final RuntimeException e) {
+        LogManager.instance().log(this, Level.WARNING, "Failed to persist chat history after the AI answer (chatId=%s): %s", chatId,
+            e.getMessage());
+      }
+      forwardEvent(output[0], done);
+    } catch (final SupportPortalException e) {
+      if (output[0] == null)
+        return portalError(e);
+      endPortalStream(output[0], e, chatId);
+    } catch (final Exception e) {
+      if (output[0] == null)
+        throw e;
+      endStreamWithError(output[0], e, chatId);
+    } finally {
+      if (output[0] != null)
+        try {
+          output[0].close();
+        } catch (final Exception ignored) {
+        }
+    }
+    return null; // response already sent
+  }
+
+  /** The conversation as the portal takes it: role and content only, never a timestamp or a command list. */
+  private static JSONArray portalHistory(final JSONArray history) {
+    final JSONArray out = new JSONArray();
+    for (int i = 0; i < history.length(); i++) {
+      final JSONObject m = history.getJSONObject(i);
+      final String role = m.getString("role", "");
+      if (role.equals("user") || role.equals("assistant"))
+        out.put(new JSONObject().put("role", role).put("content", m.getString("content", "")));
+    }
+    return out;
+  }
+
+  /**
+   * A refusal or failure of the portal as an HTTP answer. Never 401 or 403, whatever the portal said: those are reserved for the
+   * user's own session and would log Studio out (the rule of {@link AiTokenException}); {@code code} tells Studio what happened.
+   */
+  static ExecutionResponse portalError(final SupportPortalException e) {
+    final int status = switch (e.getCode()) {
+      case SupportPortalClient.AI_NOT_ENTITLED -> 402;
+      case SupportPortalClient.AI_ALLOWANCE_EXHAUSTED, SupportPortalClient.AI_BUSY, "rate_limited" -> 429;
+      case "portal_unreachable" -> 503;
+      case SupportPortalClient.AI_INVALID, "bad_request", "too_large" -> 400;
+      default -> 502;
+    };
+    final JSONObject json = new JSONObject().put("error", e.getMessage()).put("code", e.getCode());
+    if (e.getCode().startsWith("ai."))
+      json.put("upgrade", true);
+    return new ExecutionResponse(status, json.toString());
+  }
+
+  private void endPortalStream(final OutputStream output, final SupportPortalException e, final String chatId) {
+    LogManager.instance().log(this, Level.WARNING, "AI answer through the portal failed (chatId=%s, %s): %s", chatId, e.getCode(), e.getMessage());
+    try {
+      forwardEvent(output, new JSONObject().put("type", "error").put("code", e.getCode()).put("error", e.getMessage())
+          .put("upgrade", e.getCode().startsWith("ai.")));
+    } catch (final Exception ignored) {
+      // The client is gone as well
+    }
+  }
+
+  /**
    * Ends a stream that has already started with an {@code error} event, the only way left to tell the client the
    * answer is lost. Best effort: when the failure is the client's own connection, the write fails too and there is
    * nobody left to tell.
@@ -475,6 +677,58 @@ public class AiChatHandler extends AbstractServerHttpHandler {
     }
   }
 
+  /**
+   * Runs one {@code tool_call} of the gateway here and answers it. The gateway's model loop is paused on the call until a
+   * result arrives on {@code /api/chat/tool_result/:sessionId}, so every call read is answered with one (issue #8721): a call
+   * that cannot be run - arguments that are not a JSON object, a tool that threw - is answered with an {@code {"error":...}}
+   * result the model can recover from, and a result is POSTed even when relaying {@code tool_start}/{@code tool_end} to Studio
+   * fails, before that failure ends the stream.
+   */
+  private void relayToolCall(final OutputStream output, final JSONObject event, final String gatewaySessionId,
+      final ToolDispatcher dispatcher) throws IOException {
+    final String toolId = textOf(event, "id", null);
+    final String toolName = textOf(event, "name", "");
+    final JSONObject toolArgs = ToolDispatcher.arguments(event);
+    final JSONObject shownArgs = toolArgs != null ? toolArgs : new JSONObject();
+
+    String toolResult = null;
+    try {
+      // Synthesize tool_start for Studio's live UI (keeps Studio's existing renderer happy).
+      forwardEvent(output, new JSONObject().put("type", "tool_start").put("tool", toolName).put("args", shownArgs));
+
+      // Execute locally. Always a JSON string: the tool's result, or {"error":"..."}.
+      toolResult = dispatcher.executeSafely(toolName, toolArgs);
+
+      // Synthesize tool_end. If the result encodes an error, propagate it.
+      final JSONObject toolEnd = new JSONObject().put("type", "tool_end").put("tool", toolName).put("args", shownArgs);
+      String toolError = null;
+      try {
+        toolError = new JSONObject(toolResult).getString("error", null);
+      } catch (final Exception ignored) { /* result is not a JSON object */ }
+      if (toolError != null && !toolError.isEmpty()) {
+        toolEnd.put("error", toolError);
+        LogManager.instance().log(this, Level.WARNING, "AI tool '%s' failed locally: %s", toolName, toolError);
+      }
+      forwardEvent(output, toolEnd);
+    } finally {
+      // POST the result back to the gateway so the paused LLM loop resumes - also when Studio could not be written to
+      if (gatewaySessionId == null)
+        LogManager.instance().log(this, Level.WARNING, "AI gateway sent tool_call before session event; cannot deliver result");
+      else
+        postToolResult(gatewaySessionId, toolId,
+            toolResult != null ? toolResult : new JSONObject().put("error", "The tool did not complete").toString());
+    }
+  }
+
+  /** A text member of a gateway event, or the default when it is missing or not text (a malformed event must not throw). */
+  private static String textOf(final JSONObject event, final String name, final String defaultValue) {
+    try {
+      return event.getString(name, defaultValue);
+    } catch (final RuntimeException e) {
+      return defaultValue;
+    }
+  }
+
   private static void forwardEvent(final OutputStream output, final JSONObject event) throws IOException {
     output.write(("data: " + event + "\n\n").getBytes(StandardCharsets.UTF_8));
     output.flush();
@@ -487,20 +741,22 @@ public class AiChatHandler extends AbstractServerHttpHandler {
    * own timeout-driven error response).
    */
   private void postToolResult(final String sessionId, final String toolId, final String resultJson) {
-    final JSONObject body = new JSONObject().put("id", toolId).put("result", resultJson);
-    final HttpRequest req = HttpRequest.newBuilder()
-        .uri(URI.create(config.getGatewayUrl() + "/api/chat/tool_result/" + sessionId))
-        .header("Content-Type", "application/json")
-        .header("Authorization", "Bearer " + config.getSubscriptionToken())
-        .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
-        .timeout(Duration.ofMillis(toolResultTimeoutMs))
-        .build();
     try {
-      final HttpResponse<String> resp = BoundedHttpExchange.send(HTTP_CLIENT, req, HttpResponse.BodyHandlers.ofString(),
+      // Built inside the try: a session id the URI refuses must not throw out of relayToolCall's finally, where it would
+      // replace the failure that is ending the stream
+      final JSONObject body = new JSONObject().put("id", toolId).put("result", resultJson);
+      final HttpRequest req = HttpRequest.newBuilder()
+          .uri(URI.create(config.getGatewayUrl() + "/api/chat/tool_result/" + sessionId))
+          .header("Content-Type", "application/json")
+          .header("Authorization", "Bearer " + config.getSubscriptionToken())
+          .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
+          .timeout(Duration.ofMillis(toolResultTimeoutMs))
+          .build();
+      final HttpResponse<String> resp = BoundedHttpExchange.send(HTTP_CLIENT, req, limitedBody(),
           toolResultTimeoutMs);
       if (resp.statusCode() != 200) {
         LogManager.instance().log(this, Level.WARNING,
-            "AI gateway tool_result POST returned %d: %s", resp.statusCode(), resp.body());
+            "AI gateway tool_result POST returned %d: %s", resp.statusCode(), excerpt(resp.body()));
       }
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING,
@@ -523,6 +779,9 @@ public class AiChatHandler extends AbstractServerHttpHandler {
     final JSONArray commands = gatewayResponse.getJSONArray("commands", null);
     if (commands != null && commands.length() > 0)
       assistantMsg.put("commands", commands);
+    final JSONArray charts = AiCharts.clean(gatewayResponse.getJSONArray("charts", null));
+    if (charts.length() > 0)
+      assistantMsg.put("charts", charts);
 
     messages.put(assistantMsg);
 
@@ -537,6 +796,8 @@ public class AiChatHandler extends AbstractServerHttpHandler {
     result.put("response", gatewayResponse.getString("response", ""));
     if (commands != null && commands.length() > 0)
       result.put("commands", commands);
+    if (charts.length() > 0)
+      result.put("charts", charts);
 
     final JSONArray toolCalls = gatewayResponse.getJSONArray("toolCalls", null);
     if (toolCalls != null && toolCalls.length() > 0)
@@ -554,12 +815,11 @@ public class AiChatHandler extends AbstractServerHttpHandler {
         .timeout(Duration.ofMillis(gatewayTimeoutMs))//
         .build();
 
-    final HttpResponse<String> response = BoundedHttpExchange.send(HTTP_CLIENT, request,
-        HttpResponse.BodyHandlers.ofString(), gatewayTimeoutMs);
+    final HttpResponse<String> response = BoundedHttpExchange.send(HTTP_CLIENT, request, limitedBody(), gatewayTimeoutMs);
 
     if (response.statusCode() == 401 || response.statusCode() == 403) {
       // Parse the gateway error to get the specific code (token_invalid, token_expired, etc.)
-      final JSONObject errBody = new JSONObject(response.body());
+      final JSONObject errBody = refusalBody(response.body());
       final String code = errBody.getString("code", "token_invalid");
       final String errorMsg = errBody.getString("error", "Invalid or expired subscription token");
       final JSONObject errorResponse = new JSONObject();
@@ -569,8 +829,8 @@ public class AiChatHandler extends AbstractServerHttpHandler {
     }
 
     if (response.statusCode() != 200)
-      throw new RuntimeException("Gateway returned status " + response.statusCode() + ": " + response.body());
+      throw new RuntimeException("Gateway returned status " + response.statusCode() + ": " + excerpt(response.body()));
 
-    return new JSONObject(response.body());
+    return parseAnswer(response.body());
   }
 }

@@ -21,11 +21,12 @@ package com.arcadedb.database.async;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentCallback;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.Iterator;
 import java.util.concurrent.CountDownLatch;
 
-public class DatabaseAsyncBrowseIterator implements DatabaseAsyncTask {
+public class DatabaseAsyncBrowseIterator extends DatabaseAsyncAbstractTask {
   public final CountDownLatch                   semaphore;
   public final DocumentCallback                 callback;
   public final Iterator<? extends Identifiable> iterator;
@@ -39,13 +40,18 @@ public class DatabaseAsyncBrowseIterator implements DatabaseAsyncTask {
 
   @Override
   public void execute(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
-    while (iterator.hasNext()) {
-      if (!callback.onRecord(iterator.next().asDocument()))
-        break;
+    try {
+      while (iterator.hasNext()) {
+        if (!callback.onRecord(iterator.next().asDocument()))
+          break;
 
-      // isAborting(), not isShutdown(): same silent truncation on a retired worker as DatabaseAsyncScanBucket (#7004)
-      if (async.isAborting())
-        break;
+        // isAborting(), not isShutdown(): same silent truncation on a retired worker as DatabaseAsyncScanBucket (#7004)
+        if (async.isAborting())
+          break;
+      }
+    } finally {
+      // A SCAN STOPPED BEFORE ITS END GIVES ITS READ-AHEAD BACK HERE, AFTER ITS LAST READ: THE CALLER CANNOT KNOW WHEN THAT IS (#15811)
+      ScanPressureReporter.release(iterator);
     }
   }
 

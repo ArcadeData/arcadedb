@@ -151,6 +151,9 @@ public class NodeIdMapping {
    * Registers a bucket and prepares it for node collection.
    * Must be called before addNode().
    *
+   * @param estimatedSize how many nodes the bucket is expected to hold: the collection array is allocated at that size, at least one
+   *                      slot, and doubles when the estimate is exceeded. A caller that knows the count gets an array that is not
+   *                      larger than it needs, which is what a graph of many small buckets needs (issue #12554)
    * @return the compact bucket index
    */
   public int registerBucket(final int bucketId, final String typeName, final int estimatedSize) {
@@ -184,7 +187,7 @@ public class NodeIdMapping {
 
     bucketIds[idx] = bucketId;
     bucketTypeNames[idx] = typeName;
-    positionsBuilder[idx] = new long[Math.max(estimatedSize, 64)];
+    positionsBuilder[idx] = new long[Math.max(estimatedSize, 1)];
     builderSizes[idx] = 0;
 
     if (bucketId < MAX_DIRECT_BUCKET_ID)
@@ -257,7 +260,14 @@ public class NodeIdMapping {
    * If BFS reordering is applied, returns the reordered ID.
    */
   public int getGlobalId(final RID rid) {
-    final int bucketId = rid.getBucketId();
+    return getGlobalId(rid.getBucketId(), rid.getPosition());
+  }
+
+  /**
+   * {@link #getGlobalId(RID)} for a vertex known by its bucket and position, as an edge-list entry holds it: a scan of the
+   * adjacency resolves its targets without building a RID per entry (issue #11012).
+   */
+  public int getGlobalId(final int bucketId, final long position) {
     final int bucketIdx;
     if (bucketId >= 0 && bucketId < bucketIdToIdx.length)
       bucketIdx = bucketIdToIdx[bucketId];
@@ -270,7 +280,7 @@ public class NodeIdMapping {
       return -1;
     if (bucketIdx < 0)
       return -1;
-    final int localId = Arrays.binarySearch(positions[bucketIdx], rid.getPosition());
+    final int localId = Arrays.binarySearch(positions[bucketIdx], position);
     if (localId < 0)
       return -1;
     final int naturalId = bucketBase[bucketIdx] + localId;

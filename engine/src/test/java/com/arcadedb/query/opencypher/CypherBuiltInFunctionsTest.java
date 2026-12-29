@@ -21,15 +21,22 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.Document;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.Function;
 import com.arcadedb.function.FunctionRegistry;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.agg.PercentileContFunction;
 import com.arcadedb.function.agg.PercentileDiscFunction;
+import com.arcadedb.function.coll.ApocCollSum;
+import com.arcadedb.function.coll.CollSum;
 import com.arcadedb.function.procedure.Procedure;
 import com.arcadedb.function.procedure.ProcedureRegistry;
 import com.arcadedb.function.vector.VectorCreateFunction;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.VirtualEdge;
+import com.arcadedb.graph.VirtualVertex;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
@@ -38,14 +45,20 @@ import com.arcadedb.query.opencypher.temporal.CypherDate;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherLocalTime;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -67,10 +80,26 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     // registers procedures in the unified ProcedureRegistry.
     // Clear and reset both registries to ensure unified FunctionRegistry/ProcedureRegistry
     // are populated with the same instances (other tests may clear the unified registries).
+    // The SQL functions are registered once, by the DefaultSQLFunctionFactory singleton: load it before the snapshot and put
+    // them back after the reset, or every later test in the same JVM sees a registry without them (issue #11927).
+    DefaultSQLFunctionFactory.getInstance();
+    final List<Function> registeredBefore = new ArrayList<>(FunctionRegistry.getAllFunctions());
     FunctionRegistry.clear();
     ProcedureRegistry.clear();
     CypherFunctionRegistry.reset();
     CypherProcedureRegistry.reset();
+    for (final Function function : registeredBefore)
+      if (!FunctionRegistry.hasFunction(function.getName()))
+        FunctionRegistry.register(function);
+  }
+
+  /** Issue #11927: resetting the registries for this class must not leave the SQL functions out of the unified registry. */
+  @Test
+  void resettingTheRegistriesKeepsTheSqlFunctions() {
+    assertThat(FunctionRegistry.hasFunction("cypherRID")).isTrue();
+    ensureRegistriesLoaded();
+    assertThat(FunctionRegistry.hasFunction("cypherRID")).as("the SQL functions survive the reset").isTrue();
+    assertThat(FunctionRegistry.hasFunction("fulltext.searchFieldsMore")).isTrue();
   }
 
   // ===================== REGISTRY TESTS =====================
@@ -96,7 +125,9 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     // Verify same function is returned with or without prefix
     assertThat(CypherFunctionRegistry.get("apoc.text.indexOf")).isSameAs(CypherFunctionRegistry.get("text.indexOf"));
     assertThat(CypherFunctionRegistry.get("apoc.map.merge")).isSameAs(CypherFunctionRegistry.get("map.merge"));
-    assertThat(CypherFunctionRegistry.get("apoc.coll.sum")).isSameAs(CypherFunctionRegistry.get("coll.sum"));
+    // issue #13797: apoc.coll.sum is a function of its own (the sum of an empty list is null, as APOC answers it)
+    assertThat(CypherFunctionRegistry.get("apoc.coll.sum")).isExactlyInstanceOf(ApocCollSum.class);
+    assertThat(CypherFunctionRegistry.get("coll.sum")).isExactlyInstanceOf(CollSum.class);
     assertThat(CypherFunctionRegistry.get("apoc.math.round")).isSameAs(CypherFunctionRegistry.get("math.round"));
     assertThat(CypherFunctionRegistry.get("apoc.convert.toString")).isSameAs(CypherFunctionRegistry.get("convert.toString"));
     assertThat(CypherFunctionRegistry.get("apoc.number.format")).isSameAs(CypherFunctionRegistry.get("number.format"));
@@ -306,8 +337,8 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   @Test
   void textSnakeCase() {
     final StatelessFunction fn = CypherFunctionRegistry.get("text.snakeCase");
-    assertThat(fn.execute(new Object[] { "helloWorld" }, null)).isEqualTo("hello_world");
-    assertThat(fn.execute(new Object[] { "hello world" }, null)).isEqualTo("hello_world");
+    assertThat(fn.execute(new Object[] { "helloWorld" }, null)).isEqualTo("hello-world");
+    assertThat(fn.execute(new Object[] { "hello world" }, null)).isEqualTo("hello-world");
   }
 
   @Test
@@ -332,8 +363,8 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   @Test
   void textSlug() {
     final StatelessFunction fn = CypherFunctionRegistry.get("text.slug");
-    assertThat(fn.execute(new Object[] { "Hello World!" }, null)).isEqualTo("hello-world");
-    assertThat(fn.execute(new Object[] { "Hello World!", "_" }, null)).isEqualTo("hello_world");
+    assertThat(fn.execute(new Object[] { "Hello World!" }, null)).isEqualTo("Hello-World-");
+    assertThat(fn.execute(new Object[] { "Hello World!", "_" }, null)).isEqualTo("Hello_World_");
   }
 
   @Test
@@ -362,16 +393,16 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   @Test
   void textCharAt() {
     final StatelessFunction fn = CypherFunctionRegistry.get("text.charAt");
-    assertThat(fn.execute(new Object[] { "hello", 0 }, null)).isEqualTo("h");
-    assertThat(fn.execute(new Object[] { "hello", 4 }, null)).isEqualTo("o");
+    assertThat(fn.execute(new Object[] { "hello", 0 }, null)).isEqualTo(104L);
+    assertThat(fn.execute(new Object[] { "hello", 4 }, null)).isEqualTo(111L);
     assertThat(fn.execute(new Object[] { "hello", 10 }, null)).isNull();
   }
 
   @Test
   void textCode() {
     final StatelessFunction fn = CypherFunctionRegistry.get("text.code");
-    assertThat(fn.execute(new Object[] { "A" }, null)).isEqualTo(65L);
-    assertThat(fn.execute(new Object[] { "a" }, null)).isEqualTo(97L);
+    assertThat(fn.execute(new Object[] { 65L }, null)).isEqualTo("A");
+    assertThat(fn.execute(new Object[] { 97L }, null)).isEqualTo("a");
   }
 
   // ===================== MAP FUNCTION TESTS =====================
@@ -681,6 +712,37 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   }
 
   @Test
+  void dateFormatPointInTimeIgnoresUnit() {
+    final StatelessFunction fn = CypherFunctionRegistry.get("date.format");
+    final long millis = 1705314600000L;
+    final Object[] points = { new Date(millis), Instant.ofEpochMilli(millis),
+        ZonedDateTime.ofInstant(Instant.ofEpochMilli(millis), ZoneId.systemDefault()),
+        LocalDateTime.ofInstant(Instant.ofEpochMilli(millis), ZoneId.systemDefault()) };
+    final String expected = (String) fn.execute(new Object[] { millis, "ms", "yyyy-MM-dd" }, null);
+    for (final Object point : points) {
+      assertThat(fn.execute(new Object[] { point, "ms", "yyyy-MM-dd" }, null)).isEqualTo(expected);
+      assertThat(fn.execute(new Object[] { point, "s", "yyyy-MM-dd" }, null)).isEqualTo(expected);
+      assertThat(fn.execute(new Object[] { point, "d", "yyyy-MM-dd" }, null)).isEqualTo(expected);
+      assertThatThrownBy(() -> fn.execute(new Object[] { point, "bogus", "yyyy-MM-dd" }, null)).isInstanceOf(RuntimeException.class);
+    }
+  }
+
+  @Test
+  void dateFormatNumericCountIsStillScaled() {
+    final StatelessFunction fn = CypherFunctionRegistry.get("date.format");
+    final String expected = (String) fn.execute(new Object[] { 1705314600000L, "ms", "yyyy-MM-dd" }, null);
+    assertThat(fn.execute(new Object[] { 1705314600L, "s", "yyyy-MM-dd" }, null)).isEqualTo(expected);
+  }
+
+  @Test
+  void dateFormatNumericOverflowIsAnError() {
+    final StatelessFunction fn = CypherFunctionRegistry.get("date.format");
+    // a count too large for its unit is the caller's mistake, not a raw ArithmeticException (a server fault, issue #14882)
+    assertThatThrownBy(() -> fn.execute(new Object[] { Long.MAX_VALUE, "d", "yyyy-MM-dd" }, null)).isInstanceOf(
+        IllegalArgumentException.class).hasCauseInstanceOf(ArithmeticException.class);
+  }
+
+  @Test
   void dateField() {
     final StatelessFunction fn = CypherFunctionRegistry.get("date.field");
     // Test extracting year from a timestamp
@@ -759,24 +821,24 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     final StatelessFunction decompress = CypherFunctionRegistry.get("util.decompress");
 
     final String original = "Hello, World! This is a test string for compression.";
-    final String compressed = (String) compress.execute(new Object[] { original, "gzip" }, null);
-    assertThat(compressed).isNotNull();
+    final byte[] compressed = (byte[]) compress.execute(new Object[] { original, Map.of("compression", "GZIP") }, null);
+    assertThat(compressed).isNotEmpty();
 
-    final String decompressed = (String) decompress.execute(new Object[] { compressed, "gzip" }, null);
+    final String decompressed = (String) decompress.execute(new Object[] { compressed, Map.of("compression", "GZIP") }, null);
     assertThat(decompressed).isEqualTo(original);
   }
 
   @Test
   void utilValidateSuccess() {
     final StatelessFunction fn = CypherFunctionRegistry.get("util.validate");
-    final Boolean result = (Boolean) fn.execute(new Object[] { true, "Should not throw" }, null);
+    final Boolean result = (Boolean) fn.execute(new Object[] { false, "Should not throw" }, null);
     assertThat(result).isTrue();
   }
 
   @Test
   void utilValidateFailure() {
     final StatelessFunction fn = CypherFunctionRegistry.get("util.validate");
-    assertThatThrownBy(() -> fn.execute(new Object[] { false, "Validation failed!" }, null))
+    assertThatThrownBy(() -> fn.execute(new Object[] { true, "Validation failed!" }, null))
         .isInstanceOf(IllegalArgumentException.class);
   }
 
@@ -950,7 +1012,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void aggNthOfNonNumericIndexIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = CypherFunctionRegistry.get("agg.nth");
     assertThatThrownBy(() -> fn.execute(new Object[] { List.of("a", "b", "c"), List.of() }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("agg.nth()")
         .hasMessageContaining("LIST");
   }
@@ -959,11 +1021,11 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void aggSliceOfNonNumericBoundIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = CypherFunctionRegistry.get("agg.slice");
     assertThatThrownBy(() -> fn.execute(new Object[] { List.of(1, 2, 3), "not-a-number", 2 }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("agg.slice()")
         .hasMessageContaining("STRING");
     assertThatThrownBy(() -> fn.execute(new Object[] { List.of(1, 2, 3), 0, "not-a-number" }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("agg.slice()")
         .hasMessageContaining("STRING");
   }
@@ -972,7 +1034,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void percentileContOfNonNumericPercentileIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = new PercentileContFunction();
     assertThatThrownBy(() -> fn.execute(new Object[] { 3.0, List.of() }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("percentileCont()")
         .hasMessageContaining("LIST");
   }
@@ -981,7 +1043,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void percentileDiscOfNonNumericPercentileIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = new PercentileDiscFunction();
     assertThatThrownBy(() -> fn.execute(new Object[] { 3.0, List.of() }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("percentileDisc()")
         .hasMessageContaining("LIST");
   }
@@ -990,7 +1052,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void vectorCreateOfNonNumericDimensionIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = new VectorCreateFunction();
     assertThatThrownBy(() -> fn.execute(new Object[] { List.of(1.0, 2.0), List.of() }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("vector_create()")
         .hasMessageContaining("LIST");
   }
@@ -1044,90 +1106,89 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   }
 
   @Test
-  @SuppressWarnings("unchecked")
   void pathCreate() {
+    // Issue #9913: the path walks the relationships from the start node; it used to hold the start node alone
+    final TraversalPath chain = buildPath(2);
     final StatelessFunction fn = CypherFunctionRegistry.get("path.create");
-    final Map<String, Object> result = (Map<String, Object>) fn.execute(
-        new Object[] { "startNode", List.of("rel1", "rel2") }, null);
+    final TraversalPath result = (TraversalPath) fn.execute(new Object[] { chain.getStartVertex(), chain.getEdges() }, null);
 
-    assertThat(result).isNotNull();
-    assertThat(result.get("_type")).isEqualTo("path");
-    assertThat(result.get("length")).isEqualTo(2);
+    assertThat(result).isEqualTo(chain);
+    assertThat(result.length()).isEqualTo(2);
+    assertThat(names(result.getVertices())).containsExactly("n0", "n1", "n2");
   }
 
   @Test
   @SuppressWarnings("unchecked")
   void pathElements() {
-    final StatelessFunction createFn = CypherFunctionRegistry.get("path.create");
-    final Map<String, Object> path = (Map<String, Object>) createFn.execute(
-        new Object[] { "startNode", List.of("rel1") }, null);
-
     final StatelessFunction fn = CypherFunctionRegistry.get("path.elements");
-    final List<Object> elements = (List<Object>) fn.execute(new Object[] { path }, null);
+    final List<Object> elements = (List<Object>) fn.execute(new Object[] { buildPath(1) }, null);
 
-    assertThat(elements).isNotNull().isNotEmpty();
+    assertThat(names(elements)).containsExactly("n0", "r0", "n1");
   }
 
   /**
-   * Builds a well-formed path map with {@code relCount} relationships and {@code relCount + 1} nodes,
-   * matching the representation that real Cypher path matching produces.
+   * Builds a chain of {@code relCount} relationships over {@code relCount + 1} nodes and returns it as the path a MATCH
+   * pattern binds: node {@code i} is named {@code "n" + i} and relationship {@code i} {@code "r" + i}.
    */
-  private static Map<String, Object> buildPath(final int relCount) {
-    final List<Object> nodes = new ArrayList<>();
-    final List<Object> rels = new ArrayList<>();
-    for (int i = 0; i <= relCount; i++)
-      nodes.add("n" + i);
-    for (int i = 0; i < relCount; i++)
-      rels.add("r" + i);
-    final Map<String, Object> path = new LinkedHashMap<>();
-    path.put("_type", "path");
-    path.put("nodes", nodes);
-    path.put("relationships", rels);
-    path.put("length", relCount);
-    return path;
+  private TraversalPath buildPath(final int relCount) {
+    database.getSchema().getOrCreateVertexType("PathNode");
+    database.getSchema().getOrCreateEdgeType("PATH_REL");
+    database.transaction(() -> {
+      MutableVertex previous = database.newVertex("PathNode").set("name", "n0").save();
+      for (int i = 1; i <= relCount; i++) {
+        final MutableVertex next = database.newVertex("PathNode").set("name", "n" + i).save();
+        previous.newEdge("PATH_REL", next, "name", "r" + (i - 1));
+        previous = next;
+      }
+    });
+    try (final ResultSet rs = database.query("opencypher",
+        "MATCH p = (:PathNode {name: 'n0'})-[:PATH_REL*" + relCount + "]->() RETURN p")) {
+      return rs.next().getProperty("p");
+    }
+  }
+
+  private static List<String> names(final List<?> elements) {
+    final List<String> names = new ArrayList<>(elements.size());
+    for (final Object element : elements)
+      names.add(((Document) element).getString("name"));
+    return names;
   }
 
   @Test
-  @SuppressWarnings("unchecked")
   void pathSlice() {
     final StatelessFunction fn = CypherFunctionRegistry.get("path.slice");
 
-    // slice [1, 2): one relationship, two nodes
-    final Map<String, Object> sliced = (Map<String, Object>) fn.execute(new Object[] { buildPath(3), 1, 2 }, null);
+    // Issue #12109: offset 1, length 1 (APOC's arguments, not an end index): one relationship, two nodes
+    final TraversalPath sliced = (TraversalPath) fn.execute(new Object[] { buildPath(3), 1, 1 }, null);
     assertThat(sliced).isNotNull();
-    assertThat(sliced.get("_type")).isEqualTo("path");
-    assertThat((List<Object>) sliced.get("relationships")).containsExactly("r1");
-    assertThat((List<Object>) sliced.get("nodes")).containsExactly("n1", "n2");
-    assertThat(sliced.get("length")).isEqualTo(1);
+    assertThat(names(sliced.getEdges())).containsExactly("r1");
+    assertThat(names(sliced.getVertices())).containsExactly("n1", "n2");
+    assertThat(sliced.length()).isEqualTo(1);
   }
 
   @Test
-  @SuppressWarnings("unchecked")
   void pathSliceEmptyTailReturnsEmptyPath() {
     // Issue #4707: slicing exactly at the path end (from == relCount) must return an empty
     // (zero-relationship) path containing the boundary node, not null.
     final StatelessFunction fn = CypherFunctionRegistry.get("path.slice");
 
-    final Map<String, Object> emptyTail = (Map<String, Object>) fn.execute(new Object[] { buildPath(3), 3 }, null);
+    final TraversalPath emptyTail = (TraversalPath) fn.execute(new Object[] { buildPath(3), 3 }, null);
     assertThat(emptyTail).isNotNull();
-    assertThat(emptyTail.get("_type")).isEqualTo("path");
-    assertThat((List<Object>) emptyTail.get("relationships")).isEmpty();
-    assertThat((List<Object>) emptyTail.get("nodes")).containsExactly("n3");
-    assertThat(emptyTail.get("length")).isEqualTo(0);
+    assertThat(emptyTail.getEdges()).isEmpty();
+    assertThat(names(emptyTail.getVertices())).containsExactly("n3");
+    assertThat(emptyTail.length()).isEqualTo(0);
   }
 
   @Test
-  @SuppressWarnings("unchecked")
   void pathSliceEmptyRangeReturnsEmptyPath() {
-    // Issue #4707: from == to is an empty slice and must return a no-edge path, not null.
+    // Issue #4707: a zero-length slice must return a no-edge path, not null.
     final StatelessFunction fn = CypherFunctionRegistry.get("path.slice");
 
-    final Map<String, Object> emptyRange = (Map<String, Object>) fn.execute(new Object[] { buildPath(3), 1, 1 }, null);
+    final TraversalPath emptyRange = (TraversalPath) fn.execute(new Object[] { buildPath(3), 1, 0 }, null);
     assertThat(emptyRange).isNotNull();
-    assertThat(emptyRange.get("_type")).isEqualTo("path");
-    assertThat((List<Object>) emptyRange.get("relationships")).isEmpty();
-    assertThat((List<Object>) emptyRange.get("nodes")).containsExactly("n1");
-    assertThat(emptyRange.get("length")).isEqualTo(0);
+    assertThat(emptyRange.getEdges()).isEmpty();
+    assertThat(names(emptyRange.getVertices())).containsExactly("n1");
+    assertThat(emptyRange.length()).isEqualTo(0);
   }
 
   // ===================== CREATE FUNCTION TESTS =====================
@@ -1167,29 +1228,31 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   }
 
   @Test
-  @SuppressWarnings("unchecked")
   void createVNode() {
     final StatelessFunction fn = CypherFunctionRegistry.get("create.vNode");
-    final Map<String, Object> vNode = (Map<String, Object>) fn.execute(
+    // Issue #12109: a virtual node, not a map of _type/_id/_labels
+    final VirtualVertex vNode = (VirtualVertex) fn.execute(
         new Object[] { List.of("Person", "Employee"), Map.of("name", "John", "age", 30) }, null);
 
     assertThat(vNode).isNotNull();
-    assertThat(vNode.get("_type")).isEqualTo("vNode");
-    assertThat(vNode.get("_labels")).isEqualTo(List.of("Person", "Employee"));
+    assertThat(vNode.getLabels()).containsExactly("Employee", "Person");
     assertThat(vNode.get("name")).isEqualTo("John");
     assertThat(vNode.get("age")).isEqualTo(30);
+    assertThat(vNode.getVirtualId()).isNegative();
   }
 
   @Test
-  @SuppressWarnings("unchecked")
   void createVRelationship() {
     final StatelessFunction fn = CypherFunctionRegistry.get("create.vRelationship");
-    final Map<String, Object> vRel = (Map<String, Object>) fn.execute(
-        new Object[] { "node1", "KNOWS", "node2", Map.of("since", 2020) }, null);
+    final VirtualVertex from = (VirtualVertex) CypherFunctionRegistry.get("create.vNode").execute(new Object[] { List.of("A") }, null);
+    final VirtualVertex to = (VirtualVertex) CypherFunctionRegistry.get("create.vNode").execute(new Object[] { List.of("B") }, null);
+    // Issue #12109: APOC's argument order (from, type, properties, to)
+    final VirtualEdge vRel = (VirtualEdge) fn.execute(new Object[] { from, "KNOWS", Map.of("since", 2020), to }, null);
 
     assertThat(vRel).isNotNull();
-    assertThat(vRel.get("_type")).isEqualTo("vRelationship");
-    assertThat(vRel.get("_relType")).isEqualTo("KNOWS");
+    assertThat(vRel.getTypeName()).isEqualTo("KNOWS");
+    assertThat(vRel.getOutVertex()).isSameAs(from);
+    assertThat(vRel.getInVertex()).isSameAs(to);
     assertThat(vRel.get("since")).isEqualTo(2020);
   }
 
@@ -1282,7 +1345,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     final CypherProcedure proc = CypherProcedureRegistry.get("path.subgraphnodes");
     assertThat(proc).isNotNull();
     assertThat(proc.getName()).isEqualTo("path.subgraphnodes");
-    assertThat(proc.getMinArgs()).isEqualTo(2);
+    assertThat(proc.getMinArgs()).isEqualTo(1);
     assertThat(proc.getMaxArgs()).isEqualTo(2);
     assertThat(proc.getYieldFields()).contains("node");
   }
@@ -1292,7 +1355,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     final CypherProcedure proc = CypherProcedureRegistry.get("path.subgraphall");
     assertThat(proc).isNotNull();
     assertThat(proc.getName()).isEqualTo("path.subgraphall");
-    assertThat(proc.getMinArgs()).isEqualTo(2);
+    assertThat(proc.getMinArgs()).isEqualTo(1);
     assertThat(proc.getMaxArgs()).isEqualTo(2);
     assertThat(proc.getYieldFields()).contains("nodes", "relationships");
   }
@@ -1302,7 +1365,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     final CypherProcedure proc = CypherProcedureRegistry.get("path.spanningtree");
     assertThat(proc).isNotNull();
     assertThat(proc.getName()).isEqualTo("path.spanningtree");
-    assertThat(proc.getMinArgs()).isEqualTo(2);
+    assertThat(proc.getMinArgs()).isEqualTo(1);
     assertThat(proc.getMaxArgs()).isEqualTo(2);
     assertThat(proc.getYieldFields()).contains("path");
   }
@@ -1331,7 +1394,8 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     assertThat(proc).isNotNull();
     assertThat(proc.getName()).isEqualTo("meta.graph");
     assertThat(proc.getMinArgs()).isEqualTo(0);
-    assertThat(proc.getMaxArgs()).isEqualTo(0);
+    // the optional APOC config map (issue #12109)
+    assertThat(proc.getMaxArgs()).isEqualTo(1);
     assertThat(proc.getYieldFields()).contains("nodes", "relationships");
   }
 
@@ -1341,7 +1405,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     assertThat(proc).isNotNull();
     assertThat(proc.getName()).isEqualTo("meta.schema");
     assertThat(proc.getMinArgs()).isEqualTo(0);
-    assertThat(proc.getMaxArgs()).isEqualTo(0);
+    assertThat(proc.getMaxArgs()).isEqualTo(1);
     assertThat(proc.getYieldFields()).contains("value");
   }
 
@@ -1352,7 +1416,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     assertThat(proc.getName()).isEqualTo("meta.stats");
     assertThat(proc.getMinArgs()).isEqualTo(0);
     assertThat(proc.getMaxArgs()).isEqualTo(0);
-    assertThat(proc.getYieldFields()).contains("value");
+    assertThat(proc.getYieldFields()).contains("value", "nodeCount", "relCount", "labels", "relTypes", "stats");
   }
 
   @Test
@@ -1361,8 +1425,9 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     assertThat(proc).isNotNull();
     assertThat(proc.getName()).isEqualTo("meta.nodetypeproperties");
     assertThat(proc.getMinArgs()).isEqualTo(0);
-    assertThat(proc.getMaxArgs()).isEqualTo(0);
-    assertThat(proc.getYieldFields()).contains("nodeType", "propertyName", "propertyTypes", "mandatory");
+    assertThat(proc.getMaxArgs()).isEqualTo(1);
+    assertThat(proc.getYieldFields()).contains("nodeType", "nodeLabels", "propertyName", "propertyTypes", "mandatory",
+        "propertyObservations", "totalObservations");
   }
 
   @Test
@@ -1371,8 +1436,9 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     assertThat(proc).isNotNull();
     assertThat(proc.getName()).isEqualTo("meta.reltypeproperties");
     assertThat(proc.getMinArgs()).isEqualTo(0);
-    assertThat(proc.getMaxArgs()).isEqualTo(0);
-    assertThat(proc.getYieldFields()).contains("relType", "propertyName", "propertyTypes", "mandatory");
+    assertThat(proc.getMaxArgs()).isEqualTo(1);
+    assertThat(proc.getYieldFields()).contains("relType", "sourceNodeLabels", "targetNodeLabels", "propertyName",
+        "propertyTypes", "mandatory", "propertyObservations", "totalObservations");
   }
 
   // ===================== FORMAT FUNCTION TESTS =====================
@@ -1441,7 +1507,8 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     final var factory = new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance());
     final var fn = factory.getFunctionExecutor("vector.similarity.cosine");
     final double sim = (Double) fn.execute(new Object[] { List.of(1.0, 0.0), List.of(0.0, 1.0) }, null);
-    assertThat(sim).isCloseTo(0.0, within(0.001));
+    // (1 + cos) / 2, as Neo4j answers (issue #14116)
+    assertThat(sim).isCloseTo(0.5, within(0.001));
   }
 
   @Test
@@ -1458,8 +1525,8 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     final var factory = new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance());
     final var fn = factory.getFunctionExecutor("vector.similarity.euclidean");
     final double sim = (Double) fn.execute(new Object[] { List.of(0.0, 0.0), List.of(3.0, 4.0) }, null);
-    // Distance = 5.0, similarity = 1/(1+5) = 1/6 ≈ 0.1667
-    assertThat(sim).isCloseTo(1.0 / 6.0, within(0.001));
+    // Distance = 5.0, Neo4j similarity = 1/(1+d^2) = 1/26 (#13450)
+    assertThat(sim).isCloseTo(1.0 / 26.0, within(1e-9));
   }
 
   // ===================== POINT.WITHINBBOX FUNCTION TESTS =====================

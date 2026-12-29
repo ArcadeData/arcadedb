@@ -20,11 +20,12 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.Map;
 import java.util.Objects;
@@ -53,11 +54,13 @@ public class DropTriggerStatement extends DDLStatement {
 
   @Override
   public ResultSet executeDDL(final CommandContext context) {
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final InternalResultSet rs = new InternalResultSet();
     final Database db = context.getDatabase();
 
     if (!db.getSchema().existsTrigger(name.getValue()) && !ifExists) {
-      throw new CommandExecutionException("Trigger not found: " + name.getValue());
+      throw new SchemaException("Trigger not found: " + name.getValue());
     }
 
     if (db.getSchema().existsTrigger(name.getValue())) {

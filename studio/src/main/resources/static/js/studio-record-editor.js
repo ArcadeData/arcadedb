@@ -12,7 +12,7 @@ function openRecordEditor(rid, type, properties, source) {
   globalRecordEditorState.rid = rid;
   globalRecordEditorState.type = type;
   globalRecordEditorState.properties = properties || {};
-  globalRecordEditorState.originalProperties = JSON.parse(JSON.stringify(globalRecordEditorState.properties));
+  globalRecordEditorState.originalProperties = studioParseJson(JSON.stringify(globalRecordEditorState.properties));
   globalRecordEditorState.source = source;
 
   renderRecordEditorContent();
@@ -21,6 +21,25 @@ function openRecordEditor(rid, type, properties, source) {
     showTableRecordEditor();
   else
     showGraphRecordEditor();
+}
+
+// A lightweight edge has no record: the graph shows it under its element id, #<bucket>:-1/<out>/<in> (issue #14915), which no
+// UPDATE or DELETE FROM can address, and it holds no properties to edit. Its editor offers no write. Neither does the one of a record of a
+// linked database, which is read-only through the link (issue #15819).
+function isRecordWritable(rid) {
+  return String(rid).indexOf("/") < 0 && !isLinkedRid(rid);
+}
+
+// The text a stored value is shown as in the form. A null is an empty field, an object or an array is pretty-printed JSON.
+// Line breaks are normalized to LF because a field cannot hold anything else (a textarea turns CRLF and a lone CR into LF),
+// so an untouched multi-line value compares equal to what the field reads back and is not rewritten by a Save. Editing
+// such a value does save it with LF line endings: the field the user typed in cannot hold the CRLF it started with.
+function recordEditorDisplayValue(value) {
+  if (value == null)
+    return "";
+  if (typeof value === "object")
+    return JSON.stringify(value, null, 2);
+  return String(value).replace(/\r\n?/g, "\n");
 }
 
 function getRecordEditorTarget() {
@@ -34,6 +53,7 @@ function renderRecordEditorContent() {
   var type = globalRecordEditorState.type;
   var properties = globalRecordEditorState.properties;
   var source = globalRecordEditorState.source;
+  var writable = isRecordWritable(rid);
 
   var html = "";
 
@@ -43,8 +63,11 @@ function renderRecordEditorContent() {
   html += "<span class='badge bg-primary me-2'>" + escapeHtml(type) + "</span>";
   html += "<strong>" + escapeHtml(rid) + "</strong>";
   html += "</div>";
-  html += "<button class='btn btn-sm btn-outline-secondary' onclick='cancelRecordEditor()' title='Close'><i class='fa fa-times'></i></button>";
+  html += "<button class='btn btn-sm btn-outline-secondary'" + studioAction("cancelRecordEditor") + " title='Close'><i class='fa fa-times'></i></button>";
   html += "</div>";
+
+  if (isLinkedRid(rid))
+    html += "<div class='text-muted small mb-2'><i class='fa fa-link'></i> Record of a linked database: read-only here, edit it in its own database.</div>";
 
   // Editable fields
   html += "<div class='record-editor-fields'>";
@@ -53,37 +76,41 @@ function renderRecordEditorContent() {
       continue;
 
     var value = properties[p];
-    var isComplex = (Array.isArray(value) || typeof value === "object");
-    var displayValue = isComplex ? JSON.stringify(value, null, 2) : (value != null ? String(value) : "");
+    var isComplex = (value != null && typeof value === "object");
+    var displayValue = recordEditorDisplayValue(value);
     var isMetadata = p.charAt(0) === "@";
     var isBinary = (!isComplex && typeof displayValue === "string" && /^\[B@[0-9a-fA-F]+$/.test(displayValue));
 
     html += "<div class='record-editor-prop-row'>";
     html += "<div class='d-flex align-items-center justify-content-between'>";
     html += "<label class='form-label mb-0'>" + escapeHtml(p) + "</label>";
-    if (!isMetadata && !isBinary)
-      html += "<button class='btn btn-sm record-editor-delete-prop' onclick='deletePropertyFromRecord(\"" + escapeHtml(p).replace(/"/g, "&quot;") + "\")' title='Remove property'><i class='fa fa-times'></i></button>";
+    if (writable && !isMetadata && !isBinary)
+      html += "<button class='btn btn-sm record-editor-delete-prop'" + studioAction("deletePropertyFromRecord", [p]) + " title='Remove property'><i class='fa fa-times'></i></button>";
     html += "</div>";
     if (isBinary) {
       var sizeInfo = properties["contentLength"] || properties[p + "Length"] || "";
       var sizeLabel = sizeInfo ? " (" + Number(sizeInfo).toLocaleString() + " bytes)" : "";
       html += "<input type='text' class='form-control' value='binary" + escapeHtml(sizeLabel) + "' disabled />";
-    } else if (isComplex || displayValue.length > 80)
-      html += "<textarea class='form-control record-editor-field' data-prop='" + escapeHtml(p) + "' data-original='" + escapeHtml(displayValue) + "' rows='3'" + (isMetadata ? " disabled" : "") + ">" + escapeHtml(displayValue) + "</textarea>";
+    } else if (isComplex || displayValue.length > 80 || displayValue.indexOf("\n") >= 0)
+      // the HTML parser drops ONE line feed right after <textarea>, so a value that starts with one needs this extra
+      html += "<textarea class='form-control record-editor-field' data-prop='" + escapeHtml(p) + "' rows='3'" + (isMetadata || !writable ? " disabled" : "") + ">\n" + escapeHtml(displayValue) + "</textarea>";
     else
-      html += "<input type='text' class='form-control record-editor-field' data-prop='" + escapeHtml(p) + "' data-original='" + escapeHtml(displayValue) + "' value='" + escapeHtml(displayValue) + "'" + (isMetadata ? " disabled" : "") + " />";
+      html += "<input type='text' class='form-control record-editor-field' data-prop='" + escapeHtml(p) + "' value='" + escapeHtml(displayValue) + "'" + (isMetadata || !writable ? " disabled" : "") + " />";
     html += "</div>";
   }
-  html += "<button class='btn btn-sm btn-outline-secondary w-100 mt-1' onclick='addPropertyToRecord()'><i class='fa fa-plus'></i> Add Property</button>";
+  if (writable)
+    html += "<button class='btn btn-sm btn-outline-secondary w-100 mt-1'" + studioAction("addPropertyToRecord") + "><i class='fa fa-plus'></i> Add Property</button>";
   html += "</div>";
 
   // Action buttons
   html += "<div class='record-editor-buttons'>";
-  html += "<button class='btn btn-sm btn-primary' onclick='saveRecordEditor()'><i class='fa fa-save'></i> Save</button>";
-  html += "<button class='btn btn-sm btn-secondary' onclick='cancelRecordEditor()'>Cancel</button>";
+  if (writable)
+    html += "<button class='btn btn-sm btn-primary'" + studioAction("saveRecordEditor") + "><i class='fa fa-save'></i> Save</button>";
+  html += "<button class='btn btn-sm btn-secondary'" + studioAction("cancelRecordEditor") + ">Cancel</button>";
   if (source === "table")
-    html += "<button class='btn btn-sm btn-outline-primary' onclick='showRecordInGraph()'><i class='fa fa-project-diagram'></i> Graph</button>";
-  html += "<button class='btn btn-sm btn-outline-danger ms-auto' onclick='deleteRecord()'><i class='fa fa-trash'></i> Delete</button>";
+    html += "<button class='btn btn-sm btn-outline-primary'" + studioAction("showRecordInGraph") + "><i class='fa fa-project-diagram'></i> Graph</button>";
+  if (writable)
+    html += "<button class='btn btn-sm btn-outline-danger ms-auto'" + studioAction("deleteRecord") + "><i class='fa fa-trash'></i> Delete</button>";
   html += "</div>";
 
   // Graph appearance + actions (only for graph source)
@@ -97,10 +124,15 @@ function renderRecordEditorContent() {
     bindGraphAppearanceEvents(type);
 }
 
+// The graph panel's Hide button: hides the selected elements.
+function hideSelectedGraphElements() {
+  removeGraphElement(globalSelected);
+}
+
 function renderGraphAppearanceSection(type, rid) {
   var element = getOrCreateStyleTypeAttrib(type, "element");
   var isVertex = (element === "v");
-  var properties = globalGraphPropertiesPerType[type] || {};
+  var properties = ownProperty(globalGraphPropertiesPerType, type) || {};
   var html = "";
 
   // --- Graph Actions ---
@@ -108,14 +140,14 @@ function renderGraphAppearanceSection(type, rid) {
   html += "<div class='record-editor-section-header'><i class='fa fa-bolt'></i> Actions</div>";
   if (isVertex) {
     html += "<div class='d-flex gap-1 mb-2'>";
-    html += "<button class='btn btn-sm btn-outline-primary flex-fill' onclick='loadNodeNeighbors(\"in\", \"" + rid + "\")'><i class='fa fa-arrow-left'></i> Incoming</button>";
-    html += "<button class='btn btn-sm btn-outline-primary flex-fill' onclick='loadNodeNeighbors(\"both\", \"" + rid + "\")'><i class='fa fa-arrows-left-right'></i> Both</button>";
-    html += "<button class='btn btn-sm btn-outline-primary flex-fill' onclick='loadNodeNeighbors(\"out\", \"" + rid + "\")'><i class='fa fa-arrow-right'></i> Outgoing</button>";
+    html += "<button class='btn btn-sm btn-outline-primary flex-fill'" + studioAction("loadNodeNeighbors", ["in", rid]) + "><i class='fa fa-arrow-left'></i> Incoming</button>";
+    html += "<button class='btn btn-sm btn-outline-primary flex-fill'" + studioAction("loadNodeNeighbors", ["both", rid]) + "><i class='fa fa-arrows-left-right'></i> Both</button>";
+    html += "<button class='btn btn-sm btn-outline-primary flex-fill'" + studioAction("loadNodeNeighbors", ["out", rid]) + "><i class='fa fa-arrow-right'></i> Outgoing</button>";
     html += "</div>";
   }
   html += "<div class='d-flex flex-wrap gap-1'>";
-  html += "<button class='btn btn-sm btn-outline-secondary' onclick='removeGraphElement(globalSelected)'><i class='fa fa-eye-slash'></i> Hide</button>";
-  html += "<button class='btn btn-sm btn-outline-secondary' onclick='selectGraphElementByType(\"" + escapeHtml(type) + "\")'><i class='fa fa-object-group'></i> Select all " + escapeHtml(type) + "</button>";
+  html += "<button class='btn btn-sm btn-outline-secondary'" + studioAction("hideSelectedGraphElements") + "><i class='fa fa-eye-slash'></i> Hide</button>";
+  html += "<button class='btn btn-sm btn-outline-secondary'" + studioAction("selectGraphElementByType", [type]) + "><i class='fa fa-object-group'></i> Select all " + escapeHtml(type) + "</button>";
   html += "</div></div>";
 
   // --- Appearance Section ---
@@ -124,8 +156,8 @@ function renderGraphAppearanceSection(type, rid) {
   html += "<div class='d-flex align-items-center justify-content-between'>";
   html += "<div class='record-editor-section-header' style='margin-bottom:0'><i class='fa fa-palette'></i> Appearance <small>(" + escapeHtml(type) + ")</small></div>";
   html += "<div class='d-flex gap-1'>";
-  html += "<button class='btn btn-sm btn-outline-secondary record-editor-appearance-toggle' style='font-size:0.68rem; padding:1px 6px;' onclick='toggleGraphAppearanceSection()' title='Show/hide appearance'><i class='fa fa-chevron-" + (appearanceCollapsed ? "down" : "up") + "'></i></button>";
-  html += "<button class='btn btn-sm btn-outline-secondary' style='font-size:0.68rem; padding:1px 6px;' onclick='resetGraphTypeStyle(\"" + escapeHtml(type).replace(/"/g, "&quot;") + "\")' title='Reset to defaults'><i class='fa fa-rotate-left'></i> Reset</button>";
+  html += "<button class='btn btn-sm btn-outline-secondary record-editor-appearance-toggle' style='font-size:0.68rem; padding:1px 6px;'" + studioAction("toggleGraphAppearanceSection") + " title='Show/hide appearance'><i class='fa fa-chevron-" + (appearanceCollapsed ? "down" : "up") + "'></i></button>";
+  html += "<button class='btn btn-sm btn-outline-secondary' style='font-size:0.68rem; padding:1px 6px;'" + studioAction("resetGraphTypeStyle", [type]) + " title='Reset to defaults'><i class='fa fa-rotate-left'></i> Reset</button>";
   html += "</div>";
   html += "</div>";
   html += "<div id='geAppearanceBody'" + (appearanceCollapsed ? " style='display:none'" : "") + "><div style='margin-top:10px'></div>";
@@ -191,7 +223,8 @@ function renderGraphAppearanceSection(type, rid) {
     html += "</div></div>";
 
     // Border
-    var borderSize = getOrCreateStyleTypeAttrib(type, "borderSize") || "1";
+    // the styles can come from an imported file: a number is the only thing that goes into the markup
+    var borderSize = parseInt(getOrCreateStyleTypeAttrib(type, "borderSize"), 10) || 1;
     var borderColor = getOrCreateStyleTypeAttrib(type, "borderColor") || "gray";
     html += "<div class='record-editor-appearance-row'>";
     html += "<label class='form-label'>Border</label>";
@@ -202,7 +235,7 @@ function renderGraphAppearanceSection(type, rid) {
     html += "</div></div>";
   } else {
     // Edge: line width + color
-    var shapeSize = getOrCreateStyleTypeAttrib(type, "shapeSize") || 1;
+    var shapeSize = parseInt(getOrCreateStyleTypeAttrib(type, "shapeSize"), 10) || 1;
     var shapeColor = getOrCreateStyleTypeAttrib(type, "shapeColor") || "gray";
     html += "<div class='record-editor-appearance-row'>";
     html += "<label class='form-label'>Line</label>";
@@ -333,63 +366,76 @@ function toggleGraphAppearanceSection() {
   globalStorageSave("graphAppearanceCollapsed", isVisible ? "true" : "false");
 }
 
-function saveRecordEditor() {
-  var rid = globalRecordEditorState.rid;
-  var setParts = [];
-  var removeParts = [];
+// The SQL literal of a field the user changed. A property that is stored as text stays text: "12345", "01234" or "true"
+// edited must not be retyped to a number or a boolean (and 01234 would lose its zero). Anything else is typed by its look.
+function recordEditorSqlValue(current, original) {
+  // an empty field and the text "null" both mean SQL null, whatever the property held: there is no way to store the string "null"
+  if (current === "" || current === "null")
+    return "null";
 
-  // Collect field changes (SET)
-  $(getRecordEditorTarget() + " .record-editor-field").each(function () {
-    if ($(this).prop("disabled"))
-      return;
-
-    var prop = $(this).data("prop");
-    var original = $(this).data("original");
-    var current = $(this).val();
-
-    if (current === original)
-      return;
-
-    var sqlValue;
-    if (current === "")
-      sqlValue = "null";
-    else if (current === "null")
-      sqlValue = "null";
-    else if (current === "true" || current === "false")
-      sqlValue = current;
-    else if (!isNaN(current) && current.trim() !== "")
-      sqlValue = current;
-    else if ((current.startsWith("{") && current.endsWith("}")) || (current.startsWith("[") && current.endsWith("]"))) {
+  if (typeof original !== "string") {
+    if (current === "true" || current === "false")
+      return current;
+    // a decimal number only: isNaN() also let Infinity and hex through, which are not SQL literals
+    if (/^-?(\d+(\.\d+)?|\.\d+)([eE][-+]?\d+)?$/.test(current.trim()))
+      return current.trim();
+    if ((current.startsWith("{") && current.endsWith("}")) || (current.startsWith("[") && current.endsWith("]"))) {
       try {
         JSON.parse(current);
-        sqlValue = current;
+        return current;
       } catch (e) {
-        sqlValue = "'" + current.replace(/\\/g, "\\\\").replace(/'/g, "\\'") + "'";
+        // not JSON: it is text
       }
-    } else
-      sqlValue = "'" + current.replace(/\\/g, "\\\\").replace(/'/g, "\\'") + "'";
+    }
+  }
+  return "'" + current.replace(/\\/g, "\\\\").replace(/'/g, "\\'") + "'";
+}
 
-    setParts.push(quoteSqlName(prop) + " = " + sqlValue);
-  });
+// The UPDATE that takes the record as loaded (originalProperties) to the form as it is now (properties, after
+// syncRecordEditorFields), or null when there is nothing to write. Both halves derive from the same baseline, so the
+// statement does not depend on how many times the form was re-rendered in between.
+function buildRecordEditorUpdate(rid, originalProperties, properties) {
+  var setParts = [];
+  var removeParts = [];
+  var has = Object.prototype.hasOwnProperty;
 
-  // Collect deleted properties (REMOVE)
-  var orig = globalRecordEditorState.originalProperties;
-  var curr = globalRecordEditorState.properties;
-  for (var p in orig) {
-    if (!curr.hasOwnProperty(p))
-      removeParts.push(quoteSqlName(p));
+  for (var p in properties) {
+    if (p.charAt(0) === "@" || !has.call(properties, p))
+      continue;
+
+    // a property that was not loaded (added in this session) starts empty
+    var hadOriginal = has.call(originalProperties, p);
+    var current = recordEditorDisplayValue(properties[p]);
+    if (current === (hadOriginal ? recordEditorDisplayValue(originalProperties[p]) : ""))
+      continue;
+
+    setParts.push(quoteSqlName(p) + " = " + recordEditorSqlValue(current, hadOriginal ? originalProperties[p] : undefined));
   }
 
-  if (setParts.length === 0 && removeParts.length === 0) {
-    globalNotify("Info", "No changes to save", "warning");
-    return;
+  for (var o in originalProperties) {
+    if (o.charAt(0) !== "@" && has.call(originalProperties, o) && !has.call(properties, o))
+      removeParts.push(quoteSqlName(o));
   }
+
+  if (setParts.length === 0 && removeParts.length === 0)
+    return null;
 
   var sql = "UPDATE " + rid;
   if (setParts.length > 0)
     sql += " SET " + setParts.join(", ");
   if (removeParts.length > 0)
     sql += " REMOVE " + removeParts.join(", ");
+  return sql;
+}
+
+function saveRecordEditor() {
+  syncRecordEditorFields();
+
+  var sql = buildRecordEditorUpdate(globalRecordEditorState.rid, globalRecordEditorState.originalProperties, globalRecordEditorState.properties);
+  if (sql == null) {
+    globalNotify("Info", "No changes to save", "warning");
+    return;
+  }
 
   var database = getCurrentDatabase();
 
@@ -406,7 +452,7 @@ function saveRecordEditor() {
     cancelRecordEditor();
   })
   .fail(function (jqXHR) {
-    globalNotify("Error", escapeHtml(jqXHR.responseText), "danger");
+    globalNotifyError(jqXHR.responseText);
   });
 }
 
@@ -432,6 +478,7 @@ function refreshRecordAfterSave() {
       }
 
       globalRecordEditorState.properties = newProps;
+      globalRecordEditorState.originalProperties = studioParseJson(JSON.stringify(newProps));
 
       // Update Cytoscape node data if in graph
       if (globalCy) {
@@ -444,7 +491,7 @@ function refreshRecordAfterSave() {
     }
   })
   .fail(function (jqXHR) {
-    globalNotify("Error", "Failed to refresh record: " + escapeHtml(jqXHR.responseText), "danger");
+    globalNotifyError(jqXHR.responseText);
   });
 }
 
@@ -490,7 +537,7 @@ function deleteRecord() {
           hideGraphRecordEditor();
       })
       .fail(function (jqXHR) {
-        globalNotify("Error", escapeHtml(jqXHR.responseText), "danger");
+        globalNotifyError(jqXHR.responseText);
       });
     }
   );
@@ -512,9 +559,13 @@ function addPropertyToRecord() {
       globalNotify("Error", "Property already exists", "danger");
       return;
     }
+    // the form holds edits that are not in the state yet: take them before the re-render replaces the fields
+    syncRecordEditorFields();
     globalRecordEditorState.properties[propName] = "";
     renderRecordEditorContent();
-    $(getRecordEditorTarget() + " .record-editor-field[data-prop='" + propName + "']").focus();
+    $(getRecordEditorTarget() + " .record-editor-field").filter(function () {
+      return $(this).attr("data-prop") === propName;
+    }).focus();
   });
 }
 
@@ -522,9 +573,8 @@ function syncRecordEditorFields() {
   $(getRecordEditorTarget() + " .record-editor-field").each(function () {
     if ($(this).prop("disabled"))
       return;
-    var prop = $(this).data("prop");
-    var current = $(this).val();
-    globalRecordEditorState.properties[prop] = current;
+    // .attr(), not .data(): data() coerces "123" or "true" into a number or a boolean
+    globalRecordEditorState.properties[$(this).attr("data-prop")] = $(this).val();
   });
 }
 
@@ -565,7 +615,7 @@ function openRecordEditorFromTable(rid) {
     }
   })
   .fail(function (jqXHR) {
-    globalNotify("Error", escapeHtml(jqXHR.responseText), "danger");
+    globalNotifyError(jqXHR.responseText);
   });
 }
 

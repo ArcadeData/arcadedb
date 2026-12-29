@@ -26,26 +26,35 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.query.ResultRowCapScope;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalExecutionPlan;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
+import com.arcadedb.utility.NumberUtils;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Function;
 
 public class SelectStatement extends Statement {
-  public FromClause  target;
-  public Projection  projection;
-  public WhereClause whereClause;
-  public GroupBy     groupBy;
-  public OrderBy     orderBy;
-  public Unwind      unwind;
-  public Skip        skip;
-  public LetClause   letClause;
+  public FromClause   target;
+  public Projection   projection;
+  public WhereClause  whereClause;
+  public GroupBy      groupBy;
+  public OrderBy      orderBy;
+  public Unwind       unwind;
+  public Skip         skip;
+  public LetClause    letClause;
+  public FacetsClause facets;
+  /**
+   * True when the statement was written {@code LIMIT ... SKIP ...}, which the grammar accepts besides {@code SKIP ... LIMIT ...}.
+   * Only the rendering reads it: positional parameters are numbered in the order they are written, so a rendering that put SKIP
+   * first would bind the value meant for LIMIT to SKIP and the other way round once parsed again (issue #11383).
+   */
+  public boolean      limitBeforeSkip;
 
   public SelectStatement() {
   }
@@ -82,8 +91,19 @@ public class SelectStatement extends Statement {
     return skip;
   }
 
+  public Limit getLimit() {
+    return limit;
+  }
+
   public LetClause getLetClause() {
     return letClause;
+  }
+
+  /**
+   * The FACETS clause, null when the statement has none.
+   */
+  public FacetsClause getFacets() {
+    return facets;
   }
 
   public void toString(final Map<String, Object> params, final StringBuilder builder) {
@@ -122,10 +142,18 @@ public class SelectStatement extends Statement {
       unwind.toString(params, builder);
     }
 
+    if (facets != null) {
+      builder.append(" ");
+      facets.toString(params, builder);
+    }
+
+    if (limitBeforeSkip && limit != null)
+      limit.toString(params, builder);
+
     if (skip != null)
       skip.toString(params, builder);
 
-    if (limit != null)
+    if (!limitBeforeSkip && limit != null)
       limit.toString(params, builder);
 
     if (timeout != null)
@@ -146,6 +174,8 @@ public class SelectStatement extends Statement {
         throw new CommandSQLParsingException("GROUP BY clause requires FROM clause");
       if (orderBy != null)
         throw new CommandSQLParsingException("ORDER BY clause requires FROM clause");
+      if (facets != null)
+        throw new CommandSQLParsingException("FACETS requires a FROM clause");
     }
 
     if (projection != null) {
@@ -158,7 +188,7 @@ public class SelectStatement extends Statement {
 
   @Override
   public boolean executionPlanCanBeCached() {
-    if (originalStatementAsString == null && originalStatement == null)
+    if (isExcludedFromPlanCache() || (originalStatementAsString == null && originalStatement == null))
       return false;
 
     if (this.target != null && !this.target.isCacheable())
@@ -175,43 +205,62 @@ public class SelectStatement extends Statement {
 
   @Override
   public ResultSet execute(final Database db, final Object[] args, final CommandContext parentContext, final boolean usePlanCache) {
+    // The first thing, before anything this statement runs can start another one that would take it (issue #12016)
+    final int rowCap = ResultRowCapScope.take();
     final BasicCommandContext context = new BasicCommandContext();
     if (parentContext != null)
       context.setParentWithoutOverridingChild(parentContext);
+    // ONE SNAPSHOT OF EACH GRAPH VIEW FOR THE WHOLE STATEMENT, ITS SUB-QUERIES INCLUDED (issue #10415)
+    context.openGraphViewPins();
 
     context.setDatabase(db);
     final Map<String, Object> params = new HashMap<>();
     if (args != null) {
-      if (args.length == 1 && args[0] instanceof Map)
-        params.putAll((Map<? extends String, ?>) args[0]);
-      else
-        for (int i = 0; i < args.length; i++)
-          params.put(String.valueOf(i), args[i]);
+      for (int i = 0; i < args.length; i++)
+        params.put(String.valueOf(i), args[i]);
     }
-
-    setProfilingConstraints((DatabaseInternal) db);
 
     context.setInputParameters(params);
 
-    final InternalExecutionPlan executionPlan = createExecutionPlan(context);
-    return new LocalResultSet(executionPlan);
+    final SelectStatement statement = withProfilingConstraints((DatabaseInternal) db, context.getInputParameters());
+    return statement.openResultSet(context, statement == this ? this::createExecutionPlan : statement::createExecutionPlanNoCache,
+        rowCap);
   }
 
   @Override
   public ResultSet execute(final Database db, final Map<String, Object> params, final CommandContext parentContext,
       final boolean usePlanCache) {
+    // The first thing, before anything this statement runs can start another one that would take it (issue #12016)
+    final int rowCap = ResultRowCapScope.take();
     final BasicCommandContext context = new BasicCommandContext();
     if (parentContext != null)
       context.setParentWithoutOverridingChild(parentContext);
+    // ONE SNAPSHOT OF EACH GRAPH VIEW FOR THE WHOLE STATEMENT, ITS SUB-QUERIES INCLUDED (issue #10415)
+    context.openGraphViewPins();
 
     context.setDatabase(db);
 
-    setProfilingConstraints((DatabaseInternal) db);
     context.setInputParameters(params);
 
-    final InternalExecutionPlan executionPlan = usePlanCache ? createExecutionPlan(context) :
-        createExecutionPlanNoCache(context);
-    return new LocalResultSet(executionPlan);
+    final SelectStatement statement = withProfilingConstraints((DatabaseInternal) db, context.getInputParameters());
+    return statement.openResultSet(context,
+        usePlanCache && statement == this ? this::createExecutionPlan : statement::createExecutionPlanNoCache, rowCap);
+  }
+
+  /**
+   * Plans the statement again when its index was dropped or rebuilt before the first row, see
+   * {@link #openResultSetPlanningAgainOnStaleIndex}. A FULL_TEXT, geospatial or vector index stays plannable on the last attempt,
+   * since a scan would answer its predicates differently.
+   */
+  private ResultSet openResultSet(final CommandContext context, final Function<CommandContext, InternalExecutionPlan> firstPlanner,
+      final int rowCap) {
+    return openResultSetPlanningAgainOnStaleIndex(attempt -> {
+      if (attempt == 1)
+        return firstPlanner.apply(context);
+      if (attempt < STALE_INDEX_PLAN_MAX_ATTEMPTS)
+        return createExecutionPlanNoCache(context);
+      return new SelectExecutionPlanner(this).withoutKeyIndexes().createExecutionPlan(context, false);
+    }, rowCap);
   }
 
   public InternalExecutionPlan createExecutionPlan(final CommandContext context) {
@@ -225,32 +274,41 @@ public class SelectStatement extends Statement {
     return planner.createExecutionPlan(context, false);
   }
 
+  /**
+   * Creates the empty instance {@link #copy()} fills in. A subclass that inherits {@code copy()} overrides it to keep the
+   * runtime type of the copy. It replaces a reflective lookup of the no-arg constructor, which fails in the GraalVM native
+   * image, where no parser constructor is registered for reflection (#9495).
+   */
+  protected SelectStatement newInstance() {
+    return new SelectStatement();
+  }
+
   @Override
   public SelectStatement copy() {
-    try {
-      final SelectStatement result = getClass().getConstructor().newInstance();
-      result.originalStatement = originalStatement;
-      result.target = target == null ? null : target.copy();
-      result.projection = projection == null ? null : projection.copy();
-      result.whereClause = whereClause == null ? null : whereClause.copy();
-      result.groupBy = groupBy == null ? null : groupBy.copy();
-      result.orderBy = orderBy == null ? null : orderBy.copy();
-      result.unwind = unwind == null ? null : unwind.copy();
-      result.skip = skip == null ? null : skip.copy();
-      result.limit = limit == null ? null : limit.copy();
-      result.letClause = letClause == null ? null : letClause.copy();
-      result.timeout = timeout == null ? null : timeout.copy();
-      // A COPY IS THE SAME TREE: CARRY THE MEMO SO THE PLANNER'S PER-EXECUTION COPIES DO NOT RE-WALK IT (#8400)
-      result.resultCacheable = resultCacheable;
-      return result;
-    } catch (final Exception e) {
-      throw new ArcadeDBException(e);
-    }
+    final SelectStatement result = newInstance();
+    result.originalStatement = originalStatement;
+    result.target = target == null ? null : target.copy();
+    result.projection = projection == null ? null : projection.copy();
+    result.whereClause = whereClause == null ? null : whereClause.copy();
+    result.groupBy = groupBy == null ? null : groupBy.copy();
+    result.orderBy = orderBy == null ? null : orderBy.copy();
+    result.unwind = unwind == null ? null : unwind.copy();
+    result.skip = skip == null ? null : skip.copy();
+    result.limit = limit == null ? null : limit.copy();
+    result.limitBeforeSkip = limitBeforeSkip;
+    result.letClause = letClause == null ? null : letClause.copy();
+    result.timeout = timeout == null ? null : timeout.copy();
+    result.facets = facets == null ? null : facets.copy();
+    // A COPY IS THE SAME TREE: CARRY THE MEMO SO THE PLANNER'S PER-EXECUTION COPIES DO NOT RE-WALK IT (#8400)
+    result.resultCacheable = resultCacheable;
+    // the copy holds the same literals (issue #12605)
+    result.excludedFromPlanCache = excludedFromPlanCache;
+    return result;
   }
 
   @Override
   protected Object[] getIdentityElements() {
-    return new Object[] { target, projection, whereClause, groupBy, orderBy, unwind, skip, limit, letClause, timeout };
+    return new Object[] { target, projection, whereClause, groupBy, orderBy, unwind, skip, limit, letClause, timeout, facets };
   }
 
   @Override
@@ -271,6 +329,9 @@ public class SelectStatement extends Statement {
     if (orderBy != null && orderBy.refersToParent())
       return true;
 
+    if (facets != null && facets.refersToParent())
+      return true;
+
     return letClause != null && letClause.refersToParent();
   }
 
@@ -279,7 +340,7 @@ public class SelectStatement extends Statement {
   }
 
   @Override
-  public boolean isIdempotent() {
+  protected boolean isIdempotentItself() {
     return true;
   }
 
@@ -289,6 +350,9 @@ public class SelectStatement extends Statement {
 
   @Override
   public boolean executingPlanCanBeCached() {
+    if (isExcludedFromPlanCache())
+      return false;
+
     if (originalStatement == null)
       setOriginalStatement(this);
 
@@ -304,14 +368,27 @@ public class SelectStatement extends Statement {
     return whereClause == null || whereClause.isCacheable();
   }
 
-  private void setProfilingConstraints(final DatabaseInternal db) {
-    final long profiledLimit = db.getResultSetLimit();
-    if (profiledLimit > -1 && (limit == null || limit.num.value.longValue() > profiledLimit))
-      setLimit(new Limit().setValue((int) profiledLimit));
+  /**
+   * This statement, or a copy of it carrying the {@code resultSetLimit} and {@code readTimeout} of the current user's groups
+   * where they are tighter than its own LIMIT and TIMEOUT. Never this statement modified: it is the instance the statement cache
+   * shares between every user of the same text, and the quotas written into it used to cap and time out every user after the
+   * one they belong to. The copy is planned without the plan cache, whose key is the text: it does not say whose quotas a plan
+   * was built with, so an uncapped user's cached plan answered a capped one too.
+   *
+   * @param params the parameters bound to this execution, which a {@code LIMIT :n} or {@code LIMIT ?} is compared by
+   */
+  private SelectStatement withProfilingConstraints(final DatabaseInternal db, final Map<String, Object> params) {
+    final long profiledLimit = tighterProfiledLimit(db, params);
+    final long profiledTimeout = tighterProfiledTimeout(db);
+    if (profiledLimit < 0 && profiledTimeout < 0)
+      return this;
 
-    final long profiledTimeout = db.getReadTimeout();
-    if (profiledTimeout > -1 && (timeout == null || timeout.val.longValue() > profiledTimeout))
-      setTimeout(new Timeout().setValue((int) profiledTimeout));
+    final SelectStatement statement = copy();
+    if (profiledLimit > -1)
+      statement.setLimit(new Limit().setValue(NumberUtils.saturateToInt(profiledLimit)));
+    if (profiledTimeout > -1)
+      statement.setTimeout(new Timeout().setValue(NumberUtils.saturateToInt(profiledTimeout)));
+    return statement;
   }
 }
 /* JavaCC - OriginalChecksum=b26959b9726a8cf35d6283eca931da6b (do not edit this line) */

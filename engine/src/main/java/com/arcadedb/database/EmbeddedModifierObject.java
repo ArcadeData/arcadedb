@@ -36,12 +36,12 @@ public class EmbeddedModifierObject implements EmbeddedModifier {
   }
 
   @Override
-  public EmbeddedDocument getEmbeddedDocument() {
+  public EmbeddedDocument getEmbeddedDocument(final EmbeddedDocument current) {
     throw new UnsupportedOperationException();
   }
 
   @Override
-  public void setEmbeddedDocument(final EmbeddedDocument replacement) {
+  public void setEmbeddedDocument(final EmbeddedDocument current, final EmbeddedDocument replacement) {
     throw new UnsupportedOperationException();
   }
 }

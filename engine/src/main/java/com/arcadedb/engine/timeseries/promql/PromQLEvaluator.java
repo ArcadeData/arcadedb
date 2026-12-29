@@ -23,10 +23,14 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
 import com.arcadedb.engine.timeseries.TimeSeriesNaN;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.utility.TimeBoundRegex;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.engine.timeseries.TagFilter;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
+import com.arcadedb.engine.timeseries.TimeSeriesReadBounds;
 import com.arcadedb.engine.timeseries.promql.PromQLResult.InstantVector;
 import com.arcadedb.engine.timeseries.promql.PromQLResult.MatrixResult;
 import com.arcadedb.engine.timeseries.promql.PromQLResult.MatrixSeries;
@@ -48,10 +52,12 @@ import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr.UnaryExpr;
 import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr.VectorSelector;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
+import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -74,7 +80,13 @@ public class PromQLEvaluator {
 
   private static final long DEFAULT_LOOKBACK_MS  = 5 * 60_000; // 5 minutes
   private static final int  MAX_RECURSION_DEPTH  = 64;
-  private static final long MAX_RANGE_STEPS      = 1_000_000;
+  // The intervals a range query may span, as Prometheus' own limit of 11,000 points per series: 11,000 intervals are 11,001 points
+  private static final long MAX_RANGE_STEPS      = 11_000;
+  // What a point of a matrix or of a range selector's window holds: its double[2] and its slot in the list
+  private static final long POINT_BYTES          = 40;
+  // What a series holds beside its labels: its key (the labels as text), its entry in the map that holds it, and the sample or the list
+  // that stands for it
+  private static final int  SERIES_BYTES         = 192;
 
   private final DatabaseInternal        database;
   private final long                    lookbackMs;
@@ -82,7 +94,7 @@ public class PromQLEvaluator {
   // PromQLEvaluator is created per top-level query (see SQLFunctionPromQL), never reused across executions the
   // way RegexExpression's AST nodes are cached by CypherStatementCache, so caching this as an instance field is
   // safe here (no stale-deadline-across-executions risk). Without it, evaluateRange()'s per-step loop - up to
-  // MAX_RANGE_STEPS = 1,000,000 steps - would let each step's evaluateVectorSelector()/evaluateMatrixSelector()
+  // MAX_RANGE_STEPS = 11,000 steps - would let each step's evaluateVectorSelector()/evaluateMatrixSelector()
   // compute its own fresh regexDeadline, reopening the N-times-timeout bypass one level up from the per-row
   // sharing those methods already do within a single step's scan.
   private Long                          regexDeadline;
@@ -153,14 +165,126 @@ public class PromQLEvaluator {
   }
 
   /**
+   * Makes the evaluation charge what it holds in memory to the query of {@code context}: the one {@code promql()} of SQL runs in, so the
+   * heap budget the running queries share is one budget for the SQL query and for the evaluation inside it, or the one a PromQL HTTP
+   * endpoint opened for its request. Without one, the evaluation is a query of its own. Set it before evaluating.
+   *
+   * @param bounds what every scan of the evaluation is held to and what ends it, closed by the caller; {@code null} for nothing
+   */
+  public void setCommandContext(final CommandContext context, final TimeSeriesReadBounds bounds) {
+    this.heapContext = context;
+    this.bounds = bounds;
+  }
+
+  // What the scans are held to, null for nothing. They charge the rows they hold for the length of one scan
+  private TimeSeriesReadBounds bounds;
+
+  // What one evaluation holds in memory, counted against arcadedb.queryMaxHeapElementsAllowedPerOp and charged to the heap budget the
+  // running queries share (arcadedb.queryMaxHeapRAM), in two parts: the matrix a range query builds, which stays until the evaluation
+  // ends, and what the scans of one step hold (the series of a selector, the samples of a range selector's window), which is given back
+  // when the step ends, and the window of a range function as soon as the function has read it. The two are held to the cap together,
+  // as they are held in memory together. A series and a point each count as one element.
+  private CommandContext     heapContext;
+  private OperationHeapLimit matrixHeap;
+  private OperationHeapLimit stepHeap;
+  private long               matrixElements;
+  private long               stepElements;
+
+  private OperationHeapLimit newHeapLimit() {
+    if (heapContext == null) {
+      final BasicCommandContext context = new BasicCommandContext();
+      context.setDatabase(database);
+      heapContext = context;
+    }
+    return OperationHeapLimit.of(heapContext, "PromQL evaluation");
+  }
+
+  private OperationHeapLimit matrixHeap() {
+    if (matrixHeap == null)
+      matrixHeap = newHeapLimit();
+    return matrixHeap;
+  }
+
+  private OperationHeapLimit stepHeap() {
+    if (stepHeap == null)
+      stepHeap = newHeapLimit();
+    return stepHeap;
+  }
+
+  // Each of the four is refused past the cap, or when the heap budget has no room for what the element takes, before the element is built
+
+  /** One more series of the matrix. */
+  private void holdSeriesInMatrix(final Map<String, String> labels) {
+    matrixHeap().add(++matrixElements + stepElements, labels, SERIES_BYTES);
+  }
+
+  /** One more point of the matrix. */
+  private void holdPointInMatrix() {
+    final OperationHeapLimit heap = matrixHeap();
+    heap.check(++matrixElements + stepElements);
+    heap.charge(POINT_BYTES);
+  }
+
+  /** One more series a scan of the current step answers. */
+  private void holdSeriesInStep(final Map<String, String> labels) {
+    stepHeap().add(++stepElements + matrixElements, labels, SERIES_BYTES);
+  }
+
+  /** One more sample of the window a scan of the current step reads. */
+  private void holdPointInStep() {
+    final OperationHeapLimit heap = stepHeap();
+    heap.check(++stepElements + matrixElements);
+    heap.charge(POINT_BYTES);
+  }
+
+  /**
+   * A range function has read its window: what the scans held beyond {@code heldBefore} elements and {@code heldBytesBefore} bytes is
+   * given back, and the sample per series the function answered is held in its place. The operand that is read next is held to the cap
+   * beside what is still alive, not beside a window that is garbage.
+   */
+  private void replaceWindowByAnswer(final long heldBefore, final long heldBytesBefore, final List<VectorSample> answer) {
+    stepElements = heldBefore;
+    if (stepHeap != null)
+      stepHeap.release(stepHeap.getChargedBytes() - heldBytesBefore);
+    for (final VectorSample sample : answer)
+      holdSeriesInStep(sample.labels());
+  }
+
+  /** The step is over: what its scans read is no longer held. */
+  private void releaseStep() {
+    stepElements = 0L;
+    if (stepHeap != null)
+      stepHeap.release();
+  }
+
+  /** The evaluation is over: nothing it holds is charged any more, and the next one reads the settings again. */
+  private void releaseHeld() {
+    releaseStep();
+    stepHeap = null;
+    matrixElements = 0L;
+    if (matrixHeap != null) {
+      matrixHeap.release();
+      matrixHeap = null;
+    }
+  }
+
+  /**
    * Evaluate an instant query at a single timestamp.
    */
   public PromQLResult evaluateInstant(final PromQLExpr expr, final long evalTimeMs) {
-    return evaluate(expr, evalTimeMs, evalTimeMs, evalTimeMs, 0, 0);
+    try {
+      return evaluate(expr, evalTimeMs, evalTimeMs, evalTimeMs, 0, 0);
+    } finally {
+      releaseHeld();
+    }
   }
 
   /**
    * Evaluate a range query, returning a matrix result with values at each step.
+   * <p>
+   * A range of more than {@link #MAX_RANGE_STEPS} intervals is an {@link IllegalArgumentException}, and an evaluation that would hold
+   * more than {@code arcadedb.queryMaxHeapElementsAllowedPerOp} elements, or more than the heap budget has room for, fails with a
+   * {@code HeapLimitExceededException} or a {@code QueryHeapBudgetExceededException} before it holds them.
    */
   public PromQLResult evaluateRange(final PromQLExpr expr, final long startMs, final long endMs, final long stepMs) {
     if (endMs < startMs)
@@ -181,15 +305,34 @@ public class PromQLEvaluator {
     }
 
     // Tested BEFORE the +1, which would itself overflow to Long.MIN_VALUE for spanMs=Long.MAX_VALUE and
-    // stepMs=1 and turn the rejection into a silently empty result. Same threshold as `span/step + 1 > MAX`.
+    // stepMs=1 and turn the rejection into a silently empty result. A span of MAX_RANGE_STEPS intervals is allowed.
     final long stepsAfterFirst = spanMs / stepMs;
-    if (stepsAfterFirst >= MAX_RANGE_STEPS)
+    if (stepsAfterFirst > MAX_RANGE_STEPS)
       throw new IllegalArgumentException(
           "Range query would produce more than the maximum of " + MAX_RANGE_STEPS + " steps (" + stepsAfterFirst
               + " intervals of " + stepMs + "ms). Increase stepMs or reduce the time range");
 
     final long maxSteps = stepsAfterFirst + 1;
 
+    // A string literal evaluates to a NaN scalar, so the result-type test inside the loop cannot see it (issue #9922).
+    // The literal is the only string-typed expression there is: the parser returns the inner expression of a
+    // parenthesized one, so `("a")` arrives here bare, and no function, aggregation or operator yields a string
+    if (expr instanceof StringLiteral)
+      throw new IllegalArgumentException(invalidRangeQueryType("string"));
+
+    try {
+      return evaluateSteps(expr, startMs, endMs, stepMs, maxSteps);
+    } finally {
+      releaseHeld();
+    }
+  }
+
+  /**
+   * Evaluates {@code expr} at each of the {@code maxSteps} steps of a range and collects the answers into a matrix. Every point and
+   * series of the matrix is counted as it is added, so a range that would hold more than the cap fails before the memory is taken.
+   */
+  private MatrixResult evaluateSteps(final PromQLExpr expr, final long startMs, final long endMs, final long stepMs,
+      final long maxSteps) {
     // For range queries, evaluate at each step point and collect into MatrixResult
     final Map<String, List<double[]>> seriesMap = new LinkedHashMap<>();
     final Map<String, Map<String, String>> labelsMap = new LinkedHashMap<>();
@@ -208,27 +351,46 @@ public class PromQLEvaluator {
           // timestamp is wherever the lookback window happened to resolve. A series sparser than the step
           // resolved to the same sample on several consecutive steps and repeated its timestamp, so any
           // consumer indexing the matrix by timestamp (Grafana included) saw duplicate keys and jitter
-          // instead of a regular grid. The raw timestamp still drives staleness/lookback inside evaluate().
-          seriesMap.computeIfAbsent(key, k -> new ArrayList<>()).add(new double[] { t, sample.value() });
-          labelsMap.putIfAbsent(key, sample.labels());
+          // instead of a regular grid. Since issue #11990 the selector already stamps its elements with the
+          // evaluation time, so this is the same value; lookback is decided by the scan window and staleness
+          // by the sample value, neither by this timestamp.
+          addPoint(seriesMap, labelsMap, key, sample.labels(), t, sample.value());
         }
-      } else if (result instanceof ScalarResult sr) {
-        final String key = "{}";
-        seriesMap.computeIfAbsent(key, k -> new ArrayList<>()).add(new double[] { t, sr.value() });
-        labelsMap.putIfAbsent(key, Map.of());
-      }
+      } else if (result instanceof ScalarResult sr)
+        addPoint(seriesMap, labelsMap, "{}", Map.of(), t, sr.value());
+      else
+        // a range vector (`m[5m]`) used to fall through both branches and answer an empty matrix (issue #9922). The type
+        // of an expression does not depend on the step, so this fires on the first one, before any series is collected
+        throw new IllegalArgumentException(invalidRangeQueryType(valueTypeName(expr, result)));
+      releaseStep();
     }
 
-    final List<MatrixSeries> series = new ArrayList<>();
+    final List<MatrixSeries> series = new ArrayList<>(seriesMap.size());
     for (final Map.Entry<String, List<double[]>> entry : seriesMap.entrySet())
       series.add(new MatrixSeries(labelsMap.get(entry.getKey()), entry.getValue()));
     return new MatrixResult(series);
+  }
+
+  /** Adds the point of one step to the series {@code key} of the matrix, which a series new to it is held for, and the point. */
+  private void addPoint(final Map<String, List<double[]>> seriesMap, final Map<String, Map<String, String>> labelsMap, final String key,
+      final Map<String, String> labels, final long timestampMs, final double value) {
+    List<double[]> points = seriesMap.get(key);
+    if (points == null) {
+      holdSeriesInMatrix(labels);
+      points = new ArrayList<>();
+      seriesMap.put(key, points);
+      labelsMap.put(key, labels);
+    }
+    holdPointInMatrix();
+    points.add(new double[] { timestampMs, value });
   }
 
   private PromQLResult evaluate(final PromQLExpr expr, final long evalTimeMs, final long queryStartMs, final long queryEndMs,
       final long stepMs, final int depth) {
     if (depth > MAX_RECURSION_DEPTH)
       throw new IllegalArgumentException("PromQL expression exceeds maximum nesting depth of " + MAX_RECURSION_DEPTH);
+    if (bounds != null)
+      bounds.check();
     final int next = depth + 1;
     return switch (expr) {
       case NumberLiteral nl -> new ScalarResult(nl.value(), evalTimeMs);
@@ -265,9 +427,10 @@ public class PromQLEvaluator {
       return new InstantVector(List.of());
 
     final TagFilter tagFilter = buildTagFilter(vs.matchers(), columns);
+    final RowMatchers rowMatchers = rowMatchers(vs.matchers(), columns);
     final long offset = vs.offsetMs();
     final long queryEnd = evalTimeMs - offset;
-    final long queryStart = queryEnd - lookbackMs;
+    final long queryStart = windowScanStart(queryEnd, lookbackMs);
 
     // Folded straight from the scan through forEachRow rather than collected via iterateQuery first (issue
     // #7696): iterateQuery's own javadoc says the sealed layer materialises every matching row of the range
@@ -279,7 +442,7 @@ public class PromQLEvaluator {
     // post-filter regex logic now runs INSIDE the visitor, on the same call stack as the scan, and
     // excludesEverySeries()'s contract - a malformed or ReDoS-shaped =~/!~ propagates rather than being read as
     // an empty result - has to hold for it exactly as it already does for excludesEverySeries() itself. A
-    // TimeoutException/IllegalArgumentException from matchesPostFilters() is a RuntimeException, not an
+    // TimeoutException/IllegalArgumentException from matchesRow() is a RuntimeException, not an
     // IOException, so it is unaffected by this catch and still reaches the caller.
     final Map<String, VectorSample> latestByLabels = new LinkedHashMap<>();
     try {
@@ -288,7 +451,7 @@ public class PromQLEvaluator {
       // anything less than one shared deadline for the whole query would let a crafted pattern tie up the
       // thread for rowCount * stepCount * regexTimeout.
       engine.forEachRow(queryStart, queryEnd, null, tagFilter, readMetrics, row -> {
-        if (!matchesPostFilters(row, vs.matchers(), columns, regexDeadline()))
+        if (!matchesRow(row, rowMatchers))
           return true;
         final Map<String, String> labels = extractLabels(row, columns, vs.metricName());
         final String key = labelKey(labels);
@@ -300,17 +463,41 @@ public class PromQLEvaluator {
         // the last row seen for a key was also the newest. "Latest" is decided on timestamp instead of on
         // scan order: keep whichever of the existing and the new sample is newer rather than always
         // overwriting.
+        final int seriesBefore = latestByLabels.size();
         latestByLabels.merge(key, new VectorSample(labels, value, ts),
             (existing, candidate) -> candidate.timestampMs() >= existing.timestampMs() ? candidate : existing);
+        // the selector answers one sample per series, so it is the series it holds that count, not the samples it visits
+        if (latestByLabels.size() != seriesBefore)
+          holdSeriesInStep(labels);
         return true;
-      });
+      }, bounds);
     } catch (final IOException e) {
       LogManager.instance().log(this, Level.WARNING,
           "Error querying TimeSeries type '%s': %s", null, typeName, e.getMessage());
       return new InstantVector(List.of());
     }
 
-    return new InstantVector(new ArrayList<>(latestByLabels.values()));
+    // A series whose newest sample in the lookback is a staleness marker has ENDED: Prometheus answers nothing for it, where the
+    // marker read as a NaN measurement kept it in the vector for the whole lookback and made sum() NaN (issue #11991).
+    // The stored timestamp only chose the newest sample above; an instant vector is AT the evaluation time, which is what
+    // Prometheus stamps every element of it with and what every aggregation and operator over it inherits (issue #11990)
+    final List<VectorSample> samples = new ArrayList<>(latestByLabels.size());
+    for (final VectorSample sample : latestByLabels.values())
+      if (!isStaleMarker(sample.value()))
+        samples.add(new VectorSample(sample.labels(), sample.value(), evalTimeMs));
+    return new InstantVector(samples);
+  }
+
+  /**
+   * First timestamp to scan for a selector window of {@code windowMs} ending at {@code windowEndMs} (issue #9801).
+   * Prometheus selects the window LEFT-OPEN, {@code (end - window, end]}: a sample exactly one lookback old is stale
+   * for an instant selector (in every Prometheus version), and {@code [5m]} excludes the sample at {@code t-5m} (the
+   * 3.x semantics). {@code forEachRow} scans a CLOSED range, so the lower bound moves up by one tick of the stored
+   * unit, which is the millisecond (see {@code TimeSeriesType#MILLISECOND_PRECISION}). Shared by both selectors so the
+   * two cannot drift apart again.
+   */
+  static long windowScanStart(final long windowEndMs, final long windowMs) {
+    return windowEndMs - windowMs + 1;
   }
 
   private PromQLResult evaluateMatrixSelector(final MatrixSelector ms, final long evalTimeMs) {
@@ -335,9 +522,11 @@ public class PromQLEvaluator {
       return new RangeVector(List.of());
 
     final TagFilter tagFilter = buildTagFilter(vs.matchers(), columns);
+    final RowMatchers rowMatchers = rowMatchers(vs.matchers(), columns);
     final long offset = vs.offsetMs();
     final long queryEnd = evalTimeMs - offset;
-    final long queryStart = queryEnd - ms.rangeMs();
+    final long windowStart = queryEnd - ms.rangeMs();
+    final long queryStart = windowScanStart(queryEnd, ms.rangeMs());
 
     // Folded straight from the scan through forEachRow rather than collected via iterateQuery first (issue
     // #7696) - same rationale as evaluateVectorSelector() above, including the narrowed IOException catch so a
@@ -347,15 +536,26 @@ public class PromQLEvaluator {
     try {
       // One shared regexDeadline() for the whole evaluator instance - see evaluateVectorSelector().
       engine.forEachRow(queryStart, queryEnd, null, tagFilter, readMetrics, row -> {
-        if (!matchesPostFilters(row, vs.matchers(), columns, regexDeadline()))
+        if (!matchesRow(row, rowMatchers))
+          return true;
+        final double value = extractValue(row, columns);
+        // A staleness marker ends a series, it is not a sample of it: Prometheus leaves it out of every range (issue #11991)
+        if (isStaleMarker(value))
           return true;
         final Map<String, String> labels = extractLabels(row, columns, vs.metricName());
         final String key = labelKey(labels);
-        seriesByLabels.computeIfAbsent(key, k -> new ArrayList<>())
-            .add(new double[] { (long) row[0], extractValue(row, columns) });
-        labelsMap.putIfAbsent(key, labels);
+        // held, and refused past the cap, before the sample is: the window of a range selector is every sample of every series in it
+        List<double[]> points = seriesByLabels.get(key);
+        if (points == null) {
+          holdSeriesInStep(labels);
+          points = new ArrayList<>();
+          seriesByLabels.put(key, points);
+          labelsMap.put(key, labels);
+        }
+        holdPointInStep();
+        points.add(new double[] { (long) row[0], value });
         return true;
-      });
+      }, bounds);
     } catch (final IOException e) {
       LogManager.instance().log(this, Level.WARNING,
           "Error querying TimeSeries type '%s': %s", null, typeName, e.getMessage());
@@ -371,7 +571,8 @@ public class PromQLEvaluator {
       // the first, last and consecutive pairs of this list assuming ascending order, so it is restored here -
       // once per series, over just that series' own points, rather than once for the whole scan.
       points.sort(Comparator.comparingDouble(p -> p[0]));
-      result.add(new RangeSeries(labelsMap.get(entry.getKey()), points, queryStart, queryEnd));
+      // The window's own boundaries, not the scan's: extrapolation measures from where the range begins
+      result.add(new RangeSeries(labelsMap.get(entry.getKey()), points, windowStart, queryEnd));
     }
     return new RangeVector(result);
   }
@@ -379,8 +580,14 @@ public class PromQLEvaluator {
   private PromQLResult evaluateAggregation(final AggregationExpr agg, final long evalTimeMs, final long queryStartMs,
       final long queryEndMs, final long stepMs, final int depth) {
     final PromQLResult inner = evaluate(agg.expr(), evalTimeMs, queryStartMs, queryEndMs, stepMs, depth);
-    if (!(inner instanceof InstantVector iv))
-      return new InstantVector(List.of());
+    // Prometheus aggregates instant vectors only: a range vector or a scalar used to answer an empty vector (issue #9883).
+    // Checked before the parameter, in the same order as Prometheus' type checker.
+    if (!(inner instanceof InstantVector iv) || agg.expr() instanceof StringLiteral)
+      throw new IllegalArgumentException(
+          "expected type instant vector in aggregation expression, got " + valueTypeName(agg.expr(), inner));
+    // k does not depend on the group, and an invalid one is refused even when the vector is empty, like Prometheus
+    final boolean ranking = agg.op() == PromQLExpr.AggOp.TOPK || agg.op() == PromQLExpr.AggOp.BOTTOMK;
+    final int rankLimit = ranking ? rankingLimit(agg, evalTimeMs, queryStartMs, queryEndMs, stepMs, depth) : 0;
 
     // Group samples by labels
     final Map<String, List<VectorSample>> groups = new LinkedHashMap<>();
@@ -421,27 +628,46 @@ public class PromQLEvaluator {
           yield max;
         }
         case COUNT -> (double) group.size();
-        case TOPK -> {
-          final int k = agg.param() != null ? (int) ((NumberLiteral) agg.param()).value() : 1;
-          group.sort(Comparator.comparingDouble(VectorSample::value).reversed());
+        case TOPK, BOTTOMK -> {
+          // Prometheus ranks the absent marker below every real sample for BOTH (issue #8927): it only fills a slot
+          // when there are not enough real samples. Double.compare would order NaN above +Infinity.
+          final int k = rankLimit;
+          final boolean descending = agg.op() == PromQLExpr.AggOp.TOPK;
+          group.sort((a, b) -> {
+            final boolean aAbsent = TimeSeriesNaN.isAbsent(a.value());
+            final boolean bAbsent = TimeSeriesNaN.isAbsent(b.value());
+            if (aAbsent || bAbsent)
+              return aAbsent == bAbsent ? 0 : aAbsent ? 1 : -1;
+            return descending ? Double.compare(b.value(), a.value()) : Double.compare(a.value(), b.value());
+          });
           for (int i = 0; i < Math.min(k, group.size()); i++)
             result.add(group.get(i));
-          yield Double.NaN; // topk adds samples directly
-        }
-        case BOTTOMK -> {
-          final int k = agg.param() != null ? (int) ((NumberLiteral) agg.param()).value() : 1;
-          group.sort(Comparator.comparingDouble(VectorSample::value));
-          for (int i = 0; i < Math.min(k, group.size()); i++)
-            result.add(group.get(i));
-          yield Double.NaN; // bottomk adds samples directly
+          yield Double.NaN; // topk/bottomk add samples directly
         }
       };
 
-      if (agg.op() != PromQLExpr.AggOp.TOPK && agg.op() != PromQLExpr.AggOp.BOTTOMK)
+      if (!ranking)
         result.add(new VectorSample(groupLabels, value, ts));
     }
 
     return new InstantVector(result);
+  }
+
+  /**
+   * Evaluates the {@code k} parameter of topk/bottomk as any scalar expression. Like Prometheus, a NaN is refused and
+   * a value below 1 selects nothing; a value above the vector size selects everything.
+   */
+  private int rankingLimit(final AggregationExpr agg, final long evalTimeMs, final long queryStartMs, final long queryEndMs,
+      final long stepMs, final int depth) {
+    if (agg.param() == null)
+      return 1;
+    final PromQLResult param = evaluate(agg.param(), evalTimeMs, queryStartMs, queryEndMs, stepMs, depth);
+    if (!(param instanceof ScalarResult sr))
+      throw new IllegalArgumentException("Parameter of " + agg.op().name().toLowerCase(Locale.ROOT) + " must be a scalar");
+    final double k = sr.value();
+    if (Double.isNaN(k))
+      throw new IllegalArgumentException("Parameter value of " + agg.op().name().toLowerCase(Locale.ROOT) + " is NaN");
+    return k < 1 ? 0 : k >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) k;
   }
 
   private PromQLResult evaluateFunction(final FunctionCallExpr fn, final long evalTimeMs, final long queryStartMs,
@@ -450,14 +676,21 @@ public class PromQLEvaluator {
 
     // Range-vector functions
     if (isRangeFunction(name)) {
-      if (fn.args().isEmpty())
-        throw new IllegalArgumentException("Function '" + fn.name() + "' requires a range vector argument");
+      // every function isRangeFunction() lists takes exactly one argument; quantile_over_time or predict_linear would not
+      checkArgumentCount(name, fn.args().size(), 1, 1);
+      final long heldBefore = stepElements;
+      final long heldBytesBefore = stepHeap == null ? 0L : stepHeap.getChargedBytes();
       final PromQLResult argResult = evaluate(fn.args().getFirst(), evalTimeMs, queryStartMs, queryEndMs, stepMs, depth);
       if (!(argResult instanceof RangeVector rv))
-        throw new IllegalArgumentException("Function '" + fn.name() + "' requires a range vector argument");
+        throw new IllegalArgumentException("expected type range vector in call to function \"" + name + "\", got "
+            + valueTypeName(fn.args().getFirst(), argResult));
 
       final List<VectorSample> samples = new ArrayList<>();
       for (final RangeSeries series : rv.series()) {
+        // A series rate()/irate()/increase() cannot compute a rate for is left out, as Prometheus leaves it out: a 0 in its place
+        // is a measurement nobody made, and it moves every avg/min/max/count over the result (issue #11980)
+        if (!PromQLFunctions.answers(name, series))
+          continue;
         final double value = switch (name) {
           case "rate" -> PromQLFunctions.rate(series);
           case "irate" -> PromQLFunctions.irate(series);
@@ -469,8 +702,10 @@ public class PromQLEvaluator {
           case "count_over_time" -> PromQLFunctions.countOverTime(series);
           default -> throw new IllegalArgumentException("Unknown range function: " + fn.name());
         };
-        samples.add(new VectorSample(series.labels(), value, evalTimeMs));
+        samples.add(new VectorSample(functionKeepsMetricName(name) ? series.labels() : withoutMetricName(series.labels()), value,
+            evalTimeMs));
       }
+      replaceWindowByAnswer(heldBefore, heldBytesBefore, samples);
       return new InstantVector(samples);
     }
 
@@ -484,30 +719,73 @@ public class PromQLEvaluator {
   private PromQLResult evaluateScalarFunction(final FunctionCallExpr fn, final long evalTimeMs, final long queryStartMs,
       final long queryEndMs, final long stepMs, final int depth) {
     final String name = fn.name().toLowerCase(Locale.ROOT);
+    checkArgumentCount(name, fn.args().size(), 1, "round".equals(name) ? 2 : 1);
     final PromQLResult argResult = evaluate(fn.args().getFirst(), evalTimeMs, queryStartMs, queryEndMs, stepMs, depth);
-    final double param = extractSecondParam(fn, evalTimeMs, queryStartMs, queryEndMs, stepMs, depth);
+    // Like Prometheus, only an instant vector is accepted: a range vector used to come back unchanged and a string became
+    // a NaN scalar (issue #9883), and a scalar answered a scalar (`abs(-1)` was 1, issue #9924). Checked on the evaluated
+    // argument, because whether it is a scalar is not always syntactic (`abs(1 + 1)`, `abs((1 > bool 0))`).
+    if (!(argResult instanceof InstantVector iv))
+      throw new IllegalArgumentException("expected type instant vector in call to function \"" + name + "\", got "
+          + valueTypeName(fn.args().getFirst(), argResult));
+    final double param = extractSecondParam(fn, name, evalTimeMs, queryStartMs, queryEndMs, stepMs, depth);
 
-    if (argResult instanceof ScalarResult sr)
-      return new ScalarResult(applyScalarFn(name, sr.value(), param), evalTimeMs);
-
-    if (argResult instanceof InstantVector iv) {
-      final List<VectorSample> samples = new ArrayList<>();
-      for (final VectorSample sample : iv.samples())
-        samples.add(new VectorSample(sample.labels(), applyScalarFn(name, sample.value(), param), sample.timestampMs()));
-      return new InstantVector(samples);
-    }
-
-    return argResult;
+    final List<VectorSample> samples = new ArrayList<>();
+    final boolean keepName = functionKeepsMetricName(name);
+    for (final VectorSample sample : iv.samples())
+      samples.add(new VectorSample(keepName ? sample.labels() : withoutMetricName(sample.labels()),
+          applyScalarFn(name, sample.value(), param), sample.timestampMs()));
+    return new InstantVector(samples);
   }
 
-  private double extractSecondParam(final FunctionCallExpr fn, final long evalTimeMs, final long queryStartMs,
+  private double extractSecondParam(final FunctionCallExpr fn, final String name, final long evalTimeMs, final long queryStartMs,
       final long queryEndMs, final long stepMs, final int depth) {
     if (fn.args().size() <= 1)
       return 1.0;
-    final PromQLResult paramResult = evaluate(fn.args().get(1), evalTimeMs, queryStartMs, queryEndMs, stepMs, depth);
-    if (paramResult instanceof ScalarResult sr)
-      return sr.value();
-    return 1.0;
+    final PromQLExpr paramExpr = fn.args().get(1);
+    final PromQLResult paramResult = evaluate(paramExpr, evalTimeMs, queryStartMs, queryEndMs, stepMs, depth);
+    // a non-scalar precision used to be silently replaced with 1 (issue #9883)
+    if (!(paramResult instanceof ScalarResult sr) || paramExpr instanceof StringLiteral)
+      throw new IllegalArgumentException(
+          "expected type scalar in call to function \"" + name + "\", got " + valueTypeName(paramExpr, paramResult));
+    return sr.value();
+  }
+
+  /**
+   * Refuses a call with too few or too many arguments, in Prometheus' wording. An extra argument used to be ignored and a
+   * missing one raised a {@code NoSuchElementException} (issue #9883).
+   */
+  private static void checkArgumentCount(final String name, final int count, final int min, final int max) {
+    if (min == max) {
+      if (count != min)
+        throw new IllegalArgumentException(
+            "expected " + min + " argument(s) in call to \"" + name + "\", got " + count);
+    } else if (count < min)
+      throw new IllegalArgumentException("expected at least " + min + " argument(s) in call to \"" + name + "\", got " + count);
+    else if (count > max)
+      throw new IllegalArgumentException("expected at most " + max + " argument(s) in call to \"" + name + "\", got " + count);
+  }
+
+  /**
+   * Prometheus' name for the type of an evaluated expression, as its type-check errors print it. A string literal
+   * evaluates to a NaN scalar here, so its type is read from the expression.
+   */
+  private static String valueTypeName(final PromQLExpr expr, final PromQLResult result) {
+    if (expr instanceof StringLiteral)
+      return "string";
+    return switch (result) {
+      case ScalarResult ignored -> "scalar";
+      case InstantVector ignored -> "instant vector";
+      case RangeVector ignored -> "range vector";
+      // only evaluateRange() builds one, from the results of evaluate(), so no argument evaluates to it
+      case MatrixResult ignored -> "matrix";
+    };
+  }
+
+  /**
+   * Prometheus' refusal of a range query whose expression is neither a scalar nor an instant vector (issue #9922).
+   */
+  private static String invalidRangeQueryType(final String typeName) {
+    return "invalid expression type \"" + typeName + "\" for range query, must be Scalar or instant Vector";
   }
 
   private double applyScalarFn(final String name, final double value, final double param) {
@@ -525,21 +803,39 @@ public class PromQLEvaluator {
     final PromQLResult leftResult = evaluate(bin.left(), evalTimeMs, queryStartMs, queryEndMs, stepMs, depth);
     final PromQLResult rightResult = evaluate(bin.right(), evalTimeMs, queryStartMs, queryEndMs, stepMs, depth);
 
+    // Prometheus refuses any other operand type: a range vector (`m[5m] + 1`, `m[5m] and m`) fell through every branch
+    // below to a scalar NaN, and a string literal evaluates to a NaN scalar (issue #9788). Checked before the set-operator
+    // rule, in the same order as Prometheus' type checker.
+    if (!isScalarOrInstantVector(bin.left(), leftResult) || !isScalarOrInstantVector(bin.right(), rightResult))
+      throw new IllegalArgumentException(BINARY_OPERAND_TYPE);
+
+    // Prometheus refuses a set operator with a scalar operand: `and`, `or` and `unless` match series by labels, and a
+    // scalar has none. Without this check the scalar branches below ran them through applyBinaryOp(), which maps them to
+    // NaN (issue #9743). Checked on the evaluated operands for the same reason as the comparison check below.
+    if (bin.op().isSetOperator() && (leftResult instanceof ScalarResult || rightResult instanceof ScalarResult))
+      throw new IllegalArgumentException("set operator \"" + bin.op().symbol() + "\" not allowed in binary scalar expression");
+
     // scalar-scalar
-    if (leftResult instanceof ScalarResult ls && rightResult instanceof ScalarResult rs)
+    if (leftResult instanceof ScalarResult ls && rightResult instanceof ScalarResult rs) {
+      // Prometheus refuses a scalar-scalar comparison without `bool`: there is no sample to keep or drop, so only the
+      // 0/1 answer is meaningful and it must be asked for (issue #9723). Checked on the evaluated operands, not in the
+      // parser, because whether an operand is a scalar is not always syntactic (`(1 + 1)`, `(1 > bool 0)`).
+      if (bin.op().isComparison() && !bin.returnBool())
+        throw new IllegalArgumentException(SCALAR_COMPARISON_WITHOUT_BOOL);
       return new ScalarResult(applyBinaryOp(bin.op(), ls.value(), rs.value()), evalTimeMs);
+    }
 
     // vector-scalar
     if (leftResult instanceof InstantVector iv && rightResult instanceof ScalarResult rs)
-      return applyVectorScalar(iv, rs.value(), bin.op(), false);
+      return applyVectorScalar(iv, rs.value(), bin.op(), false, bin.returnBool());
 
     // scalar-vector
     if (leftResult instanceof ScalarResult ls && rightResult instanceof InstantVector iv)
-      return applyVectorScalar(iv, ls.value(), bin.op(), true);
+      return applyVectorScalar(iv, ls.value(), bin.op(), true, bin.returnBool());
 
     // vector-vector
     if (leftResult instanceof InstantVector lv && rightResult instanceof InstantVector rv)
-      return applyVectorVector(lv, rv, bin.op());
+      return applyVectorVector(lv, rv, bin.op(), bin.returnBool());
 
     return new ScalarResult(Double.NaN, evalTimeMs);
   }
@@ -547,13 +843,16 @@ public class PromQLEvaluator {
   private PromQLResult evaluateUnary(final UnaryExpr un, final long evalTimeMs, final long queryStartMs, final long queryEndMs,
       final long stepMs, final int depth) {
     final PromQLResult result = evaluate(un.expr(), evalTimeMs, queryStartMs, queryEndMs, stepMs, depth);
+    // a range vector used to come back unchanged, silently dropping the sign, and a string became a NaN scalar (#9788)
+    if (!isScalarOrInstantVector(un.expr(), result))
+      throw new IllegalArgumentException(UNARY_OPERAND_TYPE);
     if (un.op() == '-') {
       if (result instanceof ScalarResult sr)
         return new ScalarResult(-sr.value(), sr.timestampMs());
       if (result instanceof InstantVector iv) {
         final List<VectorSample> samples = new ArrayList<>();
         for (final VectorSample s : iv.samples())
-          samples.add(new VectorSample(s.labels(), -s.value(), s.timestampMs()));
+          samples.add(new VectorSample(withoutMetricName(s.labels()), -s.value(), s.timestampMs()));
         return new InstantVector(samples);
       }
     }
@@ -561,6 +860,14 @@ public class PromQLEvaluator {
   }
 
   // --- Helper methods ---
+
+  /**
+   * The only operand types an operator accepts. A string literal is tested on the expression because it evaluates to a
+   * {@link ScalarResult} (NaN); the parser returns the inner expression of a parenthesized one, so {@code ("a")} is seen too.
+   */
+  private static boolean isScalarOrInstantVector(final PromQLExpr expr, final PromQLResult result) {
+    return !(expr instanceof StringLiteral) && (result instanceof ScalarResult || result instanceof InstantVector);
+  }
 
   private Pattern compilePattern(final String regex) {
     if (regex.length() > MAX_REGEX_LENGTH)
@@ -584,15 +891,120 @@ public class PromQLEvaluator {
     }
   }
 
+  /**
+   * Whether the label matchers of a selector rule out every series of a type before any row is read, because a
+   * matcher names a label the type does not declare (issue #6938). Public for the series endpoint, which has to
+   * agree with {@code /query} about what a selector selects (issue #9386).
+   */
+  public boolean selectsNoSeries(final List<LabelMatcher> matchers, final List<ColumnDefinition> columns) {
+    return excludesEverySeries(matchers, columns, regexDeadline());
+  }
+
+  /**
+   * The part of a selector's label matchers a scan can apply itself: its non-empty equalities on declared columns, as a tag
+   * filter, or {@code null} when it has none. Every other matcher is decided per row by {@link #matchesRow}, which skips what
+   * this filter already applied, and {@link #selectsNoSeries} settles a matcher on an undeclared label for the whole type:
+   * the three are one unit, public for the remote-read endpoint so it selects exactly what {@code /query} does (issue #9803).
+   */
+  public TagFilter tagFilter(final List<LabelMatcher> matchers, final List<ColumnDefinition> columns) {
+    return buildTagFilter(matchers, columns);
+  }
+
+  /**
+   * Binds a selector's label matchers to the rows of a scan {@link #tagFilter} narrowed, whose layout is the engine's
+   * {@code [timestamp, non-ts-col-0, non-ts-col-1, ...]}: the matchers that filter did not apply ({@code !=}, {@code =~},
+   * {@code !~}, {@code label=""}), each with its tag's position in the row and the values its text reads as in the tag's declared
+   * type. Resolved once per scan, so the per-row work is a membership test and, for a pattern, a match (issue #9833).
+   * <p>
+   * The three - {@link #tagFilter}, this and {@link #selectsNoSeries} - are one unit, public for the remote-read endpoint so it
+   * selects exactly what {@code /query} does (issue #9803).
+   */
+  public RowMatchers rowMatchers(final List<LabelMatcher> matchers, final List<ColumnDefinition> columns) {
+    final List<ColumnDefinition> rowColumns = new ArrayList<>(columns.size());
+    for (final ColumnDefinition col : columns)
+      if (col.getRole() != ColumnDefinition.ColumnRole.TIMESTAMP)
+        rowColumns.add(col);
+    return bindMatchers(matchers, rowColumns, true);
+  }
+
+  /**
+   * Binds every label matcher of a selector to the rows of a scan that projects some columns and pushes no tag filter down,
+   * as the series endpoint's tag projection does: {@code row[0]} is the timestamp and {@code row[i + 1]} the value of
+   * {@code rowColumns.get(i)}. A matcher on a label the type does not declare is left to {@link #selectsNoSeries} (issue #9386).
+   */
+  public RowMatchers projectedRowMatchers(final List<LabelMatcher> matchers, final List<ColumnDefinition> rowColumns) {
+    return bindMatchers(matchers, rowColumns, false);
+  }
+
+  /**
+   * Whether a row passes the matchers bound by {@link #rowMatchers} or {@link #projectedRowMatchers}, under this evaluator's
+   * shared regex deadline. A malformed or ReDoS-shaped pattern raises an {@link IllegalArgumentException} rather than reading
+   * as "no match" (issue #9803).
+   */
+  public boolean matchesRow(final Object[] row, final RowMatchers rowMatchers) {
+    final long regexDeadline = rowMatchers.matchers.length == 0 ? 0L : regexDeadline();
+    for (int i = 0; i < rowMatchers.matchers.length; i++) {
+      final int rowIdx = rowMatchers.rowIndexes[i];
+      if (!matchesTag(rowMatchers.matchers[i], rowMatchers.valueForms[i], rowMatchers.patterns[i],
+          rowIdx < row.length ? row[rowIdx] : null, regexDeadline))
+        return false;
+    }
+    return true;
+  }
+
+  /**
+   * A selector's label matchers bound to one scan's row layout by {@link #rowMatchers} or {@link #projectedRowMatchers}.
+   * Immutable; valid for the columns it was bound to.
+   */
+  public static final class RowMatchers {
+    private final LabelMatcher[] matchers;
+    private final int[]          rowIndexes;
+    private final Set<Object>[]  valueForms;
+    private final Pattern[]      patterns;
+
+    private RowMatchers(final LabelMatcher[] matchers, final int[] rowIndexes, final Set<Object>[] valueForms,
+        final Pattern[] patterns) {
+      this.matchers = matchers;
+      this.rowIndexes = rowIndexes;
+      this.valueForms = valueForms;
+      this.patterns = patterns;
+    }
+  }
+
+  /**
+   * Whether every {@code __name__} matcher of a selector holds on {@code metricName}: how a selector without a metric name,
+   * {@code {__name__=~"cp.*"}}, picks the metrics it reads (issue #9803). True when there is no such matcher.
+   */
+  public boolean matchesMetricName(final List<LabelMatcher> matchers, final String metricName) {
+    for (final LabelMatcher m : matchers) {
+      if (!METRIC_NAME_LABEL.equals(m.name()))
+        continue;
+      final boolean matches = switch (m.op()) {
+        case EQ -> metricName.equals(m.value());
+        case NEQ -> !metricName.equals(m.value());
+        case RE -> TimeBoundRegex.matchesUntil(compilePattern(m.value()), metricName, regexDeadline());
+        case NRE -> !TimeBoundRegex.matchesUntil(compilePattern(m.value()), metricName, regexDeadline());
+      };
+      if (!matches)
+        return false;
+    }
+    return true;
+  }
+
   private TagFilter buildTagFilter(final List<LabelMatcher> matchers, final List<ColumnDefinition> columns) {
     TagFilter filter = null;
     for (final LabelMatcher m : matchers) {
-      if (m.op() != MatchOp.EQ || "__name__".equals(m.name()))
+      // {label=""} selects the series that do NOT carry the label, which a tag equality filter cannot express (a missing
+      // tag is null, an old row may hold ""): the row matchers decide it (issue #9363)
+      if (m.op() != MatchOp.EQ || isEmptyEquality(m) || "__name__".equals(m.name()))
         continue;
       final int idx = findNonTsColumnIndex(m.name(), columns);
       if (idx < 0)
         continue;
-      filter = filter == null ? TagFilter.eq(idx, m.value()) : filter.and(idx, m.value());
+      // A matcher value is always text and the stored tag is of the column's declared type: compared as text, a LONG or
+      // BOOLEAN tag matched nothing. Coerced as every other tag push-down coerces it (issues #5475, #9803)
+      final Object value = coerceTagValue(nonTsColumn(idx, columns), m.value());
+      filter = filter == null ? TagFilter.eq(idx, value) : filter.and(idx, value);
     }
     return filter;
   }
@@ -606,13 +1018,13 @@ public class PromQLEvaluator {
    * {@code !=} with a non-empty value, {@code =""} and any regex the empty string satisfies select everything.
    * The evaluator used to get both directions backwards - {@link #buildTagFilter} silently dropped an unknown
    * {@code =} matcher (so a typo like {@code up{jobb="api"}} widened the query to every series instead of
-   * narrowing it to none) and {@link #matchesPostFilters} rejected every row for an unknown {@code !=}/{@code !~}.
+   * narrowing it to none) and the per-row matcher rejected every row for an unknown {@code !=}/{@code !~}.
    * Deciding it here, before the scan, also means the query never runs when the answer is already known.
    * <p>
    * Deliberately outside the {@code try/catch} that turns an {@code iterateQuery()} failure into an empty
    * result: the {@code IllegalArgumentException}/{@code TimeoutException} a bad or ReDoS-shaped {@code =~} can
    * raise from here propagates to the caller, exactly as the same pattern already does from
-   * {@link #matchesPostFilters}, which runs outside that {@code try} too. A rejected query is not an empty one.
+   * {@link #matchesRow}, which runs outside that {@code try} too. A rejected query is not an empty one.
    */
   private boolean excludesEverySeries(final List<LabelMatcher> matchers, final List<ColumnDefinition> columns,
       final long regexDeadline) {
@@ -632,7 +1044,7 @@ public class PromQLEvaluator {
    * <p>
    * Deliberate change of error behaviour for {@code =~}/{@code !~} on an unknown column: the pattern is now
    * compiled - and therefore validated by {@link #compilePattern}, syntax and ReDoS guard alike - where
-   * {@link #matchesPostFilters} used to bail out on {@code rowIdx < 0} before ever reaching the switch, so a
+   * the per-row matcher used to bail out on {@code rowIdx < 0} before ever reaching the switch, so a
    * malformed or ReDoS-shaped regex against a nonexistent label silently produced an empty vector instead of
    * the {@code IllegalArgumentException} the same pattern raises against a label that does exist. Prometheus
    * validates the regex regardless of whether any series carries the label, and a typo'd label name is exactly
@@ -647,37 +1059,128 @@ public class PromQLEvaluator {
     };
   }
 
-  private boolean matchesPostFilters(final Object[] row, final List<LabelMatcher> matchers,
-      final List<ColumnDefinition> columns, final long regexDeadline) {
+  /**
+   * Whether {@code m} is {@code label=""}: it selects the series that do not carry the label, so it cannot go through the
+   * tag equality filter and is decided by {@link #matchesRow} instead (issue #9363). Kept in one place so the two
+   * sides of that split cannot disagree.
+   */
+  private static boolean isEmptyEquality(final LabelMatcher m) {
+    return m.op() == MatchOp.EQ && m.value().isEmpty();
+  }
+
+  @SuppressWarnings("unchecked")
+  private RowMatchers bindMatchers(final List<LabelMatcher> matchers, final List<ColumnDefinition> rowColumns,
+      final boolean equalitiesPushedDown) {
+    final LabelMatcher[] bound = new LabelMatcher[matchers.size()];
+    final int[] rowIndexes = new int[matchers.size()];
+    final Set<Object>[] forms = new Set[matchers.size()];
+    final Pattern[] patterns = new Pattern[matchers.size()];
+    int count = 0;
     for (final LabelMatcher m : matchers) {
-      if (m.op() == MatchOp.EQ || "__name__".equals(m.name()))
+      // a non-empty EQ was already applied by the tag filter; an empty one is decided here
+      if ((equalitiesPushedDown && m.op() == MatchOp.EQ && !isEmptyEquality(m)) || METRIC_NAME_LABEL.equals(m.name()))
         continue;
-      final int rowIdx = findNonTsRowIndex(m.name(), columns);
-      if (rowIdx < 0)
+      int col = -1;
+      for (int i = 0; i < rowColumns.size(); i++)
+        if (rowColumns.get(i).getName().equals(m.name())) {
+          col = i;
+          break;
+        }
+      if (col < 0)
         // The column is absent from the schema, so the label is absent from every series. excludesEverySeries()
         // already settled such a matcher for the whole type before the scan started: reaching a row at all
         // means it selected everything, so it cannot reject this one (issue #6938).
         continue;
-      final Object val = rowIdx < row.length ? row[rowIdx] : null;
-      final String strVal = val != null ? val.toString() : "";
-      switch (m.op()) {
-        case NEQ:
-          if (strVal.equals(m.value()))
-            return false;
-          break;
-        case RE:
-          if (!TimeBoundRegex.matchesUntil(compilePattern(m.value()), strVal, regexDeadline))
-            return false;
-          break;
-        case NRE:
-          if (TimeBoundRegex.matchesUntil(compilePattern(m.value()), strVal, regexDeadline))
-            return false;
-          break;
-        default:
-          break;
-      }
+      bound[count] = m;
+      rowIndexes[count] = col + 1;
+      forms[count] = valueFormsOf(rowColumns.get(col), m);
+      // compiled once per scan, before it starts: a malformed or ReDoS-shaped pattern is refused even when no row reaches it
+      if (m.op() == MatchOp.RE || m.op() == MatchOp.NRE)
+        patterns[count] = compilePattern(m.value());
+      count++;
     }
-    return true;
+    return new RowMatchers(Arrays.copyOf(bound, count), Arrays.copyOf(rowIndexes, count), Arrays.copyOf(forms, count),
+        Arrays.copyOf(patterns, count));
+  }
+
+  /**
+   * The stored values a matcher's text names in its tag's declared type, as the tag push-down reads them: {@code 007} names the
+   * LONG 7, {@code 5} the DOUBLE 5.0, a date the epoch count a DATETIME tag holds (issues #5475, #9724, #9803, #9833). For a
+   * pattern, the values the pattern names when read as a literal: its text as written, and, when every metacharacter in it is
+   * escaped, the text it matches. Empty for {@code label=""}/{@code label!=""}, which test presence instead.
+   */
+  private Set<Object> valueFormsOf(final ColumnDefinition column, final LabelMatcher m) {
+    final String value = m.value();
+    if (value.isEmpty() && (m.op() == MatchOp.EQ || m.op() == MatchOp.NEQ))
+      return Set.of();
+    final Set<Object> forms = new HashSet<>();
+    addEqualityForms(forms, column, value);
+    if (m.op() == MatchOp.RE || m.op() == MatchOp.NRE) {
+      final String literal = literalOfPattern(value);
+      if (literal != null && !literal.equals(value))
+        addEqualityForms(forms, column, literal);
+    }
+    return forms;
+  }
+
+  private void addEqualityForms(final Set<Object> forms, final ColumnDefinition column, final String text) {
+    final Object typed = coerceTagValue(column, text);
+    if (typed != null)
+      forms.addAll(TagFilter.equalityForms(typed));
+  }
+
+  /**
+   * The one text {@code pattern} matches when it is a plain literal - every character either ordinary or a backslash-escaped
+   * punctuation character, as in {@code 5\.00} - or {@code null} when it is a real pattern.
+   */
+  static String literalOfPattern(final String pattern) {
+    final StringBuilder sb = new StringBuilder(pattern.length());
+    for (int i = 0; i < pattern.length(); i++) {
+      final char c = pattern.charAt(i);
+      if (c == '\\') {
+        if (++i >= pattern.length() || Character.isLetterOrDigit(pattern.charAt(i)))
+          return null;
+        sb.append(pattern.charAt(i));
+      } else if (".[]{}()*+?^$|".indexOf(c) >= 0)
+        return null;
+      else
+        sb.append(c);
+    }
+    return sb.toString();
+  }
+
+  /**
+   * The one decision of whether a tag holds a matcher, for every operator (issue #9833). Equality is membership in
+   * {@code valueForms}, the forms the tag push-down compares a row with ({@link TagFilter#equalityForms}), so {@code =} and
+   * {@code !=} are complements whichever of the two decides a row. A pattern selects a tag it names as a literal, which is how
+   * {@code =~"007"} agrees with {@code ="007"} on a LONG tag, and otherwise a tag whose label text - what the series is
+   * reported under - it matches. An absent tag (null, or {@code ""} in a row an older build stored) is the empty string.
+   * <p>
+   * The literal reading is broader than Prometheus, whose label values are text only: there {@code =~"007"} never matches a
+   * label {@code 7}. Here it does, deliberately, because {@code ="007"} selects that tag by its declared type and a literal
+   * pattern has to agree with the equality it spells. A real pattern is still matched against the label text only, so
+   * {@code =~"0.7"} does not select a LONG tag holding 7.
+   */
+  private static boolean matchesTag(final LabelMatcher m, final Set<Object> valueForms, final Pattern pattern, final Object stored,
+      final long regexDeadline) {
+    final boolean absent = isAbsent(stored);
+    return switch (m.op()) {
+      case EQ -> m.value().isEmpty() ? absent : !absent && valueForms.contains(stored);
+      case NEQ -> m.value().isEmpty() ? !absent : absent || !valueForms.contains(stored);
+      case RE -> !absent && valueForms.contains(stored) || TimeBoundRegex.matchesUntil(pattern, labelText(stored), regexDeadline);
+      case NRE -> (absent || !valueForms.contains(stored)) && !TimeBoundRegex.matchesUntil(pattern, labelText(stored),
+          regexDeadline);
+    };
+  }
+
+  /** Whether a row carries no value for a tag: null, or {@code ""} in a row an older build stored (issue #9363). */
+  private static boolean isAbsent(final Object stored) {
+    return stored == null || stored instanceof String text && text.isEmpty();
+  }
+
+  /** The text a tag is reported under, which a pattern is matched against; {@code ""} for an absent tag. */
+  private static String labelText(final Object stored) {
+    return stored != null ? stored.toString() : "";
   }
 
   /**
@@ -688,15 +1191,20 @@ public class PromQLEvaluator {
    */
   private Map<String, String> extractLabels(final Object[] row, final List<ColumnDefinition> columns, final String metricName) {
     final Map<String, String> labels = new LinkedHashMap<>();
-    labels.put("__name__", metricName);
+    labels.put(METRIC_NAME_LABEL, metricName);
     int nonTsIdx = 0;
     for (final ColumnDefinition col : columns) {
       if (col.getRole() == ColumnDefinition.ColumnRole.TIMESTAMP)
         continue;
       final int rowPos = 1 + nonTsIdx;
       nonTsIdx++;
-      if (col.getRole() == ColumnDefinition.ColumnRole.TAG && rowPos < row.length && row[rowPos] != null)
-        labels.put(col.getName(), row[rowPos].toString());
+      // An empty label value is an absent label in the Prometheus data model, so it is not reported (issue #9363). It
+      // also covers rows an older build stored with "".
+      if (col.getRole() == ColumnDefinition.ColumnRole.TAG && rowPos < row.length && row[rowPos] != null) {
+        final String value = row[rowPos].toString();
+        if (!value.isEmpty())
+          labels.put(col.getName(), value);
+      }
     }
     return labels;
   }
@@ -715,9 +1223,25 @@ public class PromQLEvaluator {
       final int rowPos = 1 + nonTsIdx;
       nonTsIdx++;
       if (col.getRole() == ColumnDefinition.ColumnRole.FIELD)
-        return rowPos < row.length && row[rowPos] instanceof Number ? ((Number) row[rowPos]).doubleValue() : Double.NaN;
+        // a FLOAT widens with the staleness marker kept one (issue #12580)
+        return rowPos < row.length && row[rowPos] instanceof Number number ? TimeSeriesNaN.doubleOf(number) : Double.NaN;
     }
     return Double.NaN;
+  }
+
+  /**
+   * Whether {@code value} is Prometheus' staleness marker (issue #11991): the NaN with bit pattern
+   * {@link TimeSeriesNaN#STALE_MARKER_BITS}, which a Prometheus remote write sends when a series disappears. An ordinary NaN is a
+   * value, and Prometheus answers it as one.
+   * <p>
+   * The marker is told from an ordinary NaN by its bits, and every layer hands them back (issue #12580): the mutable layer and a
+   * field sealed with {@code GORILLA_XOR} keep a double's raw bits, a FLOAT column keeps the marker as
+   * {@link TimeSeriesNaN#STALE_MARKER_FLOAT_BITS} ({@link #extractValue} widens it back), a field sealed with the {@code DICTIONARY}
+   * codec as the text {@link TimeSeriesNaN#STALE_MARKER_TEXT}, and downsampling folds a bucket in which a series ended into the
+   * mean of its real samples followed by a marker row at the time of the marker.
+   */
+  static boolean isStaleMarker(final double value) {
+    return TimeSeriesNaN.isStaleMarker(value);
   }
 
   /**
@@ -746,6 +1270,19 @@ public class PromQLEvaluator {
     }
   }
 
+  /**
+   * The value an equality matcher compares a tag with: the matcher's text in the column's declared type, so a LONG or BOOLEAN tag
+   * is compared like with like (issues #5475, #9803). Text the type cannot read stays text, which equals no stored value and so
+   * selects no series: {@code coerceValue} already leaves a number that does not parse as it is, but reads any text that is not
+   * {@code true} as {@code false}, which would select the series whose tag is false.
+   */
+  private Object coerceTagValue(final ColumnDefinition column, final String text) {
+    if (column.getDataType() == Type.BOOLEAN && !"true".equalsIgnoreCase(text) && !"false".equalsIgnoreCase(text))
+      return text;
+    // read through the database, as the INSERT that wrote the tag read it, not in the JVM's default zone (issue #9833)
+    return column.coerceValue(database, text);
+  }
+
   private int findNonTsColumnIndex(final String name, final List<ColumnDefinition> columns) {
     int nonTsIdx = -1;
     for (final ColumnDefinition col : columns) {
@@ -756,6 +1293,18 @@ public class PromQLEvaluator {
         return nonTsIdx;
     }
     return -1;
+  }
+
+  /** The column at {@code nonTsIndex} among the non-timestamp columns, as {@link #findNonTsColumnIndex} counts them. */
+  private static ColumnDefinition nonTsColumn(final int nonTsIndex, final List<ColumnDefinition> columns) {
+    int nonTsIdx = -1;
+    for (final ColumnDefinition col : columns) {
+      if (col.getRole() == ColumnDefinition.ColumnRole.TIMESTAMP)
+        continue;
+      if (++nonTsIdx == nonTsIndex)
+        return col;
+    }
+    throw new IllegalArgumentException("No non-timestamp column at index " + nonTsIndex);
   }
 
   /**
@@ -781,7 +1330,9 @@ public class PromQLEvaluator {
       return Map.of();
     final Map<String, String> result = new LinkedHashMap<>();
     if (without) {
+      // Prometheus' `without` always deletes the metric name too (issue #8926)
       final Set<String> exclude = new HashSet<>(groupLabels);
+      exclude.add(METRIC_NAME_LABEL);
       for (final Map.Entry<String, String> entry : labels.entrySet())
         if (!exclude.contains(entry.getKey()))
           result.put(entry.getKey(), entry.getValue());
@@ -794,40 +1345,103 @@ public class PromQLEvaluator {
   }
 
   private String labelKey(final Map<String, String> labels) {
+    return labelKey(labels, null);
+  }
+
+  /** Same as {@link #labelKey(Map)} but skipping the label named {@code excluded} without copying the map. */
+  private String labelKey(final Map<String, String> labels, final String excluded) {
     if (labels.isEmpty())
       return "{}";
     final List<String> sorted = new ArrayList<>(labels.keySet());
+    if (excluded != null)
+      sorted.remove(excluded);
     Collections.sort(sorted);
     final StringBuilder sb = new StringBuilder("{");
     for (int i = 0; i < sorted.size(); i++) {
       if (i > 0)
         sb.append(',');
-      sb.append(sorted.get(i)).append('=').append(labels.get(sorted.get(i)));
+      // length-prefixed value: a value holding ',' or '=' cannot make two distinct label sets share a key
+      final String value = labels.get(sorted.get(i));
+      sb.append(sorted.get(i)).append('=').append(value.length()).append(':').append(value);
     }
     sb.append('}');
     return sb.toString();
   }
 
+  /**
+   * Signature used to match two instant vectors: the label set with the metric name EXCLUDED, as Prometheus'
+   * {@code signatureFunc} does for every operator without {@code on(...)} (issue #8926).
+   */
+  private String matchKey(final Map<String, String> labels) {
+    return labelKey(labels, METRIC_NAME_LABEL);
+  }
+
+  /**
+   * The result labels of a binary operator: Prometheus drops the metric name for an arithmetic operator and for a
+   * comparison with {@code bool} (its {@code returnBool} adds a {@code DropMetricName} of its own, issue #9644), and
+   * keeps it only for a filtering comparison.
+   */
+  private Map<String, String> resultLabels(final Map<String, String> labels, final BinaryOp op, final boolean returnBool) {
+    return op.isComparison() && !returnBool ? labels : withoutMetricName(labels);
+  }
+
+  /**
+   * The sample a comparison or arithmetic operator produces from {@code source} and the operator's raw {@code value},
+   * or {@code null} when a filtering comparison drops it. A comparison with {@code bool} keeps every sample and answers
+   * {@code 0}/{@code 1} (issue #9644); without it a comparison keeps the source value of the samples it lets through.
+   */
+  private VectorSample binarySample(final VectorSample source, final double value, final BinaryOp op, final boolean returnBool) {
+    if (!op.isComparison() || returnBool)
+      return new VectorSample(resultLabels(source.labels(), op, returnBool), value, source.timestampMs());
+    return value != 0 ? source : null; // a filter passes the sample through unchanged, and VectorSample is immutable
+  }
+
+  /**
+   * The labels of a series derived from another one, with the metric name deleted: Prometheus' {@code DropMetricName()},
+   * applied by every operator and function that transforms the value (issue #9330). Returns {@code labels} itself when
+   * it carries no name, so the common case allocates nothing.
+   */
+  private static Map<String, String> withoutMetricName(final Map<String, String> labels) {
+    if (!labels.containsKey(METRIC_NAME_LABEL))
+      return labels;
+    final Map<String, String> withoutName = new LinkedHashMap<>(labels);
+    withoutName.remove(METRIC_NAME_LABEL);
+    return withoutName;
+  }
+
+  /**
+   * The functions that keep the metric name, as in Prometheus: they reorder or relabel a series instead of deriving a
+   * new value from it. Every other function drops it. Mirrors {@code DropMetricName()} in Prometheus' promql/functions.go.
+   */
+  private static boolean functionKeepsMetricName(final String name) {
+    return switch (name) {
+      case "sort", "sort_desc", "label_replace", "label_join", "last_over_time" -> true;
+      default -> false;
+    };
+  }
+
   private InstantVector applyVectorScalar(final InstantVector iv, final double scalar, final BinaryOp op,
-      final boolean scalarOnLeft) {
+      final boolean scalarOnLeft, final boolean returnBool) {
     final List<VectorSample> result = new ArrayList<>();
     for (final VectorSample s : iv.samples()) {
       final double value = scalarOnLeft ? applyBinaryOp(op, scalar, s.value()) : applyBinaryOp(op, s.value(), scalar);
-      if (!isComparisonOp(op) || value != 0)
-        result.add(new VectorSample(s.labels(), isComparisonOp(op) ? s.value() : value, s.timestampMs()));
+      final VectorSample out = binarySample(s, value, op, returnBool);
+      if (out != null)
+        result.add(out);
     }
     return new InstantVector(result);
   }
 
-  private InstantVector applyVectorVector(final InstantVector left, final InstantVector right, final BinaryOp op) {
+  private InstantVector applyVectorVector(final InstantVector left, final InstantVector right, final BinaryOp op,
+      final boolean returnBool) {
     // Simple vector-vector matching by label identity
     final Map<String, VectorSample> rightMap = new HashMap<>();
     for (final VectorSample s : right.samples())
-      rightMap.put(labelKey(s.labels()), s);
+      rightMap.put(matchKey(s.labels()), s);
 
     final List<VectorSample> result = new ArrayList<>();
     for (final VectorSample ls : left.samples()) {
-      final VectorSample rs = rightMap.get(labelKey(ls.labels()));
+      final VectorSample rs = rightMap.get(matchKey(ls.labels()));
       if (rs != null) {
         if (op == BinaryOp.AND || op == BinaryOp.OR) {
           // For a matched label set both AND and OR are the left-hand sample by definition. OR used to fall
@@ -838,9 +1452,9 @@ public class PromQLEvaluator {
         } else if (op == BinaryOp.UNLESS) {
           // skip — matched, so excluded
         } else {
-          final double value = applyBinaryOp(op, ls.value(), rs.value());
-          if (!isComparisonOp(op) || value != 0)
-            result.add(new VectorSample(ls.labels(), isComparisonOp(op) ? ls.value() : value, ls.timestampMs()));
+          final VectorSample out = binarySample(ls, applyBinaryOp(op, ls.value(), rs.value()), op, returnBool);
+          if (out != null)
+            result.add(out);
         }
       } else if (op == BinaryOp.OR || op == BinaryOp.UNLESS) {
         result.add(ls);
@@ -850,9 +1464,9 @@ public class PromQLEvaluator {
     if (op == BinaryOp.OR) {
       final Set<String> leftKeys = new HashSet<>();
       for (final VectorSample s : left.samples())
-        leftKeys.add(labelKey(s.labels()));
+        leftKeys.add(matchKey(s.labels()));
       for (final VectorSample rs : right.samples())
-        if (!leftKeys.contains(labelKey(rs.labels())))
+        if (!leftKeys.contains(matchKey(rs.labels())))
           result.add(rs);
     }
     return new InstantVector(result);
@@ -863,8 +1477,8 @@ public class PromQLEvaluator {
       case ADD -> left + right;
       case SUB -> left - right;
       case MUL -> left * right;
-      case DIV -> right == 0 ? Double.NaN : left / right;
-      case MOD -> right == 0 ? Double.NaN : left % right;
+      case DIV -> left / right; // IEEE-754 like Prometheus: 1/0 = +Inf, only 0/0 is NaN (issue #8929)
+      case MOD -> left % right; // Java and Go both answer NaN for a zero divisor
       case POW -> Math.pow(left, right);
       case EQ -> left == right ? 1.0 : 0.0;
       case NEQ -> left != right ? 1.0 : 0.0;
@@ -876,11 +1490,8 @@ public class PromQLEvaluator {
     };
   }
 
-  private boolean isComparisonOp(final BinaryOp op) {
-    return op == BinaryOp.EQ || op == BinaryOp.NEQ || op == BinaryOp.LT || op == BinaryOp.GT || op == BinaryOp.LTE
-        || op == BinaryOp.GTE;
-  }
-
+  // evaluateFunction() checks every function listed here for exactly one argument: a function taking more (quantile_over_time,
+  // predict_linear) needs its own count there
   private boolean isRangeFunction(final String name) {
     return switch (name) {
       case "rate", "irate", "increase", "sum_over_time", "avg_over_time", "min_over_time", "max_over_time", "count_over_time" ->
@@ -889,8 +1500,14 @@ public class PromQLEvaluator {
     };
   }
 
+  private static final String METRIC_NAME_LABEL = "__name__";
   private static final int    MAX_TYPE_NAME_LENGTH   = 256;
   private static final Pattern VALID_TYPE_NAME_PATTERN = Pattern.compile("[a-zA-Z_][a-zA-Z0-9_]*");
+
+  /** Prometheus' own wording, so a client matching on it sees the same error from either server. */
+  private static final String SCALAR_COMPARISON_WITHOUT_BOOL = "comparisons between scalars must use BOOL modifier";
+  private static final String BINARY_OPERAND_TYPE            = "binary expression must contain only scalar and instant vector types";
+  private static final String UNARY_OPERAND_TYPE             = "unary expression only allowed on expressions of type scalar or instant vector";
 
   public static String sanitizeTypeName(final String name) {
     final String sanitized = name.replace('.', '_').replace('-', '_').replace(':', '_');

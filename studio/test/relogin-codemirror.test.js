@@ -27,8 +27,8 @@
 //
 //     node --test studio/test/relogin-codemirror.test.js
 //
-// renderCodeEditor() and getEditorMode() live in query.html (there is no bundler for the
-// application JS), so we extract them from the HTML and exercise them against a mock
+// renderCodeEditor() and getEditorMode() live in js/studio-query.js (there is no bundler for the
+// application JS), so we extract them from the script and exercise them against a mock
 // CodeMirror that models the fromTextArea/toTextArea DOM lifecycle.
 
 const { test } = require("node:test");
@@ -36,12 +36,12 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const HTML_PATH = path.join(__dirname, "..", "src", "main", "resources", "static", "query.html");
+const HTML_PATH = path.join(__dirname, "..", "src", "main", "resources", "static", "js", "studio-query.js");
 const html = fs.readFileSync(HTML_PATH, "utf8");
 
 function extractFn(src, name) {
   const start = src.indexOf("function " + name + "(");
-  if (start < 0) throw new Error("function not found in query.html: " + name);
+  if (start < 0) throw new Error("function not found in js/studio-query.js: " + name);
   let i = src.indexOf("{", start);
   let depth = 1;
   i++;
@@ -68,6 +68,8 @@ test("re-login never stacks more than one CodeMirror editor wrapper", () => {
         _wrapper: wrapper,
         addKeyMap: function () {},
         on: function () {},
+        state: {},
+        getInputField: function () { return { setAttribute: function () {} }; },
         refresh: function () {},
         toTextArea: function () {
           const idx = wrappers.indexOf(this._wrapper);
@@ -81,11 +83,15 @@ test("re-login never stacks more than one CodeMirror editor wrapper", () => {
   // Other globals referenced by renderCodeEditor()/getEditorMode() at call time.
   const document = { getElementById: function () { return {}; } };
   const $ = function () { return { val: function () { return "sql"; } }; };
+  const vecModeForLanguage = function () { return null; }; // studio-vector.js, not under test here
+  const chartIsPromQL = function () { return false; }; // studio-chart.js, not under test here
   const setTimeout = function () {}; // avoid firing the deferred editor.refresh()
   var editor = null;
 
   eval(extractFn(html, "getEditorMode"));
   eval(extractFn(html, "renderCodeEditor"));
+  eval(extractFn(html, "installEditorFocusRelease"));
+  eval(extractFn(html, "editorFocusReleaseKeydown"));
 
   // First page load with a stored session.
   renderCodeEditor();

@@ -18,6 +18,7 @@
  */
 package com.arcadedb.function.date;
 
+import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 /**
@@ -51,8 +52,13 @@ public class DateAdd extends AbstractDateFunction {
     if (args[0] == null)
       return null;
 
+    // null in, null out, as for the timestamp: a null amount was a NullPointerException (issue #12744)
+    if (args[1] == null)
+      return null;
+
     final long timestamp = toMillis(args[0]);
-    final long value = args[1] instanceof Number ? ((Number) args[1]).longValue() : Long.parseLong(args[1].toString());
+    // Issue #10850: a whole number - longValue() read 1.5 hours as 1
+    final long value = CypherFunctionHelper.requireWholeNumberOrTextArgument(args[1], getName(), "value");
     final String unit = args[2] != null ? args[2].toString() : UNIT_MS;
 
     try {

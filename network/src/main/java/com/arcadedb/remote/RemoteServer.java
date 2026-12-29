@@ -20,8 +20,6 @@ package com.arcadedb.remote;
 
 import java.net.URI;
 import java.net.URLEncoder;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -42,9 +40,10 @@ import com.arcadedb.serializer.json.JSONObject;
 public class RemoteServer extends RemoteHttpComponent {
   /**
    * Whether {@link #createApiToken} may ask a server reached over cleartext HTTP, on a host that is not
-   * loopback, to write a plaintext token back. Off by default: the token authenticates its holder and the
-   * server cannot reissue it, so the one request in this client that carries secret material back is the
-   * one request that checks how it would travel (issue #7372).
+   * loopback, to write a plaintext token back, and {@link #exportSecurity} and {@link #importSecurity} may carry the password
+   * hashes over such a connection. Off by default: the token authenticates its holder and the
+   * server cannot reissue it, so the requests in this client that carry such material are the ones that check
+   * how it would travel (issues #7372, #15716).
    * <p>
    * Volatile for the same reason {@code maxResultRows} is: this class is documented as not thread safe,
    * but a connection-wide knob an application may flip at any time has to be visible to the thread that
@@ -72,7 +71,7 @@ public class RemoteServer extends RemoteHttpComponent {
   }
 
   public boolean exists(final String databaseName) {
-    return (boolean) httpCommand("GET", databaseName, "exists", "SQL", null, null, false, true,
+    return (boolean) httpCommand("GET", pathSegment(databaseName), "exists", "SQL", null, null, false, true,
         (connection, response) -> response.getBoolean("result"));
   }
 
@@ -232,7 +231,7 @@ public class RemoteServer extends RemoteHttpComponent {
    * what {@code RemoteGrpcServer} refuses for the same reason (issue #7309). Use {@code https://},
    * connect to the server over loopback, or opt out explicitly with
    * {@link #setAllowInsecureApiTokenTransport(boolean)}. The server applies a refusal of its own while
-   * {@code arcadedb.server.apiTokenRequireSecureTransport} is on - the default since 26.10.1 - so this
+   * {@code arcadedb.server.apiTokenRequireSecureTransport} is on - the default since 27.1.1 - so this
    * guard is what protects a caller talking to an older server, or to one that set it to false.
    *
    * @param database    the database the token is scoped to, or {@code "*"}/null for every database
@@ -252,10 +251,9 @@ public class RemoteServer extends RemoteHttpComponent {
     body.put("expiresAt", expiresAt);
     body.put("permissions", permissions != null ? permissions : new JSONObject());
 
-    final String url = getUrl("server/api-tokens");
-    checkTransportCarriesSecrets(url);
-
-    return securityRequestTo(url, "POST", body, "create api token").getJSONObject("result");
+    // Checked against each URL the request is about to be sent to: failover changes the host that writes the token back.
+    return controlPlaneRequest("POST", "server/api-tokens", body, "create api token", this::checkTransportCarriesSecrets)
+        .getJSONObject("result");
   }
 
   /**
@@ -271,11 +269,100 @@ public class RemoteServer extends RemoteHttpComponent {
   }
 
   /**
-   * Whether {@link #createApiToken} may ask for a token over a cleartext connection to a host that is
-   * not loopback. Off by default, and the only way past the client-side guard; it is the counterpart of
+   * The users, groups and API tokens of the server as one document, through {@code GET /server/security/export} (root only, issue
+   * #15716). A database backup does not contain them. The document carries the password hashes, so it is a secret, and this call
+   * has the same guard against a cleartext connection as {@link #createApiToken}.
+   */
+  public JSONObject exportSecurity() {
+    return controlPlaneRequest("GET", "server/security/export", null, "export security", this::checkTransportCarriesSecurityDocument);
+  }
+
+  /**
+   * Installs a document {@link #exportSecurity()} returned, through {@code POST /server/security/import} (root only, issue
+   * #15716), with the guard of {@link #createApiToken} against a cleartext connection. A document that cannot be imported is
+   * refused with every reason, and changes nothing.
+   * <p>
+   * An import the server could not complete is answered 503, so it is sent again like any request during an election. When it
+   * still does not complete, the exception carries the server's message, which names what is in force. Running the same import
+   * again is safe.
+   *
+   * @param mode        {@code merge}: an imported entry wins over the one with the same name, the others stay. {@code replace}: only
+   *                    the imported entries stay, plus {@code root}
+   * @param includeRoot whether {@code root} is imported too, instead of being left as it is
+   *
+   * @return how many {@code users}, {@code groups} and {@code apiTokens} were imported
+   */
+  public JSONObject importSecurity(final JSONObject document, final String mode, final boolean includeRoot) {
+    if (document == null)
+      throw new IllegalArgumentException("Security document is required");
+    if (mode == null || mode.isBlank())
+      throw new IllegalArgumentException("Import mode is required");
+
+    return controlPlaneRequest("POST", "server/security/import?mode=" + encodeQueryValue(mode) + "&includeRoot=" + includeRoot,
+        document, "import security", this::checkTransportCarriesSecurityDocument, includeRoot).getJSONObject("result");
+  }
+
+  /**
+   * Lifts the quarantine standing on {@code databaseName} of a server that is the sole voter of its cluster, accepting its
+   * copy as it is WITHOUT a resync, through {@code POST /api/v1/cluster/accept-diverged/{database}} (root only, issue
+   * #9449). The entry the quarantine skipped is not replayed. The server refuses with 404 when nothing stands on the
+   * database and with 409 when it is not the sole voter, where a resync from a peer is the way out.
+   *
+   * @return {@code {result, database, localServer, appliedIndex}}, plus {@code divergenceCause} and {@code readFloor}
+   * when they stood
+   */
+  public JSONObject acceptDivergedDatabase(final String databaseName) {
+    if (databaseName == null || databaseName.isBlank())
+      throw new IllegalArgumentException("Database name is required");
+
+    return controlPlaneRequest("POST", "cluster/accept-diverged/" + pathSegment(databaseName), new JSONObject(),
+        "accept diverged database", null);
+  }
+
+  /**
+   * Lifts the node-wide stale-snapshot read floor of a server that is the sole voter of its cluster, accepting its
+   * databases as they are WITHOUT a resync, through {@code POST /api/v1/cluster/accept-stale-snapshot} (root only, issue
+   * #9498). The entries between the floor and the snapshot marker are not replayed. The server refuses with 404 when no
+   * floor stands and with 409 when it is not the sole voter, where a resync from a peer is the way out.
+   *
+   * @return {@code {result, localServer, readFloor, snapshotIndex, appliedIndex}}
+   */
+  public JSONObject acceptStaleSnapshot() {
+    return controlPlaneRequest("POST", "cluster/accept-stale-snapshot", new JSONObject(), "accept stale snapshot", null);
+  }
+
+  /**
+   * Starts "connect this server to the ArcadeDB customer portal" through {@code POST /server/support/connect} (root only): the
+   * server asks the portal for a code, a person who administers a workspace approves it in the portal, and the server then
+   * receives and stores the workspace key itself. This is the console and curl twin of Studio's button.
+   *
+   * @return {@code {userCode, verifyUrl, expiresIn}}; the key and the device code never travel through this connection
+   */
+  public JSONObject startPortalConnect() {
+    return controlPlaneRequest("POST", "server/support/connect", new JSONObject(), "connect to the portal", null);
+  }
+
+  /**
+   * The state of the last portal connection, as {@code GET /server/support/connect} answers it:
+   * {@code {status: none|pending|connected|expired|denied|error|cancelled, ...}}. Once {@code connected} it carries
+   * {@code workspaceName} and {@code registration} (what registering this server as an installation did).
+   */
+  public JSONObject portalConnectStatus() {
+    return controlPlaneRequest("GET", "server/support/connect", null, "get the portal connection state", null);
+  }
+
+  /** Stops waiting for the approval ({@code DELETE /server/support/connect}). A key already received stays registered. */
+  public void cancelPortalConnect() {
+    controlPlaneRequest("DELETE", "server/support/connect", null, "cancel the portal connection", null);
+  }
+
+  /**
+   * Whether {@link #createApiToken}, {@link #exportSecurity} and {@link #importSecurity} may use a cleartext connection to a host
+   * that is not loopback. Off by default, and the only way past the client-side guard; it is the counterpart of
    * {@code RemoteGrpcServer}'s {@code allowInsecureCredentials}. Turning it on does not make the
    * transport safe - it states that something outside this process (an SSH tunnel, a VPN, a service
-   * mesh) already protects it.
+   * mesh) already protects it. For the security document the server applies the same rule itself, so there it only helps where the
+   * server sees a safe connection, such as one that a proxy it trusts vouches for.
    */
   public void setAllowInsecureApiTokenTransport(final boolean allowInsecureApiTokenTransport) {
     this.allowInsecureApiTokenTransport = allowInsecureApiTokenTransport;
@@ -292,6 +379,15 @@ public class RemoteServer extends RemoteHttpComponent {
    * reaches, and the host that receives it is the one that writes the token back.
    */
   void checkTransportCarriesSecrets(final String url) {
+    checkTransport(url, "request an API token", "the token");
+  }
+
+  /** The same guard for the security document, which carries the password hashes in either direction (issue #15716). */
+  private void checkTransportCarriesSecurityDocument(final String url) {
+    checkTransport(url, "transfer the security document", "the password hashes");
+  }
+
+  private void checkTransport(final String url, final String operation, final String secret) {
     if (allowInsecureApiTokenTransport)
       return;
 
@@ -300,68 +396,26 @@ public class RemoteServer extends RemoteHttpComponent {
       return;
 
     throw new SecurityException(
-        "Refusing to request an API token over a cleartext connection to non-loopback host '" + uri.getHost()
-            + "': the token would be readable on the wire. Use https://, connect over loopback, or opt in explicitly "
+        "Refusing to " + operation + " over a cleartext connection to non-loopback host '" + uri.getHost()
+            + "': " + secret + " would be readable on the wire. Use https://, connect over loopback, or opt in explicitly "
             + "with setAllowInsecureApiTokenTransport(true)");
   }
 
   /**
-   * Sends one request against a {@code /server/*} route and returns its parsed body.
+   * Sends one request against a {@code /server/*} route and returns its parsed body, empty rather than null when the
+   * route answered with none.
    * <p>
-   * The request goes to the node this client is connected to, with no leader preference of its own,
-   * because each route already settles its own cluster semantics: the {@code /server/users} routes
-   * forward to the leader themselves (issue #7380), and the group and API-token routes submit a Raft
-   * entry through the group committer, which reaches the leader without the client choosing it.
+   * It goes through {@link #controlPlaneRequest}, the {@code httpCommand} loop every server command uses, so a node
+   * that is mid-election is waited out, and one that is down is replaced when {@code NETWORK_SAME_SERVER_ERROR_RETRIES}
+   * allows more than one attempt, exactly as for {@code createUser} (issue #8710), and a write
+   * whose answer was lost is not sent again. The leader is preferred; the {@code /server/users} routes forward to it
+   * themselves (issue #7380) and the group and API-token routes submit a Raft entry, so reaching a follower still works.
    *
    * @param path the route and query string, relative to {@code /api/v<n>/}
    */
   private JSONObject securityRequest(final String method, final String path, final JSONObject body,
       final String operation) {
-    return securityRequestTo(getUrl(path), method, body, operation);
-  }
-
-  /**
-   * Sends one request against a {@code /server/*} route and returns its parsed body, empty rather than
-   * null when the route answered with none.
-   * <p>
-   * It goes through {@link #sendWithWatchdog}, not through {@code httpClient.send}: an admin call that
-   * hangs must be bounded by the same budget as every other request this driver makes (issue #5847).
-   */
-  private JSONObject securityRequestTo(final String url, final String method, final JSONObject body,
-      final String operation) {
-    try {
-      HttpRequest.Builder builder = createRequestBuilder(method, url);
-
-      if (body != null)
-        builder = builder.method(method, HttpRequest.BodyPublishers.ofString(getRequestPayload(body)))
-            .header("Content-Type", "application/json");
-      else if ("GET".equals(method))
-        builder = builder.GET();
-      else
-        builder = builder.method(method, HttpRequest.BodyPublishers.noBody());
-
-      final HttpResponse<String> response = sendWithWatchdog(builder.build());
-
-      // 200 and 201 are both success on these routes: POST /server/users and POST /server/api-tokens
-      // answer 201, every other route answers 200.
-      if (response.statusCode() != 200 && response.statusCode() != 201) {
-        final Exception detail = manageException(response, operation);
-        if (detail instanceof final RuntimeException runtime)
-          throw runtime;
-        throw new RemoteException("Error on executing '" + operation + "'", detail);
-      }
-
-      final String payload = response.body();
-      return payload == null || payload.isBlank() ? new JSONObject() : new JSONObject(payload);
-
-    } catch (final InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new RemoteException("Error on executing '" + operation + "': interrupted", e);
-    } catch (final RuntimeException e) {
-      throw e;
-    } catch (final Exception e) {
-      throw new RemoteException("Error on executing '" + operation + "'", e);
-    }
+    return controlPlaneRequest(method, path, body, operation, null);
   }
 
   private static JSONObject toDatabasesDocument(final Map<String, List<String>> databases) {

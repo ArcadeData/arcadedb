@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -189,7 +190,29 @@ class OpenCypherUserManagementIT extends BaseGraphServerTest {
     final Database database = getServerDatabase(0, getDatabaseName());
     assertThatThrownBy(() -> database.command("opencypher", "DROP USER nonExistentUser"))
         .isInstanceOf(CommandExecutionException.class)
-        .hasMessageContaining("does not exist");
+        .hasMessageContaining("does not exist")
+        // the caller's mistake on every protocol, not a server fault (issue #11384)
+        .satisfies(e -> assertThat(ErrorCategory.of(e)).isEqualTo(ErrorCategory.VALIDATION));
+  }
+
+  /**
+   * Root is the only principal that administers the server, so dropping it leaves a server nobody can administer (issue #12813).
+   * The REST {@code DELETE /server/users} route always refused it; {@code DROP USER} did not, with or without {@code IF EXISTS}.
+   */
+  @Test
+  void dropRootUserIsRefused() {
+    final Database database = getServerDatabase(0, getDatabaseName());
+
+    for (final String statement : List.of("DROP USER root", "DROP USER root IF EXISTS"))
+      assertThatThrownBy(() -> database.command("opencypher", statement))
+          .as(statement)
+          .hasMessageContaining("Cannot delete the root user")
+          // the caller's mistake on every protocol, not a server fault
+          .satisfies(e -> assertThat(ErrorCategory.of(e)).isEqualTo(ErrorCategory.VALIDATION));
+
+    final ServerSecurity security = getServer(0).getSecurity();
+    assertThat(security.existsUser("root")).isTrue();
+    assertThat(security.authenticate("root", DEFAULT_PASSWORD_FOR_TESTS, getDatabaseName())).isNotNull();
   }
 
   @Test
@@ -209,7 +232,8 @@ class OpenCypherUserManagementIT extends BaseGraphServerTest {
     final Database database = getServerDatabase(0, getDatabaseName());
     assertThatThrownBy(() -> database.command("opencypher", "ALTER USER nonExistentUser SET PASSWORD 'NewPass456!'"))
         .isInstanceOf(CommandExecutionException.class)
-        .hasMessageContaining("does not exist");
+        .hasMessageContaining("does not exist")
+        .satisfies(e -> assertThat(ErrorCategory.of(e)).isEqualTo(ErrorCategory.VALIDATION));
   }
 
   @Test

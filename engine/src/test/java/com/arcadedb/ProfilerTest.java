@@ -56,13 +56,17 @@ class ProfilerTest {
     assertThat(json.has("edgeAppendMerges")).isTrue();
     assertThat(json.has("txPageSlotMerges")).isTrue();
     assertThat(json.has("mergesDeclinedByCoverage")).isTrue();
+    // #11498
+    assertThat(json.has("edgeListHeadMerges")).isTrue();
     // Same nesting as every other counter, which is what the Micrometer binder and Studio read.
     assertThat(json.getJSONObject("mergesDeclinedByCoverage").has("count")).isTrue();
+    assertThat(json.getJSONObject("edgeListHeadMerges").has("count")).isTrue();
 
     final ByteArrayOutputStream out = new ByteArrayOutputStream();
     Profiler.INSTANCE.dumpMetrics(new PrintStream(out));
     final String dump = out.toString();
-    assertThat(dump).contains("edgeAppendMerges=").contains("txPageSlotMerges=").contains("mergesDeclinedByCoverage=");
+    assertThat(dump).contains("edgeAppendMerges=").contains("txPageSlotMerges=").contains("mergesDeclinedByCoverage=")
+        .contains("edgeListHeadMerges=");
   }
 
   /**
@@ -80,5 +84,48 @@ class ProfilerTest {
     final ByteArrayOutputStream out = new ByteArrayOutputStream();
     Profiler.INSTANCE.dumpMetrics(new PrintStream(out));
     assertThat(out.toString()).contains("chunkChainReadRevalidations=").contains("chunkChainReadRetries=");
+  }
+
+  /**
+   * #9235: the bucket count() recomputes refused because a replicated apply ran under the scan (#8649) are what an
+   * operator alerts on for a follower whose count(*) keeps being a full scan, so they must leave the process like
+   * every other monotonic counter: nested under "count", which is what the Micrometer binder reads.
+   */
+  @Test
+  void recountPublishesRefusedIsExposed() {
+    final JSONObject json = Profiler.INSTANCE.toJSON();
+    assertThat(json.has("recountPublishesRefused")).isTrue();
+    assertThat(json.getJSONObject("recountPublishesRefused").getLong("count", -1L)).isGreaterThanOrEqualTo(0L);
+
+    final ByteArrayOutputStream out = new ByteArrayOutputStream();
+    Profiler.INSTANCE.dumpMetrics(new PrintStream(out));
+    assertThat(out.toString()).contains("recountPublishesRefused=");
+  }
+
+  /** #10100: the lightweight-edge census fallbacks leave the process like every other monotonic counter. */
+  @Test
+  void lightEdgeCensusFallbacksIsExposed() {
+    final JSONObject json = Profiler.INSTANCE.toJSON();
+    assertThat(json.has("lightEdgeCensusFallbacks")).isTrue();
+    assertThat(json.getJSONObject("lightEdgeCensusFallbacks").getLong("count", -1L)).isGreaterThanOrEqualTo(0L);
+
+    final ByteArrayOutputStream out = new ByteArrayOutputStream();
+    Profiler.INSTANCE.dumpMetrics(new PrintStream(out));
+    assertThat(out.toString()).contains("lightEdgeCensusFallbacks=");
+  }
+
+  /** #9518: the query admission gate's queue and counters leave the process with the other query metrics. */
+  @Test
+  void queryAdmissionGateIsExposed() {
+    final JSONObject json = Profiler.INSTANCE.toJSON();
+    for (final String gauge : new String[] { "queryAdmissionRunning", "queryAdmissionQueued" })
+      assertThat(json.getJSONObject(gauge).getLong("value", -1L)).as(gauge).isGreaterThanOrEqualTo(0L);
+    for (final String counter : new String[] { "queryAdmissionAdmitted", "queryAdmissionAdmittedAfterWaiting", "queryAdmissionRefused",
+        "queryAdmissionHeapDeferrals", "queryAdmissionWaitTime" })
+      assertThat(json.getJSONObject(counter).getLong("count", -1L)).as(counter).isGreaterThanOrEqualTo(0L);
+
+    final ByteArrayOutputStream out = new ByteArrayOutputStream();
+    Profiler.INSTANCE.dumpMetrics(new PrintStream(out));
+    assertThat(out.toString()).contains("QUERY-ADMISSION running=");
   }
 }

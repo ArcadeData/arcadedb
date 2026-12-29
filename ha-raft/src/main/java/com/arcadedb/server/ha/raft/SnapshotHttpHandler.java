@@ -20,22 +20,32 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.engine.NodeLocalFiles;
 import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.PageSnapshot;
+import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.engine.timeseries.ListedSealedStore;
 import com.arcadedb.engine.timeseries.TimeSeriesCompactionPause;
 import com.arcadedb.engine.timeseries.TimeSeriesSealedStore;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.PageSnapshotException;
+import com.arcadedb.index.columnar.ColumnarStore;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.server.PeerRequest;
 import com.arcadedb.utility.CodeUtils;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.DatabaseIdleCloser.KeepOpen;
+import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.http.HttpServer;
+import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
+import com.arcadedb.server.http.handler.RequestBodyBlockingExchange;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.server.HttpHandler;
 import io.undertow.server.HttpServerExchange;
@@ -59,7 +69,6 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -74,11 +83,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.logging.Level;
 import java.util.zip.CRC32;
 import java.util.zip.CheckedInputStream;
+import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -90,6 +101,13 @@ import java.util.zip.ZipOutputStream;
  * Endpoint: GET /api/v1/ha/snapshot/{database}
  */
 public class SnapshotHttpHandler implements HttpHandler {
+
+  /**
+   * Test seams, {@code null} in production: called right before and right after the window captures {@code schema.json}, so a test can
+   * publish a drop on either side of it (issue #14339).
+   */
+  static volatile Runnable beforeWindowOpenedForTesting;
+  static volatile Runnable afterWindowOpenedForTesting;
 
   /**
    * How many snapshots this server serves at once, and the permits enforcing it.
@@ -110,6 +128,7 @@ public class SnapshotHttpHandler implements HttpHandler {
 
   /** Bounds the misconfiguration warning in {@link #sanitizedMaxConcurrent} to once per JVM. */
   private static final AtomicBoolean WARNED_MISCONFIGURED_LIMIT = new AtomicBoolean();
+  private static final AtomicBoolean WARNED_MISCONFIGURED_COMPRESSION_LEVEL = new AtomicBoolean();
 
   /** Sub-path selecting the checksums view of a database instead of its snapshot ZIP. */
   static final String CHECKSUMS_SUFFIX = "/checksums";
@@ -137,6 +156,9 @@ public class SnapshotHttpHandler implements HttpHandler {
   /** How far {@link #rootCauseMessage} walks a cause chain before giving up. Real ones are two or three links. */
   private static final int MAX_CAUSE_DEPTH = 20;
 
+  /** The content of a page file {@link #isShippedEmpty} ships without its pages (issue #9758). */
+  private static final byte[] EMPTY_ENTRY = new byte[0];
+
   /**
    * Budget for pausing TimeSeries compaction before the page window opens (issue #7337). The same 60s
    * FullBackupFormat uses, and for the same reason: the only holders of the write half are a compaction phase or
@@ -151,8 +173,11 @@ public class SnapshotHttpHandler implements HttpHandler {
   // REFCOUNTED in the engine - flushing resumes only when the LAST suspender exits - so overlapping
   // suspendFlushAndExecute callers (this handler, SQL BACKUP DATABASE, database verify) each own their
   // whole window and the lock is NO LONGER needed for suspension correctness.
-  // DECISION (#5068): the lock STAYS, for resource discipline rather than correctness. It serializes the
-  // whole zip streaming per database: two followers resyncing the same multi-GB database at once would
+  // DECISION (#9295): since #6075 the default (point-in-time window) path suspends nothing, so the lock is taken
+  // by the flush-suspension FALLBACK only; two followers resyncing from the same leader no longer queue behind
+  // one another, which doubled each follower's cycle time on a multi-GB database.
+  // DECISION (#5068), now scoped to the fallback: the lock STAYS, for resource discipline rather than correctness.
+  // It serializes the zip streaming per database: two followers resyncing the same multi-GB database at once would
   // double the read I/O and, with refcounted suspension, keep flushing suspended for the UNION of both
   // windows, growing the deferred-page backlog toward the #4728 backpressure cap and throttling commits
   // for longer. Serializing keeps each suspension window as short as possible. Requests beyond the
@@ -225,10 +250,16 @@ public class SnapshotHttpHandler implements HttpHandler {
    * detail two calls away, not of this handler. Validating first makes the guarantee local, at the cost of a
    * malformed name answering 400 instead of 404 on the checksums route.
    * <p>
-   * The name rule is deliberately stricter than the engine's own {@code checkDatabaseNameIsValid}: this reads a name
-   * straight out of a URL, so anything that could escape the databases directory or smuggle a control character is
-   * refused before a name is ever resolved. Package-private and static so the whole decision is testable without an
-   * HTTP exchange.
+   * The name rule is the server's own, {@link ArcadeDBServer#checkDatabaseNameIsWellFormed}, and no stricter one (issue
+   * #15643). It used to refuse every character outside printable ASCII, so a follower could never download the copy of a
+   * database the server had let a user create ({@code caffè}), and that copy could not be reinstalled from the leader
+   * once it diverged or fell behind the retained log. What could escape the databases directory is still refused before a
+   * name is ever resolved: a separator, a {@code ..}, a null byte. A control character other than the null byte is accepted
+   * because the server accepts it in a name, and it reaches nothing here that interprets it: the name is matched exactly
+   * against the databases this node holds before anything is opened or logged, it is echoed only in a body sent as plain
+   * text, and the one header that carries it ({@code Content-Disposition}) is written from a sanitised copy.
+   * {@link #handleRequest} then asks the server for the check of the resolved path. Package-private and static so the whole
+   * decision is testable without an HTTP exchange.
    */
   static Route resolveRoute(final String relativePath) {
     final String path = relativePath.startsWith("/") ? relativePath.substring(1) : relativePath;
@@ -239,9 +270,7 @@ public class SnapshotHttpHandler implements HttpHandler {
     if (databaseName.isEmpty())
       return new Route(null, checksums, "Missing database name in path");
 
-    if (databaseName.contains("/") || databaseName.contains("\\")
-        || databaseName.contains("..") || databaseName.contains("\0")
-        || !databaseName.chars().allMatch(c -> c >= 0x20 && c < 0x7F))
+    if (!ArcadeDBServer.isDatabaseNameWellFormed(databaseName))
       return new Route(null, checksums, "Invalid database name");
 
     return new Route(databaseName, checksums, null);
@@ -251,6 +280,19 @@ public class SnapshotHttpHandler implements HttpHandler {
   public void handleRequest(final HttpServerExchange exchange) throws Exception {
     if (exchange.isInIoThread()) {
       exchange.dispatch(this);
+      return;
+    }
+
+    // A request that carries a cluster token claims to be a peer's, and a peer's claim is proven by the token alone: one that
+    // does not match is refused, never read as no token at all (issue #10827). Falling through to the Basic credentials beside
+    // it served the snapshot to the request shape the shared HTTP gate (AbstractServerHttpHandler) refuses with 401. No peer
+    // sends both: the snapshot download carries the token and the principal it stands for, never an Authorization header.
+    if (carriesClusterToken(exchange)
+        && !isValidClusterToken(exchange.getRequestHeaders().getFirst(PeerRequest.CLUSTER_TOKEN_HEADER))) {
+      // Tells the operator, rate-limited, where this node's token came from and why a peer's may differ (issue #10601)
+      HAServerPlugin.reportClusterTokenRefusal(httpServer.getServer(), String.valueOf(exchange.getSourceAddress()));
+      exchange.setStatusCode(401);
+      exchange.getResponseSender().send("Invalid cluster token");
       return;
     }
 
@@ -283,6 +325,7 @@ public class SnapshotHttpHandler implements HttpHandler {
       exchange.getResponseSender().send("{\"error\":\"Too many concurrent snapshots\"}");
       return;
     }
+    KeepOpen keepOpen = null;
     try {
       final Route route = resolveRoute(exchange.getRelativePath());
       if (route.error() != null) {
@@ -292,15 +335,24 @@ public class SnapshotHttpHandler implements HttpHandler {
       }
 
       final String databaseName = route.databaseName();
+      // The rest of the server's rule, which needs its configuration: the name resolves inside the databases directory
+      if (!PostVerifyDatabaseHandler.isServedDatabaseName(httpServer.getServer(), databaseName)) {
+        exchange.setStatusCode(400);
+        exchange.getResponseSender().send("Invalid database name");
+        return;
+      }
+      // Streaming or hashing the files can last longer than the idle timeout and moves no activity count (issue #15621)
+      keepOpen = httpServer.getServer().getDatabaseIdleCloser().keepOpen(databaseName);
       if (route.checksums()) {
         handleChecksums(exchange, databaseName);
         return;
       }
 
       final var server = httpServer.getServer();
-      if (!server.existsDatabase(databaseName)) {
-        exchange.setStatusCode(404);
-        exchange.getResponseSender().send("Database '" + databaseName + "' not found");
+      // One closed because nobody used it is held, and opened again below (issue #15621): a 404 tells the follower that the
+      // cluster's leader lost it
+      if (!server.isDatabaseOpenOrIdle(databaseName)) {
+        sendNotFound(exchange, databaseName);
         return;
       }
 
@@ -325,10 +377,13 @@ public class SnapshotHttpHandler implements HttpHandler {
 
       LogManager.instance().log(this, Level.INFO, "Serving database snapshot for '%s'...", databaseName);
 
-      final DatabaseInternal db = server.getDatabase(databaseName);
+      final DatabaseInternal db = server.getDatabaseForOperator(databaseName);
 
-      final ReentrantLock dbSuspendLock = suspendLockFor(databaseName);
-      dbSuspendLock.lock();
+      // NO PER-DATABASE LOCK HERE (issue #9295): the point-in-time window path suspends nothing, so two followers
+      // of the same database are served side by side, each bounded by the concurrencySemaphore. Only the
+      // flush-suspension fallback takes suspendLockFor (see streamThroughPointInTimeImage), as it is the one that
+      // parks the flush thread.
+      //
       // Hold TimeSeries compaction back while the sealed stores are paired with the page image (issue #7337),
       // the same guard FullBackupFormat takes for the same reason (issue #7280) - a snapshot ship is a copy of
       // the database, and it reads .ts.sealed outside every window the page files get. Taken HERE, outside
@@ -341,55 +396,69 @@ public class SnapshotHttpHandler implements HttpHandler {
       // to be answerable. Once the zip headers are out and the exchange is blocking, the only way left to say
       // "no" is to drop the connection, which the follower reads as a transfer that died rather than as one
       // that never started.
-      final TimeSeriesCompactionPause pause;
+      // A server CONFIGURED for the frozen-files fallback (pageSnapshotEnabled=false) queues on the per-database lock
+      // BEFORE taking the pause, as it always did, so a queued ship does not hold compaction back while it waits
+      // (code review on PR #9296). The lock is reentrant, so the streamer's own take on the fallback branch is a
+      // no-op here. A window that fails to open at runtime and falls back lands on the streamer's take instead,
+      // AFTER the pause: rare, and the pause is shared so it only delays compaction, never another ship.
+      final ReentrantLock configuredFallbackLock = db.getConfiguration().getValueAsBoolean(GlobalConfiguration.PAGE_SNAPSHOT_ENABLED) ?
+          null :
+          suspendLockFor(databaseName);
+      if (configuredFallbackLock != null)
+        configuredFallbackLock.lock();
       try {
-        pause = TimeSeriesCompactionPause.acquire(db, COMPACTION_PAUSE_TIMEOUT_MS);
-      } catch (final RuntimeException e) {
-        dbSuspendLock.unlock();
-        LogManager.instance().log(this, Level.WARNING,
-            "Snapshot of '%s' refused: TimeSeries compaction could not be paused (%s)", databaseName, e.getMessage());
-        exchange.setStatusCode(503);
-        exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
-        exchange.getResponseSender().send("{\"error\":\"TimeSeries compaction could not be paused for the snapshot\"}");
-        return;
-      }
+        final TimeSeriesCompactionPause pause;
+        try {
+          pause = TimeSeriesCompactionPause.acquire(db, COMPACTION_PAUSE_TIMEOUT_MS);
+        } catch (final RuntimeException e) {
+          LogManager.instance().log(this, Level.WARNING,
+              "Snapshot of '%s' refused: TimeSeries compaction could not be paused (%s)", databaseName, e.getMessage());
+          exchange.setStatusCode(503);
+          exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
+          exchange.getResponseSender().send("{\"error\":\"TimeSeries compaction could not be paused for the snapshot\"}");
+          return;
+        }
 
-      final String safeName = databaseName.replaceAll("[^a-zA-Z0-9._-]", "_");
-      exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/zip");
-      exchange.getResponseHeaders().put(Headers.CONTENT_DISPOSITION,
-          "attachment; filename=\"" + safeName + "-snapshot.zip\"");
-      // Advertise that this stream ends with a completeness manifest (issue #4831) so the follower
-      // requires it and rejects a download truncated at a ZIP-entry boundary.
-      exchange.getResponseHeaders().put(new HttpString(SnapshotManager.MANIFEST_HEADER), "1");
-      // The follower refuses a copy behind the entries it already applied to the one it is replacing (issue #8454),
-      // and does not re-apply any TX or schema entry at or below this index once it installs the copy (issue #8579):
-      // the index must never run ahead of what the captured copy carries.
-      if (appliedIndex != Long.MIN_VALUE)
-        exchange.getResponseHeaders().put(new HttpString(SnapshotManager.APPLIED_INDEX_HEADER), String.valueOf(appliedIndex));
-      exchange.startBlocking();
+        final String safeName = databaseName.replaceAll("[^a-zA-Z0-9._-]", "_");
+        exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/zip");
+        exchange.getResponseHeaders().put(Headers.CONTENT_DISPOSITION,
+            "attachment; filename=\"" + safeName + "-snapshot.zip\"");
+        // Advertise that this stream ends with a completeness manifest (issue #4831) so the follower
+        // requires it and rejects a download truncated at a ZIP-entry boundary.
+        exchange.getResponseHeaders().put(new HttpString(SnapshotManager.MANIFEST_HEADER), "1");
+        // The follower refuses a copy behind the entries it already applied to the one it is replacing (issue #8454),
+        // and does not re-apply any TX or schema entry at or below this index once it installs the copy (issue #8579):
+        // the index must never run ahead of what the captured copy carries.
+        if (appliedIndex != Long.MIN_VALUE)
+          exchange.getResponseHeaders().put(new HttpString(SnapshotManager.APPLIED_INDEX_HEADER), String.valueOf(appliedIndex));
+        RequestBodyBlockingExchange.start(exchange);
 
-      // CLOSED TWICE ON THE WINDOW PATH, DELIBERATELY: serveSnapshotZip releases the pause the moment the last
-      // sealed byte is read, and this is the safety net for every other way out - a throw, a client disconnect,
-      // the frozen-files path that never releases early. TimeSeriesCompactionPause.close() is idempotent, so the
-      // second close is a no-op rather than an unlock of a lock this thread no longer holds (code review on
-      // PR #7474).
-      try (pause) {
-        streamThroughPointInTimeImage(db, databaseName, pause, (image, heldPause) -> {
-          // CHECKED AGAIN NOW THAT THE IMAGE IS CAPTURED (code review on PR #8484). A quarantine the apply thread
-          // recorded between the check above and the capture skipped an entry past the reported index, and on an
-          // APPLY_ERROR quarantine later entries can still land in the copy: the follower would then replay the
-          // skipped entry onto pages that are already newer and lose it. Nothing has been written yet, so this is
-          // still a clean 503.
-          final DivergenceCause late = servedDatabaseQuarantine(server, databaseName);
-          if (late != null)
-            refuseQuarantined(exchange, databaseName, late);
-          else
-            serveSnapshotZip(exchange, db, databaseName, image, heldPause);
-        });
+        // CLOSED TWICE ON THE WINDOW PATH, DELIBERATELY: serveSnapshotZip releases the pause the moment the last
+        // sealed byte is read, and this is the safety net for every other way out - a throw, a client disconnect,
+        // the frozen-files path that never releases early. TimeSeriesCompactionPause.close() is idempotent, so the
+        // second close is a no-op rather than an unlock of a lock this thread no longer holds (code review on
+        // PR #7474).
+        try (pause) {
+          streamThroughPointInTimeImage(db, databaseName, pause, suspendLockFor(databaseName), (image, heldPause) -> {
+            // CHECKED AGAIN NOW THAT THE IMAGE IS CAPTURED (code review on PR #8484). A quarantine the apply thread
+            // recorded between the check above and the capture skipped an entry past the reported index, and on an
+            // APPLY_ERROR quarantine later entries can still land in the copy: the follower would then replay the
+            // skipped entry onto pages that are already newer and lose it. Nothing has been written yet, so this is
+            // still a clean 503.
+            final DivergenceCause late = servedDatabaseQuarantine(server, databaseName);
+            if (late != null)
+              refuseQuarantined(exchange, databaseName, late);
+            else
+              serveSnapshotZip(exchange, db, databaseName, image, heldPause);
+          });
+        }
       } finally {
-        dbSuspendLock.unlock();
+        if (configuredFallbackLock != null)
+          configuredFallbackLock.unlock();
       }
     } finally {
+      if (keepOpen != null)
+        keepOpen.close();
       concurrencySemaphore.release();
     }
   }
@@ -456,9 +525,11 @@ public class SnapshotHttpHandler implements HttpHandler {
    * from the window's t0 barrier, and a {@code .ts.sealed} set listed at any later moment can disagree with it -
    * see {@link #streamThroughPointInTimeImage} for what listing them together buys and what it does not.
    * <p>
-   * {@code sealedFiles} is immutable and never {@code null}; it is empty for a database with no TimeSeries type.
+   * {@code sealedFiles} is immutable and never {@code null}; it is empty for a database with no TimeSeries type. Each
+   * entry carries the identity its file had at t0, so a same-named store recreated after t0 is not shipped as the t0
+   * one (issue #8738).
    */
-  record SnapshotImage(PageSnapshot snapshot, List<File> sealedFiles) {
+  record SnapshotImage(PageSnapshot snapshot, List<ListedSealedStore> sealedFiles) {
   }
 
   /**
@@ -504,6 +575,20 @@ public class SnapshotHttpHandler implements HttpHandler {
    */
   static void streamThroughPointInTimeImage(final DatabaseInternal db, final String databaseName,
       final TimeSeriesCompactionPause pause, final BiConsumer<SnapshotImage, TimeSeriesCompactionPause> streamer) {
+    streamThroughPointInTimeImage(db, databaseName, pause, null, streamer);
+  }
+
+  /**
+   * As above, with the lock that serializes the flush-suspension FALLBACK (issue #9295), or {@code null} for none.
+   * <p>
+   * The lock is taken on the fallback branch only. The window path suspends nothing, so two followers of the same
+   * database are served concurrently there; the fallback parks the flush thread for the whole transfer, and with the
+   * refcounted suspension (#5068) two overlapping ships keep it parked for the union of both windows, which is what
+   * serializing them avoids.
+   */
+  static void streamThroughPointInTimeImage(final DatabaseInternal db, final String databaseName,
+      final TimeSeriesCompactionPause pause, final Lock fallbackLock,
+      final BiConsumer<SnapshotImage, TimeSeriesCompactionPause> streamer) {
     // #6075: stream the page files through a point-in-time snapshot. Shipping a multi-GB snapshot used to park the
     // flush thread for the whole transfer, which is the longest-lived suspension in the product: dirty pages piled
     // up until FLUSH_SUSPEND_MAX_DEFERRED_RAM and the leader's committers were throttled (issue #4728). The window
@@ -523,7 +608,7 @@ public class SnapshotHttpHandler implements HttpHandler {
         // serveSnapshotZip's swallow, because that code never runs. It propagates out of handleRequest, which
         // declares `throws Exception` and does not catch around handleSnapshot, so Undertow ends the exchange.
         // Every release still happens on the way out: handleSnapshot's `try (pause)` closes the compaction pause,
-        // its finally unlocks the per-database suspend lock, and the outer finally releases the concurrency
+        // its finally unlocks the per-database suspend lock (when taken), and the outer finally releases the concurrency
         // semaphore. The follower sees a response with no manifest, which is the #4831 check's whole job, and
         // retries - the same recovery as a transfer that dies mid-stream, reached before any bytes were sent.
         //
@@ -536,17 +621,24 @@ public class SnapshotHttpHandler implements HttpHandler {
         // would mean hoisting the fallback's listing out of serveSnapshotZip and handing it to the streamer, and
         // the streamer is handed a null image on that branch precisely so a caller can tell the paths apart
         image = db.executeInReadLock(() -> {
+          // ON BOTH SIDES OF THE WINDOW (issue #14339): a save can publish a drop just before or just after it takes schema.json, and
+          // only the checksum of the schema it took tells which side the publication is on, see LocalSchema.droppedFilesNotNamedBy
+          final LocalSchema schema = db.getSchema().getEmbedded();
+          final Map<Path, List<String>> dropsBefore = schema.getPublishedDrops();
+          runHook(beforeWindowOpenedForTesting);
           final PageSnapshot window = db.getPageManager().openSnapshot(db);
           try {
-            return new SnapshotImage(window, listSealedStoresOrFail(new File(db.getDatabasePath()), databaseName));
-          } catch (final RuntimeException e) {
+            runHook(afterWindowOpenedForTesting);
+            final Set<Path> leftOut = LocalSchema.droppedFilesNotNamedBy(schemaJsonOf(window), dropsBefore, schema.getPublishedDrops());
+            return new SnapshotImage(window, listSealedStoresOrFail(new File(db.getDatabasePath()), leftOut, databaseName));
+          } catch (final RuntimeException | Error e) {
             // A WINDOW THAT NEVER REACHES A STREAMER IS NEVER CLOSED BY ONE: the finally below only covers the
             // image this block returns. SUPPRESSED RATHER THAN REPLACED - a close that fails on the way out must
             // not become the exception the operator reads, because the one that got us here is the one that says
             // what went wrong (code review on PR #7708)
             try {
               window.close();
-            } catch (final RuntimeException closeFailure) {
+            } catch (final RuntimeException | Error closeFailure) {
               e.addSuppressed(closeFailure);
             }
             throw e;
@@ -569,24 +661,41 @@ public class SnapshotHttpHandler implements HttpHandler {
       } finally {
         openWindow.snapshot().close();
       }
-    } else
-      db.executeInReadLock(() -> {
-        // The refcounted suspension (#5068) guarantees the flush thread is parked for this whole read;
-        // perDatabaseSuspendLock additionally serializes same-database zip streams (see its comment).
-        db.getPageManager().suspendFlushAndExecute(db, () -> streamer.accept(null, null));
-        return null;
-      });
+    } else {
+      // The refcounted suspension (#5068) guarantees the flush thread is parked for this whole read;
+      // the lock additionally serializes same-database fallback streams (see perDatabaseSuspendLock).
+      if (fallbackLock != null)
+        fallbackLock.lock();
+      try {
+        db.executeInReadLock(() -> {
+          db.getPageManager().suspendFlushAndExecute(db, () -> streamer.accept(null, null));
+          return null;
+        });
+      } finally {
+        if (fallbackLock != null)
+          fallbackLock.unlock();
+      }
+    }
+  }
+
+  /**
+   * Answers 404 for a name this node holds no database under. The name is the caller's own text, so the body is declared
+   * plain text: nothing that reads the answer takes it for markup.
+   */
+  private static void sendNotFound(final HttpServerExchange exchange, final String databaseName) {
+    exchange.setStatusCode(404);
+    exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "text/plain; charset=UTF-8");
+    exchange.getResponseSender().send("Database '" + databaseName + "' not found", StandardCharsets.UTF_8);
   }
 
   private void handleChecksums(final HttpServerExchange exchange, final String databaseName) throws Exception {
     final var server = httpServer.getServer();
-    if (!server.existsDatabase(databaseName)) {
-      exchange.setStatusCode(404);
-      exchange.getResponseSender().send("Database '" + databaseName + "' not found");
+    if (!server.isDatabaseOpenOrIdle(databaseName)) {
+      sendNotFound(exchange, databaseName);
       return;
     }
 
-    final DatabaseInternal db = server.getDatabase(databaseName);
+    final DatabaseInternal db = server.getDatabaseForOperator(databaseName);
 
     // Hold a read lock to keep the configuration files still, and serialize with this handler's other entry
     // point per database (see perDatabaseSuspendLock: only the fallback path below suspends anything, but when
@@ -719,24 +828,35 @@ public class SnapshotHttpHandler implements HttpHandler {
     return perDatabaseSuspendLock.computeIfAbsent(databaseName, k -> new ReentrantLock());
   }
 
+  private static boolean carriesClusterToken(final HttpServerExchange exchange) {
+    final HeaderValues clusterTokenHeader = exchange.getRequestHeaders().get(PeerRequest.CLUSTER_TOKEN_HEADER);
+    return clusterTokenHeader != null && !clusterTokenHeader.isEmpty();
+  }
+
+  /**
+   * Whether the request's cluster token is this cluster's, through the helper every other cluster-token check uses (issue
+   * #9554): read through {@code server.getHA()} alone, the token was missing while the HA plugin was still starting - after Ratis
+   * could already be elected leader and asked for a snapshot - and once it had stopped, so a peer's correctly authenticated
+   * download was refused.
+   */
+  private boolean isValidClusterToken(final String providedToken) {
+    final String expectedToken = HAServerPlugin.effectiveClusterToken(httpServer.getServer());
+    return expectedToken != null && !expectedToken.isBlank() && providedToken != null && MessageDigest.isEqual(
+        expectedToken.getBytes(DatabaseFactory.getDefaultCharset()), providedToken.getBytes(DatabaseFactory.getDefaultCharset()))
+        && HAServerPlugin.isClusterTokenInForce(httpServer.getServer());
+  }
+
   private ServerSecurityUser authenticate(final HttpServerExchange exchange) {
     // Cluster token auth (inter-node communication)
-    final HeaderValues clusterTokenHeader = exchange.getRequestHeaders().get("X-ArcadeDB-Cluster-Token");
-    if (clusterTokenHeader != null && !clusterTokenHeader.isEmpty()) {
-      final var server = httpServer.getServer();
-      final RaftHAPlugin haPlugin = server.getHA() instanceof RaftHAPlugin rp ? rp : null;
-      final RaftHAServer raftHAServer = haPlugin != null ? haPlugin.getRaftHAServer() : null;
-      final String expectedToken = raftHAServer != null ? raftHAServer.getClusterToken() : null;
-      if (expectedToken != null && !expectedToken.isEmpty()
-          && MessageDigest.isEqual(
-          expectedToken.getBytes(), clusterTokenHeader.getFirst().getBytes())) {
-        final ServerSecurityUser rootUser = server.getSecurity().getUser("root");
-        if (rootUser == null) {
-          LogManager.instance().log(this, Level.SEVERE, "Cluster token valid but 'root' user not found");
-          return null;
-        }
-        return rootUser;
-      }
+    // A request carrying a token is authenticated by the token alone: never by the credentials beside it (issue #10827).
+    // handleRequest has already answered an invalid one with its own message; checked again so this method holds the rule by itself
+    if (carriesClusterToken(exchange)) {
+      if (!isValidClusterToken(exchange.getRequestHeaders().getFirst(PeerRequest.CLUSTER_TOKEN_HEADER)))
+        return null;
+      final ServerSecurityUser rootUser = httpServer.getServer().getSecurity().getUser("root");
+      if (rootUser == null)
+        LogManager.instance().log(this, Level.SEVERE, "Cluster token valid but 'root' user not found");
+      return rootUser;
     }
 
     final HeaderValues authHeader = exchange.getRequestHeaders().get(Headers.AUTHORIZATION);
@@ -744,9 +864,12 @@ public class SnapshotHttpHandler implements HttpHandler {
       return null;
 
     final String auth = authHeader.getFirst();
-    if (auth.startsWith("Basic ")) {
+    // The scheme in any case, as the HTTP API reads it (RFC 9110 11.1, issue #14600): an operator's "basic <credentials>" was
+    // refused here although the endpoint challenges with Basic
+    if (AbstractServerHttpHandler.hasAuthorizationScheme(auth, AbstractServerHttpHandler.AUTHORIZATION_BASIC)) {
       try {
-        final String decoded = new String(Base64.getDecoder().decode(auth.substring(6)));
+        final String decoded = new String(
+            Base64.getDecoder().decode(auth.substring(AbstractServerHttpHandler.AUTHORIZATION_BASIC.length()).trim()));
         final int colonPos = decoded.indexOf(':');
         if (colonPos > 0) {
           final String userName = decoded.substring(0, colonPos);
@@ -767,9 +890,8 @@ public class SnapshotHttpHandler implements HttpHandler {
     // lock for this whole callback, so a listing taken here is already paired with the configuration files read
     // under that same lock; the window path has no such lock left, which is why its set was captured with the
     // window (see streamThroughPointInTimeImage)
-    final List<File> sealedFiles = image != null ?
-        image.sealedFiles() :
-        listSealedStoresOrFail(new File(db.getDatabasePath()), databaseName);
+    final LiveCapture live = image != null ? null : captureLive(db, databaseName);
+    final List<ListedSealedStore> sealedFiles = image != null ? image.sealedFiles() : live.sealedFiles();
     final long writeTimeoutMs = httpServer.getServer().getConfiguration().getValueAsLong(GlobalConfiguration.HA_SNAPSHOT_WRITE_TIMEOUT);
     final AtomicBoolean completed = new AtomicBoolean(false);
 
@@ -798,13 +920,13 @@ public class SnapshotHttpHandler implements HttpHandler {
 
     try (final OutputStream rawOut = exchange.getOutputStream();
         final OutputStream out = new ProgressTrackingOutputStream(rawOut, lastProgressMs);
-        final ZipOutputStream zipOut = new ZipOutputStream(out)) {
+        final ZipOutputStream zipOut = newSnapshotZipStream(out, httpServer.getServer().getConfiguration())) {
 
       // Accumulate one manifest record per file actually streamed (name + size + CRC32), written as the
       // final ZIP entry so the follower can detect a truncated download (issue #4831).
       final List<SnapshotManager.ManifestEntry> manifest = new ArrayList<>();
 
-      addConfigurationToZip(zipOut, db, snapshot, manifest);
+      addConfigurationToZip(zipOut, db, snapshot, live != null ? live.schemaJson() : null, manifest);
 
       // STREAMED BEFORE THE PAGE FILES, which is what lets the compaction pause be released early on the window
       // path (issue #7337): the page image is already fixed at the window's t0 no matter when its bytes go out,
@@ -818,15 +940,7 @@ public class SnapshotHttpHandler implements HttpHandler {
       if (pause != null)
         pause.close();
 
-      if (snapshot != null)
-        for (final PageSnapshot.SnapshotFile file : snapshot.getFiles())
-          addStreamToZip(zipOut, file.fileName(), snapshot.newInputStream(file.fileId()), manifest);
-      else {
-        final Collection<ComponentFile> files = db.getFileManager().getFiles();
-        for (final ComponentFile file : new ArrayList<>(files))
-          if (file != null)
-            addFileToZip(zipOut, file.getOSFile(), manifest);
-      }
+      addPageFilesToZip(zipOut, db, snapshot, manifest);
 
       // Ship the recency marker (issue #5277). last-tx-id.bin is written on a clean close and on WAL
       // rotation, but a follower that receives this database via snapshot and is later force-killed
@@ -873,6 +987,27 @@ public class SnapshotHttpHandler implements HttpHandler {
   }
 
   /**
+   * The ZIP stream a snapshot is written through, compressing at {@link GlobalConfiguration#HA_SNAPSHOT_COMPRESSION_LEVEL}.
+   * A level outside {@code -1..9} is logged and replaced by the default rather than failing the ship. Package-private
+   * for unit testing.
+   */
+  static ZipOutputStream newSnapshotZipStream(final OutputStream out, final ContextConfiguration configuration) {
+    final ZipOutputStream zipOut = new ZipOutputStream(out);
+    final int level = configuration.getValueAsInteger(GlobalConfiguration.HA_SNAPSHOT_COMPRESSION_LEVEL);
+    if (level >= Deflater.DEFAULT_COMPRESSION && level <= Deflater.BEST_COMPRESSION)
+      zipOut.setLevel(level);
+    else {
+      final int fallback = ((Number) GlobalConfiguration.HA_SNAPSHOT_COMPRESSION_LEVEL.getDefValue()).intValue();
+      zipOut.setLevel(fallback);
+      if (WARNED_MISCONFIGURED_COMPRESSION_LEVEL.compareAndSet(false, true))
+        LogManager.instance().log(SnapshotHttpHandler.class, Level.WARNING,
+          "'%s' is set to %d, outside -1..9; using the default (%d)",
+          GlobalConfiguration.HA_SNAPSHOT_COMPRESSION_LEVEL.getKey(), level, fallback);
+    }
+    return zipOut;
+  }
+
+  /**
    * Returns {@code true} when the throwable chain indicates the follower closed the connection
    * mid-transfer (broken pipe, connection reset, or a closed channel) - a benign, expected event during
    * a follower restart or after the stall watchdog force-closes the connection - rather than a genuine
@@ -910,7 +1045,7 @@ public class SnapshotHttpHandler implements HttpHandler {
    * still do was hand a future caller the answer #7671 is about (issue #7726).
    */
   static long estimateUncompressedBytes(final DatabaseInternal db, final PageSnapshot snapshot,
-      final List<File> sealedFiles) {
+      final List<ListedSealedStore> sealedFiles) {
     long total = 0L;
 
     // #7456: SIZED THE SAME WAY THE ENTRIES ARE PRODUCED - from the window when there is one, off the filesystem
@@ -921,7 +1056,8 @@ public class SnapshotHttpHandler implements HttpHandler {
       for (final PageSnapshot.SnapshotConfigFile config : snapshot.getConfigurationFiles())
         total += config.size();
       for (final PageSnapshot.SnapshotFile file : snapshot.getFiles())
-        total += file.size();
+        if (isShippedPageFile(file.fileName()) && !isShippedEmpty(file.fileName()))
+          total += file.size();
     } else {
       final File configFile = ((LocalDatabase) db.getEmbedded()).getConfigurationFile();
       if (configFile.exists())
@@ -932,14 +1068,55 @@ public class SnapshotHttpHandler implements HttpHandler {
         total += schemaFile.length();
 
       for (final ComponentFile file : new ArrayList<>(db.getFileManager().getFiles()))
-        if (file != null)
+        if (file != null && isShippedPageFile(file.getFileName()) && !isShippedEmpty(file.getFileName()))
           total += file.getOSFile().length();
     }
 
-    for (final File sealedFile : sealedFiles)
-      total += sealedFile.length();
+    // THE SIZE AT t0, WHICH IS THE ONLY SIZE A SEALED ENTRY CAN SHIP WITH: addSealedStoresToZip fails the ship on a
+    // store whose size moved since (issue #8738)
+    for (final ListedSealedStore sealedFile : sealedFiles)
+      total += sealedFile.size();
 
     return total + Long.BYTES; // the last-tx-id marker
+  }
+
+  /**
+   * What the fallback of {@link #serveSnapshotZip} ships of the live files: {@code schema.json} read once, {@code null} when it is
+   * missing or a symbolic link (see {@link #addFileToZip}), and the sealed stores beside it, without the sealed file of a dropped type
+   * that is still on disk and that those bytes do not name (issue #14339).
+   */
+  record LiveCapture(byte[] schemaJson, List<ListedSealedStore> sealedFiles) {
+  }
+
+  static LiveCapture captureLive(final DatabaseInternal db, final String databaseName) {
+    final LocalSchema schema = db.getSchema().getEmbedded();
+    final Map<Path, List<String>> dropsBefore = schema.getPublishedDrops();
+    final byte[] schemaJson = readLiveSchemaJson(schema, databaseName);
+    final Set<Path> leftOut = LocalSchema.droppedFilesNotNamedBy(schemaJson, dropsBefore, schema.getPublishedDrops());
+    return new LiveCapture(schemaJson, listSealedStoresOrFail(new File(db.getDatabasePath()), leftOut, databaseName));
+  }
+
+  /** The live {@code schema.json}, {@code null} when it is missing or a symbolic link (see {@link #addFileToZip}). */
+  private static byte[] readLiveSchemaJson(final LocalSchema schema, final String databaseName) {
+    final Path schemaFile = schema.getConfigurationFile().toPath();
+    try {
+      return Files.exists(schemaFile) && !Files.isSymbolicLink(schemaFile) ? Files.readAllBytes(schemaFile) : null;
+    } catch (final IOException e) {
+      throw new DatabaseOperationException("Cannot read the schema of database '" + databaseName + "' to ship it", e);
+    }
+  }
+
+  private static void runHook(final Runnable hook) {
+    if (hook != null)
+      hook.run();
+  }
+
+  /** The {@code schema.json} the window took, {@code null} when it took none. */
+  private static byte[] schemaJsonOf(final PageSnapshot window) {
+    for (final PageSnapshot.SnapshotConfigFile config : window.getConfigurationFiles())
+      if (LocalSchema.SCHEMA_FILE_NAME.equals(config.fileName()))
+        return config.content();
+    return null;
   }
 
   /**
@@ -958,15 +1135,19 @@ public class SnapshotHttpHandler implements HttpHandler {
    * Refusing costs one retried transfer. Answering "none" costs a follower that installs a database whose schema
    * it cannot load, and reports success.
    * <p>
+   * Each store is listed with its file's identity at this moment, which {@link #addSealedStoresToZip} checks before
+   * and after streaming it (issue #8738).
+   * <p>
    * Package-private and static so the refusal can be driven from a test without an HTTP exchange.
    */
-  static List<File> listSealedStoresOrFail(final File databaseDirectory, final String databaseName) {
-    final File[] sealedFiles = TimeSeriesSealedStore.listSealedFilesOrNull(databaseDirectory);
+  static List<ListedSealedStore> listSealedStoresOrFail(final File databaseDirectory, final Set<Path> leftOut,
+      final String databaseName) {
+    final List<ListedSealedStore> sealedFiles = ListedSealedStore.listOrNull(databaseDirectory, leftOut);
     if (sealedFiles == null)
       throw new DatabaseOperationException("Cannot list the directory of database '" + databaseName
           + "' to archive its TimeSeries sealed stores: a snapshot taken on the assumption that there are none "
           + "would declare every TIMESERIES type without its data");
-    return List.of(sealedFiles);
+    return sealedFiles;
   }
 
   /**
@@ -988,6 +1169,13 @@ public class SnapshotHttpHandler implements HttpHandler {
    * never missed. A symlinked store is refused for the same reason and by the same rule: what must not happen is
    * an archive that silently does not carry a store its schema declares.
    * <p>
+   * <b>A store whose path names a different file fails the ship too (issue #8738).</b> A TimeSeries type dropped and
+   * recreated under the same name after t0 leaves the listed path naming the NEW {@code .ts.sealed}: it reads cleanly,
+   * and archived next to the t0 {@code schema.json} and page files it ships the follower an empty (or foreign) sealed
+   * store for a type whose t0 data lives in the pages - an archive that describes no state the leader ever had, which
+   * the manifest would certify. So each store is checked against the identity it had when listed, once after it is
+   * opened and once after it is read; see {@link ListedSealedStore}.
+   * <p>
    * Failing lands on the path the ship already has for a transfer that dies mid-stream: the manifest is not
    * written, the follower rejects the download (#4831) and retries, and the retry opens its window AFTER the drop,
    * so the second attempt is coherent. The cost is one wasted transfer in the rare case; the alternative is a
@@ -995,23 +1183,115 @@ public class SnapshotHttpHandler implements HttpHandler {
    * <p>
    * Package-private and static so the pairing can be driven from a test without an HTTP exchange or a live cluster.
    */
-  static void addSealedStoresToZip(final ZipOutputStream zipOut, final List<File> sealedFiles,
+  static void addSealedStoresToZip(final ZipOutputStream zipOut, final List<ListedSealedStore> sealedFiles,
       final List<SnapshotManager.ManifestEntry> manifest) throws Exception {
-    for (final File sealedFile : sealedFiles)
+    for (final ListedSealedStore sealedFile : sealedFiles)
       try {
         // NO exists() PRE-CHECK: the open below is the check, so there is no window between asking and reading in
         // which the file can still go away silently
-        addFileToZip(zipOut, sealedFile, manifest, false);
+        addSealedStoreToZip(zipOut, sealedFile, manifest);
       } catch (final FileNotFoundException e) {
-        // ONLY FileNotFoundException, WHICH IS THE ONLY "GONE" THIS CALL CAN RAISE: addFileToZip reaches the file
-        // through Files.isSymbolicLink, which answers false rather than throwing on an I/O error, and then
-        // FileInputStream. A NoSuchFileException arm here would read as a second way for a store to vanish and
-        // there is none (code review on PR #7708). Any other IOException - a real disk error - already fails
-        // the ship, just without this sentence
-        throw new FileNotFoundException("TimeSeries sealed store '" + sealedFile.getName()
+        // ONLY FileNotFoundException, WHICH IS THE ONLY "GONE" THIS CALL CAN RAISE: addSealedStoreToZip reaches the
+        // file through Files.isSymbolicLink, which answers false rather than throwing on an I/O error, then
+        // FileInputStream, and ListedSealedStore maps its own NoSuchFileException to this type. A NoSuchFileException
+        // arm here would read as a second way for a store to vanish and there is none (code review on PR #7708). Any
+        // other IOException - a real disk error, or a store REPLACED since t0 (#8738), which carries its own
+        // message - already fails the ship, just without this sentence
+        throw new FileNotFoundException("TimeSeries sealed store '" + sealedFile.name()
             + "' went away after the snapshot's point in time: the archive would declare its type without its data ("
             + e.getMessage() + ")");
       }
+  }
+
+  /**
+   * Streams one sealed store into the ZIP, refusing a symlink and a file that is not the one listed at t0 (issues
+   * #7671, #8738). The manifest entry is added only once the identity has been re-checked AFTER the read, so a store
+   * rewritten while it streamed fails the ship rather than being certified. Its ZIP entry is already in the stream by
+   * then, which is acceptable only because the failure aborts the ship: the manifest is never written, so the follower
+   * rejects the whole download (#4831, pinned by {@code SnapshotManifestVerificationTest}).
+   */
+  private static void addSealedStoreToZip(final ZipOutputStream zipOut, final ListedSealedStore sealedFile,
+      final List<SnapshotManager.ManifestEntry> manifest) throws Exception {
+    final Path filePath = sealedFile.file().toPath();
+    if (Files.isSymbolicLink(filePath))
+      throw new IOException("Refusing to archive the symlink '" + filePath
+          + "': the entry's content would come from a path this archive does not name");
+
+    // OPENED - AND THE IDENTITY CHECKED - BEFORE THE ENTRY IS STARTED, so a store replaced before the read fails
+    // without leaving a half-written entry behind
+    final SnapshotManager.ManifestEntry entry = streamEntry(zipOut, sealedFile.name(), sealedFile.open());
+    sealedFile.verifyUnchanged(entry.size());
+    manifest.add(entry);
+  }
+
+  /**
+   * Archives the page files of the ship: the window's files when there is one, the registered files frozen on disk
+   * otherwise - the same two sources {@link #estimateUncompressedBytes} sizes.
+   * <p>
+   * An index-compaction temporary ({@code temp_*}) is registered, so both sources carry it, but it is skipped (issue
+   * #8019): the shipped {@code schema.json} still names the files it has not replaced yet, because
+   * {@code removeTempSuffix()} runs before the schema switches over, and on the follower nothing would ever register
+   * or delete it. See {@link #isShippedPageFile(String)}.
+   * <p>
+   * Package-private and static so both branches can be driven from a test without an HTTP exchange.
+   */
+  static void addPageFilesToZip(final ZipOutputStream zipOut, final DatabaseInternal db, final PageSnapshot snapshot,
+      final List<SnapshotManager.ManifestEntry> manifest) throws Exception {
+    if (snapshot != null) {
+      for (final PageSnapshot.SnapshotFile file : snapshot.getFiles())
+        if (isShippedPageFile(file.fileName())) {
+          if (isShippedEmpty(file.fileName()))
+            addBytesToZip(zipOut, file.fileName(), EMPTY_ENTRY, manifest);
+          else
+            addStreamToZip(zipOut, file.fileName(), snapshot.newInputStream(file.fileId()), manifest);
+        }
+    } else
+      for (final ComponentFile file : new ArrayList<>(db.getFileManager().getFiles()))
+        if (file != null && isShippedPageFile(file.getFileName())) {
+          if (isShippedEmpty(file.getFileName())) {
+            final File osFile = file.getOSFile();
+            // THE SAME EXISTENCE AND SYMLINK RULES addFileToZip APPLIES, SO THE TWO KINDS OF ENTRY CANNOT DISAGREE
+            // ABOUT WHICH REGISTERED FILES THE ARCHIVE NAMES
+            if (osFile.exists() && !Files.isSymbolicLink(osFile.toPath()))
+              addBytesToZip(zipOut, osFile.getName(), EMPTY_ENTRY, manifest);
+          } else
+            addFileToZip(zipOut, file.getOSFile(), manifest);
+        }
+  }
+
+  /**
+   * Whether a shipped page file goes out as an EMPTY entry rather than with its pages: an LSM vector index's
+   * {@code .vecgraph} component (issue #9758). Every node builds that graph itself, on the inner instance and without
+   * the WAL (issues #8292, #8905), and vouches for it with plain side files - the {@code .vecgraphfp} manifest, the
+   * {@code .vecordmap} ordinal map and the {@code .vecpq} product quantization - that no snapshot carries. Shipped
+   * with its pages, the graph landed on the follower with no manifest beside it, which the index reads as "persisted
+   * by a version older than #6106" and reuses on the node count alone: an unverified reuse in a healthy cluster, or
+   * wasted bytes when the index is PRODUCT-quantized and the missing {@code .vecpq} forces a rebuild anyway.
+   * <p>
+   * Shipped EMPTY rather than skipped, which is the state of a freshly created index on every node: the follower
+   * keeps the component registered under the leader's file id, so the id space it allocates from stays the leader's,
+   * and its first search builds a graph of its own - with a manifest - from the vectors the index pages DO carry.
+   * <p>
+   * Matched by the final extension ({@link NodeLocalFiles#isVectorGraphComponentFileName}), so a bucket of a type merely
+   * named {@code vecgraph} is still shipped in full.
+   */
+  static boolean isShippedEmpty(final String fileName) {
+    return NodeLocalFiles.isVectorGraphComponentFileName(fileName);
+  }
+
+  /**
+   * Whether a registered page file belongs in the snapshot ZIP: every one except an index-compaction temporary
+   * (issue #8019). The ONE predicate both {@link #addPageFilesToZip} and {@link #estimateUncompressedBytes} apply, so
+   * the size announced to the follower's space check (#7037) cannot drift from the archive actually sent.
+   * <p>
+   * Deliberately applied here and not in {@code PageManager.openSnapshot}: the full backup reads the same window, and
+   * what a backup archive contains is a separate contract (the backup half is #8848).
+   * <p>
+   * Nor anything under the columnar projection root (plan 3, Task 22): the projection is node-local derived state that a
+   * follower rebuilds after an install. It is not a registered file today; the guard keeps a later change from shipping it.
+   */
+  static boolean isShippedPageFile(final String fileName) {
+    return !PaginatedComponent.isTemporaryFileName(fileName) && !ColumnarStore.isProjectionEntry(fileName);
   }
 
   /**
@@ -1041,6 +1321,15 @@ public class SnapshotHttpHandler implements HttpHandler {
    */
   static void addConfigurationToZip(final ZipOutputStream zipOut, final DatabaseInternal db,
       final PageSnapshot snapshot, final List<SnapshotManager.ManifestEntry> manifest) throws Exception {
+    addConfigurationToZip(zipOut, db, snapshot, snapshot != null ? null : readLiveSchemaJson(db.getSchema().getEmbedded(), db.getName()),
+        manifest);
+  }
+
+  /**
+   * @param liveSchemaJson on the fallback path, the {@code schema.json} {@link #captureLive} read, whose sealed stores the ship carries
+   */
+  static void addConfigurationToZip(final ZipOutputStream zipOut, final DatabaseInternal db, final PageSnapshot snapshot,
+      final byte[] liveSchemaJson, final List<SnapshotManager.ManifestEntry> manifest) throws Exception {
     if (snapshot != null) {
       for (final PageSnapshot.SnapshotConfigFile config : snapshot.getConfigurationFiles())
         addBytesToZip(zipOut, config.fileName(), config.content(), manifest);
@@ -1051,9 +1340,8 @@ public class SnapshotHttpHandler implements HttpHandler {
     if (configFile.exists())
       addFileToZip(zipOut, configFile, manifest);
 
-    final File schemaFile = ((LocalSchema) db.getSchema()).getConfigurationFile();
-    if (schemaFile.exists())
-      addFileToZip(zipOut, schemaFile, manifest);
+    if (liveSchemaJson != null)
+      addBytesToZip(zipOut, LocalSchema.SCHEMA_FILE_NAME, liveSchemaJson, manifest);
   }
 
   /**
@@ -1062,43 +1350,22 @@ public class SnapshotHttpHandler implements HttpHandler {
    * exact bytes streamed (via {@link CheckedInputStream}), so they describe what the follower actually
    * receives rather than a separate re-read of the file. Skipped files (absent or symlink) contribute no
    * manifest entry, matching what is sent.
+   * <p>
+   * Skipping is what the page files and the fallback configuration want: a page file absent at t0 has no content at
+   * t0, and the follower's manifest check is over what WAS added. It is not survivable for a TimeSeries sealed store,
+   * whose absence the archive's own {@code schema.json} contradicts, so those go through
+   * {@link #addSealedStoresToZip} instead, which refuses rather than skips (issues #7671, #8738).
    */
   private static void addFileToZip(final ZipOutputStream zipOut, final File inputFile,
       final List<SnapshotManager.ManifestEntry> manifest) throws Exception {
-    addFileToZip(zipOut, inputFile, manifest, true);
-  }
-
-  /**
-   * The same, with the two SKIPS made a caller's decision rather than this method's (issue #7671).
-   * <p>
-   * {@code skippable} is what the page files and the fallback configuration want: a file that is not there, or
-   * that is a symlink this method refuses to follow, is simply left out of the archive. That is survivable for
-   * them - a page file absent at t0 has no content at t0, and the follower's manifest check is over what WAS
-   * added. It is not survivable for a TimeSeries sealed store, whose absence the archive's own {@code schema.json}
-   * contradicts; {@link #addSealedStoresToZip} passes {@code false} and says why there.
-   */
-  private static void addFileToZip(final ZipOutputStream zipOut, final File inputFile,
-      final List<SnapshotManager.ManifestEntry> manifest, final boolean skippable) throws Exception {
-    if (skippable && !inputFile.exists())
+    if (!inputFile.exists())
       return;
     final Path filePath = inputFile.toPath();
     if (Files.isSymbolicLink(filePath)) {
-      if (!skippable)
-        throw new IOException("Refusing to archive the symlink '" + filePath
-            + "': the entry's content would come from a path this archive does not name");
       LogManager.instance().log(SnapshotHttpHandler.class, Level.WARNING, "Skipping symlink in snapshot: %s", filePath);
       return;
     }
-    final ZipEntry entry = new ZipEntry(inputFile.getName());
-    zipOut.putNextEntry(entry);
-    final CRC32 crc = new CRC32();
-    final long size;
-    try (final FileInputStream fis = new FileInputStream(inputFile);
-        final CheckedInputStream cis = new CheckedInputStream(fis, crc)) {
-      size = cis.transferTo(zipOut);
-    }
-    zipOut.closeEntry();
-    manifest.add(new SnapshotManager.ManifestEntry(inputFile.getName(), size, crc.getValue()));
+    addStreamToZip(zipOut, inputFile.getName(), new FileInputStream(inputFile), manifest);
   }
 
   /**
@@ -1107,15 +1374,24 @@ public class SnapshotHttpHandler implements HttpHandler {
    */
   private static void addStreamToZip(final ZipOutputStream zipOut, final String name, final InputStream input,
       final List<SnapshotManager.ManifestEntry> manifest) throws Exception {
-    final ZipEntry entry = new ZipEntry(name);
-    zipOut.putNextEntry(entry);
+    manifest.add(streamEntry(zipOut, name, input));
+  }
+
+  /**
+   * The one place a streamed ZIP entry is written: consumes and closes {@code input}, and returns the manifest record
+   * (name + uncompressed size + CRC32 of the exact bytes streamed) WITHOUT adding it, so a caller with a check to run
+   * after the read - a sealed store's identity (#8738) - can decide whether the entry is certified.
+   */
+  private static SnapshotManager.ManifestEntry streamEntry(final ZipOutputStream zipOut, final String name,
+      final InputStream input) throws Exception {
     final CRC32 crc = new CRC32();
     final long size;
     try (final InputStream in = input; final CheckedInputStream cis = new CheckedInputStream(in, crc)) {
+      zipOut.putNextEntry(new ZipEntry(name));
       size = cis.transferTo(zipOut);
     }
     zipOut.closeEntry();
-    manifest.add(new SnapshotManager.ManifestEntry(name, size, crc.getValue()));
+    return new SnapshotManager.ManifestEntry(name, size, crc.getValue());
   }
 
   /**

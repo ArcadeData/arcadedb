@@ -22,9 +22,12 @@ import com.arcadedb.engine.OperationProgress;
 import com.arcadedb.engine.OperationProgressRegistry;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
-import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.FakeArcadeDBServer;
+import com.arcadedb.server.TestServerHelper;
+import com.arcadedb.server.UnstartedHttpServers;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.security.ServerSecurityUser;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 import io.undertow.server.HttpServerExchange;
 import org.junit.jupiter.api.Test;
@@ -33,11 +36,9 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -48,6 +49,8 @@ import static org.mockito.Mockito.when;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 class GetProgressHandlerTest {
+  @RegisterExtension
+  static final UnstartedHttpServers HTTP_SERVERS = new UnstartedHttpServers();
 
   /**
    * A mocked {@link HttpServer} that also answers {@link HttpServer#getServer()}. The base handler's
@@ -59,11 +62,9 @@ class GetProgressHandlerTest {
    * {@code UngatedHandlerPerTypeAclIT}.
    */
   private HttpServer httpServer() {
-    final HttpServer httpServer = mock(HttpServer.class);
-    final ArcadeDBServer server = mock(ArcadeDBServer.class);
-    when(server.existsDatabase(anyString())).thenReturn(false);
-    when(httpServer.getServer()).thenReturn(server);
-    return httpServer;
+    final FakeArcadeDBServer server = FakeArcadeDBServer.create();
+    server.returns("existsDatabase", false);
+    return HTTP_SERVERS.of(server);
   }
 
   private HttpServerExchange exchangeFor(final String databaseName) {
@@ -79,32 +80,47 @@ class GetProgressHandlerTest {
   }
 
   private ServerSecurityUser userAuthorizedOn(final String... databases) {
-    final ServerSecurityUser user = mock(ServerSecurityUser.class);
-    final Set<String> authorized = Set.of(databases);
-    when(user.canAccessToDatabase(anyString()))
-        .thenAnswer(invocation -> authorized.contains("*") || authorized.contains((String) invocation.getArgument(0)));
-    return user;
+    return TestServerHelper.securityUser("user", databases);
   }
 
   @Test
-  void returnsRunningOperationsForAuthorizedUser() {
+  void returnsRunningOperationsForServerAdministrator() {
+    final JSONObject json = runningOperationAsSeenBy(TestServerHelper.securityUser("root", "*"));
+
+    assertThat(json.getString("operation", "")).isEqualTo("check database fix");
+    assertThat(json.getString("stepName", "")).isEqualTo("Checking vertices 'Account'");
+    assertThat(json.getInt("stepIndex", -1)).isEqualTo(3);
+    assertThat(json.getInt("totalSteps", -1)).isEqualTo(9);
+    assertThat(json.getInt("percentage", -1)).isEqualTo(42);
+  }
+
+  /** This fixture holds no open database, so the types a user other than the administrator may read cannot be asked. */
+  @Test
+  void omitsStepDetailWhenTheReadableTypesAreUnknown() {
+    final JSONObject json = runningOperationAsSeenBy(userAuthorizedOn("progressdb"));
+
+    assertThat(json.getString("operation", "")).isEqualTo("check database fix");
+    assertThat(json.getString("stepName", "")).isEmpty();
+    assertThat(json.getInt("done", -1)).isZero();
+    assertThat(json.getInt("total", 0)).isEqualTo(-1);
+    assertThat(json.getInt("percentage", 0)).isEqualTo(-1);
+    assertThat(json.getInt("stepIndex", -1)).isEqualTo(3);
+    assertThat(json.getInt("totalSteps", -1)).isEqualTo(9);
+  }
+
+  private JSONObject runningOperationAsSeenBy(final ServerSecurityUser user) {
     final GetProgressHandler handler = new GetProgressHandler(httpServer());
 
     final OperationProgress op = OperationProgressRegistry.instance().register("progressdb", "check database fix");
     try {
       op.onProgress("Checking vertices 'Account'", 3, 9, 42, 100);
 
-      final ExecutionResponse response = handler.execute(exchangeFor("progressdb"), userAuthorizedOn("progressdb"), null);
+      final ExecutionResponse response = handler.execute(exchangeFor("progressdb"), user, null);
 
       assertThat(response.getCode()).isEqualTo(200);
       final JSONArray result = new JSONObject(response.getResponse()).getJSONArray("result");
       assertThat(result.length()).isEqualTo(1);
-      final JSONObject json = result.getJSONObject(0);
-      assertThat(json.getString("operation", "")).isEqualTo("check database fix");
-      assertThat(json.getString("stepName", "")).isEqualTo("Checking vertices 'Account'");
-      assertThat(json.getInt("stepIndex", -1)).isEqualTo(3);
-      assertThat(json.getInt("totalSteps", -1)).isEqualTo(9);
-      assertThat(json.getInt("percentage", -1)).isEqualTo(42);
+      return result.getJSONObject(0);
     } finally {
       OperationProgressRegistry.instance().unregister(op);
     }

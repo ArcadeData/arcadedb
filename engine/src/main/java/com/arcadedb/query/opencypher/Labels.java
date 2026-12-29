@@ -19,18 +19,27 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.graph.LinkedVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.VirtualVertex;
 import com.arcadedb.index.Index;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.TimeSeriesType;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -156,6 +165,9 @@ public final class Labels {
    * @return the vertex's labels, sorted alphabetically, empty for an unlabelled node
    */
   public static List<String> getLabels(final Vertex vertex) {
+    // A virtual node (create.vNode, meta.graph) has no schema type: its labels are its own list
+    if (vertex instanceof VirtualVertex virtual)
+      return virtual.getLabels();
     return getLabels(vertex.getType());
   }
 
@@ -177,7 +189,7 @@ public final class Labels {
       return List.of(typeName);
 
     final Set<String> labels = new TreeSet<>();
-    collectLabels(type, labels);
+    collectLabels(type, labels, new HashSet<>());
     return List.copyOf(labels);
   }
 
@@ -191,7 +203,10 @@ public final class Labels {
    * genuine supertype named {@code V} - the openCypher TCK writes exactly that in {@code (b:U:V:W:X:Y:Z)}, and
    * with {@code V} no longer a sentinel it is reported like any other label.
    */
-  private static void collectLabels(final DocumentType type, final Set<String> out) {
+  private static void collectLabels(final DocumentType type, final Set<String> out, final Set<String> visited) {
+    // A type reached through more than one path is read once: what it adds is the same on every one of them
+    if (!visited.add(type.getName()))
+      return;
     final List<DocumentType> superTypes = type.getSuperTypes();
     if (isBaseVertexTypeName(type.getName())) {
       // The sentinel is never a label, however deep in the hierarchy it appears - unlike V/Vertex before it, it
@@ -199,13 +214,13 @@ public final class Labels {
       // way there is one for a genuine supertype named V (issue #6395). Recurse past it rather than stopping: a
       // type that extends it may still extend something else worth reporting.
       for (int i = 0; i < superTypes.size(); i++)
-        collectLabels(superTypes.get(i), out);
+        collectLabels(superTypes.get(i), out, visited);
       return;
     }
     if (!isLabelComposite(type, superTypes))
       out.add(type.getName());
     for (int i = 0; i < superTypes.size(); i++)
-      collectLabels(superTypes.get(i), out);
+      collectLabels(superTypes.get(i), out, visited);
   }
 
   /**
@@ -224,7 +239,11 @@ public final class Labels {
    * @return the minimal label set that reproduces the vertex's current type, sorted alphabetically
    */
   public static List<String> getOwnLabels(final Vertex vertex) {
-    final DocumentType type = vertex.getType();
+    return getOwnLabels(vertex.getType());
+  }
+
+  /** The own labels a vertex of {@code type} carries: see {@link #getOwnLabels(Vertex)}. */
+  public static List<String> getOwnLabels(final DocumentType type) {
     final String typeName = type.getName();
 
     if (isBaseVertexTypeName(typeName))
@@ -233,7 +252,7 @@ public final class Labels {
       return List.of(typeName);
 
     final Set<String> labels = new TreeSet<>();
-    collectOwnLabels(type, labels);
+    collectOwnLabels(type, labels, new HashSet<>());
     return List.copyOf(labels);
   }
 
@@ -241,14 +260,17 @@ public final class Labels {
    * Walks down through composite types only: an ordinary type stops the walk and contributes its own name, because
    * its ancestors are reached from it and do not have to be listed alongside it.
    */
-  private static void collectOwnLabels(final DocumentType type, final Set<String> out) {
+  private static void collectOwnLabels(final DocumentType type, final Set<String> out, final Set<String> visited) {
+    // A type reached through more than one path is read once: what it adds is the same on every one of them
+    if (!visited.add(type.getName()))
+      return;
     final List<DocumentType> superTypes = type.getSuperTypes();
     if (isBaseVertexTypeName(type.getName())) {
       // Symmetric with collectLabels: a composite that happens to inherit the sentinel through one of its own
       // supertypes (the Neo4j importer's shared root, reached through a label type) must not have it show
       // through a relabelling's own-label set either.
       for (int i = 0; i < superTypes.size(); i++)
-        collectOwnLabels(superTypes.get(i), out);
+        collectOwnLabels(superTypes.get(i), out, visited);
       return;
     }
     if (!isLabelComposite(type, superTypes)) {
@@ -256,7 +278,7 @@ public final class Labels {
       return;
     }
     for (int i = 0; i < superTypes.size(); i++)
-      collectOwnLabels(superTypes.get(i), out);
+      collectOwnLabels(superTypes.get(i), out, visited);
   }
 
   /**
@@ -387,6 +409,10 @@ public final class Labels {
    * @return true if the vertex has the specified label
    */
   public static boolean hasLabel(final Vertex vertex, final String label) {
+    if (vertex instanceof VirtualVertex virtual)
+      return virtual.getLabels().contains(label);
+    if (vertex instanceof LinkedVertex)
+      checkReadableWhereLinked(vertex, List.of(label));
     return vertex.getType().instanceOf(label);
   }
 
@@ -408,7 +434,29 @@ public final class Labels {
    * @return true when the vertex satisfies the label constraint
    */
   public static boolean matches(final Vertex vertex, final List<String> labels, final boolean disjunction) {
+    if (vertex instanceof VirtualVertex virtual) {
+      if (labels == null || labels.isEmpty())
+        return true;
+      final List<String> own = virtual.getLabels();
+      if (!disjunction)
+        return own.containsAll(labels);
+      for (int i = 0; i < labels.size(); i++)
+        if (own.contains(labels.get(i)))
+          return true;
+      return false;
+    }
+    if (vertex instanceof LinkedVertex)
+      checkReadableWhereLinked(vertex, labels);
     return matches(vertex.getType(), labels, disjunction);
+  }
+
+  /**
+   * Refuses the caller who may not read one of the labels in the database of a linked vertex, whether the vertex carries it or not, as the
+   * scan of a label of this database does.
+   */
+  private static void checkReadableWhereLinked(final Vertex vertex, final List<String> labels) {
+    if (labels != null && !labels.isEmpty())
+      DatabaseLinks.typeOf(vertex.getDatabase(), vertex.getIdentity(), labels);
   }
 
   /**
@@ -504,7 +552,7 @@ public final class Labels {
    * rejects everything (issue #6338).
    */
   public static boolean canMatchInSchema(final Schema schema, final List<String> labels, final boolean disjunction) {
-    if (labels == null || labels.isEmpty())
+    if (labels == null || labels.isEmpty() || DatabaseLinks.hasLinks(schema))
       return true;
     if (disjunction) {
       for (int i = 0; i < labels.size(); i++)
@@ -514,6 +562,57 @@ public final class Labels {
     }
     for (int i = 0; i < labels.size(); i++)
       if (!schema.existsType(labels.get(i)))
+        return false;
+    return true;
+  }
+
+  /**
+   * Whether no vertex can satisfy both label sets, as the schema proves it: no type carries a label of each.
+   * <p>
+   * The answer is a proof and not a filter: the caller concludes from it that two hops cannot be the same relationship, so a wrong
+   * "yes" drops or repeats matches (issue #6322). {@code (a:A:B)} requires both labels, so one of them disjoint from one the other set
+   * requires is enough. {@code (a:A|B)} requires either, so every alternative has to be disjoint. An empty set, or a label the
+   * schema does not have, proves nothing.
+   *
+   * @param disjunction1 whether {@code labels1} were written as alternatives ({@code A|B}) rather than as a conjunction
+   * @param disjunction2 the same for {@code labels2}
+   */
+  public static boolean areDisjoint(final Schema schema, final List<String> labels1, final boolean disjunction1,
+      final List<String> labels2, final boolean disjunction2) {
+    if (labels1.isEmpty() || labels2.isEmpty())
+      return false;
+    if (disjunction1 && labels1.size() > 1) {
+      for (final String alternative : labels1)
+        if (!areDisjoint(schema, List.of(alternative), false, labels2, disjunction2))
+          return false;
+      return true;
+    }
+    if (disjunction2 && labels2.size() > 1) {
+      for (final String alternative : labels2)
+        if (!areDisjoint(schema, labels1, false, List.of(alternative), false))
+          return false;
+      return true;
+    }
+    for (final String label1 : labels1)
+      for (final String label2 : labels2)
+        if (areTypesDisjoint(schema, label1, label2))
+          return true;
+    return false;
+  }
+
+  /**
+   * Whether no record can be of both types, vertex or edge types alike: neither extends the other, and no type extends both. False
+   * when the schema has not got one of them.
+   */
+  public static boolean areTypesDisjoint(final Schema schema, final String name1, final String name2) {
+    if (name1.equals(name2))
+      return false;
+    final DocumentType type1 = schema.getTypeOrNull(name1);
+    final DocumentType type2 = schema.getTypeOrNull(name2);
+    if (type1 == null || type2 == null || type1.instanceOf(name2) || type2.instanceOf(name1))
+      return false;
+    for (final DocumentType type : schema.getTypes())
+      if (type.instanceOf(name1) && type.instanceOf(name2))
         return false;
     return true;
   }
@@ -571,8 +670,12 @@ public final class Labels {
       final String label = labels.get(0);
       // A type name that names an edge or document type is not a label: labels and relationship types are separate
       // namespaces in Cypher, so such a pattern matches no node rather than yielding records that are not vertices.
-      if (!(schema.getTypeOrNull(label) instanceof VertexType))
+      final DocumentType type = schema.getTypeOrNull(label);
+      if (!(type instanceof VertexType)) {
+        // ...except a time-series type, whose samples a query asking for them would silently never see (issue #10440)
+        requireNotTimeSeriesType(type, "label");
         return Collections.emptyIterator();
+      }
       return database.iterateType(label, true);
     }
 
@@ -585,13 +688,33 @@ public final class Labels {
   }
 
   /**
+   * Refuses a node label or relationship type that names a TIMESERIES type (issue #10440). Time-series samples are
+   * stored in their own engine, not as records of the type's buckets, and they are neither vertices nor edges, so a
+   * pattern naming the type can match nothing. Answering that as zero rows reads as "there is no data", while SQL
+   * over the same type returns the samples, so the pattern is an error instead.
+   *
+   * @param type the type the name resolves to, or {@code null} when it names none
+   * @param kind {@code "label"} or {@code "relationship type"}, for the message
+   *
+   * @throws CommandSemanticException when {@code type} is a time-series type
+   */
+  public static void requireNotTimeSeriesType(final DocumentType type, final String kind) {
+    if (type instanceof TimeSeriesType)
+      throw new CommandSemanticException("Cypher cannot match the " + kind + " '" + type.getName() + "', a TIMESERIES type: "
+          + "time-series samples are neither nodes nor relationships. Query it with SQL (SELECT FROM `" + type.getName()
+          + "`) or PromQL instead");
+  }
+
+  /**
    * Walks a list of types one after the other, opening each type's iterator only when the previous one is drained.
    */
-  private static final class ChainedTypeIterator implements Iterator<Record> {
+  private static final class ChainedTypeIterator implements Iterator<Record>, ScanPressureReporter {
     private final Database           database;
     private final List<DocumentType> types;
     private       int                nextType = 0;
     private       Iterator<Record>   current  = Collections.emptyIterator();
+    // The batches the types already drained read under memory pressure
+    private       long               shrunk   = 0;
 
     private ChainedTypeIterator(final Database database, final List<DocumentType> types) {
       this.database = database;
@@ -600,9 +723,22 @@ public final class Labels {
 
     @Override
     public boolean hasNext() {
-      while (!current.hasNext() && nextType < types.size())
+      while (!current.hasNext() && nextType < types.size()) {
+        shrunk = getBudgetShrunkBatches();
         current = database.iterateType(types.get(nextType++).getName(), false);
+      }
       return current.hasNext();
+    }
+
+    @Override
+    public long getBudgetShrunkBatches() {
+      return current instanceof ScanPressureReporter reporter ? shrunk + reporter.getBudgetShrunkBatches() : shrunk;
+    }
+
+    @Override
+    public void releaseReadAhead() {
+      if (current instanceof ScanPressureReporter reporter)
+        reporter.releaseReadAhead();
     }
 
     @Override
@@ -614,11 +750,110 @@ public final class Labels {
   }
 
   /**
+   * Appends the label(s) a Cypher 25 dynamic label expression evaluated to on a READ path - a pattern
+   * {@code (n:$(expr))}, a relationship type {@code [:$(expr)]}, a predicate {@code n:$(expr)}. Every read consumer resolves
+   * through here so a dynamic label means the same thing to all of them (issue #11776).
+   * <p>
+   * The value must be a {@code STRING NOT NULL} (one label) or a {@code LIST<STRING NOT NULL> NOT NULL} (that many labels,
+   * none for an empty list), as the Cypher manual states and Neo4j enforces. Anything else is a type error (issue #12338):
+   * {@code null} used to add no label, so a missing {@code $label} parameter turned {@code MATCH (n:$($label))} into a match of
+   * the whole graph (and a {@code DELETE} after it into a delete of it), and any other value was {@code toString()}-ed into a
+   * label name. The NAME is not validated: a label nobody carries matches nothing, which is the answer (see
+   * {@link #appendDynamicLabels} for the write side, which also checks that a type can be created under it).
+   *
+   * @param target the list to append to
+   * @param value  the value the dynamic label expression evaluated to
+   *
+   * @return false when the value is an empty list, which appends nothing: an operand of a disjunction that is the empty
+   * conjunction, true for every element, so the disjunction places no constraint at all
+   *
+   * @throws TypeMismatchException when the value is not a string or a list of strings
+   */
+  public static boolean appendDynamicMatchLabels(final List<String> target, final Object value) {
+    if (value instanceof String label)
+      return target.add(label);
+    final int before = target.size();
+    if (value instanceof Iterable<?> iterable) {
+      for (final Object item : iterable)
+        target.add(requireDynamicMatchLabel(item));
+    } else if (value instanceof Object[] array) {
+      for (final Object item : array)
+        target.add(requireDynamicMatchLabel(item));
+    } else
+      throw dynamicMatchLabelTypeError(value, false);
+    return target.size() > before;
+  }
+
+  /**
+   * Whether an element of {@code type} satisfies a dynamic label that evaluated to {@code value}: {@code $all(expr)} (the
+   * same as {@code $(expr)}) when {@code any} is false, {@code $any(expr)} when it is true. The value is checked as
+   * {@link #appendDynamicMatchLabels} checks it, every element of a list included, without building the label list: a
+   * per-row label predicate asks this for every element it filters. {@code $all} of an empty list holds and {@code $any} of
+   * one does not, as in Neo4j.
+   *
+   * @throws TypeMismatchException when the value is not a string or a list of strings
+   */
+  public static boolean matchesDynamicLabels(final DocumentType type, final Object value, final boolean any) {
+    if (value instanceof String label)
+      return type.instanceOf(label);
+    // the answer stays !any until one label decides it, and every element is still type-checked after that
+    boolean result = !any;
+    if (value instanceof Iterable<?> iterable) {
+      for (final Object item : iterable)
+        if (type.instanceOf(requireDynamicMatchLabel(item)) == any)
+          result = any;
+    } else if (value instanceof Object[] array) {
+      for (final Object item : array)
+        if (type.instanceOf(requireDynamicMatchLabel(item)) == any)
+          result = any;
+    } else
+      throw dynamicMatchLabelTypeError(value, false);
+    return result;
+  }
+
+  /**
+   * The same read as {@link #matchesDynamicLabels(DocumentType, Object, boolean)} for an element that has no schema type
+   * and carries exactly the labels {@code own}: a virtual node or relationship (issue #12109).
+   *
+   * @throws TypeMismatchException when the value is not a string or a list of strings
+   */
+  public static boolean matchesDynamicLabels(final Collection<String> own, final Object value, final boolean any) {
+    if (value instanceof String label)
+      return own.contains(label);
+    boolean result = !any;
+    if (value instanceof Iterable<?> iterable) {
+      for (final Object item : iterable)
+        if (own.contains(requireDynamicMatchLabel(item)) == any)
+          result = any;
+    } else if (value instanceof Object[] array) {
+      for (final Object item : array)
+        if (own.contains(requireDynamicMatchLabel(item)) == any)
+          result = any;
+    } else
+      throw dynamicMatchLabelTypeError(value, false);
+    return result;
+  }
+
+  private static String requireDynamicMatchLabel(final Object item) {
+    if (item instanceof String label)
+      return label;
+    throw dynamicMatchLabelTypeError(item, true);
+  }
+
+  private static TypeMismatchException dynamicMatchLabelTypeError(final Object offender, final boolean listElement) {
+    final String kind = offender == null ? "null" : offender.getClass().getSimpleName() + " (" + offender + ")";
+    return new TypeMismatchException("TypeError: a dynamic label or relationship type $(...) must evaluate to a STRING or a "
+        + "LIST<STRING> with no null element, but " + (listElement ? "the list contains " : "it evaluated to ") + kind);
+  }
+
+  /**
    * Appends the label(s) a Cypher 25 dynamic label expression - {@code SET n:$(expr)}, {@code REMOVE n:$(expr)} -
    * evaluated to, validating each one as a name a type can actually be created under.
    * <p>
    * The contract on the value follows Neo4j: a string is one label, a list (or array) of strings is that many
-   * labels, and {@code null} contributes nothing. Anything else is refused rather than coerced.
+   * labels. {@code null}, or a {@code null} entry of a list, is refused as anything else is, rather than contributing nothing: a
+   * missing {@code $label} parameter would otherwise create an unlabelled node, set nothing, and make {@code MERGE (n:$($label)
+   * {id: 5})} match a node of any label (issue #13983); the read paths refuse it since #12338.
    * <p>
    * The write clauses validate where the read clauses ({@code MatchNodeStep} and friends) deliberately do not:
    * a nonsense label in a pattern matches nothing and is harmless, whereas the same value on a write path becomes
@@ -634,20 +869,15 @@ public final class Labels {
    * @throws CommandSemanticException when the value, or an entry of it, cannot be used as a label
    */
   public static void appendDynamicLabels(final List<String> target, final Object value, final String clause) {
-    if (value == null)
-      return;
-
     if (value instanceof Iterable<?> iterable) {
       for (final Object item : iterable)
-        if (item != null)
-          target.add(requireUsableLabel(item, clause));
+        target.add(requireUsableLabel(item, clause));
       return;
     }
 
     if (value instanceof Object[] array) {
       for (final Object item : array)
-        if (item != null)
-          target.add(requireUsableLabel(item, clause));
+        target.add(requireUsableLabel(item, clause));
       return;
     }
 
@@ -655,6 +885,9 @@ public final class Labels {
   }
 
   private static String requireUsableLabel(final Object value, final String clause) {
+    if (value == null)
+      throw new CommandSemanticException("A dynamic label expression in " + clause + " must evaluate to a string or a "
+          + "list of strings, but it evaluated to null");
     if (!(value instanceof String label))
       throw new CommandSemanticException("A dynamic label expression in " + clause + " must evaluate to a string or a "
           + "list of strings, but it evaluated to " + value.getClass().getSimpleName() + " (" + value + ")");
@@ -820,6 +1053,61 @@ public final class Labels {
 
     final String compositeTypeName = String.join(LABEL_SEPARATOR, uniqueLabels);
 
+    // ONE SCHEMA PUBLICATION FOR THE WHOLE LABEL SET (issue #10537): every label that is missing and then the composite used to be a
+    // frame of their own, so CREATE (n:A:B) on two new labels shipped three schema entries under Raft, which a follower asking the
+    // leader for the type in a transaction that had already written reads as somebody else's schema change. The frame is opened only
+    // when something is missing: on labels that all exist and whose composite is complete this runs on every CREATE and MERGE, and
+    // must not take the database write lock, nor ask for the right to change the schema, to find that out.
+    if (isCompositeInPlace(schema, uniqueLabels, compositeTypeName)) {
+      createCompositeType(schema, uniqueLabels, compositeTypeName);
+      return compositeTypeName;
+    }
+
+    // A replica in a transaction its client opened cannot make the types itself, and a local frame would be refused before the builder
+    // below could ask the leader (issue #11063): the leader makes them all in one frame, and what is left here finds them in place.
+    // Asked also for a composite that exists but is incomplete, a label type missing or not linked (issue #11064): the leader completes it
+    if (((DatabaseInternal) schema.getEmbedded().getDatabase()).getWrappedDatabaseInstance()
+        .createMissingTypeOnTheLeader(compositeTypeName, () -> ensureLabelTypesStatement(uniqueLabels))
+        && isCompositeInPlace(schema, uniqueLabels, compositeTypeName)) {
+      createCompositeType(schema, uniqueLabels, compositeTypeName);
+      return compositeTypeName;
+    }
+
+    // The async quiescence OUTSIDE the frame, which holds the database write lock the workers need to commit their batch: linking a
+    // super type that has indexes waits for them to drain. Reentrant, so the builder inside rides on it
+    try (final AsyncQuiesce asyncPaused = ((DatabaseInternal) schema.getEmbedded().getDatabase()).quiesceAsync()) {
+      schema.bulkChange(() -> createCompositeType(schema, uniqueLabels, compositeTypeName));
+    }
+
+    return compositeTypeName;
+  }
+
+  /** The statement that has the leader make the types of a label set in one schema frame, see {@code SQLFunctionEnsureLabelTypes}. */
+  public static String ensureLabelTypesStatement(final Set<String> uniqueLabels) {
+    final StringBuilder sql = new StringBuilder("SELECT ensureLabelTypes([");
+    boolean first = true;
+    for (final String label : uniqueLabels) {
+      if (!first)
+        sql.append(", ");
+      first = false;
+      sql.append('\'').append(label.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")).append('\'');
+    }
+    return sql.append("]) AS created").toString();
+  }
+
+  /** True when every label is a type, and so is the composite, which already inherits each of them: nothing to create or link. */
+  private static boolean isCompositeInPlace(final Schema schema, final Set<String> uniqueLabels, final String compositeTypeName) {
+    if (!schema.existsType(compositeTypeName))
+      return false;
+
+    final DocumentType composite = schema.getType(compositeTypeName);
+    for (final String label : uniqueLabels)
+      if (!schema.existsType(label) || !composite.instanceOf(label))
+        return false;
+    return true;
+  }
+
+  private static void createCompositeType(final Schema schema, final Set<String> uniqueLabels, final String compositeTypeName) {
     // Always ensure all base types exist first, regardless of whether
     // the composite type already exists. This fixes GitHub issue #3266
     // where pre-existing composite types would prevent label type creation.
@@ -827,30 +1115,18 @@ public final class Labels {
       schema.getOrCreateVertexType(label);
     }
 
-    if (!schema.existsType(compositeTypeName)) {
-      // Create composite type extending all labels
-      // Use the builder to add multiple supertypes
-      var builder = schema.buildVertexType()
-          .withName(compositeTypeName);
-
-      // Add each unique label as a supertype
-      for (final String label : uniqueLabels) {
+    // IF NOT EXISTS, whatever the schema looked like a moment ago: a type a statement needs implicitly is ensured, so another
+    // writer creating the same composite concurrently is never an error for either of them (issue #10145). The builder
+    // answers every case under the schema lock: missing (created extending every label), already complete (returned), and
+    // created by hand without inheritance (the missing super types linked, issue #3266). The lookup below only spares a label
+    // the existing type already inherits, directly or through another label, from being linked a second time (the builder
+    // knows direct super types only); it decides nothing, so a type created right after it is still answered by the builder
+    final DocumentType existing = schema.existsType(compositeTypeName) ? schema.getType(compositeTypeName) : null;
+    var builder = schema.buildVertexType().withName(compositeTypeName).withIgnoreIfExists(true);
+    for (final String label : uniqueLabels)
+      if (existing == null || !existing.instanceOf(label))
         builder = builder.withSuperType(label);
-      }
-
-      builder.create();
-    } else {
-      // Composite type already exists - ensure it has correct supertypes
-      // This handles the case where the type was created manually without inheritance
-      final var existingType = schema.getType(compositeTypeName);
-      for (final String label : uniqueLabels) {
-        if (!existingType.instanceOf(label)) {
-          existingType.addSuperType(label);
-        }
-      }
-    }
-
-    return compositeTypeName;
+    builder.create();
   }
 
   /**

@@ -30,6 +30,8 @@ public class IndexStatistics {
   private final boolean isUnique;
   private final String indexName;
   private final boolean caseInsensitive;
+  private final boolean ordered;
+  private final boolean answersIsNotNull;
 
   public IndexStatistics(final String typeName, final List<String> propertyNames,
                         final boolean isUnique, final String indexName) {
@@ -38,11 +40,32 @@ public class IndexStatistics {
 
   public IndexStatistics(final String typeName, final List<String> propertyNames,
                         final boolean isUnique, final String indexName, final boolean caseInsensitive) {
+    this(typeName, propertyNames, isUnique, indexName, caseInsensitive, true);
+  }
+
+  public IndexStatistics(final String typeName, final List<String> propertyNames,
+                        final boolean isUnique, final String indexName, final boolean caseInsensitive, final boolean ordered) {
+    this(typeName, propertyNames, isUnique, indexName, caseInsensitive, ordered, false);
+  }
+
+  public IndexStatistics(final String typeName, final List<String> propertyNames,
+                        final boolean isUnique, final String indexName, final boolean caseInsensitive, final boolean ordered,
+                        final boolean answersIsNotNull) {
+    this.ordered = ordered;
     this.typeName = typeName;
     this.propertyNames = propertyNames;
     this.isUnique = isUnique;
     this.indexName = indexName;
     this.caseInsensitive = caseInsensitive;
+    this.answersIsNotNull = answersIsNotNull;
+  }
+
+  /**
+   * Whether iterating the whole index reads each vertex whose (only) indexed property is not null exactly once, and no other
+   * one: what {@code n.property IS NOT NULL} asks for (issue #12285). See {@code SelectExecutionPlanner.isNotNullIndexProperty}.
+   */
+  public boolean answersIsNotNull() {
+    return answersIsNotNull;
   }
 
   /**
@@ -50,6 +73,14 @@ public class IndexStatistics {
    */
   public boolean isCaseInsensitive() {
     return caseInsensitive;
+  }
+
+  /**
+   * Whether the index can be read in key order, which a range needs: a hash index answers an equality and nothing else
+   * (issue #8835).
+   */
+  public boolean isOrdered() {
+    return ordered;
   }
 
   /**

@@ -23,11 +23,11 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.PeerRequest;
 import com.arcadedb.server.http.handler.LeaderDial;
 import org.apache.ratis.server.protocol.TermIndex;
 
 import java.io.IOException;
-import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -58,8 +58,24 @@ import java.util.logging.Level;
  */
 public final class LeaderDatabaseQuery {
 
-  /** A single database entry reported by a peer. {@code lastTxId} is {@code -1} when unknown/unreadable. */
+  /**
+   * A single database entry reported by a peer. {@code lastTxId} is {@link #UNREADABLE} when the peer reported it could
+   * not read the database, and {@link #NOT_REPORTED} in a names-only answer (issue #15526), which reads nothing.
+   */
   public record DatabaseInfo(String name, long lastTxId) {
+    /** The peer listed the database but could not read its state, so it is no usable snapshot source. */
+    public static final long UNREADABLE   = -1L;
+    /** The peer listed the database by name alone (issue #15526): nothing was read, so nothing is known against it. */
+    public static final long NOT_REPORTED = -2L;
+
+    public DatabaseInfo(final String name) {
+      this(name, NOT_REPORTED);
+    }
+
+    /** Whether the peer reported it could not read this database (a full listing only; a name alone is never that). */
+    public boolean unreadable() {
+      return lastTxId == UNREADABLE;
+    }
   }
 
   /**
@@ -96,7 +112,11 @@ public final class LeaderDatabaseQuery {
   }
 
   /**
-   * Synchronously queries a peer for the list of databases it holds.
+   * Synchronously queries a peer for the names of the databases it holds, with its snapshot marker (issue #15526). Sets
+   * {@code namesOnly}, so the peer opens and hashes nothing: the answer costs the same whatever the databases hold, where
+   * the fingerprinting one grows with the data and timed out on a large leader. A peer that predates the flag ignores it
+   * and answers in full (with {@code lastTxId}, and {@link DatabaseInfo#UNREADABLE} for a database it could not read),
+   * which reads the same.
    *
    * @param expectedPeerId the id of the peer the address is meant to reach. The answer names the node that wrote it,
    *                     and one written by any other node is refused with {@link WrongPeerAnsweredException} (issue
@@ -112,9 +132,10 @@ public final class LeaderDatabaseQuery {
    * @throws IOException          on transport error or a non-200 response.
    * @throws InterruptedException if the calling thread is interrupted while waiting.
    */
-  public static BootstrapState fetch(final String expectedPeerId, final String httpAddr, final String httpsAddr, final String clusterToken,
-      final long timeoutMs, final ArcadeDBServer server) throws IOException, InterruptedException {
-    return send(expectedPeerId, httpAddr, httpsAddr, clusterToken, timeoutMs, server, "{}");
+  public static BootstrapState fetchDatabaseNames(final String expectedPeerId, final String httpAddr, final String httpsAddr,
+      final String clusterToken, final long timeoutMs, final ArcadeDBServer server) throws IOException, InterruptedException {
+    return send(expectedPeerId, httpAddr, httpsAddr, clusterToken, timeoutMs, server,
+        new JSONObject().put(PostBootstrapStateHandler.NAMES_ONLY, true).toString());
   }
 
   /**
@@ -136,20 +157,13 @@ public final class LeaderDatabaseQuery {
     final Endpoint endpoint = chooseEndpoint(httpAddr, httpsAddr, useSSL);
     if (endpoint == null)
       throw new IOException("no peer address available for bootstrap-state query");
-    if (useSSL && !endpoint.https())
-      // One latch across every dial that can fall back this way, rather than one per dial: they say the same
-      // thing and are fixed by the same setting, so three copies would only bury the first (issue #7546).
-      PlainHttpFallbackNotice.sayOnce(LeaderDatabaseQuery.class, "querying its database list");
-
-    final HttpRequest.Builder builder = HttpRequest.newBuilder()
-        .uri(URI.create(endpoint.url()))
+    // A plain endpoint under SSL is said once, by the same latch every other dial that can fall back uses (issue #7546).
+    final HttpRequest request = PeerRequest.newRequest(endpoint.url(), useSSL, LeaderDatabaseQuery.class,
+            "querying its database list", clusterToken)
         .timeout(Duration.ofMillis(timeoutMs))
         .header("Content-Type", "application/json")
-        .POST(HttpRequest.BodyPublishers.ofString(body));
-    if (clusterToken != null && !clusterToken.isBlank())
-      builder.header("X-ArcadeDB-Cluster-Token", clusterToken);
-    builder.header("X-ArcadeDB-Forwarded-User", RaftHAServer.FORWARDED_ROOT_USER);
-    final HttpRequest request = builder.build();
+        .POST(HttpRequest.BodyPublishers.ofString(body))
+        .build();
 
     if (endpoint.https()) {
       // A dedicated client carrying the cluster trust context. HttpClient is AutoCloseable on Java 21, so the
@@ -217,7 +231,9 @@ public final class LeaderDatabaseQuery {
     final List<DatabaseInfo> out = new ArrayList<>(dbs.length());
     for (int i = 0; i < dbs.length(); i++) {
       final JSONObject db = dbs.getJSONObject(i);
-      out.add(new DatabaseInfo(db.getString("name"), db.getLong("lastTxId", -1L)));
+      // A names-only answer carries no lastTxId: absent is "not reported", never "unreadable", which a peer that could
+      // not read a database states explicitly with -1 (issue #15526)
+      out.add(new DatabaseInfo(db.getString("name"), db.getLong("lastTxId", DatabaseInfo.NOT_REPORTED)));
     }
 
     // snapshotIndex is absent/-1 when the peer has not taken a Raft snapshot yet (issue #8360).

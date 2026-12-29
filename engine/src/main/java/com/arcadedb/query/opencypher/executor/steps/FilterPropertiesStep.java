@@ -25,6 +25,7 @@ import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ParallelRecordScan;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.BinaryComparator;
@@ -41,7 +42,7 @@ import java.util.regex.Pattern;
  * Phase 3: Simple property comparison (n.prop > value)
  * TODO: Full expression evaluation in later phases
  */
-public class FilterPropertiesStep extends AbstractExecutionStep {
+public class FilterPropertiesStep extends AbstractExecutionStep implements ParallelRowSource {
   private final WhereClause whereClause;
 
   // Simple pattern for basic property comparisons: variable.property operator value
@@ -50,6 +51,10 @@ public class FilterPropertiesStep extends AbstractExecutionStep {
   public FilterPropertiesStep(final WhereClause whereClause, final CommandContext context) {
     super(context);
     this.whereClause = whereClause;
+  }
+
+  public WhereClause getWhereClause() {
+    return whereClause;
   }
 
   @Override
@@ -61,11 +66,20 @@ public class FilterPropertiesStep extends AbstractExecutionStep {
       private final List<Result> buffer = new ArrayList<>();
       private int bufferIndex = 0;
       private boolean finished = false;
+      // The failure of a row met after others passed into the buffer: raised once those are consumed (issue #13683)
+      private RuntimeException pendingFailure;
 
       @Override
       public boolean hasNext() {
         if (bufferIndex < buffer.size()) {
           return true;
+        }
+
+        if (pendingFailure != null) {
+          final RuntimeException failure = pendingFailure;
+          pendingFailure = null;
+          finished = true;
+          throw failure;
         }
 
         if (finished) {
@@ -94,7 +108,24 @@ public class FilterPropertiesStep extends AbstractExecutionStep {
           prevResults = prev.syncPull(context, nRecords);
         }
 
-        // Fetch and filter up to n results from previous step
+        try {
+          fillBuffer(n);
+        } catch (final RuntimeException e) {
+          // The rows that passed before the failing one are the consumer's first: the failure is raised when it reaches it, as a
+          // streaming executor does (issue #13683). A failure on the first row of the batch has nothing to hold back
+          if (buffer.isEmpty())
+            throw e;
+          pendingFailure = e;
+          return;
+        }
+
+        // A full buffer leaves the input unasked: asking it would read its next batch ahead of any demand (issue #11082)
+        if (buffer.size() < n)
+          finished = true;
+      }
+
+      /** Filters up to {@code n} rows of the previous step into the buffer. */
+      private void fillBuffer(final int n) {
         while (buffer.size() < n && prevResults.hasNext()) {
           final Result result = prevResults.next();
           final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -111,10 +142,6 @@ public class FilterPropertiesStep extends AbstractExecutionStep {
               cost += System.nanoTime() - begin;
           }
         }
-
-        if (!prevResults.hasNext()) {
-          finished = true;
-        }
       }
 
       @Override
@@ -122,6 +149,26 @@ public class FilterPropertiesStep extends AbstractExecutionStep {
         FilterPropertiesStep.this.close();
       }
     };
+  }
+
+  /**
+   * A filter the workers can take over only as a condition of the new expression framework: the legacy string
+   * fallback of {@link #evaluateCondition} stays on the calling thread.
+   */
+  @Override
+  public String parallelVariable() {
+    return whereClause != null && whereClause.getConditionExpression() != null && prev instanceof ParallelRowSource source ?
+        source.parallelVariable() : null;
+  }
+
+  @Override
+  public ParallelRecordScan planParallelRows(final CommandContext context, final List<BooleanExpression> filters) {
+    if (parallelVariable() == null)
+      return null;
+    final List<BooleanExpression> all = new ArrayList<>(filters.size() + 1);
+    all.addAll(filters);
+    all.add(whereClause.getConditionExpression());
+    return ((ParallelRowSource) prev).planParallelRows(context, all);
   }
 
   /**

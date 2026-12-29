@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.PageSnapshot;
+import com.arcadedb.query.opencypher.planner.OptimizerFailures;
 import com.arcadedb.utility.FileUtils;
 import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.Gauge;
@@ -57,7 +58,8 @@ class EngineMetricsBinderTest {
     for (final String name : new String[] { "arcadedb.engine.page.cache.hits", "arcadedb.engine.page.cache.misses",
         "arcadedb.engine.pages.read", "arcadedb.engine.pages.written", "arcadedb.engine.wal.bytes.written",
         "arcadedb.engine.mvcc.conflicts", "arcadedb.engine.page.merges.edge.append", "arcadedb.engine.page.merges.slot",
-        "arcadedb.engine.page.merges.declined", "arcadedb.engine.tx.write", "arcadedb.engine.tx.read",
+        "arcadedb.engine.page.merges.declined", "arcadedb.engine.page.merges.edge.list.head", "arcadedb.engine.tx.write",
+        "arcadedb.engine.tx.read",
         "arcadedb.engine.tx.rollbacks", "arcadedb.engine.queries", "arcadedb.engine.commands",
         "arcadedb.engine.snapshot.windows.opened", "arcadedb.engine.snapshot.windows.invalidated",
         "arcadedb.engine.snapshot.preimages.captured",
@@ -69,12 +71,31 @@ class EngineMetricsBinderTest {
         // #6217: the read-path twin of the page merges above
         "arcadedb.engine.record.chunked.read.revalidations", "arcadedb.engine.record.chunked.read.retries",
         // #6526: async batch transactions cut short by a durability-flag change
-        "arcadedb.engine.async.boundary.commits" }) {
+        "arcadedb.engine.async.boundary.commits",
+        // #9235: bucket count() recomputes refused because a replicated apply ran under the scan
+        "arcadedb.engine.bucket.recount.publishes.refused",
+        // #10509: the group commit and the commit file locks, each time with its count so their rates divide into an average
+        "arcadedb.engine.wal.group.commits", "arcadedb.engine.wal.group.commit.syncs", "arcadedb.engine.commit.lock.holds",
+        "arcadedb.engine.commit.lock.hold.seconds", "arcadedb.engine.commit.lock.handoffs",
+        "arcadedb.engine.commit.lock.handoff.seconds" }) {
       final FunctionCounter counter = registry.find(name).functionCounter();
       assertThat(counter).as(name).isNotNull();
       assertThat(Double.isNaN(counter.count())).as(name).isFalse();
       assertThat(registry.find(name).gauge()).as(name + " must no longer be a gauge").isNull();
     }
+  }
+
+  /** Issue #15585: the failures of the openCypher optimizer, which no query reports: it is answered without the optimizer. */
+  @Test
+  void optimizerFailuresAreExported() {
+    final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    new EngineMetricsBinder().bindTo(registry);
+
+    final FunctionCounter counter = registry.find("arcadedb.cypher.optimizer.failures").functionCounter();
+    assertThat(counter).isNotNull();
+    final double before = counter.count();
+    OptimizerFailures.record(new IllegalStateException("boom"), "RETURN 1");
+    assertThat(counter.count() - before).isEqualTo(1d);
   }
 
   /**
@@ -130,7 +151,9 @@ class EngineMetricsBinderTest {
     new EngineMetricsBinder().bindTo(registry);
 
     for (final String name : new String[] { "arcadedb.engine.page.merges.edge.append",
-        "arcadedb.engine.page.merges.slot", "arcadedb.engine.page.merges.declined" }) {
+        "arcadedb.engine.page.merges.slot", "arcadedb.engine.page.merges.declined",
+        // #11498: the same-record twin of the slot merge, two transactions that both moved a vertex's edge-list head
+        "arcadedb.engine.page.merges.edge.list.head" }) {
       final FunctionCounter counter = registry.find(name).functionCounter();
       assertThat(counter).as(name).isNotNull();
       assertThat(Double.isNaN(counter.count())).as(name).isFalse();

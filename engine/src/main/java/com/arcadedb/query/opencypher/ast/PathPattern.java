@@ -126,10 +126,41 @@ public class PathPattern {
   }
 
   /**
+   * A copy of this pattern over other node patterns, keeping everything else - relationships, path variable, path mode and,
+   * through the override, the kind of pattern it is. The rewrites that move a predicate out of a node pattern rebuild the
+   * path with this, so a {@code shortestPath(...)} stays a shortest-path pattern (issue #9940).
+   *
+   * @param newNodes the node patterns of the copy, as many as this pattern has
+   */
+  public PathPattern withNodes(final List<NodePattern> newNodes) {
+    return new PathPattern(newNodes, relationships, pathVariable, pathMode);
+  }
+
+  /**
+   * A copy of this pattern over other node and relationship patterns, keeping the path variable and the path mode. Unlike
+   * {@link #withNodes} it does not keep a subclass: the caller answers for the kind of pattern it rewrites.
+   */
+  public PathPattern withElements(final List<NodePattern> newNodes, final List<RelationshipPattern> newRelationships) {
+    return new PathPattern(newNodes, newRelationships, pathVariable, pathMode);
+  }
+
+  /**
    * Returns the effective path mode: the explicit mode if set, otherwise TRAIL (the GQL default).
    */
   public PathMode getEffectivePathMode() {
     return pathMode != null ? pathMode : PathMode.TRAIL;
+  }
+
+  /**
+   * Whether {@code ACYCLIC} has to be checked over the whole assembled path (issue #14826). A lone variable-length hop checks it
+   * while it walks; every other shape - a fixed hop, a quantified group, several segments - is bound one part at a time, and no
+   * part sees the vertices of the others.
+   */
+  public boolean needsAcyclicPathCheck() {
+    if (pathMode != PathMode.ACYCLIC || relationships.isEmpty())
+      return false;
+    final RelationshipPattern only = relationships.size() == 1 ? relationships.getFirst() : null;
+    return only == null || !only.isVariableLength() || only instanceof QuantifiedPathPattern;
   }
 
   /**

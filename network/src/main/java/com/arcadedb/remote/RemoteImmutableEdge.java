@@ -38,8 +38,18 @@ public class RemoteImmutableEdge extends RemoteImmutableDocument implements Edge
 
   public RemoteImmutableEdge(final RemoteDatabase database, final Map<String, Object> properties) {
     super(database, properties);
-    this.out = remoteDatabase.newRID((String) properties.get(RemoteProperty.OUT_PROPERTY));
-    this.in = remoteDatabase.newRID((String) properties.get(RemoteProperty.IN_PROPERTY));
+    this.out = endpoint(properties.get(RemoteProperty.OUT_PROPERTY));
+    this.in = endpoint(properties.get(RemoteProperty.IN_PROPERTY));
+  }
+
+  /**
+   * An endpoint as the transport delivered it: the rid text over HTTP, a {@link RID} over gRPC, which decodes a link as one
+   * (issue #12195). Either way bound to the driver's database, so {@code getOut().asVertex()} works on any thread (issue #12603).
+   */
+  private RID endpoint(final Object value) {
+    if (value instanceof RID rid)
+      return RemoteDatabase.bindRID(remoteDatabase, rid);
+    return remoteDatabase.newRID((String) value);
   }
 
   @Override
@@ -77,11 +87,12 @@ public class RemoteImmutableEdge extends RemoteImmutableDocument implements Edge
 
   @Override
   public void delete() {
-    remoteDatabase.command("sql", "delete from " + rid);
+    // through the driver's delete, so an edge deletes, counts and fails as every other remote record does (issue #10230)
+    remoteDatabase.deleteRecord(this);
   }
 
   private Vertex loadVertex(final RID rid) {
-    final ResultSet result = remoteDatabase.query("sql", "select from " + rid);
+    final ResultSet result = remoteDatabase.readRecordOrEmpty(rid);
     if (result.hasNext())
       return result.next().getVertex().get();
 
@@ -100,12 +111,16 @@ public class RemoteImmutableEdge extends RemoteImmutableDocument implements Edge
     return this;
   }
 
+  // The endpoints are metadata of an edge, as the embedded ImmutableEdge and the RemoteMutableEdge this record turns into on
+  // modify() report them: a record read with the driver used to lose them and gain them back once modified (issue #11053)
   @Override
   public Map<String, Object> toMap(final boolean includeMetadata) {
     final Map<String, Object> result = new LinkedHashMap<>(map);
     if (includeMetadata) {
       result.put(Property.CAT_PROPERTY, "e");
       result.put(Property.TYPE_PROPERTY, getTypeName());
+      result.put(Property.IN_PROPERTY, in);
+      result.put(Property.OUT_PROPERTY, out);
       if (getIdentity() != null)
         result.put(RID_PROPERTY, getIdentity().toString());
     }
@@ -118,6 +133,8 @@ public class RemoteImmutableEdge extends RemoteImmutableDocument implements Edge
     if (includeMetadata) {
       result.put(Property.CAT_PROPERTY, "e");
       result.put(Property.TYPE_PROPERTY, getTypeName());
+      result.put(Property.IN_PROPERTY, in);
+      result.put(Property.OUT_PROPERTY, out);
       if (getIdentity() != null)
         result.put(RID_PROPERTY, getIdentity().toString());
     }

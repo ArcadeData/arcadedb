@@ -24,6 +24,8 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.OwnTransaction;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.engine.timeseries.DownsamplingTier;
+import com.arcadedb.engine.timeseries.TimeSeriesSealedStore;
+import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.query.sql.parser.Identifier;
 
@@ -47,6 +49,13 @@ import java.util.Set;
 public class TimeSeriesTypeBuilder {
 
   /**
+   * The most shards a type can declare. Every shard owns a mutable bucket file, a sealed file, a decoded-block cache and a worker
+   * thread, so the count has to stay in a range a database can serve. A type created without a count gets one shard per async
+   * worker thread, and a count up to that value is accepted whatever it is, so the limit never refuses what the default produced.
+   */
+  public static final int MAX_SHARDS = 256;
+
+  /**
    * The timestamp precisions {@code CREATE TIMESERIES TYPE} accepts, upper-cased. A builder carrying anything else
    * has no SQL expression and {@link #toSQL()} refuses it rather than emitting DDL the server will reject.
    */
@@ -64,6 +73,7 @@ public class TimeSeriesTypeBuilder {
   protected       String                 typeName;
   protected       String                 timestampColumn;
   protected       String                 precision;
+  protected       boolean                legacyPrecision;
   protected       int                    shards                     = 0; // 0 = default (async worker threads)
   protected       long                   retentionMs                = 0;
   protected       long                   compactionBucketIntervalMs = 0;
@@ -97,11 +107,27 @@ public class TimeSeriesTypeBuilder {
    * embedded and {@code "NANOSECOND"} remotely (issue #7399), a divergence in exactly the invariant the remote
    * builder exists to establish.
    * <p>
-   * The value is NOT validated here: {@link #toSQL()} is where an unrenderable precision has to fail, and rejecting
-   * one at declaration time would refuse it for the embedded path too, which accepts it today.
+   * Only {@code MILLISECOND} can be declared (issue #9800): every path that turns a wall-clock instant or duration
+   * into a stored timestamp counts in milliseconds, so any other unit would be a declaration nothing honours - for
+   * {@code SECOND}, one that made the first retention pass delete every sample. The value is checked by
+   * {@link #validate()}, so {@link #create()} and {@link #toSQL()} refuse it alike.
    */
   public TimeSeriesTypeBuilder withPrecision(final String precision) {
     this.precision = precision != null ? precision.toUpperCase(Locale.ENGLISH) : null;
+    this.legacyPrecision = false;
+    return this;
+  }
+
+  /**
+   * Restores the precision of a type exported before issue #9800, which may be any of the units the grammar named
+   * then. For a logical restore only: the restored type keeps the declaration it was exported with, and so keeps
+   * retention and downsampling suspended until {@code ALTER TIMESERIES TYPE <name> PRECISION MILLISECOND} confirms
+   * the unit of its data (see {@link TimeSeriesType#isPrecisionHonoured()}). Has no SQL expression: a builder carrying
+   * such a precision can only {@link #create()} in an embedded database.
+   */
+  public TimeSeriesTypeBuilder withLegacyPrecision(final String precision) {
+    withPrecision(precision);
+    this.legacyPrecision = precision != null && !TimeSeriesType.MILLISECOND_PRECISION.equals(this.precision);
     return this;
   }
 
@@ -137,6 +163,11 @@ public class TimeSeriesTypeBuilder {
     return this;
   }
 
+  /**
+   * Declares the number of shards. 0 (the default) means one per async worker thread. A count below zero or above
+   * {@link #MAX_SHARDS} (or the number of async worker threads, when that is larger) is refused by {@link #validate()}, so
+   * {@link #create()} and {@link #toSQL()} refuse it alike, before any file is created.
+   */
   public TimeSeriesTypeBuilder withShards(final int shards) {
     this.shards = shards;
     return this;
@@ -300,6 +331,9 @@ public class TimeSeriesTypeBuilder {
       if (!SQL_PRECISIONS.contains(precision))
         throw new SchemaException("Precision '" + precision + "' has no CREATE TIMESERIES TYPE expression. Supported: "
             + String.join(", ", SQL_PRECISIONS));
+      if (legacyPrecision)
+        throw new SchemaException("Type '" + typeName + "' restores the legacy precision '" + precision
+            + "', which CREATE TIMESERIES TYPE no longer accepts (issue #9800): restore it into an embedded database");
       sql.append(" PRECISION ").append(precision);
     }
     appendCodec(sql, timestampDefinition);
@@ -346,7 +380,9 @@ public class TimeSeriesTypeBuilder {
     sql.append(" DOWNSAMPLING POLICY");
     for (final DownsamplingTier tier : downsamplingTiers)
       sql.append(" AFTER ").append(renderDuration(tier.afterMs(), "downsampling threshold"))
-          .append(" GRANULARITY ").append(renderDuration(tier.granularityMs(), "downsampling granularity"));
+          .append(" GRANULARITY ").append(renderDuration(tier.granularityMs(), "downsampling granularity"))
+          .append(tier.offsetMs() == 0 ? ""
+              : " OFFSET " + (tier.offsetMs() < 0 ? "-" : "") + renderDuration(Math.abs(tier.offsetMs()), "downsampling offset"));
   }
 
   /**
@@ -403,8 +439,14 @@ public class TimeSeriesTypeBuilder {
   protected void validate() {
     if (typeName == null || typeName.isEmpty())
       throw new SchemaException("TimeSeries type name is required");
+    // the name is the first part of the names of the files of the type: judged before anything is looked up or created
+    LocalTimeSeriesType.checkValidName(typeName);
     if (timestampColumn == null)
       throw new SchemaException("TimeSeries type requires a TIMESTAMP column");
+
+    if (precision != null && !legacyPrecision && !TimeSeriesType.MILLISECOND_PRECISION.equals(precision))
+      throw new SchemaException("TimeSeries timestamp precision '" + precision + "' is not supported: timestamps are "
+          + "stored, ingested, retained and queried in milliseconds, so only MILLISECOND (the default) can be declared");
 
     // Negative durations are refused rather than carried: renderCreate() omits both clauses below zero, while
     // the embedded create() hands the value straight to LocalTimeSeriesType, so the SAME builder body would
@@ -417,6 +459,19 @@ public class TimeSeriesTypeBuilder {
       throw new SchemaException(
           "TimeSeries compaction bucket interval cannot be negative, was " + compactionBucketIntervalMs + "ms");
 
+    // The count sizes the files, the caches and the worker threads of the type, so it is judged before anything is created. 0 keeps its
+    // meaning of "use the default". The upper bound is known only to an embedded builder: a remote one renders the count into the DDL,
+    // and the server that runs it applies the bound of its own configuration.
+    if (shards < 0)
+      throw new SchemaException("TimeSeries shard count cannot be negative, was " + shards);
+    if (shards > MAX_SHARDS && database instanceof DatabaseInternal databaseInternal) {
+      // never below the default a type gets without a count, so a type created that way can always be exported and restored
+      final int maxShards = Math.max(MAX_SHARDS,
+          databaseInternal.getConfiguration().getValueAsInteger(GlobalConfiguration.ASYNC_WORKER_THREADS));
+      if (shards > maxShards)
+        throw new SchemaException("TimeSeries shard count cannot be above " + maxShards + ", was " + shards);
+    }
+
     // A TimeSeries row is a fixed-stride record and a sealed block column is one of three primitive
     // codecs, so a type with neither a fixed width nor a bounded text form cannot be stored. Declaring
     // one used to be accepted and then corrupted the columns after it in the row (issue #5475).
@@ -424,6 +479,18 @@ public class TimeSeriesTypeBuilder {
       if (!ColumnDefinition.isStorableType(col.getDataType()))
         throw new SchemaException("Column '" + col.getName() + "' of type " + col.getDataType()
             + " cannot be used in a TIMESERIES type. Supported types: " + ColumnDefinition.storableTypeNames());
+
+    // A codec the sealed store has no encoder for used to pass here and fail in every compaction afterwards,
+    // permanently and for the whole type (issue #9310). Only an EXPLICIT codec can be wrong: a derived one comes
+    // from defaultCodecFor, which is the table the encoders were written against.
+    for (final ColumnDefinition col : columns) {
+      if (!col.isExplicitCodec())
+        continue;
+      final String refusal = ColumnDefinition.codecRefusal(col.getName(), col.getDataType(), col.getRole(),
+          col.getCompressionHint());
+      if (refusal != null)
+        throw new SchemaException(refusal);
+    }
 
     // Checked here rather than only on the SQL path (issue #7740): the rule is the type's, not the grammar's.
     // withColumn() is looped over export JSON by JsonlImporterFormat, and a second TIMESTAMP column built a type
@@ -454,7 +521,7 @@ public class TimeSeriesTypeBuilder {
     final DatabaseInternal databaseInternal = (DatabaseInternal) database;
     final LocalSchema schema = (LocalSchema) databaseInternal.getSchema();
     if (schema.existsType(typeName))
-      throw new SchemaException("Type '" + typeName + "' already exists");
+      throw new AlreadyExistsException(AlreadyExistsException.Kind.TYPE, "Type '" + typeName + "' already exists");
 
     final LocalTimeSeriesType type = new LocalTimeSeriesType(schema, typeName);
     type.setTimestampColumn(timestampColumn);
@@ -464,6 +531,9 @@ public class TimeSeriesTypeBuilder {
     type.setRetentionMs(retentionMs);
     type.setCompactionBucketIntervalMs(compactionBucketIntervalMs);
     type.setDownsamplingTiers(downsamplingTiers);
+    // drawn here, once: a follower and every later open read it from the schema, which is what the sealed files are checked against
+    type.setSealedOwner(TimeSeriesSealedStore.newOwner());
+    type.checkNoSealedFileInTheWay();
 
     // DECLARATION order, deliberately (issue #7740, and the IT that caught the first answer to it): the stored
     // column order is not a presentation detail, it is the type's identity - column indices are positions in it,
@@ -471,7 +541,7 @@ public class TimeSeriesTypeBuilder {
     // declared, and two paths depend on it not being rewritten: JsonlImporterFormat rebuilds a type from an
     // export's own column list and then maps each exported sample ARRAY onto the type's current order, so a
     // restore of a type whose FIELD precedes its TAGs would have landed every value in the wrong column; and
-    // Issue7371PromQLDiscoveryProjectionIT builds exactly that layout on purpose, because it is the one that
+    // PromQLLabelDiscoveryIT.DiscoveryProjection builds exactly that layout on purpose, because it is the one that
     // catches a projection indexing bug. toSQL() now preserves the same order rather than regrouping it, so the
     // two paths agree on it instead of one of them having to refuse (issue #7702).
     for (final ColumnDefinition col : columns)
@@ -487,6 +557,7 @@ public class TimeSeriesTypeBuilder {
     // never appears on followers ("Type 'x' was not found") - issue #4382. On a standalone database
     // recordFileChanges simply runs the callback and persists the schema.
     schema.recordFileChanges(() -> {
+      type.publishDropsInTheWay();
       final DatabaseInternal db = databaseInternal.getWrappedDatabaseInstance();
       final OwnTransaction tx = OwnTransaction.begin(db);
       try {
@@ -502,7 +573,7 @@ public class TimeSeriesTypeBuilder {
       // Register the type with the schema only after successful engine initialization
       schema.registerType(type);
       return null;
-    });
+    }, () -> SchemaDocumentSize.TYPE_SIZE + SchemaValueSize.ofEntry(typeName, type.toJSON()));
 
     // Schedule automatic retention/downsampling if policies are defined
     schema.getTimeSeriesMaintenanceScheduler().schedule(databaseInternal, type);

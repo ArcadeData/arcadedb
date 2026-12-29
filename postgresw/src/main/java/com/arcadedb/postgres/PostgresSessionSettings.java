@@ -20,6 +20,7 @@ package com.arcadedb.postgres;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.server.ErrorConcealment;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -37,6 +38,7 @@ import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import java.util.logging.Level;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -52,9 +54,10 @@ import java.util.regex.Pattern;
  *   in PostgreSQL too, and a {@code SET} of them is refused with {@code 55P02} as PostgreSQL refuses it;</li>
  *   <li>{@code client_encoding} is accepted - drivers send it routinely - but every text value leaves this server in
  *   UTF-8, so {@code SHOW} answers {@code UTF8};</li>
- *   <li>{@code standard_conforming_strings} is accepted but {@code SHOW} answers {@code on}: a plain {@code '...'}
- *   literal is never backslash-interpreted here, and a driver that reads {@code off} back would escape for a parser
- *   this server does not have;</li>
+ *   <li>{@code standard_conforming_strings} is {@code on} unless the connection sets it {@code off}, and it is honoured
+ *   either way (issue #10871): it decides whether a backslash in a plain {@code '...'} literal is an ordinary character
+ *   or starts an escape, as it does in PostgreSQL, before the literal reaches the engine
+ *   ({@link PostgresQuotedIdentifierRewriter#toEngineLiterals});</li>
  *   <li>{@code DateStyle} keeps the field order the client asks for, but its output style is always {@code ISO}: that
  *   is the only format {@code PostgresType} writes a date or timestamp in;</li>
  *   <li>{@code role} and {@code session_authorization} (also {@code SET ROLE}, {@code SET SESSION AUTHORIZATION}) are
@@ -65,6 +68,13 @@ import java.util.regex.Pattern;
  *   refused with {@code 0A000} for any other; {@code transaction_read_only} and {@code default_transaction_read_only}
  *   are accepted only as {@code off}, since this server has no read-only transactions (issue #8392).</li>
  * </ul>
+ * <p>
+ * <b>Startup parameters</b>: the same parameters named by a startup packet, or by the {@code options} parameter of one,
+ * are held to the same rule. The connection is refused with {@code 0A000} once the client is authenticated and the
+ * database is open ({@link #checkStartupRequests()}), as PostgreSQL ends a connection whose startup parameter it cannot
+ * apply; a request for the user the connection runs as is true, and accepted. Every other startup parameter is a
+ * preference, ignored when it cannot be applied ({@link #setFromStartup}).
+ * <p>
  * <b>Transaction scope</b> (issue #8242), as in PostgreSQL: a {@code SET} made inside a transaction that is then rolled
  * back is undone by the rollback, and a {@code SET LOCAL} lasts only until the end of the transaction it was made in,
  * committed or not. The executor reports the end of every transaction through {@link #commit()} and
@@ -89,7 +99,10 @@ import java.util.regex.Pattern;
  * Not thread-safe: a connection is served by one thread.
  */
 final class PostgresSessionSettings {
-  static final String DATESTYLE = "datestyle";
+  static final String DATESTYLE         = "datestyle";
+  static final String STATEMENT_TIMEOUT = "statement_timeout";
+  static final String SEARCH_PATH       = "search_path";
+  static final String STANDARD_CONFORMING_STRINGS = "standard_conforming_strings";
 
   /**
    * The parameters PostgreSQL marks {@code GUC_REPORT} and this server answers, spelled as PostgreSQL spells them in
@@ -98,11 +111,29 @@ final class PostgresSessionSettings {
   static final String[] REPORTED_PARAMETERS = { "application_name", "client_encoding", "DateStyle", "integer_datetimes",
       "IntervalStyle", "is_superuser", "server_encoding", "server_version", "standard_conforming_strings", "TimeZone" };
 
+  /**
+   * The compile-time limits of a stock PostgreSQL build, which are read-only ({@code internal}) parameters there too and which
+   * drivers read before they build a statement: pgjdbc's {@code getImportedKeys()} sizes its key arrays by
+   * {@code max_index_keys} (issue #10591). An empty value would make it fail to parse the number.
+   */
+  private static final Map<String, String> SERVER_LIMITS = Map.of("max_index_keys", "32", "max_identifier_length", "63",
+      "max_function_args", "100", "block_size", "8192");
+  /** {@code server_version_num}: {@link PostgresNetworkExecutor#PG_SERVER_VERSION} as PostgreSQL 10+ spells it, major * 10000 + minor. */
+  private static final String SERVER_VERSION_NUM = serverVersionNum(PostgresNetworkExecutor.PG_SERVER_VERSION);
+
   private static final String  PARAMETERS_RESOURCE = "postgresql-parameters.txt";
   // PostgreSQL's parameters by lower-cased name: canonical spelling and pg_settings context (issue #8573)
   private static final Map<String, String[]> KNOWN_PARAMETERS = loadKnownParameters();
   private static final String  DEFAULT_DATE_ORDER  = "MDY";
+  private static final Pattern DURATION            = Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*(us|ms|s|min|h|d)?", Pattern.CASE_INSENSITIVE);
   private static final Pattern DATESTYLE_SEPARATOR = Pattern.compile("[,\\s]+");
+  /** The most characters of one client text a log record shows, the mark of a cut included. */
+  static final int MAX_LOGGED_TEXT = 256;
+  private static final String TRUNCATED_MARK = "...";
+
+  // The identity and transaction parameters the startup packet named, in its order, until checkStartupRequests() decides them;
+  // null when it named none.
+  private List<StartupRequest> startupRequests = null;
 
   /**
    * A parsed {@code SET [SESSION | LOCAL] <name> = <value>}, {@code RESET <name>} or {@code RESET ALL}. A null
@@ -136,6 +167,12 @@ final class PostgresSessionSettings {
     }
   }
 
+  /**
+   * An identity or transaction parameter the startup packet named, lower-cased, and the value it asked for.
+   */
+  private record StartupRequest(String key, String value) {
+  }
+
   // What the startup packet named: the value SET ... TO DEFAULT and RESET restore, as in PostgreSQL.
   private final Map<String, String> resetValues    = new HashMap<>();
   // What the session-scoped SETs established, including those of the transaction still open.
@@ -149,6 +186,11 @@ final class PostgresSessionSettings {
   private       Set<String>         placeholders   = null;
   private       boolean             superuser      = false;
   private       String              sessionUser    = "";
+  // The one namespace this server resolves names in, which search_path answers (issue #9329)
+  private       String              currentSchema  = "";
+  // The last statement_timeout text parsed and its value in milliseconds, compared by value
+  private       String              timeoutText    = null;
+  private       long                timeoutMillis  = 0L;
   // The isolation level the open transaction runs at (the default one when none is open), and the default level of
   // every new transaction. Read at SET time, because a database's default level can change while connected.
   private       Supplier<Database.TRANSACTION_ISOLATION_LEVEL> currentIsolation = () -> Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
@@ -225,9 +267,21 @@ final class PostgresSessionSettings {
    * Records a parameter the client sent in its startup packet, which is also what {@code RESET} restores it to. Unlike
    * {@link #set}, a value that would be refused is logged and ignored: failing the whole connection for a startup
    * preference would be harsher than PostgreSQL, which reports a bad one as a warning for most parameters.
+   * <p>
+   * The parameters that say who the connection runs as or what its transactions guarantee ({@code role},
+   * {@code session_authorization}, the isolation level and the read-only mode) are not preferences: a connection that
+   * cannot be given what was asked would run as something the client did not ask for. They are only recorded here,
+   * because the packet is read before the user is authenticated and before the database is open, and are decided by
+   * {@link #checkStartupRequests()}.
    */
   void setFromStartup(final String name, final String value) {
     final String key = name.toLowerCase(Locale.ENGLISH);
+    if (isStartupRequest(key)) {
+      if (startupRequests == null)
+        startupRequests = new ArrayList<>(2);
+      startupRequests.add(new StartupRequest(key, value));
+      return;
+    }
     try {
       if (!isStored(key, value, true))
         return;
@@ -236,7 +290,125 @@ final class PostgresSessionSettings {
         resetValues.put(key, normalized);
       ++version;
     } catch (final SettingException e) {
-      LogManager.instance().log(this, Level.INFO, "Ignoring startup parameter %s='%s': %s", name, value, e.getMessage());
+      logIgnoredStartupParameter(name, value, e);
+    }
+  }
+
+  /**
+   * Decides what the startup packet asked for about the identity and the transactions of the connection, once the user is
+   * authenticated ({@link #setSessionUser}) and the database is open ({@link #setIsolationLevels}), which is when what has to
+   * be compared with is known. A request this server cannot honour ends the connection, as in PostgreSQL, instead of
+   * leaving a client with a connection that is not what it asked for: the same {@code SET} on an open connection is
+   * refused with the same {@code 0A000}.
+   * <p>
+   * A request for the user the connection runs as, or for no role, is true and accepted. A value that is no Boolean and no
+   * isolation level asks for nothing this server can fail to do, and is ignored like any other startup preference. The
+   * requests are decided once, in the order the packet named them.
+   *
+   * @throws SettingException {@code 0A000} for the first request the connection cannot be given
+   */
+  void checkStartupRequests() {
+    final List<StartupRequest> requests = startupRequests;
+    if (requests == null)
+      return;
+    startupRequests = null;
+
+    for (int i = 0; i < requests.size(); i++) {
+      final StartupRequest request = requests.get(i);
+      if (isSessionUserRequest(request))
+        continue;
+      try {
+        isStored(request.key(), request.value(), true);
+      } catch (final SettingException e) {
+        if (SQLSTATE_FEATURE_NOT_SUPPORTED.equals(e.sqlState))
+          throw e;
+        logIgnoredStartupParameter(request.key(), request.value(), e);
+      }
+    }
+  }
+
+  /**
+   * True for the startup parameters {@link #isStored} refuses with {@code 0A000}: the ones that are decided once the user
+   * and the database are known ({@link #checkStartupRequests()}).
+   */
+  private static boolean isStartupRequest(final String key) {
+    return switch (key) {
+      case "role", "session_authorization", "transaction_isolation", "default_transaction_isolation", "transaction_read_only",
+           "default_transaction_read_only" -> true;
+      default -> false;
+    };
+  }
+
+  /**
+   * A {@code role} or {@code session_authorization} request that names the user the connection already runs as, which is
+   * the identity the client asked for.
+   */
+  private boolean isSessionUserRequest(final StartupRequest request) {
+    return !sessionUser.isEmpty() && ("role".equals(request.key()) || "session_authorization".equals(request.key()))
+        && sessionUser.equals(request.value());
+  }
+
+  private void logIgnoredStartupParameter(final String name, final String value, final SettingException e) {
+    if (LogManager.instance().isLoggable(this, Level.FINE))
+      LogManager.instance()
+          .log(this, Level.FINE, "Ignoring startup parameter %s='%s': %s", loggedText(name), loggedText(value), loggedText(e.getMessage()));
+  }
+
+  /**
+   * A text the client sent as a log record shows it: on one line and no longer than {@link #MAX_LOGGED_TEXT} characters, the
+   * cut marked. The same instance when there is nothing to change. Package-private so that a test states its limits.
+   */
+  static String loggedText(final String text) {
+    if (text == null || text.length() <= MAX_LOGGED_TEXT)
+      return ErrorConcealment.singleLine(text);
+
+    final int kept = MAX_LOGGED_TEXT - TRUNCATED_MARK.length();
+    // Never between the two halves of a surrogate pair
+    final int end = Character.isHighSurrogate(text.charAt(kept - 1)) ? kept - 1 : kept;
+    return ErrorConcealment.singleLine(text.substring(0, end)) + TRUNCATED_MARK;
+  }
+
+  /**
+   * Records the run-time parameters the {@code options} startup parameter names, as PostgreSQL reads it: command-line switches
+   * separated by spaces (a backslash keeps the next character, a space included), of which {@code -c name=value},
+   * {@code -cname=value} and {@code --name=value} set a parameter, a dash in its name standing for an underscore. This is how
+   * libpq's {@code PGOPTIONS} and pgjdbc's {@code options} start a connection with, e.g.,
+   * {@code standard_conforming_strings} off (issue #10871). Any other switch is ignored, as is a parameter that would be
+   * refused, but for the identity and transaction ones, which are decided like those of the packet itself
+   * ({@link #setFromStartup}, {@link #checkStartupRequests()}).
+   */
+  void setFromStartupOptions(final String options) {
+    final List<String> switches = new ArrayList<>();
+    final StringBuilder current = new StringBuilder();
+    for (int i = 0; i < options.length(); i++) {
+      final char c = options.charAt(i);
+      if (c == '\\' && i + 1 < options.length())
+        current.append(options.charAt(++i));
+      else if (Character.isWhitespace(c)) {
+        if (!current.isEmpty()) {
+          switches.add(current.toString());
+          current.setLength(0);
+        }
+      } else
+        current.append(c);
+    }
+    if (!current.isEmpty())
+      switches.add(current.toString());
+
+    for (int i = 0; i < switches.size(); i++) {
+      final String option = switches.get(i);
+      final String assignment;
+      if (option.equals("-c") && i + 1 < switches.size())
+        assignment = switches.get(++i);
+      else if (option.startsWith("-c") && option.length() > 2)
+        assignment = option.substring(2);
+      else if (option.startsWith("--") && option.length() > 2)
+        assignment = option.substring(2);
+      else
+        continue;
+      final int equals = assignment.indexOf('=');
+      if (equals > 0)
+        setFromStartup(assignment.substring(0, equals).replace('-', '_'), assignment.substring(equals + 1));
     }
   }
 
@@ -255,6 +427,30 @@ final class PostgresSessionSettings {
    */
   void setSessionUser(final String sessionUser) {
     this.sessionUser = sessionUser != null ? sessionUser : "";
+  }
+
+  /**
+   * The schema this connection resolves names in: the database it is connected to, which {@code search_path} answers
+   * and {@code current_schema()} already answers (issue #9329).
+   */
+  void setCurrentSchema(final String currentSchema) {
+    this.currentSchema = currentSchema != null ? currentSchema : "";
+  }
+
+  /**
+   * The {@code statement_timeout} this connection runs its statements under, in milliseconds; {@code 0} when there is
+   * none, which is PostgreSQL's default and what {@code 0} means there too (issue #9329).
+   */
+  long statementTimeoutMillis() {
+    final String value = current(STATEMENT_TIMEOUT);
+    if (value == null)
+      return 0L;
+    // The last parse is reused while the value is unchanged, so a statement costs no regex
+    if (!value.equals(timeoutText)) {
+      timeoutMillis = parseDurationMillis(STATEMENT_TIMEOUT, value);
+      timeoutText = value;
+    }
+    return timeoutMillis;
   }
 
   /**
@@ -329,7 +525,8 @@ final class PostgresSessionSettings {
     for (final String reported : REPORTED_PARAMETERS)
       names.add(reported.toLowerCase(Locale.ENGLISH));
     names.addAll(List.of("role", "session_authorization", "transaction_isolation", "default_transaction_isolation",
-        "transaction_read_only", "default_transaction_read_only"));
+        "transaction_read_only", "default_transaction_read_only", "server_version_num", SEARCH_PATH, STATEMENT_TIMEOUT));
+    names.addAll(SERVER_LIMITS.keySet());
     names.addAll(resetValues.keySet());
     names.addAll(sessionValues.keySet());
     for (final Map.Entry<String, String> local : localValues.entrySet())
@@ -349,7 +546,8 @@ final class PostgresSessionSettings {
       // Server facts: nothing a client sets changes them.
       case "server_version" -> PostgresNetworkExecutor.PG_SERVER_VERSION;
       case "server_encoding", "client_encoding" -> "UTF8";
-      case "integer_datetimes", "standard_conforming_strings" -> "on";
+      case "integer_datetimes" -> "on";
+      case STANDARD_CONFORMING_STRINGS -> standardConformingStrings() ? "on" : "off";
       case "is_superuser" -> superuser ? "on" : "off";
       case DATESTYLE -> "ISO, " + currentDateOrder();
       case "role" -> "none";
@@ -357,12 +555,18 @@ final class PostgresSessionSettings {
       case "transaction_isolation" -> isolationName(currentIsolation.get());
       case "default_transaction_isolation" -> isolationName(defaultIsolation.get());
       case "transaction_read_only", "default_transaction_read_only" -> "off";
+      case SEARCH_PATH -> currentSchema;
+      case "server_version_num" -> SERVER_VERSION_NUM;
       default -> {
+        final String limit = SERVER_LIMITS.get(key);
+        if (limit != null)
+          yield limit;
         final String value = current(key);
         if (value != null)
           yield value;
         yield switch (key) {
           case "timezone" -> "UTC";
+          case STATEMENT_TIMEOUT -> "0";
           case "intervalstyle" -> "postgres";
           default -> "";
         };
@@ -400,7 +604,10 @@ final class PostgresSessionSettings {
       case "server_version", "server_encoding", "integer_datetimes", "is_superuser" ->
           throw new SettingException("parameter \"" + key + "\" cannot be changed", SQLSTATE_CANT_CHANGE_RUNTIME);
       // Accepted, as drivers send them routinely, but not stored: show() answers what the server really does.
-      case "client_encoding", "standard_conforming_strings" -> false;
+      case "client_encoding" -> false;
+      // Accepted, as drivers and ORMs send it on connect, but not stored: this server has one namespace per database and
+      // resolves names in it whatever the client names, so SHOW answers that one, as current_schema() does (issue #9329)
+      case SEARCH_PATH -> false;
       case "role" -> {
         if (value != null && !"none".equalsIgnoreCase(value.trim()))
           throw new SettingException("SET ROLE is not supported by this server: the session keeps the privileges of the user it "
@@ -476,6 +683,34 @@ final class PostgresSessionSettings {
     return new SettingException("unrecognized configuration parameter \"" + name + "\"", SQLSTATE_UNDEFINED_OBJECT);
   }
 
+  /**
+   * The {@code pg_settings} context of a parameter PostgreSQL knows ({@code user}, {@code internal}, ...), null for one it does not:
+   * a custom placeholder, or a name only the startup packet named.
+   */
+  static String contextOf(final String name) {
+    final String[] known = KNOWN_PARAMETERS.get(name.toLowerCase(Locale.ENGLISH));
+    return known != null ? known[1] : null;
+  }
+
+  /**
+   * The leading {@code major[.minor]} digits of a version text, anything after them ignored, so a version spelled with a suffix
+   * ({@code "16.4 (ArcadeDB)"}) cannot fail the class initialization. Digits that are not there count as 0.
+   */
+  static String serverVersionNum(final String version) {
+    final int[] parts = new int[2];
+    int part = 0;
+    for (int i = 0; i < version.length() && part < parts.length; i++) {
+      final char c = version.charAt(i);
+      if (c >= '0' && c <= '9')
+        parts[part] = Math.min(parts[part] * 10 + (c - '0'), 9999);
+      else if (c == '.')
+        ++part;
+      else
+        break;
+    }
+    return Integer.toString(parts[0] * 10000 + parts[1]);
+  }
+
   private static Map<String, String[]> loadKnownParameters() {
     final Map<String, String[]> parameters = new HashMap<>(512);
     try (final InputStream in = PostgresSessionSettings.class.getResourceAsStream(PARAMETERS_RESOURCE)) {
@@ -517,6 +752,30 @@ final class PostgresSessionSettings {
   }
 
   /**
+   * A PostgreSQL duration parameter value in milliseconds: a number with an optional unit ({@code us}, {@code ms},
+   * {@code s}, {@code min}, {@code h}, {@code d}), milliseconds when it has none, as {@code statement_timeout} reads it.
+   * A positive value below one millisecond rounds up to one, so it never reads as "no timeout".
+   */
+  static long parseDurationMillis(final String key, final String value) {
+    final Matcher matcher = DURATION.matcher(value.trim());
+    if (!matcher.matches())
+      throw new SettingException("invalid value for parameter \"" + key + "\": \"" + value + "\"", SQLSTATE_INVALID_VALUE);
+    final double amount = Double.parseDouble(matcher.group(1));
+    final String unit = matcher.group(2);
+    final double millis = switch (unit == null ? "ms" : unit.toLowerCase(Locale.ENGLISH)) {
+      case "us" -> amount / 1000;
+      case "s" -> amount * 1000;
+      case "min" -> amount * 60_000;
+      case "h" -> amount * 3_600_000;
+      case "d" -> amount * 86_400_000;
+      default -> amount;
+    };
+    if (millis <= 0)
+      return 0L;
+    return millis >= Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(1L, (long) millis);
+  }
+
+  /**
    * An isolation level spelled as PostgreSQL reports it, e.g. {@code read committed}.
    */
   static String isolationName(final Database.TRANSACTION_ISOLATION_LEVEL level) {
@@ -545,8 +804,22 @@ final class PostgresSessionSettings {
     return switch (key) {
       case DATESTYLE -> parseDateOrder(value);
       case "intervalstyle" -> parseIntervalStyle(value);
+      case STANDARD_CONFORMING_STRINGS -> parseBoolean(key, value) ? "on" : "off";
+      case STATEMENT_TIMEOUT -> {
+        parseDurationMillis(key, value);
+        yield value.trim();
+      }
       default -> value;
     };
+  }
+
+  /**
+   * Whether a backslash in a plain {@code '...'} literal is an ordinary character ({@code on}, the default) or starts an
+   * escape as in an {@code E'...'} literal ({@code off}): what {@code standard_conforming_strings} answers, and how the
+   * literals of this connection's statements are read (issue #10871).
+   */
+  boolean standardConformingStrings() {
+    return !"off".equals(current(STANDARD_CONFORMING_STRINGS));
   }
 
   private String current(final String key) {
@@ -576,6 +849,8 @@ final class PostgresSessionSettings {
   private String parseDateOrder(final String value) {
     String order = null;
     boolean german = false;
+    // The first output style that is not applied: noted once for the whole value, whatever the number of its tokens
+    String unsupportedOutput = null;
     for (final String token : DATESTYLE_SEPARATOR.split(value.trim())) {
       final String style = token.toUpperCase(Locale.ENGLISH);
       switch (style) {
@@ -583,7 +858,8 @@ final class PostgresSessionSettings {
       }
       case "SQL", "POSTGRES", "GERMAN" -> {
         german |= "GERMAN".equals(style);
-        LogManager.instance().log(this, Level.INFO, "DateStyle output '%s' not supported, dates are sent as ISO", token);
+        if (unsupportedOutput == null)
+          unsupportedOutput = style;
       }
       case "MDY", "US", "NONEURO", "NONEUROPEAN" -> order = "MDY";
       case "DMY", "EURO", "EUROPEAN" -> order = "DMY";
@@ -591,6 +867,8 @@ final class PostgresSessionSettings {
       default -> throw new SettingException("invalid value for parameter \"DateStyle\": \"" + value + "\"", "22023"); // invalid_parameter_value
       }
     }
+    if (unsupportedOutput != null && LogManager.instance().isLoggable(this, Level.FINE))
+      LogManager.instance().log(this, Level.FINE, "DateStyle output '%s' not supported, dates are sent as ISO", unsupportedOutput);
     if (order != null)
       return order;
     return german ? "DMY" : currentDateOrder();

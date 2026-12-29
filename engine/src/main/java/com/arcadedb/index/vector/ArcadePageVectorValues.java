@@ -18,8 +18,10 @@
  */
 package com.arcadedb.index.vector;
 
+import com.arcadedb.utility.VectorApiSupport;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.IndexMaintenanceReads;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
@@ -28,7 +30,7 @@ import com.arcadedb.log.LogManager;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
-import io.github.jbellis.jvector.vector.VectorizationProvider;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
@@ -48,7 +50,7 @@ import java.util.logging.Level;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class ArcadePageVectorValues implements RandomAccessVectorValues {
-  private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
+  private static final VectorTypeSupport vts = VectorApiSupport.jvectorProvider().getVectorTypeSupport();
   public static final int DEFAULT_CACHE_SIZE = 100_000;
 
   private final DatabaseInternal    database;
@@ -67,21 +69,45 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
   private final boolean             graphBuilding;
   private final int[]               ordinalToVectorId;
   private final LSMVectorIndex      lsmIndex;         // Used for reading quantized vectors
+  // The in-place reader of the documents (issue #11298), made for the thread that read last: not volatile, since a thread that
+  // sees another's reader, or none, only makes one of its own
+  private       StoredVectorReader  storedVectorReader;
+  // The buffers a search scores the vectors it reads from the index pages through ({@link #readQuantizedForScoring}), made for the
+  // thread that used them last, like the reader above: a thread that finds another's makes its own
+  private       MissScratch         missScratch;
 
   // Sentinel vector returned for deleted/missing ordinals to prevent NPE in JVector's GraphSearcher (issue #3715).
   // It is a placeholder of the right shape, NOT a low score: no vector scores low against every query, so callers
   // that score what getVector() returns must ask isDeletedSentinel() first and substitute their own floor.
   private final VectorFloat<?> deletedSentinelVector;
 
-  // Cache for graph building and search - dramatically speeds up repeated vector access.
-  // Lock-free and boxing-free to avoid mutex contention and Integer allocation on the hottest path of the
-  // engine (issue #5412). During search this instance is owned by the LSMVectorIndex and shared by every
-  // query, so a resident working set is not thrown away when a query ends.
+  // Cache for graph building - dramatically speeds up repeated vector access. Lock-free and boxing-free to avoid
+  // mutex contention and Integer allocation on the hottest path of the engine (issue #5412). Null for a search.
   private final VectorCache vectorCache;
+
+  // Cache for search, owned by the LSMVectorIndex and shared by every query, so a resident working set is not thrown
+  // away when a query ends (issue #5412). Flat storage scored in place (issue #11003): a search asks for a similarity
+  // ({@link #similarity}), not for a vector. Null for a build, and for a search with caching disabled.
+  private final FlatVectorCache searchCache;
+
+  /**
+   * Vectors by ordinal, only for a graph build whose cache holds the whole corpus (issue #9233). jvector asks for the
+   * operand of every distance evaluation, thousands of times per inserted vector, and answering from here is one array
+   * read instead of {@code ordinalToVectorId} + cache slot + {@code Entry} + vector. {@code null} for a search (the
+   * index-scoped cache is shared and bounded there) and for a build whose cache is smaller than the corpus, so the
+   * array never pins vectors the cache's budget has evicted. Slots left {@code null} fall through to the cache.
+   * The array itself costs one reference per ordinal (4 to 8 bytes) on top of the cache budget. The reader outlives the
+   * build (the graph it publishes keeps it), so the build empties the array and the cache when it ends (issue #11747).
+   */
+  private final VectorFloat<?>[] byOrdinal;
+
+  // Raised once the build that read through this reader is over (issue #11747): from then on a read caches nothing
+  private volatile boolean buildVectorsReleased;
 
   private ArcadePageVectorValues(final DatabaseInternal database, final int dimensions,
       final String vectorPropertyName, final VectorLocationIndex locations, final boolean graphBuilding,
-      final int[] ordinalToVectorId, final LSMVectorIndex lsmIndex, final VectorCache vectorCache) {
+      final int[] ordinalToVectorId, final LSMVectorIndex lsmIndex, final VectorCache vectorCache,
+      final FlatVectorCache searchCache, final VectorFloat<?>[] byOrdinal) {
     this.database = database;
     this.dimensions = dimensions;
     this.vectorPropertyName = vectorPropertyName;
@@ -90,6 +116,8 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
     this.ordinalToVectorId = ordinalToVectorId;
     this.lsmIndex = lsmIndex;
     this.vectorCache = vectorCache;
+    this.searchCache = searchCache != null && searchCache.dimensions() == dimensions ? searchCache : null;
+    this.byOrdinal = byOrdinal;
     this.deletedSentinelVector = createDeletedSentinelVector(dimensions);
   }
 
@@ -117,11 +145,11 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
    * its own 1024-entry one and dropped it on completion, so a graph traversal re-read from disk every vector any
    * previous query had already materialized.
    */
-  public static ArcadePageVectorValues forSearch(final DatabaseInternal database, final int dimensions,
+  static ArcadePageVectorValues forSearch(final DatabaseInternal database, final int dimensions,
       final String vectorPropertyName, final VectorLocationIndex locations, final int[] ordinalToVectorId,
-      final LSMVectorIndex lsmIndex, final VectorCache sharedCache) {
+      final LSMVectorIndex lsmIndex, final FlatVectorCache sharedCache) {
     return new ArcadePageVectorValues(database, dimensions, vectorPropertyName, locations, false, ordinalToVectorId,
-        lsmIndex, sharedCache);
+        lsmIndex, null, sharedCache, null);
   }
 
   /**
@@ -152,8 +180,19 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
   public static ArcadePageVectorValues forGraphBuild(final DatabaseInternal database, final int dimensions,
       final String vectorPropertyName, final VectorLocationIndex snapshot, final int[] ordinalToVectorId,
       final LSMVectorIndex lsmIndex, final VectorCache warmedCache) {
-    return new ArcadePageVectorValues(database, dimensions, vectorPropertyName, snapshot, true, ordinalToVectorId,
-        lsmIndex, warmedCache != null ? warmedCache : new VectorCache(DEFAULT_CACHE_SIZE));
+    final VectorCache cache = warmedCache != null ? warmedCache : new VectorCache(DEFAULT_CACHE_SIZE);
+
+    // A snapshot of the warmed cache taken once, here (the cache hit/miss counters are not meaningful for this pass). The
+    // field is final, so the reader is safely published to the build threads (issue #9233).
+    VectorFloat<?>[] flat = null;
+    if (warmedCache != null && ordinalToVectorId != null && warmedCache.capacity() >= ordinalToVectorId.length) {
+      flat = new VectorFloat<?>[ordinalToVectorId.length];
+      for (int i = 0; i < flat.length; i++)
+        flat[i] = warmedCache.get(ordinalToVectorId[i]);
+    }
+
+    return new ArcadePageVectorValues(database, dimensions, vectorPropertyName, snapshot, true, ordinalToVectorId, lsmIndex,
+        cache, null, flat);
   }
 
   /**
@@ -186,15 +225,103 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
     if (ordinal < 0 || ordinalToVectorId == null || ordinal >= ordinalToVectorId.length)
       return deletedSentinelVector;
 
+    final VectorFloat<?>[] flat = byOrdinal;
+    if (flat != null) {
+      final VectorFloat<?> resident = flat[ordinal];
+      if (resident != null)
+        return resident;
+    }
+
     final int vectorId = ordinalToVectorId[ordinal];
 
-    // Check cache first: during search this is the index-scoped cache shared by every query
+    // Check cache first: the build's own, or during search the index-scoped cache shared by every query
     if (vectorCache != null) {
       final VectorFloat<?> cached = vectorCache.get(vectorId);
       if (cached != null)
         return cached;
+    } else if (searchCache != null) {
+      final VectorFloat<?> cached = searchCache.get(vectorId);
+      if (cached != null)
+        return cached;
     }
 
+    return load(ordinal, vectorId, false);
+  }
+
+  /**
+   * The similarity {@code function} gives {@code query} and the vector at {@code ordinal}, or {@code NaN} when that vector
+   * cannot be read: the ordinals {@link #getVector} answers with the deleted sentinel.
+   * <p>
+   * This is how a search scores a graph node (issue #11003). A resident vector is scored where it lies in the index-scoped
+   * {@link FlatVectorCache}, with no vector materialized; one that is not is read as {@link #getVector} reads it, cached, and
+   * scored by the same kernel, so the walk ranks every node on the same numbers wherever its vector came from.
+   */
+  float similarity(final int ordinal, final FlatVectorCache.Query query, final VectorSimilarityFunction function) {
+    if (ordinal < 0 || ordinalToVectorId == null || ordinal >= ordinalToVectorId.length)
+      return Float.NaN;
+
+    if (searchCache != null) {
+      final float resident = searchCache.similarity(ordinalToVectorId[ordinal], query, function);
+      if (!Float.isNaN(resident))
+        return resident;
+      final VectorFloat<?> vector = load(ordinal, ordinalToVectorId[ordinal], true);
+      return vector == deletedSentinelVector ? Float.NaN : FlatVectorCache.similarity(function, query, vector, 0, dimensions);
+    }
+
+    final VectorFloat<?> vector = getVector(ordinal);
+    return vector == deletedSentinelVector ? Float.NaN : FlatVectorCache.similarity(function, query, vector);
+  }
+
+  /**
+   * The INT8 vector stored at {@code offsetAndFlag} read from its index page into buffers this reader reuses (issue #13154), or {@code null} when
+   * {@link #load} has to answer: a build reader (its cache keeps the vector it is given), an index that is not INT8, vectors kept in
+   * the graph file, a row that cannot be read or has another width. Where it answers, it answers what {@link #load}
+   * reads from the same row, dequantized by the same function, without the {@code byte[]} and {@code float[]} that
+   * {@link LSMVectorIndex#readVectorFromOffset} allocates and the wrapper {@code load} makes for every vector (a search whose cache
+   * holds a fraction of the index reads hundreds of vectors from their pages).
+   * <p>
+   * The vector returned is the reader's buffer: valid until the next call on the same thread, so only for scoring it at once and
+   * for copying it into the search cache, never for keeping.
+   */
+  private VectorFloat<?> readQuantizedForScoring(final long offsetAndFlag) {
+    if (locations == null || vectorCache != null || byOrdinal != null
+        || lsmIndex.metadata.quantizationType != VectorQuantizationType.INT8 || lsmIndex.metadata.storeVectorsInGraph
+        || lsmIndex.metadata.dimensions != dimensions)
+      return null;
+
+    MissScratch buffers = missScratch;
+    if (buffers == null || buffers.owner != Thread.currentThread())
+      missScratch = buffers = new MissScratch(dimensions);
+    if (lsmIndex.readQuantizedRowFromOffset(VectorLocationIndex.offsetOf(offsetAndFlag), VectorLocationIndex.isCompactedOf(offsetAndFlag),
+        buffers.row, 0, buffers.scales) != LSMVectorIndex.ROW_OK)
+      return null;
+
+    QuantizedBuildVectors.dequantizeInt8(buffers.row, 0, dimensions, buffers.scales[0], buffers.scales[1], buffers.components);
+    lsmIndex.metrics.incrementVectorFetchFromQuantized();
+    return buffers.vector;
+  }
+
+  /** The quantized row, its scales and the dequantized components of one vector, and the vector over them. Used by one thread. */
+  private static final class MissScratch {
+    final Thread         owner  = Thread.currentThread();
+    final byte[]         row;
+    final float[]        scales = new float[2];
+    final float[]        components;
+    final VectorFloat<?> vector;
+
+    MissScratch(final int dimensions) {
+      row = new byte[dimensions];
+      components = new float[dimensions];
+      vector = vts.createFloatVector(components);
+    }
+  }
+
+  /**
+   * Reads the vector of {@code vectorId} from where it is stored, and caches it. {@link #getVector} after its cache missed.
+   * {@code forScoring}: the caller scores the vector at once and does not keep it, so an INT8 vector may come back in the reader's
+   * buffers ({@link #readQuantizedForScoring}).
+   */
+  private VectorFloat<?> load(final int ordinal, final int vectorId, final boolean forScoring) {
     // One lookup, one word: the offset and the compacted flag come out together so they cannot be read from two
     // different generations, and nothing is materialized for an ordinal this method is only going to reject.
     final long offsetAndFlag = locations == null ? VectorLocationIndex.ABSENT : locations.getOffsetAndFlag(vectorId);
@@ -219,8 +346,7 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
             // Track fetch source for metrics
             lsmIndex.metrics.incrementVectorFetchFromGraph();
 
-            if (vectorCache != null)
-              vectorCache.put(vectorId, vector);
+            cache(vectorId, vector, true);
 
             return vector;
           }
@@ -236,6 +362,13 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
     // If LSM index is available and quantization is enabled, try reading from index pages first
     if (lsmIndex != null) {
       try {
+        if (forScoring) {
+          final VectorFloat<?> scored = readQuantizedForScoring(offsetAndFlag);
+          if (scored != null) {
+            cache(vectorId, scored, true);
+            return scored;
+          }
+        }
         final float[] vector = lsmIndex.readVectorFromOffset(VectorLocationIndex.offsetOf(offsetAndFlag),
             VectorLocationIndex.isCompactedOf(offsetAndFlag));
         if (vector != null) {
@@ -248,8 +381,7 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
           // Cache the result. The cache has a fixed capacity and evicts on collision, so it cannot grow
           // past its budget (issue #3144) and it adapts to the working set instead of freezing on the
           // first vectors loaded (issue #5412).
-          if (vectorCache != null)
-            vectorCache.put(vectorId, result);
+          cache(vectorId, result, true);
 
           return result;
         }
@@ -274,8 +406,35 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
     if (rid == null)
       return deletedSentinelVector;
 
+    // Whether what the record is about to answer may be kept in the index-scoped cache under this id (issue #13396): asked
+    // BEFORE the read, now that the id has been seen live, since a commit concluding between the read and the question would
+    // pass it. A record read is not keyed by the id, the way an entry of the index pages is: it answers the version the record
+    // holds as the reader sees it, which can be older than the one this id stands for. That read still answers the search
+    // that made it, as it always did; kept in the cache, it would score this id by the older vector for every later search
+    // until the next rebuild cleared the cache. See LSMVectorIndex.readsCommittedStateOf for the two reads concerned.
+    final boolean shareable = isShareableRecordRead(rid);
+
     try {
-      final Record record = database.lookupByRID(rid, false);
+      // Where the record lies on its page first (issue #11298): two lookups, a copy of the record and a copy of the
+      // property per vector otherwise. Only a usable vector is taken from there, and never the calling transaction's own
+      // write, so it is cached as below; every other answer is read again through the record, which reports it.
+      if (lsmIndex != null) {
+        // One reader for the life of these values (a search, a build) per thread that reads through them: a copy handed to
+        // another thread, or a thread of the build reading through a shared instance, gets one of its own
+        StoredVectorReader reader = storedVectorReader;
+        if (reader == null || !reader.isOwnedByCurrentThread())
+          storedVectorReader = reader = lsmIndex.storedVectorReader(vectorPropertyName, dimensions);
+        final float[] inPlace = lsmIndex.readStoredVectorInPlace(reader, rid);
+        if (inPlace != null) {
+          final VectorFloat<?> result = vts.createFloatVector(inPlace);
+          lsmIndex.metrics.incrementVectorFetchFromDocuments();
+          if (vectorCache != null || searchCache != null)
+            cache(vectorId, result, shareable);
+          return result;
+        }
+      }
+
+      final Record record = graphBuilding ? IndexMaintenanceReads.lookupByRID(database, rid) : database.lookupByRID(rid, false);
 
       final Document doc = (Document) record;
       final Object vectorObj = doc.get(vectorPropertyName);
@@ -308,7 +467,7 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
         return deletedSentinelVector;
       }
 
-      if (VectorUtils.isZeroVector(vector))
+      if (lsmIndex != null ? lsmIndex.isUnscorable(vector) : VectorUtils.isZeroVector(vector))
         return deletedSentinelVector;
 
       final VectorFloat<?> result = vts.createFloatVector(vector);
@@ -324,8 +483,8 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
       // hold, until the database is closed. The search that read it still gets the value it read - the
       // transaction's own view of its own write is not this method's business to withhold - it simply does not
       // become everybody else's.
-      if (vectorCache != null && !isWrittenByCallingTransaction(rid))
-        vectorCache.put(vectorId, result);
+      if ((vectorCache != null || searchCache != null) && !isWrittenByCallingTransaction(rid))
+        cache(vectorId, result, shareable);
 
       return result;
 
@@ -338,6 +497,43 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
           "Error reading vector from document (ordinal=%d, RID=%s): %s", ordinal, rid, e.getMessage());
       return deletedSentinelVector;
     }
+  }
+
+  /**
+   * Caches what was read for {@code vectorId}: in the build's own cache always, in the index-scoped search cache only when
+   * {@code shareable}, see {@link #isShareableRecordRead}.
+   */
+  private void cache(final int vectorId, final VectorFloat<?> vector, final boolean shareable) {
+    if (buildVectorsReleased)
+      return;
+    if (vectorCache != null)
+      vectorCache.put(vectorId, vector);
+    else if (searchCache != null && shareable)
+      searchCache.put(vectorId, vector);
+  }
+
+  /**
+   * Whether a read of the record {@code rid}, about to start, may be kept in the index-scoped search cache (issue #13396). Always
+   * true for a build, whose cache is its own and ends with it.
+   */
+  private boolean isShareableRecordRead(final RID rid) {
+    return searchCache == null || lsmIndex == null || lsmIndex.readsCommittedStateOf(rid);
+  }
+
+  /**
+   * Drops the vectors this build reader holds, once the build that read through it and the persistence of its graph are
+   * over (issue #11747). The graph a build publishes does not let go of the reader: jvector's on-heap graph keeps the score
+   * provider it was built with, through the diversity provider of every layer, and the provider keeps the reader. Its cache
+   * and {@link #byOrdinal} held every vector the build read, a second copy beside the search cache, for as long as that
+   * graph was the live one. A published graph is never changed in place, so nothing reads through the reader afterwards; a
+   * read that did would find nothing cached and go to the pages, and would cache nothing either.
+   */
+  void releaseBuildVectors() {
+    buildVectorsReleased = true;
+    if (vectorCache != null)
+      vectorCache.clear();
+    if (byOrdinal != null)
+      Arrays.fill(byOrdinal, null);
   }
 
   /**

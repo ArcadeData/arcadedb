@@ -48,10 +48,8 @@ function tsToggleQueryMode(mode) {
   // Clear results when switching modes
   tsLastResult = null;
   $("#tsQueryStats").html("");
-  if (tsChartInstance) {
-    tsChartInstance.destroy();
-    tsChartInstance = null;
-  }
+  studioChartDispose(tsChartInstance);
+  tsChartInstance = null;
   $("#tsChart").empty();
   if ($.fn.DataTable.isDataTable("#tsDataTable")) {
     $("#tsDataTable").DataTable().destroy();
@@ -197,6 +195,14 @@ function tsGetTimeRange() {
   return { from: now - ms, to: now };
 }
 
+// Ctrl+Enter (Cmd+Enter on macOS) in the query box runs the query.
+function tsQueryEditorKeydown(event) {
+  if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+    tsExecuteQuery();
+    event.preventDefault();
+  }
+}
+
 function tsExecuteQuery() {
   if (tsQueryMode === "promql") {
     tsExecutePromQLQuery();
@@ -326,7 +332,7 @@ function tsExecutePromQLQuery() {
     var elapsed = new Date() - beginTime;
 
     if (data.status === "error") {
-      globalNotify("PromQL Error", escapeHtml(data.error || "Query failed"), "danger");
+      globalNotify("PromQL Error", data.error || "Query failed", "danger");
       return;
     }
 
@@ -349,7 +355,7 @@ function tsExecutePromQLQuery() {
       var errData = JSON.parse(jqXHR.responseText);
       if (errData.error) errMsg = errData.error;
     } catch (e) {}
-    globalNotify("Error", escapeHtml(errMsg), "danger");
+    globalNotify("Error", errMsg, "danger");
   });
 }
 
@@ -479,40 +485,52 @@ function tsRenderRawChart(data) {
 }
 
 function tsDrawChart(series) {
-  if (tsChartInstance) {
-    tsChartInstance.destroy();
-    tsChartInstance = null;
-  }
+  studioChartDispose(tsChartInstance);
+  tsChartInstance = null;
 
   if (series.length === 0) {
     $("#tsChart").html('<div class="text-center text-muted py-5">No numeric data to chart</div>');
     return;
   }
 
-  var options = {
-    chart: {
-      type: tsChartType,
-      height: 350,
-      zoom: { enabled: true },
-      toolbar: { show: true }
-    },
-    series: series,
-    xaxis: {
-      type: "datetime",
-      labels: { datetimeUTC: false }
-    },
-    yaxis: {
-      labels: { formatter: function (val) { return val != null ? val.toFixed(2) : ""; } }
-    },
-    stroke: { curve: "smooth", width: 2 },
-    tooltip: { x: { format: "yyyy-MM-dd HH:mm:ss" } },
-    theme: {
-      mode: document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light"
-    }
-  };
+  tsChartInstance = studioChartDraw(document.querySelector("#tsChart"), tsChartOption(series, tsChartType), 350);
+}
 
-  tsChartInstance = new ApexCharts(document.querySelector("#tsChart"), options);
-  tsChartInstance.render();
+/**
+ * The ECharts option of the Time Series chart: `series` is `[{name, data: [{x: epoch ms, y}]}]`, drawn as lines, or as
+ * filled areas when `type` is "area", on a time axis that can be zoomed.
+ */
+function tsChartOption(series, type) {
+  return {
+    animation: false,
+    tooltip: { trigger: "axis" },
+    legend: { type: "scroll", bottom: 0 },
+    grid: { left: 16, right: 24, top: 40, bottom: 80 },
+    toolbox: { feature: { dataZoom: { yAxisIndex: "none" }, restore: {}, saveAsImage: {} } },
+    dataZoom: [{ type: "inside" }, { type: "slider", bottom: 32, height: 20 }],
+    xAxis: { type: "time" },
+    yAxis: {
+      type: "value",
+      axisLabel: {
+        formatter: function (val) {
+          return val != null ? val.toFixed(2) : "";
+        }
+      }
+    },
+    series: series.map(function (serie) {
+      var out = {
+        name: serie.name,
+        type: "line",
+        smooth: true,
+        lineStyle: { width: 2 },
+        data: serie.data.map(function (point) {
+          return [point.x, point.y];
+        })
+      };
+      if (type === "area") out.areaStyle = { opacity: 0.3 };
+      return out;
+    })
+  };
 }
 
 function tsToggleChartType(type) {
@@ -643,7 +661,7 @@ function tsStartAutoRefresh(intervalMs) {
 
   if (intervalMs > 0) {
     tsAutoRefreshTimer = setInterval(function () {
-      if (studioCurrentTab === "timeseries")
+      if ($("#tab-db-timeseries").is(":visible"))
         tsExecuteQuery();
     }, intervalMs);
     globalNotify("Auto-refresh", "Enabled (" + (intervalMs / 1000) + "s)", "success");
@@ -675,7 +693,7 @@ function tsDropType() {
         }
       })
       .done(function () {
-        globalNotify("Success", "TimeSeries type '" + escapeHtml(typeName) + "' dropped", "success");
+        globalNotify("Success", "TimeSeries type '" + typeName + "' dropped", "success");
         tsLoadTypes();
         $("#tsFieldCheckboxes").empty().html('<span class="text-muted" style="font-size: 0.8rem;">Select a type first</span>');
         $("#tsTagFilters").empty();
@@ -693,7 +711,7 @@ function tsDropType() {
 function tsAddDownsamplingPolicy(typeName) {
   var html = "<p style='font-size:0.85rem;'>Add downsampling tiers to <b>" + escapeHtml(typeName) + "</b>. Each tier defines when data older than a threshold gets downsampled to a coarser granularity.</p>";
   html += "<div id='tsDownsamplingTiers'></div>";
-  html += "<button type='button' class='btn btn-sm btn-outline-secondary mt-2' onclick='tsAddDownsamplingTierRow()'><i class='fa fa-plus'></i> Add Tier</button>";
+  html += "<button type='button' class='btn btn-sm btn-outline-secondary mt-2'" + studioAction("tsAddDownsamplingTierRow") + "><i class='fa fa-plus'></i> Add Tier</button>";
 
   globalPrompt("Add Downsampling Policy", html, "Apply", function () {
     var tiers = [];
@@ -748,7 +766,7 @@ function tsAddDownsamplingTierRow() {
   html += "<span style='font-size:0.82rem; white-space:nowrap;'>Granularity</span>";
   html += "<input class='form-control form-control-sm ts-ds-gran' type='number' min='1' placeholder='5' style='width:60px;'>";
   html += "<select class='form-select form-select-sm ts-ds-gran-unit' style='width:auto;'>" + unitOptions + "</select>";
-  html += "<button type='button' class='btn btn-sm btn-outline-danger' onclick='$(this).closest(\".ts-ds-tier-row\").remove()'><i class='fa fa-times'></i></button>";
+  html += "<button type='button' class='btn btn-sm btn-outline-danger'" + studioAction("studioRemoveClosest", [STUDIO_ARG_THIS, "ts-ds-tier-row"]) + "><i class='fa fa-times'></i></button>";
   html += "</div>";
   $("#tsDownsamplingTiers").append(html);
 }
@@ -793,10 +811,8 @@ function tsTogglePanel(panel) {
 
   if (!enabled) {
     if (panel === "chart") {
-      if (tsChartInstance) {
-        tsChartInstance.destroy();
-        tsChartInstance = null;
-      }
+      studioChartDispose(tsChartInstance);
+      tsChartInstance = null;
       $("#tsChart").empty();
     } else if (panel === "table") {
       if ($.fn.DataTable.isDataTable("#tsDataTable"))
@@ -867,8 +883,8 @@ function tsRenderTypeSchema(row) {
   // Header
   html += "<div class='d-flex align-items-center gap-3 mb-3'>";
   html += "<h4 style='margin:0;'>" + escapeHtml(row.name) + "</h4>";
-  html += "<span class='db-type-category-badge' style='background-color:#ec4899;'>TimeSeries</span>";
-  html += "<span style='color:#888; font-size:0.9rem;'>" + (row.records || 0).toLocaleString() + " records</span>";
+  html += "<span class='db-type-category-badge' style='background-color:#be185d;'>TimeSeries</span>";
+  html += "<span style='color:var(--text-muted); font-size:0.9rem;'>" + (row.records || 0).toLocaleString() + " records</span>";
   html += "</div>";
 
   // TimeSeries Columns
@@ -932,11 +948,11 @@ function tsRenderTypeSchema(row) {
       html += "<tr><td>" + formatTsDuration(tier.afterMs) + "</td><td>" + formatTsDuration(tier.granularityMs) + "</td></tr>";
     }
     html += "</tbody></table></div>";
-    html += "<button class='btn btn-sm btn-outline-danger mt-1' onclick='tsDropDownsamplingPolicy(\"" + escapeHtml(row.name) + "\")'><i class='fa fa-trash'></i> Drop Policy</button> ";
+    html += "<button class='btn btn-sm btn-outline-danger mt-1'" + studioAction("tsDropDownsamplingPolicy", [row.name]) + "><i class='fa fa-trash'></i> Drop Policy</button> ";
   } else {
     html += "<p class='text-muted' style='font-size:0.82rem;'>No downsampling policy configured.</p>";
   }
-  html += "<button class='btn btn-sm btn-outline-primary mt-1' onclick='tsAddDownsamplingPolicy(\"" + escapeHtml(row.name) + "\")'><i class='fa fa-plus'></i> Add Downsampling Policy</button>";
+  html += "<button class='btn btn-sm btn-outline-primary mt-1'" + studioAction("tsAddDownsamplingPolicy", [row.name]) + "><i class='fa fa-plus'></i> Add Downsampling Policy</button>";
 
   // Per-shard stats
   if (row.shards && row.shards.length > 0) {

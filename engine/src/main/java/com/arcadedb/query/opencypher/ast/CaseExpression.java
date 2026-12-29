@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 
@@ -50,6 +51,8 @@ public class CaseExpression implements Expression {
   // (numeric type folding, temporal, list, RID interop) instead of strict Object.equals(). Built once
   // per CASE AST node, not per evaluated row.
   private final ComparisonExpression whenEquality;
+  // Extended form only: binds the evaluated operand for the comparison-form WHEN predicates; null when there are none
+  private final CaseOperandExpression operandHolder;
 
   /**
    * Constructor for simple CASE form (no case expression).
@@ -63,6 +66,12 @@ public class CaseExpression implements Expression {
    */
   public CaseExpression(final Expression caseExpression, final List<CaseAlternative> alternatives,
                         final Expression elseExpression) {
+    this(caseExpression, alternatives, elseExpression, null);
+  }
+
+  public CaseExpression(final Expression caseExpression, final List<CaseAlternative> alternatives,
+                        final Expression elseExpression, final CaseOperandExpression operandHolder) {
+    this.operandHolder = operandHolder;
     this.caseExpression = caseExpression;
     this.alternatives = alternatives;
     this.elseExpression = elseExpression;
@@ -73,7 +82,24 @@ public class CaseExpression implements Expression {
 
   @Override
   public Object evaluate(final Result result, final CommandContext context) {
-    return evaluateWith(expr -> expr.evaluate(result, context));
+    return evaluateWith(expr -> expr.evaluate(result, context), result, context);
+  }
+
+  public Object evaluateWith(final SubEvaluator subEvaluator) {
+    return evaluateWith(subEvaluator, null, null);
+  }
+
+  /**
+   * {@code CASE x WHEN v}: Cypher {@code =} between the operand and the WHEN value, with the declared-type coercion of
+   * {@code x = v} when the operand reads a stored declared property (#9701, #9794), so both spellings of the same test agree.
+   */
+  private Object whenEquals(final Object caseValue, final Object whenValue, final Result result, final CommandContext context) {
+    final Object plain = whenEquality.evaluateWithValues(caseValue, whenValue);
+    if (Boolean.TRUE.equals(plain) || !InlineProperties.isTextAgainstNonText(caseValue, whenValue))
+      return plain;
+    final PropertyReadExpression.PropertyRead read = PropertyReadExpression.of(caseExpression, result, context);
+    final Object stored = read != null && read.record() != null ? InlineProperties.declaredValue(read.record(), read.key(), whenValue) : null;
+    return stored != null ? whenEquality.evaluateWithValues(caseValue, stored) : plain;
   }
 
   /**
@@ -81,18 +107,29 @@ public class CaseExpression implements Expression {
    * The branch-selection logic and Cypher '=' equality semantics live here so both the plain
    * {@link #evaluate(Result, CommandContext)} path and the aggregation-override path share them.
    */
-  public Object evaluateWith(final SubEvaluator subEvaluator) {
+  public Object evaluateWith(final SubEvaluator subEvaluator, final Result result, final CommandContext context) {
     // Extended form: CASE expr WHEN value THEN result
     if (caseExpression != null) {
       final Object caseValue = subEvaluator.evaluate(caseExpression);
+      if (operandHolder != null)
+        operandHolder.bind(caseValue);
+      try {
+        for (final CaseAlternative alternative : alternatives) {
+          final Object whenValue = subEvaluator.evaluate(alternative.getWhenExpression());
 
-      for (final CaseAlternative alternative : alternatives) {
-        final Object whenValue = subEvaluator.evaluate(alternative.getWhenExpression());
-
-        // Check equality using Cypher '=' semantics (numeric folding, temporal, list, RID interop)
-        if (Boolean.TRUE.equals(whenEquality.evaluateWithValues(caseValue, whenValue))) {
-          return subEvaluator.evaluate(alternative.getThenExpression());
+          // A comparison-form WHEN (WHEN > 5) is a predicate over the bound operand; a plain value is checked for
+          // equality using Cypher '=' semantics (numeric folding, temporal, list, RID interop)
+          if (alternative.isPredicate() ? isTrue(whenValue)
+              : Boolean.TRUE.equals(whenEquals(caseValue, whenValue, result, context))) {
+            // the THEN branch may evaluate this very CASE again (nested rows), so release the operand first
+            if (operandHolder != null)
+              operandHolder.unbind();
+            return subEvaluator.evaluate(alternative.getThenExpression());
+          }
         }
+      } finally {
+        if (operandHolder != null)
+          operandHolder.unbind();
       }
     }
     // Simple form: CASE WHEN condition THEN result
@@ -168,7 +205,7 @@ public class CaseExpression implements Expression {
     if (caseExpression != null)
       sb.append(' ').append(caseExpression.getText());
     for (final CaseAlternative alternative : alternatives)
-      sb.append(" WHEN ").append(alternative.getWhenExpression().getText())
+      sb.append(" WHEN ").append(alternative.getWhenText())
           .append(" THEN ").append(alternative.getThenExpression().getText());
     if (elseExpression != null)
       sb.append(" ELSE ").append(elseExpression.getText());
@@ -188,17 +225,13 @@ public class CaseExpression implements Expression {
     return elseExpression;
   }
 
-  /**
-   * Check if a value is considered true.
-   */
-  private boolean isTrue(final Object value) {
-    if (value == null) {
-      return false;
-    }
-    if (value instanceof Boolean) {
-      return (Boolean) value;
-    }
-    // Non-null, non-false values are considered true in Cypher
-    return true;
+  /** The holder the comparison-form WHEN predicates read the operand from; null when there are none. */
+  public CaseOperandExpression getOperandHolder() {
+    return operandHolder;
+  }
+
+  /** A WHEN predicate takes its value as every other predicate does (issue #11760): an integer is a type error, not true. */
+  private static boolean isTrue(final Object value) {
+    return Boolean.TRUE.equals(BooleanCoercionExpression.toPredicate(value));
   }
 }

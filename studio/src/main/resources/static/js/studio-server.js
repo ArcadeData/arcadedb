@@ -115,17 +115,17 @@ function displayServerSettings() {
     ordering: false,
     autoWidth: false,
     columns: [
-      { title: "Key", width: "25%" },
+      { title: "Key", width: "25%", render: renderEscaped },
       {
         title: "Value",
         width: "20%",
         render: function (data, type, row) {
-          return "<a href='#' onclick='updateServerSetting(\"" + row[0] + '", "' + row[1] + "\")' style='color: green;'><b>" + data + "</b></a>";
+          return "<a href='#'" + studioAction("updateServerSetting", [String(row[0]), String(row[1])]) + " class='studio-text-success'><b>" + escapeHtml(data) + "</b></a>";
         },
       },
-      { title: "Description", width: "33%" },
-      { title: "Default", width: "15%" },
-      { title: "Overridden", width: "7%" },
+      { title: "Description", width: "33%", render: renderEscaped },
+      { title: "Default", width: "15%", render: renderEscaped },
+      { title: "Overridden", width: "7%", render: renderEscaped },
     ],
     data: tableRecords,
   });
@@ -233,29 +233,53 @@ function displayServerSummary() {
     series.push({ name: metricName, data: array });
   }
 
-  var serverCommandsOptions = {
-    series: series,
-    chart: { type: "line", height: 300, animations: { enabled: false } },
-    legend: { show: true, position: "bottom", horizontalAlign: "center", fontSize: "11px" },
-    tooltip: { enabled: true },
-    fill: { opacity: [0.24, 1, 1] },
-    dataLabels: { enabled: false },
-    stroke: { curve: "smooth", width: 2 },
-    grid: {
-      borderColor: getComputedStyle(document.documentElement).getPropertyValue('--border-ddd').trim() || "#e7e7e7",
-      row: {
-        colors: [getComputedStyle(document.documentElement).getPropertyValue('--bg-sidebar').trim() || "#f3f3f3", "transparent"],
-        opacity: 0.5,
+  var style = getComputedStyle(document.documentElement);
+  var option = serverCommandsChartOption(series,
+    style.getPropertyValue("--border-ddd").trim() || "#e7e7e7",
+    style.getPropertyValue("--bg-sidebar").trim() || "#f3f3f3");
+  serverChartCommands = studioChartDraw(document.querySelector("#serverChartCommands"), option, 300, serverChartCommands);
+}
+
+/**
+ * The ECharts option of the Database Operations chart: one line per operation, ops/min against the time each refresh
+ * read them (`series` is `[{name, data: [{x: time text, y}]}]`, every series over the same times). `gridColor` draws the
+ * grid lines and `stripeColor` every other row of the grid, as the theme defines them.
+ */
+function serverCommandsChartOption(series, gridColor, stripeColor) {
+  var times = series.length > 0 ? series[0].data.map(function (point) {
+    return point.x;
+  }) : [];
+  return {
+    animation: false,
+    tooltip: { trigger: "axis" },
+    legend: { bottom: 0, textStyle: { fontSize: 11 } },
+    grid: { left: 16, right: 24, top: 36, bottom: 40 },
+    xAxis: { type: "category", data: times, boundaryGap: false },
+    yAxis: {
+      type: "value",
+      name: "Ops/Min",
+      minInterval: 1,
+      axisLabel: {
+        formatter: function (val) {
+          return Math.round(val);
+        }
       },
+      splitLine: { lineStyle: { color: gridColor } },
+      splitArea: { show: true, areaStyle: { color: [stripeColor, "transparent"], opacity: 0.5 } }
     },
-    markers: { size: 1 },
-    yaxis: { title: { text: "Ops/Min" }, labels: { formatter: function(val) { return Math.round(val); } } },
+    series: series.map(function (serie) {
+      return {
+        name: serie.name,
+        type: "line",
+        smooth: true,
+        symbolSize: 2,
+        lineStyle: { width: 2 },
+        data: serie.data.map(function (point) {
+          return point.y;
+        })
+      };
+    })
   };
-
-  if (serverChartCommands != null) serverChartCommands.destroy();
-
-  serverChartCommands = new ApexCharts(document.querySelector("#serverChartCommands"), serverCommandsOptions);
-  serverChartCommands.render();
 }
 
 function displayMetrics() {
@@ -266,10 +290,10 @@ function displayMetrics() {
   // The three page-merge counters (#5608) sit under MVCC Contention on purpose: a merge is contention the engine
   // absorbed instead of turning into a retry, and a decline is contention it refused to absorb.
   var rateTrackedMetrics = ["writeTx", "readTx", "txRollbacks", "queries", "concurrentModificationExceptions",
-    "edgeAppendMerges", "txPageSlotMerges", "mergesDeclinedByCoverage"];
+    "edgeAppendMerges", "txPageSlotMerges", "edgeListHeadMerges", "mergesDeclinedByCoverage"];
   var rateTrackedLabels = { writeTx: "Write Tx", readTx: "Read Tx", txRollbacks: "Tx Rollbacks", queries: "Queries",
     concurrentModificationExceptions: "MVCC Contention", edgeAppendMerges: "Edge-Append Page Merges",
-    txPageSlotMerges: "Slot Page Merges", mergesDeclinedByCoverage: "Page Merges Declined" };
+    txPageSlotMerges: "Slot Page Merges", edgeListHeadMerges: "Edge-List Head Merges", mergesDeclinedByCoverage: "Page Merges Declined" };
   var dbOpsHtml = "";
   for (var i = 0; i < rateTrackedMetrics.length; i++) {
     var name = rateTrackedMetrics[i];
@@ -289,7 +313,7 @@ function displayMetrics() {
   var skipProfiler = { cpuLoad: 1, ramHeapUsed: 1, ramHeapMax: 1, ramOsUsed: 1, ramOsTotal: 1,
     diskFreeSpace: 1, diskUsedSpace: 1, diskTotalSpace: 1, diskDirectory: 1, readCacheUsed: 1, cacheMax: 1, configuration: 1,
     writeTx: 1, readTx: 1, txRollbacks: 1, queries: 1, concurrentModificationExceptions: 1,
-    edgeAppendMerges: 1, txPageSlotMerges: 1, mergesDeclinedByCoverage: 1 };
+    edgeAppendMerges: 1, txPageSlotMerges: 1, edgeListHeadMerges: 1, mergesDeclinedByCoverage: 1 };
   var profilerHtml = "";
   var profilerNames = Object.keys(p).sort();
   for (var i = 0; i < profilerNames.length; i++) {
@@ -336,10 +360,21 @@ function displayMetrics() {
   // (SparseVectorScoringPool) and "parallel_scan" (ParallelScanProducerPool). Each pool's gauges
   // are: pool.size, pool.active, queue.depth, queue.capacity_remaining, tasks.completed,
   // tasks.caller_run_fallbacks, tasks.reclaimed. The sparse-vector pool adds pool.reserved, queries.in_flight and
-  // queries.split, which explain its per-query decision to parallelise or not (#4085).
+  // queries.split, which explain its per-query decision to parallelise or not (#4085). The per-server pools
+  // (security_refresh, and on an HA node security_seed and security_catch_up) add tasks.coalesced (#7856). The
+  // other HA per-instance pools (#8856) add tasks.rejected where they refuse work (snapshot_install,
+  // channel_recovery) and tasks.coalesced where they skip work already queued (channel_recovery).
+  // "query_admission" is not a pool but the gate HTTP queries wait at (#9518): Active / Size are the running queries and
+  // arcadedb.queryMaxConcurrent, Queue Depth the waiting ones, Rejected the ones refused with a 503.
   var ex = serverData.metrics.executors || {};
   var executorRowLabels = { "query": "Query Parallelism", "sparse_vector": "Sparse Vector Scoring",
-      "parallel_scan": "Parallel Scan Producers", "async_command": "Async DDL Commands" };
+      "parallel_scan": "Parallel Scan Producers", "async_command": "Async DDL Commands",
+      "security_refresh": "Security Permission Refresh", "security_seed": "HA Security Seed",
+      "security_user_removal": "Security User Removal",
+      "security_catch_up": "HA Security Catch-Up", "snapshot_install": "HA Snapshot Install",
+      "sm_lifecycle": "HA State Machine Lifecycle", "database_deleter": "HA Dropped Database Deleter",
+      "channel_recovery": "HA Channel Recovery", "stalled_resync": "HA Stalled Replica Resync",
+      "query_admission": "Query Admission Gate" };
   var executorPoolNames = Object.keys(ex).sort();
   var executorsHtml = "";
   for (var i = 0; i < executorPoolNames.length; i++) {
@@ -363,6 +398,14 @@ function displayMetrics() {
     // highlighted like the fallback cell - it is the pool being busy rather than full, and it is the
     // mechanism that keeps a blocking fan-out from deadlocking, so a non-zero value is healthy.
     executorsHtml += "<td class='text-end'>" + Math.round(pool["tasks.reclaimed"] || 0).toLocaleString() + "</td>";
+    // Coalesced (#7856): tasks a one-slot per-server pool did not run because the one already queued covers
+    // them. Only those pools publish it, so the singleton pools show "-" - and it is not highlighted, since a
+    // coalesced refresh is the design working; the number to worry about is one climbing on a quiet node.
+    executorsHtml += "<td class='text-end'>" + gaugeOrDash(pool, "tasks.coalesced") + "</td>";
+    // Rejected (#8856): tasks an abort-policy per-server pool refused while running, which nothing ran in their
+    // place. Unlike Coalesced this is loss, so a non-zero value is highlighted like the fallback cell.
+    var rejectedCellClass = (pool["tasks.rejected"] || 0) > 0 ? "text-end text-warning fw-bold" : "text-end";
+    executorsHtml += "<td class='" + rejectedCellClass + "'>" + gaugeOrDash(pool, "tasks.rejected") + "</td>";
     // Split-decision columns (#4085). Only the sparse-vector pool decides per query whether to
     // parallelise, so a pool that does not report them shows "-" rather than a zero that would read
     // as "nothing is splitting" when the concept simply does not apply. "Queries Split" is the
@@ -373,7 +416,7 @@ function displayMetrics() {
     executorsHtml += "<td class='text-end'>" + gaugeOrDash(pool, "queries.split") + "</td>";
     executorsHtml += "</tr>";
   }
-  $("#srvMetricExecutorsTable").html(executorsHtml || "<tr><td colspan='10' class='text-muted text-center'>No executor pool metrics available.</td></tr>");
+  $("#srvMetricExecutorsTable").html(executorsHtml || "<tr><td colspan='12' class='text-muted text-center'>No executor pool metrics available.</td></tr>");
 
   // Sparse Vector Indexes table - rendered from metrics.sparseVectorIndexes. Shape:
   //   { dbName: { typeIndexName: { memtablePostings, segmentCount, totalPostings } } }
@@ -408,7 +451,7 @@ function displayMetrics() {
 
 function updateServerSetting(key, value) {
   let html = "<b>" + escapeHtml(key) + "</b> = <input class='form-control mt-2' id='updateSettingInput' value='" + escapeHtml(value) + "' " +
-    "onkeydown='if (event.which === 13) document.getElementById(\"globalModalConfirmBtn\").click()'>";
+    "data-enter-click='globalModalConfirmBtn'>";
   html += "<br><p><i>The update will not be persistent and will be reset at the next restart of the server.</i></p>";
 
   globalPrompt("Update Server Setting", html, "Update", function() {
@@ -425,12 +468,10 @@ function updateServerSetting(key, value) {
         },
       })
       .done(function (data) {
-        if (data.error) {
-          $("#authorizationCodeMessage").html(data.error);
-          return false;
-        }
         displayServerSettings();
-        return true;
+      })
+      .fail(function (jqXHR) {
+        globalNotifyError(jqXHR.responseText);
       });
   });
 }
@@ -490,10 +531,10 @@ function loadServerSessions() {
         order: [[1, "desc"]],
         pageLength: 25,
         columns: [
-          { title: "User", width: "10%" },
-          { title: "Created", width: "15%" },
-          { title: "Last Activity", width: "15%" },
-          { title: "IP Address", width: "12%" },
+          { title: "User", width: "10%", render: renderEscaped },
+          { title: "Created", width: "15%", render: renderEscaped },
+          { title: "Last Activity", width: "15%", render: renderEscaped },
+          { title: "IP Address", width: "12%", render: renderEscaped },
           {
             title: "User Agent",
             width: "25%",
@@ -504,7 +545,7 @@ function loadServerSessions() {
               return data;
             },
           },
-          { title: "Location", width: "10%" },
+          { title: "Location", width: "10%", render: renderEscaped },
           {
             title: "Token",
             width: "13%",
@@ -530,6 +571,198 @@ function loadServerSessions() {
     .fail(function (jqXHR, textStatus, errorThrown) {
       globalNotifyError(jqXHR.responseText);
     });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Running queries (issue #9689): the "list queries" / "terminate query" server commands
+// ---------------------------------------------------------------------------------------------
+
+var runningQueriesRefreshTimer = null;
+// Which "list queries" answer the table may show: only the latest request's, so a slow one never brings back a row a
+// later answer (one sent after a terminate) has already removed
+var runningQueriesRequestSequence = 0;
+
+/** Whether the answer to request {@code sequence} is still the one to show, {@code latest} being the last one sent. */
+function isCurrentRunningQueriesResponse(sequence, latest) {
+  return sequence === latest;
+}
+
+/** How long a statement has been running, for a person: 350 ms, 12.3 s, 4m 05s, 2h 03m. */
+function formatRunningQueryElapsed(ms) {
+  if (ms == null || isNaN(ms) || ms < 0) return "";
+  if (ms < 1000) return Math.round(ms) + " ms";
+  if (ms < 60000) return (ms / 1000).toFixed(1) + " s";
+  const totalSeconds = Math.floor(ms / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) return hours + "h " + String(minutes).padStart(2, "0") + "m";
+  return minutes + "m " + String(seconds).padStart(2, "0") + "s";
+}
+
+/** The rows of the running-queries table, from the "list queries" result: plain values, oldest statement first. */
+function buildRunningQueryRows(queries) {
+  const rows = [];
+  if (!Array.isArray(queries)) return rows;
+  for (const q of queries) {
+    if (q == null) continue;
+    let status = q.terminating ? "terminating" : "running";
+    if (q.forwardedTo) status += " (on " + q.forwardedTo + ")";
+    rows.push([
+      q.id || "",
+      q.database || "",
+      q.user || "",
+      q.protocol || "",
+      q.language || "",
+      q.text || "",
+      q.tag || "",
+      q.elapsedMs != null ? q.elapsedMs : null,
+      status,
+    ]);
+  }
+  rows.sort(function (a, b) {
+    return (b[7] || 0) - (a[7] || 0);
+  });
+  return rows;
+}
+
+/** The server command that terminates a running statement: its id is the only argument, so it must be a single token. */
+function buildTerminateQueryCommand(id) {
+  if (id == null) return null;
+  const trimmed = String(id).trim();
+  if (trimmed === "" || /\s/.test(trimmed)) return null;
+  return "terminate query " + trimmed;
+}
+
+/** What the server answered a terminate with, for the notification. */
+function describeTerminateOutcome(status) {
+  switch (status) {
+    case "terminated":
+      return { text: "The query has been terminated and what it wrote rolled back", type: "success" };
+    case "completed":
+      return { text: "The query completed before it could be terminated: what it did stands", type: "warning" };
+    case "terminating":
+      return { text: "The query has been asked to stop and has not stopped yet", type: "warning" };
+    default:
+      return { text: "The query is no longer running", type: "info" };
+  }
+}
+
+function loadRunningQueries() {
+  const sequence = ++runningQueriesRequestSequence;
+  jQuery
+    .ajax({
+      type: "POST",
+      url: "api/v1/server",
+      data: JSON.stringify({ command: "list queries" }),
+      beforeSend: function (xhr) {
+        xhr.setRequestHeader("Authorization", globalCredentials);
+      },
+    })
+    .done(function (data) {
+      if (!isCurrentRunningQueriesResponse(sequence, runningQueriesRequestSequence)) return;
+      const rows = buildRunningQueryRows(data.result);
+
+      if ($.fn.dataTable.isDataTable("#serverRunningQueries")) {
+        const table = $("#serverRunningQueries").DataTable();
+        table.clear();
+        table.rows.add(rows);
+        table.draw(false);
+        return;
+      }
+
+      $("#serverRunningQueries").DataTable({
+        paging: true,
+        ordering: true,
+        order: [[7, "desc"]],
+        pageLength: 25,
+        language: { emptyTable: "No queries running" },
+        columns: [
+          { title: "Id", width: "9%", render: renderEscaped },
+          { title: "Database", width: "8%", render: renderEscaped },
+          { title: "User", width: "7%", render: renderEscaped },
+          { title: "Protocol", width: "6%", render: renderEscaped },
+          { title: "Language", width: "6%", render: renderEscaped },
+          {
+            title: "Statement",
+            width: "38%",
+            render: function (data, type) {
+              if (type !== "display") return data;
+              return '<code style="white-space: pre-wrap; word-break: break-word;">' + escapeHtml(data) + "</code>";
+            },
+          },
+          { title: "Tag", width: "7%", render: renderEscaped },
+          {
+            title: "Elapsed",
+            width: "7%",
+            render: function (data, type) {
+              return type === "display" ? escapeHtml(formatRunningQueryElapsed(data)) : data;
+            },
+          },
+          { title: "Status", width: "7%", render: renderEscaped },
+          {
+            title: "",
+            width: "5%",
+            orderable: false,
+            data: null,
+            render: function (data, type, row) {
+              if (type !== "display") return "";
+              return (
+                '<button class="btn btn-sm btn-outline-danger running-query-terminate" data-id="' +
+                escapeHtml(row[0]) +
+                '" title="Terminate this query"><i class="fa fa-stop"></i></button>'
+              );
+            },
+          },
+        ],
+        data: rows,
+      });
+    })
+    .fail(function (jqXHR) {
+      globalNotifyError(jqXHR.responseText);
+    });
+}
+
+function renderEscaped(data, type) {
+  return type === "display" ? escapeHtml(data == null ? "" : String(data)) : data;
+}
+
+function terminateRunningQuery(id) {
+  const command = buildTerminateQueryCommand(id);
+  if (command == null) return;
+
+  globalConfirm("Terminate Query", "Terminate the query <b>" + escapeHtml(id) + "</b>? Its transaction is rolled back.", "warning", function () {
+    jQuery
+      .ajax({
+        type: "POST",
+        url: "api/v1/server",
+        data: JSON.stringify({ command: command, wait: 5000 }),
+        beforeSend: function (xhr) {
+          xhr.setRequestHeader("Authorization", globalCredentials);
+        },
+      })
+      .done(function (data) {
+        const outcome = describeTerminateOutcome(data.result ? data.result.status : null);
+        globalNotify("Terminate Query", outcome.text, outcome.type);
+        loadRunningQueries();
+      })
+      .fail(function (jqXHR) {
+        globalNotifyError(jqXHR.responseText);
+      });
+  });
+}
+
+function startRunningQueriesRefreshTimer() {
+  if (runningQueriesRefreshTimer != null) {
+    clearInterval(runningQueriesRefreshTimer);
+    runningQueriesRefreshTimer = null;
+  }
+  const seconds = parseInt($("#runningQueriesRefresh").val(), 10);
+  if (seconds > 0)
+    runningQueriesRefreshTimer = setInterval(function () {
+      // Only while the tab is on screen: a hidden table needs no polling
+      if (studioCurrentTab == "server" && $("#tab-server-queries-sel").hasClass("active")) loadRunningQueries();
+    }, seconds * 1000);
 }
 
 function formatDateTime(timestamp) {
@@ -578,7 +811,7 @@ function getServerEvents(file) {
       let html = "";
       for (let i in data.result.files) {
         let file = data.result.files[i];
-        html += "<option value='" + file + "'" + (i == 0 ? " selected" : "") + ">" + file + "</option>";
+        html += "<option value='" + escapeHtml(file) + "'" + (i == 0 ? " selected" : "") + ">" + escapeHtml(file) + "</option>";
       }
       $("#serverEventsFile").html(html);
 
@@ -597,11 +830,11 @@ function getServerEvents(file) {
       }
 
       html = "";
-      for (comp in components) html += "<option value='" + comp + "'>" + comp + "</option>";
+      for (comp in components) html += "<option value='" + escapeHtml(comp) + "'>" + escapeHtml(comp) + "</option>";
       $("#serverEventsComponent").html(html);
 
       html = "";
-      for (db in databases) html += "<option value='" + db + "'>" + db + "</option>";
+      for (db in databases) html += "<option value='" + escapeHtml(db) + "'>" + escapeHtml(db) + "</option>";
       $("#serverEventsDb").html(html);
 
       filterServerEvents();
@@ -657,11 +890,11 @@ function filterServerEvents() {
     paging: true,
     ordering: false,
     columns: [
-      { title: "Time", width: "10%" },
-      { title: "Type", width: "10%" },
-      { title: "Component", width: "10%" },
-      { title: "Database", width: "10%" },
-      { title: "Message", width: "60%" },
+      { title: "Time", width: "10%", render: renderEscaped },
+      { title: "Type", width: "10%", render: renderEscaped },
+      { title: "Component", width: "10%", render: renderEscaped },
+      { title: "Database", width: "10%", render: renderEscaped },
+      { title: "Message", width: "60%", render: renderEscaped },
     ],
     data: rows,
   });
@@ -671,6 +904,8 @@ function refreshCurrentServerTab() {
   var activeTab = $("#tabs-database .nav-link.active").attr("id");
   if (activeTab === "tab-server-sessions-sel")
     loadServerSessions();
+  else if (activeTab === "tab-server-queries-sel")
+    loadRunningQueries();
   else if (activeTab === "tab-server-events-sel")
     getServerEvents();
   else if (activeTab === "tab-server-backup-sel")
@@ -714,7 +949,7 @@ function loadBackupConfig() {
 
       if (data.config == null || data.config === "null") {
         $("#backupStatusMessage").html(
-          'Auto-backup is not configured. <a href="#" onclick="enableBackupConfig()">Click here</a> to create a default configuration.'
+          'Auto-backup is not configured. <a href="#"' + studioAction("enableBackupConfig") + ' data-prevent-default>Click here</a> to create a default configuration.'
         );
         $("#backupConfigForm").hide();
         $("#backupConfigStatus").show();
@@ -1117,9 +1352,13 @@ function updateMCPConnectionInfo() {
 
 function copyMCPConfig(elementId) {
   var text = $("#" + elementId).text();
-  navigator.clipboard.writeText(text).then(function () {
-    globalNotify("Copied", "MCP configuration copied to clipboard", "success");
-  });
+  copyTextToClipboard(text)
+    .then(function () {
+      globalNotify("Copied", "MCP configuration copied to clipboard", "success");
+    })
+    .catch(function () {
+      globalNotify("Error", "Failed to copy to clipboard", "danger");
+    });
 }
 
 document.addEventListener("DOMContentLoaded", function (event) {
@@ -1127,6 +1366,8 @@ document.addEventListener("DOMContentLoaded", function (event) {
     var activeTab = this.id;
     if (activeTab == "tab-server-sessions-sel") {
       loadServerSessions();
+    } else if (activeTab == "tab-server-queries-sel") {
+      loadRunningQueries();
     } else if (activeTab == "tab-server-events-sel") {
       getServerEvents();
     } else if (activeTab == "tab-server-backup-sel") {
@@ -1138,6 +1379,10 @@ document.addEventListener("DOMContentLoaded", function (event) {
         loadMCPConfig();
       }
     }
+  });
+
+  $(document).on("click", ".running-query-terminate", function () {
+    terminateRunningQuery($(this).attr("data-id"));
   });
 
   $("#serverEventsFile").change(function () {
@@ -1168,8 +1413,6 @@ function copyInstanceId(button) {
     icon.removeClass("fa-copy").addClass("fa-check");
     setTimeout(function () { icon.removeClass("fa-check").addClass("fa-copy"); }, 1500);
   };
-  if (navigator.clipboard && navigator.clipboard.writeText)
-    navigator.clipboard.writeText(id).then(done, function () { window.prompt("Instance ID", id); });
-  else
-    window.prompt("Instance ID", id);
+  // last resort is a prompt, not a toast: the id is a value the user may want to copy by hand
+  copyTextToClipboard(id).then(done, function () { window.prompt("Instance ID", id); });
 }

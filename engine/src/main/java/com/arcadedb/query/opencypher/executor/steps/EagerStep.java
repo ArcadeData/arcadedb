@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
@@ -71,8 +72,17 @@ public class EagerStep extends AbstractExecutionStep {
   // THE STEP: THE CLOSE() OF A QUERY REACHES THE STEPS, NOT THEIR RESULT SETS
   private OperationHeapLimit heapLimit;
 
+  // HOW MANY ROWS TO KEEP WHEN THE BARRIER SITS RIGHT BEHIND A LIMIT: THE REST ARE DRAINED (SO THE WRITES UPSTREAM RUN FOR EVERY ROW)
+  // AND DISCARDED, WHICH KEEPS THE MEMORY AT O(LIMIT) INSTEAD OF O(ROWS). -1 KEEPS EVERYTHING
+  private final long keepFirst;
+
   public EagerStep(final CommandContext context) {
+    this(context, -1);
+  }
+
+  public EagerStep(final CommandContext context, final long keepFirst) {
     super(context);
+    this.keepFirst = keepFirst;
   }
 
   /**
@@ -85,11 +95,18 @@ public class EagerStep extends AbstractExecutionStep {
   public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
     checkForPrevious("EagerStep requires a previous step");
 
+    // Drained on the first pull, not on the first hasNext(): a consumer that never reads a row (a LIMIT 0 above the
+    // barrier) must still see the writes behind it run for every row (issues #8826, #8827)
+    if (materialized == null) {
+      materialize(context);
+      // Every row before the barrier has made its writes by now: the records the rows hold are read as those writes left
+      // them (issue #12565)
+      WrittenCopy.resolveRows(context, materialized);
+    }
+
     return new ResultSet() {
       @Override
       public boolean hasNext() {
-        if (materialized == null)
-          materialize();
         return currentIndex < materialized.size();
       }
 
@@ -107,43 +124,48 @@ public class EagerStep extends AbstractExecutionStep {
         return result;
       }
 
-      private void materialize() {
-        final long begin = context.isProfiling() ? System.nanoTime() : 0;
-        try {
-          materialized = new ArrayList<>();
-          // The drain is one uninterrupted region, and the statement-level drain that tests the command
-          // deadline per row only starts once this one has finished - so a TIMEOUT clause could not end a
-          // long barrier before this guard. Same reason CypherExecutionPlan.execute() carries one (#6266).
-          final WorkGuard guard = WorkGuard.forCommandDeadline(context);
-          // Integer.MAX_VALUE rather than nRecords: a partial drain would leave the upstream cursor open
-          // across the writes, which is the very interleaving this step exists to prevent.
-          final ResultSet prevResults = prev.syncPull(context, Integer.MAX_VALUE);
-          heapLimit = OperationHeapLimit.of(context, "eager read/write barrier");
-          try {
-            while (prevResults.hasNext()) {
-              guard.check();
-              final Result row = prevResults.next();
-              materialized.add(row);
-              heapLimit.add(materialized.size(), row);
-            }
-          } catch (final RuntimeException e) {
-            materialized.clear();
-            releaseHeap();
-            throw e;
-          }
-          if (context.isProfiling())
-            rowCount += materialized.size();
-        } finally {
-          if (context.isProfiling())
-            cost += System.nanoTime() - begin;
-        }
-      }
-
       @Override
       public void close() {
         EagerStep.this.close();
       }
     };
+  }
+
+  private void materialize(final CommandContext context) {
+    final long begin = context.isProfiling() ? System.nanoTime() : 0;
+    try {
+      materialized = new ArrayList<>();
+      long drained = 0;
+      // The drain is one uninterrupted region, and the statement-level drain that tests the command
+      // deadline per row only starts once this one has finished - so a TIMEOUT clause could not end a
+      // long barrier before this guard. Same reason CypherExecutionPlan.execute() carries one (#6266).
+      final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+      // The loop below drains the input whatever the batch size, so no upstream cursor stays open across the writes: a step
+      // hands on its whole input however small its batch is. The batch is only what each step buffers per pull, and it is a
+      // bounded one so that an upstream step does not fill its buffer with the whole input before the first row is counted
+      final ResultSet prevResults = prev.syncPull(context, DEFAULT_FETCH_RECORDS_PER_PULL);
+      heapLimit = OperationHeapLimit.of(context, "eager read/write barrier");
+      try {
+        while (prevResults.hasNext()) {
+          guard.check();
+          final Result row = prevResults.next();
+          drained++;
+          if (keepFirst < 0 || materialized.size() < keepFirst) {
+            materialized.add(row);
+            heapLimit.add(materialized.size(), row);
+          }
+        }
+      } catch (final RuntimeException e) {
+        materialized.clear();
+        releaseHeap();
+        throw e;
+      }
+      if (context.isProfiling())
+        rowCount += drained;
+    } finally {
+      if (context.isProfiling())
+        cost += System.nanoTime() - begin;
+    }
   }
 
   private void releaseHeap() {

@@ -27,6 +27,7 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.security.SecurityDatabaseUser;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -96,16 +97,16 @@ public class BucketIndexBuilder extends IndexBuilder<Index> {
   /** Creates the sub-index on this builder's bucket, resolving the bucket from the type by name. */
   private Index createIndexOnBucket(final LocalSchema schema, final LocalDocumentType type, final Type[] keyTypes,
       final boolean build) {
-    Bucket bucket = null;
-    for (final Bucket b : type.getBuckets(true)) {
-      if (bucketName.equals(b.getName())) {
-        bucket = b;
-        break;
-      }
-    }
-
-    return schema.createBucketIndex(type, keyTypes, bucket, typeName, indexType, unique, pageSize, nullStrategy,
+    return schema.createBucketIndex(type, keyTypes, findBucket(type), typeName, indexType, unique, pageSize, nullStrategy,
         callback, propertyNames, null, batchSize, metadata, build);
+  }
+
+  /** The bucket of {@code type} (polymorphically) named by this builder, or {@code null} when there is none. */
+  private Bucket findBucket(final LocalDocumentType type) {
+    for (final Bucket b : type.getBuckets(true))
+      if (bucketName.equals(b.getName()))
+        return b;
+    return null;
   }
 
   @Override
@@ -167,7 +168,7 @@ public class BucketIndexBuilder extends IndexBuilder<Index> {
           throw new SchemaException(
               "Cannot create the index on type '" + typeName + "." + actualPropertyName + "' because the property does not exist");
 
-        keyTypes[i++] = isByItem ? Type.STRING : property.getType();
+        keyTypes[i++] = isByItem ? TypeIndexBuilder.listItemKeyType(property, indexType) : property.getType();
       }
 
       // Carry a caller-supplied logical name onto the metadata (mirrors TypeIndexBuilder#create): a bucket sub-index
@@ -179,12 +180,17 @@ public class BucketIndexBuilder extends IndexBuilder<Index> {
       if (indexName != null && !indexName.isEmpty()) {
         if (metadata == null)
           metadata = new IndexMetadata(typeName, propertyNames, -1);
-        metadata.typeIndexName = indexName;
+        // Only a name that differs from the derived one (issue #12774): the derived name of a REBUILD must not outlive a rename
+        metadata.typeIndexName = LocalDocumentType.manualIndexName(typeName, Arrays.asList(propertyNames), indexType, indexName);
       }
 
       // Asked before the transactions below, while the answer is still about the transaction that was already there
-      // (issue #6324, item 1). See IndexBuilder#buildSharesCallerTransaction.
-      final boolean sharesCallerTransaction = buildSharesCallerTransaction();
+      // (issue #6324, item 1), and about the one bucket this build scans (issue #10450). See
+      // IndexBuilder#buildSharesCallerTransaction.
+      // An unknown bucket name scans nothing, so it never shares; createIndexOnBucket refuses it right after anyway.
+      final Bucket indexedBucket = findBucket(type);
+      final List<Bucket> scannedBuckets = indexedBucket != null ? List.of(indexedBucket) : List.of();
+      final boolean sharesCallerTransaction = buildSharesCallerTransaction(scannedBuckets);
 
       return schema.recordFileChanges(() -> {
         final AtomicReference<Index> result1 = new AtomicReference<>();
@@ -222,7 +228,7 @@ public class BucketIndexBuilder extends IndexBuilder<Index> {
         }
 
         return result1.get();
-      });
+      }, () -> puttingBack ? 0L : SchemaDocumentSize.ofIndex(metadata, 1));
     }
   }
 }

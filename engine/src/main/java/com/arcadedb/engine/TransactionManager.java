@@ -23,17 +23,23 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
-import com.arcadedb.engine.timeseries.TimeSeriesBucket;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.exception.WALVersionGapException;
-import com.arcadedb.index.vector.LSMVectorIndex;
-import com.arcadedb.index.vector.LSMVectorIndexCompacted;
-import com.arcadedb.index.vector.LSMVectorIndexMutable;
+import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
+import com.arcadedb.index.columnar.ColumnarIndexManager;
+import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.FullTextIndexMetadata;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.VertexType;
+import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.LockException;
 import com.arcadedb.utility.LockManager;
+import com.arcadedb.utility.RidHashSet;
 
 import java.io.*;
 import java.nio.channels.ClosedByInterruptException;
@@ -41,7 +47,17 @@ import java.nio.channels.ClosedChannelException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.logging.Level;
@@ -49,6 +65,12 @@ import java.util.logging.Level;
 public class TransactionManager {
   private static final long MAX_LOG_FILE_SIZE = 64 * 1024 * 1024;
   private static final int  WRITE_WAL_TIMEOUT = 30_000;
+  // #8649: refused recomputes in a row after which the applies wait for a running recompute again. One is the normal
+  // cost of a catch-up; a second one means the replication is not leaving the bucket a quiet window by itself
+  static final         long PATIENT_AFTER_REFUSED_RECOMPUTES = 2;
+  // #8649: after a patient wait timed out, the applies stay impatient for this many recompute scans (and never less
+  // than the commit timeout), which bounds the share of the apply thread spent behind scans that outgrow the wait
+  private static final long PATIENT_BACKOFF_FACTOR           = 4;
   /**
    * On-disk record of the highest assigned transaction id, written on close and whenever a runtime
    * WAL rotation drops log files (issue #5277), read on open. Lets {@link #getLastTransactionId()}
@@ -58,17 +80,101 @@ public class TransactionManager {
    * snapshot transfer ships this marker alongside the data files (issue #5277).
    */
   public static final String LAST_TX_ID_FILE_NAME = "last-tx-id.bin";
+  /**
+   * The most WAL files a database's pool holds (issue #15054): the ceiling of {@link GlobalConfiguration#TX_WAL_FILES}, and the cap
+   * {@link #walFilePoolSize} applies to a value that reached the configuration without that check (a programmatic
+   * {@code ContextConfiguration.setValue}). A stored 2147483647 made every open of the database fail with an
+   * {@code OutOfMemoryError} on the pool array.
+   */
+  public static final int MAX_WAL_FILES = 1_024;
+  private static final long HOUSEKEEPING_PERIOD_MS = 1000;
+  private static final long SLOW_GROUP_COMMIT_FLUSH_MS = 1000;
 
   private final DatabaseInternal             database;
+  /**
+   * One slot per concurrent WAL file ({@link GlobalConfiguration#TX_WAL_FILES}). A slot holds no file until the first
+   * commit that writes to it opens one, and the housekeeping empties a slot whose file nobody wrote for
+   * {@link GlobalConfiguration#TX_WAL_IDLE_TIMEOUT} (issue #10234): a database that is only read holds no WAL file.
+   */
   private       WALFile[]                    activeWALFilePool;
   private final List<WALFile>                inactiveWALFilePool = Collections.synchronizedList(new ArrayList<>());
+  /**
+   * Guards the transitions of a pool slot between empty and holding a file - the commit that opens a file for an empty
+   * slot, the housekeeping that rotates or releases one, and the close or kill that empties them all - so that a
+   * commit never opens a file a close has already retired the pool past ({@link #walPoolRetired}).
+   */
+  private final Object                       walSlotLock         = new Object();
+  // Guarded by walSlotLock: set by close()/kill(), after which no commit opens a WAL file on this instance again
+  private       boolean                      walPoolRetired;
   private final String                       logContext;
-  private final Timer                        task;
+  private volatile ScheduledFuture<?>        housekeeping;
   private final AtomicLong                   transactionIds      = new AtomicLong();
+  // ISSUE #11713: MOVED BEFORE AND AFTER A COMMIT'S PAGES ARE PUBLISHED, SEE getPublishedCommits()
+  private final AtomicLong                   publishingCommits   = new AtomicLong();
+  private final AtomicLong                   publishedCommits    = new AtomicLong();
+  // Sequence of the transactions that published unidirectional edges, and the last one that did for each target bucket (#8986)
+  private final AtomicLong                   unidirectionalEdgeSequence = new AtomicLong();
+  private final Map<Integer, Long>           unidirectionalEdgeLastCommit = new ConcurrentHashMap<>();
+  // The relationships committed by a match-or-create, by stripe of their key (#11482)
+  private final MergedEdgeRegistry           mergedEdges                  = new MergedEdgeRegistry();
+  // Sequence of the transactions that deleted records, and for each stripe of vertex RIDs the last one that deleted a vertex in it
+  // (#11592). Allocated on the first vertex delete: most databases never delete one. 16K stripes, 128KB; a stripe shared by two
+  // vertices only costs a retry
+  private static final int                   VERTEX_DELETE_STRIPES = 1 << 14;
+  private final AtomicLong                   vertexDeleteSequence = new AtomicLong();
+  private volatile AtomicLongArray           vertexDeletedAt;
+  // For each stripe of vertex bucket pages, the sequence the last replicated apply that wrote one of them took once its pages were
+  // published, and how many applies are writing one of them now (#11592). An entry carries page images, not the records it
+  // deleted: a vertex it deleted, or gave to a new vertex, is one whose page it wrote. Allocated on the first such apply
+  private volatile ReplicatedVertexPages     replicatedVertexPages;
+  private final AtomicLong                   vertexPageAppliesStarted = new AtomicLong();
+  // Sequence of the bucket indexes bound to their type, and the number each of them took (#10588): what a transaction that began
+  // before an index existed asks at its commit to know which indexes it owes entries to. Moved too by the registration of the
+  // listeners of a materialized view (#15582) and by a change of the partitioning of a type (#16118), which ask the same question of the
+  // transactions open across them
+  private final AtomicLong                   indexRegistrationSequence = new AtomicLong();
+  private final Map<String, Long>            indexRegisteredAt   = new ConcurrentHashMap<>();
+  // The number the last change of the partitioning of a type took from the sequence above (#16118)
+  private volatile long                      lastPartitioningChange;
   private final AtomicLong                   logFileCounter      = new AtomicLong();
   private final LockManager<Integer, Object> fileIdsLockManager  = new LockManager<>();
   private final AtomicLong                   statsPagesWritten   = new AtomicLong();
+  /**
+   * Group commit (arcadedb.txWalGroupCommit). A commit queues its WAL record in deferredWALWrites under its file locks and
+   * takes a ticket from walWriteSequence in the same step; the record is written to its file by the next flush pass, after
+   * the locks are released (#10509: a write under the locks waited for the running flush on some systems, and the commits
+   * queued on the locks behind it). A written record's file joins unsyncedWALFiles. walDurableSequence is the highest
+   * ticket every pass so far wrote and flushed. walSyncInProgress lets one pass run at a time, which is what makes the
+   * flushes shared: while one thread writes and flushes, the commits that arrive wait for it, and the first of them to find
+   * no pass running runs the next one for all.
+   */
+  private final AtomicLong                   walWriteSequence    = new AtomicLong();
+  private volatile long                      walDurableSequence  = 0;
+  private final AtomicReference<CountDownLatch> walSyncInProgress = new AtomicReference<>();
+  private final Set<WALFile>                 unsyncedWALFiles    = ConcurrentHashMap.newKeySet();
+  // Guarded by its own monitor, which also covers the ticket a record takes: the records are in ticket order, and the order
+  // of the tickets is the order the commits held their file locks in, so a transaction is never written before one it read.
+  // Not bounded, and it does not need to be: every queued record belongs to a commit still waiting for its flush, so it holds
+  // at most one record per committing thread, and a failed flush fences the database before more can queue
+  private final ArrayDeque<DeferredWALWrite> deferredWALWrites = new ArrayDeque<>();
+  // Writes the queued records one batch at a time, so two batches never interleave in the files
+  private final ReentrantLock                deferredWALWriteLock = new ReentrantLock();
+  // Commits between their two columnar marks (spec 6.2) whose WAL record is still queued above, so no WAL file counts them in
+  // WALFile.columnarMarksStarted() yet: the record lands in a file only at the next flush pass, which may run, and see its pages
+  // flushed, before the second mark. cleanWALFiles drops no file while one is pending, since the record may be in any of them
+  // #11352: counted per retire epoch rather than database-wide, so a file is held back only by the commits that started before it
+  // was retired. The epoch is raised each time a WAL file leaves the active pool; a commit counts itself under the epoch it started in.
+  // A counter at zero of an epoch before the current one is tombstoned (QUEUED_MARKS_RETIRED) and removed by cleanWALFiles
+  private final ConcurrentSkipListMap<Long, AtomicInteger> queuedColumnarMarks = new ConcurrentSkipListMap<>();
+  private final AtomicLong                     walRetireEpoch       = new AtomicLong();
+  // Test hook: runs before each file a group-commit pass or forceWALFiles() flushes, so a test can make the flush fail. Per instance, so tests
+  // running concurrently in one JVM do not see each other's
+  volatile WALSyncFaultInjector              walSyncFaultInjector;
+  private final AtomicLong                   statsGroupCommits   = new AtomicLong();
+  private final AtomicLong                   statsGroupSyncs     = new AtomicLong();
+  private final AtomicLong                   statsGroupCommitPageWaits = new AtomicLong();
   private final AtomicLong                   statsBytesWritten   = new AtomicLong();
+  private final AtomicLong                   statsForcedWrites   = new AtomicLong();
   /**
    * Serializes the housekeeping pass (rotation and retirement of WAL files) against the code that replaces or
    * retires the pool outside the commit path: recovery ({@link #checkIntegrity()}), {@link #close} and
@@ -85,6 +191,12 @@ public class TransactionManager {
    */
   private volatile boolean                   recoveryInputUnreplayed;
   /**
+   * Whether a crash recovery of this instance ended without replaying every transaction (issue #11250): a WAL gap
+   * aborted it and preserved the files, or an exception escaped it. The database is then not known to hold what its commits
+   * promised, and a caller with another copy to heal from (an HA node and its leader) has to be able to ask.
+   */
+  private volatile boolean                   lastRecoveryIncomplete;
+  /**
    * True once this open has reconstructed {@link #getLastTransactionId()} from real evidence - either the marker
    * persisted at a previous clean close, or WAL replay - rather than falling through to the "no transaction has
    * ever been committed" default of -1 for a reason that says nothing about whether one actually has. That default
@@ -100,6 +212,69 @@ public class TransactionManager {
    */
   private volatile boolean                   recencySignalReliable;
   /**
+   * The thread replaying this database's own WAL while it opens, set around each {@link #applyChanges} call of that loop
+   * and {@code null} otherwise. A transaction applied on any other thread was written on another node. Only the latter
+   * reaches a live search state: a vector index has no graph resident during recovery, and the first search after the open
+   * reconciles what it loads against the pages (#9857). A field rather than a parameter so the replay keeps going through
+   * the one overridable {@link #applyChanges}, and a thread rather than a flag so a replicated apply running on another
+   * thread at the same time can never be mistaken for the replay.
+   */
+  private volatile Thread                    ownWALReplayThread;
+  /**
+   * The versions of every page the WAL files being replayed carry an entry for, keyed by file id and page number (see
+   * {@link #pageKey}). Only set while {@link #recoverWALFiles} runs, and read by {@link #applyChangesPages} on the replay
+   * thread to tell whether an entry older than the page on disk can be re-applied safely (#11151).
+   */
+  private volatile Map<Long, IntHashSet>    recoveryPageVersions;
+  /**
+   * The pages (see {@link #pageKey}) the running replay has already applied an entry to. Touched by the replay thread only.
+   * Once a page is in it, its version on disk is the replay's own work, and an entry older than that is not a torn-page
+   * repair candidate but a leftover of another timeline (the transaction ids of the WAL this instance wrote while opening
+   * restart at 1, so they interleave with the crashed run's), which must stay skipped.
+   */
+  private final Set<Long>                   recoveryAppliedPages = new HashSet<>();
+  /**
+   * The pages (see {@link #pageKey}) the running replay already warned about a gap in the WAL chain for (#11152), so a page
+   * with many skipped entries is reported once. Touched by the replay thread only.
+   */
+  private final Set<Long>                   recoveryGapWarnedPages = new HashSet<>();
+  /**
+   * Per page (see {@link #pageKey}) of the running replay: the version on disk its WAL chain was checked against and the highest
+   * version up to it that the WAL holds no entry of, 0 when it holds them all (#12225). An older entry has a complete chain when it
+   * is at or above that version, so the chain of a page is walked once, not once per entry. Touched by the replay thread only.
+   */
+  private final Map<Long, long[]>           recoveryChainGaps = new HashMap<>();
+  /**
+   * The WAL versions the last crash recovery looked up to tell whether an older entry has a complete chain (#12225). Touched by
+   * the replay thread only, read by tests.
+   */
+  private long                              recoveryChainProbes;
+  /**
+   * Per page (see {@link #pageKey}) of the running crash recovery: the image the #11151 repairs of its older entries built and
+   * nobody wrote yet (#12225). A complete chain ends on the entry at the version on disk, which the same replay reaches next and
+   * applies at an equal version, starting from this image: the page is written once, not once per older entry. What a replay
+   * that stops before that entry leaves here is written when its loop ends ({@link #writePendingRecoveryRepairs}). Touched by
+   * the replay thread only.
+   */
+  private final Map<Long, MutablePage>      recoveryPendingRepairs = new HashMap<>();
+  /** The bytes {@link #recoveryPendingRepairs} holds. Touched by the replay thread only. */
+  private long                              recoveryPendingRepairBytes;
+  /**
+   * Whether the running crash recovery wrote a page of the schema dictionary, which is then read again from its pages once, when
+   * the replay is over: nothing the replay does resolves a name. Touched by the replay thread only.
+   */
+  private boolean                           recoveryDictionaryChanged;
+  /** The pages the last crash recovery wrote to the data files (#12225). Touched by the replay thread only, read by tests. */
+  private long                              recoveryPageWrites;
+  /**
+   * The most {@link #recoveryPendingRepairs} may hold (#12225). A page can wait there from its first older entry to its last one,
+   * as far apart as the WAL is long, so a WAL touching many pages would otherwise hold them all on the heap. Over it, every held
+   * image is written, as each repair did before, and the map starts again: never more writes than one per repair. Not final so a
+   * test can shrink it, as {@link #applyChangesHookForTesting} is set: the replay runs inside the open, before any instance field
+   * could be. Any value is correct, it only decides how often the held images are written, never what is written.
+   */
+  static volatile long                       recoveryPendingRepairsMaxBytes = 64L * 1024 * 1024;
+  /**
    * Held SHARED for the whole of {@link #applyChanges}, and EXCLUSIVELY by the snapshot t0 barrier
    * ({@code PageManager.openSnapshot}, issue #6075). Replicated and crash-recovery replay is the one writer that
    * reaches the data files outside the asynchronous flush pipeline, so parking the flush thread does not park it;
@@ -108,6 +283,276 @@ public class TransactionManager {
    * the local commit path - so it is nowhere near a hot path.
    */
   private final ReentrantReadWriteLock       applyLock           = new ReentrantReadWriteLock();
+  /**
+   * Test-only seam run by {@link #applyChanges}, with the publication open, once the first page of the entry is in the read cache and
+   * the index or bucket it belongs to has taken it in, before the others (Task 14 of #10662): the twin of
+   * {@code PageManager.publishPagesHookForTesting} for the replicated apply, which does not hold the page-manager lock. Null in production.
+   */
+  static volatile Runnable                   applyChangesHookForTesting;
+  /**
+   * Test-only seam run by {@link #applyChanges} after each page of the entry is applied, the in-memory state of its component
+   * included, and before the next page (issue #13323). Null in production.
+   */
+  static volatile Runnable                   pageAppliedHookForTesting;
+
+  /** The relationships committed by a match-or-create since a given sequence (#11482). */
+  public MergedEdgeRegistry getMergedEdges() {
+    return mergedEdges;
+  }
+
+  /** The sequence a delete takes before it scans for the unidirectional edges ending in its vertices (#8986). */
+  public long getUnidirectionalEdgeSequence() {
+    return unidirectionalEdgeSequence.get();
+  }
+
+  /** Whether a transaction published unidirectional edges ending in {@code bucketId} after {@code sequence} was taken. */
+  public boolean hasUnidirectionalEdgesCommittedSince(final int bucketId, final long sequence) {
+    return unidirectionalEdgeLastCommit.getOrDefault(bucketId, 0L) > sequence;
+  }
+
+  /**
+   * Called after a transaction published unidirectional edges ending in {@code targetBuckets}, and while the files of
+   * those buckets are still locked by it, so a delete holding their lock sees the sequence moved or the edges.
+   */
+  public void unidirectionalEdgesCommitted(final IntHashSet targetBuckets) {
+    final long sequence = unidirectionalEdgeSequence.incrementAndGet();
+    // merge(max): with an explicit lock list two commits can reach here out of order
+    targetBuckets.forEach(bucketId -> unidirectionalEdgeLastCommit.merge(bucketId, sequence, Math::max));
+  }
+
+  /** The sequence a transaction takes at its begin: a vertex deleted by a commit after it is one it may have read alive (#11592). */
+  public long getVertexDeleteSequence() {
+    return vertexDeleteSequence.get();
+  }
+
+  /**
+   * Why {@link #vertexChangeSince} cannot rule out that the vertex a transaction read alive was replaced under its RID (#11592). A
+   * commit refused for it is retried the same way whatever the cause; the cause only words the refusal, so whoever reads it is pointed
+   * at what happened (#12123).
+   */
+  public enum VertexChange {
+    /** Nothing since the sequence was taken: the vertex is the one the transaction read. */
+    NONE,
+    /** A commit deleted a vertex with this RID, or one sharing its stripe. */
+    DELETED,
+    /** The bucket of the RID is gone, and the vertex with it. */
+    BUCKET_DROPPED,
+    /**
+     * A replicated apply wrote the page of the RID (or one sharing its stripe), or is writing it now. The entry carries page images,
+     * not the records it deleted, so the vertex may be the same one or a new one under its RID: nothing tells the two apart.
+     */
+    PAGE_REPLICATED
+  }
+
+  /**
+   * Whether a vertex with this RID (or one sharing its stripe) was deleted by a commit after {@code sequence} was taken, or a
+   * replicated apply wrote the page of the RID (or one sharing its stripe) after it or is writing it now. The RID can be holding a
+   * vertex created after the delete, which no image of the record tells apart from the one deleted (#11592). A delete is reported
+   * before a replicated write, so a vertex both deleted and on a replicated page reads as deleted.
+   *
+   * @return {@link VertexChange#NONE} when neither happened, otherwise which one did
+   */
+  public VertexChange vertexChangeSince(final RID rid, final long sequence) {
+    final AtomicLongArray deletedAt = vertexDeletedAt;
+    if (deletedAt != null && deletedAt.get(vertexDeleteStripe(rid.getBucketId(), rid.getPosition())) > sequence)
+      return VertexChange.DELETED;
+    final ReplicatedVertexPages replicated = replicatedVertexPages;
+    if (replicated == null)
+      return VertexChange.NONE;
+    // a bucket that is gone took the vertex with it
+    if (!(database.getSchema().getFileByIdIfExists(rid.getBucketId()) instanceof LocalBucket bucket))
+      return VertexChange.BUCKET_DROPPED;
+    return replicated.writtenSince(vertexDeleteStripe(rid.getBucketId(), rid.getPosition() / bucket.getMaxRecordsInPage()),
+        sequence) ? VertexChange.PAGE_REPLICATED : VertexChange.NONE;
+  }
+
+  /**
+   * How many replicated (or recovered) entries reaching a vertex bucket started being applied (#11592). Moved after the entry's pages
+   * are marked and before the first one is written, so a commit that checked a vertex before an apply marked its page and read that
+   * page after the apply wrote it reads a different count after the read than before the check.
+   */
+  public long getVertexPageAppliesStarted() {
+    return vertexPageAppliesStarted.get();
+  }
+
+  /**
+   * Called after a transaction published the deletes of {@code deleted}, and while their files are still locked, so a transaction
+   * that writes one of those RIDs and holds its lock at the commit sees the stripe moved (#11592).
+   */
+  public void recordsDeleted(final RidHashSet deleted) {
+    final Schema schema = database.getSchema();
+    final long sequence = vertexDeleteSequence.incrementAndGet();
+    deleted.forEach((bucketId, position) -> {
+      if (!(schema.getTypeByBucketId(bucketId) instanceof VertexType))
+        return;
+      AtomicLongArray deletedAt = vertexDeletedAt;
+      if (deletedAt == null)
+        synchronized (vertexDeleteSequence) {
+          deletedAt = vertexDeletedAt;
+          if (deletedAt == null)
+            vertexDeletedAt = deletedAt = new AtomicLongArray(VERTEX_DELETE_STRIPES);
+        }
+      // max: with an explicit lock list two commits can reach here out of order
+      deletedAt.accumulateAndGet(vertexDeleteStripe(bucketId, position), sequence, Math::max);
+    });
+  }
+
+  /**
+   * Called before a replicated (or recovered) entry writes its first page: the stripes of the vertex bucket pages it carries are
+   * marked as being written, so a transaction committing while the entry is applied cannot merge an edge-list head of a vertex on
+   * one of them (#11592). A follower prepares the commits of its own transactions (commit1stPhase) before it forwards them, so the
+   * entries it applies refuse those too, but only for a vertex on a page they wrote.
+   *
+   * @return the stripes marked, to hand to {@link #replicatedVertexPagesApplied}, or null when the entry reaches no vertex bucket
+   */
+  private int[] replicatedVertexPagesApplying(final WALFile.WALTransaction tx) {
+    if (tx.pages == null)
+      return null;
+    final Schema schema = database.getSchema();
+    int[] stripes = null;
+    int count = 0;
+    for (final WALFile.WALPage page : tx.pages)
+      if (schema.getTypeByBucketId(page.fileId) instanceof VertexType) {
+        if (stripes == null)
+          stripes = new int[tx.pages.length];
+        stripes[count++] = vertexDeleteStripe(page.fileId, page.pageNumber);
+      }
+    if (stripes == null)
+      return null;
+
+    ReplicatedVertexPages replicated = replicatedVertexPages;
+    if (replicated == null)
+      synchronized (vertexDeleteSequence) {
+        replicated = replicatedVertexPages;
+        if (replicated == null)
+          replicatedVertexPages = replicated = new ReplicatedVertexPages();
+      }
+    final int[] marked = count == stripes.length ? stripes : Arrays.copyOf(stripes, count);
+    replicated.applying(marked);
+    vertexPageAppliesStarted.incrementAndGet();
+    return marked;
+  }
+
+  /**
+   * Called after the entry {@link #replicatedVertexPagesApplying} marked the stripes of was written to the pages, also when it threw
+   * (part of it can be published): a transaction that began before the sequence taken here may have read alive a vertex the entry
+   * deleted, and one that began after it read what the entry wrote (#11592).
+   */
+  private void replicatedVertexPagesApplied(final int[] stripes) {
+    replicatedVertexPages.applied(stripes, vertexDeleteSequence.incrementAndGet());
+  }
+
+  /** The stripes of vertex bucket pages replicated applies wrote, and the ones they are writing (#11592). */
+  private static final class ReplicatedVertexPages {
+    private final AtomicLongArray    writtenAt = new AtomicLongArray(VERTEX_DELETE_STRIPES);
+    private final AtomicIntegerArray writing   = new AtomicIntegerArray(VERTEX_DELETE_STRIPES);
+
+    private void applying(final int[] stripes) {
+      for (final int stripe : stripes)
+        writing.incrementAndGet(stripe);
+    }
+
+    private void applied(final int[] stripes, final long sequence) {
+      // the sequence goes in before the mark comes off, so a check that finds the stripe no longer written finds the sequence
+      for (final int stripe : stripes) {
+        writtenAt.accumulateAndGet(stripe, sequence, Math::max);
+        writing.decrementAndGet(stripe);
+      }
+    }
+
+    private boolean writtenSince(final int stripe, final long sequence) {
+      // the mark first: see applied
+      return writing.get(stripe) > 0 || writtenAt.get(stripe) > sequence;
+    }
+  }
+
+  private static int vertexDeleteStripe(final int bucketId, final long position) {
+    return (int) ((bucketId * 0x9E3779B97F4A7C15L + position) & (VERTEX_DELETE_STRIPES - 1));
+  }
+
+  /**
+   * The sequence a transaction takes when it begins, to know at its commit whether an index was bound to its type since (issue
+   * #10588). A volatile read, so it is one compare on the commit path.
+   */
+  public long getIndexRegistrationSequence() {
+    return indexRegistrationSequence.get();
+  }
+
+  /**
+   * Called once a bucket index is bound to its type and so staged by every write that follows, under the schema's write lock. AFTER
+   * the binding and not before: a transaction that began between the two would otherwise hold the new sequence, save its record
+   * without the index there to queue an entry, and never learn at its commit that it owes one.
+   * <p>
+   * Every transaction that began before this call and writes to the index's bucket is owed an entry for it at its commit, because
+   * the build scans the committed state and could not see what it had written (see
+   * {@code LocalSchema#reconcileIndexesRegisteredSince}).
+   */
+  public void indexRegistered(final String indexName) {
+    indexRegisteredAt.put(indexName, indexRegistrationSequence.incrementAndGet());
+  }
+
+  /**
+   * Called once the listeners of a REFRESH INCREMENTAL materialized view are registered on its source types, under the schema's
+   * write lock, AFTER the registration for the reason {@link #indexRegistered} gives (issue #15582). A transaction that wrote to a
+   * source bucket before this call saved those records with no listener of the view to capture them, and owes the view the pass
+   * that reads them, which its commit asks for (see {@code LocalSchema#reconcileMaterializedViewsRegisteredSince}). Shares the
+   * sequence of the index registrations, so a transaction pays no second read of its own at its begin, its first write to a bucket
+   * and its commit.
+   *
+   * @return the sequence the registration took
+   */
+  public long materializedViewListenersRegistered() {
+    return indexRegistrationSequence.incrementAndGet();
+  }
+
+  /**
+   * Called when a type starts to map its records to its buckets in another way, under the schema's write lock (issue #16118). A
+   * transaction that created a record before this call placed it by the previous mapping, and checks at its commit that the record is
+   * where the new one looks for it (see {@code TransactionContext#refuseRecordsMisplacedByAPartitioningChange}). Shares the sequence
+   * of the index registrations for the reason {@link #materializedViewListenersRegistered} gives.
+   *
+   * @return the sequence the change took
+   */
+  public long partitioningChanged() {
+    final long sequence = indexRegistrationSequence.incrementAndGet();
+    lastPartitioningChange = sequence;
+    return sequence;
+  }
+
+  /** The sequence of the last {@link #partitioningChanged()} of any type, 0 when there was none since the database was opened. */
+  public long getLastPartitioningChange() {
+    return lastPartitioningChange;
+  }
+
+  /** Called when an index is renamed (a type rename, a vector index compaction): the registration goes with it. */
+  public void indexRenamed(final String oldName, final String newName) {
+    if (oldName == null || newName == null || oldName.equals(newName))
+      return;
+
+    final Long sequence = indexRegisteredAt.remove(oldName);
+    if (sequence != null)
+      indexRegisteredAt.put(newName, sequence);
+  }
+
+  /** Called when an index is dropped, so the registrations do not outlive the indexes they describe. */
+  public void indexUnregistered(final String indexName) {
+    indexRegisteredAt.remove(indexName);
+  }
+
+  /** The sequence the bucket index took when it was bound to its type, -1 when it was not since the database was opened. */
+  public long getIndexRegisteredAt(final String indexName) {
+    final Long sequence = indexRegisteredAt.get(indexName);
+    return sequence != null ? sequence : -1L;
+  }
+
+  /** The indexes bound to their type after {@code sequence} was taken, and still there, with the sequence each took. */
+  public Map<String, Long> getIndexesRegisteredSince(final long sequence) {
+    final Map<String, Long> registered = new HashMap<>();
+    for (final Map.Entry<String, Long> entry : indexRegisteredAt.entrySet())
+      if (entry.getValue() > sequence)
+        registered.put(entry.getKey(), entry.getValue());
+    return registered;
+  }
 
   public TransactionManager(final DatabaseInternal database) {
     this.database = database;
@@ -126,39 +571,111 @@ public class TransactionManager {
     if (database.getMode() == ComponentFile.MODE.READ_WRITE) {
       createWALFilePool();
 
-      // #5418: DAEMON timer. A leaked (never closed) Database used to keep this non-daemon thread alive and
-      // with it the whole JVM. The WAL housekeeping it drives is best-effort background work; the durable
-      // part of the shutdown runs in TransactionManager.close(), reached through the JVM shutdown hook
+      // Volatile, because the field is assigned from the return value of the call that schedules the first tick, which runs on
+      // another thread a second later: housekeepingTick() reads it, and a tick that finds it still null only skips the cancel
+      // of a closed database, which the next tick does.
+      //
+      // #10234: ONE SCHEDULER FOR THE WAL HOUSEKEEPING OF EVERY DATABASE OF THE JVM, NOT A TIMER THREAD PER DATABASE: A
+      // SERVER WITH THOUSANDS OF DATABASES HELD A THREAD FOR EACH. Its threads are daemon, as the timer's was since #5418:
+      // a leaked (never closed) Database must not keep the JVM alive. The housekeeping is best-effort background work;
+      // the durable part of the shutdown runs in TransactionManager.close(), reached through the JVM shutdown hook
       // installed by DatabaseFactory, which completes before daemon threads are stopped.
-      task = new Timer("ArcadeDB TransactionManager " + database.getName(), true);
-      task.schedule(new TimerTask() {
-        @Override
-        public void run() {
-          try {
-            if (!database.isOpen() || database.isFencedForRecovery()) {
-              // DB CLOSED, OR FENCED AND WAITING FOR A CLOSE/REOPEN TO RUN RECOVERY (#5053): CANCEL THE TASK.
-              // A fenced database never clears the fence on its own, so there is nothing left for this task to
-              // do until close() creates a fresh TransactionManager (and timer) on reopen. Leaving the task
-              // running would otherwise hit checkDatabaseIsOpen()'s fenced check every second and log a
-              // misleading SEVERE stack trace on top of the real fencing failure already logged.
-              cancel();
-              return;
-            }
+      housekeeping = HousekeepingScheduler.INSTANCE.scheduleWithFixedDelay(this::housekeepingTick, HOUSEKEEPING_PERIOD_MS,
+          HOUSEKEEPING_PERIOD_MS, TimeUnit.MILLISECONDS);
+    }
+  }
 
-            if (logContext != null)
-              LogManager.instance().setContext(logContext);
+  /**
+   * The scheduler every {@link TransactionManager} of the JVM runs its WAL housekeeping on (issue #10234), created on
+   * first use. A pass is short - a size check per WAL file, and a data fsync only when a file is retired - so a couple of
+   * threads serve any number of databases; there are two so that one database's fsync does not hold back the passes of
+   * all the others. The trade-off is accepted on purpose: the work is best effort, and a pass held back by another database
+   * only lets a WAL file grow past its rotation size, or stay open past its idle timeout, for that long. The cancelled task
+   * of a closed database is removed from the queue at once. Never shut down: its threads are daemon, so they end with the
+   * JVM, and an embedded application opening and closing databases keeps reusing them.
+   */
+  private static final class HousekeepingScheduler {
+    private static final int                         THREADS  = 2;
+    private static final ScheduledThreadPoolExecutor INSTANCE = create();
 
-            runWALHousekeeping();
-          } catch (Throwable e) {
-            LogManager.instance().log(this, Level.SEVERE, "Error on transaction manager task", e);
-          } finally {
-            if (logContext != null)
-              LogManager.instance().setContext(null);
-          }
-        }
-      }, 1000, 1000);
-    } else
-      task = null;
+    private static ScheduledThreadPoolExecutor create() {
+      final AtomicInteger counter = new AtomicInteger();
+      final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(THREADS, runnable -> {
+        final Thread thread = new Thread(runnable, "ArcadeDB WAL Housekeeping-" + counter.incrementAndGet());
+        thread.setDaemon(true);
+        return thread;
+      });
+      executor.setRemoveOnCancelPolicy(true);
+      executor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+      return executor;
+    }
+  }
+
+  private void housekeepingTick() {
+    try {
+      if (!database.isOpen() || database.isFencedForRecovery()) {
+        // DB CLOSED, OR FENCED AND WAITING FOR A CLOSE/REOPEN TO RUN RECOVERY (#5053): CANCEL THE TASK. A fenced
+        // database never clears the fence on its own, so there is nothing left for this task to do until close()
+        // creates a fresh TransactionManager (and task) on reopen. Leaving the task running would otherwise hit
+        // checkDatabaseIsOpen()'s fenced check every second and log a misleading SEVERE stack trace on top of the
+        // real fencing failure already logged.
+        if (housekeeping != null)
+          housekeeping.cancel(false);
+        return;
+      }
+
+      if (logContext != null)
+        LogManager.instance().setContext(logContext);
+
+      final long beginTime = System.nanoTime();
+      runWALHousekeeping();
+      // THE SCHEDULER IS SHARED BY EVERY DATABASE: A PASS LONGER THAN THE PERIOD HOLDS BACK THE OTHERS, SAY SO
+      final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - beginTime);
+      if (elapsedMs > HOUSEKEEPING_PERIOD_MS)
+        LogManager.instance()
+            .log(this, elapsedMs > 10 * HOUSEKEEPING_PERIOD_MS ? Level.WARNING : Level.FINE,
+                "WAL housekeeping of database '%s' took %dms, longer than its %dms period: the passes of the other databases "
+                    + "sharing the scheduler waited meanwhile", null, database.getName(), elapsedMs, HOUSEKEEPING_PERIOD_MS);
+    } catch (final Throwable e) {
+      // NEVER LET IT ESCAPE: AN EXCEPTION OUT OF A PERIODIC TASK SILENTLY SUPPRESSES EVERY LATER RUN OF IT
+      LogManager.instance().log(this, Level.SEVERE, "Error on transaction manager task", e);
+    } finally {
+      if (logContext != null)
+        LogManager.instance().setContext(null);
+    }
+  }
+
+  /**
+   * Whether the periodic housekeeping of this instance is still scheduled. Package-visible for tests, which used to
+   * look for this instance's own timer thread.
+   */
+  boolean isHousekeepingScheduled() {
+    return housekeeping != null && !housekeeping.isDone();
+  }
+
+  /**
+   * Test-support hook (issue #10234): the release of idle WAL files alone, the file retired into the inactive list and not
+   * yet dropped after the fsync of the data files. A crash right after it leaves the file on disk for the recovery of the
+   * next open.
+   */
+  void releaseIdleWALFilesForTesting() {
+    releaseIdleWALFiles();
+  }
+
+  /** Test-support hook: stops the periodic housekeeping, as a test that drives every pass by hand needs. */
+  void cancelHousekeepingForTesting() {
+    if (housekeeping != null)
+      housekeeping.cancel(false);
+  }
+
+  /** Test-support hook (issue #12225): the WAL versions the last crash recovery looked up for the chain of older entries. */
+  long getRecoveryChainProbesForTesting() {
+    return recoveryChainProbes;
+  }
+
+  /** Test-support hook (issue #12225): the pages the last crash recovery wrote to the data files. */
+  long getRecoveryPageWritesForTesting() {
+    return recoveryPageWrites;
   }
 
   public void close(final boolean drop) {
@@ -179,6 +696,7 @@ public class TransactionManager {
         return;
 
       checkWALFiles();
+      releaseIdleWALFiles();
       // Runtime WAL rotation: fsync the data files before a rotated WAL is dropped, so a power loss cannot lose pages
       // that were only write()'n to the OS cache (issue #4509).
       cleanWALFiles(true, false, true);
@@ -197,8 +715,8 @@ public class TransactionManager {
    * teardown) now waits for a running recovery to finish instead of retiring the pool under it.
    */
   private void stopHousekeeping() {
-    if (task != null)
-      task.cancel();
+    if (housekeeping != null)
+      housekeeping.cancel(false);
 
     walMaintenanceLock.lock();
     try {
@@ -225,6 +743,18 @@ public class TransactionManager {
    *     the next open replays them).
    */
   public boolean close(final boolean drop, final boolean preserveWalFiles) {
+    // A group commit's record still queued (its pages never reached a flush that would have written it first) is written and
+    // flushed before the files close. When that fails the WAL is kept, as for unacked pages
+    boolean deferredWALWritesLost = false;
+    if (!drop && getPendingWALSyncTicket() > 0)
+      try {
+        awaitWALDurable(walWriteSequence.get());
+      } catch (final IOException | RuntimeException e) {
+        deferredWALWritesLost = true;
+        LogManager.instance().log(this, Level.SEVERE, "Cannot write the group commits of database '%s' to the WAL on close", e,
+            database.getName());
+      }
+
     stopHousekeeping();
 
     fileIdsLockManager.close();
@@ -235,21 +765,14 @@ public class TransactionManager {
       final File f = lastTxIdFile();
       if (f != null && f.exists())
         f.delete();
-    } else {
+    } else if (database.getMode() == ComponentFile.MODE.READ_WRITE) {
+      // Not for a READ_ONLY handle: its lastTxId is the one of its open, so a read-write process that committed since would
+      // have its marker rewound (#10507)
       writePersistedLastTransactionId();
     }
 
-    if (activeWALFilePool != null) {
-      // MOVE ALL WAL FILES AS INACTIVE
-      for (int i = 0; i < activeWALFilePool.length; ++i) {
-        final WALFile file = activeWALFilePool[i];
-        if (file != null) {
-          activeWALFilePool[i] = null;
-          inactiveWALFilePool.add(file);
-          file.setActive(false);
-        }
-      }
-    }
+    // MOVE ALL WAL FILES AS INACTIVE
+    retireWALFilePool();
 
     // Ground-truth durability check BEFORE the files are closed below: any unacked page means some WAL
     // entry is the only durable copy of a committed change (e.g. a contained flush failure, #4928).
@@ -260,7 +783,7 @@ public class TransactionManager {
           pendingAcks = true;
           break;
         }
-    final boolean preserve = preserveWalFiles || (!drop && (pendingAcks || recoveryInputUnreplayed));
+    final boolean preserve = preserveWalFiles || (!drop && (pendingAcks || recoveryInputUnreplayed || deferredWALWritesLost));
 
     for (int retry = 0; retry < 20 && !cleanWALFiles(drop, false); ++retry) {
       try {
@@ -285,7 +808,9 @@ public class TransactionManager {
           null, database.getName(), recoveryInputUnreplayed ?
               "a replay of this WAL did not complete" :
               preserveWalFiles ? "caller requested preservation" : "unacked WAL pages");
-    } else {
+    } else if (database.getMode() == ComponentFile.MODE.READ_WRITE) {
+      // Not for a READ_ONLY handle: it owns no WAL, so a .wal file it finds is a writer's, or a crashed writer's that a read-write
+      // open has to replay, and a handle that does not own the directory must not delete from it (#10507)
       // DELETE ALL THE WAL FILES AT OS-LEVEL. By this point every file THIS instance's own pool tracked
       // has already been dropped one by one above; anything a directory scan still finds here is, under
       // normal single-process operation, a genuine orphan this same database left behind on an earlier
@@ -330,13 +855,353 @@ public class TransactionManager {
 
   public void writeTransactionToWAL(final List<MutablePage> pages, final WALFile.FlushType sync, final long txId,
       final Binary bufferChanges) {
+    // A transaction that does not queue its WAL record must not reach the WAL before a group commit's record it may have read:
+    // recovery would find its page versions with the previous one missing, and stop there. A commit that flushes its own WAL
+    // waits for the queued records to be written and flushed, one that does not flush them at least writes them first - in
+    // both cases BEFORE this append, so a failure here leaves no WAL record of this transaction behind. The caller still holds
+    // its file locks, so with group commits pending this commit pays for writing their records (not for flushing them, with
+    // txWalFlush 0): the price of mixing commits that flush the WAL with commits that do not on the same database
+    final long pending = getPendingWALSyncTicket();
+    if (pending > 0)
+      try {
+        if (sync != WALFile.FlushType.NO)
+          awaitWALDurable(pending);
+        else
+          writeDeferredWALWrites();
+      } catch (final IOException e) {
+        throw new TransactionException("Cannot write the WAL of the group commits before writing transaction " + txId, e);
+      }
+    writeTransactionToWAL(pages, sync, txId, bufferChanges, false);
+  }
+
+  /**
+   * The ticket of the last group-commit WAL record when it is not durable yet, 0 when every one is: what a page published
+   * now must wait for before reaching its data file, since its transaction may have read any of those records.
+   * <p>
+   * The two reads are not atomic, and do not need to be because of one ordering this depends on: a group commit takes its ticket
+   * when it queues its WAL record, BEFORE it publishes its pages or releases its file locks ({@link #queueTransactionToWAL}).
+   * A transaction can depend on it only by reading those pages or taking those locks, so it reads a sequence that already
+   * covers it. A change that publishes before taking the ticket breaks this.
+   */
+  public long getPendingWALSyncTicket() {
+    final long written = walWriteSequence.get();
+    return written > walDurableSequence ? written : 0;
+  }
+
+  /**
+   * Queues the transaction's WAL record, which the next flush pass writes and flushes, after the caller released its file locks
+   * (arcadedb.txWalGroupCommit). The caller must call {@link #awaitWALDurable(long)} with the ticket returned before it tells
+   * anybody the transaction is committed, and outside its file locks, which is the point. The pages it publishes must carry
+   * the ticket ({@link MutablePage#setWALSyncTicket(long)}), so none of them reaches its data file before its WAL record is
+   * durable.
+   *
+   * @return the ticket of this record, always greater than 0
+   */
+  public long queueTransactionToWAL(final List<MutablePage> pages, final WALFile.FlushType sync, final long txId,
+      final Binary bufferChanges) {
+    final DeferredWALWrite write = new DeferredWALWrite(pages, sync, txId, bufferChanges);
+    synchronized (deferredWALWrites) {
+      deferredWALWrites.add(write);
+      statsGroupCommits.incrementAndGet();
+      return walWriteSequence.incrementAndGet();
+    }
+  }
+
+  /**
+   * Writes the queued WAL records, in the order they were queued, without flushing them. Their files join unsyncedWALFiles.
+   * On a failure the record that failed and the ones after it go back to the head of the queue for the next pass: a record
+   * is never skipped, at worst written twice, and recovery replays the second copy as already applied.
+   *
+   * @return the highest ticket written or flushed so far: every record up to it is written, its file in unsyncedWALFiles or
+   *     flushed by an earlier pass
+   */
+  private long writeDeferredWALWrites() throws IOException {
+    deferredWALWriteLock.lock();
+    try {
+      final long target;
+      final DeferredWALWrite[] writes;
+      synchronized (deferredWALWrites) {
+        target = walWriteSequence.get();
+        if (deferredWALWrites.isEmpty())
+          return target;
+        writes = deferredWALWrites.toArray(new DeferredWALWrite[0]);
+        deferredWALWrites.clear();
+      }
+
+      for (int i = 0; i < writes.length; i++) {
+        final DeferredWALWrite write = writes[i];
+        try {
+          final WALSyncFaultInjector injector = walSyncFaultInjector;
+          if (injector != null)
+            injector.beforeWrite(write.txId);
+          writeTransactionToWAL(write.pages, write.sync, write.txId, write.buffer, true);
+        } catch (final IOException e) {
+          requeueDeferredWALWrites(writes, i);
+          throw e;
+        } catch (final RuntimeException e) {
+          requeueDeferredWALWrites(writes, i);
+          throw new IOException("Cannot write transaction " + write.txId + " to the WAL", e);
+        }
+      }
+      return target;
+    } finally {
+      deferredWALWriteLock.unlock();
+    }
+  }
+
+  /** Puts back the records from {@code from} on, at the head of the queue and in their order, for the next pass. */
+  private void requeueDeferredWALWrites(final DeferredWALWrite[] writes, final int from) {
+    synchronized (deferredWALWrites) {
+      for (int j = writes.length - 1; j >= from; j--)
+        deferredWALWrites.addFirst(writes[j]);
+    }
+  }
+
+  /**
+   * Returns once every WAL write up to {@code ticket} is on disk, flushing the WAL files that hold unflushed writes when
+   * no flush already covers it. Every file with a pending write is flushed, not only the one this ticket wrote to: a
+   * transaction may have read the pages of another, published but still unflushed in a different file, and must not be
+   * durable without it - recovery would find a page version with the one before it missing.
+   * <p>
+   * The flushes are serialized, and that is the group commit: the commits that arrive while a flush runs wait for it, and
+   * the first of them to find none running flushes once for all of them. A write that takes its ticket while a pass runs is
+   * not covered by that pass (its target was read at the start) and waits for the next one: up to two flushes of latency,
+   * the price of sharing them. There is no timeout: a flush that hangs holds every commit waiting for it, as an fsync that
+   * hangs holds a commit without group commit.
+   */
+  public void awaitWALDurable(final long ticket) throws IOException {
+    boolean interrupted = false;
+    try {
+      while (ticket > walDurableSequence) {
+        final CountDownLatch running = walSyncInProgress.get();
+        if (running != null) {
+          // a flush is running: it may cover this ticket, and when it does not, the next pass is started below. Waiting on
+          // the pass rather than on a lock releases every commit it covers at once: a monitor woke them one at a time
+          try {
+            running.await();
+          } catch (final InterruptedException e) {
+            // the WAL write is done and the flush is near: finish waiting, and give the interrupt back afterwards
+            interrupted = true;
+          }
+          continue;
+        }
+
+        final CountDownLatch pass = new CountDownLatch(1);
+        if (!walSyncInProgress.compareAndSet(null, pass))
+          continue;
+        try {
+          if (ticket > walDurableSequence)
+            syncUnsyncedWALFiles();
+        } finally {
+          walSyncInProgress.set(null);
+          pass.countDown();
+        }
+      }
+    } finally {
+      if (interrupted)
+        Thread.currentThread().interrupt();
+    }
+  }
+
+  /**
+   * A commit whose WAL record is queued by the group commit ({@link #queueTransactionToWAL}) reached its first columnar mark: no WAL
+   * file holds the record yet, so none is dropped until {@link #queuedColumnarMarksEnded(long)} (spec 6.2, the queued twin of
+   * {@link WALFile#columnarMarksStarted()}). Called before the pages are published.
+   *
+   * @return the retire epoch the commit is counted under: the caller passes it to the matching {@code queuedColumnarMarksEnded}
+   */
+  public long queuedColumnarMarksStarted() {
+    while (true) {
+      final long epoch = walRetireEpoch.get();
+      final AtomicInteger counter = queuedColumnarMarks.computeIfAbsent(epoch, e -> new AtomicInteger());
+      if (counter.incrementAndGet() > 0) {
+        // counted before any retirement that followed: a file retired meanwhile must see this commit, so otherwise try again
+        if (walRetireEpoch.get() == epoch)
+          return epoch;
+        counter.decrementAndGet();
+      } else
+        // the counter was pruned between the lookup and the increment: it is out of the map, the next lookup makes a new one
+        counter.decrementAndGet();
+    }
+  }
+
+  /** The second columnar mark of a commit of {@link #queuedColumnarMarksStarted()} ran, or the commit failed: called once, in a finally. */
+  public void queuedColumnarMarksEnded(final long epoch) {
+    queuedColumnarMarks.get(epoch).decrementAndGet();
+  }
+
+  /**
+   * Moves a file to the inactive pool, stamping the retire epoch first: a commit with a queued record that started its marks before
+   * this call may still land in the file, one that started after cannot, since the file is no longer written to (#11352).
+   */
+  private void addToInactivePool(final WALFile file) {
+    file.setRetireEpoch(walRetireEpoch.incrementAndGet());
+    inactiveWALFilePool.add(file);
+  }
+
+  /**
+   * Whether a commit that started its marks before the file was retired is still between them. Also prunes the counters of past
+   * epochs that reached zero, so the map holds the epochs with a commit in flight and the current one.
+   */
+  private boolean heldByQueuedColumnarMarks(final WALFile file) {
+    final long current = walRetireEpoch.get();
+    // the clamp is only a safety net: a file of the inactive pool always carries its stamp
+    for (final Map.Entry<Long, AtomicInteger> entry : queuedColumnarMarks.headMap(Math.min(file.getRetireEpoch(), current + 1)).entrySet()) {
+      final AtomicInteger counter = entry.getValue();
+      if (counter.get() > 0)
+        return true;
+    }
+    return false;
+  }
+
+  /** Removes the counters of epochs before the current one that no commit is in: a tombstone stops a late increment from using one. */
+  private void pruneQueuedColumnarMarks() {
+    final long current = walRetireEpoch.get();
+    for (final Map.Entry<Long, AtomicInteger> entry : queuedColumnarMarks.headMap(current).entrySet())
+      if (entry.getValue().compareAndSet(0, Integer.MIN_VALUE / 2))
+        queuedColumnarMarks.remove(entry.getKey());
+  }
+
+  /**
+   * Forces every open WAL file of the pool, active and retired, to the disk: once this returns, every transaction appended before the
+   * call is durable whatever {@code arcadedb.txWalFlush} says. The columnar projections call it before each manifest publish (final
+   * review B-I4), so a published projection is never more durable than the commits it holds. Never called on a database without a
+   * COLUMNAR index. The files are listed under {@link #walMaintenanceLock} and {@link #walSlotLock}, which every move of a file from
+   * a slot to the retired pool holds, so none is missed; they are forced after both are released, without any WAL file monitor (a
+   * commit never waits for it), and only when something was appended since their last force ({@link WALFile#forceIfDirty()}).
+   *
+   * @throws IOException when an open file cannot be forced, now or at an earlier call (the failure sticks to the file)
+   */
+  public void forceWALFiles() throws IOException {
+    // Group commit (#10509) queues a WAL record and writes it to its file only in the next flush pass, after the commit published its
+    // pages: an apply pass may already hold those pages, so the queued records are written and flushed first, or the projection
+    // published next could hold a commit no WAL file has
+    final long pending = getPendingWALSyncTicket();
+    if (pending > 0)
+      awaitWALDurable(pending);
+    final List<WALFile> files = new ArrayList<>();
+    walMaintenanceLock.lock();
+    try {
+      synchronized (walSlotLock) {
+        final WALFile[] active = activeWALFilePool;
+        if (active != null)
+          for (final WALFile file : active)
+            if (file != null)
+              files.add(file);
+        files.addAll(Arrays.asList(inactiveWALFilePool.toArray(new WALFile[0])));
+      }
+    } finally {
+      walMaintenanceLock.unlock();
+    }
+    for (final WALFile file : files)
+      forceWALFile(file);
+  }
+
+  private void forceWALFile(final WALFile file) throws IOException {
+    try {
+      final WALSyncFaultInjector injector = walSyncFaultInjector;
+      if (injector != null)
+        injector.beforeSync(file);
+      file.forceIfDirty();
+    } catch (final IOException | RuntimeException e) {
+      file.markForceFailed();
+      retireFailedWALFile(file);
+      throw e;
+    }
+  }
+
+  /**
+   * A WAL file whose force failed (round 3 Minor 2) leaves its slot at once, as an idle one does ({@link #releaseIdleWALFiles}): no
+   * commit appends to it any more, and the housekeeping drops it after its pages are on disk and the data files synced, which is when
+   * the projection publishes it held back can resume. Nothing when the file left its slot meanwhile.
+   */
+  private void retireFailedWALFile(final WALFile file) {
+    walMaintenanceLock.lock();
+    try {
+      synchronized (walSlotLock) {
+        final WALFile[] pool = activeWALFilePool;
+        if (walPoolRetired || pool == null)
+          return;
+        for (int i = 0; i < pool.length; ++i)
+          if (pool[i] == file) {
+            pool[i] = null;
+            file.setActive(false);
+            addToInactivePool(file);
+            LogManager.instance().log(this, Level.SEVERE, "WAL file '%s' of database '%s' failed an fsync: retired, no commit appends to it"
+                + " any more", null, file, database.getName());
+            return;
+          }
+      }
+    } finally {
+      walMaintenanceLock.unlock();
+    }
+  }
+
+  /**
+   * The WAL rule of a page write under group commit: returns once the WAL writes up to {@code ticket} are durable, counting
+   * the page writes that had to wait for them.
+   */
+  public void awaitWALDurableForPageWrite(final long ticket) throws IOException {
+    if (ticket <= walDurableSequence)
+      return;
+    statsGroupCommitPageWaits.incrementAndGet();
+    awaitWALDurable(ticket);
+  }
+
+  /** One pass of the group commit's flush. Only one runs at a time: see {@link #awaitWALDurable(long)}. */
+  private void syncUnsyncedWALFiles() throws IOException {
+    final long start = System.nanoTime();
+    // TAKEN BEFORE THE FILES ARE: every record with a ticket up to here is written, its file in unsyncedWALFiles, or was
+    // flushed by an earlier pass. A file is removed BEFORE its flush, so a write landing meanwhile puts it back for the next
+    // pass
+    final long target = writeDeferredWALWrites();
+    for (final WALFile file : new ArrayList<>(unsyncedWALFiles)) {
+      unsyncedWALFiles.remove(file);
+      try {
+        final WALSyncFaultInjector injector = walSyncFaultInjector;
+        if (injector != null)
+          injector.beforeSync(file);
+        file.syncIfUnsynced();
+      } catch (final IOException | RuntimeException e) {
+        // still owed (syncIfUnsynced raised the file's flags again, metadata request included): a later pass must not move
+        // walDurableSequence past these writes without flushing them. The files after this one in the snapshot are still in
+        // the set, since a file leaves it only right before its own flush. A later pass that succeeds does make them durable
+        // and moves past them: safe, because the commit whose wait failed has fenced the database by then, so nothing new
+        // commits on top and the failed commit itself was reported as failed
+        unsyncedWALFiles.add(file);
+        throw e;
+      }
+    }
+    walDurableSequence = target;
+    statsGroupSyncs.incrementAndGet();
+
+    // every commit waiting for this pass waited this long too: say so when the disk is that slow
+    final long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+    if (elapsedMs >= SLOW_GROUP_COMMIT_FLUSH_MS)
+      LogManager.instance().log(this, Level.WARNING, "Group commit: a WAL flush of database '%s' took %dms, every commit waiting for it"
+          + " waited as long", null, database.getName(), elapsedMs);
+  }
+
+  private void writeTransactionToWAL(final List<MutablePage> pages, final WALFile.FlushType sync, final long txId,
+      final Binary bufferChanges, final boolean deferSync) {
     final long begin = System.currentTimeMillis();
 
     while (true) {
       final WALFile[] pool = activeWALFilePool;
-      final int slot = (int) (Thread.currentThread().threadId() % pool.length);
+      // A record whose flush is shared goes to the first file, not to its thread's: a shared flush has to flush every file
+      // holding a pending write, and spreading the writes over the pool made each one flush up to a file per core (on macOS
+      // each a full flush of the drive's cache, ~3.5ms). One pass writes them all, so nothing contends for the file
+      final int slot = deferSync ? 0 : (int) (Thread.currentThread().threadId() % pool.length);
 
-      if (tryWriteTransactionToWALFile(pool[slot], pages, sync, txId, bufferChanges))
+      // #10234: A SLOT HOLDS NO FILE UNTIL A COMMIT NEEDS ONE, OR AFTER THE HOUSEKEEPING RELEASED AN IDLE ONE. READ WITHOUT
+      // walSlotLock: A FILE SEEN HERE IS SAFELY PUBLISHED, ITS PATH BEING FINAL AND ITS CHANNEL, LOCK AND STATE VOLATILE, AND
+      // acquire() TAKES THE MONITOR OF THE FILE; A NULL IS READ AGAIN UNDER THE LOCK BY openWALFileForSlot(), AND A FILE THE
+      // HOUSEKEEPING RETIRES MEANWHILE REFUSES THE WRITE (INACTIVE), SO THE COMMIT MOVES ON TO ANOTHER SLOT
+      WALFile file = pool[slot];
+      if (file == null)
+        file = openWALFileForSlot(pool, slot);
+
+      if (tryWriteTransactionToWALFile(file, pages, sync, txId, bufferChanges, deferSync))
         break;
 
       // #7768: this thread's own slot refused the write. Before sleeping on it, offer the transaction to the
@@ -347,8 +1212,15 @@ public class TransactionManager {
       // arcadedb.txWalFiles=1 it took down the database's whole commit path.
       boolean writtenElsewhere = false;
       for (int i = 0; i < pool.length && !writtenElsewhere; ++i)
-        if (i != slot)
-          writtenElsewhere = tryWriteTransactionToWALFile(pool[i], pages, sync, txId, bufferChanges);
+        if (i != slot && pool[i] != null)
+          writtenElsewhere = tryWriteTransactionToWALFile(pool[i], pages, sync, txId, bufferChanges, deferSync);
+
+      // AN EMPTY SLOT IS OPENED FOR THE FALLBACK TOO (#10234), BUT ONLY WHEN NO FILE ALREADY OPEN TOOK THE WRITE: WITH THE FILES
+      // OPENED ON DEMAND, THE OTHER SLOTS ARE OFTEN ALL EMPTY, AND SKIPPING THEM WOULD LEAVE A COMMIT WHOSE OWN SLOT IS UNUSABLE
+      // NOTHING TO FALL BACK TO; A TRANSIENT REFUSAL ON A MOSTLY IDLE DATABASE MUST NOT OPEN A FILE IN EVERY SLOT
+      for (int i = 0; i < pool.length && !writtenElsewhere; ++i)
+        if (i != slot && pool[i] == null)
+          writtenElsewhere = tryWriteTransactionToWALFile(openWALFileForSlot(pool, i), pages, sync, txId, bufferChanges, deferSync);
 
       if (writtenElsewhere)
         break;
@@ -390,9 +1262,15 @@ public class TransactionManager {
    * loud. Only a cleanly refused slot - closed, absent or mid-rotation - is routed elsewhere.
    */
   private boolean tryWriteTransactionToWALFile(final WALFile file, final List<MutablePage> pages,
-      final WALFile.FlushType sync, final long txId, final Binary bufferChanges) {
+      final WALFile.FlushType sync, final long txId, final Binary bufferChanges, final boolean deferSync) {
     return file != null && file.acquire(() -> {
-      file.writeTransactionToFile(database, pages, sync, file, txId, bufferChanges);
+      if (deferSync && sync != WALFile.FlushType.NO) {
+        file.writeTransactionToFile(database, pages, WALFile.FlushType.NO, file, txId, bufferChanges);
+        // under the file's monitor, like the write: a retirement that closes the file flushes what is marked here
+        file.markUnsynced(sync == WALFile.FlushType.YES_FULL);
+        unsyncedWALFiles.add(file);
+      } else
+        file.writeTransactionToFile(database, pages, sync, file, txId, bufferChanges);
       return null;
     });
   }
@@ -451,8 +1329,9 @@ public class TransactionManager {
    * needed. The recovery also runs under {@link #walMaintenanceLock}, so no pass can observe the pool half replaced.
    * <p>
    * Only a replay that has applied every transaction lets its input go. It drops the files once the replayed pages are
-   * fsynced, and when that fsync fails (#8626) it retires them into the inactive pool instead, where the housekeeping
-   * pass drops them after a later fsync succeeds: by then there is nothing left in them to replay.
+   * fsynced and the columnar recovery set names the pages the replay marked (spec 6.5), and when either fails (#8626) it
+   * retires them into the inactive pool instead, where the housekeeping pass drops them after a later fsync and persist
+   * succeed: by then there is nothing left in them to replay.
    */
   public void checkIntegrity() {
     walMaintenanceLock.lock();
@@ -469,6 +1348,8 @@ public class TransactionManager {
     // Set once the input is dropped, moved aside as .corrupt or retired into the inactive pool: no longer this replay's.
     boolean inputReleased = false;
     boolean walKeptForFsync = false;
+    // the replay's pages were synced, but the columnar recovery set naming them could not be written (final review B-C1)
+    boolean walKeptForRecoverySet = false;
     WALFile[] recoveryFiles = null;
 
     try {
@@ -547,6 +1428,16 @@ public class TransactionManager {
         long lastTxId = -1;
         boolean walGapDetected = false;
 
+        recoveryPageVersions = collectWALPageVersions(recoveryFiles);
+        recoveryAppliedPages.clear();
+        recoveryGapWarnedPages.clear();
+        recoveryChainGaps.clear();
+        recoveryPendingRepairs.clear();
+        recoveryPendingRepairBytes = 0;
+        recoveryDictionaryChanged = false;
+        recoveryChainProbes = 0;
+        recoveryPageWrites = 0;
+
         final WALFile.WALTransaction[] walPositions = new WALFile.WALTransaction[recoveryFiles.length];
         for (int i = 0; i < recoveryFiles.length; ++i) {
           final WALFile file = recoveryFiles[i];
@@ -585,14 +1476,38 @@ public class TransactionManager {
             break;
 
           try {
-            applyChanges(walPositions[lowerTx], Collections.emptyMap(), false);
+            ownWALReplayThread = Thread.currentThread();
+            try {
+              applyChanges(walPositions[lowerTx], Collections.emptyMap(), false);
+            } finally {
+              ownWALReplayThread = null;
+            }
             // Only advance lastTxId after a successful apply, otherwise a failed transaction
             // would wrongly increment the next-tx counter past data that was never written.
-            lastTxId = lowerTxId;
+            // The HIGHEST applied id, not the last one (#9795): a WAL file does NOT hold its transactions in txId
+            // order. The id is allocated at the end of commit1stPhase and the record appended in phase 2, and two
+            // transactions sharing no file have no lock between those points, so the second id can be appended first
+            // into the same file (always with a single-file pool, on a thread-id hash collision otherwise). This
+            // merge then emits [6, 5] as 6, 5. It cannot reverse a CONFLICTING pair: the lock on their shared file
+            // (TransactionContext.lockFilesInOrder in commit1stPhase, released by unlockFilesInOrder when the commit
+            // ends) is held across the WAL append, so the lower id is appended before the higher one is allocated.
+            if (lowerTxId > lastTxId)
+              lastTxId = lowerTxId;
           } catch (WALVersionGapException e) {
             LogManager.instance().log(this, Level.SEVERE,
                 "Recovery aborted for database '%s': version gap in WAL (txId=%d). WAL files have been preserved for manual inspection. No further transactions will be replayed.",
                 null, database, lowerTxId);
+            walGapDetected = true;
+            break;
+          } catch (final SerializationException | IllegalArgumentException | IndexOutOfBoundsException e) {
+            // The replay threw on what the pages hold: a torn page whose bytes no longer decode, or a change outside the page
+            // (issue #11280). Escaping failed the open and left the WAL in place to be replayed against the same pages at every
+            // restart: a crash loop. It is the same verdict as a version gap: stop, preserve the WAL aside and report the recovery
+            // incomplete, so the open completes and a node with another copy (an HA node) quarantines and resyncs the database.
+            // Any other failure (an I/O error, an injected one) says nothing about the pages and still escapes, WAL kept for a retry
+            LogManager.instance().log(this, Level.SEVERE,
+                "Recovery aborted for database '%s': replaying the WAL (txId=%d) failed on what the pages hold. WAL files have been preserved with the '.corrupt' extension for manual inspection. No further transactions will be replayed: a standalone node can only recover them by hand or from a backup, an HA node re-installs the database from its leader.",
+                e, database, lowerTxId);
             walGapDetected = true;
             break;
           }
@@ -612,13 +1527,24 @@ public class TransactionManager {
           walPositions[lowerTx] = nextTx;
         }
 
+        // #12225: A REPLAY THAT STOPPED BEFORE THE ENTRY ENDING A REPAIRED CHAIN STILL WRITES THE REPAIRS, BEFORE THE FSYNC BELOW
+        // AND BEFORE ITS WAL IS DROPPED OR MOVED ASIDE, EXACTLY AS WHEN EACH REPAIR WROTE THE PAGE ITSELF
+        writePendingRecoveryRepairs();
+
+        if (!reloadRecoveredDictionary())
+          walGapDetected = true;
+
         reportRecoveryReopens(recoveryFiles);
 
         // Only update the next-tx counter if recovery actually applied a transaction. When
         // lastTxId is still -1 the counter must keep the persistedLastTxId value loaded by the
         // constructor; overwriting it with 0 would lose recency and risk transaction-id reuse.
+        // Never move it backwards either (#9795): the marker the constructor loaded, persisted by a clean close or by
+        // a runtime WAL rotation, can be past everything left in the WAL. A rotation drops a file holding the newest
+        // ids while another file still holds older ones, or a commit that took its id before the rotation appends to
+        // the new file after it: replaying only those would hand out again ids that are already durable.
         if (lastTxId != -1) {
-          transactionIds.set(lastTxId + 1);
+          transactionIds.accumulateAndGet(lastTxId + 1, Math::max);
           // Reconstructed from real evidence (replayed WAL transactions), regardless of what the
           // constructor found (or didn't) in the persisted marker.
           recencySignalReliable = true;
@@ -628,7 +1554,11 @@ public class TransactionManager {
           // #8626: THE REPLAY WROTE ITS PAGES STRAIGHT TO THE FILES, SO THEY ARE IN THE OS PAGE CACHE ONLY: FORCE THEM
           // BEFORE THE WAL THAT IS THEIR ONLY DURABLE COPY GOES AWAY, EXACTLY AS A CLEAN CLOSE AND A WAL ROTATION DO.
           // DROPPING IT FIRST LEFT A WINDOW, UP TO THE NEXT CLEAN CLOSE, WHERE A POWER LOSS LOST THE RECOVERED DATA
-          if (syncReplayedDataFiles()) {
+          // SPEC 6.5 (FINAL REVIEW B-C1): THE COLUMNAR RECOVERY SET IS PERSISTED BEFORE THE REPLAYED WAL GOES, AS BEFORE ANY RUNTIME DROP:
+          // THE PAGES THE REPLAY MARKED ARE OTHERWISE KNOWN TO THE TRACKERS IN MEMORY ONLY, AND A SECOND CRASH BEFORE THEIR FLUSH WOULD
+          // LOAD A STALE PROJECTION AS EXACT. A DATABASE WITH NO COLUMNAR INDEX WRITES NOTHING HERE
+          final boolean dataSynced = syncReplayedDataFiles();
+          if (dataSynced && persistColumnarRecoverySet()) {
             // REMOVE ALL WAL FILES
             for (final WALFile file : recoveryFiles) {
               if (file == null)
@@ -644,15 +1574,22 @@ public class TransactionManager {
             // #4934: THE FSYNC FAILED, SO THE REPLAYED PAGES MAY NEVER REACH THE DISK. KEEP THE WAL: RETIRED INTO THE
             // INACTIVE POOL, IT IS DROPPED BY THE WAL ROTATION ONLY AFTER A LATER FSYNC SUCCEEDS, AND A CLOSE WHOSE FSYNC
             // FAILS TOO PRESERVES IT WITH THE LOCK FILE SO THE NEXT OPEN REPLAYS IT AGAIN
-            LogManager.instance().log(this, Level.SEVERE,
-                "Cannot fsync the data files of database '%s' after recovery: keeping its WAL files until an fsync succeeds",
-                null, database);
+            // THE SAME WHEN THE COLUMNAR RECOVERY SET CANNOT BE WRITTEN: THE HOUSEKEEPING PASS PERSISTS IT AGAIN BEFORE ITS DROP
+            walKeptForRecoverySet = dataSynced;
+            if (dataSynced)
+              LogManager.instance().log(this, Level.SEVERE,
+                  "Cannot persist the columnar recovery set of database '%s' after recovery: keeping its WAL files until it is written",
+                  null, database);
+            else
+              LogManager.instance().log(this, Level.SEVERE,
+                  "Cannot fsync the data files of database '%s' after recovery: keeping its WAL files until an fsync succeeds",
+                  null, database);
             // Replayed in full, so from here the files belong to the housekeeping pass, which drops them once an fsync
             // succeeds: they stay open and locked like any other retired WAL file.
             for (final WALFile file : recoveryFiles)
               if (file != null) {
                 file.setActive(false);
-                inactiveWALFilePool.add(file);
+                addToInactivePool(file);
               }
             walKeptForFsync = true;
           }
@@ -701,6 +1638,13 @@ public class TransactionManager {
         recoveryInputUnreplayed = true;
       throw e;
     } finally {
+      recoveryPageVersions = null;
+      recoveryAppliedPages.clear();
+      recoveryGapWarnedPages.clear();
+      recoveryChainGaps.clear();
+      // Not written on an escaping failure: the WAL is kept as it was found, and the next open repairs the pages again
+      recoveryPendingRepairs.clear();
+      recoveryPendingRepairBytes = 0;
       // A replay that did not release its input (an exception escaped first) leaves it exactly as it found it: closed,
       // not deleted, so the next open replays it again.
       if (recoveryFiles != null && !inputReleased)
@@ -713,14 +1657,207 @@ public class TransactionManager {
             }
 
       if (!completed)
+        // Sticky: a later pass that finds no WAL left to replay says nothing about what the aborted one skipped
+        lastRecoveryIncomplete = true;
+      if (!completed)
         LogManager.instance().log(this, Level.WARNING, "Recovery of database '%s' did not complete", null, database);
       else if (walKeptForFsync)
         LogManager.instance().log(this, Level.WARNING,
-            "Recovery of database '%s' completed, its WAL files are kept until an fsync of the data files succeeds", null,
-            database);
+            walKeptForRecoverySet ?
+                "Recovery of database '%s' completed, its WAL files are kept until the columnar recovery set is written" :
+                "Recovery of database '%s' completed, its WAL files are kept until an fsync of the data files succeeds", null, database);
       else
         LogManager.instance().log(this, Level.WARNING, "Recovery of database '%s' completed", null, database);
     }
+  }
+
+  /**
+   * Whether the latest crash recovery of this instance did not replay every transaction (issue #11250): the WAL had a gap,
+   * so recovery stopped and the files were preserved, or an exception escaped the replay. {@code false} when no recovery ran
+   * or the last one completed.
+   */
+  public boolean isLastRecoveryIncomplete() {
+    return lastRecoveryIncomplete;
+  }
+
+  private static long pageKey(final int fileId, final int pageNumber) {
+    return ((long) fileId << 32) | (pageNumber & 0xFFFFFFFFL);
+  }
+
+  /**
+   * Reads every WAL file once, ahead of the replay, and records which versions of which pages they hold (#11151).
+   * A transaction that cannot be read ends that file's scan: the replay loop owns the handling of corrupt records.
+   */
+  private static Map<Long, IntHashSet> collectWALPageVersions(final WALFile[] files) {
+    final Map<Long, IntHashSet> versions = new HashMap<>();
+    for (final WALFile file : files) {
+      if (file == null)
+        continue;
+      WALFile.WALTransaction tx = file.getFirstTransaction();
+      while (tx != null) {
+        for (final WALFile.WALPage page : tx.pages)
+          versions.computeIfAbsent(pageKey(page.fileId, page.pageNumber), k -> new IntHashSet())
+              .add((int) page.currentPageVersion);
+        tx = file.getTransaction(tx.endPositionInLog);
+      }
+    }
+    return versions;
+  }
+
+  /**
+   * Whether a WAL entry of a page, older than the page found on disk during crash recovery, has to be re-applied as a repair
+   * (#11151). A page flush spans many disk sectors and the version header sits in the first, so a power loss can persist the
+   * version of the LAST flush while the sectors behind it keep older content. Async flush coalesces several committed versions
+   * into one write, so the bytes an intermediate version changed can be among the stale ones, and skipping every entry older
+   * than the disk version (what the replay did) left them stale for good. For the schema dictionary that is a name that no
+   * longer resolves, or resolves to another one.
+   * <br>
+   * It is safe only when the WAL holds EVERY version after this entry up to the one on disk: the replay then ends on the last
+   * writer of each byte, exactly as the commits did. An entry followed by a gap would overwrite bytes that a later version,
+   * whose WAL file was dropped after a successful fsync (so it is durable), had changed.
+   * <br>
+   * Returns a version after {@code entryVersion}, up to {@code diskVersion}, that the WAL being replayed holds no entry of for the
+   * page (the first one while the page has not been warned about yet, see {@link #warnOlderEntryWithGap}): 0 when the chain is
+   * complete (the entry is a repair candidate), -1 when the question does not apply (not a crash recovery replay, or the replay
+   * already applied an entry to the page).
+   */
+  private long firstMissingChainVersion(final int fileId, final int pageNumber, final long entryVersion, final long diskVersion) {
+    final Map<Long, IntHashSet> versions = recoveryPageVersions;
+    final long key = pageKey(fileId, pageNumber);
+    if (versions == null || recoveryAppliedPages.contains(key))
+      return -1;
+    final IntHashSet pageVersions = versions.get(key);
+    if (pageVersions == null)
+      return -1;
+
+    // #12225: THE CHAIN OF A PAGE IS THE SAME FOR EVERY ONE OF ITS OLDER ENTRIES, SO IT IS WALKED ONCE, DOWN FROM THE DISK VERSION
+    // TO THE HIGHEST VERSION THE WAL HOLDS NO ENTRY OF (0 WHEN IT HOLDS THEM ALL). WALKING IT AGAIN UP FROM EACH ENTRY COST V^2/2
+    // LOOKUPS FOR A PAGE WITH V VERSIONS IN THE WAL: MINUTES FOR A TIMESERIES SHARD PAGE AFTER 160,000 ONE-ROW COMMITS
+    long[] chain = recoveryChainGaps.get(key);
+    if (chain == null || chain[0] != diskVersion) {
+      long highestMissing = diskVersion;
+      while (highestMissing > 0 && containsChainVersion(pageVersions, highestMissing))
+        --highestMissing;
+      chain = new long[] { diskVersion, highestMissing };
+      recoveryChainGaps.put(key, chain);
+    }
+
+    // EVERY VERSION AFTER THE ENTRY UP TO THE ONE ON DISK IS IN THE WAL
+    if (chain[1] <= entryVersion)
+      return 0;
+
+    // ONLY THE WARNING READS WHICH VERSION IS MISSING, ONCE PER PAGE: AFTER IT ANY MISSING VERSION ABOVE THE ENTRY ANSWERS. THE WALK
+    // UP BELOW THEREFORE RUNS ONCE PER PAGE AND REPLAY, AT MOST AS MANY LOOKUPS AS THE PAGE HAS VERSIONS IN THE WAL: THE CALLER WARNS
+    // ON EVERY RESULT ABOVE 0, AND THE WARNING ADDS THE PAGE TO recoveryGapWarnedPages WHETHER IT LOGS OR NOT
+    if (recoveryGapWarnedPages.contains(key))
+      return chain[1];
+    for (long v = entryVersion + 1; v < chain[1]; ++v)
+      if (!containsChainVersion(pageVersions, v))
+        return v;
+    return chain[1];
+  }
+
+  private boolean containsChainVersion(final IntHashSet pageVersions, final long version) {
+    ++recoveryChainProbes;
+    return pageVersions.contains((int) version);
+  }
+
+  /**
+   * Reports, once per page, a skipped older WAL entry whose chain up to the version on disk has a gap (#11152). It is not told
+   * from a benign skip by anything the replay can see: the missing version may have been flushed and its WAL file dropped
+   * after the fsync (nothing to repair), or the page may be torn and now beyond repair from this WAL. Either way somebody
+   * investigating a page whose content disagrees with its neighbours needs to find the page in the log, so it is a WARNING.
+   */
+  private void warnOlderEntryWithGap(final PageId pageId, final long entryVersion, final long diskVersion, final long missing) {
+    if (recoveryGapWarnedPages.add(pageKey(pageId.getFileId(), pageId.getPageNumber())))
+      LogManager.instance().log(this, Level.WARNING,
+          "Crash recovery skipped the WAL entry v.%d of page %s, older than the page on disk (v.%d), and cannot repair the page from the WAL: "
+              + "v.%d of it is not in the WAL. If it was flushed before its WAL file was dropped this is expected; if the page was torn "
+              + "by a power loss, its content can be stale (a per-page checksum, #11157, would tell)", null, entryVersion, pageId,
+          diskVersion, missing);
+  }
+
+  /**
+   * Writes the repaired images held back (#12225): those whose chain the replay did not reach the end of (it stopped first, on a
+   * version gap or a corrupt record, every exit of its loop goes through here), or all of them when they exceed
+   * {@link #recoveryPendingRepairsMaxBytes}. The file of a held page existed when the page was repaired; the check only keeps a
+   * file that is gone by now from failing the write.
+   * <br>
+   * A failed write throws a {@link WALException}, which neither {@link #applyChanges} nor the replay loop catches: it escapes
+   * {@link #recoverWALFiles} before the input is released, so the WAL is kept as it was found and the next open repairs the pages
+   * again from it. The images not written yet are dropped then, with the rest of the replay state, in its finally block.
+   */
+  private void writePendingRecoveryRepairs() {
+    if (recoveryPendingRepairs.isEmpty())
+      return;
+    try {
+      for (final MutablePage repaired : recoveryPendingRepairs.values()) {
+        final int fileId = repaired.getPageId().getFileId();
+        if (database.getFileManager().existsFile(fileId))
+          writeRecoveredPage((PaginatedComponentFile) database.getFileManager().getFile(fileId), repaired);
+      }
+    } catch (final IOException e) {
+      throw new WALException("Cannot write the pages repaired by the recovery of database '" + database.getName() + "'", e);
+    }
+    recoveryPendingRepairs.clear();
+    recoveryPendingRepairBytes = 0;
+  }
+
+  /**
+   * Reads the schema dictionary again from the pages the replay wrote, once for the whole replay, whether it applied every
+   * transaction or stopped before the end. After {@link #writePendingRecoveryRepairs}, which writes the last of those pages.
+   *
+   * @return false when the pages do not decode, the same verdict as an entry the replay could not apply (issue #11280)
+   */
+  private boolean reloadRecoveredDictionary() {
+    if (!recoveryDictionaryChanged)
+      return true;
+    try {
+      reloadDictionary();
+      return true;
+    } catch (final SerializationException | IllegalArgumentException | IndexOutOfBoundsException e) {
+      LogManager.instance().log(this, Level.SEVERE,
+          "Recovery aborted for database '%s': the pages of the schema dictionary cannot be read after the replay of the WAL. WAL files have been preserved with the '.corrupt' extension for manual inspection: a standalone node can only recover them by hand or from a backup, an HA node re-installs the database from its leader.",
+          e, database);
+      return false;
+    }
+  }
+
+  private void reloadDictionary() {
+    try {
+      database.getSchema().getDictionary().reload();
+    } catch (final IOException e) {
+      throw new SchemaException("Unable to update dictionary after transaction commit", e);
+    }
+  }
+
+  /**
+   * Throws what {@link MutablePage#writeByteArray(int, byte[])} would throw for the first segment of an entry that does not fit
+   * the page, before any of them is written (#12225).
+   */
+  private static void checkSegmentsFitThePage(final WALFile.WALTransaction tx, final int firstSegment, final int lastSegment,
+      final int physicalPageSize) {
+    for (int k = firstSegment; k < lastSegment; ++k) {
+      final WALFile.WALPage segment = tx.pages[k];
+      if (segment.changesFrom < 0)
+        throw new IllegalArgumentException("Invalid position " + segment.changesFrom);
+      final long end = (long) segment.changesFrom + segment.currentContent.size();
+      if (end > physicalPageSize)
+        throw new IllegalArgumentException("Cannot write outside the page space (" + end + ">" + physicalPageSize + ")");
+    }
+  }
+
+  /** Writes a page the crash recovery repaired and publishes its image to the read cache, as the replay does for an applied one. */
+  private void writeRecoveredPage(final PaginatedComponentFile file, final MutablePage page) throws IOException {
+    final PageManager pageManager = database.getPageManager();
+    final int stripe = pageManager.beginVersionPublication(page.getPageId());
+    try {
+      pageManager.writePageWithLock(file, page);
+      pageManager.putPageInReadCache(new CachedPage(page, true));
+    } finally {
+      pageManager.endVersionPublication(stripe);
+    }
+    ++recoveryPageWrites;
   }
 
   /**
@@ -776,6 +1913,7 @@ public class TransactionManager {
     // added on the fly without persisting them. Also guards the read-only case (no active pool).
     long pagesWritten = statsPagesWritten.get();
     long bytesWritten = statsBytesWritten.get();
+    long forcedWrites = statsForcedWrites.get();
 
     final WALFile[] pool = activeWALFilePool;
     if (pool != null)
@@ -784,10 +1922,24 @@ public class TransactionManager {
           final Map<String, Object> stats = file.getStats();
           pagesWritten += (Long) stats.get("pagesWritten");
           bytesWritten += (Long) stats.get("bytesWritten");
+          forcedWrites += (Long) stats.get("forcedWrites");
         }
 
     map.put("pagesWritten", pagesWritten);
     map.put("bytesWritten", bytesWritten);
+    // commits that forced their WAL record in their own write (txWalFlush 1 or 2 without a group commit, issue #11746)
+    map.put("forcedWALWrites", forcedWrites);
+    // group commit: how many commits deferred their WAL flush, and how many flushes served them
+    map.put("groupCommits", statsGroupCommits.get());
+    map.put("groupCommitSyncs", statsGroupSyncs.get());
+    // page writes that found their WAL not durable yet and had to wait for, or run, a flush first
+    map.put("groupCommitPageWaits", statsGroupCommitPageWaits.get());
+    // the commit file locks (#10509): releases and the time they were held, hand-offs to a waiting commit and the time from
+    // the release to that commit running. Their averages are what a queue of commits on one type grows on
+    map.put("commitLockHolds", fileIdsLockManager.getHolds());
+    map.put("commitLockHoldNanos", fileIdsLockManager.getHoldNanos());
+    map.put("commitLockHandOffs", fileIdsLockManager.getHandOffs());
+    map.put("commitLockHandOffNanos", fileIdsLockManager.getHandOffNanos());
     return map;
   }
 
@@ -799,15 +1951,66 @@ public class TransactionManager {
    */
   public boolean applyChanges(final WALFile.WALTransaction tx, final Map<Integer, Integer> bucketRecordDelta,
       final boolean ignoreErrors) {
+    return applyChanges(tx, bucketRecordDelta, null, ignoreErrors);
+  }
+
+  /**
+   * Same as {@link #applyChanges(WALFile.WALTransaction, Map, boolean)}, for a transaction that also carries what it did to
+   * the BM25 corpus counters of the full-text indexes it wrote (issue #10018). They are folded exactly like the bucket record
+   * counters: only when the entry advanced a page, so a replay of an entry already applied does not count it twice.
+   *
+   * @param corpusDeltas the net effect per logical full-text index, or null when the entry carries none. The WAL of the node
+   *                     itself carries none: after a crash the pages are restored by the recovery replay (which passes null)
+   *                     and the counters can lag them until the first search's drift check runs, which is how they already
+   *                     behaved. The persisted counters are a close-time estimate, not part of the log
+   */
+  public boolean applyChanges(final WALFile.WALTransaction tx, final Map<Integer, Integer> bucketRecordDelta,
+      final List<FullTextCorpusDeltas.CorpusDelta> corpusDeltas, final boolean ignoreErrors) {
+    final int applied;
+    try {
+      applied = applyChangesUnderLocks(tx, bucketRecordDelta, corpusDeltas, ignoreErrors);
+    } catch (final RuntimeException | Error e) {
+      // The pages of an entry are written one by one, so one that fails part-way may have published some: the views hear of it as of
+      // an entry that advanced a page, which costs one rebuild at most. The failure that propagates is the apply's own
+      try {
+        GraphAnalyticalViewRegistry.onTransactionApplied(database, tx);
+      } catch (final RuntimeException notifyFailure) {
+        e.addSuppressed(notifyFailure);
+      }
+      throw e;
+    }
+    // An entry applied as pages runs no record listener, so the graph analytical views hear of it here: after every lock is
+    // released, and before the caller reports the entry applied (issue #12250). An entry already held changes nothing they serve
+    if ((applied & APPLIED_NEW_CONTENT) != 0)
+      GraphAnalyticalViewRegistry.onTransactionApplied(database, tx);
+    return (applied & APPLIED_PAGES) != 0;
+  }
+
+  /** The apply itself, under the shared apply lock and the locks of the buckets with an unknown counter: what it did, as {@code APPLIED_*} bits. */
+  private int applyChangesUnderLocks(final WALFile.WALTransaction tx, final Map<Integer, Integer> bucketRecordDelta,
+      final List<FullTextCorpusDeltas.CorpusDelta> corpusDeltas, final boolean ignoreErrors) {
     applyLock.readLock().lock();
     final Object requester = Thread.currentThread();
     BucketLocks bucketLocks = null;
+    int[] vertexPageStripes = null;
     try {
+      // #11592: before the first page is written, so a transaction whose commit overlaps the apply is refused a head merge on them
+      vertexPageStripes = replicatedVertexPagesApplying(tx);
       // Null on the steady-state path (every counter known), which then allocates nothing. Inside the try: a throw
       // from the lock phase must still release the shared apply lock, or the snapshot t0 barrier waits forever
       bucketLocks = lockBucketsWithUnknownCount(bucketRecordDelta, requester);
-      return applyChangesInternal(tx, bucketRecordDelta, ignoreErrors);
+      // A REPLICATED OR RECOVERED COMMIT BECOMES VISIBLE HERE, AS A LOCAL ONE DOES WHEN ITS PAGES ARE PUBLISHED (ISSUE #11713)
+      commitPublishing();
+      try {
+        return applyChangesInternal(tx, bucketRecordDelta, corpusDeltas, ignoreErrors);
+      } finally {
+        commitPublished();
+      }
     } finally {
+      // #11592: after the pages are published and before any lock is released, also when the apply threw (part of the entry can be
+      // published): a transaction that began before the sequence this takes is refused a head merge on the pages from now on
+      if (vertexPageStripes != null)
+        replicatedVertexPagesApplied(vertexPageStripes);
       if (bucketLocks != null) {
         // After the fold: a recompute that published while the pages were being written is discarded (#8640)
         for (int i = 0; i < bucketLocks.timedOutCount; i++)
@@ -852,6 +2055,8 @@ public class TransactionManager {
    * {@link LocalBucket#invalidateCachedRecordCountForUnlockedApply()}). The bucket is then marked contended, and the
    * entries that follow only TRY its lock instead of each waiting the full timeout behind the same long scan: the
    * catch-up pays one timeout per recompute, not one per entry. The first apply that gets the lock clears the mark.
+   * Recomputes that keep being refused turn the applies patient instead, so a recompute gets a quiet window (issue
+   * #8649, see {@link #lockBuckets}).
    * <p>
    * The unknown-counter check and the lock are not atomic. Known to unknown between the two (a {@code CHECK DATABASE
    * FIX} or a corrupted-slot repair invalidating the counter while this entry is being applied) leaves this one entry
@@ -896,22 +2101,91 @@ public class TransactionManager {
     return result;
   }
 
+  /**
+   * Takes the lock of each bucket, in order, with a wait that depends on the bucket's apply-lock state:
+   * <ul>
+   * <li>no recompute holding the lock: 1ms. A busy lock then belongs to a commit, possibly one on this replica waiting for
+   * this very apply, and the entry is applied without it;</li>
+   * <li>not contended: {@link GlobalConfiguration#COMMIT_LOCK_TIMEOUT};</li>
+   * <li>contended (an earlier apply timed out behind a recompute, issue #8640): 1ms, so the catch-up does not pay one
+   * timeout per entry behind the same long scan;</li>
+   * <li>patient (issue #8649): {@link #PATIENT_AFTER_REFUSED_RECOMPUTES} recomputes in a row were refused because an
+   * apply wrote the bucket without its lock under their scan. Left alone, that repeats for every recompute under
+   * sustained replication: the counter stays unknown and every {@code count(*)} is a full scan. A patient apply waits
+   * for a running recompute again, for up to {@link #patientWaitMs} - twice the last scan on top of the commit
+   * timeout - so the next recompute scans with no unlocked apply under it and publishes. The patient state holds until
+   * a publish clears it, or a patient wait still times out (the scan grew past the bound): the bucket is then contended
+   * again, and the applies do not turn patient for {@link #patientBackoffMs} - at least
+   * {@link #PATIENT_BACKOFF_FACTOR} scans - which bounds the share of the apply thread spent behind scans that keep
+   * outgrowing it. The next patient phase is sized on the longer scan.</li>
+   * </ul>
+   * A patient phase stalls the apply thread for about one scan, and only while the counter is unknown: once a recompute
+   * publishes, the applies skip the lock altogether. The trigger is the refusal count and not the age of the contended
+   * mark, because the first apply that gets the lock between two recomputes clears that mark.
+   */
   private void lockBuckets(final LocalBucket[] buckets, final int count, final long timeout, final Object requester,
       final BucketLocks result) {
     for (int i = 0; i < count; i++) {
       final LocalBucket bucket = buckets[i];
       final int fileId = bucket.getFileId();
+
+      // The lock is taken to exclude a recompute, so it is waited for only while one holds it. Any other holder is a
+      // commit, which already excludes every recompute for as long as it holds the lock - and on a replica that commit
+      // holds it until THIS thread has applied its entry (#5503), so waiting for it stalled the apply thread for the
+      // whole commit lock timeout, entry after entry, while the committer's own wait for the apply ran out. With no
+      // recompute holding the lock it is only tried; if busy the entry is applied without it, as after a timeout, so a
+      // recompute that takes the lock during the apply still refuses its publish.
+      final boolean recountHoldingLock = bucket.isRecountHoldingLock();
       final boolean contended = bucket.isApplyLockContended();
+      boolean patient = bucket.isApplyLockPatient();
+      if (!patient && bucket.getConsecutiveRecountPublishesRefused() >= PATIENT_AFTER_REFUSED_RECOMPUTES
+          && !bucket.isApplyLockPatientBackingOff(System.nanoTime())) {
+        final long refusedInARow = bucket.turnApplyLockPatientIfRefused(PATIENT_AFTER_REFUSED_RECOMPUTES);
+        if (refusedInARow > 0) {
+          patient = true;
+          LogManager.instance().log(this, Level.INFO,
+              "Bucket '%s' refused %d record count recomputes in a row under replication: replicated transactions wait up"
+                  + " to %dms for a running recompute again, so it can cache its result", null, bucket.getName(),
+              refusedInARow, patientWaitMs(bucket, timeout));
+        }
+      }
+
       // 1ms, not 0: LockManager reads a zero timeout as "wait forever"
-      final LockManager.LOCK_STATUS status = tryLockFile(fileId, contended ? 1L : timeout, requester);
+      final long waitMs = !recountHoldingLock ? 1L : patient ? patientWaitMs(bucket, timeout) : contended ? 1L : timeout;
+      final long waitStart = patient ? System.nanoTime() : 0L;
+      final LockManager.LOCK_STATUS status = tryLockFile(fileId, waitMs, requester);
       if (status == LockManager.LOCK_STATUS.YES) {
         result.locked[result.lockedCount++] = fileId;
-        if (contended)
+        // A patient bucket stays patient until a recompute publishes: dropping back to the plain timeout here would
+        // let the next long scan time an apply out again and refuse itself
+        if (patient) {
+          final long waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - waitStart);
+          // The replication stalled behind the scan: say so, so a follower lag can be put down to it
+          if (waitedMs >= timeout)
+            LogManager.instance().log(this, Level.INFO,
+                "Replicated transaction waited %dms for a record count recompute on bucket '%s' to finish", null, waitedMs,
+                bucket.getName());
+        } else if (contended)
           bucket.setApplyLockContended(false);
       } else if (status == LockManager.LOCK_STATUS.NO) {
         bucket.invalidateCachedRecordCountForUnlockedApply();
         result.timedOut[result.timedOutCount++] = bucket;
-        if (!contended) {
+        if (!recountHoldingLock)
+          // A commit holds the lock, not a recompute: nothing was waited out, so this is no contention episode and the
+          // contended/patient state, which tracks applies against recomputes, is left as it is
+          LogManager.instance().log(this, Level.FINE,
+              "Bucket '%s' is locked by a commit, not by a record count recompute: applying without the lock", null,
+              bucket.getName());
+        else if (patient) {
+          bucket.setApplyLockPatient(false);
+          bucket.setApplyLockContended(true);
+          final long backoffMs = patientBackoffMs(bucket, timeout);
+          bucket.startApplyLockPatientBackoff(backoffMs);
+          LogManager.instance().log(this, Level.WARNING,
+              "Cannot lock bucket '%s' within %dms (last record count scan took %dms) while applying a replicated"
+                  + " transaction: its record counter stays unknown and every count() on it scans the bucket; next"
+                  + " attempt in %dms", null, bucket.getName(), waitMs, bucket.getLastRecountScanMs(), backoffMs);
+        } else if (!contended) {
           bucket.setApplyLockContended(true);
           LogManager.instance().log(this, Level.WARNING,
               "Cannot lock bucket '%s' within %dms while applying a replicated transaction: its record counter is left"
@@ -924,6 +2198,16 @@ public class TransactionManager {
     }
   }
 
+  /** How long the applies stay impatient after a patient wait timed out: {@link #PATIENT_BACKOFF_FACTOR} scans. */
+  static long patientBackoffMs(final LocalBucket bucket, final long timeout) {
+    return Math.max(timeout, PATIENT_BACKOFF_FACTOR * bucket.getLastRecountScanMs());
+  }
+
+  /** How long a patient apply waits for a running recompute: the commit timeout plus twice the last scan. */
+  static long patientWaitMs(final LocalBucket bucket, final long timeout) {
+    return timeout + 2 * bucket.getLastRecountScanMs();
+  }
+
   /**
    * Serializes {@link #applyChanges} against the snapshot t0 barrier. Never taken on the local commit path.
    */
@@ -931,8 +2215,133 @@ public class TransactionManager {
     return applyLock;
   }
 
-  private boolean applyChangesInternal(final WALFile.WALTransaction tx, final Map<Integer, Integer> bucketRecordDelta,
-      final boolean ignoreErrors) {
+  // What applyChangesPages() did with an entry: wrote a page, and wrote one at a version newer than the database held
+  private static final int APPLIED_PAGES       = 1;
+  private static final int APPLIED_NEW_CONTENT = 2;
+
+  private int applyChangesInternal(final WALFile.WALTransaction tx, final Map<Integer, Integer> bucketRecordDelta,
+      final List<FullTextCorpusDeltas.CorpusDelta> corpusDeltas, final boolean ignoreErrors) {
+    // The pages written below become visible before the delta reaches the BM25 counters: a scan overlapping that window must not
+    // call its result exact (see FullTextIndexMetadata#commitApplyStarted)
+    final List<FullTextIndexMetadata> applying = FullTextCorpusDeltas.replicatedApplyStarted(database.getSchema(), corpusDeltas);
+    // The marks taken above and below are ended by the outer finally whatever throws in between (the vector pass, the wait of
+    // beginPublication): one left open would count an apply in flight for the life of the process
+    PageApplyListener[] announced = null;
+    try {
+      // Spec 6.2: the pages the apply reached are marked for the columnar projections once it is done, whether it returns or throws
+      // (a version gap, a failed write): by then they are written, synchronously and outside the flush pipeline, so a pass draining
+      // the marks reads them. One volatile read when the database has no COLUMNAR index and no watched file
+      final ColumnarIndexManager columnar = columnarMarkTarget();
+      final ReachedPages reached = columnar != null ? new ReachedPages(tx.pages.length) : null;
+      // The pages of the entry reach the read cache one by one, outside the page-manager lock: the publication sequence is odd
+      // meanwhile, as for a local commit, so a reader pairing two pages sees the overlap (#10941)
+      final PageManager pageManager = database.getPageManager();
+      // The pages of the entry reach the read cache one by one and a vector index learns of its page as that page is applied, so a
+      // search can find a vector whose record page the entry has not written yet, or whose record page it wrote before the page that
+      // removes the vector: marked from before the first page is written to after the last one is published (issue #13369)
+      announced = announceApply(tx);
+      pageManager.beginPublication();
+      try {
+        // Task 15b of #10662: counted from before the first page is written until the mark landed (the decrement is in the finally
+        // below, after the mark), so an apply pass that read a page by record does not stamp it with a version whose writes no mark
+        // names yet
+        if (columnar != null)
+          columnar.unmarkedApplyStarted();
+        return applyChangesPages(tx, bucketRecordDelta, corpusDeltas, ignoreErrors, reached);
+      } finally {
+        pageManager.endPublication();
+        try {
+          if (reached != null)
+            reached.mark(columnar);
+        } finally {
+          if (columnar != null)
+            columnar.unmarkedApplyEnded();
+        }
+      }
+    } finally {
+      if (announced != null)
+        for (final PageApplyListener listener : announced)
+          listener.replicatedApplyConcluded();
+      FullTextCorpusDeltas.replicatedApplyFinished(applying);
+    }
+  }
+
+  /**
+   * Tells the listeners of the components whose pages {@code tx} carries that an entry is about to be applied
+   * ({@link PageApplyListener#replicatedApplyStarted()}), before the entry writes its first page, for the components that
+   * {@link Component#announcesPageApply() announce} it. A search of a vector index then reads the record of every row it answers, as it
+   * does while a commit replays into the index on the node that originated it, and a vector whose record the entry has not published (or
+   * already removed) is no row of the answer instead of a row without properties (issue #13369). The caller ends the announcement with
+   * {@link PageApplyListener#replicatedApplyConcluded()}, after the last page of the entry is published.
+   *
+   * @return the listeners told, or null when there is none (the steady state of most workloads, which allocates nothing)
+   */
+  private PageApplyListener[] announceApply(final WALFile.WALTransaction tx) {
+    if (Thread.currentThread().equals(ownWALReplayThread))
+      // the replay of this database's own WAL runs inside the open, before any search can
+      return null;
+    PageApplyListener[] announced = null;
+    int count = 0;
+    for (final WALFile.WALPage page : tx.pages) {
+      final Component component = database.getSchema().getFileByIdIfExists(page.fileId);
+      if (component == null || !component.announcesPageApply())
+        continue;
+      final PageApplyListener listener = component.getPageApplyListener();
+      if (listener == null)
+        continue;
+      if (announced == null)
+        announced = new PageApplyListener[tx.pages.length];
+      boolean known = false;
+      for (int i = 0; i < count && !known; i++)
+        known = announced[i] == listener;
+      if (!known)
+        announced[count++] = listener;
+    }
+    if (announced == null)
+      return null;
+    if (count < announced.length)
+      announced = Arrays.copyOf(announced, count);
+    // Told only once every listener is collected: a lookup that throws part-way leaves no start the caller cannot see to end
+    for (final PageApplyListener listener : announced)
+      listener.replicatedApplyStarted();
+    return announced;
+  }
+
+  /** The columnar manager of the database when a mark can reach a projection or a watched file, null otherwise. */
+  private ColumnarIndexManager columnarMarkTarget() {
+    final ColumnarIndexManager columnar = database.getColumnarIndexManager();
+    return columnar != null && columnar.hasMarkTargets() ? columnar : null;
+  }
+
+  /** The pages one {@link #applyChanges} reached, as {@link ColumnarIndexManager#packPage} keys: one array per apply. */
+  private static final class ReachedPages {
+    private final long[] keys;
+    private       int    count;
+
+    private ReachedPages(final int capacity) {
+      keys = new long[capacity];
+    }
+
+    private void add(final int fileId, final int pageNumber) {
+      keys[count++] = ColumnarIndexManager.packPage(fileId, pageNumber);
+    }
+
+    private void mark(final ColumnarIndexManager columnar) {
+      if (count == 0)
+        return;
+      Arrays.sort(keys, 0, count);
+      columnar.markPackedPages(keys, count, new int[count], false);
+    }
+  }
+
+  /**
+   * @param reached receives every page the loop reaches, null when nothing is marked: applied, re-applied at an equal version, and
+   *                skipped as strictly older too (the mark goes before the skip, spec 6.2: a replay of an entry a crash interrupted
+   *                after its pages were written still marks them), as well as a page refused for a version gap
+   */
+  private int applyChangesPages(final WALFile.WALTransaction tx, final Map<Integer, Integer> bucketRecordDelta,
+      final List<FullTextCorpusDeltas.CorpusDelta> corpusDeltas, final boolean ignoreErrors, final ReachedPages reached) {
+    final boolean recovery = Thread.currentThread().equals(ownWALReplayThread);
     boolean changed = false;
     // Whether at least one page was written at a version STRICTLY GREATER than the one on disk, i.e. this
     // transaction carried content the database did not have yet. `changed` cannot answer that question: since
@@ -944,6 +2353,10 @@ public class TransactionManager {
     // fold, every page of the entry would already be at or beyond its target version, so nothing could advance.
     boolean versionAdvanced = false;
     boolean involveDictionary = false;
+    // The listeners of the pages the entry wrote, in the order they are told: once the whole entry is applied, so a commit's postings
+    // reach the memtables together (issue #11257) and a search does not answer a vector before the page of its record is there (issue
+    // #13323)
+    List<AppliedListener> appliedListeners = null;
 
     final int dictionaryId =
         database.getSchema().getDictionary() != null ? database.getSchema().getDictionary().file.getFileId() : -1;
@@ -953,6 +2366,8 @@ public class TransactionManager {
     // One page can carry several segments in the same transaction, one per disjoint modified interval (issue #5470).
     // They are written consecutively, so the run is gathered here and applied to a single page image: the version
     // checks below then run once per page and the page reaches the disk once, exactly as with a single segment.
+    Runnable midway = applyChangesHookForTesting;
+    final Runnable pageApplied = pageAppliedHookForTesting;
     for (int s = 0; s < tx.pages.length; ) {
       final WALFile.WALPage txPage = tx.pages[s];
 
@@ -1002,6 +2417,13 @@ public class TransactionManager {
         database.getPageManager().materializePendingFlushOfPage(database, pageId);
 
         final ImmutablePage page = database.getPageManager().getImmutablePage(pageId, file.getPageSize(), false, true);
+        if (reached != null)
+          reached.add(txPage.fileId, txPage.pageNumber);
+        // #12225: THE REPAIRS OF THE OLDER ENTRIES OF THIS PAGE NOT WRITTEN YET. SAME VERSION AND CONTENT SIZE AS THE PAGE ON DISK
+        // (A REPAIR MOVES NEITHER), SO THE CHECKS BELOW READ THE PAGE, AND THE BYTES ARE TAKEN FROM HERE
+        final MutablePage pendingRepair = recovery && !recoveryPendingRepairs.isEmpty() ?
+            recoveryPendingRepairs.get(pageKey(txPage.fileId, txPage.pageNumber)) :
+            null;
 
         LogManager.instance()
             .log(this, Level.FINE, "-- checking page %s versionInLog=%d versionInDB=%d", null, pageId, txPage.currentPageVersion,
@@ -1023,24 +2445,59 @@ public class TransactionManager {
           // WAL delta carries absolute bytes for exactly this version) and repairs the torn state; skipping
           // a STRICTLY older entry remains required, because its delta would overwrite newer content.
           //
-          // KNOWN LIMITATION (multi-version accumulation): async flush coalesces several committed versions
-          // into a single physical page write, so a page can jump v1(on-disk) -> v2 -> v3 -> v4 with only the
-          // v4 flush hitting the platter. If THAT flush tears, only v4's delta region is repaired here; the
-          // regions changed by v2/v3 (skipped as strictly-older) can stay torn. The version header alone
-          // cannot tell a torn page from an intact one, so detecting which pages need the older deltas
-          // re-applied needs a per-page checksum (the longer-term fix noted in #4926, tracked in #5054); an
-          // unconditional
-          // in-order replay of every entry <= disk version would repair it but changes the recovery
-          // semantics that also govern the version-gap/forceApply paths, out of scope here. This fix still
-          // strictly improves on `<=` (which repaired nothing) and fully covers the single-flush case.
+          // MULTI-VERSION ACCUMULATION (#11151): async flush coalesces several committed versions into a single physical page
+          // write, so a page can jump v1(on-disk) -> v2 -> v3 -> v4 with only the v4 flush hitting the platter. If THAT flush
+          // tears, the regions changed by v2/v3 can stay stale while the header already says v4 (the schema dictionary then
+          // loses names that records already reference). During crash recovery the older entries are therefore re-applied as a
+          // repair below, when the WAL holds every version up to the one on disk (see firstMissingChainVersion). Where it does
+          // not (a gap in the chain, a page the replay already touched, a replicated apply) the entry is still skipped, and
+          // a torn page stays torn: detecting that without a WAL needs a per-page checksum (#11157).
           LogManager.instance().log(this, Level.FINE,
               "Skipping superseded page %s (log v.%d < db v.%d)", null,
               pageId, txPage.currentPageVersion, page.getVersion());
+
+          final long missingVersion = recovery ?
+              firstMissingChainVersion(txPage.fileId, txPage.pageNumber, txPage.currentPageVersion, page.getVersion()) :
+              -1;
+          if (missingVersion == 0) {
+            // #11151: THE PAGE MAY BE TORN, SO RE-APPLY THE BYTES THIS VERSION CHANGED. NEITHER THE VERSION NOR THE CONTENT SIZE
+            // MOVES: THEY BELONG TO THE LAST ENTRY OF THE CHAIN, WHICH THIS REPLAY REACHES RIGHT AFTER AND APPLIES AT EQUAL VERSION
+            if (pendingRepair != null)
+              // THE HELD IMAGE IS WRITTEN EVEN WHEN THE REPLAY STOPS ON THIS ENTRY, SO NO SEGMENT TOUCHES IT UNLESS EVERY ONE FITS THE
+              // PAGE. A FRESH COPY NEEDS NO CHECK: A SEGMENT THAT THROWS DROPS IT, AS BEFORE #12225
+              checkSegmentsFitThePage(tx, firstSegment, lastSegment, pendingRepair.getPhysicalSize());
+            final MutablePage repaired = pendingRepair != null ? pendingRepair : page.modify();
+            for (int k = firstSegment; k < lastSegment; ++k)
+              tx.pages[k].writeTo(repaired);
+            repaired.setContentSize(page.getContentSize());
+            repaired.updateMetadata();
+
+            if (file.getFileId() == dictionaryId)
+              involveDictionary = true;
+
+            if (pendingRepair == null) {
+              // #12225: KEPT FOR THE NEXT ENTRY OF THE PAGE, WHICH WRITES IT. WRITING IT HERE TOO COST ONE PHYSICAL PAGE WRITE PER
+              // OLDER ENTRY: 160,000 FOR A TIMESERIES SHARD PAGE AFTER AS MANY ONE-ROW COMMITS
+              if (recoveryPendingRepairBytes + repaired.getPhysicalSize() > recoveryPendingRepairsMaxBytes)
+                writePendingRecoveryRepairs();
+              recoveryPendingRepairs.put(pageKey(txPage.fileId, txPage.pageNumber), repaired);
+              recoveryPendingRepairBytes += repaired.getPhysicalSize();
+            }
+            changed = true;
+          } else if (missingVersion > 0)
+            warnOlderEntryWithGap(pageId, txPage.currentPageVersion, page.getVersion(), missingVersion);
           continue;
         }
 
         if (txPage.currentPageVersion > page.getVersion() + 1) {
-          if (!tx.forceApply) {
+          // A single segment covering the WHOLE content region is a full image of the page: what the page held before it,
+          // the versions the gap stands for included, is overwritten byte for byte, so it bridges the gap safely (the
+          // #4510 reasoning below). It is how a writer that committed a page WITHOUT the WAL, and could not wait for that
+          // page to reach the disk, makes it durable: LSMVectorIndex.build() writes such pages again through the WAL as
+          // full images (issue #11238). Any other entry over a gap still stops the replay.
+          final boolean fullPageImage = lastSegment - firstSegment == 1 && txPage.changesFrom == BasePage.PAGE_HEADER_SIZE
+              && txPage.changesTo - txPage.changesFrom + 1 == file.getPageSize() - BasePage.PAGE_HEADER_SIZE;
+          if (!tx.forceApply && !fullPageImage) {
             LogManager.instance().log(this, Level.WARNING,
                 "Cannot apply changes to the database because modified page %s version in WAL (%d) does not match with existent version (%d) fileId=%d",
                 null, pageId, txPage.currentPageVersion, page.getVersion(), txPage.fileId);
@@ -1060,13 +2517,10 @@ public class TransactionManager {
           // cluster (issue #4510). A full-page payload (what serializeFilePagesAsWal ships) covers the
           // entire content region, so it is safe regardless of the gap; a partial one is rejected here
           // so the follower recovers via a full snapshot instead.
-          final int deltaSize = txPage.changesTo - txPage.changesFrom + 1;
           // A multi-segment page is by definition a partial delta (the gaps between its intervals were not shipped),
           // so it never qualifies: forceApply entries are built page-at-a-time by the compaction serializer and
           // always carry exactly one full-page segment.
-          final boolean fullPage = lastSegment - firstSegment == 1
-              && txPage.changesFrom == BasePage.PAGE_HEADER_SIZE && deltaSize == file.getPageSize() - BasePage.PAGE_HEADER_SIZE;
-          if (!fullPage) {
+          if (!fullPageImage) {
             LogManager.instance().log(this, Level.SEVERE,
                 "Refusing forceApply of partial delta for page %s over a stale baseline (WAL v.%d, db v.%d) fileId=%d: bytes outside the delta range would stay stale while the version is forced forward. A full-page snapshot is required.",
                 null, pageId, txPage.currentPageVersion, page.getVersion(), txPage.fileId);
@@ -1077,62 +2531,84 @@ public class TransactionManager {
                     + txPage.currentPageVersion + ", db v." + page.getVersion()
                     + "): a full page is required to safely bypass the version gap, fileId=" + txPage.fileId);
           }
+          if (!tx.forceApply)
+            // EXPECTED AFTER A WAL-LESS WRITER SEALED ITS PAGES (#11238), BUT LOGGED: A WRITER SHIPPING A FULL IMAGE WITH A WRONG
+            // VERSION WOULD OTHERWISE BE ACCEPTED WITHOUT A TRACE
+            LogManager.instance().log(this, Level.INFO,
+                "Bridging the version gap of page %s with a full page image (WAL v.%d, db v.%d) fileId=%d txId=%d", null,
+                pageId, txPage.currentPageVersion, page.getVersion(), txPage.fileId, tx.txId);
         }
 
         LogManager.instance().log(this, Level.FINE, "Updating page %s versionInLog=%d versionInDB=%d (txId=%d)", null, pageId,
             txPage.currentPageVersion, page.getVersion(), tx.txId);
 
-        // IF VERSION IS THE SAME OR MAJOR, OVERWRITE THE PAGE
-        final MutablePage modifiedPage = page.modify();
-        for (int k = firstSegment; k < lastSegment; ++k) {
-          final WALFile.WALPage segment = tx.pages[k];
-          segment.currentContent.rewind();
-          modifiedPage.writeByteArray(segment.changesFrom - BasePage.PAGE_HEADER_SIZE, segment.currentContent.getContent());
-        }
+        // IF VERSION IS THE SAME OR MAJOR, OVERWRITE THE PAGE: THE IMAGE THE REPAIRS OF ITS OLDER ENTRIES BUILT, IF ANY (#12225)
+        final MutablePage modifiedPage;
+        if (pendingRepair != null) {
+          // A COPY, ONE PER PAGE AND REPLAY: AN ENTRY THAT FAILS PART-WAY (A SEGMENT OUTSIDE THE PAGE ABORTS THE REPLAY) LEAVES THE
+          // REPAIRS TO BE WRITTEN AS THEY WERE, NOT WITH SOME OF ITS SEGMENTS IN THEM
+          modifiedPage = pendingRepair.copy();
+        } else
+          modifiedPage = page.modify();
+        for (int k = firstSegment; k < lastSegment; ++k)
+          tx.pages[k].writeTo(modifiedPage);
         modifiedPage.version = txPage.currentPageVersion;
         modifiedPage.setContentSize(txPage.currentPageSize);
         modifiedPage.updateMetadata();
 
         // Write under the per-page I/O lock so concurrent readers never observe partially-written bytes during
-        // replicated/recovery replay (forceApply). Evict from the read cache AFTER the write so subsequent reads
-        // reload the new content from disk (see PageManager.writePageWithLock).
-        database.getPageManager().writePageWithLock(file, modifiedPage);
+        // replicated/recovery replay (forceApply).
+        final PageManager applyPageManager = database.getPageManager();
+        final int applyStripe = applyPageManager.beginVersionPublication(modifiedPage.getPageId());
+        try {
+          applyPageManager.writePageWithLock(file, modifiedPage);
+          if (recovery) {
+            ++recoveryPageWrites;
+            if (pendingRepair != null) {
+              // THE REPAIRS REACHED THE FILE WITH THIS ENTRY
+              recoveryPendingRepairs.remove(pageKey(txPage.fileId, txPage.pageNumber));
+              recoveryPendingRepairBytes -= pendingRepair.getPhysicalSize();
+            }
+          }
 
-        database.getPageManager().removePageFromCache(modifiedPage.pageId);
+          // Then publish the applied image to the read cache rather than evicting the page. A reader that loaded the
+          // page from disk just before the write caches its image only after releasing the I/O lock: with the page
+          // evicted, the version-monotonic put (#4925) had nothing newer to keep and that older image won, so the next
+          // entry on the page failed with a false WAL version gap. The image is final from here on (the listeners below only read
+          // it, and the next entry on the page starts from a copy), so the cache shares its array, as a commit does (#8492).
+          modifiedPage.markPublished();
+          applyPageManager.putPageInReadCache(new CachedPage(modifiedPage, true));
+        } finally {
+          applyPageManager.endVersionPublication(applyStripe);
+        }
 
         final PaginatedComponent component = (PaginatedComponent) database.getSchema().getFileByIdIfExists(txPage.fileId);
         if (component != null) {
           component.updatePageCount(modifiedPage.pageId.getPageNumber() + 1);
 
-          // For LSMVectorIndex, incrementally update VectorLocationIndex during replication
-          // to keep in-memory metadata synchronized with replicated pages.
-          if (component instanceof TimeSeriesBucket timeSeriesBucket) {
-            // A replay can rewrite a page at its SAME version (the torn-write repair above), so a tag summary cached
-            // for that version may describe bytes the page no longer holds (issue #8574). A strictly newer version
-            // needs nothing: the summary is keyed on the version it was built from.
-            if (txPage.currentPageVersion == page.getVersion())
-              timeSeriesBucket.invalidatePageTagSummary(modifiedPage.pageId.getPageNumber());
-          } else if (component instanceof LSMVectorIndexMutable) {
-            final LSMVectorIndexMutable vectorMutable =
-                (LSMVectorIndexMutable) component;
-            final LSMVectorIndex mainIndex = vectorMutable.getMainIndex();
-            if (mainIndex != null) {
-              mainIndex.applyReplicatedPageUpdate(modifiedPage);
-            } else {
-              LogManager.instance().log(this, Level.WARNING,
-                  "LSMVectorIndexMutable has null mainIndex for fileId=%d", null, txPage.fileId);
-            }
-          } else if (component instanceof LSMVectorIndexCompacted) {
-            final LSMVectorIndex mainIndex =
-                (LSMVectorIndex) ((LSMVectorIndexCompacted) component).getMainComponent();
-            if (mainIndex != null) {
-              mainIndex.applyReplicatedPageUpdate(modifiedPage);
-            }
+          final PageApplyListener listener = component.getPageApplyListener();
+          if (listener != null) {
+            listener.pageApplied(modifiedPage, txPage.currentPageVersion == page.getVersion());
+            if (appliedListeners == null)
+              appliedListeners = new ArrayList<>(2);
+            addAppliedPage(appliedListeners, listener, modifiedPage);
           }
         }
 
+        if (midway != null) {
+          // the first page of the entry is visible, with what the index it belongs to makes of it: the others are not yet
+          midway.run();
+          midway = null;
+        }
+
+        if (pageApplied != null)
+          pageApplied.run();
+
         if (file.getFileId() == dictionaryId)
           involveDictionary = true;
+
+        if (recovery)
+          recoveryAppliedPages.add(pageKey(txPage.fileId, txPage.pageNumber));
 
         changed = true;
         if (txPage.currentPageVersion > page.getVersion())
@@ -1166,20 +2642,52 @@ public class TransactionManager {
           // UPDATE THE CACHE COUNTER ONLY IF ALREADY COMPUTED
           bucket.setCachedRecordCount(bucket.getCachedRecordCount() + entry.getValue());
       }
+      // The same idempotency signal guards the BM25 corpus counters: they are relative increments too (issue #10018)
+      if (corpusDeltas != null && !corpusDeltas.isEmpty())
+        FullTextCorpusDeltas.applyReplicated(database.getSchema(), corpusDeltas);
     }
 
+    if (appliedListeners != null)
+      for (final AppliedListener applied : appliedListeners)
+        applied.listener.entryApplied(applied.pages, recovery);
+
     if (involveDictionary) {
-      try {
-        database.getSchema().getDictionary().reload();
-      } catch (final IOException e) {
-        throw new SchemaException("Unable to update dictionary after transaction commit", e);
-      }
+      if (recovery)
+        // ONCE, WHEN THE REPLAY IS OVER: see reloadRecoveredDictionary()
+        recoveryDictionaryChanged = true;
+      else
+        reloadDictionary();
     }
 
     // A REPLICATED OR RECOVERED TRANSACTION CHANGES THE FILES WITHOUT GOING THROUGH ANY RECORD PATH (#8400)
     if (changed && database instanceof LocalDatabase localDatabase)
       localDatabase.markModified();
-    return changed;
+    return (changed ? APPLIED_PAGES : 0) | (versionAdvanced ? APPLIED_NEW_CONTENT : 0);
+  }
+
+  /** A listener of the pages one entry wrote, with those pages when it needs them. */
+  private record AppliedListener(PageApplyListener listener, List<MutablePage> pages) {
+  }
+
+  /** Records a page an entry applied under its listener, adding the listener at its {@link PageApplyListener#applyOrder() rank}. */
+  private static void addAppliedPage(final List<AppliedListener> appliedListeners, final PageApplyListener listener,
+      final MutablePage page) {
+    AppliedListener applied = null;
+    // From the last one: the pages of a file mostly follow each other
+    for (int i = appliedListeners.size() - 1; i >= 0 && applied == null; i--)
+      if (appliedListeners.get(i).listener == listener)
+        applied = appliedListeners.get(i);
+
+    if (applied == null) {
+      applied = new AppliedListener(listener, listener.needsAppliedPages() ? new ArrayList<>(2) : List.of());
+      int position = appliedListeners.size();
+      while (position > 0 && appliedListeners.get(position - 1).listener.applyOrder() > listener.applyOrder())
+        --position;
+      appliedListeners.add(position, applied);
+    }
+
+    if (listener.needsAppliedPages())
+      applied.pages.add(page);
   }
 
   public void kill() {
@@ -1187,16 +2695,7 @@ public class TransactionManager {
 
     fileIdsLockManager.close();
 
-    if (activeWALFilePool != null) {
-      for (int i = 0; i < activeWALFilePool.length; ++i) {
-        final WALFile file = activeWALFilePool[i];
-        if (file != null) {
-          activeWALFilePool[i] = null;
-          inactiveWALFilePool.add(file);
-          file.setActive(false);
-        }
-      }
-    }
+    retireWALFilePool();
 
     // WAIT FOR ALL THE PAGE TO BE FLUSHED
     for (int retry = 0; retry < 20 && !cleanWALFiles(false, true); ++retry) {
@@ -1213,12 +2712,40 @@ public class TransactionManager {
           .log(this, Level.WARNING, "Error on removing all transaction files during kill. Remained: %s", null, inactiveWALFilePool);
   }
 
+  /**
+   * How many commits have made their pages visible, moved once a commit has published its pages or a replicated or recovered
+   * transaction has been applied (issue #11713). Together with {@link #getPublishingCommits()}, moved before the first of those
+   * pages becomes visible, it tells a reader whether any commit became visible since it took this count: if as many commits have
+   * started publishing now as had finished then, none was in flight then and none has started since. The transaction id cannot
+   * tell that: a commit takes it in its first phase, long before its pages are visible.
+   */
+  public long getPublishedCommits() {
+    return publishedCommits.get();
+  }
+
+  /** How many commits have started to make their pages visible, see {@link #getPublishedCommits()}. */
+  public long getPublishingCommits() {
+    return publishingCommits.get();
+  }
+
+  /** Called before the first page of a commit becomes visible, see {@link #getPublishedCommits()}. */
+  public void commitPublishing() {
+    publishingCommits.incrementAndGet();
+  }
+
+  /** Called once every page of a commit is visible, or its publication failed, see {@link #getPublishedCommits()}. */
+  public void commitPublished() {
+    publishedCommits.incrementAndGet();
+  }
+
   public long getNextTransactionId() {
     return transactionIds.getAndIncrement();
   }
 
   /**
-   * Returns the highest transaction id that has been assigned (and therefore persisted to the WAL when committed).
+   * Returns the highest transaction id that has been assigned. A logged commit writes its id to the WAL; a commit made with
+   * the WAL off takes an id too (issue #14341) but writes it nowhere, so the counter moves across every commit that changed
+   * pages and a file kept beside the database with this value as its freshness certificate cannot outlive such a commit.
    * After WAL recovery on database open this reflects the last persisted transaction; while the database is
    * actively writing it tracks the next-to-assign counter minus one. Used by the HA bootstrap path
    * (see {@code arcadedb.ha.bootstrapFromLocalDatabase}, issue #4147) as the recency / freshness signal
@@ -1362,7 +2889,7 @@ public class TransactionManager {
     }
 
     // OK: ALL LOCKED
-    if (LogManager.instance().isDebugEnabled())
+    if (LogManager.instance().isLoggable(this, Level.FINE))
       LogManager.instance().log(this, Level.FINE, "Locked files %s (threadId=%d)", null, Arrays.toString(fileIds),
           Thread.currentThread().threadId());
     return lockedFiles;
@@ -1413,11 +2940,12 @@ public class TransactionManager {
    * {@link #writeTransactionToWAL}, on the first write, for the life of the database (issue #7121). Translating at
    * the read site is the idiom the other "0 = auto" settings already use (see {@code QueryEngineManager}'s
    * {@code autoSizeThreads} for {@code QUERY_PARALLELISM_POOL_THREADS}). A negative value resolves the same way
-   * rather than throwing {@code NegativeArraySizeException} deeper in.
+   * rather than throwing {@code NegativeArraySizeException} deeper in. A value past {@link #MAX_WAL_FILES} is capped there
+   * rather than allocated (issue #15054).
    */
   static int walFilePoolSize(final ContextConfiguration configuration) {
     final int configured = configuration.getValueAsInteger(GlobalConfiguration.TX_WAL_FILES);
-    return configured > 0 ? configured : Math.max(Runtime.getRuntime().availableProcessors(), 1);
+    return Math.min(configured > 0 ? configured : Math.max(Runtime.getRuntime().availableProcessors(), 1), MAX_WAL_FILES);
   }
 
   private void createWALFilePool() {
@@ -1439,45 +2967,146 @@ public class TransactionManager {
           }
       }
 
+    // #10234: THE SLOTS START EMPTY. Each WAL file is opened by the first commit that writes to its slot
+    // (openWALFileForSlot), so a database that is only read - most of them, on a server holding thousands - keeps no WAL
+    // file open, where it used to keep one per core from the moment it opened.
     activeWALFilePool = new WALFile[walFilePoolSize(database.getConfiguration())];
-    for (int i = 0; i < activeWALFilePool.length; ++i) {
-      final long counter = logFileCounter.getAndIncrement();
-      final String walFilePath = database.getDatabasePath() + File.separator + "txlog_" + counter + ".wal";
+  }
+
+  /**
+   * Opens the WAL file of an empty pool slot, for the commit about to write to it (issue #10234), and returns the file the
+   * slot holds afterwards: the one this call opened, or the one a concurrent commit opened first. Returns null once a
+   * close or a kill retired the pool: the caller then tries the other slots, as it does for any slot that refuses a write.
+   *
+   * @throws TransactionException when the file cannot be created (disk full, permissions), which fails the commit before
+   *                              any of its pages is written; or when the new file is held by another process or database
+   *                              instance (#7479), in which case the database is fenced, as the rotation in
+   *                              {@link #checkWALFiles} does in the same case
+   */
+  private WALFile openWALFileForSlot(final WALFile[] pool, final int slot) {
+    synchronized (walSlotLock) {
+      if (walPoolRetired || pool != activeWALFilePool)
+        return null;
+      if (pool[slot] != null)
+        return pool[slot];
+
+      final String walFilePath = database.getDatabasePath() + File.separator + "txlog_" + logFileCounter.getAndIncrement() + ".wal";
+      final WALFile file;
       try {
-        activeWALFilePool[i] = database.getWALFileFactory().newInstance(walFilePath);
+        file = database.getWALFileFactory().newInstance(walFilePath);
       } catch (final FileNotFoundException e) {
+        // THE COMMIT FAILS NOW, BEFORE ANY OF ITS PAGES IS WRITTEN OR PUBLISHED: A WAL FILE THAT CANNOT BE CREATED (DISK FULL,
+        // PERMISSIONS) IS NOT A SLOT TO TRY AGAIN FOR THE 30 SECONDS OF WRITE_WAL_TIMEOUT, AS A SLOT THAT REFUSES A WRITE IS
         LogManager.instance().log(this, Level.SEVERE, "Error on WAL file management for file '%s'", e, walFilePath);
-        continue;
+        throw new TransactionException("Cannot create the WAL file '" + walFilePath + "': " + e.getMessage(), e);
       }
 
-      // #7479: the counter above is seeded past every WAL file this scan could see, so a brand-new name
-      // colliding with one that already exists - and is still locked - means another process/instance
-      // raced this same open and got there first. Refuse the open outright rather than silently sharing
-      // that file with whoever holds it, the same way lockDatabase() already refuses on the whole-database
-      // lock file. Every slot already opened before this one is closed first (review on #7502): the throw
-      // otherwise left them as leaked handles and self-locks for the life of the JVM, since neither this
-      // constructor nor its caller retains a reference to a TransactionManager whose constructor never
-      // finished.
-      if (!activeWALFilePool[i].acquiredLock()) {
-        for (int alreadyOpened = 0; alreadyOpened < i; ++alreadyOpened) {
-          // A slot that hit FileNotFoundException above and `continue`d never got a WALFile at all.
-          if (activeWALFilePool[alreadyOpened] == null)
-            continue;
-          try {
-            activeWALFilePool[alreadyOpened].close();
-          } catch (final IOException e) {
-            LogManager.instance().log(this, Level.WARNING, "Error on closing WAL file '%s'", e, activeWALFilePool[alreadyOpened]);
-          }
-        }
+      // #7479: the counter is seeded past every WAL file the open could see, so a brand-new name colliding with one that
+      // already exists - and is still locked - means another process/instance is writing to this database's files. Never
+      // share the file with whoever holds it: fence the database, the same way the rotation does.
+      if (!file.acquiredLock()) {
         try {
-          activeWALFilePool[i].close();
-        } catch (final IOException e) {
-          LogManager.instance().log(this, Level.WARNING, "Error on closing WAL file '%s'", e, activeWALFilePool[i]);
+          file.close();
+        } catch (final IOException ignored) {
+          // IGNORE IT: the database is being fenced regardless
         }
-        throw new LockException(
-            "WAL file '" + walFilePath + "' is already open by another process or database instance");
+        final String reason = "WAL file '" + walFilePath + "' is already open by another process or database instance";
+        if (database.getEmbedded() instanceof LocalDatabase localDatabase)
+          localDatabase.fenceForRecovery(reason);
+        throw new TransactionException(reason);
+      }
+
+      pool[slot] = file;
+      return file;
+    }
+  }
+
+  /**
+   * Moves every WAL file of the pool to the inactive list and stops commits from opening new ones: what {@link #close}
+   * and {@link #kill} start with.
+   */
+  private void retireWALFilePool() {
+    synchronized (walSlotLock) {
+      walPoolRetired = true;
+      if (activeWALFilePool == null)
+        return;
+
+      for (int i = 0; i < activeWALFilePool.length; ++i) {
+        final WALFile file = activeWALFilePool[i];
+        if (file != null) {
+          activeWALFilePool[i] = null;
+          addToInactivePool(file);
+          file.setActive(false);
+        }
       }
     }
+  }
+
+  /**
+   * Releases the WAL files nobody wrote for {@link GlobalConfiguration#TX_WAL_IDLE_TIMEOUT} and whose pages all reached
+   * the data files (issue #10234): the slot is emptied, so the next commit on it opens a fresh file, and the file is
+   * retired exactly as a rotated one is - {@link #cleanWALFiles} drops it after an fsync of the data files. A database
+   * nobody writes to stops holding WAL files open a minute after its last commit.
+   * <p>
+   * A commit racing the release either wrote before the file was set inactive - its pages are then pending and the file
+   * is dropped only once they are flushed, as for a rotation - or is refused by the inactive file and goes to another
+   * slot, or opens a new file for this one.
+   */
+  private void releaseIdleWALFiles() {
+    final WALFile[] pool = activeWALFilePool;
+    if (pool == null)
+      return;
+
+    // A DATABASE THAT HOLDS NO WAL FILE - MOST OF THEM, ON A SERVER WITH THOUSANDS - COSTS THIS SHARED SCHEDULER NO CONFIGURATION
+    // LOOKUP: ITS TICK IS A SCAN OF A FEW NULL SLOTS
+    boolean holdsAFile = false;
+    for (final WALFile file : pool)
+      if (file != null) {
+        holdsAFile = true;
+        break;
+      }
+    if (!holdsAFile)
+      return;
+
+    final long idleTimeout = database.getConfiguration().getValueAsLong(GlobalConfiguration.TX_WAL_IDLE_TIMEOUT);
+    if (idleTimeout <= 0)
+      return;
+
+    final long now = System.currentTimeMillis();
+    for (int i = 0; i < pool.length; ++i) {
+      final WALFile file = pool[i];
+      if (file == null || file.getPendingPagesToFlush() > 0 || now - file.getLastWriteTime() < idleTimeout)
+        continue;
+
+      synchronized (walSlotLock) {
+        if (walPoolRetired || pool[i] != file)
+          continue;
+        pool[i] = null;
+        file.setActive(false);
+        addToInactivePool(file);
+      }
+    }
+  }
+
+  /**
+   * Test-support hook (issue #10234): the WAL file of pool slot {@code slot}, opened now when the slot holds none, as the
+   * first commit writing to it would. For tests that work on the file of a slot before anything was committed.
+   */
+  WALFile openWALFileForTesting(final int slot) {
+    final WALFile[] pool = activeWALFilePool;
+    final WALFile file = pool[slot];
+    return file != null ? file : openWALFileForSlot(pool, slot);
+  }
+
+  /** Test-support hook (issue #10234): the WAL files the pool slots hold right now. */
+  int getOpenWALFileCountForTesting() {
+    final WALFile[] pool = activeWALFilePool;
+    int count = 0;
+    if (pool != null)
+      for (final WALFile file : pool)
+        if (file != null)
+          ++count;
+    return count;
   }
 
   private void checkWALFiles() {
@@ -1498,7 +3127,7 @@ public class TransactionManager {
             // database that gets fenced right below (issue #7479 review - this used to only happen on the
             // success path, leaking the old file's handle and self-lock whenever the check below failed).
             file.setActive(false);
-            inactiveWALFilePool.add(file);
+            addToInactivePool(file);
 
             // #7479: same reasoning as createWALFilePool() - a freshly counted name that turns out to
             // already be locked means another process/instance raced this rotation and got there first.
@@ -1586,7 +3215,7 @@ public class TransactionManager {
    * without waiting for a real file to cross {@link #MAX_LOG_FILE_SIZE}.
    */
   void addInactiveWALFileForTesting(final WALFile file) {
-    inactiveWALFilePool.add(file);
+    addToInactivePool(file);
   }
 
   /**
@@ -1625,7 +3254,6 @@ public class TransactionManager {
    *                        before it gets here.
    */
   private boolean cleanWALFiles(final boolean dropFiles, final boolean force, final boolean syncDataOnDrop) {
-    boolean dataSynced = false;
     boolean droppedAny = false;
     // #8356: inactiveWALFilePool is a Collections.synchronizedList, which only makes each INDIVIDUAL call
     // (add/remove/size) atomic - its own Javadoc requires the caller to synchronize on the list for manual
@@ -1633,37 +3261,59 @@ public class TransactionManager {
     // (checkWALFiles, run every second on its own Timer thread) or from a second, racing close() could land
     // between this iterator's hasNext()/next() and throw ConcurrentModificationException out of it.remove().
     synchronized (inactiveWALFilePool) {
-      for (final Iterator<WALFile> it = inactiveWALFilePool.iterator(); it.hasNext(); ) {
-        final WALFile file = it.next();
+      if (inactiveWALFilePool.isEmpty())
+        return true;
 
-        if (force || !dropFiles || file.getPendingPagesToFlush() == 0) {
-          // ALL PAGES FLUSHED, REMOVE THE FILE
-          try {
-            final Map<String, Object> fileStats = file.getStats();
-            statsPagesWritten.addAndGet((Long) fileStats.get("pagesWritten"));
-            statsBytesWritten.addAndGet((Long) fileStats.get("bytesWritten"));
+      // #8923: decide EVERY removable file before the fsync below, never after it. The flush thread decrements a
+      // file's pending counter (WALFile.notifyPageFlushed) right after a write() that only reaches the OS page
+      // cache and without taking any lock this pass holds, so a counter read AFTER the fsync can be zero because
+      // of a page the fsync did not cover. A file selected here had zero pending pages before the fsync, so every
+      // one of its pages is covered by it; a file that reaches zero later waits for the next pass and its fsync.
+      // A commit between its two columnar marks keeps its file too (spec 6.2): its first mark may have been applied from the
+      // previous page images, so the file stays its only record until the second one ran. Read AFTER the pending pages: the
+      // commit raises its marks counter before publishing the pages that counter covers, which only then can reach the disk
+      final List<WALFile> removable = new ArrayList<>(inactiveWALFilePool.size());
+      for (final WALFile file : inactiveWALFilePool)
+        if (force || !dropFiles || file.getPendingPagesToFlush() == 0 && file.getPendingColumnarMarks() == 0 && !heldByQueuedColumnarMarks(file))
+          removable.add(file);
 
-            if (dropFiles) {
-              // Make the data pages durable before the WAL that protects them is deleted. fsync once, lazily,
-              // right before the first WAL file is actually dropped in this pass (issue #4509).
-              if (syncDataOnDrop && !dataSynced) {
-                if (!database.getFileManager().syncFiles()) {
-                  // #4934: the fsync failed - the data this WAL protects may never reach the disk. Dropping
-                  // the WAL now would make it unrecoverable; abort this pass, the rotation retries later.
-                  return false;
-                }
-                dataSynced = true;
-              }
-              file.drop();
-              droppedAny = true;
-            } else
-              file.close();
+      pruneQueuedColumnarMarks();
 
-          } catch (final IOException e) {
-            LogManager.instance().log(this, Level.SEVERE, "Error on %s WAL file '%s'", e, dropFiles ? "dropping" : "closing", file);
-          }
-          it.remove();
+      if (removable.isEmpty())
+        return false;
+
+      // Make the data pages durable before the WALs that protect them are deleted: one fsync per pass, not per file
+      // (issues #4509, #8626).
+      if (dropFiles && syncDataOnDrop && !database.getFileManager().syncFiles())
+        // #4934: the fsync failed - the data these WALs protect may never reach the disk. Dropping them now would
+        // make it unrecoverable; abort this pass, the rotation retries later.
+        return false;
+
+      // Spec 6.5 (R27): the columnar recovery set is persisted before ANY drop, whatever the caller (the housekeeping and the
+      // close pass no fsync): the pages it names are the dirty and unflushed pages of the projections, which a crash after the
+      // drop could otherwise only learn from the WAL being deleted here. A failure aborts the pass as a failed fsync does
+      if (dropFiles && !persistColumnarRecoverySet())
+        return false;
+
+      for (final WALFile file : removable) {
+        try {
+          final Map<String, Object> fileStats = file.getStats();
+          statsPagesWritten.addAndGet((Long) fileStats.get("pagesWritten"));
+          statsBytesWritten.addAndGet((Long) fileStats.get("bytesWritten"));
+          statsForcedWrites.addAndGet((Long) fileStats.get("forcedWrites"));
+
+          if (dropFiles) {
+            file.drop();
+            droppedAny = true;
+          } else
+            file.close();
+
+        } catch (final IOException e) {
+          LogManager.instance().log(this, Level.SEVERE, "Error on %s WAL file '%s'", e, dropFiles ? "dropping" : "closing", file);
         }
+        // Out of the pool as soon as it is handled, so an unchecked exception from a later file cannot leave an
+        // already-dropped file behind for the next pass to drop again.
+        inactiveWALFilePool.remove(file);
       }
     }
 
@@ -1678,13 +3328,38 @@ public class TransactionManager {
     return inactiveWALFilePool.isEmpty();
   }
 
+  /** The columnar recovery set of the database persisted (or nothing to persist): false when it could not be written. */
+  private boolean persistColumnarRecoverySet() {
+    final ColumnarIndexManager columnar = database.getColumnarIndexManager();
+    return columnar == null || columnar.persistRecoverySet();
+  }
+
   /**
    * Package-private test hook: runs one runtime WAL-rotation pass exactly as the background timer
-   * does - retires every active WAL file (ignoring the size threshold) and drops the inactive ones,
-   * fsyncing data first. Lets tests exercise the rotation persistence (issue #5277) without writing
-   * 64MB of log to cross {@link #MAX_LOG_FILE_SIZE}.
+   * does - retires every active WAL file (ignoring the size threshold) and drops the inactive ones
+   * whose pages all reached the disk, fsyncing data first. Lets tests exercise the rotation persistence
+   * (issue #5277) without writing 64MB of log to cross {@link #MAX_LOG_FILE_SIZE}.
+   * <p>
+   * Like the timer it never forces the drop: a retired file still protecting a page the flush thread has
+   * not written yet stays in the inactive pool for a later pass. This hook used to force it, which deleted
+   * the only durable copy of a committed transaction whenever the asynchronous page flush lagged behind the
+   * commit, so a crash right after lost it. A caller that needs the drop to happen waits for the pages
+   * first ({@link PageManager#waitAllPagesOfDatabaseAreFlushed}).
+   *
+   * @return true when every inactive WAL file was dropped
    */
-  void rotateAndDropWALForTesting() throws IOException {
+  boolean rotateAndDropWALForTesting() throws IOException {
+    return rotateAndDropWALForTesting(false);
+  }
+
+  /**
+   * {@link #rotateAndDropWALForTesting()}, with {@code force} true dropping every inactive WAL file whatever it still protects: a file
+   * with pages not yet flushed, or with a commit between its two columnar marks, included. Only for a test that makes those pages
+   * durable another way, or that wants exactly that loss.
+   *
+   * @return true when every inactive WAL file was dropped
+   */
+  boolean rotateAndDropWALForTesting(final boolean force) throws IOException {
     if (activeWALFilePool != null)
       for (int i = 0; i < activeWALFilePool.length; ++i) {
         final WALFile file = activeWALFilePool[i];
@@ -1692,14 +3367,32 @@ public class TransactionManager {
           activeWALFilePool[i] = database.getWALFileFactory()
               .newInstance(database.getDatabasePath() + File.separator + "txlog_" + logFileCounter.getAndIncrement() + ".wal");
           file.setActive(false);
-          inactiveWALFilePool.add(file);
+          addToInactivePool(file);
         }
       }
-    cleanWALFiles(true, true, true);
+    return cleanWALFiles(true, force, true);
   }
 
   @Override
   public String toString() {
     return "TransactionManager for database '" + database.getName() + "':" + fileIdsLockManager;
+  }
+
+  /**
+   * A group commit's WAL record, queued until a flush pass writes it (see {@link #queueTransactionToWAL}). The bytes written
+   * are {@code buffer}, serialized under the commit's file locks, so a later change to the pages cannot alter the record:
+   * {@code pages} is only used to attach each page to the WAL file the record lands in, for the ack of its flush.
+   */
+  private record DeferredWALWrite(List<MutablePage> pages, WALFile.FlushType sync, long txId, Binary buffer) {
+  }
+
+  /** See {@link #walSyncFaultInjector}. */
+  interface WALSyncFaultInjector {
+    void beforeSync(WALFile file) throws IOException;
+
+    /** Runs before each queued WAL record a group-commit pass writes. */
+    default void beforeWrite(final long txId) throws IOException {
+      // no fault by default: a test overrides it to fail the write of a given transaction
+    }
   }
 }

@@ -19,7 +19,6 @@
 package com.arcadedb.function.sql.vector;
 
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.query.sql.executor.CommandContext;
 
@@ -38,22 +37,27 @@ public class SQLFunctionVectorNormalize extends SQLFunctionVectorAbstract {
     super(NAME);
   }
 
+  @Override
+  public int getMinArgs() {
+    return 1;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 1;
+  }
+
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
       final CommandContext context) {
-    if (params == null || params.length != 1)
-      throw new CommandSQLParsingException(getSyntax());
+    checkArity(params);
 
     final Object vector = params[0];
 
     if (vector == null)
-      throw new CommandSQLParsingException("Vector cannot be null");
+      return null;
 
-    final float[] v = toFloatArray(vector);
-
-    if (v.length == 0)
-      throw new CommandSQLParsingException("Vector cannot be empty");
-
-    return VectorUtils.normalize(v);
+    // An empty vector has magnitude 0 and comes back as it is, like any other zero vector (issue #11052)
+    return VectorUtils.normalize(toFloatArray(vector));
   }
 
   public String getSyntax() {

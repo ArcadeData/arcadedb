@@ -31,8 +31,10 @@ import com.arcadedb.integration.importer.format.RDFImporterFormat;
 import com.arcadedb.integration.importer.format.Word2VecImporterFormat;
 import com.arcadedb.integration.importer.format.XMLImporterFormat;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.SafeHttpFetcher;
+import com.arcadedb.utility.UrlRedaction;
 
 import java.io.BufferedInputStream;
 import java.io.File;
@@ -46,6 +48,7 @@ import java.net.URL;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -60,6 +63,8 @@ public class SourceDiscovery {
   private static final String IMPORT_CONTEXT      = "IMPORT DATABASE";
   private static final String FILE_PREFIX        = "file://";
   private static final String CLASSPATH_PREFIX   = "classpath://";
+  /** What {@link #isHtmlPage} needs to read: {@code <!doctype html} and one more character. */
+  private static final int    HTML_PAGE_HEAD_LENGTH = 15;
   private              String  url;
   private final        Boolean allowLocalUrls;
   /**
@@ -68,6 +73,10 @@ public class SourceDiscovery {
    * the enum for (PR #7755 review).
    */
   private              ContextConfiguration configuration;
+  /** The directories local sources may be read from, as the caller resolved them, or null to read the process-wide setting. */
+  private              String  allowedLocalPaths;
+  /** The user the import runs as, or null when none is bound (a CLI or embedded caller). */
+  private              SecurityDatabaseUser user;
   private              long    limitBytes         = 10000000;
   private              long    limitEntries       = 0;
 
@@ -90,34 +99,32 @@ public class SourceDiscovery {
       final AnalyzedEntity.EntityType entityType,
       final AnalyzedSchema analyzedSchema,
       final ConsoleLogger logger) throws IOException {
-    LogManager.instance().log(this, Level.INFO, "Analyzing url: %s...", url);
+    LogManager.instance().log(this, Level.INFO, "Analyzing url: %s...", UrlRedaction.redact(url));
 
-    final Source source = getSource();
+    // THE SOURCE IS OWNED BY THIS SCOPE: EVERY REFUSAL OF THE ANALYSIS BELOW (AN UNKNOWN FILE TYPE, A FORMAT WHOSE MODULE IS
+    // MISSING) LEAVES IT AFTER THE SOURCE IS OPEN, AND A close() WRITTEN AS THE LAST STATEMENT LEAKED IT ON EACH OF THEM (#10772)
+    try (final Source source = getSource()) {
+      // THE SNIFFER WALKS THE COMMENT BLOCK ITSELF - IT COUNTS THE LINES AND REWINDS OVER THEM - SO IT NEEDS THE
+      // SOURCE WHOLE. THE analyze() BELOW IS A FORMAT AND WANTS THE OPPOSITE, AND THE reset() BETWEEN THE TWO IS
+      // WHERE THE STREAM IS REBUILT, SO ONE PARSER CAN SERVE BOTH (ISSUE #7490)
+      final Parser parser = new Parser(source, 0, false);
 
-    // THE SNIFFER WALKS THE COMMENT BLOCK ITSELF - IT COUNTS THE LINES AND REWINDS OVER THEM - SO IT NEEDS THE
-    // SOURCE WHOLE. THE analyze() BELOW IS A FORMAT AND WANTS THE OPPOSITE, AND THE reset() BETWEEN THE TWO IS
-    // WHERE THE STREAM IS REBUILT, SO ONE PARSER CAN SERVE BOTH (ISSUE #7490)
-    final Parser parser = new Parser(source, 0, false);
+      final FormatImporter formatImporter = analyzeSourceContent(parser, entityType, settings, logger);
+      parser.setSkipLeadingComments(true);
+      parser.reset();
 
-    final FormatImporter formatImporter = analyzeSourceContent(parser, entityType, settings, logger);
-    parser.setSkipLeadingComments(true);
-    parser.reset();
+      final SourceSchema sourceSchema = formatImporter.analyze(entityType, parser, settings, analyzedSchema);
+      LogManager.instance()
+          .log(this, Level.INFO, "Recognized format %s (parsingLimitBytes=%s parsingLimitEntries=%d)", formatImporter.getFormat(),
+              FileUtils.getSizeAsString(limitBytes), limitEntries);
 
-    SourceSchema sourceSchema = null;
+      if (sourceSchema != null && !sourceSchema.getOptions().isEmpty()) {
+        for (final Map.Entry<String, String> o : sourceSchema.getOptions().entrySet())
+          LogManager.instance().log(this, Level.INFO, "- %s = %s", o.getKey(), o.getValue());
+      }
 
-    sourceSchema = formatImporter.analyze(entityType, parser, settings, analyzedSchema);
-    LogManager.instance()
-        .log(this, Level.INFO, "Recognized format %s (parsingLimitBytes=%s parsingLimitEntries=%d)", formatImporter.getFormat(),
-            FileUtils.getSizeAsString(limitBytes), limitEntries);
-
-    if (sourceSchema != null && !sourceSchema.getOptions().isEmpty()) {
-      for (final Map.Entry<String, String> o : sourceSchema.getOptions().entrySet())
-        LogManager.instance().log(this, Level.INFO, "- %s = %s", o.getKey(), o.getValue());
+      return sourceSchema;
     }
-
-    source.close();
-
-    return sourceSchema;
   }
 
   public Source getSource() throws IOException {
@@ -128,10 +135,20 @@ public class SourceDiscovery {
       // redirects unvalidated); getSourceFromURL now validates inside the connection open itself, on every hop.
       source = getSourceFromURL(url);
     } else {
-      ImportSecurityValidator.validateLocalURL(url);
+      ImportSecurityValidator.validateLocalURL(url, allowedLocalPaths, user);
       source = getSourceFromFile(url);
     }
     return source;
+  }
+
+  /**
+   * Hands this discovery what decides which local files it may open: the directories the caller resolved from the configuration
+   * it runs with (null reads the process-wide setting) and the user the import runs as (null when none is bound).
+   */
+  public SourceDiscovery setLocalAccess(final String allowedLocalPaths, final SecurityDatabaseUser user) {
+    this.allowedLocalPaths = allowedLocalPaths;
+    this.user = user;
+    return this;
   }
 
   /**
@@ -180,11 +197,9 @@ public class SourceDiscovery {
 
             if (source.inputStream instanceof GZIPInputStream)
               source.inputStream = new GZIPInputStream(body1, 2048);
-            else if (source.inputStream instanceof ZipInputStream) {
-              final ZipInputStream zip = new ZipInputStream(body1);
-              positionZipStream(zip, resource);
-              source.inputStream = zip;
-            } else
+            else if (source.inputStream instanceof ZipInputStream)
+              source.inputStream = reopenZipStream(body1, resource);
+            else
               source.inputStream = new BufferedInputStream(body1);
           } catch (final Exception e) {
             throw new ImportException("Error on reset remote resource", e);
@@ -218,11 +233,9 @@ public class SourceDiscovery {
         source.inputStream.close();
         if (source.inputStream instanceof GZIPInputStream)
           source.inputStream = new GZIPInputStream(openLocalStream(file, resolvedPath), 2048);
-        else if (source.inputStream instanceof ZipInputStream) {
-          final ZipInputStream zip = new ZipInputStream(openLocalStream(file, resolvedPath));
-          positionZipStream(zip, resource);
-          source.inputStream = zip;
-        } else
+        else if (source.inputStream instanceof ZipInputStream)
+          source.inputStream = reopenZipStream(openLocalStream(file, resolvedPath), resource);
+        else
           source.inputStream = openLocalStream(file, resolvedPath);
       } catch (final IOException e) {
         throw new ImportException("Error on reset local resource", e);
@@ -273,7 +286,7 @@ public class SourceDiscovery {
    * The sibling of {@link #resolveDelimiter} one line up, and it used to be the unguarded half of the pair: the
    * detection arm assigned {@code settings.typeIdProperty = "id"} unconditionally, so recognising N-Triples silently
    * discarded an explicit choice that names a real schema artefact - the property, its index and the
-   * {@code newEdgeByKeys} lookup all follow it - and did so without the INFO line the discarded delimiter gets
+   * lookup of every term all follow it - and did so without the INFO line the discarded delimiter gets
    * (issue #7891).
    */
   static String resolveTypeIdProperty(final String userTypeIdProperty) {
@@ -290,34 +303,55 @@ public class SourceDiscovery {
       final ImporterSettings settings,
       final ConsoleLogger logger) throws IOException {
 
+    // ONE RULE FOR EVERY FORMAT, BEFORE ANY OF THEM IS PICKED. A SOURCE OF NO BYTES IS NOT A VALID DOCUMENT OF ANY FORMAT, AND
+    // HOLDS NO STRUCTURE THAT WOULD MAKE IT AN EMPTY ONE: IT WAS REFUSED OR ANSWERED OK DEPENDING ON THE FILE TYPE (ISSUE #11311).
+    // Importer DECIDES WHAT THAT MEANS FOR THE IMPORT. PEEKED, NOT READ: isAvailable() KEEPS THE CHARACTER FOR THE nextChar() BELOW
+    if (!parser.isAvailable())
+      throw new EmptySourceException(url);
+
     String knownFileType = null;
+    // WHETHER THE FILE TYPE CAME FROM THE NAME OF THE SOURCE RATHER THAN FROM THE USER: ONLY THEN DOES AN ARCADEDB EXPORT HEADER
+    // OVERRULE IT (ISSUE #11729)
+    boolean fileTypeFromExtension = false;
     String knownDelimiter = null;
+    final String sourceUrl;
+    // THE GENERIC `fileType` OPTION NAMES THE FORMAT OF THE `url` SOURCE, WHICHEVER ROUTE THAT SOURCE IS IMPORTED BY:
+    // THE DATABASE ONE, OR THE VERTEX/EDGE ONE WHEN NO PER-ENTITY FILE IS SET (ISSUE #10754)
+    final Object genericFileTypeOption = settings.options.get("fileType");
+    final String genericFileType = genericFileTypeOption != null ? genericFileTypeOption.toString() : null;
 
     switch (entityType) {
     case DOCUMENT:
-      knownFileType = settings.documentsFileType != null ? settings.documentsFileType : getFileTypeByExtension(settings.documents);
+      sourceUrl = settings.documents;
+      fileTypeFromExtension = settings.documentsFileType == null;
+      knownFileType = settings.documentsFileType != null ? settings.documentsFileType : getFileTypeByExtension(sourceUrl);
       knownDelimiter = settings.documentsDelimiter;
       break;
 
     case VERTEX:
-      knownFileType = settings.verticesFileType != null ?
-          settings.verticesFileType :
-          getFileTypeByExtension(settings.vertices != null ? settings.vertices : settings.url);
+      sourceUrl = settings.vertices != null ? settings.vertices : settings.url;
+      fileTypeFromExtension = settings.verticesFileType == null && (settings.vertices != null || genericFileType == null);
+      knownFileType = settings.verticesFileType != null ? settings.verticesFileType :
+          settings.vertices == null && genericFileType != null ? genericFileType : getFileTypeByExtension(sourceUrl);
       knownDelimiter = settings.verticesDelimiter;
       break;
 
     case EDGE:
-      knownFileType = settings.edgesFileType != null ?
-          settings.edgesFileType :
-          getFileTypeByExtension(settings.edges != null ? settings.edges : settings.url);
+      sourceUrl = settings.edges != null ? settings.edges : settings.url;
+      fileTypeFromExtension = settings.edgesFileType == null && (settings.edges != null || genericFileType == null);
+      knownFileType = settings.edgesFileType != null ? settings.edgesFileType :
+          settings.edges == null && genericFileType != null ? genericFileType : getFileTypeByExtension(sourceUrl);
       knownDelimiter = settings.edgesDelimiter;
       break;
 
     case DATABASE:
       // NO PER-ENTITY SETTINGS: THE GENERIC `delimiter` OPTION IS THE ONE THE USER CAN SET ON THIS FORM
       // (-delimiter / IMPORT DATABASE ... WITH delimiter = ';'), SO READ IT BACK FROM THE OPTIONS AND FALL BACK TO
-      // -documentsDelimiter WHEN IT IS ABSENT (ISSUE #6811)
-      knownFileType = getFileTypeByExtension(settings.url);
+      // -documentsDelimiter WHEN IT IS ABSENT (ISSUE #6811). THE GENERIC `fileType` OPTION IS THIS FORM'S
+      // -documentsFileType: WITHOUT IT A SOURCE THE SNIFFER MISREAD HAD NO WAY OUT (ISSUE #10754)
+      sourceUrl = settings.url;
+      fileTypeFromExtension = genericFileType == null;
+      knownFileType = genericFileType != null ? genericFileType : getFileTypeByExtension(sourceUrl);
       final Object genericDelimiter = settings.options.get("delimiter");
       knownDelimiter = genericDelimiter != null ? genericDelimiter.toString() : settings.documentsDelimiter;
       break;
@@ -334,34 +368,229 @@ public class SourceDiscovery {
     final String userDelimiter = knownDelimiter != null ? knownDelimiter : settings.getValue("delimiter", null);
 
     if (knownFileType != null) {
-      if ("csv".equalsIgnoreCase(knownFileType)) {
-        return new CSVImporterFormat(userDelimiter);
-      } else if ("json".equalsIgnoreCase(knownFileType)) {
-        return new JSONImporterFormat();
-      } else if ("jsonl".equalsIgnoreCase(knownFileType)) {
-        return new JsonlImporterFormat();
-      } else if ("xml".equalsIgnoreCase(knownFileType)) {
-        return new XMLImporterFormat();
-      } else if ("graphml".equalsIgnoreCase(knownFileType)) {
-        return gremlinFormatImporter(knownFileType, "com.arcadedb.gremlin.integration.importer.format.GraphMLImporterFormat");
-      } else if ("graphson".equalsIgnoreCase(knownFileType)) {
-        return gremlinFormatImporter(knownFileType, "com.arcadedb.gremlin.integration.importer.format.GraphSONImporterFormat");
-      } else {
-        LogManager.instance()
-            .log(this, Level.WARNING, "File type '%s' is not supported. Trying to understand file type...", knownFileType);
+      final FormatImporter knownFormat = formatOfFileType(knownFileType, userDelimiter);
+      if (knownFormat != null) {
+        // ONE READ OF THE HEAD OF THE SOURCE SERVES BOTH CHECKS: THE CALLER RESETS THE PARSER BEFORE A FORMAT READS IT, AND A RESET
+        // OF A REMOTE SOURCE IS A NEW FETCH
+        final String head = readSourceHead(parser);
+        // AN ARCADEDB EXPORT NAMED WITH ANOTHER FORMAT'S EXTENSION (backup.csv) IS STILL AN EXPORT: THE NAME SAID WHAT THE FILE WAS
+        // MEANT TO BE, THE FIRST LINE SAYS WHAT IT IS. A FILE TYPE THE USER SET IS LEFT AS IT IS (ISSUE #11729)
+        if (fileTypeFromExtension && !(knownFormat instanceof JsonlImporterFormat) && head.startsWith("{")
+            && JsonlImporterFormat.opensExportHeader(head.substring(1)))
+          return new JsonlImporterFormat();
+        // A KNOWN FILE TYPE SAYS WHAT THE SOURCE WAS MEANT TO BE AND NOTHING ABOUT WHAT ANSWERED: AN ERROR OR A LOGIN PAGE SERVED
+        // WITH A 200 FOR A .csv URL WAS IMPORTED AS ONE HEADER ROW (ISSUE #11311). XML IS THE ONE FORMAT AN HTML PAGE CAN BE, AS XHTML
+        if (!(knownFormat instanceof XMLImporterFormat) && isHtmlPage(head))
+          throw htmlPageRefusal();
+        return knownFormat;
       }
+      // A FILE TYPE THE USER NAMED IS NOT A GUESS: AN UNKNOWN ONE (fileType = csvx) WAS LOGGED AND REPLACED BY THE SNIFFING, SO THE
+      // IMPORT RAN AS THE USER DID NOT ASK AND ANSWERED OK. ONLY A TYPE TAKEN FROM THE NAME OF THE SOURCE FALLS BACK TO THE SNIFFING
+      if (!fileTypeFromExtension)
+        throw new ImportException("File type '" + knownFileType + "' is not supported. Supported file types: " + String.join(", ", SUPPORTED_FILE_TYPES));
+      LogManager.instance()
+          .log(this, Level.WARNING, "File type '%s' is not supported. Trying to understand file type...", knownFileType);
     }
 
-    // GUARDED: AN EMPTY SOURCE WOULD OTHERWISE MAKE Parser.END_OF_STREAM THE CURRENT CHARACTER AND CARRY IT INTO
-    // THE LINE THE SNIFFER BUILDS OUT OF IT (ISSUE #7494)
-    if (parser.isAvailable())
-      parser.nextChar();
+    // THE SOURCE IS KNOWN NOT TO BE EMPTY: A CHARACTER IS THERE TO READ
+    parser.nextChar();
 
     FormatImporter format = analyzeChar(parser, settings, userDelimiter);
     if (format != null)
       return format;
 
-    return analyzeText(parser, settings, logger, userDelimiter);
+    return analyzeText(parser, settings, logger, userDelimiter, sourceUrl);
+  }
+
+  /** The file types {@link #formatOfFileType} knows, in the order of its cases. ImporterSettingValuesTest checks each resolves. */
+  static final List<String> SUPPORTED_FILE_TYPES = List.of("csv", "json", "jsonl", "xml", "graphml", "graphson");
+
+  /** The importer of a file type the user named or the extension gave, or null for one that is not supported. */
+  static FormatImporter formatOfFileType(final String fileType, final String userDelimiter) {
+    return switch (fileType.toLowerCase(Locale.ENGLISH)) {
+      case "csv" -> new CSVImporterFormat(userDelimiter);
+      case "json" -> new JSONImporterFormat();
+      case "jsonl" -> new JsonlImporterFormat();
+      case "xml" -> new XMLImporterFormat();
+      case "graphml" -> gremlinFormatImporter(fileType, "com.arcadedb.gremlin.integration.importer.format.GraphMLImporterFormat");
+      case "graphson" -> gremlinFormatImporter(fileType, "com.arcadedb.gremlin.integration.importer.format.GraphSONImporterFormat");
+      default -> null;
+    };
+  }
+
+  /**
+   * The head of a source, from the start of a parser that has read nothing: its first character that is not whitespace and what
+   * follows, up to the first <code>}</code> when it opens with <code>{</code> - what tells an ArcadeDB export, see
+   * {@link JsonlImporterFormat#opensExportHeader} - and otherwise up to what {@link #isHtmlPage} needs. Empty for a source of
+   * whitespace alone. The caller resets the parser before a format reads it.
+   */
+  private static String readSourceHead(final Parser parser) throws IOException {
+    parser.nextChar();
+    if (!skipJsonWhitespace(parser))
+      return "";
+
+    final StringBuilder head = new StringBuilder(64).append(parser.getCurrentChar());
+    final boolean object = parser.getCurrentChar() == '{';
+    final int limit = object ? 1024 : HTML_PAGE_HEAD_LENGTH;
+    while (head.length() < limit && parser.isAvailable()) {
+      final char c = parser.nextChar();
+      head.append(c);
+      if (object && c == '}')
+        break;
+    }
+    return head.toString();
+  }
+
+  private ImportException htmlPageRefusal() {
+    return new ImportException("Cannot import the source '" + UrlRedaction.redact(url)
+        + "': it is an HTML page, not data. A remote server may have "
+        + "answered with an error or a login page");
+  }
+
+  /** Whether {@code text} opens as an HTML page: a doctype naming it, or its root element. */
+  static boolean isHtmlPage(final CharSequence text) {
+    final String head = text.subSequence(0, Math.min(text.length(), HTML_PAGE_HEAD_LENGTH)).toString();
+    if (head.regionMatches(true, 0, "<!doctype html", 0, 14))
+      return true;
+    if (!head.regionMatches(true, 0, "<html", 0, 5))
+      return false;
+    return head.length() == 5 || head.charAt(5) == '>' || Character.isWhitespace(head.charAt(5));
+  }
+
+  /**
+   * Whether a first line that carries text between its tags reads as the start of one XML document: a declaration, or one root
+   * element holding everything on the line with at least one element closed. It is what tells a minified document from
+   * delimited text that merely holds markup: {@code <a>,<b>,<c>} closes nothing, and in {@code <b>x</b>,<i>y</i>} text follows
+   * the root, which no XML document does (issue #11311). Tag names are not paired up, so a document this lets through and that
+   * turns out to be malformed is refused by the XML load rather than misread as text.
+   */
+  static boolean isXmlFirstLine(final CharSequence firstLine) {
+    final String line = firstLine.toString();
+    final int end = endOfContent(line);
+    // A DECLARATION, NOT A PROCESSING INSTRUCTION WHOSE TARGET MERELY OPENS THE SAME WAY (<?xml-stylesheet)
+    if (line.startsWith("<?xml") && (line.length() == 5 || Character.isWhitespace(line.charAt(5)) || line.charAt(5) == '?'))
+      return true;
+
+    int depth = 0;
+    boolean closed = false;
+    int pos = 0;
+    while (pos < end) {
+      if (line.charAt(pos) != '<') {
+        if (depth == 0 && !Character.isWhitespace(line.charAt(pos)))
+          return false;
+        ++pos;
+        continue;
+      }
+
+      final int tagEnd = endOfTag(line, pos, end);
+      if (tagEnd < 0 || pos + 1 >= tagEnd - 1)
+        // THE LINE ENDS INSIDE A TAG, OR THE TAG IS EMPTY
+        return closed && tagEnd < 0;
+
+      final char first = line.charAt(pos + 1);
+      if (first == '/') {
+        if (depth == 0)
+          return false;
+        --depth;
+        closed = true;
+      } else if (first != '?' && first != '!') {
+        if (!Character.isLetter(first) && first != '_' && first != ':')
+          return false;
+        if (closed && depth == 0)
+          // A SECOND ROOT
+          return false;
+        if (line.charAt(tagEnd - 2) == '/')
+          closed = true;
+        else
+          ++depth;
+      }
+      pos = tagEnd;
+    }
+    return closed;
+  }
+
+  /**
+   * The index just past the markup opening at {@code from}, or {@code -1}. A comment, a processing instruction and a CDATA section
+   * hold free text and run to their own terminator, so an apostrophe in one opens nothing. Anywhere else a {@code >} inside a quoted
+   * value does not end the tag.
+   */
+  private static int endOfTag(final String line, final int from, final int end) {
+    final String terminator = line.startsWith("<!--", from) ? "-->" :
+        line.startsWith("<![CDATA[", from) ? "]]>" : line.startsWith("<?", from) ? "?>" : null;
+    if (terminator != null) {
+      final int found = line.indexOf(terminator, from + 2);
+      return found >= 0 && found + terminator.length() <= end ? found + terminator.length() : -1;
+    }
+
+    char quote = 0;
+    for (int i = from + 1; i < end; ++i) {
+      final char c = line.charAt(i);
+      if (quote != 0) {
+        if (c == quote)
+          quote = 0;
+      } else if (c == '"' || c == '\'')
+        quote = c;
+      else if (c == '>')
+        return i + 1;
+    }
+    return -1;
+  }
+
+  /**
+   * The source's first character that is not whitespace past its leading {@code commentLines} comment lines, or
+   * {@code 0} when there is none. Rewinds the source to find it.
+   */
+  private static char firstSignificantChar(final Parser parser, final int commentLines) throws IOException {
+    parser.reset();
+    // readLine() STARTS FROM THE FIRST CHARACTER OF A PARSER THAT HAS READ NOTHING AND LEAVES IT ON THE FIRST CHARACTER
+    // OF THE NEXT LINE, SO AFTER THE COMMENTS THE CURRENT CHARACTER IS ALREADY THE FIRST ONE OF THE DATA
+    for (int i = 0; i < commentLines; ++i)
+      skipLine(parser);
+    if (parser.isBeforeFirstChar()) {
+      if (!parser.isAvailable())
+        return 0;
+      parser.nextChar();
+    }
+    return skipJsonWhitespace(parser) ? parser.getCurrentChar() : 0;
+  }
+
+  /**
+   * Advances the parser past whitespace, starting from its current character. Answers whether it stopped on a
+   * character rather than at the end of the source.
+   */
+  private static boolean skipJsonWhitespace(final Parser parser) throws IOException {
+    while (!parser.isEndOfStream() && isJsonWhitespace(parser.getCurrentChar())) {
+      if (!parser.isAvailable())
+        return false;
+      parser.nextChar();
+    }
+    return !parser.isEndOfStream();
+  }
+
+  /**
+   * Whether the parser's current character opens a JSON value, or closes an empty array. A letter opens one only as
+   * the first of a whole {@code true}, {@code false} or {@code null} followed by a delimiter, so {@code [id]} or
+   * {@code [name]} - the column names of a delimited-text header - do not. Consumes the literal it checks.
+   */
+  private static boolean isJsonValueStart(final Parser parser) throws IOException {
+    final char c = parser.getCurrentChar();
+    if (c == '{' || c == '[' || c == ']' || c == '"' || c == '-' || (c >= '0' && c <= '9'))
+      return true;
+
+    final String literal = c == 't' ? "true" : c == 'f' ? "false" : c == 'n' ? "null" : null;
+    if (literal == null)
+      return false;
+    for (int i = 1; i < literal.length(); ++i)
+      if (!parser.isAvailable() || parser.nextChar() != literal.charAt(i))
+        return false;
+    if (!parser.isAvailable())
+      return false;
+    final char after = parser.nextChar();
+    return after == ',' || after == ']' || isJsonWhitespace(after);
+  }
+
+  private static boolean isJsonWhitespace(final char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\uFEFF';
   }
 
   /**
@@ -400,7 +629,7 @@ public class SourceDiscovery {
    * @param userDelimiter the delimiter the user supplied for this entity, or null - a detected one yields to it
    */
   private FormatImporter analyzeText(final Parser parser, final ImporterSettings settings, final ConsoleLogger logger,
-      final String userDelimiter) throws IOException {
+      final String userDelimiter, final String sourceUrl) throws IOException {
     FormatImporter format = null;
 
     // SKIP THE LEADING COMMENT LINES, '#' AND '//' ALIKE. THIS USED TO BE TWO LOOPS THAT BETWEEN THEM SKIPPED
@@ -423,6 +652,40 @@ public class SourceDiscovery {
         logger.logLine(1, "Recognized format %s", format.getFormat());
         return format;
       }
+    }
+
+    // A JSON OR XML DOCUMENT THAT OPENS WITH WHITESPACE - A BLANK LINE, AN INDENTATION, A BYTE ORDER MARK - AFTER ITS COMMENTS
+    // IF IT HAS ANY. THE FIRST-CHARACTER DISPATCH NEVER RECOGNISED IT (ISSUES #10754, #11311). analyzeChar() LEAVES A PARSER IT
+    // RETURNED NULL FOR ON THE SAME CHARACTER WHEN THAT CHARACTER IS WHITESPACE, SO THIS READS ON FROM THERE WITHOUT A
+    // REWIND. A BYTE ORDER MARK MAY PRECEDE AN XML DECLARATION AND WHITESPACE ANY ROOT ELEMENT; WHITESPACE BEFORE A DECLARATION
+    // IS MALFORMED, AND THE XML LOAD SAYS SO RATHER THAN READING THE LINES AS DELIMITED TEXT
+    if (!parser.isBeforeFirstChar() && !parser.isEndOfStream() && isJsonWhitespace(parser.getCurrentChar())
+        && skipJsonWhitespace(parser) && (parser.getCurrentChar() == '{' || parser.getCurrentChar() == '['
+        || parser.getCurrentChar() == '<')) {
+      format = analyzeChar(parser, settings, userDelimiter);
+      if (format != null) {
+        logger.logLine(1, "Recognized format %s", format.getFormat());
+        return format;
+      }
+    }
+
+    // THE EXTENSION DOES NOT SHORT-CIRCUIT JSON AND XML THE WAY IT DOES csv/jsonl: A .json FILE MAY HOLD A NEO4J OR
+    // ORIENTDB EXPORT, WHICH ONLY THE CONTENT TELLS APART. BUT IT STILL RULES OUT DELIMITED TEXT: A .json OR .xml SOURCE
+    // THAT REACHED THIS POINT, ITS COMMENTS SKIPPED, IS ONE THE DISPATCH COULD NOT PLACE, AND DECLARING IT CSV IMPORTED
+    // ITS WHOLE CONTENT AS ONE HEADER ROW, CREATED NOTHING AND REPORTED SUCCESS (ISSUE #10754)
+    final String extension = sourceUrl != null ? getFormatFromExtension(sourceUrl).toLowerCase(Locale.ENGLISH) : "";
+    if ("json".equals(extension) || "xml".equals(extension)) {
+      // AN XML DOCUMENT THE DISPATCH DID NOT PLACE BECAUSE ITS FIRST LINE CARRIES TEXT BETWEEN ITS TAGS, OR BECAUSE IT
+      // OPENS WITH WHITESPACE, IS STILL XML WHEN ITS EXTENSION SAYS SO
+      if ("xml".equals(extension) && firstSignificantChar(parser, commentLines) == '<') {
+        format = new XMLImporterFormat();
+        logger.logLine(1, "Recognized format %s", format.getFormat());
+        return format;
+      }
+      throw new ImportException("Cannot determine the format of the source '" + UrlRedaction.redact(sourceUrl)
+          + "': its extension is ." + extension
+          + " but its content does not begin like " + extension.toUpperCase(Locale.ENGLISH)
+          + ". Set the file type explicitly (-fileType or -documentsFileType) if the content is right");
     }
 
     // analyzeChar() CONSUMES THE LINE IT SNIFFS - THE CALL ABOVE AND THE ONE getSchema() MADE BOTH DO - AND THE
@@ -464,14 +727,21 @@ public class SourceDiscovery {
         // CARRIES INSIDE ITS VALUES (ISSUE #6946)
         if (bestSeparator.getKey() == ' ' && userDelimiter == null) {
           // CHECK IF IS A VECTOR EMBEDDING TEXT FILE
-          final String line2 = parser.isAvailable() ? readLine(parser) : "";
+          // THE SECOND LINE IS THE NEXT ONE THAT HAS CONTENT: THE IMPORTER SKIPS BLANK LINES, SO A BLANK ONE RIGHT AFTER THE
+          // HEADER (ISSUE #12772) MUST NOT HIDE THE FIRST EMBEDDING FROM THE SNIFFING
+          String line2;
+          do {
+            line2 = parser.isAvailable() ? readLine(parser) : "";
+          } while (line2.isBlank() && parser.isAvailable());
 
-          final String[] fields1 = line.split(" ");
-          final String[] fields2 = line2.split(" ");
+          // COUNTED THE WAY THE IMPORTER SPLITS A ROW: A LEADING, DOUBLED OR TRAILING SEPARATOR IS NO FIELD. String.split(" ")
+          // KEPT THE EMPTY ONES, SO "2  3" WAS NO WORD2VEC HEADER AND TWO GLOVE ROWS SPACED DIFFERENTLY FELL BACK TO CSV
+          final int fields1 = countSpaceSeparatedTokens(line);
+          final int fields2 = countSpaceSeparatedTokens(line2);
 
-          if (fields1.length == 2 && fields2.length > 2)
+          if (fields1 == 2 && fields2 > 2)
             format = new Word2VecImporterFormat();
-          else if (fields1.length == fields2.length)
+          else if (fields1 == fields2)
             format = new GloVeImporterFormat();
         }
 
@@ -492,6 +762,26 @@ public class SourceDiscovery {
 
     // UNKNOWN
     throw new ImportException("Cannot determine the file type. If it is a CSV file, please specify the header via settings");
+  }
+
+  /**
+   * The number of non-empty space-separated tokens of {@code line}, which is how the text embeddings importer reads a row
+   * (issue #12772): a leading, doubled or trailing separator is no token, and neither is the carriage return of a CRLF line
+   * ending. Counted in place, no array of substrings is built.
+   */
+  static int countSpaceSeparatedTokens(final CharSequence line) {
+    int tokens = 0;
+    boolean insideToken = false;
+    for (int i = 0; i < line.length(); ++i) {
+      final char c = line.charAt(i);
+      if (c == ' ' || c == '\r')
+        insideToken = false;
+      else if (!insideToken) {
+        insideToken = true;
+        ++tokens;
+      }
+    }
+    return tokens;
   }
 
   /**
@@ -604,7 +894,10 @@ public class SourceDiscovery {
   /**
    * The index just past an {@code <IRI>} starting at {@code pos}, or {@code -1}. The characters refused inside the
    * brackets are the ones N-Triples itself forbids there, which is what keeps an XML tag - {@code <a>} followed by
-   * text and {@code </a>} - from passing as a predicate.
+   * text and {@code </a>} - from passing as a predicate. A backslash is refused too, unless it begins a complete
+   * {@code \}{@code u} (4 hexadecimal digits) or {@code \}{@code U} (8) escape, the one escape N-Triples allows in an IRI and
+   * the one {@link RDFImporterFormat} decodes: refusing it left a file whose
+   * first statement has one to the delimited-text reading (issue #12049).
    */
   private static int endOfIri(final CharSequence line, final int pos, final int end) {
     if (pos >= end || line.charAt(pos) != '<')
@@ -613,10 +906,24 @@ public class SourceDiscovery {
       final char c = line.charAt(i);
       if (c == '>')
         return i > pos + 1 ? i + 1 : -1;
-      if (c <= ' ' || c == '<' || c == '"' || c == '{' || c == '}' || c == '|' || c == '^' || c == '`' || c == '\\')
+      if (c == '\\') {
+        final char kind = i + 1 < end ? line.charAt(i + 1) : 0;
+        final int digits = kind == 'u' ? 4 : kind == 'U' ? 8 : 0;
+        // THE DIGITS AND THEN THE CLOSING '>' STILL HAVE TO FIT BEFORE THE END OF THE LINE
+        if (digits == 0 || i + 1 + digits >= end)
+          return -1;
+        for (int d = i + 2; d <= i + 1 + digits; ++d)
+          if (!isAsciiHexDigit(line.charAt(d)))
+            return -1;
+        i += 1 + digits;
+      } else if (c <= ' ' || c == '<' || c == '"' || c == '{' || c == '}' || c == '|' || c == '^' || c == '`')
         return -1;
     }
     return -1;
+  }
+
+  private static boolean isAsciiHexDigit(final char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
   }
 
   /** The index just past a {@code _:blank} node label starting at {@code pos}, or {@code -1}. */
@@ -801,7 +1108,7 @@ public class SourceDiscovery {
       // `beginTag == endTag` - AND THE SHAPE TEST THAT REPLACED IT DOES NOT NEED THEM: A LINE WITH UNBALANCED
       // BRACKETS FAILS `endOfIri` ANYWAY, AND STRICTLY, SINCE THE COUNTS BALANCE FOR AN XML ELEMENT TOO
       boolean insideTag = currentChar == '<';
-      final List<Character> delimiters = new ArrayList<>();
+      long outsideTags = 0;
       final StringBuilder line = new StringBuilder(128).append(currentChar);
       while (parser.isAvailable() && parser.nextChar() != '\n') {
         final char c = parser.getCurrentChar();
@@ -814,7 +1121,7 @@ public class SourceDiscovery {
           if (c == '<')
             insideTag = true;
           else
-            delimiters.add(c);
+            ++outsideTags;
         }
       }
 
@@ -847,8 +1154,15 @@ public class SourceDiscovery {
                 + "malformed object or terminator, or set the field delimiter explicitly with -delimiter: %s",
             line.length() > 200 ? line.substring(0, 200) + "..." : line.toString());
 
-      if (currentChar == '<' && delimiters.size() <= 1)
-        return new XMLImporterFormat();
+      if (currentChar == '<') {
+        // AN .xml EXTENSION ASKS FOR THE DOCUMENT AS XML, WHICH AN XHTML PAGE IS
+        if (isHtmlPage(line) && !"xml".equalsIgnoreCase(getFormatFromExtension(url)))
+          throw htmlPageRefusal();
+
+        // THE COUNT ALONE SENT A MINIFIED DOCUMENT TO THE CSV SNIFFING, WHICH IMPORTED IT AS ONE HEADER ROW (ISSUE #11311)
+        if (outsideTags <= 1 || isXmlFirstLine(line))
+          return new XMLImporterFormat();
+      }
 
     } else if (currentChar == '{') {
 
@@ -866,8 +1180,26 @@ public class SourceDiscovery {
         return new OrientDBImporterFormat();
       else if (buffer.toString().startsWith("\"type\":\"node\",\"id\":\""))
         return new Neo4jImporterFormat();
+      else if (JsonlImporterFormat.opensExportHeader(buffer))
+        // AN ARCADEDB EXPORT, WHATEVER ITS NAME. ONLY THE .jsonl EXTENSION USED TO ROUTE IT HERE, SO AN EXPORT WRITTEN AS
+        // backup.tgz WAS READ AS JSON: ITS HEADER LINE BECAME ONE DOCUMENT AND EVERY RECORD AFTER IT WAS DROPPED (ISSUE #11729)
+        return new JsonlImporterFormat();
 
       return new JSONImporterFormat();
+
+    } else if (currentChar == '[') {
+      // A JSON DOCUMENT WHOSE TOP LEVEL IS AN ARRAY. IT WAS NOT RECOGNISED AT ALL: THE TEXT SNIFFING FOUND THE COMMAS
+      // BETWEEN ITS VALUES AND DECLARED IT CSV, SO THE WHOLE ARRAY BECAME ONE HEADER ROW AND THE IMPORT CREATED NOTHING
+      // AND REPORTED SUCCESS (ISSUE #10754). THE NEXT SIGNIFICANT CHARACTER DECIDES, AS THE START OF A JSON VALUE: AN
+      // OBJECT, AN ARRAY, A STRING, A NUMBER, ONE OF THE LITERALS true/false/null, OR THE END OF AN EMPTY ARRAY. AN ARRAY
+      // OF SCALARS IS JSON TOO, AND REACHES THE JSON IMPORTER TO BE REFUSED THERE BY POSITION RATHER THAN BE READ AS
+      // DELIMITED TEXT. A DELIMITED-TEXT HEADER THAT MERELY OPENS WITH '[' - "[id],[name]" - IS LEFT TO THE SNIFFING
+      // THAT FOLLOWS. THE WHITESPACE BETWEEN IS SKIPPED WHATEVER ITS LENGTH, AS A JSON PARSER WOULD
+      if (parser.isAvailable()) {
+        parser.nextChar();
+        if (skipJsonWhitespace(parser) && isJsonValueStart(parser))
+          return new JSONImporterFormat();
+      }
     }
 
     return null;
@@ -894,46 +1226,102 @@ public class SourceDiscovery {
 
   private Source getSourceFromContent(final InputStream in, final long totalSize, final String resource,
       final com.arcadedb.utility.Callable<Void, Source> resetCallback, final Callable<Void> closeCallback) throws IOException {
-    in.mark(0);
-
-    final ZipInputStream zip = new ZipInputStream(in);
-    final ZipEntry entry = zip.getNextEntry();
-    if (entry != null) {
-      // ZIPPED FILE
-      if (resource != null)
-        // SEARCH FOR THE RIGHT ENTRY
-        seekZipEntry(zip, entry, resource);
-
-      return new Source(url, zip, totalSize, true, resetCallback, closeCallback);
-    }
-
-    in.reset();
-    in.mark(in.available());
-
     try {
-      final GZIPInputStream gzip = new GZIPInputStream(in, 8192);
-      return new Source(url, gzip, totalSize, true, resetCallback, closeCallback);
-    } catch (final IOException e) {
-      // NOT GZIP
+      in.mark(0);
+
+      final ZipInputStream zip = new ZipInputStream(in);
+      final ZipEntry entry = zip.getNextEntry();
+      if (entry != null) {
+        // ZIPPED FILE
+        if (resource != null)
+          // SEARCH FOR THE RIGHT ENTRY
+          seekZipEntry(zip, entry, resource);
+        else
+          // THE FIRST ENTRY THAT IS A FILE: A DIRECTORY ENTRY HAS NO CONTENT, AND THE ARCHIVE OF A FOLDER (zip -r) STARTS WITH ONE
+          skipDirectoryEntries(zip, entry);
+
+        return new Source(url, zip, totalSize, true, resetCallback, closeCallback);
+      }
+
+      in.reset();
+      in.mark(in.available());
+
+      try {
+        final GZIPInputStream gzip = new GZIPInputStream(in, 8192);
+        return new Source(url, gzip, totalSize, true, resetCallback, closeCallback);
+      } catch (final IOException e) {
+        // NOT GZIP
+      }
+
+      in.reset();
+
+      // ANALYZE THE INPUT AS TEXT
+      return new Source(url, in, totalSize, false, resetCallback, closeCallback);
+
+    } catch (final IOException | RuntimeException e) {
+      // NO Source REACHES THE CALLER, SO NO SCOPE OWNS WHAT WAS OPENED FOR IT: A ZIP WITHOUT THE REQUESTED ENTRY LEFT THE FILE
+      // OPEN, OR THE REMOTE CONNECTION CONNECTED (ISSUE #10772)
+      try {
+        in.close();
+      } catch (final IOException closeFailure) {
+        e.addSuppressed(closeFailure);
+      }
+      try {
+        closeCallback.call();
+      } catch (final Exception callbackFailure) {
+        e.addSuppressed(callbackFailure);
+      }
+      throw e;
     }
-
-    in.reset();
-
-    // ANALYZE THE INPUT AS TEXT
-    return new Source(url, in, totalSize, false, resetCallback, closeCallback);
   }
 
   /**
    * Positions a freshly opened {@link ZipInputStream} exactly the way {@link #getSourceFromContent} positioned the
-   * original one: on the entry named {@code resource}, or on the first entry when no resource was requested. The
-   * reset callbacks used to call {@code getNextEntry()} on the <b>old</b>, already closed stream instead, so the new
-   * one was left with no current entry - and a {@link ZipInputStream} with no current entry reads as an empty file
-   * rather than failing, which turned every ZIP import into a silent "0 records imported, completed" (issue #6810).
+   * original one: on the entry named {@code resource}, or on the first entry that is not a directory when no resource
+   * was requested. The reset callbacks used to call {@code getNextEntry()} on the <b>old</b>, already closed stream
+   * instead, so the new one was left with no current entry - and a {@link ZipInputStream} with no current entry reads
+   * as an empty file rather than failing, which turned every ZIP import into a silent "0 records imported, completed"
+   * (issue #6810).
    */
   private static void positionZipStream(final ZipInputStream zip, final String resource) throws IOException {
     final ZipEntry entry = zip.getNextEntry();
     if (resource != null)
       seekZipEntry(zip, entry, resource);
+    else
+      skipDirectoryEntries(zip, entry);
+  }
+
+  /**
+   * Opens {@code in} as the ZIP stream a reset replaces the consumed one with, positioned by {@link #positionZipStream}.
+   * The positioning reads the archive, so it can fail (the archive changed since the first read, the requested entry is
+   * gone, the remote body broke off): the stream is closed before the failure leaves, because the caller has not stored
+   * it anywhere yet and nothing else would ever close it.
+   */
+  private static ZipInputStream reopenZipStream(final InputStream in, final String resource) throws IOException {
+    final ZipInputStream zip = new ZipInputStream(in);
+    try {
+      positionZipStream(zip, resource);
+    } catch (final IOException | RuntimeException e) {
+      try {
+        zip.close();
+      } catch (final IOException closeFailure) {
+        e.addSuppressed(closeFailure);
+      }
+      throw e;
+    }
+    return zip;
+  }
+
+  /**
+   * Advances {@code zip} from {@code entry} to the first entry that is not a directory. A {@link ZipInputStream} positioned on a
+   * directory entry reads as an empty file, so the import of an archive that starts with one (every {@code zip -r folder}) was refused
+   * as "empty" although it holds the file.
+   */
+  private static void skipDirectoryEntries(final ZipInputStream zip, ZipEntry entry) throws IOException {
+    while (entry != null && entry.isDirectory()) {
+      zip.closeEntry();
+      entry = zip.getNextEntry();
+    }
   }
 
   /**

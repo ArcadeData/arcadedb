@@ -18,18 +18,23 @@
  */
 package com.arcadedb.server.http.handler.openapi;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.server.http.HttpSessionManager;
 import com.arcadedb.server.http.handler.DatabaseAbstractHandler;
 import io.swagger.v3.oas.models.Components;
 import io.swagger.v3.oas.models.OpenAPI;
 import io.swagger.v3.oas.models.Operation;
+import io.swagger.v3.oas.models.PathItem;
 import io.swagger.v3.oas.models.Paths;
 import io.swagger.v3.oas.models.headers.Header;
+import io.swagger.v3.oas.models.media.MediaType;
 import io.swagger.v3.oas.models.media.Schema;
 import io.swagger.v3.oas.models.parameters.Parameter;
+import io.swagger.v3.oas.models.parameters.RequestBody;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -156,6 +161,41 @@ class CoreApiSpecTest {
   }
 
   @Test
+  void backupArchivePathIsDeclared() {
+    final PathItem item = openAPI.getPaths().get("/api/v1/server/backups/{database}/{archive}");
+    assertThat(item).isNotNull();
+    assertThat(item.getGet().getOperationId()).isEqualTo("downloadBackupArchive");
+    assertThat(item.getDelete().getOperationId()).isEqualTo("deleteBackupArchive");
+
+    for (final Operation operation : List.of(item.getGet(), item.getDelete()))
+      assertThat(operation.getParameters().stream().filter(p -> "path".equals(p.getIn())).map(Parameter::getName))
+          .containsExactly("database", "archive");
+
+    final Operation get = item.getGet();
+    assertThat(get.getParameters().stream().filter(p -> "header".equals(p.getIn())).map(Parameter::getName))
+        .containsExactlyInAnyOrder("Range", "If-Range");
+    assertThat(get.getResponses().keySet()).containsExactlyInAnyOrder("200", "206", "401", "403", "404", "416", "500");
+
+    for (final String code : List.of("200", "206")) {
+      final Schema<?> body = get.getResponses().get(code).getContent().get("application/zip").getSchema();
+      assertThat(body.getType()).isEqualTo("string");
+      assertThat(body.getFormat()).isEqualTo("binary");
+    }
+    assertThat(get.getResponses().get("200").getHeaders().keySet())
+        .containsExactlyInAnyOrder("ETag", "Accept-Ranges", "Content-Disposition");
+    assertThat(get.getResponses().get("206").getHeaders().keySet())
+        .containsExactlyInAnyOrder("ETag", "Accept-Ranges", "Content-Disposition", "Content-Range");
+    assertThat(get.getResponses().get("416").getHeaders().keySet()).containsExactly("Content-Range");
+    assertThat(get.getResponses().get("200").getHeaders().get("ETag").getDescription()).contains("only when");
+    assertThat(get.getResponses().get("416").getContent().keySet()).containsExactly("application/json");
+
+    final Operation delete = item.getDelete();
+    assertThat(delete.getResponses().keySet()).containsExactlyInAnyOrder("200", "401", "403", "404", "500");
+    assertThat(delete.getResponses().get("200").getContent().get("application/json").getSchema().get$ref())
+        .isEqualTo("#/components/schemas/ServerCommandResponse");
+  }
+
+  @Test
   void checkHealthNeverDeclaresA200() {
     final Operation get = openAPI.getPaths().get("/api/v1/health").getGet();
     assertThat(get.getOperationId()).isEqualTo("checkHealth");
@@ -198,6 +238,47 @@ class CoreApiSpecTest {
     assertThat(post.getResponses().get("204").getHeaders())
         .as("a client that cannot read the session id cannot use the transaction it just opened")
         .containsKey("arcadedb-session-id");
+  }
+
+  @Test
+  void beginDeclaresTheOptionalIsolationLevelBody() {
+    // Issue #10295: PostBeginHandler reads 'isolationLevel' from an optional JSON body, so a client generated from the
+    // spec could not open a transaction at a chosen isolation level while the spec declared no body at all
+    final Operation post = openAPI.getPaths().get("/api/v1/begin/{database}").getPost();
+    final RequestBody body = post.getRequestBody();
+
+    assertThat(body).as("begin accepts an optional JSON body").isNotNull();
+    assertThat(body.getRequired()).as("a begin with no body opens a transaction at the default isolation").isFalse();
+    assertThat(body.getContent().get("application/json").getSchema().get$ref())
+        .isEqualTo("#/components/schemas/BeginRequest");
+
+    final Schema<?> schema = openAPI.getComponents().getSchemas().get("BeginRequest");
+    assertThat(schema).as("the BeginRequest component is registered").isNotNull();
+    assertThat(schema.getRequired()).as("isolationLevel is optional").isNullOrEmpty();
+
+    final Schema<?> isolationLevel = schema.getProperties().get("isolationLevel");
+    assertThat(isolationLevel).isNotNull();
+    assertThat(isolationLevel.getType()).isEqualTo("string");
+    assertThat(isolationLevel.getEnum().stream().map(String::valueOf).toList())
+        .as("the accepted values are exactly the engine enum the handler resolves the value against")
+        .containsExactlyElementsOf(Arrays.stream(Database.TRANSACTION_ISOLATION_LEVEL.values()).map(Enum::name).toList());
+  }
+
+  @Test
+  void beginDocumentsThatAnUnknownIsolationLevelAnswers400() {
+    final Operation post = openAPI.getPaths().get("/api/v1/begin/{database}").getPost();
+
+    assertThat(post.getResponses().get("400").getDescription()).contains("isolationLevel");
+  }
+
+  @Test
+  void commitAndRollbackDoNotDeclareARequestBody() {
+    // The 400 wording and the body are begin's own: commit and rollback share createTransactionResponses()
+    for (final String path : List.of("/api/v1/commit/{database}", "/api/v1/rollback/{database}")) {
+      final Operation post = openAPI.getPaths().get(path).getPost();
+      assertThat(post.getRequestBody()).as(path).isNull();
+      assertThat(post.getResponses().get("400").getDescription()).as(path).doesNotContain("isolationLevel");
+    }
   }
 
   @Test
@@ -264,6 +345,26 @@ class CoreApiSpecTest {
     }
   }
 
+  /**
+   * Issue #11887: the two operations that commit a write answer 504 when the write was handed on and its outcome could not be
+   * learned, and the spec says the write may have been applied, so a generated client does not read it as a failure to retry.
+   */
+  @Test
+  void theOperationsThatCommitAWriteDocumentTheOutcomeUnknown504() {
+    for (final String path : List.of("/api/v1/command/{database}", "/api/v1/commit/{database}")) {
+      final Operation post = openAPI.getPaths().get(path).getPost();
+
+      assertThat(post.getResponses()).as("%s declares the outcome-unknown 504", path).containsKey("504");
+      assertThat(post.getResponses().get("504").getDescription()).as(path)
+          .contains("TransactionOutcomeUnknownException")
+          .contains("may or may not have been applied")
+          .contains("before sending it again");
+      final Map<String, Header> headers = post.getResponses().get("504").getHeaders();
+      assertThat(headers == null || !headers.containsKey("Retry-After")).as("%s: no Retry-After, a retry is not safe", path)
+          .isTrue();
+    }
+  }
+
   @Test
   void beginDeclaresA409ForAnAlreadyOpenSession() {
     final Operation post = openAPI.getPaths().get("/api/v1/begin/{database}").getPost();
@@ -311,9 +412,90 @@ class CoreApiSpecTest {
     }
   }
 
+  /**
+   * Issue #10164: a commit naming a session the server does not hold answers 404, so its contract must say so - on the
+   * header a client sets and on the 404 it receives - and must not call it a no-op the way rollback's does.
+   */
   @Test
-  void commitAndRollbackWarnThatALostOrStaleSessionIdIsASilentNoOp() {
-    for (final String path : List.of("/api/v1/commit/{database}", "/api/v1/rollback/{database}")) {
+  void commitDeclaresThatAStaleSessionIdAnswers404() {
+    final Operation post = openAPI.getPaths().get("/api/v1/commit/{database}").getPost();
+    final Parameter header = post.getParameters().stream()
+        .filter(p -> "arcadedb-session-id".equals(p.getName()))
+        .findFirst()
+        .orElseThrow(() -> new AssertionError("no session header declared on commit"));
+
+    assertThat(header.getDescription()).contains("404").doesNotContain("no-op");
+    assertThat(post.getResponses().get("404").getDescription())
+        .contains("Remote transaction session not found or expired")
+        .contains("nothing was committed");
+    assertThat(openAPI.getPaths().get("/api/v1/rollback/{database}").getPost().getResponses().get("404").getDescription())
+        .as("rollback still answers 204 for a stale id: its 404 is a missing database, or a session of another one (#12810)")
+        .isEqualTo("Database not found." + SpecBuilders.SESSION_OF_ANOTHER_DATABASE_DESCRIPTION);
+  }
+
+  /**
+   * Issue #12810: a session id that resolves to a transaction of another database is refused with 404 by every operation, the
+   * ones that degrade an unresolvable id included, so their 404 must not read as "a missing database only".
+   */
+  @Test
+  void theDegradingOperationsDeclareThatASessionOfAnotherDatabaseAnswers404() {
+    final List<Operation> degrading = List.of(
+        openAPI.getPaths().get("/api/v1/query/{database}/{language}/{command}").getGet(),
+        openAPI.getPaths().get("/api/v1/begin/{database}").getPost(),
+        openAPI.getPaths().get("/api/v1/commit/{database}").getPost(),
+        openAPI.getPaths().get("/api/v1/rollback/{database}").getPost());
+    for (final Operation operation : degrading)
+      assertThat(operation.getResponses().get("404").getDescription()).as(operation.getOperationId())
+          .contains("begun on another database").contains("left as it was");
+  }
+
+  /** Issue #10164: 'terminate query', 'terminate queries tag' and 'terminate transaction' read 'wait' from the payload. */
+  @Test
+  void commandRequestDeclaresTheTerminateWait() {
+    final Schema<?> wait = (Schema<?>) openAPI.getComponents().getSchemas().get("CommandRequest").getProperties().get("wait");
+
+    assertThat(wait).as("CommandRequest.wait").isNotNull();
+    assertThat(wait.getType()).isEqualTo("integer");
+    assertThat(wait.getDescription()).contains("terminate transaction").contains("5000").contains("10000");
+  }
+
+  /** Issue #10164: POST /api/v1/server declared QueryResponse for every command, so the running-work answers were undescribed. */
+  @Test
+  void serverCommandDescribesTheRunningWorkAnswers() {
+    final Operation post = openAPI.getPaths().get("/api/v1/server").getPost();
+    assertThat(post.getResponses().get("200").getContent().get("application/json").getSchema().get$ref())
+        .isEqualTo("#/components/schemas/ServerCommandResponse");
+
+    final Map<String, Schema> schemas = openAPI.getComponents().getSchemas();
+    final Schema<?> result = (Schema<?>) schemas.get("ServerCommandResponse").getProperties().get("result");
+    assertThat(result.getAnyOf().stream().map(branch -> branch.get$ref() != null ? branch.get$ref()
+        : branch.getItems() != null && branch.getItems().get$ref() != null ? branch.getItems().get$ref() : String.valueOf(branch.getType())))
+        .contains("#/components/schemas/RunningQuery", "#/components/schemas/TransactionSession",
+            "#/components/schemas/TerminationStatus");
+
+    assertThat(schemas.get("RunningQuery").getProperties()).containsKeys("id", "text", "elapsedMs", "terminating", "sessionId", "tag");
+    assertThat(schemas.get("TransactionSession").getProperties()).containsKeys("id", "user", "idleMs", "busy", "runningQueries");
+    final Schema<?> status = (Schema<?>) schemas.get("TerminationStatus").getProperties().get("status");
+    assertThat(status.getEnum().stream().map(String::valueOf)).containsExactlyInAnyOrder("terminated", "completed", "terminating", "not found");
+  }
+
+  /** Issue #15629: 'trigger backup' answers its fields beside 'result', not in it, and an older leader answers only the first two. */
+  @Test
+  void serverCommandDeclaresTheFieldsOfATriggeredBackupBesideTheResult() {
+    final Schema<?> response = openAPI.getComponents().getSchemas().get("ServerCommandResponse");
+    final Map<String, Schema> properties = response.getProperties();
+
+    for (final String name : List.of("backupFile", "server", "fileName", "sha256"))
+      assertThat(properties.get(name)).as(name).isNotNull().satisfies(property -> assertThat(property.getType()).isEqualTo("string"));
+    assertThat(properties.get("size")).isNotNull().satisfies(property -> assertThat(property.getType()).isEqualTo("integer"));
+    assertThat(response.getRequired()).containsExactly("result");
+    assertThat(properties.get("result").getDescription()).doesNotContain("trigger backup");
+    assertThat(properties.get("server").getDescription()).contains("must not guess the node");
+  }
+
+  @Test
+  void rollbackWarnsThatALostOrStaleSessionIdIsASilentNoOp() {
+    for (final String path : List.of("/api/v1/rollback/{database}")) {
       final Operation post = openAPI.getPaths().get(path).getPost();
       final Parameter header = post.getParameters().stream()
           .filter(p -> "arcadedb-session-id".equals(p.getName()))
@@ -542,5 +724,167 @@ class CoreApiSpecTest {
             .contains("X-ArcadeDB-Read-After");
       }
     }
+  }
+
+  /*
+   * Issue #7400, contract surface 2: the cluster pair is dispatched by
+   * {@code PostServerCommandHandler} but neither half appeared in the {@code POST /api/v1/server}
+   * command list the spec publishes, so a client reading only the spec could not know the verbs exist
+   * on this transport at all.
+   * <p>
+   * The pair is asserted together rather than {@code connect cluster} alone: the omission this catches
+   * is a verb dispatched by the handler and missing from the spec, and that was true of both halves.
+   */
+  // Regression: #7400 the server command list names the cluster connect/disconnect pair
+  @Test
+  void theServerCommandListNamesTheClusterPair() {
+    final Operation post = openAPI.getPaths().get("/api/v1/server").getPost();
+
+    assertThat(post.getOperationId()).isEqualTo("executeServerCommand");
+    assertThat(post.getDescription())
+        .as("both halves of the cluster pair are dispatched by PostServerCommandHandler and must be documented")
+        .contains("connect cluster")
+        .contains("disconnect cluster");
+  }
+
+  /*
+   * Issue #7570: everything <em>about</em> a bulk load was documented - non-atomicity, the partial-commit counters,
+   * {@code bytesRead} verification, the streaming acknowledgement protocol - except what to send. All three request
+   * media types declared {@code type: string}, so none of {@code @type}, {@code @class}, {@code @id}, {@code @from} or
+   * {@code @to} appeared anywhere in the contract and every client in every language had to reverse-engineer the
+   * payload. The gRPC sibling {@code GraphBatchRecord} has been schematized since it shipped; only the HTTP encoding of
+   * the same model was not.
+   * <p>
+   * The two line shapes are now a {@code oneOf} discriminated on {@code @type}, following the convention the spec
+   * already uses for its NDJSON <em>responses</em> ({@code NdJsonQueryEvent}, {@code NdJsonBatchEvent}): the media-type
+   * schema is the schema of one line, because OpenAPI 3.0 cannot say "newline-delimited instances of this" for a
+   * request body.
+   */
+  private static final String BATCH_PATH = "/api/v1/batch/{database}";
+
+
+  // Regression: #7570 the batch request body names its line schema instead of an opaque string
+  /** The defect as reported: three media types, one {@code type: string} between them. */
+  @Test
+  void theJsonLineMediaTypesReferenceTheLineSchemaInsteadOfAnOpaqueString() {
+    final Map<String, MediaType> content = batchOperation().getRequestBody().getContent();
+
+    assertThat(content).containsKeys("application/x-ndjson", "application/jsonl", "text/csv");
+
+    for (final String mediaType : List.of("application/x-ndjson", "application/jsonl")) {
+      final Schema<?> schema = content.get(mediaType).getSchema();
+      assertThat(schema.get$ref())
+          .as("%s must name the line schema so a generated client can type the payload", mediaType)
+          .isEqualTo("#/components/schemas/BatchLine");
+    }
+  }
+
+  // Regression: #7570 the batch request body names its line schema instead of an opaque string
+  /** A generated client picks the branch by the discriminator, so the mapping has to name every accepted spelling. */
+  @Test
+  void theLineSchemaIsAOneOfDiscriminatedOnAtType() {
+    final Schema<?> line = schema("BatchLine");
+
+    assertThat(line.getOneOf()).as("a vertex line and an edge line are different shapes").hasSize(2);
+    assertThat(line.getOneOf()).extracting(Schema::get$ref)
+        .containsExactly("#/components/schemas/BatchVertexLine", "#/components/schemas/BatchEdgeLine");
+
+    assertThat(line.getDiscriminator()).isNotNull();
+    assertThat(line.getDiscriminator().getPropertyName()).isEqualTo("@type");
+    assertThat(line.getDiscriminator().getMapping())
+        .as("the parsers accept the short spellings too, so the contract has to map them")
+        .containsEntry("vertex", "#/components/schemas/BatchVertexLine")
+        .containsEntry("v", "#/components/schemas/BatchVertexLine")
+        .containsEntry("edge", "#/components/schemas/BatchEdgeLine")
+        .containsEntry("e", "#/components/schemas/BatchEdgeLine");
+  }
+
+  // Regression: #7570 the batch request body names its line schema instead of an opaque string
+  /** The control keys the issue could not find anywhere in the contract. */
+  @Test
+  void theVertexLineNamesItsControlKeysAndRequiresTheOnesTheParserRequires() {
+    final Schema<?> vertex = schema("BatchVertexLine");
+
+    assertThat(vertex.getProperties()).containsKeys("@type", "@class", "@id");
+    assertThat(vertex.getRequired())
+        .as("JsonlBatchRecordStream.parseLine throws when either is missing")
+        .containsExactlyInAnyOrder("@type", "@class");
+    assertThat(vertex.getProperties().get("@type").getEnum()).containsExactly("vertex", "v");
+  }
+
+  // Regression: #7570 the batch request body names its line schema instead of an opaque string
+  @Test
+  void theEdgeLineNamesItsEndpointsAndRequiresThem() {
+    final Schema<?> edge = schema("BatchEdgeLine");
+
+    assertThat(edge.getProperties()).containsKeys("@type", "@class", "@from", "@to");
+    assertThat(edge.getRequired())
+        .as("an edge with no @from or no @to is refused at the line")
+        .containsExactlyInAnyOrder("@type", "@class", "@from", "@to");
+    assertThat(edge.getProperties().get("@type").getEnum()).containsExactly("edge", "e");
+  }
+
+  // Regression: #7570 the batch request body names its line schema instead of an opaque string
+  /**
+   * The half of the contract that turns the silent-corruption report into a document a client can read: properties
+   * sit flat beside the control keys, and the nested form the {@code GraphBatchRecord} {@code properties} map invites
+   * is refused rather than stored.
+   */
+  @Test
+  void bothLineShapesSayPropertiesAreFlatAndThatTheNestedFormIsRefused() {
+    for (final String name : List.of("BatchVertexLine", "BatchEdgeLine")) {
+      final Schema<?> line = schema(name);
+
+      assertThat(line.getAdditionalProperties())
+          .as("%s must allow the arbitrary property keys a schemaless load carries", name)
+          .isNotNull();
+      assertThat(line.getDescription())
+          .as("%s must say where the properties go", name)
+          .contains("flat")
+          .contains("properties");
+    }
+  }
+
+  // Regression: #7570 the batch request body names its line schema instead of an opaque string
+  /** An unrecognised control key is refused now, so the contract has to say the namespace is reserved. */
+  @Test
+  void theRequestBodyDescribesTheReservedAtPrefixAndTheCsvGrammar() {
+    final String description = batchOperation().getRequestBody().getDescription();
+
+    assertThat(description)
+        .as("the @ namespace is reserved and an unknown key in it is a 400")
+        .contains("@");
+
+    // Both parsers match the control keys with equals() and an exact switch, while only the CSV boolean literals
+    // go through equalsIgnoreCase. A client cannot guess that asymmetry, and under the new refusal '@Type' is a
+    // 400 rather than a silently stored property, so the contract has to state it.
+    assertThat(description)
+        .as("control-key matching is case-sensitive and the contract must say so")
+        .contains("case-sensitiv");
+
+    final Schema<?> csv = batchOperation().getRequestBody().getContent().get("text/csv").getSchema();
+    assertThat(csv.getDescription())
+        .as("'Header row followed by data rows' did not say how a header names @class or an edge's endpoints")
+        .contains("@type")
+        .contains("@class")
+        .contains("---");
+  }
+
+  // Regression: #7570 the batch request body names its line schema instead of an opaque string
+  /** The 400 already existed; it now has to name this cause, or a client cannot tell it from a malformed line. */
+  @Test
+  void theBadRequestResponseNamesTheReservedKeyRefusal() {
+    assertThat(batchOperation().getResponses().get("400").getDescription())
+        .contains("reserved");
+  }
+
+  private Operation batchOperation() {
+    return openAPI.getPaths().get(BATCH_PATH).getPost();
+  }
+
+  private Schema<?> schema(final String name) {
+    final Schema<?> schema = openAPI.getComponents().getSchemas().get(name);
+    assertThat(schema).as("component schema %s", name).isNotNull();
+    return schema;
   }
 }

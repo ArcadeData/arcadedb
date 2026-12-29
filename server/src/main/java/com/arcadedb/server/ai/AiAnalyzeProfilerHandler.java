@@ -21,6 +21,7 @@ package com.arcadedb.server.ai;
 import com.arcadedb.Constants;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.BoundedHttpExchange;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
@@ -29,6 +30,7 @@ import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.http.handler.ExecutionResponse;
 import com.arcadedb.server.info.SchemaInfo;
 import com.arcadedb.server.security.ServerSecurityUser;
+import com.arcadedb.server.support.SupportPortalException;
 import io.undertow.server.HttpServerExchange;
 
 import java.io.IOException;
@@ -63,11 +65,19 @@ public class AiAnalyzeProfilerHandler extends AbstractServerHttpHandler {
 
   private final ArcadeDBServer server;
   private final AiConfiguration config;
+  private final AiPortal        portal;
 
   public AiAnalyzeProfilerHandler(final HttpServer httpServer, final ArcadeDBServer server, final AiConfiguration config) {
+    this(httpServer, server, config, new AiPortal(server, config));
+  }
+
+  /** @param portal where the analysis comes from when the server is connected to the customer portal */
+  public AiAnalyzeProfilerHandler(final HttpServer httpServer, final ArcadeDBServer server, final AiConfiguration config,
+      final AiPortal portal) {
     super(httpServer);
     this.server = server;
     this.config = config;
+    this.portal = portal;
   }
 
   @Override
@@ -77,7 +87,8 @@ public class AiAnalyzeProfilerHandler extends AbstractServerHttpHandler {
 
   @Override
   protected ExecutionResponse execute(final HttpServerExchange exchange, final ServerSecurityUser user, final JSONObject payload) {
-    if (!config.isConfigured())
+    final AiPortal.Source source = portal.source();
+    if (source == AiPortal.Source.NONE)
       return new ExecutionResponse(400,
           new JSONObject().put("error", "AI assistant is not configured. Please configure config/ai.json.").toString());
 
@@ -90,7 +101,10 @@ public class AiAnalyzeProfilerHandler extends AbstractServerHttpHandler {
 
     try {
       // Collect schemas for all databases referenced in profiler data
-      final JSONObject schemas = collectDatabaseSchemas(profilerData, user);
+      final JSONObject schemas = collectDatabaseSchemas(profilerData, user, AiRunningQuery.clientOf(exchange));
+
+      if (source == AiPortal.Source.PORTAL)
+        return analyzeThroughPortal(profilerData, schemas);
 
       final JSONObject gatewayRequest = new JSONObject();
       gatewayRequest.put("profilerData", profilerData);
@@ -112,6 +126,8 @@ public class AiAnalyzeProfilerHandler extends AbstractServerHttpHandler {
       throw e;
     } catch (final AiTokenException e) {
       return new ExecutionResponse(e.getHttpStatus(), e.getJsonResponse());
+    } catch (final SupportPortalException e) {
+      return AiChatHandler.portalError(e);
     } catch (final ConnectException | HttpConnectTimeoutException e) {
       LogManager.instance().log(this, Level.WARNING, "AI gateway unreachable: %s", e.getMessage());
       return new ExecutionResponse(503, new JSONObject()//
@@ -134,11 +150,43 @@ public class AiAnalyzeProfilerHandler extends AbstractServerHttpHandler {
     }
   }
 
+  /** The analysis as one turn without tools (contract mode {@code profiler}); the answer is collected and returned as JSON. */
+  private ExecutionResponse analyzeThroughPortal(final JSONObject profilerData, final JSONObject schemas) throws Exception {
+    final AiPortalClient client = portal.client();
+    if (client == null)
+      return new ExecutionResponse(400, new JSONObject().put("error", "AI assistant is not configured.").toString());
+
+    // The contract: the capture itself under 'profiler', the schemas of the databases it names beside it
+    final JSONObject request = new JSONObject().put("mode", "profiler").put("message", "Analyze this profiler capture.")
+        .put("profiler", profilerData);
+    if (schemas.length() > 0)
+      request.put("schemas", schemas);
+
+    final AiPortalChat.Answer answer = new AiPortalChat(client, gatewayTimeoutMs).run(request, null, new AiPortalChat.Sink() {
+      @Override
+      public void open() {
+      }
+
+      @Override
+      public void event(final JSONObject event) {
+      }
+
+      @Override
+      public void heartbeat() {
+      }
+    });
+    final JSONObject result = new JSONObject().put("response", answer.response());
+    if (answer.commands().length() > 0)
+      result.put("commands", answer.commands());
+    return new ExecutionResponse(200, result.toString());
+  }
+
   /**
    * Extracts unique database names from the profiler data (from queries and summary)
    * and fetches the schema for each one the user has access to.
    */
-  private JSONObject collectDatabaseSchemas(final JSONObject profilerData, final ServerSecurityUser user) {
+  private JSONObject collectDatabaseSchemas(final JSONObject profilerData, final ServerSecurityUser user,
+      final RunningQuery.Client client) {
     final JSONObject schemas = new JSONObject();
     final Set<String> dbNames = new HashSet<>();
 
@@ -172,7 +220,8 @@ public class AiAnalyzeProfilerHandler extends AbstractServerHttpHandler {
       if (!user.canAccessToDatabase(dbName))
         continue;
       try {
-        schemas.put(dbName, SchemaInfo.forUser(server, user, dbName));
+        schemas.put(dbName, AiRunningQuery.run(server, user, client, dbName, false, AiRunningQuery.PROTOCOL, "get_schema",
+            () -> SchemaInfo.forUser(server, user, dbName)));
       } catch (final Exception e) {
         LogManager.instance().log(this, Level.FINE, "Could not fetch schema for database '%s': %s", dbName, e.getMessage());
       }
@@ -191,10 +240,10 @@ public class AiAnalyzeProfilerHandler extends AbstractServerHttpHandler {
         .build();
 
     final HttpResponse<String> response = BoundedHttpExchange.send(HTTP_CLIENT, request,
-        HttpResponse.BodyHandlers.ofString(), gatewayTimeoutMs);
+        AiChatHandler.limitedBody(), gatewayTimeoutMs);
 
     if (response.statusCode() == 401 || response.statusCode() == 403) {
-      final JSONObject errBody = new JSONObject(response.body());
+      final JSONObject errBody = AiChatHandler.refusalBody(response.body());
       final String code = errBody.getString("code", "token_invalid");
       final String errorMsg = errBody.getString("error", "Invalid or expired subscription token");
       final JSONObject errorResponse = new JSONObject();
@@ -204,8 +253,8 @@ public class AiAnalyzeProfilerHandler extends AbstractServerHttpHandler {
     }
 
     if (response.statusCode() != 200)
-      throw new RuntimeException("Gateway returned status " + response.statusCode() + ": " + response.body());
+      throw new RuntimeException("Gateway returned status " + response.statusCode() + ": " + AiChatHandler.excerpt(response.body()));
 
-    return new JSONObject(response.body());
+    return AiChatHandler.parseAnswer(response.body());
   }
 }

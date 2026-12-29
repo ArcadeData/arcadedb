@@ -19,15 +19,21 @@
 package com.arcadedb.mcp.tools;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.mcp.MCPToolArgumentException;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.mcp.MCPConfiguration;
+import com.arcadedb.mcp.MCPDispatcher;
+import com.arcadedb.mcp.MCPRefusalException;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.ArrayList;
@@ -46,6 +52,7 @@ public class SampleRecordsTool {
   public static JSONObject getDefinition() {
     return new JSONObject()
         .put("name", "sample_records")
+        .put("annotations", MCPToolUtils.annotations("Sample records", true, false, true, false))
         .put("description",
             "Return the first records in storage order from at most 20 selected database types so an agent can inspect "
                 + "actual value shapes. This is not a random or representative sample. When types is omitted, edge types "
@@ -72,15 +79,26 @@ public class SampleRecordsTool {
             .put("required", new JSONArray().put("database")));
   }
 
+  /** Charges the answer only while it is built: for a caller that does not keep it accounted while it is sent. */
   public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
       final MCPConfiguration config) {
+    try (final ResponseHeap heap = new ResponseHeap(MCPDispatcher.HEAP_OPERATION)) {
+      return execute(server, user, args, config, heap);
+    }
+  }
+
+  /**
+   * @param heap what the answer is charged to while it is built, until the caller has sent it
+   */
+  public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
+      final MCPConfiguration config, final ResponseHeap heap) {
     if (!config.isAllowReads())
-      throw new SecurityException("Read operations are not allowed by MCP configuration");
+      throw new MCPRefusalException("Read operations are not allowed by MCP configuration");
 
     final String databaseName = MCPToolUtils.requireString(args, "database");
-    final int limit = args.getInt("limit", DEFAULT_LIMIT);
+    final int limit = MCPToolUtils.intArgument(args, "limit", DEFAULT_LIMIT);
     if (limit < 1 || limit > MAX_LIMIT)
-      throw new IllegalArgumentException("'limit' must be between 1 and " + MAX_LIMIT);
+      throw new MCPToolArgumentException("'limit' must be between 1 and " + MAX_LIMIT);
 
     final MCPToolUtils.DatabaseAccess access = MCPToolUtils.resolveDatabase(
         server, user, databaseName, config, MCPToolUtils.RequiredAccess.READ);
@@ -95,7 +113,7 @@ public class SampleRecordsTool {
     final JSONObject samples = new JSONObject();
     int recordsReturned = 0;
     for (final String typeName : resolvedTypes.names()) {
-      final JSONArray records = sampleType(database, typeName, limit, serializer);
+      final JSONArray records = sampleType(database, typeName, limit, serializer, heap);
       samples.put(typeName, records);
       recordsReturned += records.length();
     }
@@ -110,28 +128,29 @@ public class SampleRecordsTool {
 
   private static ResolvedTypes resolveTypeNames(final Database database, final String databaseName,
       final JSONObject args) {
-    final List<String> eligibleTypes = database.getSchema().getTypes().stream()
+    // the types the bound principal may read: one its per-type permissions deny is neither sampled nor named
+    final List<String> eligibleTypes = SecurityHelper.readableTypes((DatabaseInternal) database).stream()
         .filter(type -> !(type instanceof EdgeType))
         .map(DocumentType::getName)
         .sorted()
         .toList();
-    final JSONArray requestedTypes = args.getJSONArray("types", null);
+    final String[] requestedTypes = MCPToolUtils.optionalStringArray(args, "types", "'types' must contain only non-blank type names");
     if (requestedTypes == null) {
       return new ResolvedTypes(
           eligibleTypes.stream().limit(MAX_TYPES).toList(),
           eligibleTypes.size(),
           eligibleTypes.size() > MAX_TYPES);
     }
-    if (requestedTypes.length() > MAX_TYPES)
-      throw new IllegalArgumentException("'types' must contain at most " + MAX_TYPES + " entries");
+    if (requestedTypes.length > MAX_TYPES)
+      throw new MCPToolArgumentException("'types' must contain at most " + MAX_TYPES + " entries");
 
     final LinkedHashSet<String> typeNames = new LinkedHashSet<>();
-    for (int i = 0; i < requestedTypes.length(); i++) {
-      final String typeName = requestedTypes.getString(i);
-      if (typeName == null || typeName.isBlank())
-        throw new IllegalArgumentException("'types' must contain only non-blank type names");
-      if (!database.getSchema().existsType(typeName))
-        throw new IllegalArgumentException(
+    for (final String typeName : requestedTypes) {
+      if (typeName.isBlank())
+        throw new MCPToolArgumentException("'types' must contain only non-blank type names");
+      if (!database.getSchema().existsType(typeName) || !SecurityHelper.isReadable((DatabaseInternal) database,
+          database.getSchema().getType(typeName)))
+        throw new MCPToolArgumentException(
             "Type '" + typeName + "' does not exist in database '" + databaseName + "'");
       typeNames.add(typeName);
     }
@@ -140,11 +159,11 @@ public class SampleRecordsTool {
   }
 
   private static JSONArray sampleType(final Database database, final String typeName, final int limit,
-      final JsonSerializer serializer) {
+      final JsonSerializer serializer, final ResponseHeap heap) {
     final String query = "SELECT FROM " + MCPToolUtils.quoteIdentifier("type name", typeName) + " LIMIT " + limit;
     final QueryEngine.AnalyzedQuery analyzed = database.getQueryEngine("sql").analyze(query);
-    if (!analyzed.isIdempotent())
-      throw new SecurityException("Generated sample query is not read-only");
+    if (!analyzed.writesNothing())
+      throw new MCPRefusalException("Generated sample query is not read-only");
 
     // Reuse the already-parsed statement when possible (SQL). For other engines analyzed.execute()
     // returns null and the query is re-parsed by database.query().
@@ -152,7 +171,7 @@ public class SampleRecordsTool {
     final ResultSet analyzedResultSet = analyzed.execute(Collections.emptyMap());
     try (final ResultSet resultSet = analyzedResultSet != null ? analyzedResultSet : database.query("sql", query)) {
       while (resultSet.hasNext())
-        records.put(serializer.serializeResult(database, resultSet.next()));
+        records.put(serializer.serializeResult(database, resultSet.next(), heap.encodingBudget(database)));
     }
     return records;
   }

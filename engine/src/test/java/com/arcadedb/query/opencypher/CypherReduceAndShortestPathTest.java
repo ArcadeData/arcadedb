@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -217,9 +218,9 @@ class CypherReduceAndShortestPathTest extends TestHelper {
 
     final Object path = result.getProperty("p");
     assertThat(path).isNotNull();
-    assertThat(path).isInstanceOf(List.class);
+    assertThat(path).isInstanceOf(TraversalPath.class);
 
-    final List<?> pathList = (List<?>) path;
+    final List<?> pathList = ((TraversalPath) path).toAlternatingList();
     // Path should be: Alice, edge, Bob, edge, Charlie, edge, David (4 nodes + 3 edges = 7)
     assertThat(pathList.size()).isEqualTo(7);
     assertThat(pathList.get(0)).isInstanceOf(Vertex.class);
@@ -243,9 +244,9 @@ class CypherReduceAndShortestPathTest extends TestHelper {
 
     final Object path = result.getProperty("p");
     assertThat(path).isNotNull();
-    assertThat(path).isInstanceOf(List.class);
+    assertThat(path).isInstanceOf(TraversalPath.class);
 
-    final List<?> pathList = (List<?>) path;
+    final List<?> pathList = ((TraversalPath) path).toAlternatingList();
     // Path should be: Alice, edge, Bob (2 nodes + 1 edge = 3)
     assertThat(pathList.size()).isEqualTo(3);
 
@@ -254,11 +255,20 @@ class CypherReduceAndShortestPathTest extends TestHelper {
 
   @Test
   void shortestPathSameNode() {
-    // Path from a node to itself
-    final ResultSet resultSet = database.query("opencypher",
+    // Path from a node to itself: the zero-length path is the only shortest one, and it answers only a pattern whose
+    // minimum is zero. [*] declares at least one hop, so it has no row (issues #7017, #11913).
+    try (final ResultSet resultSet = database.query("opencypher",
         """
         MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Alice'}), \
         p = shortestPath((a)-[:KNOWS*]-(b)) \
+        RETURN p""")) {
+      assertThat(resultSet.hasNext()).isFalse();
+    }
+
+    final ResultSet resultSet = database.query("opencypher",
+        """
+        MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Alice'}), \
+        p = shortestPath((a)-[:KNOWS*0..]-(b)) \
         RETURN p""");
 
     assertThat(resultSet.hasNext()).isTrue();
@@ -266,9 +276,9 @@ class CypherReduceAndShortestPathTest extends TestHelper {
 
     final Object path = result.getProperty("p");
     assertThat(path).isNotNull();
-    assertThat(path).isInstanceOf(List.class);
+    assertThat(path).isInstanceOf(TraversalPath.class);
 
-    final List<?> pathList = (List<?>) path;
+    final List<?> pathList = ((TraversalPath) path).toAlternatingList();
     // Path to self should be just the node itself (resolved as Vertex)
     assertThat(pathList.size()).isEqualTo(1);
     assertThat(pathList.get(0)).isInstanceOf(Vertex.class);
@@ -326,9 +336,9 @@ class CypherReduceAndShortestPathTest extends TestHelper {
 
     final Object path = result.getProperty("p");
     assertThat(path).isNotNull();
-    assertThat(path).isInstanceOf(List.class);
+    assertThat(path).isInstanceOf(TraversalPath.class);
 
-    final List<?> pathList = (List<?>) path;
+    final List<?> pathList = ((TraversalPath) path).toAlternatingList();
     // Path should be: Alice, edge, Bob, edge, Eve (3 nodes + 2 edges = 5)
     assertThat(pathList.size()).isEqualTo(5);
 

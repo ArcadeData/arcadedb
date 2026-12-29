@@ -34,9 +34,22 @@ public interface FormatImporter {
   void load(SourceSchema sourceSchema, AnalyzedEntity.EntityType entityType, Parser parser, DatabaseInternal database, ImporterContext context,
       ImporterSettings settings) throws IOException;
 
+  /**
+   * Analyzes the source and answers its schema, never {@code null}: a source that cannot be analyzed is an exception, which is
+   * what reaches the caller of the import (issue #11309).
+   */
   SourceSchema analyze(AnalyzedEntity.EntityType entityType, Parser parser, ImporterSettings settings, AnalyzedSchema analyzedSchema) throws IOException;
 
   String getFormat();
+
+  /**
+   * Refuses an analyzed source the format cannot load into the database as it is. Called after the analysis and before any type or
+   * property is created from it, so a refused source leaves the schema as it was.
+   */
+  default void checkSchema(final AnalyzedSchema analyzedSchema, final AnalyzedEntity.EntityType entityType, final DatabaseInternal database,
+      final ImporterContext context) {
+    // NOTHING TO CHECK BY DEFAULT: A FORMAT OVERRIDES THIS TO REFUSE A SOURCE
+  }
 
   default void printProgress(final ImporterSettings settings, final ImporterContext context, final Source source, final Parser parser,
       final ConsoleLogger logger) {

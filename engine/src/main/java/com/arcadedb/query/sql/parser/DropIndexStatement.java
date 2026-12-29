@@ -22,13 +22,20 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.MultiTypeIndexes;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityDatabaseUser;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -51,25 +58,62 @@ public class DropIndexStatement extends DDLStatement {
 
   @Override
   public ResultSet executeDDL(final CommandContext context) {
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final InternalResultSet rs = new InternalResultSet();
     final Database db = context.getDatabase();
 
     if (all) {
-      for (final Index idx : db.getSchema().getIndexes()) {
-        db.getSchema().dropIndex(idx.getName());
+      // ONE statement, ONE drop (issue #10734): asked one index at a time, a refusal of the Nth came after the ones before it were
+      // already gone, and said "Nothing was changed". dropIndexes() asks every index and probes every file before the first drop.
+      // A bucket sub-index goes with its type index, so only the indexes that are not part of another are named
+      final Index[] indexes = db.getSchema().getIndexes();
+      final List<String> toDrop = new ArrayList<>(indexes.length);
+      for (final Index idx : indexes)
+        if (!(idx instanceof IndexInternal internal) || internal.getTypeIndex() == null)
+          toDrop.add(idx.getName());
 
+      // the logical indexes over several types (issue #11014) are read first: their per-type indexes go with the rest, and the names
+      // are forgotten once they have
+      final List<MultiTypeIndexes.Entry> logicalIndexes = MultiTypeIndexes.entries(db.getSchema());
+      // the definitions of the indexes a truncate dropped and did not create again go too, in the same save (issue #14339): left, the
+      // next open would create them again
+      final List<String> forgotten = db.getSchema().getEmbedded().dropIndexesForgettingPendingRebuilds(toDrop);
+      for (final MultiTypeIndexes.Entry logical : logicalIndexes)
+        MultiTypeIndexes.remove(db.getSchema(), logical.name());
+
+      final List<String> dropped = new ArrayList<>(indexes.length + forgotten.size());
+      for (final Index idx : indexes)
+        dropped.add(idx.getName());
+      dropped.addAll(forgotten);
+      for (final String droppedName : dropped) {
         final ResultInternal result = new ResultInternal(db);
         result.setProperty("operation", "drop index");
-        result.setProperty("bucketName", idx.getName());
+        result.setProperty("indexName", droppedName);
+        // kept for the clients that read it before indexName was added: it is the index name, not a bucket's
+        result.setProperty("bucketName", droppedName);
         rs.add(result);
       }
 
     } else {
-      if (!db.getSchema().existsIndex(name.getValue()) && !ifExists) {
-        throw new CommandExecutionException("Index not found: " + name.getValue());
-      }
-
-      db.getSchema().dropIndex(name.getValue());
+      final Schema schema = db.getSchema();
+      final String indexName = name.getValue();
+      // The name of a logical index over several types (issue #11014): what its statement built goes with the name. An index name is
+      // unique across the database, so a name that is an index is not a logical one
+      final MultiTypeIndexes.Entry logical = schema.existsIndex(indexName) ? null : MultiTypeIndexes.find(schema, indexName);
+      if (logical != null)
+        MultiTypeIndexes.drop(schema, logical);
+      else if (schema.existsIndex(indexName)) {
+        // dropping a member alone would leave the logical index naming it, and covering fewer types than it says
+        MultiTypeIndexes.requireNotMember(schema, indexName);
+        // the bucket index of a type index goes with the type index, never alone (#11303)
+        TypeIndex.requireNotABucketIndex(schema, indexName);
+        schema.dropIndex(indexName);
+      } else if (!schema.getEmbedded().forgetPendingIndexRebuild(indexName) && !ifExists)
+        // neither an index nor the definition of one a truncate dropped and did not create again, which the test discards (#14339)
+        throw new SchemaException("Index not found: " + indexName);
+      // IF EXISTS on an index that does not exist changes nothing: dropIndex() still opened a schema session, saved schema.json and,
+      // on an HA cluster, shipped a schema entry every follower applied (issue #11815)
 
       final ResultInternal result = new ResultInternal();
       result.setProperty("operation", "drop index");

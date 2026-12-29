@@ -18,9 +18,11 @@
  */
 package com.arcadedb.server.http.handler;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.engine.timeseries.AggregationType;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.engine.timeseries.TagFilter;
+import com.arcadedb.engine.timeseries.TimeBucketGrid;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway.TypeResolution;
 import com.arcadedb.serializer.json.JSONArray;
@@ -104,7 +106,7 @@ final class TimeSeriesHandlerUtils {
     try {
       return owner.getJSONObject(name);
     } catch (final JSONException e) {
-      throw wrongType(path, "a JSON object", owner.opt(name), e);
+      throw wrongType(path, "a JSON object", peek(owner, name), e);
     }
   }
 
@@ -117,7 +119,7 @@ final class TimeSeriesHandlerUtils {
     try {
       return owner.getJSONArray(name);
     } catch (final JSONException e) {
-      throw wrongType(path, "a JSON array", owner.opt(name), e);
+      throw wrongType(path, "a JSON array", peek(owner, name), e);
     }
   }
 
@@ -130,7 +132,7 @@ final class TimeSeriesHandlerUtils {
     try {
       return owner.getString(name);
     } catch (final JSONException e) {
-      throw wrongType(path, "a string", owner.opt(name), e);
+      throw wrongType(path, "a string", peek(owner, name), e);
     }
   }
 
@@ -141,6 +143,15 @@ final class TimeSeriesHandlerUtils {
     if (owner.isNull(name))
       throw missingMember(path, "a number");
     return readLong(owner, name, path);
+  }
+
+  /**
+   * The bucket grid offset of an aggregation member: its optional {@code bucketOrigin}, in epoch milliseconds, reduced
+   * modulo the interval the way {@link TimeBucketGrid#normalizeOffset} defines it (issue #8798). Absent means the
+   * epoch-aligned grid every client has always had.
+   */
+  static long optBucketOffset(final JSONObject aggJson, final long bucketInterval, final String path) {
+    return TimeBucketGrid.normalizeOffset(optLong(aggJson, "bucketOrigin", 0L, path + ".bucketOrigin"), bucketInterval);
   }
 
   /**
@@ -183,7 +194,7 @@ final class TimeSeriesHandlerUtils {
     try {
       return owner.getString(name);
     } catch (final JSONException e) {
-      throw wrongType(path, "a string", owner.opt(name), e);
+      throw wrongType(path, "a string", peek(owner, name), e);
     }
   }
 
@@ -261,7 +272,7 @@ final class TimeSeriesHandlerUtils {
    * two refused it.
    */
   private static long readLong(final JSONObject owner, final String name, final String path) {
-    final Object received = owner.opt(name);
+    final Object received = peek(owner, name);
 
     // Before the parse, because BigDecimal's cost grows with the digit count and the body limit was the only
     // other bound on it. Only a STRING can be long in the first place - an extreme value written as a JSON
@@ -336,6 +347,18 @@ final class TimeSeriesHandlerUtils {
 
   static IllegalArgumentException missingMember(final String path, final String kind) {
     return new IllegalArgumentException("'" + path + "' is required and must be " + kind);
+  }
+
+  /**
+   * The member as the JSON layer reads it, or a short stand-in when the layer itself refuses it: a number token with an extreme exponent
+   * or thousands of digits is refused when it is read, and that refusal is reported as the same "must be a ..." client error.
+   */
+  private static Object peek(final JSONObject owner, final String name) {
+    try {
+      return owner.opt(name);
+    } catch (final JSONException e) {
+      return "a number the JSON parser refused (too large)";
+    }
   }
 
   private static IllegalArgumentException wrongType(final String path, final String kind, final Object received,
@@ -425,17 +448,19 @@ final class TimeSeriesHandlerUtils {
 
   /**
    * Builds the conjunction of a {@code tags} request object: every name/value pair becomes an ANDed condition.
+   * {@code database} reads a DATE/DATETIME value given as text as the {@code INSERT} that wrote it did (issue #9879).
    *
    * @throws IllegalArgumentException if a name resolves to no TAG column of the type, or a value cannot be
    *                                  stored as a tag. See {@link TimeSeriesGateway#andTag}
    */
-  static TagFilter buildTagFilter(final JSONObject tagsJson, final List<ColumnDefinition> columns) {
+  static TagFilter buildTagFilter(final Database database, final JSONObject tagsJson,
+      final List<ColumnDefinition> columns) {
     if (tagsJson == null || tagsJson.keySet().isEmpty())
       return null;
 
     TagFilter filter = null;
     for (final String tagName : tagsJson.keySet())
-      filter = TimeSeriesGateway.andTag(filter, tagName, tagsJson.get(tagName), columns);
+      filter = TimeSeriesGateway.andTag(database, filter, tagName, tagsJson.get(tagName), columns);
 
     return filter;
   }
@@ -462,12 +487,14 @@ final class TimeSeriesHandlerUtils {
    * cannot tell apart from a correct filter that matched everything. A blank occurrence is still ignored,
    * because a bare {@code ?tag=} or {@code &tag=&} is what an empty form field produces and says nothing.
    *
+   * @param database  the database the type lives in, which reads a DATE/DATETIME value as the {@code INSERT} did
+   *                  (issue #9879)
    * @param tagParams every occurrence of the parameter, in the order the request carried them; may be
    *                  {@code null} or empty, which yields no filter
    *
    * @throws IllegalArgumentException if an occurrence carries no {@code ':'} separator, or names no TAG column
    */
-  static TagFilter buildTagFilterFromQueryParams(final Collection<String> tagParams,
+  static TagFilter buildTagFilterFromQueryParams(final Database database, final Collection<String> tagParams,
       final List<ColumnDefinition> columns) {
     if (tagParams == null || tagParams.isEmpty())
       return null;
@@ -482,7 +509,7 @@ final class TimeSeriesHandlerUtils {
         throw new IllegalArgumentException("The 'tag' parameter must be in 'name:value' form: received '"
             + truncate(tagParam) + "'");
 
-      filter = TimeSeriesGateway.andTag(filter, tagParam.substring(0, colonIdx),
+      filter = TimeSeriesGateway.andTag(database, filter, tagParam.substring(0, colonIdx),
           tagParam.substring(colonIdx + 1), columns);
     }
 
@@ -567,19 +594,31 @@ final class TimeSeriesHandlerUtils {
    * "the maximum number of rows a single HTTP response may carry", and a per-read ceiling would let a request with
    * twenty targets return twenty times it - which is the hole, not a narrower version of it.
    * <p>
+   * The {@code resultSetLimit} of the user's groups is spread the same way, but it cuts the answer where the ceiling refuses it, as it
+   * does for a SQL query: see {@link #take} and {@link #takeBuckets}.
+   * <p>
    * Not thread-safe, and it does not need to be: both handlers walk their reads sequentially on the request
    * thread.
    */
   static final class RowBudget {
-    private final int ceiling;
-    private       int used;
+    private final int  ceiling;
+    private final long groupLimit;
+    private       int  used;
 
     /**
      * @param ceiling the configured maximum; {@code <= 0} disables the budget, exactly as everywhere else this
      *                setting is read
      */
     RowBudget(final int ceiling) {
+      this(ceiling, -1L);
+    }
+
+    /**
+     * @param groupLimit the most rows the groups of the user let the response carry, negative for no limit
+     */
+    RowBudget(final int ceiling, final long groupLimit) {
       this.ceiling = ceiling;
+      this.groupLimit = groupLimit;
     }
 
     int ceiling() {
@@ -600,16 +639,59 @@ final class TimeSeriesHandlerUtils {
      * that many rows (code review on PR #7720).
      * <p>
      * The off-by-one is what separates a complete response from a truncated one, so it is pinned rather than
-     * merely argued: {@code Issue7663GrafanaPrometheusRowCeilingIT}'s
+     * merely argued: {@code GrafanaPrometheusRowCeilingIT}'s
      * {@code theGrafanaRawBranchServesExactlyTheCeilingAndRefusesOneMore} and
      * {@code thePrometheusReadServesExactlyTheCeilingAndRefusesOneMore} fail if this arithmetic moves in either
      * direction, and {@code RowBudgetTest} covers the edges directly.
      */
     int fetchLimit() {
+      if (groupDecides()) {
+        final long remaining = remainingOfGroup();
+        return remaining >= Integer.MAX_VALUE ? 0 : (int) remaining + 1;
+      }
+      return bucketCeiling();
+    }
+
+    /**
+     * {@link #fetchLimit()} for an aggregation, where only the ceiling can stop the scan: a bucket is complete once the whole range was
+     * read, so the limit of the groups is applied to the finished answer.
+     */
+    int bucketCeiling() {
       if (ceiling <= 0)
         return 0;
       final int remaining = ceiling - used;
       return remaining == Integer.MAX_VALUE ? 0 : remaining + 1;
+    }
+
+    /** Whether the limit of the groups is reached before the ceiling, or with it: the answer is then cut and never refused. */
+    boolean groupDecides() {
+      return groupLimit >= 0 && (ceiling <= 0 || groupLimit <= ceiling);
+    }
+
+    /** How many more rows the limit of the groups lets the response carry. Meaningful when there is one. */
+    long remainingOfGroup() {
+      return groupLimit - used;
+    }
+
+    /**
+     * Charges what the response can carry of the {@code rows} one read returned.
+     *
+     * @return how many of them to answer, or {@code -1} when the response would exceed the ceiling
+     */
+    int take(final int rows) {
+      if (!groupDecides())
+        return charge(rows) ? rows : -1;
+      final int served = (int) Math.min(rows, remainingOfGroup());
+      used += served;
+      return served;
+    }
+
+    /**
+     * {@link #take} for the buckets of an aggregation: past the ceiling the scan stopped before they were complete, so they are refused
+     * whatever the limit of the groups is.
+     */
+    int takeBuckets(final int buckets) {
+      return ceiling > 0 && buckets > ceiling - used ? -1 : take(buckets);
     }
 
     /**

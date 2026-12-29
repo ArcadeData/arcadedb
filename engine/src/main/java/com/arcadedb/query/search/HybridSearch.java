@@ -22,8 +22,12 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.function.sql.vector.SQLFunctionVectorFuse;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.FullTextQueryParseException;
@@ -34,6 +38,8 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.SecurityHelper;
+import com.arcadedb.serializer.JsonEncodingBudget;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -161,6 +167,33 @@ public final class HybridSearch {
     if (expandArgs != null)
       validateExpand(expandArgs);
     validateWeights(args);
+    validateFullTextLeg(args);
+  }
+
+  /**
+   * The shape of the full-text leg, read only when the search runs ({@link #runFullTextLeg}): both members are text, and given
+   * together or not at all. A member of another JSON shape reached {@code getString} there, after the database resolved, and
+   * raised a {@code JSONException} no protocol surface answers as the caller's mistake (issue #11622).
+   */
+  private static void validateFullTextLeg(final JSONObject args) {
+    final boolean hasIndex = !textMember(args, "fulltextIndexName").isBlank();
+    final boolean hasQuery = !textMember(args, "fulltextQuery").isBlank();
+    // Half a leg is always a mistake, and silently dropping it would return a plausible-looking result
+    // set that quietly ignored what the caller asked for.
+    if (hasIndex != hasQuery)
+      throw new IllegalArgumentException(
+          "'fulltextIndexName' and 'fulltextQuery' must be supplied together. Give both to add the full-text leg, "
+              + "or neither to search without it.");
+  }
+
+  /** The text of an optional string member, empty when it is absent or null. */
+  private static String textMember(final JSONObject args, final String name) {
+    final Object value = args.opt(name);
+    if (value == null)
+      return "";
+    if (!(value instanceof String text))
+      throw new IllegalArgumentException("'" + name + "' must be a string");
+    return text;
   }
 
   /**
@@ -175,6 +208,14 @@ public final class HybridSearch {
    * @throws IllegalArgumentException when any argument is missing, malformed or outside its bound
    */
   public static JSONObject search(final Database database, final JSONObject args) {
+    return search(database, args, null);
+  }
+
+  /**
+   * {@link #search(Database, JSONObject)}, the properties of its hits counted against {@code budget} while they are serialized: the
+   * search stops when they do not fit the heap it charges.
+   */
+  public static JSONObject search(final Database database, final JSONObject args, final JsonEncodingBudget budget) {
     validateArguments(args);
 
     final int k = args.getInt("k", VectorLeg.DEFAULT_K);
@@ -189,7 +230,8 @@ public final class HybridSearch {
     // (issue #7394). The full-text half is checked inside runFullTextLeg, as soon as that index resolves.
     final boolean expanding = expandArgs != null;
     if (expanding)
-      requireVertexType(database, vectorQuery.index().typeIndex().getTypeName());
+      for (final TypeIndex member : vectorQuery.index().members())
+        requireVertexType(database, member.getTypeName());
 
     final List<LegRow> vectorLeg = runVectorLeg(database, vectorQuery);
 
@@ -228,7 +270,7 @@ public final class HybridSearch {
     }
 
     final JSONObject response = new JSONObject()
-        .put("vectorIndexName", vectorQuery.index().typeIndex().getName())
+        .put("vectorIndexName", vectorQuery.index().name())
         .put("sparse", vectorQuery.sparse())
         .put("scoring", vectorQuery.index().scoring())
         .put("legs", legs);
@@ -248,11 +290,11 @@ public final class HybridSearch {
             .put("rid", row.rid().toString())
             .put(vectorQuery.sparse() ? "score" : "distance", row.score())
             .put("sources", new JSONArray().put(LEG_VECTOR))
-            .put("properties", serializer.serializeDocument(document)));
+            .put("properties", serializer.serializeDocument(document, budget)));
       }
       response.put("fused", false);
     } else {
-      results = fuse(database, legList, strategy, k, serializer, expansionInfo);
+      results = fuse(database, legList, strategy, k, serializer, expansionInfo, budget);
       response.put("fused", true).put("fusionStrategy", strategy);
     }
 
@@ -312,6 +354,14 @@ public final class HybridSearch {
     if (!EXPAND_DIRECTIONS.contains(direction))
       throw new IllegalArgumentException(
           "expand.direction must be one of " + String.join(", ", EXPAND_DIRECTIONS) + ", got '" + direction + "'");
+
+    // read with getJSONArray when the search runs, after the database resolved: a member of another shape raised a JSONException
+    // there, which no protocol surface answers as the caller's mistake (issue #11622). The names are checked here too, as far as
+    // that needs no schema
+    final Object edgeTypes = expandArgs.opt("edgeTypes");
+    if (edgeTypes != null && !(edgeTypes instanceof JSONArray))
+      throw new IllegalArgumentException("expand.edgeTypes must be an array of edge type names");
+    edgeTypeNames((JSONArray) edgeTypes);
   }
 
   /**
@@ -459,7 +509,17 @@ public final class HybridSearch {
    * and raises no error: an unvalidated typo would silently downgrade the search with no way for the
    * caller to notice.
    */
-  private static List<String> validatedEdgeTypes(final Database database, final JSONArray requested) {
+  static List<String> validatedEdgeTypes(final Database database, final JSONArray requested) {
+    final List<String> names = edgeTypeNames(requested);
+    for (final String name : names)
+      // a type the caller may not read is answered as one that does not exist (issue #11197)
+      if (!(database.getSchema().getTypeOrNull(name) instanceof final EdgeType edgeType) || !SecurityHelper.isReadable(database, edgeType))
+        throw new SchemaException("Edge type '" + name + "' does not exist. " + describeAvailableEdgeTypes(database));
+    return names;
+  }
+
+  /** The names of {@code expand.edgeTypes}, checked as far as that needs no schema: non-blank text an SQL literal can hold. */
+  private static List<String> edgeTypeNames(final JSONArray requested) {
     if (requested == null || requested.length() == 0)
       return List.of();
 
@@ -471,9 +531,6 @@ public final class HybridSearch {
       if (name.indexOf('\'') >= 0 || name.indexOf('`') >= 0 || name.indexOf('\\') >= 0)
         throw new IllegalArgumentException(
             "expand.edgeTypes entry '" + name + "' contains a quote or backslash, which is not supported");
-      if (!(database.getSchema().getTypeOrNull(name) instanceof EdgeType))
-        throw new IllegalArgumentException("Edge type '" + name + "' does not exist. "
-            + describeAvailableEdgeTypes(database));
       names.add(name);
     }
     return names;
@@ -481,7 +538,8 @@ public final class HybridSearch {
 
   private static String describeAvailableEdgeTypes(final Database database) {
     final Set<String> names = new TreeSet<>();
-    for (final DocumentType type : database.getSchema().getTypes())
+    // only the edge types the caller may read (issue #11197)
+    for (final DocumentType type : SecurityHelper.readableTypes(database))
       if (type instanceof EdgeType)
         names.add(type.getName());
     return "Available edge types: " + names;
@@ -560,21 +618,19 @@ public final class HybridSearch {
     final boolean hasIndex = indexName != null && !indexName.isBlank();
     final boolean hasQuery = queryText != null && !queryText.isBlank();
 
-    if (!hasIndex && !hasQuery)
+    // the shape of the leg, half a leg included, was checked by validateArguments, which search() runs first
+    if (!hasIndex || !hasQuery)
       return new FullTextLeg(List.of(), null);
-    // Half a leg is always a mistake, and silently dropping it would return a plausible-looking result
-    // set that quietly ignored what the caller asked for.
-    if (hasIndex != hasQuery)
-      throw new IllegalArgumentException(
-          "'fulltextIndexName' and 'fulltextQuery' must be supplied together. Give both to add the full-text leg, "
-              + "or neither to search without it.");
 
-    final TypeIndex typeIndex;
+    // a name that is a full-text index over several types designates the per-type indexes it spans (issue #11137)
+    final List<TypeIndex> typeIndexes;
     try {
-      typeIndex = FullTextSearch.resolveFullTextIndex(database, indexName);
+      typeIndexes = FullTextSearch.resolveReadableFullTextIndexes(database, indexName);
     } catch (final SchemaException e) {
-      throw new IllegalArgumentException("Full-text index '" + indexName + "' does not exist. Available full-text "
-          + "indexes in '" + database.getName() + "': " + FullTextSearch.listFullTextIndexes(database), e);
+      // still a schema refusal, with the indexes the caller can pick from (issue #11633: it was re-wrapped as a generic one);
+      // no cause: a SchemaException carrying one is answered as a server fault (HTTP 500), and this one is the same refusal
+      throw new SchemaException("Full-text index '" + indexName + "' does not exist. Available full-text "
+          + "indexes in '" + database.getName() + "': " + FullTextSearch.listFullTextIndexes(database));
     } catch (final CommandExecutionException e) {
       throw new IllegalArgumentException("Index '" + indexName + "' is not a full-text index. Available full-text "
           + "indexes in '" + database.getName() + "': " + FullTextSearch.listFullTextIndexes(database), e);
@@ -583,8 +639,10 @@ public final class HybridSearch {
     // Before the search, not after it: whether this index can seed a graph expansion is decided by the type it
     // is declared on. Checking it once the hits are in made the same invalid configuration pass or fail
     // depending on whether the corpus happened to contain a match (issue #7394).
+    final TypeIndex typeIndex = typeIndexes.getFirst();
     if (expanding)
-      requireVertexType(database, typeIndex.getTypeName());
+      for (final TypeIndex member : typeIndexes)
+        requireVertexType(database, member.getTypeName());
 
     // The parser's complaint about the caller's own query text is a client error, like every other stage's bad
     // input; left unwrapped it reached the protocol surfaces as an internal error with a logged stack trace
@@ -592,7 +650,7 @@ public final class HybridSearch {
     // analyzer or search-engine fault - is a server fault and stays a 500 with its stack trace.
     final Map<RID, Float> hits;
     try {
-      hits = FullTextSearch.search(typeIndex, queryText, limit);
+      hits = FullTextSearch.search(typeIndexes, queryText, limit);
     } catch (final FullTextQueryParseException e) {
       throw invalidExpression("full-text leg", e);
     }
@@ -600,12 +658,18 @@ public final class HybridSearch {
     // Score descending, tie-broken by RID so tied hits rank deterministically rather than by hash order.
     ranked.sort(Map.Entry.<RID, Float>comparingByValue().reversed().thenComparing(Map.Entry::getKey));
 
-    final List<LegRow> rows = new ArrayList<>(ranked.size());
-    for (final Map.Entry<RID, Float> hit : ranked)
+    // Cut to the leg's window, as the vector leg is: off the top-k path (a prohibited term, a phrase, a prefix, ...) and over a
+    // logical index of several types, the search answers the union of each bucket's or each type's best 'limit', so without the
+    // cut the fused answer and the expansion seeds changed with the bucket count and with how the query was written (#14926)
+    final int size = Math.min(ranked.size(), limit);
+    final List<LegRow> rows = new ArrayList<>(size);
+    for (int i = 0; i < size; i++) {
+      final Map.Entry<RID, Float> hit = ranked.get(i);
       rows.add(new LegRow(hit.getKey(), hit.getValue().doubleValue()));
+    }
 
     legs.put(LEG_FULLTEXT, new JSONObject()
-        .put("indexName", typeIndex.getName())
+        .put("indexName", typeIndexes.size() == 1 ? typeIndex.getName() : indexName)
         .put("similarity", FullTextSearch.getSimilarity(typeIndex))
         .put("count", rows.size()));
     return new FullTextLeg(rows, typeIndex.getTypeName());
@@ -627,7 +691,7 @@ public final class HybridSearch {
    * lives entirely in {@code vector.fuse}; nothing here re-derives a rank contribution.
    */
   private static JSONArray fuse(final Database database, final List<Leg> legList, final String strategy, final int k,
-      final JsonSerializer serializer, final Map<RID, ExpansionInfo> expansion) {
+      final JsonSerializer serializer, final Map<RID, ExpansionInfo> expansion, final JsonEncodingBudget budget) {
     final Map<String, Object> parameters = new LinkedHashMap<>();
     final StringBuilder sql = new StringBuilder("SELECT expand(`vector.fuse`(");
     final List<Float> weights = new ArrayList<>(legList.size());
@@ -699,7 +763,7 @@ public final class HybridSearch {
               .put("rid", rid.toString())
               .put("fusedScore", score)
               .put("sources", sourceNames)
-              .put("properties", serializer.serializeDocument(document));
+              .put("properties", serializer.serializeDocument(document, budget));
 
           final ExpansionInfo info = expansion.get(rid);
           if (info != null) {
@@ -712,7 +776,9 @@ public final class HybridSearch {
           results.put(result);
         }
       }
-    } catch (final SecurityException e) {
+    } catch (final SecurityException | HeapLimitExceededException | QueryHeapBudgetExceededException | TimeoutException
+                   | QueryTerminatedException e) {
+      // a search that does not fit, or was stopped, is not a wrong argument
       throw e;
     } catch (final RuntimeException e) {
       throw invalidExpression("fusion", e);

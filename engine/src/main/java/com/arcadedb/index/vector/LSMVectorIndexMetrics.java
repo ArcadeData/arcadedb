@@ -38,8 +38,8 @@ class LSMVectorIndexMetrics {
   private final AtomicLong graphRebuildCount = new AtomicLong(0);
   private final AtomicLong compactionCount = new AtomicLong(0);
   // Queries the graph search could not fill, which then walked every ordinal. A full scan per query is the most
-  // expensive thing this index does, and until now it was only a log line (issue #5558). Counts the plain k-NN path
-  // only, which is the only one with a fallback to count: the grouped and PQ paths deliberately have none.
+  // expensive thing this index does, and until now it was only a log line (issue #5558). The PQ path counts its completion here
+  // too (issue #14506), and so does a grouped walk that ran dry and left rows of the graph out (issue #15910).
   private final AtomicLong bruteForceScans = new AtomicLong(0);
   // Queries answered by the pre-filter plan (issue #6502, extended to the groupBy and PQ-approximate paths by issue
   // #6514): the RID allow-list was narrow enough that scoring it directly was chosen up front, in place of the HNSW
@@ -47,6 +47,11 @@ class LSMVectorIndexMetrics {
   // given search path (exact on the plain and groupBy paths, PQ-approximate on the PQ path), picked before any
   // graph traversal ran. Shared across all three paths; a query on any of them can bump this counter.
   private final AtomicLong preFilterSearches = new AtomicLong(0);
+  // Graph walks set up to score on the PQ codes fused into the nodes of the graph file (jvector FusedPQ, the fusedPQ index
+  // setting), on the exact path and on the ungrouped PQ path that SQL and openCypher take alike (issue #10713; groupBy keeps
+  // its exact walk). Counted when the walk's score provider is built, so a walk that then fails is still counted. Zero on an
+  // index whose graph file carries no fused codes, so it says whether the bytes the setting costs on disk are read.
+  private final AtomicLong fusedPQWalks = new AtomicLong(0);
   // Grouped searches (vector.neighbors with groupBy) that ran out of candidate budget before they could open `limit`
   // distinct groups, so the caller got a correct but short answer. Finding the limit-th nearest group costs however
   // many candidates the data puts between it and the query, which no fixed budget can guarantee (issue #5761), so
@@ -62,10 +67,8 @@ class LSMVectorIndexMetrics {
   // Grouped searches that came back with fewer than `limit` distinct groups because the reachable graph (or the
   // allow-list, on the pre-filter plan) ran out on its own - not because a fixed candidate budget cut the walk short.
   // Raising efSearch cannot help here: there is nothing further to find. A steady, non-zero rate is expected and
-  // requires no action when the groupBy cardinality is genuinely below `limit`. It is also the signal issue #6559
-  // item 4 asked for: a grouped query that comes up short for a reason other than "the cap is doing its job" - e.g. a
-  // degraded graph after a corrupted rebuild (issue #3722) - shows up here rather than nowhere at all, since a
-  // grouped search deliberately skips the brute-force fallback the plain k-NN path uses to self-heal from that case.
+  // requires no action when the groupBy cardinality is genuinely below `limit`. A degraded graph that leaves rows out of the
+  // walk (issue #3722) shows up in bruteForceScans, since the grouped search then scores those rows itself (issue #15910).
   private final AtomicLong groupedSearchesGroupsUnavailable = new AtomicLong(0);
   // Grouped searches that merged at least one row out of the delta buffer into their answer (issue #6501). Before
   // that issue the grouped path skipped the buffer outright, so a groupBy query silently answered from the corpus as
@@ -86,6 +89,11 @@ class LSMVectorIndexMetrics {
   // number that keeps climbing is the signal to give the JVM more heap, lower graphBuildCacheMaxHeapPercent, or
   // split the index; one that climbed once and stopped is a transient the next trigger already recovered from.
   private final AtomicLong rebuildsDeferredForMemory = new AtomicLong(0);
+  // Online rebuilds that were admitted only because the resident on-heap graph was swapped for its persisted
+  // on-disk twin, so the build no longer had to fit beside a second full graph (issue #7260). Each one costs
+  // searches a page read per visited node until the rebuild publishes its replacement, which is the price of not
+  // deferring - and of a delta buffer that grows without bound.
+  private final AtomicLong residentGraphDemotions = new AtomicLong(0);
   // Searches that had to build this index's graph from scratch and found no JVM-wide rebuild permit free, so they
   // queued for one instead of rebuilding alongside every other index at once (issue #7814). A query that waits is
   // the gate working: the alternative it replaces is N large builds on N request threads, which is what pinned a
@@ -98,6 +106,16 @@ class LSMVectorIndexMetrics {
   // non-zero value means some other index has been holding a permit for at least that timeout - almost always a
   // rebuild that is stuck rather than slow - and concurrent builds were unbounded for as long as it lasted.
   private final AtomicLong searchRebuildsWithoutPermit = new AtomicLong(0);
+  // Searches whose from-scratch build did not fit the heap with its full build cache, and that were built with a smaller
+  // one instead (issue #11497). The cache only saves the build page reads, so a smaller one makes the build slower, never
+  // wrong: a value that climbs says the heap is tight whenever these indexes resolve their graphs, and the builds are paying
+  // for it in time.
+  private final AtomicLong searchRebuildsWithReducedCache = new AtomicLong(0);
+  // Searches refused because the graph they needed did not fit the heap even with the smallest build cache and every
+  // evictable page handed back (issue #11497). Each one failed a query with a retryable error rather than building on a
+  // heap that full, which is what ended in an OutOfMemoryError taking the whole server down. Any non-zero value is the
+  // signal to give the JVM more heap, find what holds it, or persist the graph (REBUILD INDEX) so no search has to build it.
+  private final AtomicLong searchRebuildsRefusedForMemory = new AtomicLong(0);
   // Searches whose from-scratch build was small enough to be exempt from the JVM-wide rebuild permit, but which had
   // to take one anyway because the aggregate of small builds ALREADY in flight had spent the process-wide budget
   // (issue #7930). The exemption is a per-build test - a thousand vectors cannot threaten the heap - and says
@@ -116,11 +134,17 @@ class LSMVectorIndexMetrics {
   // Each one traded an O(index size) rebuild on the calling search thread for a load plus a filtered walk; the dead
   // nodes are charged to mutationsSinceRebuild, so the ordinary threshold folds them out on its own schedule.
   private final AtomicLong graphReusesWithTombstonedNodes = new AtomicLong(0);
+  private final AtomicLong graphLoadsFromOrdinalMap = new AtomicLong(0);
 
   // Vector fetch source tracking
   private final AtomicLong vectorFetchFromQuantized = new AtomicLong(0);
   private final AtomicLong vectorFetchFromDocuments = new AtomicLong(0);
   private final AtomicLong vectorFetchFromGraph = new AtomicLong(0);
+
+  // How many vectors the LAST graph build kept as quantized rows in memory instead of re-reading them from the index
+  // pages (issue #10543). 0 when the build held float vectors in its cache, or read everything from the pages. A gauge,
+  // not a counter: it describes one build, and the next one replaces it.
+  private volatile long graphBuildQuantizedResident = 0L;
 
   // Latency tracking (cumulative)
   private final AtomicLong searchLatencyMs = new AtomicLong(0);
@@ -156,6 +180,10 @@ class LSMVectorIndexMetrics {
     preFilterSearches.incrementAndGet();
   }
 
+  void incrementFusedPQWalks() {
+    fusedPQWalks.incrementAndGet();
+  }
+
   void incrementGroupedSearchesShortOfLimit() {
     groupedSearchesShortOfLimit.incrementAndGet();
   }
@@ -176,6 +204,10 @@ class LSMVectorIndexMetrics {
     rebuildsDeferredForMemory.incrementAndGet();
   }
 
+  void incrementResidentGraphDemotions() {
+    residentGraphDemotions.incrementAndGet();
+  }
+
   void incrementSearchRebuildsQueuedForPermit() {
     searchRebuildsQueuedForPermit.incrementAndGet();
   }
@@ -184,12 +216,24 @@ class LSMVectorIndexMetrics {
     searchRebuildsWithoutPermit.incrementAndGet();
   }
 
+  void incrementSearchRebuildsWithReducedCache() {
+    searchRebuildsWithReducedCache.incrementAndGet();
+  }
+
+  void incrementSearchRebuildsRefusedForMemory() {
+    searchRebuildsRefusedForMemory.incrementAndGet();
+  }
+
   void incrementSmallRebuildsOverBudget() {
     smallRebuildsOverBudget.incrementAndGet();
   }
 
   void incrementStalePrefixGraphReuses() {
     stalePrefixGraphReuses.incrementAndGet();
+  }
+
+  void incrementGraphLoadsFromOrdinalMap() {
+    graphLoadsFromOrdinalMap.incrementAndGet();
   }
 
   void incrementGraphReusesWithTombstonedNodes() {
@@ -208,6 +252,10 @@ class LSMVectorIndexMetrics {
 
   void incrementVectorFetchFromGraph() {
     vectorFetchFromGraph.incrementAndGet();
+  }
+
+  void setGraphBuildQuantizedResident(final long vectors) {
+    graphBuildQuantizedResident = vectors;
   }
 
   // Latency tracking methods
@@ -246,6 +294,10 @@ class LSMVectorIndexMetrics {
     return preFilterSearches.get();
   }
 
+  long getFusedPQWalks() {
+    return fusedPQWalks.get();
+  }
+
   long getGroupedSearchesShortOfLimit() {
     return groupedSearchesShortOfLimit.get();
   }
@@ -268,6 +320,10 @@ class LSMVectorIndexMetrics {
 
   long getVectorFetchFromGraph() {
     return vectorFetchFromGraph.get();
+  }
+
+  long getGraphBuildQuantizedResident() {
+    return graphBuildQuantizedResident;
   }
 
   long getSearchLatencyMs() {
@@ -303,21 +359,27 @@ class LSMVectorIndexMetrics {
     stats.put("graphRebuildCount", graphRebuildCount.get());
     stats.put("bruteForceScans", bruteForceScans.get());
     stats.put("preFilterSearches", preFilterSearches.get());
+    stats.put("fusedPQWalks", fusedPQWalks.get());
     stats.put("groupedSearchesShortOfLimit", groupedSearchesShortOfLimit.get());
     stats.put("groupedSearchesGroupsUnavailable", groupedSearchesGroupsUnavailable.get());
     stats.put("groupedSearchesMergingDelta", groupedSearchesMergingDelta.get());
     stats.put("unverifiedGraphReuses", unverifiedGraphReuses.get());
     stats.put("rebuildsDeferredForMemory", rebuildsDeferredForMemory.get());
+    stats.put("residentGraphDemotions", residentGraphDemotions.get());
     stats.put("searchRebuildsQueuedForPermit", searchRebuildsQueuedForPermit.get());
     stats.put("searchRebuildsWithoutPermit", searchRebuildsWithoutPermit.get());
+    stats.put("searchRebuildsWithReducedCache", searchRebuildsWithReducedCache.get());
+    stats.put("searchRebuildsRefusedForMemory", searchRebuildsRefusedForMemory.get());
     stats.put("smallRebuildsOverBudget", smallRebuildsOverBudget.get());
     stats.put("stalePrefixGraphReuses", stalePrefixGraphReuses.get());
     stats.put("graphReusesWithTombstonedNodes", graphReusesWithTombstonedNodes.get());
+    stats.put("graphLoadsFromOrdinalMap", graphLoadsFromOrdinalMap.get());
     stats.put("compactionCount", compactionCount.get());
 
     stats.put("vectorFetchFromQuantized", vectorFetchFromQuantized.get());
     stats.put("vectorFetchFromDocuments", vectorFetchFromDocuments.get());
     stats.put("vectorFetchFromGraph", vectorFetchFromGraph.get());
+    stats.put("graphBuildQuantizedResident", graphBuildQuantizedResident);
 
     stats.put("avgSearchLatencyMs", getAvgSearchLatencyMs());
     stats.put("avgInsertLatencyMs", getAvgInsertLatencyMs());
@@ -332,20 +394,26 @@ class LSMVectorIndexMetrics {
     graphRebuildCount.set(0);
     bruteForceScans.set(0);
     preFilterSearches.set(0);
+    fusedPQWalks.set(0);
     groupedSearchesShortOfLimit.set(0);
     groupedSearchesGroupsUnavailable.set(0);
     groupedSearchesMergingDelta.set(0);
     unverifiedGraphReuses.set(0);
     rebuildsDeferredForMemory.set(0);
+    residentGraphDemotions.set(0);
     searchRebuildsQueuedForPermit.set(0);
     searchRebuildsWithoutPermit.set(0);
+    searchRebuildsWithReducedCache.set(0);
+    searchRebuildsRefusedForMemory.set(0);
     smallRebuildsOverBudget.set(0);
     stalePrefixGraphReuses.set(0);
     graphReusesWithTombstonedNodes.set(0);
+    graphLoadsFromOrdinalMap.set(0);
     compactionCount.set(0);
     vectorFetchFromQuantized.set(0);
     vectorFetchFromDocuments.set(0);
     vectorFetchFromGraph.set(0);
+    graphBuildQuantizedResident = 0L;
     searchLatencyMs.set(0);
     insertLatencyMs.set(0);
   }

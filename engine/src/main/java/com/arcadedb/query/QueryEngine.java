@@ -36,6 +36,41 @@ public interface QueryEngine {
     boolean isDDL();
 
     /**
+     * Whether the statement commits its work itself, in batches, when its caller has no transaction open, so an entry point must
+     * not open one around it on the caller's behalf (issue #11728). False unless the language says otherwise.
+     */
+    default boolean managesItsOwnTransactions() {
+      return false;
+    }
+
+    /**
+     * Whether the statement is a transaction control (SQL {@code BEGIN}, {@code COMMIT}, {@code ROLLBACK}, openCypher
+     * {@code START TRANSACTION}, {@code COMMIT}, {@code ROLLBACK}), which an entry point refuses as a request of its own outside the
+     * caller's transaction or session (issues #12202, #12232). A statement that asks for an isolation level the engine cannot
+     * provide is not one: its execution refuses it with its own words (issue #10386). False unless the language says otherwise.
+     */
+    default boolean isTransactionControl() {
+      return false;
+    }
+
+    /**
+     * Whether the statement reports on the files of the node that runs it and writes nothing, so a replica runs it itself instead
+     * of forwarding it to the leader, which would answer for its own files (issues #12347, #12348). False unless the language says
+     * otherwise.
+     */
+    default boolean inspectsTheLocalNode() {
+      return false;
+    }
+
+    /**
+     * Whether what the statement returns only acknowledges what it did (the records of an INSERT with no RETURN clause, the count
+     * of an UPDATE or a DELETE), rather than being data the caller asked for. False unless the language says otherwise.
+     */
+    default boolean returnsAcknowledgementOnly() {
+      return false;
+    }
+
+    /**
      * Returns the set of operation types this query performs.
      * Provides semantic, parser-based classification of query operations
      * for fine-grained permission checking.
@@ -49,6 +84,22 @@ public interface QueryEngine {
         return CollectionUtils.singletonSet(OperationType.READ);
       // Fallback: non-idempotent, non-DDL commands that don't override this method
       return Set.of(OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE);
+    }
+
+    /**
+     * Whether executing the statement writes nothing, anywhere: it is {@linkplain #isIdempotent() idempotent}, is not a DDL and
+     * declares no operation type but {@link OperationType#READ}.
+     * <p>
+     * {@link #isIdempotent()} alone is not that. It says the statement mutates no record, which is what lets {@code query()} run
+     * it, and a statement can answer true while still writing outside the records: {@code BACKUP DATABASE} writes an archive to
+     * the server's file system, and says so through {@link #getOperationTypes()}. A caller that offers read-only access to text
+     * it did not write asks this instead.
+     */
+    default boolean writesNothing() {
+      if (!isIdempotent() || isDDL())
+        return false;
+      final Set<OperationType> operations = getOperationTypes();
+      return operations.size() == 1 && operations.contains(OperationType.READ);
     }
 
     /**
@@ -113,6 +164,29 @@ public interface QueryEngine {
    */
   default DDLClassification classifyDDL(final String query) {
     return DDLClassification.UNKNOWN;
+  }
+
+  /**
+   * Whether {@code query} decides by itself what a failure leaves behind, so the dispatcher must not refuse the commit of the
+   * transaction the caller keeps when it fails after writing (issue #10379). By default no statement does: it failed after part of
+   * its records were written, the engine has no savepoint to take it back to, and a caller that catches the error and commits would
+   * publish half of it. A SQL script with a {@code COMMIT RETRY n ELSE ...} block is the exception, as its {@code ELSE} writes are
+   * the answer to the failure and the caller is meant to go on after it.
+   * <p>
+   * Asked only once a statement has failed having written, so an engine may parse the statement again to answer.
+   */
+  default boolean handlesItsOwnFailures(final String query) {
+    return false;
+  }
+
+  /**
+   * Whether {@link #analyze(String)} evaluates the text it is given instead of only parsing it, so that a caller cannot use the
+   * analysis as a check that runs before the text does anything (issue #11170): a scripting engine runs the script to learn what
+   * it does. By default an engine only parses: an engine whose {@code analyze()} evaluates the text MUST override this, or such a
+   * caller runs the text before it could refuse it.
+   */
+  default boolean analysisEvaluatesQuery() {
+    return false;
   }
 
   ResultSet query(String query, ContextConfiguration configuration, Map<String, Object> parameters);

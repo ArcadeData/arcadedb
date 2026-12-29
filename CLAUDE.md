@@ -19,14 +19,18 @@ General design principles:
 - don't include a new dependency unless is strictly necessary, and they MUST be Apache 2.0 compatible:
   - ✅ ALLOWED: Apache 2.0, MIT, BSD (2/3-Clause), ISC, EPL 1.0/2.0, UPL 1.0, EDL 1.0, LGPL 2.1+ (for libraries only),
     MPL-2.0 (for libraries only, unmodified), CDDL 1.0/1.1 (for libraries only, unmodified), GPL-2.0 WITH the Classpath
-    Exception specifically (never a bare GPL), CC0/Public Domain
+    Exception specifically (never a bare GPL), CC0/Public Domain, Zlib, BlueOak-1.0.0, OFL-1.1 (fonts only, unmodified),
+    CC-BY-4.0 (icons and other non-code assets only, unmodified, with the attribution it requires in ATTRIBUTIONS.md)
   - ❌ FORBIDDEN: GPL, AGPL, proprietary licenses without explicit permission, SSPL, Commons Clause, BUSL-1.1, Elastic-2.0
   - This is an allow-list: a license in neither row above is not permitted by default. Get explicit maintainer sign-off
     and add it to the ALLOWED row before depending on it. "For libraries only" / "unmodified" means: depending on the
     unmodified jar as-is is fine, but do not vendor or patch its source under this project without revisiting the
     license implications. CI enforces this allow-list on the Maven graph
-    (`.github/scripts/check-license-allowlist.py`, run from `license-compliance.yml`) and on the npm graph
-    (`license-checker --onlyAllow` in `studio-security-audit.yml`)
+    (`.github/scripts/check-license-allowlist.py`, run from `license-compliance.yml`) and on the npm packages Studio
+    ships (`studio/test/dependency-licenses.test.js`, run by `npm test` in the Maven build and by
+    `studio-security-audit.yml`). Zlib, BlueOak-1.0.0, OFL-1.1 and CC-BY-4.0 are so far only in the npm check: the
+    Maven script matches exact clause spellings and fails closed, so the first Maven dependency under one of them
+    adds its spelling to `ALLOWED_CLAUSES`
   - When adding a dependency, you MUST update ATTRIBUTIONS.md and, if Apache-licensed with a NOTICE file, incorporate required notices into the main NOTICE file
 - for Studio (webapp), limit to jquery and bootstrap 5. If necessary use 3rd party libs, but they must be Apache 2.0 compatible (see allowed licenses above)
 - always bear in mind PERFORMANCE. It must be always your mantra: performance and lightweight on garbage collector. If you can, prefer using arrays of primitives to List of Objects
@@ -66,6 +70,9 @@ General design principles:
     makes those more true
   - `@Timeout` is plain wall clock and cannot be discounted, so size it as a hang detector, not as a latency bound
 - don't add Claude as author of any source code
+- **Census tests enumerate from the authority they protect** (#11199): before writing or reviewing one, load the
+  `census-tests` skill (`.claude/skills/census-tests/SKILL.md`). Every census carries at least one "the scan still
+  reaches X" assertion naming the authority
 - **Test server ports** - never address or bind a hand-picked port in a test. Parallel builds (other worktrees,
   other agents, an IDE's server) share the machine, and a collision reads as `403` / "Too many failed authentication
   attempts" or "Address already in use" in some other test, never as a port conflict:
@@ -130,6 +137,30 @@ green or spuriously red* run rather than an error that tells you what you did wr
 **Core principle:** ArcadeDB avoids the JDK common ForkJoinPool (`ForkJoinPool.commonPool()`) for engine-internal parallelism. The common pool is shared with user-supplied code (Gremlin, Polyglot, custom SQL functions, application JVM) and JDK internals (parallel GC, reference handler), so long-running engine work submitted there starves user code and JDK housekeeping. Engine code that needs parallelism submits to one of the dedicated pools instead; the rule is documented at the head of `com.arcadedb.query.QueryEngineManager`'s class Javadoc.
 
 Before adding any new parallelism to engine code, read the `engine-concurrency` skill (`.claude/skills/engine-concurrency/SKILL.md`). It carries the dedicated pool inventory with sizing and saturation policy, the lock-free read patterns and locking rules used on the hot paths, the Micrometer metric wiring, and the checklist a new pool must satisfy.
+
+### Replication protocol compatibility (rolling upgrades)
+
+**Every change MUST be backward compatible at the replication protocol level, ALWAYS.** A cluster is upgraded one node at
+a time, so for the whole roll an upgraded node and an older one replicate to each other in both directions, and either
+can be the leader. One break makes a rolling upgrade impossible: the only way left is to stop the whole cluster.
+
+The replication protocol is everything one node sends another: the Raft log entries and their encoding, the snapshot
+and resync payloads, and the HA HTTP endpoints between peers (forwarded writes, capabilities, security seeds and
+catch-ups, cluster commands). The rules:
+
+- **Never change how an existing entry, field or payload is encoded or interpreted.** An older peer must keep decoding
+  and applying what a newer one sends, with the same meaning
+- **New things are additive and gated by a peer capability.** A new entry type, a new section or field in an entry, a
+  new payload format: add a token to `PeerCapabilities`, and emit the new form only once every peer advertises it,
+  falling back to the old form until then. An older node that meets an unknown entry type halts (`criticalHalt`), and
+  one that stops decoding before an unknown section silently diverges. The full procedure, and which accessor to gate
+  with, is in `ha-raft/CLAUDE.md` ("A new optional wire-format section needs a capability, not a setting"). Never a
+  setting the operator must flip after upgrading every node: nothing enforces it
+- **A newer node must still accept everything an older one sends**, including the old forms it no longer emits itself
+- **Removing an old form is a breaking change too.** Keep decoding it for as long as an upgrade from a supported version
+  can put such an entry in a peer's log or snapshot
+- **Test the mixed-version case.** A change to the protocol comes with a test where a peer without the new capability
+  keeps receiving the old form, and where the new form is decoded once every peer has it
 
 ### Query Engine Notes
 - **OpenCypher Engine**: `com.arcadedb.query.opencypher.*` has both optimizer and legacy execution paths — changes to clause handling may need updates in multiple paths

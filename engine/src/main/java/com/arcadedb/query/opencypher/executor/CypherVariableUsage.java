@@ -19,17 +19,20 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
+import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.DeleteClause;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.ForeachClause;
+import com.arcadedb.query.opencypher.ast.LoadCSVClause;
 import com.arcadedb.query.opencypher.ast.MapProjectionExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.OrderByClause;
 import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
+import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.RemoveClause;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
@@ -39,9 +42,12 @@ import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WithClause;
+import com.arcadedb.query.opencypher.executor.steps.SubqueryStep;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Answers one question for both Cypher executors: is a relationship variable used anywhere outside
@@ -89,13 +95,14 @@ public final class CypherVariableUsage {
     // 0. RETURN * projects every variable in scope by name, so nothing is unreferenced under it.
     //    Reading only the explicit return items said otherwise and dropped the edge binding, which
     //    made the relationship column disappear from the result.
-    if (statement.getReturnClause() != null && statement.getReturnClause().isReturnAll())
+    //    The star of a RETURN *, expr AS alias left for run time does the same (issue #11556).
+    if (statement.getReturnClause() != null && statement.getReturnClause().hasStar())
       return true;
     if (statement.getClausesInOrder() != null)
       for (final ClauseEntry entry : statement.getClausesInOrder())
         if (entry.getType() == ClauseEntry.ClauseType.RETURN) {
           final ReturnClause returnClause = entry.getTypedClause();
-          if (returnClause != null && returnClause.isReturnAll())
+          if (returnClause != null && returnClause.hasStar())
             return true;
         }
 
@@ -105,22 +112,17 @@ public final class CypherVariableUsage {
     for (final MatchClause match : statement.getMatchClauses()) {
       if (match.hasPathPatterns()) {
         for (final PathPattern path : match.getPathPatterns()) {
-          for (final NodePattern node : path.getNodes())
-            if (node.hasWhereExpression()
-                && expressionReferencesVariable(node.getWhereExpression(), variable))
-              return true;
-          for (int i = 0; i < path.getRelationshipCount(); i++) {
-            final RelationshipPattern rel = path.getRelationship(i);
-            if (variable.equals(rel.getVariable()))
+          for (int i = 0; i < path.getRelationshipCount(); i++)
+            if (variable.equals(path.getRelationship(i).getVariable()))
               relVarCount++;
-            // An inline WHERE inside a pattern reads the edge, e.g. -[r:E WHERE r.tag = 'ok']->.
-            // The predicate lives inside the binding pattern, so the scans below never saw it and the
-            // binding was dropped whenever nothing else in the query mentioned r. The predicate then
-            // evaluated against an unbound variable and silently filtered out every row (issue #5464).
-            if (rel.hasWhereExpression()
-                && expressionReferencesVariable(rel.getWhereExpression(), variable))
-              return true;
-          }
+          // Every expression nested in a MATCH pattern reads the row: an inline WHERE (-[r:E WHERE r.tag = 'ok']->,
+          // issue #5464), an inline property map (-[e2:E {w: r.w}]->, (y {k: r.w})), a dynamic label (y:$(r.kind))
+          // and the inner pattern and WHERE of a quantified path pattern (issue #13139). Each of them used to be
+          // listed here by hand, and every position left off the list dropped the edge binding: the expression
+          // then evaluated against an unbound variable and silently filtered out every row. The walker reaches
+          // every one of them; only the variables the pattern itself declares are not reads.
+          if (patternReadsVariable(path, variable))
+            return true;
         }
       }
     }
@@ -133,100 +135,11 @@ public final class CypherVariableUsage {
     //    whitespace (e.g. "any(item IN r0.k8 WHERE ...)" becomes "any(itemINr0.k8WHERE...)"), which
     //    silently defeats a word-boundary text scan whenever a keyword ends right where the variable
     //    begins - "r0" no longer starts a word once it is glued to the "N" of "IN" (issue #6567).
-    //    Use clausesInOrder to cover everything: RETURN, WHERE, WITH, UNWIND, SET, DELETE, etc.
-    if (statement.getClausesInOrder() != null) {
-      for (final ClauseEntry entry : statement.getClausesInOrder()) {
-        switch (entry.getType()) {
-        case RETURN: {
-          final ReturnClause rc = entry.getTypedClause();
-          for (final ReturnClause.ReturnItem item : rc.getReturnItems())
-            if (expressionReferencesVariable(item.getExpression(), variable))
-              return true;
-          break;
-        }
-        case WITH: {
-          final WithClause wc = entry.getTypedClause();
-          for (final ReturnClause.ReturnItem item : wc.getItems())
-            if (expressionReferencesVariable(item.getExpression(), variable))
-              return true;
-          if (wc.getWhereClause() != null && wc.getWhereClause().getConditionExpression() != null)
-            if (expressionReferencesVariable(wc.getWhereClause().getConditionExpression(), variable))
-              return true;
-          break;
-        }
-        case UNWIND: {
-          final UnwindClause uc = entry.getTypedClause();
-          if (expressionReferencesVariable(uc.getListExpression(), variable))
-            return true;
-          break;
-        }
-        case SET: {
-          // The edge variable can be the assignment target (SET r.prop = ...) or appear inside the
-          // value/target expression (SET u.x = CASE WHEN r IS NOT NULL ...). Checking only the target
-          // variable dropped the edge binding when it was used solely on the right-hand side (issue #5137).
-          final SetClause sc = entry.getTypedClause();
-          for (final SetClause.SetItem item : sc.getItems()) {
-            if (variable.equals(item.getVariable()))
-              return true;
-            if (item.getValueExpression() != null
-                && expressionReferencesVariable(item.getValueExpression(), variable))
-              return true;
-            if (item.getTargetExpression() != null
-                && expressionReferencesVariable(item.getTargetExpression(), variable))
-              return true;
-            if (labelExpressionsReferenceVariable(item.getLabelExpressions(), variable))
-              return true;
-          }
-          break;
-        }
-        case REMOVE: {
-          // REMOVE r.prop / REMOVE r:Label keeps the edge binding alive. Missing this dropped the
-          // edge binding, so a top-level REMOVE on a relationship property silently found no edge
-          // and became a no-op unless the edge was also projected through WITH (issue #5013).
-          final RemoveClause rc = entry.getTypedClause();
-          for (final RemoveClause.RemoveItem item : rc.getItems())
-            if (variable.equals(item.getVariable())
-                || labelExpressionsReferenceVariable(item.getLabelExpressions(), variable))
-              return true;
-          break;
-        }
-        case DELETE: {
-          final DeleteClause dc = entry.getTypedClause();
-          if (deleteReferencesVariable(dc, variable))
-            return true;
-          break;
-        }
-        case FOREACH: {
-          // FOREACH can reference the edge variable in its list expression (e.g. FOREACH (x IN [r] | ...))
-          // or inside any of its inner write clauses. Missing this dropped the edge binding, so DELETE
-          // inside FOREACH silently found no edge (issue #4912).
-          final ForeachClause fc = entry.getTypedClause();
-          if (foreachReferencesVariable(fc, variable))
-            return true;
-          break;
-        }
-        case SUBQUERY: {
-          // A scoped CALL (r) { ... } imports the edge variable, and CALL { WITH r ... } references it in
-          // the inner statement. Missing this dropped the edge binding, so DELETE inside a CALL subquery
-          // silently found no edge (issue #4913).
-          final SubqueryClause sq = entry.getTypedClause();
-          if (subqueryReferencesVariable(sq, variable))
-            return true;
-          break;
-        }
-        case CREATE:
-        case MERGE:
-          // Inline property expressions inside a top-level CREATE/MERGE pattern may reference the
-          // variable (e.g. CREATE (c {prop: r.x})). Enumerating them cheaply is awkward, so stay
-          // conservative like foreachReferencesVariable's own CREATE/MERGE case: keep the edge binding.
-          // A false positive only forgoes the CSR/GAV fast path; a false negative would silently drop
-          // a still-referenced edge (the class of bug this method exists to prevent - issue #6573).
+    //    Use clausesInOrder to cover everything: RETURN, WHERE, WITH, UNWIND, SET, DELETE, CALL, etc.
+    if (statement.getClausesInOrder() != null)
+      for (final ClauseEntry entry : statement.getClausesInOrder())
+        if (clauseReadsVariable(entry, variable))
           return true;
-        default:
-          break;
-        }
-      }
-    }
 
     // 3. Check statement-level WHERE, ORDER BY (may not be in clausesInOrder)
     if (statement.getWhereClause() != null && statement.getWhereClause().getConditionExpression() != null)
@@ -238,14 +151,8 @@ public final class CypherVariableUsage {
         if (expressionReferencesVariable(match.getWhereClause().getConditionExpression(), variable))
           return true;
 
-    if (statement.getOrderByClause() != null)
-      for (final OrderByClause.OrderByItem item : statement.getOrderByClause().getItems())
-        // The AST is preferred over getExpression()'s text for the same reason as everywhere else in
-        // this method; fall back to the legacy text scan only for the rare item that kept no AST.
-        if (item.getExpressionAST() != null
-            ? expressionReferencesVariable(item.getExpressionAST(), variable)
-            : expressionReferencesVariable(item.getExpression(), variable))
-          return true;
+    if (orderByReadsVariable(statement.getOrderByClause(), variable))
+      return true;
 
     // 4. Check RETURN clause (may not be in clausesInOrder for simple queries)
     if (statement.getReturnClause() != null)
@@ -272,53 +179,10 @@ public final class CypherVariableUsage {
     if (foreachClause.getListExpression() != null
         && expressionReferencesVariable(foreachClause.getListExpression(), variable))
       return true;
-    if (foreachClause.getInnerClauses() != null) {
-      for (final ClauseEntry inner : foreachClause.getInnerClauses()) {
-        switch (inner.getType()) {
-        case DELETE:
-          if (deleteReferencesVariable(inner.getTypedClause(), variable))
-            return true;
-          break;
-        case SET: {
-          final SetClause sc = inner.getTypedClause();
-          for (final SetClause.SetItem item : sc.getItems()) {
-            if (variable.equals(item.getVariable()))
-              return true;
-            if (item.getValueExpression() != null
-                && expressionReferencesVariable(item.getValueExpression(), variable))
-              return true;
-            if (item.getTargetExpression() != null
-                && expressionReferencesVariable(item.getTargetExpression(), variable))
-              return true;
-            if (labelExpressionsReferenceVariable(item.getLabelExpressions(), variable))
-              return true;
-          }
-          break;
-        }
-        case REMOVE: {
-          final RemoveClause rc = inner.getTypedClause();
-          for (final RemoveClause.RemoveItem item : rc.getItems())
-            if (variable.equals(item.getVariable())
-                || labelExpressionsReferenceVariable(item.getLabelExpressions(), variable))
-              return true;
-          break;
-        }
-        case FOREACH:
-          if (foreachReferencesVariable(inner.getTypedClause(), variable))
-            return true;
-          break;
-        case CREATE:
-        case MERGE:
-          // Inline property expressions inside CREATE/MERGE patterns may reference the variable.
-          // Enumerating them cheaply is awkward, so stay conservative: keep the edge binding.
-          // A false positive only forgoes the GAV/CSR fast path; a false negative would silently
-          // drop a still-referenced edge (the class of bug this method exists to prevent).
+    if (foreachClause.getInnerClauses() != null)
+      for (final ClauseEntry inner : foreachClause.getInnerClauses())
+        if (clauseReadsVariable(inner, variable))
           return true;
-        default:
-          break;
-        }
-      }
-    }
     return false;
   }
 
@@ -336,7 +200,15 @@ public final class CypherVariableUsage {
     if (scope != null && scope.contains(variable))
       return true;
     // Otherwise inspect the inner statement's clauses (e.g. CALL { WITH r ... DELETE r }).
-    return innerStatementReferencesVariable(subqueryClause.getInnerStatement(), variable);
+    if (innerStatementReferencesVariable(subqueryClause.getInnerStatement(), variable))
+      return true;
+    // CALL (*) and an importing WITH * import every variable without naming one, so a MATCH of the body (its patterns and its
+    // WHERE) or the ORDER BY of its RETURN can be the only place that names this one (issue #15829).
+    if (SubqueryStep.computeImportedVariables(subqueryClause) != null)
+      return false;
+    final VariableReferenceFinder finder = new VariableReferenceFinder(Set.of(variable));
+    CypherExpressionWalker.walk(subqueryClause.getInnerStatement(), finder);
+    return finder.found;
   }
 
   /**
@@ -355,69 +227,136 @@ public final class CypherVariableUsage {
     }
     if (inner.getClausesInOrder() == null)
       return false;
-    for (final ClauseEntry entry : inner.getClausesInOrder()) {
-      switch (entry.getType()) {
-      case WITH: {
-        final WithClause wc = entry.getTypedClause();
-        for (final ReturnClause.ReturnItem item : wc.getItems())
-          if (expressionReferencesVariable(item.getExpression(), variable))
-            return true;
-        if (wc.getWhereClause() != null && wc.getWhereClause().getConditionExpression() != null
-            && expressionReferencesVariable(wc.getWhereClause().getConditionExpression(), variable))
-          return true;
-        break;
-      }
-      case UNWIND:
-        if (expressionReferencesVariable(((UnwindClause) entry.getTypedClause()).getListExpression(), variable))
-          return true;
-        break;
-      case SET: {
-        final SetClause sc = entry.getTypedClause();
-        for (final SetClause.SetItem item : sc.getItems()) {
-          if (variable.equals(item.getVariable()))
-            return true;
-          if (item.getValueExpression() != null
-              && expressionReferencesVariable(item.getValueExpression(), variable))
-            return true;
-          if (item.getTargetExpression() != null
-              && expressionReferencesVariable(item.getTargetExpression(), variable))
-            return true;
-          if (labelExpressionsReferenceVariable(item.getLabelExpressions(), variable))
-            return true;
-        }
-        break;
-      }
-      case REMOVE: {
-        final RemoveClause rc = entry.getTypedClause();
-        for (final RemoveClause.RemoveItem item : rc.getItems())
-          if (variable.equals(item.getVariable())
-              || labelExpressionsReferenceVariable(item.getLabelExpressions(), variable))
-            return true;
-        break;
-      }
-      case DELETE:
-        if (deleteReferencesVariable(entry.getTypedClause(), variable))
-          return true;
-        break;
-      case RETURN: {
-        final ReturnClause rc = entry.getTypedClause();
-        for (final ReturnClause.ReturnItem item : rc.getReturnItems())
-          if (expressionReferencesVariable(item.getExpression(), variable))
-            return true;
-        break;
-      }
-      case FOREACH:
-        if (foreachReferencesVariable(entry.getTypedClause(), variable))
-          return true;
-        break;
-      case SUBQUERY:
-        if (subqueryReferencesVariable(entry.getTypedClause(), variable))
-          return true;
-        break;
-      default:
-        break;
-      }
+    for (final ClauseEntry entry : inner.getClausesInOrder())
+      if (clauseReadsVariable(entry, variable))
+        return true;
+    return false;
+  }
+
+  /**
+   * Returns true if one clause reads {@code variable} in an expression of its own. This is the one place that
+   * answers it per clause type, for the statement, for a {@code CALL} body and for a {@code FOREACH} body alike, and
+   * it is a switch EXPRESSION over every {@link ClauseEntry.ClauseType} on purpose: a new clause type does not
+   * compile until it states what it reads here. The hand-rolled statement switches this replaced each had a
+   * {@code default} that answered "reads nothing", which is how a relationship read only by a procedure
+   * {@code CALL}'s arguments or {@code YIELD ... WHERE}, or by a {@code LOAD CSV} URL, lost its binding and was
+   * read as {@code null} (issue #11008).
+   * <p>
+   * A {@code MATCH} answers false here because the caller reads it differently: a re-mention of the variable in a
+   * pattern is counted against the pattern that binds it, and a {@code MATCH ... WHERE} is checked with the
+   * statement's own predicates. The {@code MATCH} of a {@code CALL} body that imports every variable is read by
+   * {@link #subqueryReferencesVariable}.
+   */
+  private static boolean clauseReadsVariable(final ClauseEntry entry, final String variable) {
+    return switch (entry.getType()) {
+    case MATCH, FINISH -> false;
+    case RETURN -> returnItemsReadVariable(((ReturnClause) entry.getTypedClause()).getReturnItems(), variable);
+    case WITH -> {
+      final WithClause wc = entry.getTypedClause();
+      // The star of a WITH hands the row on and reads nothing of it, unless DISTINCT compares the rows: two rows that differ only in
+      // the relationship are then two rows (issue #15829). The star of an aggregating WITH is written out by the parser.
+      // The ORDER BY of a WITH sorts the rows before the projection, so it reads the row's variables (issue #13139)
+      yield wc.isDistinct() && hasStar(wc.getItems())
+          || returnItemsReadVariable(wc.getItems(), variable)
+          || wc.getWhereClause() != null && expressionReferencesVariable(wc.getWhereClause().getConditionExpression(), variable)
+          || orderByReadsVariable(wc.getOrderByClause(), variable);
     }
+    case UNWIND -> expressionReferencesVariable(((UnwindClause) entry.getTypedClause()).getListExpression(), variable);
+    // The edge variable can be the assignment target (SET r.prop = ...) or appear inside the value/target
+    // expression (SET u.x = CASE WHEN r IS NOT NULL ...). Checking only the target variable dropped the edge
+    // binding when it was used solely on the right-hand side (issue #5137).
+    case SET -> setReadsVariable(entry.getTypedClause(), variable);
+    // REMOVE r.prop / REMOVE r:Label keeps the edge binding alive. Missing this dropped the edge binding, so a
+    // top-level REMOVE on a relationship property silently found no edge and became a no-op unless the edge was
+    // also projected through WITH (issue #5013).
+    case REMOVE -> removeReadsVariable(entry.getTypedClause(), variable);
+    case DELETE -> deleteReferencesVariable(entry.getTypedClause(), variable);
+    // FOREACH can reference the edge variable in its list expression (e.g. FOREACH (x IN [r] | ...)) or inside any
+    // of its inner write clauses. Missing this dropped the edge binding, so DELETE inside FOREACH silently found no
+    // edge (issue #4912).
+    case FOREACH -> foreachReferencesVariable(entry.getTypedClause(), variable);
+    // A scoped CALL (r) { ... } imports the edge variable, and CALL { WITH r ... } references it in the inner
+    // statement. Missing this dropped the edge binding, so DELETE inside a CALL subquery silently found no edge
+    // (issue #4913).
+    case SUBQUERY -> subqueryReferencesVariable(entry.getTypedClause(), variable);
+    // A procedure call reads the row in its arguments, and its YIELD ... WHERE reads it too (issue #11008).
+    case CALL -> {
+      final CallClause cc = entry.getTypedClause();
+      boolean found = cc.getYieldWhere() != null
+          && expressionReferencesVariable(cc.getYieldWhere().getConditionExpression(), variable)
+          || cc.getFilter() != null && expressionReferencesVariable(cc.getFilter(), variable);
+      for (int i = 0; !found && i < cc.getArguments().size(); i++)
+        found = expressionReferencesVariable(cc.getArguments().get(i), variable);
+      yield found;
+    }
+    // LOAD CSV FROM r.url: the URL is an expression of the row (issue #11008).
+    case LOAD_CSV -> expressionReferencesVariable(((LoadCSVClause) entry.getTypedClause()).getUrlExpression(), variable);
+    // Inline property expressions inside a CREATE/MERGE pattern may reference the variable (e.g.
+    // CREATE (c {prop: r.x})). Enumerating them cheaply is awkward, so stay conservative: keep the edge binding.
+    // A false positive only forgoes the CSR/GAV fast path; a false negative would silently drop a still-referenced
+    // edge (the class of bug this method exists to prevent - issue #6573).
+    case CREATE, MERGE -> true;
+    };
+  }
+
+  private static boolean orderByReadsVariable(final OrderByClause orderBy, final String variable) {
+    if (orderBy == null)
+      return false;
+    for (final OrderByClause.OrderByItem item : orderBy.getItems())
+      // The AST is preferred over getExpression()'s text for the same reason as everywhere else in
+      // this method; fall back to the legacy text scan only for the rare item that kept no AST.
+      if (item.getExpressionAST() != null
+          ? expressionReferencesVariable(item.getExpressionAST(), variable)
+          : expressionReferencesVariable(item.getExpression(), variable))
+        return true;
+    return false;
+  }
+
+  /**
+   * Whether an expression nested in the MATCH pattern {@code path} reads {@code variable}. The variables the pattern
+   * declares (its path, node and relationship variables, and those of the patterns its quantified groups repeat) are
+   * bindings, not reads, so they are skipped; a pattern nested inside one of its expressions (a pattern predicate, an
+   * {@code EXISTS} body) still counts, as it does everywhere else.
+   */
+  private static boolean patternReadsVariable(final PathPattern path, final String variable) {
+    final VariableReferenceFinder finder = new VariableReferenceFinder(Set.of(variable));
+    finder.declaringPatterns = new ArrayList<>(2);
+    finder.declaringPatterns.add(path);
+    CypherExpressionWalker.walk(path, finder);
+    return finder.found;
+  }
+
+  private static boolean hasStar(final List<ReturnClause.ReturnItem> items) {
+    for (final ReturnClause.ReturnItem item : items)
+      if (item.isStar())
+        return true;
+    return false;
+  }
+
+  private static boolean returnItemsReadVariable(final List<ReturnClause.ReturnItem> items, final String variable) {
+    for (final ReturnClause.ReturnItem item : items)
+      if (expressionReferencesVariable(item.getExpression(), variable))
+        return true;
+    return false;
+  }
+
+  private static boolean removeReadsVariable(final RemoveClause removeClause, final String variable) {
+    for (final RemoveClause.RemoveItem item : removeClause.getItems())
+      if (variable.equals(item.getVariable())
+          || expressionReferencesVariable(item.getTargetExpression(), variable)
+          || expressionReferencesVariable(item.getKeyExpression(), variable)
+          || labelExpressionsReferenceVariable(item.getLabelExpressions(), variable))
+        return true;
+    return false;
+  }
+
+  private static boolean setReadsVariable(final SetClause setClause, final String variable) {
+    for (final SetClause.SetItem item : setClause.getItems())
+      if (variable.equals(item.getVariable())
+          || expressionReferencesVariable(item.getValueExpression(), variable)
+          || expressionReferencesVariable(item.getTargetExpression(), variable)
+          || labelExpressionsReferenceVariable(item.getLabelExpressions(), variable))
+        return true;
     return false;
   }
 
@@ -473,7 +412,16 @@ public final class CypherVariableUsage {
   public static boolean expressionReferencesVariable(final Expression expression, final String variable) {
     if (expression == null || variable == null)
       return false;
-    final VariableReferenceFinder finder = new VariableReferenceFinder(variable);
+    final VariableReferenceFinder finder = new VariableReferenceFinder(Set.of(variable));
+    CypherExpressionWalker.walk(expression, finder);
+    return finder.found;
+  }
+
+  /** {@link #expressionReferencesVariable(Expression, String)} for any of several names: true at the first read of one of them. */
+  public static boolean expressionReferencesAnyVariable(final Expression expression, final Set<String> variables) {
+    if (expression == null || variables == null || variables.isEmpty())
+      return false;
+    final VariableReferenceFinder finder = new VariableReferenceFinder(variables);
     CypherExpressionWalker.walk(expression, finder);
     return finder.found;
   }
@@ -496,13 +444,13 @@ public final class CypherVariableUsage {
   public static boolean expressionReferencesVariable(final BooleanExpression expression, final String variable) {
     if (expression == null || variable == null)
       return false;
-    final VariableReferenceFinder finder = new VariableReferenceFinder(variable);
+    final VariableReferenceFinder finder = new VariableReferenceFinder(Set.of(variable));
     CypherExpressionWalker.walk(expression, finder);
     return finder.found;
   }
 
   /**
-   * A {@link CypherExpressionWalker.Visitor} that stops at the first read of one target variable name,
+   * A {@link CypherExpressionWalker.Visitor} that stops at the first read of one of the target variable names,
    * as a plain variable, a property access, a map-projection base, or a re-mention inside a nested
    * MATCH/CREATE/MERGE pattern. A nested subquery body (a {@code CALL}, or the parsed body of an
    * {@code EXISTS}/{@code COUNT}/{@code COLLECT}) auto-correlates to the names in scope where it was
@@ -514,11 +462,16 @@ public final class CypherVariableUsage {
    * {@link #visit(Expression)} never sees (issue #6567 review).
    */
   private static final class VariableReferenceFinder implements CypherExpressionWalker.Visitor {
-    private final String  variable;
-    private       boolean found = false;
+    private final Set<String>       variables;
+    private       boolean           found = false;
+    /**
+     * The patterns whose variables are declarations rather than reads, compared by identity: the MATCH pattern being
+     * scanned and the inner patterns of its quantified groups. Null when every pattern met is a read.
+     */
+    private       List<PathPattern> declaringPatterns;
 
-    VariableReferenceFinder(final String variable) {
-      this.variable = variable;
+    VariableReferenceFinder(final Set<String> variables) {
+      this.variables = variables;
     }
 
     @Override
@@ -526,9 +479,9 @@ public final class CypherVariableUsage {
       if (found)
         return;
       switch (expression) {
-      case VariableExpression variableExpression -> found = variable.equals(variableExpression.getVariableName());
-      case PropertyAccessExpression property -> found = variable.equals(property.getVariableName());
-      case MapProjectionExpression projection -> found = variable.equals(projection.getVariableName());
+      case VariableExpression variableExpression -> found = contains(variableExpression.getVariableName());
+      case PropertyAccessExpression property -> found = contains(property.getVariableName());
+      case MapProjectionExpression projection -> found = contains(projection.getVariableName());
       default -> {
         // Not a name-carrying node; the walk still descends into its children.
       }
@@ -539,22 +492,42 @@ public final class CypherVariableUsage {
     public void visitPattern(final PathPattern pattern) {
       if (found)
         return;
-      if (variable.equals(pattern.getPathVariable())) {
+      if (isDeclaringPattern(pattern)) {
+        // The walker hands a quantified group's inner pattern over after this one: it declares as well
+        if (pattern.getRelationships() != null)
+          for (final RelationshipPattern relationship : pattern.getRelationships())
+            if (relationship instanceof QuantifiedPathPattern group && group.getInnerPattern() != null)
+              declaringPatterns.add(group.getInnerPattern());
+        return;
+      }
+      if (contains(pattern.getPathVariable())) {
         found = true;
         return;
       }
       if (pattern.getNodes() != null)
         for (final NodePattern node : pattern.getNodes())
-          if (node != null && variable.equals(node.getVariable())) {
+          if (node != null && contains(node.getVariable())) {
             found = true;
             return;
           }
       if (pattern.getRelationships() != null)
         for (final RelationshipPattern relationship : pattern.getRelationships())
-          if (relationship != null && variable.equals(relationship.getVariable())) {
+          if (relationship != null && contains(relationship.getVariable())) {
             found = true;
             return;
           }
+    }
+
+    private boolean isDeclaringPattern(final PathPattern pattern) {
+      if (declaringPatterns != null)
+        for (int i = 0; i < declaringPatterns.size(); i++)
+          if (declaringPatterns.get(i) == pattern)
+            return true;
+      return false;
+    }
+
+    private boolean contains(final String name) {
+      return name != null && variables.contains(name);
     }
   }
 }

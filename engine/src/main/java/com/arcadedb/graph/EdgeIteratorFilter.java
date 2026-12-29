@@ -44,7 +44,7 @@ public class EdgeIteratorFilter extends IteratorFilterBase<Edge> {
 
   public EdgeIteratorFilter(final DatabaseInternal database, final Vertex vertex, final Vertex.DIRECTION direction,
       final EdgeSegment current, final String[] edgeTypes, final boolean endpointsFromList) {
-    super(database, current, edgeTypes);
+    super(database, current, edgeTypes, vertex.getIdentity(), direction);
     this.direction = direction;
     this.vertex = vertex;
     this.endpointsFromList = endpointsFromList;
@@ -62,19 +62,25 @@ public class EdgeIteratorFilter extends IteratorFilterBase<Edge> {
     if (next == null)
       throw new NoSuchElementException();
 
+    entryReturned();
     try {
       if (next.getPosition() < 0) {
         // LIGHTWEIGHT EDGE
         final DocumentType edgeType = currentContainer.getDatabase().getSchema().getTypeByBucketId(nextEdge.getBucketId());
 
-        if (direction == Vertex.DIRECTION.OUT)
-          return new ImmutableLightEdge(currentContainer.getDatabase(), edgeType, nextEdge.getBucketId(), vertex.getIdentity(), nextVertex);
-        else
-          return new ImmutableLightEdge(currentContainer.getDatabase(), edgeType, nextEdge.getBucketId(), nextVertex, vertex.getIdentity());
+        final ImmutableLightEdge light = direction == Vertex.DIRECTION.OUT ?
+            new ImmutableLightEdge(currentContainer.getDatabase(), edgeType, nextEdge.getBucketId(), vertex.getIdentity(),
+                nextVertex, currentContainer.getIdentity(), getEntryPosition(), direction, currentContainer.getUsed(), lightEdgeCensus()) :
+            new ImmutableLightEdge(currentContainer.getDatabase(), edgeType, nextEdge.getBucketId(), nextVertex,
+                vertex.getIdentity(), currentContainer.getIdentity(), getEntryPosition(), direction, currentContainer.getUsed(), lightEdgeCensus());
+        // ITS ENDPOINTS ARE REFERENCES THIS WALK READ (ISSUE #11713)
+        light.markReachedThroughGraph(walkMark);
+        return light;
       }
 
-      // LAZY LOAD THE CONTENT TO IMPROVE PERFORMANCE WITH TRAVERSAL. NOTE: THE RECORD NOT FOUND WILL NEVER BE TRIGGERED HERE ANYMORE
-      final Edge edge = next.asEdge(false);
+      // LAZY LOAD THE CONTENT TO IMPROVE PERFORMANCE WITH TRAVERSAL. THE LOOKUP hasNext() DID TO VALIDATE THE RID IS THE ONE
+      // THIS CALL WOULD DO AGAIN (#10163). NOTE: THE RECORD NOT FOUND WILL NEVER BE TRIGGERED HERE ANYMORE
+      final Edge edge = takeValidatedRecord() instanceof Edge validated ? validated : (Edge) database.lookupThroughGraph(next, walkMark);
       if (endpointsFromList && edge instanceof ImmutableEdge immutable) {
         if (direction == Vertex.DIRECTION.OUT)
           immutable.setEndpointsFromEdgeList(vertex.getIdentity(), nextVertex);
@@ -105,6 +111,8 @@ public class EdgeIteratorFilter extends IteratorFilterBase<Edge> {
 
   @Override
   protected void handleCorruption(final Exception e, final RID edge, final RID vertex) {
+    if (isOfLinkedDatabase(e, edge, vertex))
+      return;
     if ((e instanceof RecordNotFoundException || e instanceof SchemaException) &&//
         database.getMode() == ComponentFile.MODE.READ_WRITE) {
 

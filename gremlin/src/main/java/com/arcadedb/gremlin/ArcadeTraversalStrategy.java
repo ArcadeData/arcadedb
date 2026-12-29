@@ -19,31 +19,56 @@
 package com.arcadedb.gremlin;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.RID;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.graph.GraphViewPins;
+import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.remote.RemoteDatabase;
 import com.arcadedb.schema.DocumentType;
-import com.arcadedb.schema.EdgeType;
-import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.BinaryComparator;
-import org.apache.tinkerpop.gremlin.structure.Vertex;
 import org.apache.tinkerpop.gremlin.process.traversal.Compare;
+import org.apache.tinkerpop.gremlin.process.traversal.Contains;
+import org.apache.tinkerpop.gremlin.process.traversal.NotP;
 import org.apache.tinkerpop.gremlin.process.traversal.P;
 import org.apache.tinkerpop.gremlin.process.traversal.Step;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategy;
+import org.apache.tinkerpop.gremlin.process.traversal.lambda.AbstractLambdaTraversal;
+import org.apache.tinkerpop.gremlin.process.traversal.step.Scoping;
 import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
+import org.apache.tinkerpop.gremlin.process.traversal.step.branch.LocalStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.branch.UnionStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.filter.DedupGlobalStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.HasStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.IsStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.filter.NotStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.filter.RangeGlobalStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.TraversalFilterStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.WhereTraversalStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.ConstantStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.CountGlobalStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.EdgeVertexStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.GraphStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.IdStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.LabelStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.NoOpBarrierStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.PropertiesStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.TraversalFlatMapStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.TraversalMapStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.VertexStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.IdentityStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.InjectStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.StartStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.TraversalSideEffectStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.util.EmptyStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.HasContainer;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.AbstractTraversalStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
+import org.apache.tinkerpop.gremlin.process.traversal.util.ConnectiveP;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
+import org.apache.tinkerpop.gremlin.structure.Element;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -84,8 +109,24 @@ public class ArcadeTraversalStrategy extends AbstractTraversalStrategy<Traversal
 
   private static final String LABEL_KEY = "~label";
 
+  // WHAT A STEP IS KNOWN TO BE FED OR TO PRODUCE, AS FAR AS THE ALWAYS-EMPTY REWRITE NEEDS TO KNOW IT (SEE readOnlyOutput()): A STEP
+  // THAT READS AN ELEMENT RAISES A ClassCastException OR AN IllegalStateException WHEN IT IS FED ANYTHING ELSE
+  private static final int NOT_READ_ONLY = -1;
+  private static final int ANY           = 0;
+  private static final int VERTEX        = 1;
+  private static final int EDGE          = 2;
+  // ELEMENT IS "A VERTEX OR AN EDGE, NOT KNOWN WHICH": A STEP THAT NEEDS ONE OF THE TWO (current != VERTEX) REJECTS IT TOO, ON PURPOSE
+  private static final int ELEMENT       = VERTEX | EDGE;
+
   @Override
   public void apply(final Traversal.Admin<?, ?> traversal) {
+    // BEFORE ANY REWRITE: THE REWRITES BELOW TAKE THE LABEL OUT OF THE has() STEP (#10442)
+    if (traversal.getGraph().orElse(null) instanceof ArcadeGraph arcadeGraph)
+      TimeSeriesLabelGuard.check(arcadeGraph.database.getSchema(), traversal);
+
+    // A FILTER THAT CAN NEVER LET A TRAVERSER THROUGH ENDS THE WALK IN FRONT OF IT, BEFORE ANY OF THE REWRITES BELOW LOOKS AT THE STEPS
+    applyAlwaysEmptyFilterOptimization(traversal);
+
     boolean replacedWithFilterByType = false;
     final List<Step> steps = traversal.getSteps();
     for (int i = 1; i < steps.size(); i++) {
@@ -132,14 +173,12 @@ public class ArcadeTraversalStrategy extends AbstractTraversalStrategy<Traversal
             // ONLY USE AN INDEX WHEN THE LABEL MATCHES THE TRAVERSAL ELEMENT KIND (g.V() -> vertex type, g.E() -> edge type).
             // OTHERWISE A WRONG-KIND INDEX SCAN WOULD RETURN ELEMENTS OF THE OPPOSITE CATEGORY (ISSUE #5223). THE EMPTY
             // indexCursors LIST THEN FALLS THROUGH TO ArcadeFilterByTypeStep/ArcadeCountGlobalStep, WHICH RETURN NOTHING.
-            final boolean kindMatches;
-            if (graph.database.getSchema().existsType(typeNameToMatch)) {
-              final DocumentType type = graph.database.getSchema().getType(typeNameToMatch);
-              kindMatches = Vertex.class.isAssignableFrom(prevStepGraph.getReturnClass()) ?
-                  type instanceof VertexType :
-                  type instanceof EdgeType;
-            } else
-              kindMatches = false;
+            // A 'bucket:' LABEL IS NEVER ANSWERED FROM AN INDEX: THE INDEX SPANS THE WHOLE TYPE, NOT THE ONE BUCKET. THE LABEL IS
+            // RESOLVED BY THE SAME ArcadeLabels THE STEPS BUILT BELOW USE (#10763)
+            final DocumentType labelType = ArcadeLabels.bucketName(typeNameToMatch) == null ?
+                ArcadeLabels.typeOf(graph.database.getSchema(), typeNameToMatch, prevStepGraph.getReturnClass()) :
+                null;
+            final boolean kindMatches = labelType != null;
 
             // PICK ONE INDEXED CONTAINER TO GENERATE THE CANDIDATES FROM, PREFERRING A UNIQUE EQUALITY, THEN ANY EQUALITY,
             // THEN A RANGE. EVERY has() CONTAINER, THE CHOSEN ONE INCLUDED, STAYS IN THE HasStep AND IS RE-CHECKED ON EACH
@@ -147,17 +186,28 @@ public class ArcadeTraversalStrategy extends AbstractTraversalStrategy<Traversal
             TypeIndex chosenIndex = null;
             HasContainer chosen = null;
             int chosenRank = Integer.MAX_VALUE;
-            if (kindMatches)
+            // OVER A RemoteDatabase NO INDEX IS READ BY THE CLIENT (A RemoteTypeIndex IS NEVER READY FOR QUERIES, THE SERVER USES ITS
+            // INDEXES WHEN IT RUNS A QUERY), SO ASKING THE TYPE FOR ONE WOULD BE A ROUND TRIP PER has() KEY OF EVERY TRAVERSAL FOR AN
+            // ANSWER NO STEP CAN USE (#12193)
+            if (kindMatches && !(graph.database instanceof RemoteDatabase))
               for (final HasContainer c : hasContainers) {
                 final String key = c.getKey();
                 if (key.startsWith("~") || c.getValue() == null || !ArcadeFilterByIndexStep.isSupported(c.getBiPredicate()))
                   continue;
                 // WALKS UP THE HIERARCHY: A SUPER TYPE'S INDEX SPANS ITS SIBLING SUB-TYPES TOO, WHICH THE STEP FILTERS
                 // OUT BY BUCKET (#8249)
-                final TypeIndex index = graph.database.getSchema().getType(typeNameToMatch).getPolymorphicIndexByProperties(key);
-                if (index == null || !index.getType().isExactKeyLookup())
-                  continue; // A FULL_TEXT INDEX ANSWERS BY TOKEN AND MISSES A VALUE WITH NONE (#8439)
-                final int rank = c.getBiPredicate() == Compare.eq ? (index.isUnique() ? 0 : 1) : 2;
+                final TypeIndex index = labelType.getPolymorphicIndexByProperties(key);
+                // EXACT KEY, ORDERED AND UNFOLDED FOR A RANGE, AND USABLE NOW: AN INDEX A CONCURRENT DDL IS CREATING OR
+                // DROPPING IS NOT A CANDIDATE, AND ITS METADATA IS NOT READ AGAIN BELOW (#9651)
+                if (!ArcadeFilterByIndexStep.canAnswer(index, c.getBiPredicate()))
+                  continue;
+                boolean unique;
+                try {
+                  unique = index.isUnique();
+                } catch (final IndexException e) {
+                  continue;
+                }
+                final int rank = c.getBiPredicate() == Compare.eq ? (unique ? 0 : 1) : 2;
                 if (rank < chosenRank) {
                   chosenRank = rank;
                   chosenIndex = index;
@@ -174,7 +224,9 @@ public class ArcadeTraversalStrategy extends AbstractTraversalStrategy<Traversal
             // handled below) may survive, since that one names the traverser the count itself produces.
             boolean isCountRewrite = false;
             if (chosenIndex == null) {
-              if (((HasStep<?>) step).getHasContainers().isEmpty() &&
+              // #9140: only a count that starts the traversal can be answered from the type. Mid-traversal the
+              // GraphStep runs once per incoming traverser and the steps in front must stay in place and execute
+              if (prevStepGraph.isStartStep() && ((HasStep<?>) step).getHasContainers().isEmpty() &&
                   i + 1 < steps.size() && steps.get(i + 1) instanceof CountGlobalStep) {
                 // #8258: keep a handle on the CountGlobalStep so its own label (if any) survives the rewrite below
                 final Step countStep = steps.get(i + 1);
@@ -191,7 +243,7 @@ public class ArcadeTraversalStrategy extends AbstractTraversalStrategy<Traversal
               replaceWith = new ArcadeFilterByIndexStep(prevStepGraph.getTraversal(), prevStepGraph.getReturnClass(),
                   prevStepGraph.isStartStep(), chosenIndex, chosen.getBiPredicate(),
                   chosen.getValue().getClass().isArray() ? (Object[]) chosen.getValue() : new Object[] { chosen.getValue() },
-                  typeNameToMatch);
+                  typeNameToMatch, chosen.getKey());
 
             if (replaceWith != null) {
               // #8258: a label on the GraphStep being replaced must survive on the new step, otherwise
@@ -218,6 +270,213 @@ public class ArcadeTraversalStrategy extends AbstractTraversalStrategy<Traversal
   }
 
   /**
+   * Replaces {@code filter(limit(0))} and {@code where(limit(0))} with a {@code limit(0)} of their own (issue #10307).
+   * <p>
+   * The child of such a filter is empty for every input, so the filter drops every traverser - but only after the traversal in front
+   * of it produced each one: {@code g.V(x).out('E').filter(__.limit(0))} expanded every neighbor of {@code x}, to throw each of them
+   * away. A {@code limit(0)} in the traversal itself stops at the first traverser it is offered, which is the same answer: nothing.
+   * <p>
+   * Only when nothing in front of the filter, and nothing in its child, has an effect of its own ({@link #readOnlyOutput}): the
+   * {@code limit(0)} stops before the steps in front run even once, and that also stops what they would have done, and TinkerPop's
+   * answer includes it. A mutation, a side effect that is read back ({@code aggregate('x')...cap('x')}), a lambda, a service call, an
+   * exception ({@code math('1/0')}, {@code values()} over a number) and any step not known to do nothing but read all keep the filter
+   * where it is.
+   */
+  private static void applyAlwaysEmptyFilterOptimization(final Traversal.Admin<?, ?> traversal) {
+    final List<Step> steps = traversal.getSteps();
+    int input = ANY;
+    boolean inputKnown = false;
+    for (int i = 0; i < steps.size(); i++) {
+      final Step<?, ?> step = steps.get(i);
+      if (!(step instanceof TraversalFilterStep<?> || step instanceof WhereTraversalStep<?>))
+        continue;
+
+      final List<?> children = ((TraversalParent) step).getLocalChildren();
+      if (children.size() != 1 || !neverEmitsAnything((Traversal.Admin<?, ?>) children.get(0)))
+        continue;
+
+      // THE STEPS IN FRONT OF THE FILTER, AND WHAT THEY FEED IT. THE CHILD TOO: ITS STEPS IN FRONT OF THE limit(0) RUN ONCE FOR EVERY
+      // TRAVERSER THE FILTER IS OFFERED, AND THE FILTER IS GONE
+      if (!inputKnown) {
+        input = inputOf(traversal);
+        inputKnown = true;
+      }
+      final int fed = readOnlyOutput(steps.subList(0, i), input);
+      if (fed == NOT_READ_ONLY || readOnlyOutput(((Traversal.Admin<?, ?>) children.get(0)).getSteps(), fed) == NOT_READ_ONLY)
+        continue;
+
+      final RangeGlobalStep<?> stop = new RangeGlobalStep<>(traversal, 0L, 0L);
+      // A LABEL ON THE FILTER (as('x') AFTER IT) STAYS ON THE STEP THAT TAKES ITS PLACE
+      TraversalHelper.copyLabels(step, stop, false);
+      traversal.removeStep(i);
+      traversal.addStep(i, stop);
+    }
+  }
+
+  /** Whether a step names a null label, which the view lookups cannot take (issue #11886). */
+  private static boolean hasNullLabel(final String[] labels) {
+    for (final String label : labels)
+      if (label == null)
+        return true;
+    return false;
+  }
+
+  /**
+   * Whether the traversal emits nothing whatever it is fed: it ends with a {@code limit(0)}, which lets no traverser through. The
+   * steps in front of it still run, once for each traverser the traversal is offered, before the {@code limit(0)} stops it: whoever
+   * drops the traversal has to know they have no effect ({@link #readOnlyOutput}).
+   */
+  private static boolean neverEmitsAnything(final Traversal.Admin<?, ?> child) {
+    final List<? extends Step> childSteps = child.getSteps();
+    return !childSteps.isEmpty() && childSteps.get(childSteps.size() - 1) instanceof RangeGlobalStep<?> range
+        && range.getHighRange() == 0L;
+  }
+
+  /**
+   * Whether running the steps does nothing but read the graph, so that running them for fewer traversers changes nothing but the
+   * work, and what they produce: the kind of traverser that comes out of the last one ({@link #VERTEX}, {@link #EDGE},
+   * {@link #ELEMENT} or {@link #ANY}), or {@link #NOT_READ_ONLY}.
+   * <p>
+   * An effect is the default and doing nothing but read the exception (issue #10587): raising an exception is an effect too, the one
+   * the rewrite would never let the step raise, and almost every step can raise one, over the data it is fed ({@code math()} over a
+   * string, {@code values()} over a number) as much as over its own arguments ({@code math('1/0')}). So the steps are named one by one,
+   * each with what it must be fed not to raise, and any other step, a future one of TinkerPop or of this module included, is assumed to
+   * have an effect. The children of a step are asked too, fed what the step itself is fed.
+   */
+  private static int readOnlyOutput(final List<? extends Step> steps, final int input) {
+    int current = input;
+    for (final Step<?, ?> step : steps) {
+      if (step instanceof TraversalParent parent && !childrenAreReadOnly(parent, current))
+        return NOT_READ_ONLY;
+
+      final Class<?> c = step.getClass();
+      if (c == GraphStep.class) {
+        // A GraphStep IGNORES WHAT IT IS FED, BUT NOT ITS IDS: A STRING THAT IS NOT A RID RAISES
+        if (!idsAreRids(((GraphStep<?, ?>) step).getIds()))
+          return NOT_READ_ONLY;
+        current = ((GraphStep<?, ?>) step).returnsVertex() ? VERTEX : EDGE;
+      } else if (c == ArcadeFilterByTypeStep.class || c == ArcadeFilterByIndexStep.class)
+        // THE REPLACEMENTS OF A GraphStep AND ITS has(): THEY IGNORE WHAT THEY ARE FED
+        current = ELEMENT;
+      else if (c == VertexStep.class) {
+        if (current != VERTEX)
+          return NOT_READ_ONLY;
+        current = ((VertexStep<?>) step).returnsVertex() ? VERTEX : EDGE;
+      } else if (c == EdgeVertexStep.class) {
+        // NOT otherV(): IT READS THE PATH FOR THE VERTEX THE EDGE WAS REACHED FROM, AND RAISES ON AN EDGE THAT WAS NOT REACHED FROM ONE
+        if (current != EDGE)
+          return NOT_READ_ONLY;
+        current = VERTEX;
+      } else if (c == ArcadeGAVVertexStep.class || c == ArcadeGAVFusedStep.class || c == ArcadeEdgeCountFilterStep.class) {
+        if (current != VERTEX)
+          return NOT_READ_ONLY;
+      } else if (c == HasStep.class) {
+        if (current == ANY)
+          return NOT_READ_ONLY;
+        for (final HasContainer container : ((HasStep<?>) step).getHasContainers())
+          if (!predicateNeverRaises(container.getPredicate()))
+            return NOT_READ_ONLY;
+      } else if (c == IsStep.class) {
+        if (!predicateNeverRaises(((IsStep<?>) step).getPredicate()))
+          return NOT_READ_ONLY;
+      } else if (c == PropertiesStep.class || c == IdStep.class || c == LabelStep.class) {
+        if (current == ANY)
+          return NOT_READ_ONLY;
+        current = ANY;
+      } else if (c == DedupGlobalStep.class) {
+        // dedup('a') READS THE PATH, AND A LABEL THE PATH DOES NOT HOLD RAISES
+        if (!((DedupGlobalStep<?>) step).getScopeKeys().isEmpty())
+          return NOT_READ_ONLY;
+      } else if (c == WhereTraversalStep.WhereStartStep.class || c == WhereTraversalStep.WhereEndStep.class) {
+        // THE SAME FOR where()'S OWN ENDS: ONE THAT NAMES A LABEL READS THE PATH
+        if (!((Scoping) step).getScopeKeys().isEmpty())
+          return NOT_READ_ONLY;
+      } else if (c == InjectStep.class || c == ConstantStep.class || c == CountGlobalStep.class || c == ArcadeCountGlobalStep.class)
+        current = ANY;
+      else if (c == StartStep.class) {
+        if (((StartStep<?>) step).getStart() != null)
+          current = ANY;
+      } else if (c != IdentityStep.class && c != NoOpBarrierStep.class && c != RangeGlobalStep.class
+          && c != TraversalFilterStep.class && c != WhereTraversalStep.class && c != NotStep.class)
+        return NOT_READ_ONLY;
+      // ELSE A STEP THAT LETS THROUGH, OR DROPS, THE TRAVERSER IT IS FED: WHAT COMES OUT IS WHAT CAME IN (ITS CHILDREN WERE ASKED ABOVE)
+    }
+    return current;
+  }
+
+  private static boolean childrenAreReadOnly(final TraversalParent parent, final int input) {
+    return childrenAreReadOnly(parent.getLocalChildren(), input) && childrenAreReadOnly(parent.getGlobalChildren(), input);
+  }
+
+  private static boolean childrenAreReadOnly(final List<? extends Traversal.Admin<?, ?>> children, final int input) {
+    // A by('key') OR by(T.id) MODULATOR IS AN AbstractLambdaTraversal: IT RAISES ON A TRAVERSER WITHOUT THE KEY, SO dedup().by('k') AND
+    // order().by('k') KEEP THE FILTER, CONSERVATIVELY
+    for (final Traversal.Admin<?, ?> child : children)
+      if (child instanceof AbstractLambdaTraversal || readOnlyOutput(child.getSteps(), input) == NOT_READ_ONLY)
+        return false;
+    return true;
+  }
+
+  /**
+   * Whether the predicate of a {@code has()} or an {@code is()} answers false, rather than raising, over a value of another type: a
+   * comparison ({@link Compare}, ternary since TinkerPop 3.6) and a membership test ({@link Contains}) do, joined by and/or or negated,
+   * while a text predicate ({@code TextP.containing()} over a number) raises a ClassCastException, and so may one this module does not
+   * know.
+   */
+  private static boolean predicateNeverRaises(final P<?> predicate) {
+    if (predicate instanceof ConnectiveP<?> connective) {
+      for (final P<?> p : connective.getPredicates())
+        if (!predicateNeverRaises(p))
+          return false;
+      return true;
+    }
+    if (predicate instanceof NotP<?> not)
+      return predicateNeverRaises(not.negate());
+    return predicate != null && (predicate.getBiPredicate() instanceof Compare || predicate.getBiPredicate() instanceof Contains);
+  }
+
+  private static boolean idsAreRids(final Object[] ids) {
+    for (final Object id : ids) {
+      // RID.is() IS STRICTER THAN THE PARSE ArcadeGraph RUNS: A STRING IT REJECTS ONLY KEEPS THE FILTER
+      if (id instanceof String string) {
+        if (!RID.is(string))
+          return false;
+      } else if (id instanceof Element element) {
+        if (!(element.id() instanceof RID))
+          return false;
+      }
+      // ANY OTHER ID, A RID INCLUDED, IS LOOKED UP OR SKIPPED BY ArcadeGraph.vertices()/edges() WITHOUT RAISING
+    }
+    return true;
+  }
+
+  /**
+   * What the traversal is fed: what flows into the step that owns it when that step feeds its children its own input (a filter, a
+   * union, a local()...), and {@link #ANY} for the traversal at the root or any other child.
+   */
+  private static int inputOf(final Traversal.Admin<?, ?> traversal) {
+    final Step<?, ?> parent = traversal.getParent().asStep();
+    if (parent instanceof EmptyStep)
+      return ANY;
+    final Class<?> c = parent.getClass();
+    if (c != TraversalFilterStep.class && c != NotStep.class && c != UnionStep.class && c != LocalStep.class
+        && c != TraversalMapStep.class && c != TraversalFlatMapStep.class && c != TraversalSideEffectStep.class)
+      return ANY;
+
+    final Traversal.Admin<?, ?> owner = parent.getTraversal();
+    final List<Step> ownerSteps = owner.getSteps();
+    // BY IDENTITY: TWO STEPS OF THE SAME SHAPE ARE equals()
+    int index = -1;
+    for (int i = 0; i < ownerSteps.size() && index < 0; i++)
+      if (ownerSteps.get(i) == parent)
+        index = i;
+    if (index < 0)
+      return ANY;
+    final int output = readOnlyOutput(ownerSteps.subList(0, index), inputOf(owner));
+    return output == NOT_READ_ONLY ? ANY : output;
+  }
+
+  /**
    * Replaces TinkerPop VertexStep instances with GAV-accelerated steps when a CSR provider
    * is available. Then fuses 2+ consecutive GAV steps into a single fused chain step.
    */
@@ -228,15 +487,21 @@ public class ArcadeTraversalStrategy extends AbstractTraversalStrategy<Traversal
     if (!(graph.getDatabase() instanceof Database db))
       return;
 
+    // One pin per view for the whole traversal: the steps of a view then share it, which is what lets Phase 2 fuse them
+    final GraphViewPins pins = new GraphViewPins();
+
     // Phase 1: Replace VertexStep → ArcadeGAVVertexStep when provider covers the edge labels
     final List<Step> steps = traversal.getSteps();
     for (int i = 0; i < steps.size(); i++) {
       final Step step = steps.get(i);
-      if (step instanceof VertexStep<?> vertexStep && vertexStep.returnsVertex()) {
+      // A null label is left to ArcadeVertex, which reads it as a label no edge carries (issue #11886)
+      if (step instanceof VertexStep<?> vertexStep && vertexStep.returnsVertex() && !hasNullLabel(vertexStep.getEdgeLabels())) {
         final String[] edgeLabels = vertexStep.getEdgeLabels();
-        final GraphTraversalProvider provider = edgeLabels.length == 0
+        // Pinned when the traversal is about to run: the step maps, walks and maps back in one snapshot for the whole traversal,
+        // whatever the view does meanwhile (issue #10415)
+        final GraphTraversalProvider provider = pins.pin(edgeLabels.length == 0
             ? GraphTraversalProviderRegistry.findProvider(db)
-            : GraphTraversalProviderRegistry.findProvider(db, edgeLabels);
+            : GraphTraversalProviderRegistry.findProvider(db, edgeLabels));
         if (provider != null) {
           final ArcadeGAVVertexStep gavStep = new ArcadeGAVVertexStep(
               graph, vertexStep, provider, vertexStep.getDirection(), edgeLabels);
@@ -336,9 +601,12 @@ public class ArcadeTraversalStrategy extends AbstractTraversalStrategy<Traversal
         continue;
 
       final String[] edgeLabels = vertexStep.getEdgeLabels();
-      final GraphTraversalProvider provider = edgeLabels.length == 0
+      if (hasNullLabel(edgeLabels))
+        continue;
+      // Pinned, as for the vertex steps above (issue #10415)
+      final GraphTraversalProvider provider = GraphViewPins.pinAlone(edgeLabels.length == 0
           ? GraphTraversalProviderRegistry.findProvider(db)
-          : GraphTraversalProviderRegistry.findProvider(db, edgeLabels);
+          : GraphTraversalProviderRegistry.findProvider(db, edgeLabels));
       if (provider == null)
         continue;
 
@@ -348,7 +616,7 @@ public class ArcadeTraversalStrategy extends AbstractTraversalStrategy<Traversal
 
       // Replace the where/filter step with our O(1) degree check
       final ArcadeEdgeCountFilterStep filterStep = new ArcadeEdgeCountFilterStep(
-          traversal, provider, vertexStep.getDirection(), edgeLabels, predicate::test);
+          traversal, graph, provider, vertexStep.getDirection(), edgeLabels, predicate::test);
       TraversalHelper.copyLabels(step, filterStep, false);
       traversal.removeStep(i);
       traversal.addStep(i, filterStep);

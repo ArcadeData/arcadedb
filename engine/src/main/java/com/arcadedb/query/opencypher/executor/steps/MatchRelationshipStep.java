@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
@@ -28,11 +29,15 @@ import com.arcadedb.graph.GAVVertex;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.LinkedPatterns;
+import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
@@ -49,6 +54,7 @@ import com.arcadedb.graph.EdgeIdentitySet;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -68,6 +74,7 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
   private final String relationshipVariable;
   private final String targetVariable;
   private final RelationshipPattern pattern;
+  private final boolean whereReadsTarget; // the inline WHERE of the relationship may read the node this hop reaches (#15593)
   private final String pathVariable;
   private final NodePattern targetNodePattern;
   private final Set<String> boundVariableNames;
@@ -173,6 +180,8 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     this.relationshipVariable = relationshipVariable;
     this.targetVariable = targetVariable;
     this.pattern = pattern;
+    this.whereReadsTarget = targetVariable != null && pattern.hasWhereExpression()
+        && CypherReferencedVariables.freeOf(pattern.getWhereExpression()).referencesAny(Set.of(targetVariable));
     this.pathVariable = pathVariable;
     this.targetNodePattern = targetNodePattern;
     this.boundVariableNames = boundVariableNames;
@@ -192,6 +201,8 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     if (!pattern.hasTypes())
       return true; // No type filter means all edges match
     final var schema = context.getDatabase().getSchema();
+    if (DatabaseLinks.hasLinks(schema))
+      return true; // The type may be one of a linked database
     for (final String type : pattern.getTypes())
       if (schema.existsType(type))
         return true;
@@ -217,6 +228,9 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     return new ResultSet() {
       private ResultSet prevResults = null;
       private Result lastResult = null;
+      // The edge `lastResult` already binds the relationship variable to, resolved once per source row by
+      // resolveRelationshipBinding(): the only definition of "bound" this step has (#12621)
+      private Edge boundRelationshipEdge = null;
       private Iterator<Edge> currentEdges = null;
       private Iterator<Vertex> currentVertices = null;
       // GAV reference path: iterate int[] neighbor IDs directly, zero OLTP
@@ -298,18 +312,25 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
               }
 
               lastResult = prevResults.next();
-              final Object sourceObj = lastResult.getProperty(sourceVariable);
+              // A target an earlier clause bound to null (an OPTIONAL MATCH that found nothing) or to a value that is not a
+              // node (a link or a string a WITH projected) is bound, and no vertex is it: the row has no source for this hop
+              // (#12728, #13534)
+              final Object sourceObj = isUnmatchableBoundTarget(lastResult) ? null : lastResult.getProperty(sourceVariable);
 
               // Resolve source: accept both GAVVertex and Vertex
               int sourceNodeId = -1;
               Vertex sourceVertex = null;
+              GAVVertex sourceGavVertex = null;
               if (sourceObj instanceof GAVVertex gavVertex) {
+                sourceGavVertex = gavVertex;
                 sourceNodeId = gavVertex.getNodeId();
                 // Don't resolve to Vertex yet — only resolve if we can't use GAV fast path
               } else if (sourceObj instanceof Vertex)
                 sourceVertex = (Vertex) sourceObj;
 
-              if (sourceVertex != null || sourceNodeId >= 0) {
+              // A relationship variable an earlier clause bound to no edge (null, as an OPTIONAL MATCH that found nothing
+              // leaves it) matches no edge from this source either (#12621)
+              if ((sourceVertex != null || sourceNodeId >= 0) && resolveRelationshipBinding(lastResult)) {
 
                 // Determine if we can use fast path for this vertex
                 useFastPath = canUseFastPath(lastResult);
@@ -320,6 +341,9 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
                       pattern.hasTypes() ? pattern.getTypes().toArray(new String[0]) : null);
                   if (gavProvider != null && sourceNodeId < 0 && sourceVertex != null)
                     sourceNodeId = gavProvider.getNodeId(sourceVertex.getIdentity());
+                  else if (gavProvider != null && sourceGavVertex != null)
+                    // the id is the provider's only when the vertex was read off it (issue #10415)
+                    sourceNodeId = GAVVertex.nodeIdIn(sourceGavVertex, gavProvider);
 
                   if (gavProvider != null && sourceNodeId >= 0) {
                     // GAV reference path: produce GAVVertex, skip all lookupByRID
@@ -335,7 +359,7 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
                     currentVertices = null;
                     currentEdges = null;
                     seenEdges = null;
-                  } else {
+                  } else if (getBoundTargetRID(lastResult) == null || !(sourceObj instanceof VertexInternal)) {
                     // Regular fast path: load vertices via getVertices()
                     if (sourceVertex == null)
                       sourceVertex = (Vertex) sourceObj;
@@ -343,12 +367,16 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
                     currentGavNeighborIds = null;
                     currentEdges = null;
                     seenEdges = null;
-                  }
-                } else {
+                  } else
+                    // A bound target is reached over the edges joining the pair, read off the shorter of the two
+                    // edge lists (issue #11699): the neighbour walk would read every neighbour of the source
+                    useFastPath = false;
+                }
+                if (!useFastPath) {
                   // Standard path: load edges (needs full Vertex)
                   if (sourceVertex == null)
                     sourceVertex = (Vertex) sourceObj;
-                  currentEdges = getEdges(sourceVertex, lastResult);
+                  currentEdges = getEdges(sourceVertex, lastResult, boundRelationshipEdge);
                   currentVertices = null;
                   currentGavNeighborIds = null;
                   seenEdges = getEffectiveDirection() == Direction.BOTH ? new EdgeIdentitySet() : null;
@@ -366,6 +394,26 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
             }
           }
         }
+      }
+
+      /**
+       * Resolves, once per source row, what the row already binds the relationship variable to, and answers whether the hop
+       * can match any edge from this source at all. The row holding the NAME is what makes the variable bound, never its value
+       * and never the plan-time {@code boundVariableNames}: that set also lists the name this hop is about to bind, and it is
+       * empty for a body seeded directly from an outer row (EXISTS/COUNT/COLLECT with no leading WITH, #5696). Bound to an
+       * edge, the hop is constrained to that edge ({@code boundRelationshipEdge}); bound to anything else - null, as an
+       * OPTIONAL MATCH that found nothing leaves it - it matches nothing (#12621). An internal name is never bound by an
+       * earlier clause, so a non-edge value under one (a GAV edge reference) leaves the hop free.
+       */
+      private boolean resolveRelationshipBinding(final Result row) {
+        boundRelationshipEdge = null;
+        if (relationshipVariable == null || relationshipVariable.isEmpty() || !row.hasProperty(relationshipVariable))
+          return true;
+        if (row.getProperty(relationshipVariable) instanceof Edge edge) {
+          boundRelationshipEdge = edge;
+          return true;
+        }
+        return relationshipVariable.startsWith("  ");
       }
 
       /**
@@ -405,6 +453,17 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
               if (boundRid != null
                   && (boundRid.getBucketId() != targetRid.getBucketId() || boundRid.getPosition() != targetRid.getPosition()))
                 continue;
+            }
+
+            // Inline property map: the properties live on the record, not in the view, so the vertex is loaded - last, and
+            // only when the pattern carries a map (#8991). A record deleted since the view was built is skipped.
+            if (targetNodePattern != null && targetNodePattern.hasProperties()) {
+              try {
+                if (!matchesTargetProperties(db.lookupByRID(targetRid, true).asVertex(), lastResult))
+                  continue;
+              } catch (final RecordNotFoundException e) {
+                continue;
+              }
             }
 
             // Create result with GAVVertex (no OLTP load)
@@ -484,21 +543,10 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
             whereEvalResult.setProperty(prop, lastResult.getProperty(prop));
         } else
           whereEvalResult = null;
+        final boolean bindsFarNode = whereReadsTarget && !lastResult.hasProperty(targetVariable);
 
-        // Resolve the pre-bound relationship edge (if any) once per source vertex: `lastResult` and
-        // `relationshipVariable` are loop-invariant across the candidate-edge iteration below.
-        // `boundVariableNames` is a plan-time set and can be empty for a body seeded directly from an
-        // outer row (EXISTS/COUNT/COLLECT with no leading WITH), so also check the incoming row itself -
-        // mirroring MatchNodeStep's runtime check for a pre-bound node variable (see #5696).
-        final Edge boundRelationshipEdge;
-        if (relationshipVariable != null
-            && ((boundVariableNames != null && boundVariableNames.contains(relationshipVariable))
-                || lastResult.getPropertyNames().contains(relationshipVariable))
-            && lastResult.getProperty(relationshipVariable) instanceof Edge)
-          boundRelationshipEdge = (Edge) lastResult.getProperty(relationshipVariable);
-        else
-          boundRelationshipEdge = null;
-
+        // The pre-bound relationship edge (if any) is `boundRelationshipEdge`, resolved once per source row in
+        // fetchMore() by resolveRelationshipBinding()
         while (currentEdges.hasNext() && buffer.size() < n) {
           guard.check();
           final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -513,7 +561,11 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
             if (seenEdges != null && !seenEdges.add(edge.getIdentity()))
               continue;
 
-            final Vertex targetVertex = getTargetVertex(edge, (Vertex) lastResult.getProperty(sourceVariable));
+            final Vertex source = lastResult.getProperty(sourceVariable);
+            if (targetNodePattern != null && !LinkedPatterns.canReach(context.getDatabase(), edge, source,
+                getEffectiveDirection().toArcadeDirection(), targetNodePattern.getLabels(), targetNodePattern.isLabelDisjunction()))
+              continue;
+            final Vertex targetVertex = getTargetVertex(edge, source);
 
             // Filter by edge type if specified
             if (pattern.hasTypes() && !matchesEdgeType(edge))
@@ -524,8 +576,12 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
               continue;
 
             // Filter by inline WHERE predicate on the relationship (e.g., [r:KNOWS WHERE r.since < 2019])
-            if (whereEvalResult != null && !matchesEdgeWhereExpression(edge, whereEvalResult))
-              continue;
+            if (whereEvalResult != null) {
+              if (bindsFarNode)
+                whereEvalResult.setProperty(targetVariable, targetVertex);
+              if (!matchesEdgeWhereExpression(edge, whereEvalResult))
+                continue;
+            }
 
             // Relationship uniqueness: Cypher requires each relationship in a pattern
             // to be matched to a distinct edge (no edge traversed twice)
@@ -547,7 +603,7 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
 
             // If the relationship variable is already bound from a previous step, verify the traversed
             // edge matches the bound value (identity check)
-            if (boundRelationshipEdge != null && !boundRelationshipEdge.getIdentity().equals(edge.getIdentity()))
+            if (boundRelationshipEdge != null && !LightEdgeRID.isSameEdge(boundRelationshipEdge.getIdentity(), edge.getIdentity()))
               continue;
 
             // If the target variable is already bound from a previous step,
@@ -584,7 +640,10 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
               // Check if there's an existing path from a previous hop to extend
               final Object existingPath = lastResult.getProperty(pathVariable);
               final TraversalPath path;
-              if (existingPath instanceof TraversalPath)
+              if (existingPath instanceof TraversalPath && reversePathOrder)
+                // A chain walked back to front: this hop goes in front of what the later ones of the pattern built (issue #15819)
+                path = new TraversalPath(new TraversalPath(new TraversalPath(patternLeftEnd), edge, patternRightEnd), (TraversalPath) existingPath);
+              else if (existingPath instanceof TraversalPath)
                 // Extend existing path (multi-hop pattern)
                 path = new TraversalPath((TraversalPath) existingPath, edge, patternRightEnd);
               else {
@@ -733,8 +792,17 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
   /**
    * Gets edges from a vertex based on the relationship pattern.
    */
-  private Iterator<Edge> getEdges(final Vertex vertex, final Result lastResult) {
+  private Iterator<Edge> getEdges(final Vertex vertex, final Result lastResult, final Edge boundEdge) {
     final Direction direction = getEffectiveDirection();
+
+    // A relationship an earlier clause bound is the only edge the hop can match: it is checked from here on as any edge of the
+    // source's list is, instead of walking every edge of the source to find it (issue #14347). Only an edge with a record of its
+    // own, whose presence the bucket answers without reading it: one deleted since it was bound left the source's list too
+    if (boundEdge != null && boundEdge.getIdentity().getPosition() >= 0)
+      return leavesFrom(boundEdge, vertex.getIdentity(), direction) && context.getDatabase().existsRecord(boundEdge.getIdentity()) ?
+          List.of(boundEdge).iterator() :
+          Collections.emptyIterator();
+
     final String[] types = pattern.hasTypes() ?
         pattern.getTypes().toArray(new String[0]) :
         null;
@@ -743,9 +811,10 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     // for instance the NOT EXISTS a loader wraps around each insert - the edge list can be filtered on
     // the neighbour pointer held in the segment. Without this the step materialises every edge of the
     // source and only rejects it at the bound-target check below, which on a super-node means hundreds
-    // of thousands of record loads to answer a question about one edge. Over an edge type declared
-    // unidirectional, which stores no incoming side, the edges are looked for from the end that stores them
-    // (issue #8625).
+    // of thousands of record loads to answer a question about one edge. The engine reads the pair off
+    // whichever end has the shorter edge list, so a hub source costs the degree of the target (issue #11699).
+    // Over an edge type declared unidirectional, which stores no incoming side, the edges are looked for from
+    // the end that stores them (issue #8625).
     final RID boundTarget = getBoundTargetRID(lastResult);
     if (boundTarget != null && vertex instanceof VertexInternal internalVertex) {
       if (IncomingEdgeLookup.isIncomingSideMissing(context.getDatabase().getSchema(), direction.toArcadeDirection(), types))
@@ -773,6 +842,15 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     }
   }
 
+  /** Whether {@code edge} is one the source's edge list holds in {@code direction}: an edge out of it, into it, or either. */
+  private static boolean leavesFrom(final Edge edge, final RID source, final Direction direction) {
+    return switch (direction) {
+      case OUT -> edge.getOut().equals(source);
+      case IN -> edge.getIn().equals(source);
+      default -> edge.getOut().equals(source) || edge.getIn().equals(source);
+    };
+  }
+
   /**
    * True when the edges this step walks are never read, only told apart: the relationship is anonymous or bound
    * under an internal name, no path is built from it, it carries no inline property map or WHERE, and it is not
@@ -796,6 +874,19 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
       return null;
     final Object boundValue = lastResult.getProperty(targetVariable);
     return boundValue instanceof Vertex boundVertex ? boundVertex.getIdentity() : null;
+  }
+
+  /**
+   * Whether the target variable is bound by an earlier clause to something no vertex can be: null, as an OPTIONAL MATCH that found
+   * nothing leaves it (#12728), or a value that is not a node, such as a link or a string a WITH projected (#13534). Either way the
+   * hop matches nothing for the row, as a bare {@code (m)} over the same binding does ({@link BoundNodeCheckStep}). The plan-time
+   * name set also holds the names this MATCH is about to bind, so the row must hold the name for it to count. Asked once per
+   * source row, so the walk of the edges never pays for it.
+   */
+  private boolean isUnmatchableBoundTarget(final Result lastResult) {
+    if (boundVariableNames == null || !boundVariableNames.contains(targetVariable))
+      return false;
+    return BoundNodeCheckStep.isUnmatchableNodeBinding(lastResult, targetVariable, lastResult.getProperty(targetVariable));
   }
 
   /**
@@ -846,7 +937,10 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     }
 
     final Iterator<Vertex> it;
-    if (IncomingEdgeLookup.isNeeded(context, context.getDatabase(), direction.toArcadeDirection(), types))
+    if (targetNodePattern != null && targetNodePattern.hasLabels() && DatabaseLinks.hasLinks(context.getDatabase()))
+      it = LinkedPatterns.neighbours(context, vertex, direction.toArcadeDirection(), types, targetNodePattern.getLabels(),
+          targetNodePattern.isLabelDisjunction());
+    else if (IncomingEdgeLookup.isNeeded(context, context.getDatabase(), direction.toArcadeDirection(), types))
       it = IncomingEdgeLookup.getVertices(context, vertex, direction.toArcadeDirection(), types);
     else if (types == null || types.length == 0)
       it = vertex.getVertices(direction.toArcadeDirection()).iterator();
@@ -913,7 +1007,9 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
   private GraphTraversalProvider resolveGavProvider(final String[] edgeTypes) {
     if (!gavProviderResolved) {
       final Database db = context.getDatabase();
-      final GraphTraversalProvider resolved = GraphTraversalProviderRegistry.findProvider(db, edgeTypes);
+      // Pinned for the statement: every row of this step, and every operator the rows go on to, reads one snapshot (issue #10415)
+      final GraphTraversalProvider resolved =
+          GraphViewPins.withholdsNodes(context) ? null : GraphTraversalProviderRegistry.findProvider(context, edgeTypes);
       if (resolved == null && context.isProfiling()) {
         final List<GraphTraversalProvider> allProviders = GraphTraversalProviderRegistry.getProviders(db);
         gavProviderDebug = "db=" + db.getClass().getSimpleName() + ", providers=" + allProviders.size();
@@ -984,17 +1080,17 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
       if (prop.equals(relationshipVariable))
         continue;
       final Object val = result.getProperty(prop);
-      if (val instanceof Edge && ((Edge) val).getIdentity().equals(edgeRid))
+      if (val instanceof Edge && LightEdgeRID.isSameEdge(((Edge) val).getIdentity(), edgeRid))
         return true;
       if (val instanceof TraversalPath) {
         for (final Edge pathEdge : ((TraversalPath) val).getEdges())
-          if (pathEdge.getIdentity().equals(edgeRid))
+          if (LightEdgeRID.isSameEdge(pathEdge.getIdentity(), edgeRid))
             return true;
       }
       // Check edge lists from VLP relationship variables
       if (val instanceof List) {
         for (final Object item : (List<Object>) val)
-          if (item instanceof Edge && ((Edge) item).getIdentity().equals(edgeRid))
+          if (item instanceof Edge && LightEdgeRID.isSameEdge(((Edge) item).getIdentity(), edgeRid))
             return true;
       }
     }

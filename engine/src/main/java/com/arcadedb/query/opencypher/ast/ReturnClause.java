@@ -87,6 +87,17 @@ public class ReturnClause {
   }
 
   /**
+   * Whether one of the items is the star, alone ({@link #isReturnAll()}) or among explicit items ({@code RETURN *, expr AS
+   * alias}, issue #11556).
+   */
+  public boolean hasStar() {
+    for (final ReturnItem item : items)
+      if (item.isStar())
+        return true;
+    return false;
+  }
+
+  /**
    * Check if any return item is or contains an aggregation function.
    * This includes both direct aggregations (e.g., COLLECT(x)) and
    * wrapped aggregations (e.g., HEAD(COLLECT(x))).
@@ -103,7 +114,8 @@ public class ReturnClause {
   /**
    * Check if any return item is NOT an aggregation function.
    * Used to detect implicit GROUP BY (when RETURN has both aggregations and non-aggregations).
-   * Note: This checks for items that don't contain any aggregation, including wrapped ones.
+   * Note: This checks for items that don't contain any aggregation, including wrapped ones, and for the variables an
+   * aggregating map projection groups by implicitly ({@link ImplicitGroupingKeys}): either way the projection groups.
    */
   public boolean hasNonAggregations() {
     for (final ReturnItem item : items) {
@@ -111,7 +123,8 @@ public class ReturnClause {
         return true;
       }
     }
-    return false;
+    // An aggregating map projection groups by its variable without projecting it (issue #12316)
+    return !ImplicitGroupingKeys.of(items).isEmpty();
   }
 
   /**
@@ -195,6 +208,11 @@ public class ReturnClause {
       // SHOW command has columns called `default` and `access`).
       if (expression instanceof VariableExpression variable)
         return variable.getVariableName();
+      // An unaliased map projection, n {.a, b: 1}, is named after the variable it projects, "n", as Neo4j names it, not
+      // after the text that wrote it (issue #13562). Decided here rather than in the parser so RETURN, WITH, ORDER BY
+      // and the duplicate-column check all see the same name
+      if (expression instanceof MapProjectionExpression projection)
+        return projection.getVariableName();
       if (originalText != null)
         return originalText;
       return expression.getText();

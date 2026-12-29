@@ -95,12 +95,119 @@ public final class PeerCapabilities {
   public static final String TX_PREPARED_AT_INDEX = "tx-prepared-at-index";
 
   /**
+   * This node decodes the trailing file-rename section of {@code SCHEMA_ENTRY} and moves the renamed component files
+   * before it loads the schema the entry publishes (issue #9762).
+   * <p>
+   * Like {@link #SECURITY_GROUPS_ENTRY}, its consumer REFUSES rather than degrades: a type rename shipped without its
+   * file renames would publish a schema naming bucket files the peer does not have, and the peer would drop the type's
+   * buckets on its next reload. So {@code ALTER TYPE ... NAME} is refused, before a single file moves, while any peer
+   * has not advertised this token.
+   * <p>
+   * Deliberately with no operator override (issue #9891), unlike the security entries'
+   * {@code arcadedb.ha.securityEntryCapabilityGate}. "Every unknown is a no" makes a DOWN peer refuse a type rename as
+   * much as an OLD one, and that is accepted rather than worked around: that override exists because a token revocation
+   * can be urgent in the middle of an incident, while a type rename is a refactoring that can wait for the peer to come
+   * back; and what an override would buy is a peer that, if it turns out to be old after all, refuses the entry and
+   * halts. The refusal says there is no override, so nobody reaches for the security setting instead. A cluster that must
+   * rename with a peer permanently gone removes that peer from the Raft configuration first.
+   */
+  public static final String SCHEMA_FILE_RENAMES = "schema-file-renames";
+
+  /**
+   * This node decodes {@code DATABASE_CONFIGURATION_ENTRY}, the Raft log entry type (id 9) that replicates the
+   * settings changed in the {@code configuration.json} of one database (issue #9763). Same contract as {@link #SECURITY_GROUPS_ENTRY}: it
+   * guards the type byte itself, so a cluster with a peer that lacks it refuses the change instead of degrading it.
+   */
+  public static final String DATABASE_CONFIGURATION_ENTRY = "database-configuration-entry";
+
+  /**
+   * This node reads the {@code tx-fulltext-corpus-deltas} extension section of {@code TX_ENTRY} and applies what it carries to
+   * the BM25 corpus counters of its own full-text indexes (issue #10018).
+   * <p>
+   * The section is framed, so a build with the extension framing (issue #7138) skips it; a build older than that halts on any
+   * trailing bytes, which is why a writer emits it only when every peer advertises this token. Withholding it is harmless: the
+   * counters of a node that did not receive the deltas are repaired by its own drift check.
+   */
+  public static final String TX_FULLTEXT_CORPUS_DELTAS = "tx-fulltext-corpus-deltas";
+
+  /**
+   * This node reads the fixed-width binary form of a {@code float[]} / {@code double[]} record value
+   * ({@code BinaryTypes.TYPE_ARRAY_OF_FLOATS_FIXED} / {@code TYPE_ARRAY_OF_DOUBLES_FIXED}, issue #10856).
+   * <p>
+   * Not a Raft entry and not a section: the form lives in the record bytes of the pages a transaction replicates, and a
+   * build that predates it applies those pages and then fails every read of the record ("unknown type"). So no node writes
+   * the form while any peer has not advertised this token, and the varint form every build reads is written instead.
+   * Withholding is harmless: it costs the bytes the fixed form saves, nothing else, and both forms are always read.
+   */
+  public static final String FIXED_WIDTH_FLOAT_ARRAYS = "fixed-width-float-arrays";
+
+  /**
+   * This node reads the {@code restore-fence-term} extension section of a {@code DROP_DATABASE_ENTRY} and an
+   * {@code INSTALL_DATABASE_ENTRY} (issue #10974): the Raft term in which the leader running a restore held the database for it.
+   * As the leader it refuses such an entry from another node, or in another term, so a restore whose leader lost the leadership
+   * cannot drop or install the database over the writes the next leader accepted (the Ratis client resends an entry to whichever
+   * node leads now).
+   * <p>
+   * The section is framed, so a build with the extension framing (issue #7138) skips it; a build older than that halts on any
+   * trailing bytes, which is why the leader writes it only when every peer advertises this token. Withholding it leaves the restore
+   * fenced by the leadership check made before the swap only.
+   */
+  public static final String RESTORE_FENCE = "restore-fence";
+
+  /**
+   * This node reads the "TSB5" block record of a sealed TimeSeries file, and the format version 5 that says the file may hold one
+   * (issue #12669).
+   * <p>
+   * Not a Raft section: the record lives in the bytes of the {@code .ts.sealed} file the leader ships whole after a compaction or a
+   * maintenance pass, and a build that predates it refuses the file at its header, which leaves the type without its engine on that
+   * node. So no node writes the record while any peer has not advertised this token; the "TSB4" record is written instead, in a file
+   * of version 4. Withholding is harmless: the granularity a block was downsampled to is then known until the next restart only, as
+   * before, and the next rewrite of the block records it.
+   */
+  public static final String TS_DOWNSAMPLED_GRANULARITY = "ts-downsampled-granularity";
+
+  /**
+   * This node reads the RID of a record of a linked database (issue #15819), which carries the number of the link in the high bits of its
+   * bucket id.
+   * <p>
+   * Not a Raft section: the RIDs live in the bytes of the edges and of the edge lists, in the pages a transaction replicates, and a build
+   * that predates them applies the pages and then takes such a RID for one of a bucket that does not exist. So
+   * {@code CREATE DATABASE LINK} is refused while any peer has not advertised this token: without a link no such RID is ever written.
+   */
+  public static final String DATABASE_LINKS = "database-links";
+
+  /**
+   * This node knows the {@code backupDatabase} database permission (issue #11334).
+   * <p>
+   * Not an entry and not a section: the name lives inside the group and the API-token documents. A build that predates it installs
+   * the document, and then either ignores the name or, before issue #14077 was fixed, fails every request of the users it was
+   * granted to. So a change that adds a grant of it is refused while any peer has not advertised this token, and so is the
+   * seed of a joining peer when the documents in force grant it at all, see
+   * {@link SecurityEntryCapabilityGate#requireEveryPeerKnowsThePermissions}. A change that adds none is not affected, whatever
+   * the document already grants (issue #15977): a revocation, or the removal of access from a group, must not wait for a peer
+   * because another group or token holds the permission.
+   */
+  public static final String SECURITY_BACKUP_PERMISSION = "security-backup-permission";
+
+  /**
+   * This node accepts a cluster token derived from the configured root password only while that password is the root
+   * user's.
+   * <p>
+   * Not an entry and not a section: it is a rule every node has to apply together, because a node that applies it refuses
+   * the requests of one that still sends such a token. So no node applies it before every peer has advertised this token;
+   * until then the derived token is accepted as before. See {@link ClusterTokenProvider#isTokenInForce()}.
+   */
+  public static final String DERIVED_TOKEN_CHECK = "derived-token-check";
+
+  /**
    * Everything this build can decode. Immutable, and deliberately a whitelist written out by hand rather than
    * derived from anything: a capability is a promise about the wire format, and the only thing that can make it
    * true is a human having checked that the decoder is present.
    */
   public static final Set<String> LOCAL = Set.of(SCHEMA_DELTA, SECURITY_PRECONDITION, SECURITY_GROUPS_ENTRY,
-      SECURITY_API_TOKENS_ENTRY, TX_PREPARED_AT_INDEX);
+      SECURITY_API_TOKENS_ENTRY, TX_PREPARED_AT_INDEX, SCHEMA_FILE_RENAMES, DATABASE_CONFIGURATION_ENTRY,
+      TX_FULLTEXT_CORPUS_DELTAS, FIXED_WIDTH_FLOAT_ARRAYS, RESTORE_FENCE, TS_DOWNSAMPLED_GRANULARITY,
+      SECURITY_BACKUP_PERMISSION, DATABASE_LINKS, DERIVED_TOKEN_CHECK);
 
   private PeerCapabilities() {
     // utility class

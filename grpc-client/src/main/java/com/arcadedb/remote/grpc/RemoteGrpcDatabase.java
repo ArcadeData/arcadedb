@@ -45,6 +45,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.log.LogManager;
@@ -63,6 +64,7 @@ import com.arcadedb.remote.RemoteTransactionExplicitLock;
 import com.arcadedb.remote.grpc.utils.ProtoUtils;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.grpc.ArcadeDbAdminServiceGrpc;
@@ -83,6 +85,7 @@ import com.arcadedb.server.grpc.ExecuteCommandRequest;
 import com.arcadedb.server.grpc.ExecuteCommandResponse;
 import com.arcadedb.server.grpc.ExecuteQueryRequest;
 import com.arcadedb.server.grpc.ExecuteQueryResponse;
+import com.arcadedb.server.grpc.FacetProtocol;
 import com.arcadedb.server.grpc.FullTextSearchRequest;
 import com.arcadedb.server.grpc.FullTextSearchResponse;
 import com.arcadedb.server.grpc.GetProgressRequest;
@@ -127,10 +130,13 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -179,6 +185,14 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
    */
   private final    SessionPartialCommitInterceptor                   partialCommitInterceptor =
       new SessionPartialCommitInterceptor(this);
+  /**
+   * The packed array negotiation (issue #11714): asks for {@code float[]} / {@code double[]} results packed, and learns from
+   * the responses whether the server decodes packed requests, which an older one reads as nulls. Applied in
+   * {@link #rebuildStubs()} for the reason {@link #partialCommitInterceptor} is, but one per channel generation: what the
+   * server behind one channel announced says nothing about the server a reconnect reaches, so a new channel starts with
+   * lists, and a call of the replaced channel that answers late only informs the instance nothing reads any more.
+   */
+  private          PackedArraysNegotiationInterceptor                packedArrays;
 
   public RemoteGrpcDatabase(final RemoteGrpcServer remoteGrpcServer, final String server, final int grpcPort,
                             final int httpPort,
@@ -211,8 +225,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
    * single place a subclass customises stub construction.
    */
   private ArcadeDbServiceGrpc.ArcadeDbServiceBlockingV2Stub blockingStub() {
-    if (stubChannelGeneration != remoteGrpcServer.channelGeneration())
-      rebuildStubs();
+    followChannelGeneration();
     return blockingStub;
   }
 
@@ -228,9 +241,13 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
   /** @see #blockingStub() */
   private ArcadeDbServiceGrpc.ArcadeDbServiceStub asyncStub() {
+    followChannelGeneration();
+    return asyncStub;
+  }
+
+  private void followChannelGeneration() {
     if (stubChannelGeneration != remoteGrpcServer.channelGeneration())
       rebuildStubs();
-    return asyncStub;
   }
 
   /**
@@ -240,12 +257,25 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
    */
   private void rebuildStubs() {
     final long generation = remoteGrpcServer.channelGeneration();
+    // #11714: a new channel may reach another server, so the negotiation starts over with it
+    packedArrays = new PackedArraysNegotiationInterceptor();
     // #8134: the partial-commit interceptor is attached HERE rather than inside createBlockingStub() /
     // createAsyncStub(), which exist to be overridden - a subclass customising stub construction would
     // otherwise drop the guard and silently go back to replaying a block whose earlier half is durable.
-    blockingStub = createBlockingStub().withInterceptors(partialCommitInterceptor);
-    asyncStub = createAsyncStub().withInterceptors(partialCommitInterceptor);
+    blockingStub = createBlockingStub().withInterceptors(partialCommitInterceptor, packedArrays);
+    asyncStub = createAsyncStub().withInterceptors(partialCommitInterceptor, packedArrays);
     stubChannelGeneration = generation;
+  }
+
+  /**
+   * Whether this database sends a {@code float[]} / {@code double[]} packed: only once a response on the CURRENT channel
+   * announced that its server decodes the packed kinds (issue #11714), lists until then. Called while a request is being
+   * encoded, so it follows a channel change first, as {@link #blockingStub()} does when the request is sent: an answer the
+   * replaced channel gave must not decide the encoding of the first request on the new one.
+   */
+  boolean sendsPackedArrays() {
+    followChannelGeneration();
+    return packedArrays.serverDecodesPackedArrays();
   }
 
   /**
@@ -394,7 +424,9 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
         final RuntimeException mapped = GrpcClientErrorMapper.toException(e);
         if (mapped instanceof NeedRetryException)
           throw mapped;
-        throw new TransactionException("Error on transaction begin", e);
+        // The typed refusal as the cause, as the HTTP client does: a database an operator closed says so, with its reason
+        // (issue #11049), rather than through a status a caller would have to parse
+        throw new TransactionException("Error on transaction begin", mapped);
       }
 
       debugTx = new TxDebug(this.getName(), /* label set by TM */ null);
@@ -427,6 +459,9 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     checkCrossThreadUse("before CommitTransaction");
 
     boolean committed = false;
+    // Whether the failure proves the commit was not applied (issue #11541): only then do the created records go back to
+    // provisional identities. Set from inside the RPC lambda for the server's "no such transaction" answer
+    final boolean[] provenNotApplied = { false };
     try {
       callUnaryVoid("CommitTransaction", () -> {
 
@@ -453,10 +488,13 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
           // commit (e.g. the transaction was already rolled back by the idle reaper). Surfacing this as a
           // failure prevents silent data loss where the client believes its writes are durable.
           if (!response.getCommitted()) {
+            // THE SERVER HAS NO SUCH TRANSACTION ANY MORE (REAPED OR ROLLED BACK): NOTHING OF IT WAS APPLIED
+            provenNotApplied[0] = true;
             throw new TransactionException("Transaction was not committed on the server: " + response.getMessage());
           }
         } catch (StatusRuntimeException | StatusException e) {
-          handleGrpcException(e);
+          // UNAVAILABLE ON COMMIT IS AN UNKNOWN OUTCOME, NOT A RETRYABLE REFUSAL (#8711)
+          throw GrpcClientErrorMapper.toCommitException(e);
         } finally {
           transactionId = null;
           setSessionId(null);
@@ -474,13 +512,14 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
       });
       committed = true;
+    } catch (final RuntimeException e) {
+      // A RETRYABLE REFUSAL, A DUPLICATED KEY OR A FAILURE TO CONNECT PROVES THE COMMIT WAS NOT APPLIED. AN OUTCOME
+      // GrpcClientErrorMapper.toCommitException REPORTS AS UNKNOWN (A LOST CONNECTION, AN EXPIRED DEADLINE) DOES NOT
+      if (provesCommitNotApplied(e))
+        provenNotApplied[0] = true;
+      throw e;
     } finally {
-      if (committed)
-        // SUCCESSFUL COMMIT: THE ASSIGNED RIDs ARE DURABLE, JUST DROP THE TRACKING
-        txCreatedRecords.clear();
-      else
-        // FAILED COMMIT = SERVER-SIDE ROLLBACK: RESET CREATED RECORDS SO THEY CAN BE CLEANLY RE-INSERTED (ISSUE #4562)
-        resetCreatedRecordsIdentity();
+      endCommitTracking(committed, provenNotApplied[0]);
     }
   }
 
@@ -496,6 +535,10 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
    * <p>This is a backward-incompatible change for callers that use {@code rollback()} in a {@code catch}/
    * cleanup block: such callers should wrap the call in {@code try/catch} if a throw from an already-reaped
    * transaction must not mask an earlier exception.
+   *
+   * <p>With no transaction open on this client (never begun, already committed, already rolled back) it returns
+   * without contacting the server, as the embedded engine does (issue #11057): a defensive rollback in a
+   * {@code finally} must not turn a committed unit of work into a reported failure.
    */
   @Override
   public void rollback() {
@@ -504,7 +547,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     stats.txRollbacks.incrementAndGet();
 
     if (transactionId == null)
-      throw new TransactionException("Transaction not begun");
+      return;
 
     logTx("ROLLBACK(local)", null);
     checkCrossThreadUse("before RollbackTransaction");
@@ -588,7 +631,6 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
   @Override
   public void deleteRecord(final Record record) {
     checkDatabaseIsOpen();
-    stats.deleteRecord.incrementAndGet();
 
     if (record.getIdentity() == null)
       throw new IllegalArgumentException("Cannot delete a non persistent record");
@@ -603,7 +645,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     final DeleteRecordRequest req = deleteBuilder.build();
 
     try {
-      if (LogManager.instance().isDebugEnabled()) {
+      if (LogManager.instance().isLoggable(this, Level.FINE)) {
         LogManager.instance().log(this, Level.FINE, "CLIENT deleteRecord: db=%s, tx=%s, rid=%s", getName(),
             transactionId != null,
             record.getIdentity());
@@ -612,21 +654,27 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
       final DeleteRecordResponse resp = callUnary("DeleteRecord",
           () -> blockingStub().withDeadlineAfter(getTimeout(), TimeUnit.MILLISECONDS).deleteRecord(req));
 
-      // Prefer the proto's 'deleted' flag (your other overload uses it)
-      if (!resp.getDeleted()) {
-        throw new DatabaseOperationException(
-            "Failed to delete record: " + (resp.getMessage().isEmpty() ? "unknown error" : resp.getMessage()));
-      }
+      // The server answers deleted=false for a delete a before-delete listener vetoed: a refusal, raised as the HTTP driver
+      // raises it (issue #10230). A missing record never answers false: the server's lookup of the RID fails first, and arrives
+      // here as RecordNotFoundException
+      if (!resp.getDeleted())
+        throw RecordVetoedException.ofDelete(record.getIdentity());
+      // counted only once the server confirmed the delete, like createRecord and updateRecord in saveRecord (issue #10141)
+      stats.deleteRecord.incrementAndGet();
 
     } catch (StatusRuntimeException | StatusException e) {
-      handleGrpcException(e); // rethrows mapped domain exception
+      handleGrpcWriteException(e, "DeleteRecord", commitsOnItsOwn(req.getTransaction()));
       throw new IllegalStateException("unreachable");
     }
   }
 
+  /**
+   * Deletes the record {@code rid} with its own deadline. Unlike {@link #deleteRecord(Record)}, which throws
+   * {@link RecordVetoedException}, a delete a before-delete listener vetoed answers {@code false} here (issue #10230). A missing
+   * record still fails with {@link RecordNotFoundException}.
+   */
   public boolean deleteRecord(final String rid, final long timeoutMs) {
     checkDatabaseIsOpen();
-    stats.deleteRecord.incrementAndGet();
 
     final DeleteRecordRequest.Builder deleteBuilder = DeleteRecordRequest.newBuilder().setDatabase(getName()).setRid(rid)
         .setCredentials(buildCredentials());
@@ -637,7 +685,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     final DeleteRecordRequest req = deleteBuilder.build();
 
     try {
-      if (LogManager.instance().isDebugEnabled()) {
+      if (LogManager.instance().isLoggable(this, Level.FINE)) {
         LogManager.instance()
             .log(this, Level.FINE, "CLIENT deleteRecord: db=%s, tx=%s, rid=%s, timeoutMs=%s", getName(),
                 transactionId != null,
@@ -647,10 +695,13 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
       final DeleteRecordResponse res = callUnary("DeleteRecord",
           () -> blockingStub().withDeadlineAfter(timeoutMs, TimeUnit.MILLISECONDS).deleteRecord(req));
 
+      // counted only when the server reports the record deleted (issue #10141)
+      if (res.getDeleted())
+        stats.deleteRecord.incrementAndGet();
       return res.getDeleted();
 
     } catch (StatusRuntimeException | StatusException e) {
-      handleGrpcException(e); // rethrows mapped domain exception
+      handleGrpcWriteException(e, "DeleteRecord", commitsOnItsOwn(req.getTransaction()));
       throw new IllegalStateException("unreachable");
     }
   }
@@ -694,6 +745,13 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     return commandInternal(language, command, params);
   }
 
+  /** The schema metadata reads of the driver, over gRPC like every other command of this connection (issue #11056). */
+  @Override
+  protected ResultSet commandUncounted(final String language, final String command, final Map<String, Object> params) {
+    checkDatabaseIsOpen();
+    return commandInternal(language, command, params);
+  }
+
   private ResultSet commandInternal(final String language, final String command, final Map<String, Object> params) {
 
     ExecuteCommandRequest.Builder requestBuilder = ExecuteCommandRequest.newBuilder()
@@ -713,7 +771,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
     try {
 
-      if (LogManager.instance().isDebugEnabled())
+      if (LogManager.instance().isLoggable(this, Level.FINE))
         LogManager.instance()
             .log(this, Level.FINE, "CLIENT executeCommand: db=%s, tx=%s, cmdLen=%s, params=%s", getName(),
                 transactionId != null,
@@ -722,7 +780,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
       final ExecuteCommandResponse response = callUnary("ExecuteCommand",
           () -> blockingStub().withDeadlineAfter(getTimeout(), TimeUnit.MILLISECONDS).executeCommand(requestBuilder.build()));
 
-      if (LogManager.instance().isDebugEnabled())
+      if (LogManager.instance().isLoggable(this, Level.FINE))
         LogManager.instance().log(this, Level.FINE, "CLIENT executeCommand: success = %s", response.getSuccess());
 
       if (!response.getSuccess()) {
@@ -743,16 +801,14 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
       return resultSet;
     } catch (StatusRuntimeException | StatusException e) {
-      handleGrpcException(e);
+      handleGrpcWriteException(e, "ExecuteCommand", commitsOnItsOwn(requestBuilder.getTransaction()));
       return new InternalResultSet();
     }
   }
 
   @Override
   public ResultSet query(final String language, final String query, final Object... args) {
-    checkDatabaseIsOpen();
-    stats.queries.incrementAndGet();
-
+    // NOT COUNTED HERE: THE OVERLOAD IT DELEGATES TO COUNTS THE QUERY, AND COUNTING IN BOTH MADE ONE QUERY TWO (ISSUE #11056)
     final Map<String, Object> params = mapArgs(args);
 
     RemoteGrpcConfig remoteGrpcConfig = new RemoteGrpcConfig(true, ProjectionEncoding.PROJECTION_AS_JSON, 0);
@@ -781,7 +837,21 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
     checkDatabaseIsOpen();
     stats.queries.incrementAndGet();
+    return executeQuery(language, query, remoteGrpcConfig, params);
+  }
 
+  /**
+   * The driver's own reads ({@code countType}, {@code lookupByRID}, the walks of a remote vertex) each count their own
+   * statistic, the one the embedded engine counts for the same call, so they are not also filed as a query (issue #11056).
+   */
+  @Override
+  protected ResultSet queryUncounted(final String language, final String query, final Map<String, Object> params) {
+    checkDatabaseIsOpen();
+    return executeQuery(language, query, new RemoteGrpcConfig(true, ProjectionEncoding.PROJECTION_AS_JSON, 0), params);
+  }
+
+  private ResultSet executeQuery(final String language, final String query, final RemoteGrpcConfig remoteGrpcConfig,
+      final Map<String, Object> params) {
     ExecuteQueryRequest.Builder requestBuilder = ExecuteQueryRequest.newBuilder()
         .setDatabase(getName())
         .setQuery(query)
@@ -805,7 +875,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
     try {
 
-      if (LogManager.instance().isDebugEnabled()) {
+      if (LogManager.instance().isLoggable(this, Level.FINE)) {
         LogManager.instance()
             .log(this, Level.FINE, "CLIENT executeQuery: db=%s, tx=%s, queryLen=%s, params=%s", getName(),
                 transactionId != null,
@@ -818,7 +888,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
           () -> blockingStub().withDeadlineAfter(getTimeout(), TimeUnit.MILLISECONDS) // or getTimeout(MODE_QUERY)
               .executeQuery(req));
 
-      if (LogManager.instance().isDebugEnabled()) {
+      if (LogManager.instance().isLoggable(this, Level.FINE)) {
         int _r = 0;
         for (var qr : response.getResultsList())
           _r += qr.getRecordsCount();
@@ -857,7 +927,8 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
       return callUnary("ExecuteCommand",
           () -> blockingStub().withDeadlineAfter(timeoutMs, TimeUnit.MILLISECONDS).executeCommand(reqB.build()));
     } catch (StatusException | StatusRuntimeException e) {
-      // handleGrpcException already called in callUnary, this is unreachable
+      // callUnary does not map: before issue #8525 this threw a bare "unreachable" IllegalStateException for every failure
+      handleGrpcWriteException(e, "ExecuteCommand", commitsOnItsOwn(tx));
       throw new IllegalStateException("unreachable");
     }
   }
@@ -878,15 +949,14 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
       return callUnary("ExecuteCommand",
           () -> blockingStub().withDeadlineAfter(timeoutMs, TimeUnit.MILLISECONDS).executeCommand(reqB.build()));
     } catch (StatusException | StatusRuntimeException e) {
-      // handleGrpcException already called in callUnary, this is unreachable
+      // callUnary does not map: before issue #8525 this threw a bare "unreachable" IllegalStateException for every failure
+      handleGrpcWriteException(e, "ExecuteCommand", commitsOnItsOwn(tx));
       throw new IllegalStateException("unreachable");
     }
   }
 
   @Override
   protected RID saveRecord(final MutableDocument record) {
-    stats.createRecord.incrementAndGet();
-
     final RID rid = record.getIdentity();
 
     if (rid != null) {
@@ -904,22 +974,23 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
       if (transactionId != null)
         updateBuilder.setTransaction(TransactionContext.newBuilder().setTransactionId(transactionId).setDatabase(getName()).build());
 
+      final UpdateRecordResponse response;
       try {
-
-        @SuppressWarnings("unused")
-        UpdateRecordResponse response =
-            blockingStub().withDeadlineAfter(getTimeout(), TimeUnit.MILLISECONDS).updateRecord(updateBuilder.build());
-
-        // If your proto has flags, you can check response.getSuccess()/getUpdated()
-        // Otherwise, treat non-exception as success.
-        return rid;
-      } catch (StatusRuntimeException e) {
-        handleGrpcException(e);
-        return null;
-      } catch (StatusException e) {
-        handleGrpcException(e);
+        response = blockingStub().withDeadlineAfter(getTimeout(), TimeUnit.MILLISECONDS).updateRecord(updateBuilder.build());
+      } catch (StatusRuntimeException | StatusException e) {
+        handleGrpcWriteException(e, "UpdateRecord", commitsOnItsOwn(updateBuilder.getTransaction()));
         return null;
       }
+
+      // The server answers success=false for an update a before-update listener vetoed: a refusal, raised as the HTTP driver
+      // raises it, and not a write to report as applied (issue #10161). A server older than #10084 always answers true. A missing
+      // record never answers false: the server's lookup of the RID fails first, and arrives here as RecordNotFoundException
+      if (!response.getSuccess())
+        throw RecordVetoedException.ofUpdate(record.getTypeName(), rid);
+
+      // each arm counts its own statistic, and only once the server confirmed the write (issue #10095)
+      stats.updateRecord.incrementAndGet();
+      return rid;
     } else {
       // -------- CREATE --------
       GrpcRecord recMsg =
@@ -947,9 +1018,10 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
         // Construct a DatabaseRID bound to this remote database so asX() resolves correctly.
         final RID newRID = newRID(ridStr);
         trackCreatedRecord(record);
+        stats.createRecord.incrementAndGet();
         return newRID;
       } catch (StatusRuntimeException | StatusException e) {
-        handleGrpcException(e);
+        handleGrpcWriteException(e, "CreateRecord", commitsOnItsOwn(request.getTransaction()));
         return null;
       }
     }
@@ -1130,14 +1202,16 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
             // Convert GrpcRecords to Results (not Records)
             final List<Result> convertedResults = new ArrayList<>(qr.getRecordsCount());
+            final Set<String> absentTypes = new HashSet<>();
             for (GrpcRecord gr : qr.getRecordsList()) {
-              Result result = grpcRecordToResult(gr);
+              Result result = grpcRecordToResult(gr, absentTypes);
               convertedResults.add(result);
             }
 
             // Create QueryBatch with Results instead of Records
+            // FACETS queries: the facets ride on the terminal batch only, which is yielded even when it holds no records
             nextBatch = new QueryBatch(convertedResults, totalInBatch, qr.getRunningTotalEmitted(),
-                qr.getIsLastBatch());
+                qr.getIsLastBatch(), qr.hasFacets() ? FacetProtocol.fromProto(qr.getFacets(), RemoteGrpcDatabase.this::grpcValueToObject) : null);
 
             if (qr.getIsLastBatch()) {
               drained = true;
@@ -1147,16 +1221,8 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
           drained = true;
           return false;
-        } catch (StatusRuntimeException | StatusException e) {
-          handleGrpcException(e);
-          throw new IllegalStateException("unreachable");
-        } catch (InterruptedException ie) {
-          Thread.currentThread().interrupt();
-          throw new RuntimeException("Stream interrupted", ie);
-        } catch (RuntimeException re) {
-          throw re;
-        } catch (Exception e) {
-          throw new RuntimeException("Stream failed", e);
+        } catch (final Exception e) {
+          throw streamReadFailure(e);
         }
       }
 
@@ -1171,6 +1237,11 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     };
   }
 
+  /**
+   * Low-level stream of the raw records. It does not expose the facets of a FACETS query: use the {@code queryStream} overloads
+   * returning a {@link ResultSet} ({@link ResultSet#getFacets()}), {@link #queryStreamBatched} or
+   * {@link #queryStreamBatchesIterator} ({@link QueryBatch#facets()}) for them.
+   */
   public Iterator<GrpcRecord> queryStream(final String database, final String sql, final Map<String, Object> params,
                                           final int batchSize,
                                           final StreamQueryRequest.RetrievalMode mode, final TransactionContext tx,
@@ -1206,16 +1277,8 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
             // else loop to fetch next batch (handles empty batches)
           }
           return false;
-        } catch (StatusRuntimeException | StatusException e) {
-          handleGrpcException(e);
-          throw new IllegalStateException("unreachable");
-        } catch (InterruptedException ie) {
-          Thread.currentThread().interrupt();
-          throw new RuntimeException("Stream interrupted", ie);
-        } catch (RuntimeException re) {
-          throw re;
-        } catch (Exception e) {
-          throw new RuntimeException("Stream failed", e);
+        } catch (final Exception e) {
+          throw streamReadFailure(e);
         }
       }
 
@@ -1265,11 +1328,15 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     // the filter, so a name carrying a back-tick or a quote is the name the caller asked for rather than a
     // different one or a parse error - the same fix RemoteDatabase.iterateType() got for #7914 (issue #8050).
     final String query = "select from " + Identifier.quote(typeName) + (polymorphic ? "" : " where @type = :typeName");
+    checkDatabaseIsOpen();
+    stats.iterateType.incrementAndGet();
     return polymorphic ? streamQuery(query) : streamQuery(query, Map.of("typeName", typeName));
   }
 
   @Override
   public Iterator<Record> iterateBucket(final String bucketName) {
+    checkDatabaseIsOpen();
+    stats.iterateBucket.incrementAndGet();
     return streamQuery("select from " + bucketTarget(bucketName));
   }
 
@@ -1299,7 +1366,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
             .setCredentials(buildCredentials()).build();
 
     try {
-      if (LogManager.instance().isDebugEnabled()) {
+      if (LogManager.instance().isLoggable(this, Level.FINE)) {
         LogManager.instance()
             .log(this, Level.FINE, "CLIENT createRecord: db=%s, txOpen=%s, type=%s, propCount=%s, timeoutMs=%s",
                 getName(),
@@ -1313,7 +1380,8 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
       return res.getRid(); // e.g. "#12:0"
 
     } catch (StatusRuntimeException | StatusException e) {
-      handleGrpcException(e); // rethrows mapped domain exception
+      // The request carries no transaction, so the server commits it on its own
+      handleGrpcWriteException(e, "CreateRecord", true);
       throw new IllegalStateException("unreachable");
     }
   }
@@ -1333,7 +1401,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
       return res.getRid();
 
     } catch (StatusRuntimeException | StatusException e) {
-      handleGrpcException(e);
+      handleGrpcWriteException(e, "CreateRecord", commitsOnItsOwn(req.getTransaction()));
       throw new IllegalStateException("unreachable");
     }
   }
@@ -1345,7 +1413,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
   }
 
   public boolean updateRecord(String rid, Record dbRecord, long timeoutMs) {
-    GrpcRecord record = ProtoUtils.toProtoRecord(dbRecord);
+    GrpcRecord record = ProtoUtils.toProtoRecord(dbRecord, sendsPackedArrays());
     return updateRecordFull(rid, record, timeoutMs);
   }
 
@@ -1363,7 +1431,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
             .setTransaction(TransactionContext.newBuilder().setBegin(true).setCommit(true)).setCredentials(buildCredentials()).build();
 
     try {
-      if (LogManager.instance().isDebugEnabled()) {
+      if (LogManager.instance().isLoggable(this, Level.FINE)) {
         LogManager.instance()
             .log(this, Level.FINE, "CLIENT updateRecord(partial): db=%s, txOpen=%s, rid=%s, timeoutMs=%s", getName(),
                 transactionId != null,
@@ -1378,7 +1446,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
       return res.getSuccess();
 
     } catch (StatusRuntimeException | StatusException e) {
-      handleGrpcException(e); // rethrows mapped domain exception
+      handleGrpcWriteException(e, "UpdateRecord", commitsOnItsOwn(req.getTransaction()));
       throw new IllegalStateException("unreachable");
     }
   }
@@ -1397,7 +1465,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
             .setTransaction(TransactionContext.newBuilder().setBegin(true).setCommit(true)).setCredentials(buildCredentials()).build();
 
     try {
-      if (LogManager.instance().isDebugEnabled()) {
+      if (LogManager.instance().isLoggable(this, Level.FINE)) {
         LogManager.instance().log(this, Level.FINE, """
                 CLIENT updateRecord(full): db=%s, txOpen=%s, rid=%s, \
                 timeoutMs=%s""", getName(),
@@ -1411,7 +1479,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
       return res.getSuccess();
 
     } catch (StatusRuntimeException | StatusException e) {
-      handleGrpcException(e); // rethrows mapped domain exception
+      handleGrpcWriteException(e, "UpdateRecord", commitsOnItsOwn(req.getTransaction()));
       throw new IllegalStateException("unreachable");
     }
   }
@@ -1429,7 +1497,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
   public long countBucket(final String bucketName) {
     checkDatabaseIsOpen();
     stats.countBucket.incrementAndGet();
-    ResultSet result = query("sql", "select count(*) as count from " + bucketTarget(bucketName));
+    ResultSet result = queryUncounted("sql", "select count(*) as count from " + bucketTarget(bucketName), null);
     if (result.hasNext()) {
       Number count = result.next().getProperty("count");
       return count != null ? count.longValue() : 0;
@@ -1445,7 +1513,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     // iterateType() uses (issue #8050).
     final String appendix = polymorphic ? "" : " where @type = :typeName";
     final Map<String, Object> params = polymorphic ? Map.of() : Map.of("typeName", typeName);
-    ResultSet result = query("sql", "select count(*) as count from " + Identifier.quote(typeName) + appendix, params);
+    ResultSet result = queryUncounted("sql", "select count(*) as count from " + Identifier.quote(typeName) + appendix, params);
     if (result.hasNext()) {
       Number count = result.next().getProperty("count");
       return count != null ? count.longValue() : 0;
@@ -1466,6 +1534,10 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     if (rid == null)
       throw new IllegalArgumentException("Record is null");
 
+    return lookupByRIDUncounted(rid, loadContent);
+  }
+
+  private Record lookupByRIDUncounted(final RID rid, final boolean loadContent) {
     final LookupByRidRequest.Builder reqBuilder = LookupByRidRequest.newBuilder().setDatabase(getName()).setRid(rid.toString())
         .setCredentials(buildCredentials());
 
@@ -1476,7 +1548,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     final LookupByRidRequest req = reqBuilder.build();
 
     try {
-      if (LogManager.instance().isDebugEnabled()) {
+      if (LogManager.instance().isLoggable(this, Level.FINE)) {
         LogManager.instance()
             .log(this, Level.FINE, "CLIENT lookupByRID: db=%s, txOpen=%s, rid=%s, loadContent=%s, timeoutMs=%s",
                 getName(),
@@ -1509,8 +1581,10 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     stats.existsRecord.incrementAndGet();
     if (rid == null)
       throw new IllegalArgumentException("Record is null");
+    checkDatabaseIsOpen();
     try {
-      lookupByRID(rid, false);
+      // UNCOUNTED: AN EXISTENCE CHECK IS ONE existsRecord, AS ON THE EMBEDDED ENGINE, NOT ALSO A READ (ISSUE #11056)
+      lookupByRIDUncounted(rid, false);
       return true;
     } catch (RecordNotFoundException e) {
       return false;
@@ -1547,7 +1621,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     final BulkInsertRequest req = BulkInsertRequest.newBuilder().setOptions(newOptions).addAllRows(protoRows).build();
 
     try {
-      if (LogManager.instance().isDebugEnabled()) {
+      if (LogManager.instance().isLoggable(this, Level.FINE)) {
         LogManager.instance()
             .log(this, Level.FINE, "CLIENT insertBulk: rows=%s, timeoutMs=%s, tx=%s", req.getRowsCount(), timeoutMs,
                 transactionId != null);
@@ -1558,7 +1632,8 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
           () -> blockingStub().withDeadlineAfter(timeoutMs, TimeUnit.MILLISECONDS).bulkInsert(req));
 
     } catch (StatusRuntimeException | StatusException e) {
-      handleGrpcException(e); // maps to your domain exceptions and rethrows
+      // BulkInsert carries no client transaction: the server commits the rows itself, unless it is a dry run
+      handleGrpcWriteException(e, "BulkInsert", !newOptions.getValidateOnly());
       throw new IllegalStateException("unreachable"); // keep compiler happy
     }
   }
@@ -1583,7 +1658,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
    */
   GraphBatchLoadStream openGraphBatchLoadStream(final long timeoutMs) {
     final GraphBatchLoadStream stream = new GraphBatchLoadStream(timeoutMs);
-    stream.start(callAsyncDuplex("GraphBatchLoad", timeoutMs,
+    stream.start(callAsyncDuplex("GraphBatchLoad", timeoutMs, true,
         (stub, responseObserver) -> stub.graphBatchLoad(responseObserver),
         stream.responseObserver()));
     return stream;
@@ -1641,7 +1716,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
       }
     };
 
-    if (LogManager.instance().isDebugEnabled()) {
+    if (LogManager.instance().isLoggable(this, Level.FINE)) {
       LogManager.instance()
           .log(this, Level.FINE, "CLIENT ingestStream: db=%s, rows=%s, chunkSize=%s, timeoutMs=%s", getName(),
               protoRows.size(),
@@ -1651,8 +1726,10 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
     // Open the client stream via wrapper (adds deadline, tx checks, unified error
     // mapping)
-    final StreamObserver<InsertChunk> req = callAsyncDuplex("InsertStream", timeoutMs,
-        (stub, responseObserver) -> stub.insertStream(responseObserver), wrapObserver("InsertStream", resp));
+    // resp goes in unwrapped: callAsyncDuplex wraps it, and wrapping it here too mapped every failure twice, the
+    // second pass flattening the engine exception the first produced to "gRPC error: UNKNOWN" (issue #8822)
+    final StreamObserver<InsertChunk> req = callAsyncDuplex("InsertStream", timeoutMs, !effOptions.getValidateOnly(),
+        (stub, responseObserver) -> stub.insertStream(responseObserver), resp);
 
     final String sessionId = "sess-" + System.nanoTime();
     long seq = 1;
@@ -1680,7 +1757,9 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     // Wait for server final summary or error (tiny grace after deadline)
     final boolean finished = done.await(Math.max(1, timeoutMs) + 1_000, TimeUnit.MILLISECONDS);
     if (!finished) {
-      throw new TimeoutException("ingestStream timed out waiting for server completion");
+      throw new TimeoutException("ingestStream timed out waiting for server completion" + (effOptions.getValidateOnly() ?
+          "" :
+          ": the rows already sent may be partially applied, because the stream commits as it goes"));
     }
 
     // If wrapObserver mapped an error, rethrow it directly
@@ -1697,7 +1776,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
       s = InsertSummary.newBuilder().setReceived(sent).build();
     }
 
-    if (LogManager.instance().isDebugEnabled()) {
+    if (LogManager.instance().isLoggable(this, Level.FINE)) {
       LogManager.instance().log(this, Level.FINE, "CLIENT ingestStream: completed; received=%s", s.getReceived());
     }
 
@@ -1768,7 +1847,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     // Pre-map rows → proto
     final List<GrpcRecord> protoRows = rows.stream().map(mapper).collect(Collectors.toList());
 
-    if (LogManager.instance().isDebugEnabled()) {
+    if (LogManager.instance().isLoggable(this, Level.FINE)) {
       LogManager.instance()
           .log(this, Level.FINE, "CLIENT ingestBidi start: rows=%s, chunkSize=%s, maxInflight=%s, timeoutMs=%s",
               protoRows.size(),
@@ -1812,7 +1891,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
             }
           } catch (Throwable t) {
             // Best effort - stream may be closed
-            if (LogManager.instance().isDebugEnabled())
+            if (LogManager.instance().isLoggable(this, Level.FINE))
               LogManager.instance().log(this, Level.FINE, "CLIENT ingestBidi commit failed (best effort): %s",
                   t.getMessage());
           }
@@ -1947,10 +2026,11 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     };
 
     // --- open bidi via wrapper (deadline, tx checks, unified logging)
+    final boolean appliesWrites = !effectiveOpts.getValidateOnly();
     @SuppressWarnings("unused") final StreamObserver<InsertRequest> _req = callAsyncDuplex("InsertBidirectional",
-        timeoutMs,
+        timeoutMs, appliesWrites,
         (stub, responseObs) -> stub.insertBidirectional(responseObs),
-        wrapClientResponseObserver("InsertBidirectional", respObserver) // preserves
+        wrapClientResponseObserver("InsertBidirectional", appliesWrites, respObserver) // preserves
         // beforeStart
     );
 
@@ -1965,19 +2045,21 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
           } catch (Throwable ignore) {
           }
         }
-        throw new TimeoutException("ingestBidirectional timed out waiting for server completion");
+        throw new TimeoutException("ingestBidirectional timed out waiting for server completion" + (appliesWrites ?
+            ": the rows already sent may be partially applied, because the stream commits as it goes" :
+            ""));
       }
 
       final Throwable err = errRef.get();
       if (err != null) {
-        // wrapClientResponseObserver already runs through handleGrpcException();
+        // wrapClientResponseObserver already maps gRPC errors through mapStreamError();
         // if it was a non-gRPC Throwable, surface it uniformly here.
         if (err instanceof RuntimeException re)
           throw re;
         throw new RemoteException("gRPC bidi stream failed: " + err.getMessage(), err);
       }
 
-      if (LogManager.instance().isDebugEnabled()) {
+      if (LogManager.instance().isLoggable(this, Level.FINE)) {
         try {
           LogManager.instance().log(this, Level.FINE, "CLIENT ingestBidi finished: sent=%s, acked=%s", sent.get(),
               acked.get());
@@ -1988,7 +2070,9 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
       scheduler.shutdownNow();
     }
 
-    // Prefer COMMITTED summary; else aggregate ACKs
+    // Prefer COMMITTED summary; else aggregate ACKs. The fallback keeps only the acks' counters, not their errors (a
+    // NOT_LEADER error's leader_address among them, issue #9930); it is not expected to be reached, because the server
+    // answers a failed COMMIT with onError and completes the stream only after COMMITTED
     final InsertSummary finalSummary = committed.get();
     if (finalSummary != null)
       return finalSummary;
@@ -2007,7 +2091,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     GrpcRecord.Builder b = GrpcRecord.newBuilder();
     row.forEach((k, v) -> b.putProperties(k, objectToGrpcValue(v)));
     GrpcRecord rec = b.build();
-    if (LogManager.instance().isDebugEnabled())
+    if (LogManager.instance().isLoggable(this, Level.FINE))
       LogManager.instance().log(this, Level.FINE, "CLIENT toProtoRecordFromMap: %s", summarize(rec));
     return rec;
   }
@@ -2015,34 +2099,28 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
   // Domain Record (storage) -> GrpcRecord
   private GrpcRecord toProtoRecordFromDbRecord(Record rec) {
     // Use ProtoUtils for proper conversion
-    GrpcRecord out = ProtoUtils.toProtoRecord(rec);
-    if (LogManager.instance().isDebugEnabled())
+    GrpcRecord out = ProtoUtils.toProtoRecord(rec, sendsPackedArrays());
+    if (LogManager.instance().isLoggable(this, Level.FINE))
       LogManager.instance().log(this, Level.FINE, "CLIENT toProtoRecordFromDbRecord: %s", summarize(out));
     return out;
   }
 
-  // Convert Java object -> GrpcValue (extend as needed)
-  private GrpcValue objectToGrpcValue(Object v) {
-    return ProtoUtils.toGrpcValue(v);
+  // Convert Java object -> GrpcValue, a float[] / double[] packed only for a server that announced it decodes it
+  GrpcValue objectToGrpcValue(final Object v) {
+    return ProtoUtils.toGrpcValue(v, sendsPackedArrays());
   }
 
   public DatabaseCredentials buildCredentials() {
     return DatabaseCredentials.newBuilder().setUsername(getUserName()).setPassword(getUserPassword()).build();
   }
 
-  private TransactionIsolation mapIsolationLevel(Database.TRANSACTION_ISOLATION_LEVEL level) {
-    switch (level) {
-//      case READ_UNCOMMITTED:
-//        return TransactionIsolation.READ_UNCOMMITTED;
-      case READ_COMMITTED:
-        return TransactionIsolation.READ_COMMITTED;
-      case REPEATABLE_READ:
-        return TransactionIsolation.REPEATABLE_READ;
-//      case SERIALIZABLE:
-//        return TransactionIsolation.SERIALIZABLE;
-      default:
-        return TransactionIsolation.READ_COMMITTED;
-    }
+  // Exhaustive on purpose (issue #10386): a level the engine gains later must be mapped here, or this does not compile,
+  // rather than silently beginning at READ_COMMITTED. The server refuses a level it cannot provide (SERIALIZABLE).
+  private TransactionIsolation mapIsolationLevel(final Database.TRANSACTION_ISOLATION_LEVEL level) {
+    return switch (level) {
+      case READ_COMMITTED -> TransactionIsolation.READ_COMMITTED;
+      case REPEATABLE_READ -> TransactionIsolation.REPEATABLE_READ;
+    };
   }
 
   // ---- TX helpers -------------------------------------------------------------
@@ -2084,15 +2162,14 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
         }
 
         try {
-          if (responseIterator.hasNext()) {
-
-            QueryResult result;
-            result = responseIterator.read();
-            currentBatch = result.getRecordsList().iterator();
-            return currentBatch.hasNext();
+          while (responseIterator.hasNext()) {
+            currentBatch = responseIterator.read().getRecordsList().iterator();
+            if (currentBatch.hasNext())
+              return true;
+            // AN EMPTY BATCH IS NOT THE END OF THE STREAM: ONLY THE SERVER CLOSING IT IS
           }
-        } catch (InterruptedException | StatusException e) {
-          throw new RuntimeException(e);
+        } catch (final Exception e) {
+          throw streamReadFailure(e);
         }
 
         return false;
@@ -2103,6 +2180,8 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
         if (!hasNext()) {
           throw new NoSuchElementException();
         }
+        // ONE readRecord PER RECORD THE ITERATION YIELDS, AS THE EMBEDDED BucketIterator COUNTS EVERY RECORD IT READS (ISSUE #11056)
+        stats.readRecord.incrementAndGet();
         return grpcRecordToDBRecord(currentBatch.next());
       }
     };
@@ -2110,34 +2189,146 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
   private ResultSet createGrpcResultSet(ExecuteQueryResponse response) {
     InternalResultSet resultSet = new InternalResultSet();
+    final Set<String> absentTypes = new HashSet<>();
     for (QueryResult queryResult : response.getResultsList()) {
       for (GrpcRecord record : queryResult.getRecordsList()) {
-        resultSet.add(grpcRecordToResult(record));
+        resultSet.add(grpcRecordToResult(record, absentTypes));
       }
     }
+    if (response.hasFacets())
+      resultSet.setFacets(FacetProtocol.fromProto(response.getFacets(), this::grpcValueToObject));
     return resultSet;
   }
 
   private ResultSet createGrpcResultSet(ExecuteCommandResponse response) {
     InternalResultSet resultSet = new InternalResultSet();
+    final Set<String> absentTypes = new HashSet<>();
     for (GrpcRecord record : response.getRecordsList()) {
-      resultSet.add(grpcRecordToResult(record));
+      resultSet.add(grpcRecordToResult(record, absentTypes));
     }
+    if (response.hasFacets())
+      resultSet.setFacets(FacetProtocol.fromProto(response.getFacets(), this::grpcValueToObject));
     return resultSet;
   }
 
-  Result grpcRecordToResult(GrpcRecord grpcRecord) {
+  /**
+   * @param absentTypes the names of the types a record-shaped column of the rows of the same response named and the schema does not
+   *                    have: shared by the rows of one response (or one batch of a stream) so that each is looked up, and a miss
+   *                    reloads the schema from the server, once and not for every row
+   */
+  Result grpcRecordToResult(final GrpcRecord grpcRecord, final Set<String> absentTypes) {
 
-    Record record = grpcRecordToDBRecord(grpcRecord);
+    final Record record = grpcRecordToDBRecord(grpcRecord);
 
     if (record == null) {
 
-      Map<String, Object> properties = new HashMap<>();
-      grpcRecord.getPropertiesMap().forEach((k, v) -> properties.put(k, grpcValueToObject(v)));
+      // in the order the columns were projected, as the embedded API lists them
+      final Map<String, Object> properties = new LinkedHashMap<>();
+      grpcRecord.getPropertiesMap().forEach((k, v) -> properties.put(k, columnRecords(grpcValueToObject(v), absentTypes)));
       return new ResultInternal(properties);
     }
 
     return new ResultInternal(record);
+  }
+
+  /**
+   * The record a projection column holds, or the list of records, for a column the server sent as a record's map (its
+   * {@code @rid} and {@code @type}, and {@code @cat} in the default JSON encoding): Cypher {@code RETURN a, r, b}, SQL
+   * {@code @this}. They reached the caller as raw maps (issue #12196). Any other value is returned as is.
+   * <p>
+   * The shape is the only mark the wire gives a record column, so a map is a record when it is shaped like one ({@link #mapToRecord}):
+   * a map a query builds with a {@code @rid} and the name of a type of the schema as {@code @type} ({@code RETURN {`@rid`: ...}}) reads
+   * the same way. A stored MAP property cannot: a map with an {@code @type} entry is an embedded document when it is set.
+   * <p>
+   * Every record-shaped item of a list is converted, wherever it stands in it ({@code collect(n)}, {@code [null, n]}). A list with
+   * none is returned as it is, with no copy: the test is one type check per item, which the decoding of the item has paid many times.
+   */
+  private Object columnRecords(final Object value, final Set<String> absentTypes) {
+    if (value instanceof Map<?, ?> map) {
+      final Record record = mapToRecord(map, absentTypes);
+      return record != null ? record : value;
+    }
+    if (value instanceof List<?> list) {
+      List<Object> converted = null;
+      for (int i = 0; i < list.size(); i++)
+        if (list.get(i) instanceof Map<?, ?> item) {
+          final Record record = mapToRecord(item, absentTypes);
+          if (record != null) {
+            if (converted == null)
+              converted = new ArrayList<>(list);
+            converted.set(i, record);
+          }
+        }
+      return converted != null ? converted : value;
+    }
+    return value;
+  }
+
+  /**
+   * The record a map holds, or {@code null} when it is not one this driver can build, and the caller keeps the map. It is one
+   * when its {@code @rid} is a RID and its {@code @type} a type of the schema, and, for an edge, when it carries both endpoints: the
+   * MAP projection encoding sends a record's {@code @rid}, {@code @type} and properties only, which is not enough to build an
+   * edge. A map whose RIDs are out of range or whose {@code @props} is not text is no record either: the record classes would fail
+   * on it, and the whole query with them.
+   */
+  @SuppressWarnings("unchecked")
+  private Record mapToRecord(final Map<?, ?> map, final Set<String> absentTypes) {
+    // the cheap tests first: the schema answers a miss with a reload from the server, so it is asked only for a map shaped like a
+    // record, and once per response for a type it does not have
+    final Object rid = map.get(Property.RID_PROPERTY);
+    if (!isRid(rid) || !(map.get(Property.TYPE_PROPERTY) instanceof String typeName) || (absentTypes.contains(typeName) && !RemoteImmutableDocument.isLinked(rid)))
+      return null;
+
+    final Object propertyTypes = map.get(Property.PROPERTY_TYPES_PROPERTY);
+    if (propertyTypes != null && !(propertyTypes instanceof String))
+      return null;
+
+    // Not asked for a record of a linked database (issue #15819): its type is not in the schema of this one, and @cat tells what it is
+    final boolean linked = RemoteImmutableDocument.isLinked(rid);
+    if (!linked && !getSchema().existsType(typeName)) {
+      absentTypes.add(typeName);
+      return null;
+    }
+
+    final String cat = map.get(Property.CAT_PROPERTY) instanceof String c ? c : linked ? null : mapRecordType(typeName);
+    if (cat == null)
+      return null;
+
+    if ("e".equals(cat) && !(isRid(map.get(Property.OUT_PROPERTY)) && isRid(map.get(Property.IN_PROPERTY))))
+      return null;
+
+    // a copy in the order the server sent: the record classes read the RIDs as text, whichever form the decoder gave them, and list
+    // the properties in the order they come (issue #7140)
+    final Map<String, Object> attributes = new LinkedHashMap<>((Map<String, Object>) map);
+    attributes.put(Property.RID_PROPERTY, rid.toString());
+    for (final String side : new String[] { Property.OUT_PROPERTY, Property.IN_PROPERTY })
+      if (attributes.get(side) != null)
+        attributes.put(side, attributes.get(side).toString());
+
+    return switch (cat) {
+      case "d" -> new RemoteImmutableDocument(this, attributes);
+      case "v" -> new RemoteImmutableVertex(this, attributes);
+      case "e" -> new RemoteImmutableEdge(this, attributes);
+      default -> null;
+    };
+  }
+
+  /**
+   * Whether {@code value} is a RID the record classes can read. {@link RID#is(Object)} checks the shape only: a bucket id or a position
+   * out of range ({@code #2147483648:1}) passes it, and fails the record's constructor.
+   */
+  private static boolean isRid(final Object value) {
+    if (value instanceof RID)
+      return true;
+    if (!(value instanceof String text) || !RID.is(text))
+      return false;
+
+    try {
+      new RID(text);
+      return true;
+    } catch (final IllegalArgumentException e) {
+      return false;
+    }
   }
 
   private Record grpcRecordToDBRecord(final GrpcRecord grpcRecord) {
@@ -2163,7 +2354,8 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     // trusting the wire for the category must not remove that safety net. Checked once, up front, so the
     // @cat-absent fallback below can reuse the confirmed type instead of resolving it a second time.
     final String typeName = grpcRecord.getType();
-    if (typeName.isEmpty() || !getSchema().existsType(typeName))
+    // Not asked for a record of a linked database (issue #15819): its type is not in the schema of this one
+    if (typeName.isEmpty() || (!RemoteImmutableDocument.isLinked(grpcRecord.getRid()) && !getSchema().existsType(typeName)))
       return null;
 
     final GrpcValue catFromGrpcRecord = grpcRecord.getPropertiesMap().get("@cat");
@@ -2184,18 +2376,15 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
   /** {@code typeName} must already be confirmed to exist client-side - see the {@code existsType()} check above. */
   private String mapRecordType(final String typeName) {
-    try {
-      final Object type = getSchema().getType(typeName);
-      return switch (type) {
-        case VertexType v -> "v";
-        case EdgeType e -> "e";
-        case DocumentType d -> "d";
-        default -> null;
-      };
-
-    } catch (Exception e) {
-      throw new RuntimeException(e);
-    }
+    // NOT WRAPPED: A FAILED SCHEMA READ KEEPS ITS OWN TYPE (A SchemaException, A MAPPED REMOTE FAILURE), AS EVERY OTHER CALL
+    // OF THIS DRIVER DOES (ISSUE #11393)
+    final Object type = getSchema().getType(typeName);
+    return switch (type) {
+      case VertexType v -> "v";
+      case EdgeType e -> "e";
+      case DocumentType d -> "d";
+      default -> null;
+    };
   }
 
   private Map<String, GrpcValue> convertParamsToGrpcValue(final Map<String, Object> params) {
@@ -2209,12 +2398,60 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     return grpcParams;
   }
 
-  private Object grpcValueToObject(final GrpcValue grpcValue) {
-    Object out = ProtoUtils.fromGrpcValue(grpcValue);
-    if (LogManager.instance().isDebugEnabled())
+  /** A value of a response, its links bound to this database (issue #12603). */
+  Object grpcValueToObject(final GrpcValue grpcValue) {
+    Object out = ProtoUtils.fromGrpcValue(grpcValue, this);
+    if (LogManager.instance().isLoggable(this, Level.FINE))
       LogManager.instance()
           .log(this, Level.FINE, "CLIENT decode grpcValueToObject: %s -> %s", summarize(grpcValue), summarize(out));
     return out;
+  }
+
+  /**
+   * {@link #handleGrpcException} for a write RPC. When the write commits on its own ({@code autoCommitted}: no client
+   * transaction carries it), a lost response is an unknown outcome rather than a retryable failure (issue #8525). A
+   * write inside a client transaction keeps the retryable mapping: nothing it did is durable until the commit, which
+   * {@link GrpcClientErrorMapper#toCommitException} guards, so {@code transaction()} re-running the scope is safe.
+   */
+  void handleGrpcWriteException(final Throwable e, final String operation, final boolean autoCommitted) {
+    throw autoCommitted ? GrpcClientErrorMapper.toAutoCommitWriteException(e, operation) : GrpcClientErrorMapper.toException(e);
+  }
+
+  /**
+   * Whether {@code tx} makes the server commit the request on its own: no context at all (an unset proto field reads
+   * as the default instance), or one that names no client transaction ({@link #txBeginCommit()} asks for begin+commit
+   * inside the call). The single test every write site uses, so the decision cannot drift between them.
+   */
+  private static boolean commitsOnItsOwn(final TransactionContext tx) {
+    return tx == null || tx.getTransactionId().isEmpty();
+  }
+
+  /**
+   * Maps the failure a stream ended with. A stream that writes ({@code appliesWrites}: not a dry run) commits as it goes,
+   * so a lost answer is a possibly partial write rather than a retryable failure (issue #8822).
+   */
+  private static RuntimeException mapStreamError(final Throwable t, final String opName, final boolean appliesWrites) {
+    return appliesWrites ? GrpcClientErrorMapper.toStreamingWriteException(t, opName) : GrpcClientErrorMapper.toException(t);
+  }
+
+  /**
+   * What a failed read of a server stream surfaces as, the one translation every streaming iterator of this driver shares
+   * (issue #11393): a failure the server or the transport reported is the engine exception the same status maps to from a
+   * unary call ({@link GrpcClientErrorMapper}) - a {@link TimeoutException} for a deadline, a
+   * {@link SecurityException} for a permission change, and so on - whichever batch it arrived on; an interrupt keeps the
+   * thread's interrupt flag set for the caller to see. The first read is mapped by {@code callServerStreaming}, so it is the
+   * second and later batches this is for.
+   */
+  RuntimeException streamReadFailure(final Exception e) {
+    if (e instanceof StatusRuntimeException || e instanceof StatusException)
+      return GrpcClientErrorMapper.toException(e);
+    if (e instanceof InterruptedException) {
+      Thread.currentThread().interrupt();
+      return new RemoteException("Stream interrupted", e);
+    }
+    if (e instanceof RuntimeException runtime)
+      return runtime;
+    return new RemoteException("Stream failed", e);
   }
 
   void handleGrpcException(Throwable e) {
@@ -2259,6 +2496,8 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
       case BYTES_VALUE -> "BYTES[" + v.getBytesValue().size() + "]";
       case TIMESTAMP_VALUE -> "TIMESTAMP";
       case LIST_VALUE -> "LIST[" + v.getListValue().getValuesCount() + "]";
+      case FLOAT_ARRAY_VALUE -> "FLOAT_ARRAY[" + v.getFloatArrayValue().getValuesCount() + "]";
+      case DOUBLE_ARRAY_VALUE -> "DOUBLE_ARRAY[" + v.getDoubleArrayValue().getValuesCount() + "]";
       case MAP_VALUE -> "MAP[" + v.getMapValue().getEntriesCount() + "]";
       case EMBEDDED_VALUE -> "EMBEDDED";
       case LINK_VALUE -> "LINK(" + v.getLinkValue().getRid() + ")";
@@ -2314,7 +2553,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
   }
 
   private void logTx(String phase, String rpcOp) {
-    if (debugTx == null || !LogManager.instance().isDebugEnabled())
+    if (debugTx == null || !LogManager.instance().isLoggable(this, Level.FINE))
       return;
     TxDebug d = debugTx;
     LogManager.instance().log(this, Level.FINE,
@@ -2460,7 +2699,8 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
               .timeSeriesWrite(request.build()));
       return toWriteSummary(response);
     } catch (final StatusRuntimeException | StatusException e) {
-      handleGrpcException(e);
+      // The request has no transaction field, so the server commits the points on its own
+      handleGrpcWriteException(e, "TimeSeriesWrite", true);
       throw new IllegalStateException("unreachable");
     }
   }
@@ -2489,7 +2729,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     final AtomicReference<com.arcadedb.server.grpc.TimeSeriesWriteSummary> summary = new AtomicReference<>();
     final AtomicReference<Throwable> failure = new AtomicReference<>();
 
-    final StreamObserver<TimeSeriesWriteChunk> requests = callAsyncDuplex("TimeSeriesWriteStream", getTimeout(),
+    final StreamObserver<TimeSeriesWriteChunk> requests = callAsyncDuplex("TimeSeriesWriteStream", getTimeout(), true,
         (stub, responseObserver) -> stub.timeSeriesWriteStream(responseObserver),
         new StreamObserver<com.arcadedb.server.grpc.TimeSeriesWriteSummary>() {
           @Override
@@ -2534,7 +2774,8 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
     try {
       if (!completed.await(getTimeout(), TimeUnit.MILLISECONDS))
-        throw new RemoteException("Timeout waiting for the TimeSeriesWriteStream summary");
+        throw new RemoteException("Timeout waiting for the TimeSeriesWriteStream summary: the points already sent may be "
+            + "partially applied, because each chunk commits as it is appended");
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new RemoteException("Interrupted while waiting for the TimeSeriesWriteStream summary", e);
@@ -2542,7 +2783,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
     if (failure.get() != null) {
       // callAsyncDuplex wraps the response observer, and that wrapper has ALREADY run the failure through
-      // handleGrpcException before handing it here - so this is the engine exception type the server named
+      // mapStreamError before handing it here - so this is the engine exception type the server named
       // (SecurityException for a denied type, DuplicatedKeyException, ...), not a raw gRPC status. Mapping it a
       // second time finds no status on it and flattens every one of them to "gRPC error: UNKNOWN", which is how
       // a PERMISSION_DENIED on the streaming write stopped being distinguishable from any other failure.
@@ -2727,7 +2968,8 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
   private static TimeSeriesWriteSummary toWriteSummary(
       final com.arcadedb.server.grpc.TimeSeriesWriteSummary response) {
     return new TimeSeriesWriteSummary(response.getReceived(), response.getWritten(), response.getDropped(),
-        response.getUnknownTypesList(), response.getNonTimeSeriesTypesList(), response.getUnavailableTypesList());
+        response.getUnknownTypesList(), response.getNonTimeSeriesTypesList(), response.getUnavailableTypesList(),
+        response.getUndeclaredKeysList(), response.getUnreadableValuesList());
   }
 
   private <Resp> Resp callUnary(String opName, Rpc<Resp> rpc) throws StatusException {
@@ -2777,7 +3019,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
   // For async "client-streaming" and "bidirectional" calls that RETURN a request
   // StreamObserver
-  private <Req, Resp> StreamObserver<Req> callAsyncDuplex(String opName, long timeoutMs,
+  private <Req, Resp> StreamObserver<Req> callAsyncDuplex(String opName, long timeoutMs, final boolean appliesWrites,
                                                           BiFunction<ArcadeDbServiceGrpc.ArcadeDbServiceStub,
                                                               StreamObserver<Resp>, StreamObserver<Req>> starter,
                                                           StreamObserver<Resp> responseObserver) {
@@ -2791,7 +3033,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     // and prevent beforeStart() from being called.
     StreamObserver<Resp> effectiveObserver = responseObserver instanceof ClientResponseObserver
         ? responseObserver
-        : wrapObserver(opName, responseObserver);
+        : wrapObserver(opName, appliesWrites, responseObserver);
     StreamObserver<Req> reqObs = starter.apply(stub, effectiveObserver);
     if (debugTx != null) {
       debugTx.rpcSeq.incrementAndGet();
@@ -2800,7 +3042,8 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
   }
 
   // For async "server-streaming" calls that take (request, responseObserver) and
-  // return void
+  // return void. Read-only by construction (appliesWrites=false): a writing server-streaming RPC must thread the flag
+  // through as callAsyncDuplex does, or a lost answer on it would be reported as retryable (issue #8822).
   private <Req, Resp> void callAsyncServerStreaming(String opName, long timeoutMs, Req request,
                                                     BiConsumer<ArcadeDbServiceGrpc.ArcadeDbServiceStub,
                                                         StreamObserver<Resp>> invoker,
@@ -2810,7 +3053,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
       logTx("STREAM(local)", opName);
     }
     final var stub = asyncStub().withDeadlineAfter(timeoutMs, TimeUnit.MILLISECONDS);
-    invoker.accept(stub, wrapObserver(opName, responseObserver));
+    invoker.accept(stub, wrapObserver(opName, false, responseObserver));
     if (debugTx != null) {
       debugTx.rpcSeq.incrementAndGet();
     }
@@ -2818,7 +3061,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
   // Wrap a plain StreamObserver to translate gRPC Status into your domain
   // exceptions
-  private <T> StreamObserver<T> wrapObserver(String opName, StreamObserver<T> delegate) {
+  private <T> StreamObserver<T> wrapObserver(String opName, final boolean appliesWrites, StreamObserver<T> delegate) {
     return new StreamObserver<>() {
       @Override
       public void onNext(T value) {
@@ -2827,13 +3070,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
       @Override
       public void onError(Throwable t) {
-        try {
-          handleGrpcException(t);
-        } catch (RuntimeException mapped) {
-          delegate.onError(mapped);
-          return;
-        }
-        delegate.onError(t);
+        delegate.onError(mapStreamError(t, opName, appliesWrites));
       }
 
       @Override
@@ -2845,7 +3082,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
   // Same idea, but preserves ClientResponseObserver features (beforeStart, flow
   // control)
-  private <Req, Resp> ClientResponseObserver<Req, Resp> wrapObserver(String opName,
+  private <Req, Resp> ClientResponseObserver<Req, Resp> wrapObserver(String opName, final boolean appliesWrites,
                                                                      ClientResponseObserver<Req, Resp> delegate) {
     return new ClientResponseObserver<>() {
       @Override
@@ -2861,13 +3098,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
       @Override
       public void onError(Throwable t) {
-        try {
-          handleGrpcException(t);
-        } catch (RuntimeException mapped) {
-          delegate.onError(mapped);
-          return;
-        }
-        delegate.onError(t);
+        delegate.onError(mapStreamError(t, opName, appliesWrites));
       }
 
       @Override
@@ -2878,6 +3109,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
   }
 
   private <ReqT, RespT> ClientResponseObserver<ReqT, RespT> wrapClientResponseObserver(String opName,
+                                                                                       final boolean appliesWrites,
                                                                                        ClientResponseObserver<ReqT,
                                                                                            RespT> delegate) {
     return new ClientResponseObserver<>() {
@@ -2894,19 +3126,11 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
       @Override
       public void onError(Throwable t) {
-        // Normalize gRPC errors through your handler, then pass the mapped exception
-        try {
-          if (t instanceof StatusRuntimeException sre) {
-            handleGrpcException(sre); // throws
-          } else if (t instanceof StatusException se) {
-            handleGrpcException(se); // throws
-          }
-          // Non-gRPC error: forward as-is
+        // Normalize gRPC errors, then pass the mapped exception; a non-gRPC error is forwarded as-is
+        if (t instanceof StatusRuntimeException || t instanceof StatusException)
+          delegate.onError(mapStreamError(t, opName, appliesWrites));
+        else
           delegate.onError(t);
-        } catch (RuntimeException mapped) {
-          // forward the mapped exception to delegate
-          delegate.onError(mapped);
-        }
       }
 
       @Override

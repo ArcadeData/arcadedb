@@ -74,9 +74,9 @@ class ArcadeStateMachineAppliedIndexPerDatabaseTest {
   private String         dbOtherPath;
 
   /**
-   * A real {@link ArcadeDBServer} that records how many times the single-argument
-   * {@link #getDatabase(String)} - the call {@code applyBootstrapFingerprintEntry} reaches only on the
-   * non-skip (verification) path - has been invoked. Everything else delegates to the real server.
+   * A real {@link ArcadeDBServer} that records how many times a database lookup - the call
+   * {@code applyBootstrapFingerprintEntry} reaches only on the non-skip (verification) path - has been invoked.
+   * Everything else delegates to the real server.
    */
   private static final class CountingServer extends ArcadeDBServer {
     final AtomicInteger getDatabaseInvocations = new AtomicInteger();
@@ -86,9 +86,16 @@ class ArcadeStateMachineAppliedIndexPerDatabaseTest {
     }
 
     @Override
-    public ServerDatabase getDatabase(final String databaseName) {
+    public ServerDatabase getDatabaseForOperator(final String databaseName) {
       getDatabaseInvocations.incrementAndGet();
-      return super.getDatabase(databaseName);
+      return super.getDatabaseForOperator(databaseName);
+    }
+
+    /** Counted too: since issue #9568 the verification reads an open database without the overload that reopens. */
+    @Override
+    public ServerDatabase getDatabase(final String databaseName, final boolean createIfNotExists, final boolean allowLoad) {
+      getDatabaseInvocations.incrementAndGet();
+      return super.getDatabase(databaseName, createIfNotExists, allowLoad);
     }
   }
 
@@ -136,7 +143,7 @@ class ArcadeStateMachineAppliedIndexPerDatabaseTest {
    * Regression: another database advancing the GLOBAL applied index past this database's bootstrap
    * entry index must NOT skip this database's bootstrap verification. Before the fix the skip fired
    * (global 100 &gt;= 50) and {@code applyBootstrapFingerprintEntry} returned before ever consulting
-   * the local database, so {@code server.getDatabase(DB_A)} was never called.
+   * the local database, so {@code server.getDatabaseForOperator(DB_A)} was never called.
    */
   @Test
   void bootstrapSkipNotTriggeredByAnotherDatabasesAppliedIndex() throws Exception {

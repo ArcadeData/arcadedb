@@ -19,11 +19,15 @@
 package com.arcadedb.function.sql.misc;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.exception.ArcadeDBException;
+import com.arcadedb.exception.ArithmeticErrorException;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -106,19 +110,35 @@ public class SQLStaticReflectiveFunction extends SQLFunctionAbstract {
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
       final CommandContext context) {
 
-    final Supplier<String> paramsPrettyPrint = () -> Arrays.stream(params).map(p -> p + " [ " + p.getClass().getName() + " ]")
+    // NULL-SAFE: THE DIAGNOSTIC IS EXACTLY THE PATH A NULL ARGUMENT REACHES, AND IT USED TO RAISE AN NPE OF ITS OWN (#9986)
+    final Supplier<String> paramsPrettyPrint = () -> Arrays.stream(params)
+        .map(p -> p + " [ " + (p == null ? "null" : p.getClass().getName()) + " ]")
         .collect(Collectors.joining(", ", "(", ")"));
 
-    final Method method = pickMethod(params);
+    // AN INTEGER OR A LONG TAKES A DOUBLE OVERLOAD FIRST: A FLOAT KEEPS 24 BITS, AND THE FLOAT OVERLOADS SORT BEFORE THE DOUBLE
+    // ONES, SO math_round(123456789) READ round(float) AND ANSWERED 123456792 (#14586). A METHOD THAT ONLY TAKES A FLOAT (A
+    // CLASS REGISTERED THROUGH SQLFunctionReflectionFactory.register) IS STILL REACHED BY THE SECOND, LENIENT PASS
+    Method method = pickMethod(params, false);
+    if (method == null)
+      method = pickMethod(params, true);
 
     if (method == null) {
+      // A null where the only overloads its other arguments fit want a primitive is SQL's NULL in, NULL out -
+      // math_abs(null) is null - not a missing function. It used to be invoked anyway and fail in Method.invoke,
+      // logging a SEVERE line per row on its way to the same null. A non-null argument no overload takes is still
+      // reported, null or no null beside it.
+      if (containsNull(params) && hasOverloadMatchingNonNullArguments(params))
+        return null;
       throw new CommandParsingException("Unable to find a function for " + name + paramsPrettyPrint.get());
     }
 
+    // FROM HERE THE STATEMENT PARSED AND THE OVERLOAD IS PICKED: A FAILURE IS AN EXECUTION ERROR, NEVER A PARSING ONE (#12445)
     try {
       return method.invoke(null, params);
+    } catch (final InvocationTargetException e) {
+      throw targetFault(e.getCause(), paramsPrettyPrint);
     } catch (final ReflectiveOperationException e) {
-      throw new CommandParsingException("Error executing function " + name + paramsPrettyPrint.get(), e);
+      throw new CommandExecutionException("Error executing function " + name + paramsPrettyPrint.get(), e);
     } catch (final IllegalArgumentException x) {
       LogManager.instance().log(this, Level.SEVERE, "Error executing function %s", x, name);
 
@@ -127,18 +147,44 @@ public class SQLStaticReflectiveFunction extends SQLFunctionAbstract {
 
   }
 
+  /**
+   * The exception to raise for a fault the invoked method threw. An engine exception already says what failed and is
+   * raised as itself, an {@link Error} is never wrapped, an arithmetic fault ({@code Math.addExact} overflowing,
+   * {@code Math.floorDiv} by zero) is the {@link ArithmeticErrorException} the operators raise for the same fault, and
+   * anything else is an execution error that carries it.
+   */
+  private RuntimeException targetFault(final Throwable fault, final Supplier<String> paramsPrettyPrint) {
+    if (fault instanceof ArcadeDBException engineException)
+      return engineException;
+    if (fault instanceof Error error)
+      throw error;
+
+    final String message = "Error executing function " + name + paramsPrettyPrint.get() + ": " + fault;
+    if (fault instanceof ArithmeticException)
+      return new ArithmeticErrorException(message, fault);
+    return new CommandExecutionException(message, fault);
+  }
+
   @Override
   public String getSyntax() {
     return this.getName();
   }
 
-  private Method pickMethod(final Object[] params) {
+  /**
+   * The first overload, in the sorted order, that takes every argument. With {@code integralIntoFloat} false an INTEGER or a
+   * LONG argument does not fit a {@code float} parameter, so it reaches the {@code double} overload when there is one.
+   */
+  private Method pickMethod(final Object[] params, final boolean integralIntoFloat) {
     for (final Method m : methods) {
       final Class<?>[] parameterTypes = m.getParameterTypes();
       if (params.length == parameterTypes.length) {
         boolean match = true;
         for (int i = 0; i < parameterTypes.length; i++) {
-          if (params[i] != null && !isAssignable(params[i].getClass(), parameterTypes[i])) {
+          // A NULL FITS ONLY A REFERENCE PARAMETER: Method.invoke CANNOT UNBOX IT INTO A PRIMITIVE
+          final boolean fits = params[i] == null ?
+              !parameterTypes[i].isPrimitive() :
+              isAssignable(params[i].getClass(), parameterTypes[i], integralIntoFloat);
+          if (!fits) {
             match = false;
             break;
           }
@@ -153,7 +199,35 @@ public class SQLStaticReflectiveFunction extends SQLFunctionAbstract {
     return null;
   }
 
-  private static boolean isAssignable(final Class<?> iFromClass, final Class<?> iToClass) {
+  /** Whether an overload of the right arity accepts every non-null argument, whatever its null positions want. */
+  private boolean hasOverloadMatchingNonNullArguments(final Object[] params) {
+    for (final Method m : methods) {
+      final Class<?>[] parameterTypes = m.getParameterTypes();
+      if (parameterTypes.length != params.length)
+        continue;
+
+      boolean match = true;
+      for (int i = 0; i < parameterTypes.length; i++)
+        // THE LENIENT RULE: IT ACCEPTS WHATEVER EITHER PASS OF pickMethod ACCEPTS
+        if (params[i] != null && !isAssignable(params[i].getClass(), parameterTypes[i], true)) {
+          match = false;
+          break;
+        }
+
+      if (match)
+        return true;
+    }
+    return false;
+  }
+
+  private static boolean containsNull(final Object[] params) {
+    for (final Object p : params)
+      if (p == null)
+        return true;
+    return false;
+  }
+
+  private static boolean isAssignable(final Class<?> iFromClass, final Class<?> iToClass, final boolean integralIntoFloat) {
     // handle autoboxing
     final BiFunction<Class<?>, Class<?>, Class<?>> autoboxer = (from, to) -> {
       if (from.isPrimitive() && !to.isPrimitive()) {
@@ -174,9 +248,13 @@ public class SQLStaticReflectiveFunction extends SQLFunctionAbstract {
       if (!iToClass.isPrimitive()) {
         return false;
       } else if (Integer.TYPE.equals(fromClass)) {
-        return Long.TYPE.equals(iToClass) || Float.TYPE.equals(iToClass) || Double.TYPE.equals(iToClass);
+        // into a float only when asked: a float holds 24 bits, so math_round(123456789) read round(float) and answered 123456792.
+        // The double overload every such Math method has holds the whole int, and a Float argument still takes the float one
+        return Long.TYPE.equals(iToClass) || Double.TYPE.equals(iToClass) || (integralIntoFloat && Float.TYPE.equals(iToClass));
       } else if (Long.TYPE.equals(fromClass)) {
-        return Float.TYPE.equals(iToClass) || Double.TYPE.equals(iToClass);
+        // as the int above, and a long is rounded by a float to 24 bits: math_round(1700000000000) read round(float) too and
+        // answered Integer.MAX_VALUE, the saturated int that overload returns
+        return Double.TYPE.equals(iToClass) || (integralIntoFloat && Float.TYPE.equals(iToClass));
       } else if (Boolean.TYPE.equals(fromClass)) {
         return false;
       } else if (Double.TYPE.equals(fromClass)) {

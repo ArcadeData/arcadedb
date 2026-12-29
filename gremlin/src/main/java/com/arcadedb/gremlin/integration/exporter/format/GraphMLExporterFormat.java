@@ -20,17 +20,16 @@ package com.arcadedb.gremlin.integration.exporter.format;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.gremlin.ArcadeGraph;
+import com.arcadedb.gremlin.io.graphml.ArcadeGraphMLWriter;
 import com.arcadedb.integration.exporter.ExportException;
 import com.arcadedb.integration.exporter.ExporterContext;
 import com.arcadedb.integration.exporter.ExporterSettings;
 import com.arcadedb.integration.exporter.format.AbstractExporterFormat;
 import com.arcadedb.integration.importer.ConsoleLogger;
 import com.arcadedb.serializer.json.JSONObject;
-import org.apache.tinkerpop.gremlin.structure.io.IoCore;
 
 import java.io.File;
-import java.io.FileOutputStream;
-import java.util.zip.GZIPOutputStream;
+import java.io.OutputStream;
 
 public class GraphMLExporterFormat extends AbstractExporterFormat {
   public static final String     NAME       = "graphml";
@@ -62,14 +61,22 @@ public class GraphMLExporterFormat extends AbstractExporterFormat {
     // CLAIMED BEFORE THE GRAPH IS OPENED: A REFUSED CLAIM THEN LEAVES NOTHING OPEN TO CLOSE, RATHER THAN LEAKING
     // AN ArcadeGraph THAT NOTHING IN THIS METHOD EVER CLOSES ON ANY PATH (issue #7644 review)
     final File lock = claimExportFile(exportFile);
-    try {
-      final ArcadeGraph graph = ArcadeGraph.open(database);
-      try (final FileOutputStream fos = new FileOutputStream(exportFile)) {
-        try (final GZIPOutputStream out = new GZIPOutputStream(fos)) {
-          graph.io(IoCore.graphml()).writer().create().writeGraph(out, graph);
-        }
+    File tempFile = null;
+    boolean committed = false;
+    // openShared: the caller owns the database lifecycle, so closing this graph must not close it
+    try (final ArcadeGraph graph = ArcadeGraph.openShared(database)) {
+      // Written to a temp file beside the target and renamed onto it only once complete, so a failure half way
+      // leaves no archive under the requested name and never truncates a previous export (issue #15976)
+      tempFile = createTempExportFile(exportFile);
+      try (final OutputStream out = openCompressedOutput(tempFile)) {
+        // ArcadeDB's writer, not TinkerPop's: a value GraphML has no type for keeps its type (issue #10202)
+        new ArcadeGraphMLWriter().writeGraph(out, graph);
       }
+      commitExportFile(tempFile, exportFile);
+      committed = true;
     } finally {
+      if (!committed)
+        deleteTempExportFile(tempFile);
       releaseExportFile(lock);
     }
   }

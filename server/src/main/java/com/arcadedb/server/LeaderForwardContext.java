@@ -90,6 +90,31 @@ public final class LeaderForwardContext {
   public static final String FORWARDED_COMMAND_TIMEOUT_HEADER = "X-ArcadeDB-Command-Timeout";
 
   /**
+   * Request header carrying the id the forwarded statement has on the forwarding node, in its running-statement
+   * registry (issue #9689). The receiving node records it on its own entry ({@code forwardedFrom}), so the statement is
+   * found by either id, and a terminate on the forwarding node reaches the work by it. Honoured under the same
+   * cluster-token gate as the headers above.
+   */
+  public static final String FORWARDED_QUERY_HEADER = "X-ArcadeDB-Forwarded-Query";
+
+  /**
+   * Request header of a forward whose body the forwarding node built itself: the receiving node does not apply
+   * {@code arcadedb.server.httpQueryDefaultLimit}, which is meant for HTTP clients and which the forwarding node applies to
+   * its own (issue #16079), and cuts the answer at its own {@code arcadedb.server.httpQueryMaxResultRows} instead (issue #15996). A LIMIT of the
+   * command still counts. A header and not a body field, because the body is part of the replay key: a retry through another
+   * node must compute the same one. An older node ignores it. Honoured under the same cluster-token gate as the headers above.
+   */
+  public static final String FORWARDED_NO_DEFAULT_LIMIT_HEADER = "X-ArcadeDB-No-Default-Limit";
+
+  /**
+   * Request header of a command that code stored in the database (the body of a JAVASCRIPT or JAVA trigger, or of a js function) ran on
+   * the forwarding node: the receiving node runs it as stored code too. The user travels by name, which does not say it. It needs no
+   * peer capability: the rest of the request is unchanged, and an older node ignores it and runs the command as it always did.
+   * Honoured under the same cluster-token gate as the headers above.
+   */
+  public static final String FORWARDED_STORED_CODE_HEADER = "X-ArcadeDB-Stored-Code";
+
+  /**
    * Why a request that arrived already forwarded to the leader landed on a node that is not the leader
    * (issue #7603). The one-hop refusal used to answer both causes the same way - HTTP 400 blaming
    * {@code arcadedb.ha.serverList} - which told every client not to retry a routine election.
@@ -170,6 +195,30 @@ public final class LeaderForwardContext {
     if (leaderIdBefore == null || leaderIdBefore.isBlank() || !leaderIdBefore.equals(leaderIdAfter))
       return null;
     return leaderIdBefore;
+  }
+
+  /**
+   * The leader id a forward's refusal hold is keyed on (issue #8709): {@code stableLeaderId} when there is one, else the
+   * id read before the dial, else the one read after it. The stable id governs what a forward NAMES in
+   * {@link #FORWARDED_LEADER_ID_HEADER} - saying nothing
+   * about a node it is unsure of - but the hold only asks the view to move away from the node that refused, and
+   * the id read before the dial is that node when the address resolution found no leader or the same one again. If
+   * leadership moved to another node in between (A to B), the address may be either node's: the hold is then keyed on A,
+   * the view has already moved from it and {@link #awaitLeaderViewMovedFrom} returns at once, so a refusal from B is
+   * relayed without a hold - no worse than before this fallback, which held nothing in that case.
+   *
+   * @return the id to hold on, or null when the forward had no leader to dial
+   */
+  public static String holdLeaderId(final String stableLeaderId, final String leaderIdBeforeDial,
+      final String leaderIdAfterDial) {
+    if (stableLeaderId != null)
+      return stableLeaderId;
+    if (leaderIdBeforeDial != null && !leaderIdBeforeDial.isBlank())
+      return leaderIdBeforeDial;
+    // No leader was named before the dial, yet the address was resolved in between: the id read after it is the only one
+    // the forward has (issue #8925). Leadership may have moved during the resolution, so it is the best available key,
+    // not a guarantee of the node dialled; a mismatch only costs a bounded wait.
+    return leaderIdAfterDial == null || leaderIdAfterDial.isBlank() ? null : leaderIdAfterDial;
   }
 
   /**

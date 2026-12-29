@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.serializer.BinaryComparator;
@@ -27,6 +28,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -113,10 +115,11 @@ class FetchFromIndexStepResetTest extends TestHelper {
 
     final ResultSet resultSet = database.query("sql", "SELECT id FROM " + TYPE_NAME + " WHERE id > 10");
     try {
-      assertThat(resultSet.hasNext()).isTrue();
-      resultSet.next();
-
-      final FetchFromIndexStep step = indexStep(resultSet);
+      // A copy of the index step is driven directly: the statement above is a point lookup, which the step that loads its
+      // records reads to the end before serving a row (#9369), leaving no pending cursor to restart from
+      final FetchFromIndexStep planned = indexStep(resultSet);
+      final FetchFromIndexStep step = (FetchFromIndexStep) planned.copy(planned.context);
+      assertThat(step.syncPull(step.context, 1).hasNext()).isTrue();
       // mid-scan: the step is holding an open cursor, which is exactly the state reset() has to release
       assertThat((Object) step.cursor).as("precondition: the scan must still be holding a cursor").isNotNull();
 
@@ -143,19 +146,19 @@ class FetchFromIndexStepResetTest extends TestHelper {
     final ResultSet resultSet = database.query("sql",
         "SELECT id FROM " + TYPE_NAME + " WHERE id IN [11, 12, 13] AND id > 0");
     try {
-      assertThat(resultSet.hasNext()).isTrue();
-      resultSet.next();
-
-      final FetchFromIndexStep step = indexStep(resultSet);
+      // A copy of the index step is driven directly: the statement above is a point lookup, which the step that loads its
+      // records reads to the end before serving a row (#9369), leaving no pending cursor to restart from
+      final FetchFromIndexStep planned = indexStep(resultSet);
+      final FetchFromIndexStep step = (FetchFromIndexStep) planned.copy(planned.context);
+      assertThat(step.syncPull(step.context, 1).hasNext()).isTrue();
       assertThat(step.nextCursors).as("precondition: a multi-value key must have planned more than one cursor")
           .isNotEmpty();
 
       final List<TrackingCursor> trackers = new ArrayList<>();
-      for (int i = 0; i < step.nextCursors.size(); i++) {
-        final TrackingCursor tracker = new TrackingCursor(step.nextCursors.get(i));
-        trackers.add(tracker);
-        step.nextCursors.set(i, tracker);
-      }
+      for (final IndexCursor pending : step.nextCursors)
+        trackers.add(new TrackingCursor(pending));
+      step.nextCursors.clear();
+      step.nextCursors.addAll(trackers);
 
       step.reset();
 
@@ -209,12 +212,13 @@ class FetchFromIndexStepResetTest extends TestHelper {
 
     final ResultSet resultSet = database.query("sql",
         "SELECT id FROM " + TYPE_NAME + " WHERE id IN [11, 12, 13] AND id > 0");
-    assertThat(resultSet.hasNext()).isTrue();
-    resultSet.next();
-
     // NOT closed: the step is restarted with its pending cursors still loaded, which is the state reset() must handle
     // on its own. Closing the result set first would clear them through close() and make this hold vacuously.
-    final FetchFromIndexStep step = indexStep(resultSet);
+    // A copy of the index step is driven directly: the statement above is a point lookup, which the step that loads its
+    // records reads to the end before serving a row (#9369), leaving no pending cursor to restart from
+    final FetchFromIndexStep planned = indexStep(resultSet);
+    final FetchFromIndexStep step = (FetchFromIndexStep) planned.copy(planned.context);
+    assertThat(step.syncPull(step.context, 1).hasNext()).isTrue();
     assertThat(step.nextCursors).as("precondition: the restart must happen with a pending cursor loaded").isNotEmpty();
 
     final List<Object> firstRun = new ArrayList<>();
@@ -229,6 +233,78 @@ class FetchFromIndexStepResetTest extends TestHelper {
     assertThat(secondRun).isEqualTo(firstRun);
 
     step.close();
+  }
+
+  /**
+   * The check of a full-text entry is kept for the key of the last one (issue #16049): a record is held to the key it is asked about, and
+   * a step run again for another word does not answer for the first one.
+   */
+  @Test
+  void theFullTextCheckFollowsTheKey() {
+    createNotes("Java", "cobol");
+
+    final Document java = note("Java");
+    final Document cobol = note("cobol");
+    final FetchFromIndexStep step = fullTextStep("java");
+    final Object javaKey = firstKey(step);
+    assertThat(step.isStillInRange(java, javaKey)).isTrue();
+    assertThat(step.isStillInRange(cobol, javaKey)).isFalse();
+
+    step.reset();
+    step.context.setInputParameters(Map.of("word", "cobol"));
+    final Object cobolKey = firstKey(step);
+    assertThat(step.isStillInRange(cobol, cobolKey)).isTrue();
+    assertThat(step.isStillInRange(java, cobolKey)).isFalse();
+
+    // two keys in turn, with no reset between them
+    assertThat(step.isStillInRange(java, javaKey)).isTrue();
+    assertThat(step.isStillInRange(java, cobolKey)).isFalse();
+    step.close();
+  }
+
+  /** The key is the same after the reset, and the index of that name is another one, with an analyzer that stems (issue #16049). */
+  @Test
+  void resetForgetsTheFullTextCheckOfTheOldIndex() {
+    createNotes("runs", "running");
+
+    final Document running = note("running");
+    final FetchFromIndexStep step = fullTextStep("runs");
+    assertThat(step.isStillInRange(running, firstKey(step))).isFalse();
+
+    step.reset();
+    database.command("sql", "DROP INDEX `Note[body]`");
+    database.command("sql",
+        "CREATE INDEX ON Note (body) FULL_TEXT METADATA {\"analyzer\": \"org.apache.lucene.analysis.en.EnglishAnalyzer\"}");
+
+    assertThat(step.isStillInRange(running, firstKey(step))).isTrue();
+    step.close();
+  }
+
+  private void createNotes(final String... bodies) {
+    database.command("sql", "CREATE DOCUMENT TYPE Note");
+    database.command("sql", "CREATE PROPERTY Note.body STRING");
+    database.command("sql", "CREATE INDEX ON Note (body) FULL_TEXT");
+    database.transaction(() -> {
+      for (final String body : bodies)
+        database.newDocument("Note").set("body", body).save();
+    });
+  }
+
+  private Document note(final String body) {
+    try (final ResultSet rows = database.query("sql", "SELECT FROM Note WHERE body = ?", body)) {
+      return rows.next().getElement().orElseThrow();
+    }
+  }
+
+  private FetchFromIndexStep fullTextStep(final String word) {
+    try (final ResultSet rows = database.query("sql", "SELECT FROM Note WHERE body CONTAINSTEXT :word", Map.of("word", word))) {
+      final FetchFromIndexStep planned = indexStep(rows);
+      return (FetchFromIndexStep) planned.copy(planned.context);
+    }
+  }
+
+  private Object firstKey(final FetchFromIndexStep step) {
+    return step.syncPull(step.context, 1).next().getProperty("key");
   }
 
   private void collectRids(final FetchFromIndexStep step, final List<Object> out) {

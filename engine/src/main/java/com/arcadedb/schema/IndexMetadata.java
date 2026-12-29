@@ -27,8 +27,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 
 public class IndexMetadata {
@@ -199,6 +201,54 @@ public class IndexMetadata {
   }
 
   /**
+   * The settings of the {@code METADATA} clause this definition carries with another value than {@code defaults}, by key in
+   * key order: what a statement has to name to create the same index again (discussion #10893). A setting with no value on
+   * this definition is left out, since there is nothing to ask for.
+   *
+   * @param defaults a definition of the same index type as created with no {@code METADATA}
+   */
+  public final Map<String, Object> getUserSettingsDifferingFrom(final IndexMetadata defaults) {
+    final Map<String, Object> settings = new TreeMap<>();
+    for (final String key : getUserSettingKeys()) {
+      final Object value = getUserMetadataValue(key);
+      if (value != null && !Objects.equals(value, defaults.getUserMetadataValue(key)))
+        settings.put(key, value);
+    }
+    return settings;
+  }
+
+  /**
+   * The settings of the {@code METADATA} clause in force on this definition, by key in key order: every setting this index type
+   * has with the value it holds, the defaults included, which is what {@code schema:indexes} and {@code schema:index:<name>}
+   * report. A reader wants the value in force rather than the difference from a default, since a default can change between
+   * releases. A setting with no value on this definition is left out.
+   * <p>
+   * The values are plain ones (a boolean, a number, a string, an enum as its name, a JSON object as a map), so they read the
+   * same from a result set and over HTTP.
+   */
+  public Map<String, Object> getUserSettings() {
+    final Map<String, Object> settings = new TreeMap<>();
+    for (final String key : getUserSettingKeys()) {
+      final Object value = getUserMetadataValue(key);
+      if (value instanceof Enum<?> e)
+        settings.put(key, e.name());
+      else if (value instanceof JSONObject json)
+        settings.put(key, json.toMap());
+      else if (value != null)
+        settings.put(key, value);
+    }
+    return settings;
+  }
+
+  /**
+   * The keys of the {@code METADATA} clause this definition has a value for. The default is {@link #getUserMetadataKeys()};
+   * override where the key space is open-ended, to name the keys of it this definition carries.
+   */
+  protected Set<String> getUserSettingKeys() {
+    return getUserMetadataKeys();
+  }
+
+  /**
    * Answers which of the settings {@code requested} NAMES this definition does not already carry, so an
    * {@code IF NOT EXISTS} request can tell "the index that is there is the one I asked for" from "the index that is
    * there happens to sit on the same properties".
@@ -233,13 +283,21 @@ public class IndexMetadata {
     for (final String key : requested.keySet()) {
       final Object current = getUserMetadataValue(key);
       final Object wanted = asRequested.getUserMetadataValue(key);
-      if (!Objects.equals(current, wanted))
+      if (!isSameUserSetting(key, current, wanted))
         mismatches.add(key + "=" + current + " (requested " + wanted + ")");
     }
     // Stable order: a JSONObject key set is unordered, and an error message that reshuffles between two identical
     // statements is one nobody can match on.
     Collections.sort(mismatches);
     return mismatches;
+  }
+
+  /**
+   * Whether the value this definition holds for {@code key} satisfies the {@code wanted} one of a request. Equality, unless
+   * the index type has a setting that stops being meaningful once it has taken effect.
+   */
+  protected boolean isSameUserSetting(final String key, final Object current, final Object wanted) {
+    return Objects.equals(current, wanted);
   }
 
   /**
@@ -416,8 +474,15 @@ public class IndexMetadata {
 
     // bucketId -1: the per-bucket builder binds each sub-index during create().
     final IndexMetadata metadata = source.copy(typeName, propertyNames, -1);
-    if (metadata instanceof GeoIndexMetadata geoMetadata)
+    if (metadata instanceof GeoIndexMetadata geoMetadata) {
       geoMetadata.setTokenization(GeoIndexMetadata.DEFAULT_TOKENIZATION);
+      // re-tokenized from every record under the current reading of a shape (issue #10210)
+      geoMetadata.setPlanar(true);
+      // and at the bounded level, which a polar shape needs to stay a few hundred cells
+      geoMetadata.setBoundedDetail(true);
+    } else if (metadata instanceof FullTextIndexMetadata fullTextMetadata)
+      // every posting is written again, each property with its own analyzer (issue #12163)
+      fullTextMetadata.setFieldAnalyzersApplied(true);
     return metadata;
   }
 }

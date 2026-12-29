@@ -26,6 +26,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DefaultDataEncryption;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.TransactionManager;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.NeighborView;
@@ -985,6 +986,8 @@ class GraphAnalyticalViewTest extends TestHelper {
     database.getSchema().createVertexType("Company");
     database.getSchema().createEdgeType("FOLLOWS");
     database.getSchema().createEdgeType("WORKS_AT");
+    // an unlisted type counts against the view only once it holds a vertex a walk could reach
+    database.transaction(() -> database.newVertex("Company").save());
 
     GraphTraversalProviderRegistry.clearAll(database);
 
@@ -994,7 +997,7 @@ class GraphAnalyticalViewTest extends TestHelper {
         .withEdgeTypes("FOLLOWS")
         .build();
 
-    // coversVertexType(null) should be false — Company is not covered
+    // coversVertexType(null) should be false — Company is not covered and holds a vertex
     assertThat(gav.coversVertexType(null)).isFalse();
     // coversEdgeType(null) should be false — WORKS_AT is not covered
     assertThat(gav.coversEdgeType(null)).isFalse();
@@ -1002,8 +1005,9 @@ class GraphAnalyticalViewTest extends TestHelper {
     // findProvider with null should NOT find this GAV
     assertThat(GraphTraversalProviderRegistry.findProvider(database)).isNull();
 
-    // But findProvider with specific types should still work
-    assertThat(GraphTraversalProviderRegistry.findProvider(database, "FOLLOWS")).isSameAs(gav);
+    // Company is not covered, so a walk over FOLLOWS could leave the view: only a caller that handles it may have it (#9301)
+    assertThat(GraphTraversalProviderRegistry.findProvider(database, "FOLLOWS")).isNull();
+    assertThat(GraphTraversalProviderRegistry.findProviderAllowingPartialVertexCoverage(database, "FOLLOWS")).isSameAs(gav);
 
     gav.drop();
   }
@@ -1865,7 +1869,7 @@ class GraphAnalyticalViewTest extends TestHelper {
         .build();
 
     final ResultSet rs = database.query("opencypher",
-        "CALL algo.wcc() YIELD nodeId, componentId RETURN nodeId, componentId");
+        "CALL algo.wcc() YIELD node, componentId RETURN node, componentId");
 
     final List<Integer> componentIds = new ArrayList<>();
     while (rs.hasNext())
@@ -1899,7 +1903,7 @@ class GraphAnalyticalViewTest extends TestHelper {
         .build();
 
     final ResultSet rs = database.query("opencypher",
-        "CALL algo.triangleCount() YIELD nodeId, triangles RETURN nodeId, triangles");
+        "CALL algo.triangleCount() YIELD node, triangles RETURN node, triangles");
 
     int totalTriangles = 0;
     int nodeCount = 0;
@@ -2818,6 +2822,9 @@ class GraphAnalyticalViewTest extends TestHelper {
     // small the whole background chain can resolve inside that window and hand back a legitimately READY
     // view. Parking the dispatched task on BUILD_PERMITS - which it acquires before it reads anything -
     // pins the observation to the instant the gate is actually being asked about, instead of racing it.
+    // The lookup does not wait for the restore (arcadedb.gavQueryRestoreAwaitTimeout, issue #9240): this test is about the
+    // answer of a lookup that does not.
+    database.getConfiguration().setValue(GlobalConfiguration.GAV_QUERY_RESTORE_AWAIT_TIMEOUT, 0L);
     GraphAnalyticalView.acquireAllBuildPermitsForTest();
     try {
       assertThat(restored.isReady())
@@ -2891,6 +2898,7 @@ class GraphAnalyticalViewTest extends TestHelper {
 
     // Permits are saturated for exactly these two assertions - see the sibling commit-variant test above
     // for why isReady() would otherwise race the background chain it dispatches itself.
+    database.getConfiguration().setValue(GlobalConfiguration.GAV_QUERY_RESTORE_AWAIT_TIMEOUT, 0L);
     GraphAnalyticalView.acquireAllBuildPermitsForTest();
     try {
       assertThat(restored.isReady())
@@ -3396,7 +3404,7 @@ class GraphAnalyticalViewTest extends TestHelper {
   /**
    * A view of the database that only differs in being replicated, and in whether this node leads. Avoids pulling a
    * mocking framework into the engine module just to flip two flags (same approach used by
-   * LSMVectorIndexAutoCompactionTest/Issue5470ReplicatedCommitEveryTest).
+   * LSMVectorIndexAutoCompactionTest/GraphBatchRegressionTest.ReplicatedCommitEvery).
    */
   private static DatabaseInternal nodeView(final DatabaseInternal delegate, final boolean leader) {
     return (DatabaseInternal) Proxy.newProxyInstance(DatabaseInternal.class.getClassLoader(),
@@ -3408,6 +3416,11 @@ class GraphAnalyticalViewTest extends TestHelper {
             }
             case "isLeader" -> {
               return leader;
+            }
+            // This view is the replicated instance the view was handed, so it answers for itself (issue #11021). Delegated, the
+            // question would resolve the real database's own wrapper, which is not this view
+            case "isFollower" -> {
+              return !leader;
             }
             }
           try {
@@ -3638,7 +3651,7 @@ class GraphAnalyticalViewTest extends TestHelper {
         .doesNotContain(secretName);
 
     final GraphAnalyticalView.Snapshot restored = GraphAnalyticalViewCSRPersistence.load(database, "csr-encrypted-test",
-        new String[] { "Person" }, null, new String[] { "name" }, null, asOfTransactionId);
+        new String[] { "Person" }, null, new String[] { "name" }, null, asOfTransactionId, 0L);
     assertThat(restored).as("the persisted CSR must decrypt and parse back correctly").isNotNull();
     assertThat(restored.nodeMapping.size()).isEqualTo(1);
     assertThat(restored.bucketColumns[0].getValue(0, "name")).isEqualTo(secretName);
@@ -4925,6 +4938,8 @@ class GraphAnalyticalViewTest extends TestHelper {
         database.command("sql", """
             CREATE GRAPH ANALYTICAL VIEW invalidMode \
             VERTEX TYPES (Person) EDGE TYPES (FOLLOWS) UPDATE MODE BANANA"""))
+        // the caller's value, so a client error (HTTP 400), and still a CommandExecutionException (issue #15032)
+        .isInstanceOf(InvalidArgumentException.class)
         .hasMessageContaining("Unknown update mode")
         .hasMessageContaining("BANANA");
   }
@@ -4947,6 +4962,8 @@ class GraphAnalyticalViewTest extends TestHelper {
 
     assertThatThrownBy(() ->
         database.command("sql", "ALTER GRAPH ANALYTICAL VIEW modeTest UPDATE MODE INVALID"))
+        // the caller's value, so a client error (HTTP 400), and still a CommandExecutionException (issue #15032)
+        .isInstanceOf(InvalidArgumentException.class)
         .hasMessageContaining("Unknown update mode")
         .hasMessageContaining("INVALID");
 
@@ -5652,7 +5669,8 @@ class GraphAnalyticalViewTest extends TestHelper {
   @Test
   void edgePropertiesSQL() {
     database.getSchema().createVertexType("EPNode");
-    database.getSchema().createEdgeType("EPLINK");
+    // a view refuses an edge property the schema does not declare (issue #12177)
+    database.getSchema().createEdgeType("EPLINK").createProperty("weight", Type.DOUBLE);
     database.begin();
     final MutableVertex a = database.newVertex("EPNode").set("name", "A").save();
     final MutableVertex b = database.newVertex("EPNode").set("name", "B").save();

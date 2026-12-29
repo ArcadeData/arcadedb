@@ -21,31 +21,40 @@ package com.arcadedb.server.http.ws.insert;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.MutableDocument;
-import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.exception.LockTimeoutException;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.RunningQueryRegistry;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.ErrorConcealment;
 import com.arcadedb.server.http.HttpSession;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.websockets.core.WebSocketChannel;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 
@@ -92,7 +101,8 @@ public class WebSocketInsertSession {
 
   public final  String                        id;
   public final  String                        databaseName;
-  public final  ServerSecurityUser            user;
+  /** Replaced with the live principal on every frame (issue #9311); see {@code WebSocketInsertSessionManager.resolve}. */
+  public volatile ServerSecurityUser          user;
   public final  UUID                          channelId;
   public final  InsertSessionOptions          options;
   private final DatabaseInternal              database;
@@ -105,7 +115,15 @@ public class WebSocketInsertSession {
    * separate guards.
    */
   private final HttpSession                   externalSession;
+  /** Whether the server runs in production mode, read per chunk: the per-row errors then conceal the engine text (issue #8749). */
+  private final BooleanSupplier               concealErrors;
   private final String                        externalTransactionId;
+  /**
+   * Where every chunk is listed while it runs, whatever the transaction mode (issues #9774, #9838), or {@code null}. A
+   * chunk is bounded only by the frame the client sends, and under {@code PER_STREAM}, the default, it writes into one
+   * transaction held for the whole load: work an administrator has to be able to see and stop.
+   */
+  private final RunningQueryRegistry          runningQueries;
   private final ReentrantLock                 lock       = new ReentrantLock();
   private final long                          startedAt  = System.currentTimeMillis();
   /** Null in every mode but {@code PER_STREAM}, where it is the transaction the client's frames decide. */
@@ -141,8 +159,10 @@ public class WebSocketInsertSession {
 
   WebSocketInsertSession(final String id, final DatabaseInternal database, final ServerSecurityUser user,
       final UUID channelId, final InsertSessionOptions options, final String externalTransactionId,
-      final HttpSession externalSession) {
+      final HttpSession externalSession, final BooleanSupplier concealErrors, final RunningQueryRegistry runningQueries) {
     this.id = id;
+    this.runningQueries = runningQueries;
+    this.concealErrors = concealErrors;
     this.database = database;
     this.databaseName = database.getName();
     this.user = user;
@@ -270,19 +290,45 @@ public class WebSocketInsertSession {
         return ack;
       }
 
-      final ChunkCounts counts = new ChunkCounts();
+      final ChunkCounts counts = new ChunkCounts(concealErrors.getAsBoolean());
       final int rows = records == null ? 0 : records.length();
 
-      if (externalSession != null)
-        // Under the caller's own session lock, which is what an HTTP request on that transaction takes too: the
-        // /ws frames of this session and the /commit that ends it arrive on different threads and would
-        // otherwise mutate the same TransactionContext concurrently. It also re-validates that the session is
-        // still registered and refreshes its idle clock, so a loader pausing between chunks does not have the
-        // transaction swept out from under it. rollbackOnFailure is false: a frame this session refuses - a
-        // skipped sequence, a malformed record - is not a reason to destroy a transaction the client still owns.
-        runInExternalSession(() -> applyUnderTransaction(records, rows, counts));
-      else
-        applyUnderTransaction(records, rows, counts);
+      // Listed by "list queries" and stopped by "terminate query" in EVERY transaction mode (issue #9838), and under the
+      // caller's session by SHOW TRANSACTIONS and "terminate transaction" in NONE (issue #9774). Opened here rather than in
+      // the NONE branch: what it names - a database, a user, a protocol, a statement - the session has in every mode, and
+      // the modes the session manages itself are the ones with no other administrative handle at all. Published on this
+      // thread, so the rows applied below, and the commit of a chunk's own transaction, obey a terminate
+      final RunningQuery entry = openChunkEntry(chunkSeq);
+      boolean terminationObserved = false;
+      boolean retracted = true;
+      RuntimeException otherFailure = null;
+      try {
+        if (externalSession != null)
+          // Under the caller's own session lock, which is what an HTTP request on that transaction takes too: the
+          // /ws frames of this session and the /commit that ends it arrive on different threads and would
+          // otherwise mutate the same TransactionContext concurrently. It also re-validates that the session is
+          // still registered and refreshes its idle clock, so a loader pausing between chunks does not have the
+          // transaction swept out from under it. rollbackOnFailure is false: a frame this session refuses - a
+          // skipped sequence, a malformed record - is not a reason to destroy a transaction the client still owns.
+          runInExternalSession(() -> applyUnderTransaction(records, rows, counts));
+        else
+          applyUnderTransaction(records, rows, counts);
+      } catch (final QueryTerminatedException e) {
+        // reported below, once the mode's retraction has run
+        terminationObserved = true;
+      } catch (final RuntimeException e) {
+        // Another failure racing a terminate: thrown as is unless the terminate closed the session, which the client
+        // must then be told about rather than only about the other failure
+        otherFailure = e;
+      } finally {
+        if (entry != null)
+          retracted = endRunningChunk(entry, terminationObserved);
+      }
+
+      if (entry != null && entry.isTerminated())
+        throw new IllegalStateException(terminatedChunkMessage(entry, chunkSeq, terminationObserved, retracted), otherFailure);
+      if (otherFailure != null)
+        throw otherFailure;
 
       // Either way round, this attempt SUPERSEDES any earlier attempt at the same sequence: a whole-chunk failure
       // does not advance the watermark, so the chunk being applied here is the one that failed (issue #7471).
@@ -327,9 +373,8 @@ public class WebSocketInsertSession {
    */
   private void applyUnderTransaction(final JSONArray records, final int rows, final ChunkCounts counts) {
     DatabaseContext.INSTANCE.init(database, externalSession != null ? externalSession.transaction : transaction);
-    // The key lookups below are real SQL: tagged with the transport they serve so they are metered as such,
-    // which is the misattribution issue #7407 found on the gRPC streaming inserts.
-    ProtocolContext.set("ws");
+    // The key lookups below are real SQL, metered by the transport they serve (the misattribution issue #7407 found on the
+    // gRPC streaming inserts): the thread is tagged by WebSocketInsertProtocol around the whole frame (issue #11779).
     try {
       DatabaseContext.INSTANCE.getContext(database.getDatabasePath()).setCurrentUser(user.getDatabaseUser(database));
 
@@ -340,6 +385,10 @@ public class WebSocketInsertSession {
       case PER_BATCH -> {
         try {
           counts.absorb(inOwnTransaction(attempt -> applyRows(records, rows, attempt)));
+        } catch (final QueryTerminatedException e) {
+          // The chunk was asked to stop, and Database.transaction() rolled its transaction back: not a failure of the
+          // chunk to tally and answer with a batchAck, but the end of the load (issue #9838)
+          throw e;
         } catch (final Exception e) {
           // The chunk's own transaction failed to commit, so nothing in it is durable. Report the whole chunk
           // as failed - the per-row tallies the attempts produced describe transactions that no longer exist.
@@ -347,7 +396,11 @@ public class WebSocketInsertSession {
         }
       }
       case PER_ROW -> {
+        final RunningQuery entry = RunningQuery.current();
         for (int i = 0; i < rows; i++) {
+          // Before each row's own transaction: the rows already committed stand, the rest are not applied (issue #9838)
+          if (entry != null)
+            entry.checkNotTerminated("insert chunk");
           final int row = i;
           try {
             // applyRow, not applyRowCounting: a row that fails must take its own transaction down with it rather
@@ -364,6 +417,9 @@ public class WebSocketInsertSession {
               counts.ignored++;
             else
               counts.conflict(row, e);
+          } catch (final QueryTerminatedException e) {
+            // Seen by the row's commit: that row's transaction is rolled back, and the load ends here
+            throw e;
           } catch (final Exception e) {
             // Anything else that stops the row's commit is reported on the row, since the row is the transaction.
             counts.fail(row, e);
@@ -373,7 +429,6 @@ public class WebSocketInsertSession {
       default -> throw new IllegalStateException("Unsupported transaction mode " + options.transactionMode);
       }
     } finally {
-      ProtocolContext.clear();
       DatabaseContext.INSTANCE.removeContext(database.getDatabasePath());
     }
   }
@@ -387,7 +442,11 @@ public class WebSocketInsertSession {
       externalSession.execute(user, () -> {
         work.run();
         return null;
-      }, false);
+      }, /* rollbackOnFailure */ false, /* endsSession */ false, /* joinsTransaction */ true);
+    } catch (final QueryTerminatedException e) {
+      // Ahead of the catch-alls below, which would turn it into an IllegalStateException: applyChunk ends the session and
+      // reports it
+      throw e;
     } catch (final LockTimeoutException e) {
       // An HTTP command is running on the caller's own transaction right now. Translated rather than allowed to
       // propagate: LockTimeoutException is a NeedRetryException, which WebSocketInsertProtocol does not name, so
@@ -403,6 +462,87 @@ public class WebSocketInsertSession {
       throw new IllegalStateException(
           "Transaction '" + externalTransactionId + "' could not be used: " + e.getMessage(), e);
     }
+  }
+
+  /**
+   * Opens and publishes the registry entry of one chunk, or answers {@code null} when the server keeps no registry. Its
+   * statement names the session and the mode, since a server-managed session has no {@code transactionId} to be listed
+   * under (issue #9838). Listed with the session as its connection and the peer of the socket the session was opened on
+   * as its client, in every mode (issue #9962).
+   */
+  private RunningQuery openChunkEntry(final long chunkSeq) {
+    if (runningQueries == null)
+      return null;
+    final WebSocketChannel current = channel;
+    final RunningQuery entry = runningQueries.register(databaseName, user.getName(), "ws", externalTransactionId,
+        externalSession != null ? externalSession.getTag() : null,
+        RunningQuery.Client.of(id, current != null ? current.getPeerAddress() : null));
+    entry.setStatement("ws", () -> "insert chunk " + chunkSeq + " of session " + id + " (" + options.transactionModeName() + ")");
+    return entry;
+  }
+
+  /**
+   * Closes the registry entry of a chunk. A terminated chunk first stops the whole load, retracting what its mode can
+   * still retract, so the answer is the same wherever the termination landed:
+   * <ul>
+   * <li>{@code NONE}: the caller's session is ended, rolling its transaction back, as a terminated HTTP command does
+   * (issue #9680): part of the chunk's rows may already be in it, and the chunk's sequence does not advance, so a replay
+   * would apply them twice; the client's {@code /commit} is told the session is gone;</li>
+   * <li>{@code PER_STREAM}: the session's own transaction is rolled back, for the same reason, and the session closed
+   * (issue #9838);</li>
+   * <li>{@code PER_BATCH}: the chunk's own transaction was already rolled back by the termination that stopped it, if one
+   * did; chunks acknowledged before it stay committed, and the session is closed;</li>
+   * <li>{@code PER_ROW}: the rows committed before the termination stand, the rest were never applied, and the session is
+   * closed.</li>
+   * </ul>
+   * Must be called holding {@link #lock}.
+   *
+   * @return {@code false} when the retraction of a terminated chunk failed, so the client is not told it happened
+   */
+  private boolean endRunningChunk(final RunningQuery entry, final boolean terminationObserved) {
+    try {
+      if (entry.isTerminated()) {
+        if (externalSession != null) {
+          externalSession.close();
+          entry.setRolledBack();
+        } else {
+          rollbackAndClose();
+          if (options.transactionMode == InsertSessionOptions.TransactionMode.PER_STREAM
+              || (options.transactionMode == InsertSessionOptions.TransactionMode.PER_BATCH && terminationObserved))
+            entry.setRolledBack();
+        }
+      }
+    } catch (final RuntimeException e) {
+      // Runs in a finally: a retraction that fails must not mask what the chunk itself threw, nor keep the entry listed
+      LogManager.instance().log(this, Level.WARNING, "Cannot retract terminated chunk of /ws insert session %s", e, id);
+      return false;
+    } finally {
+      // LAST: THE ENTRY LEAVING THE LIST IS THE PROOF THE WORK IS OVER
+      entry.close();
+    }
+    return true;
+  }
+
+  /** What the client of a terminated chunk is told happened to what it sent, mode by mode (see {@link #endRunningChunk}). */
+  private String terminatedChunkMessage(final RunningQuery entry, final long chunkSeq, final boolean terminationObserved,
+      final boolean retracted) {
+    final String prefix = "Chunk " + chunkSeq + " terminated by '" + entry.getTerminatedBy() + "': ";
+    if (!retracted)
+      return prefix + "the server could not retract what it wrote (see the server log); insert session '" + id + "' ("
+          + options.transactionModeName() + ") is closed";
+    return switch (options.transactionMode) {
+      case NONE -> prefix + "transaction '" + externalTransactionId + "' was rolled back and ended";
+      case PER_STREAM -> prefix + "the transaction of insert session '" + id + "' (per_stream) was rolled back, chunks"
+          + " acknowledged before it included, and the session closed";
+      // Not observed: the terminate landed between the chunk's own commit and the end of its entry. The commit stands,
+      // and the session is closed all the same, because the terminate is a request to stop the load, not only the chunk
+      case PER_BATCH -> prefix + (terminationObserved ?
+          "its transaction was rolled back" :
+          "it had committed before the termination was seen, so its rows are durable and must not be sent again")
+          + "; chunks acknowledged before it stay committed and insert session '" + id + "' (per_batch) is closed";
+      case PER_ROW -> prefix + "the rows it committed before the termination stand, the rest were not applied, and insert"
+          + " session '" + id + "' (per_row) is closed";
+    };
   }
 
   /**
@@ -565,7 +705,7 @@ public class WebSocketInsertSession {
   private ChunkCounts inOwnTransaction(final Consumer<ChunkCounts> work) {
     final ChunkCounts[] committed = new ChunkCounts[1];
     database.transaction(() -> {
-      final ChunkCounts attempt = new ChunkCounts();
+      final ChunkCounts attempt = new ChunkCounts(concealErrors.getAsBoolean());
       committed[0] = attempt;
       work.accept(attempt);
     });
@@ -573,8 +713,13 @@ public class WebSocketInsertSession {
   }
 
   private void applyRows(final JSONArray records, final int rows, final ChunkCounts counts) {
-    for (int i = 0; i < rows; i++)
+    // The entry of the chunk (issues #9774, #9838), published by applyChunk in every mode
+    final RunningQuery entry = RunningQuery.current();
+    for (int i = 0; i < rows; i++) {
+      if (entry != null)
+        entry.checkNotTerminated("insert chunk");
       applyRowCounting(records, i, counts);
+    }
   }
 
   /**
@@ -599,6 +744,9 @@ public class WebSocketInsertSession {
     } catch (final DuplicatedKeyException e) {
       // Reaches here only from the modes that report a duplicate rather than absorb it.
       counts.conflict(rowIndex, e);
+    } catch (final QueryTerminatedException e) {
+      // The chunk was asked to stop: not a failure of this row, and not one to tally and go on past (issue #9774)
+      throw e;
     } catch (final Exception e) {
       counts.fail(rowIndex, e);
     }
@@ -637,7 +785,19 @@ public class WebSocketInsertSession {
       warnAboutEdgeEndpointUpdateColumns(typeName);
     }
 
-    // A dry run parses and validates the row - the type, the endpoints - and stops here, so `received` counts it
+    // An update or ignore matches by key, and a null key matches nothing: inserting the row would write a keyless record on
+    // every send, which a UNIQUE index does not stop. Refused as a Cypher MERGE on a null property is, and as gRPC's
+    // InsertStream refuses it (issue #13240). Checked before the dry run stops, so a dry run reports it too.
+    if (options.conflictMode == InsertSessionOptions.ConflictMode.UPDATE
+        || options.conflictMode == InsertSessionOptions.ConflictMode.IGNORE) {
+      final String missingKey = missingKeyColumn(properties);
+      if (missingKey != null) {
+        counts.missingKey(rowIndex, missingKey, options.conflictMode);
+        return;
+      }
+    }
+
+    // A dry run parses and validates the row - the type, the endpoints, the key - and stops here, so `received` counts it
     // and nothing else does. Same as gRPC's validate_only.
     if (options.validateOnly)
       return;
@@ -645,13 +805,11 @@ public class WebSocketInsertSession {
     try {
       switch (options.conflictMode) {
       case UPDATE -> {
-        if (updateExisting(typeName, properties)) {
-          counts.updated++;
+        if (counts.upserted(updateExisting(type, properties)))
           return;
-        }
       }
       case IGNORE -> {
-        if (findByKey(typeName, properties) != null) {
+        if (findByKey(type, properties) != null) {
           counts.ignored++;
           return;
         }
@@ -660,14 +818,13 @@ public class WebSocketInsertSession {
         // With key columns the conflict is found on the row that caused it rather than left to the engine,
         // which reports it only where the transaction commits.
         // The "index" the exception names is the session's key, which reads as such: "Keyed on [name]".
-        final RID taken = findByKey(typeName, properties);
+        final RID taken = findByKey(type, properties);
         if (taken != null)
           throw new DuplicatedKeyException(typeName + " on " + options.keyColumns, keyValues(properties), taken);
       }
       }
 
-      insert(type, typeName, properties, from, to);
-      counts.inserted++;
+      counts.inserted(insert(type, typeName, properties, from, to));
     } catch (final DuplicatedKeyException dup) {
       switch (options.conflictMode) {
       case IGNORE -> counts.ignored++;
@@ -675,9 +832,7 @@ public class WebSocketInsertSession {
       // it rather than lose the row. If the match is gone again (a transient window), or a third writer races
       // the retry too, it is a retriable CONFLICT. Anything else is a real failure, not a conflict.
       case UPDATE -> {
-        if (updateExisting(typeName, properties))
-          counts.updated++;
-        else
+        if (!counts.upserted(updateExisting(type, properties)))
           throw dup;
       }
       case ERROR, ABORT -> throw dup;
@@ -685,7 +840,11 @@ public class WebSocketInsertSession {
     }
   }
 
-  private void insert(final DocumentType type, final String typeName, final Map<String, Object> properties,
+  /**
+   * @return {@code true} when the record was created, {@code false} when a before-create listener vetoed it: the engine's answer,
+   * which {@code save()} and {@code newEdge()} do not give, so a refused row is not counted as written (issue #10084)
+   */
+  private boolean insert(final DocumentType type, final String typeName, final Map<String, Object> properties,
       final String from, final String to) {
     if (type instanceof EdgeType) {
       final Vertex fromVertex = database.lookupByRID(database.newRID(from), false).asVertex(false);
@@ -694,20 +853,34 @@ public class WebSocketInsertSession {
       // refuses one of them refuses the CREATE - which LocalDatabase now undoes whole. Created and then updated,
       // the refusal arrived at the update, leaving a property-less edge already wired into both vertices and
       // acknowledged to the client as not written.
-      fromVertex.newEdge(typeName, database.newRID(to), properties);
-    } else if (type instanceof VertexType) {
-      final MutableVertex vertex = database.newVertex(typeName);
-      vertex.set(properties);
-      vertex.save();
-    } else {
-      final MutableDocument document = database.newDocument(typeName);
-      document.set(properties);
-      document.save();
+      return database.getGraphEngine().newEdgeReportingVeto(fromVertex, typeName, database.newRID(to), properties) != null;
     }
+
+    if (type instanceof VertexType) {
+      final MutableVertex vertex = database.newVertex(typeName);
+      setProperties(vertex, properties);
+      return vertex.saveReportingVeto();
+    }
+
+    final MutableDocument document = database.newDocument(typeName);
+    setProperties(document, properties);
+    return document.saveReportingVeto();
   }
 
   /**
-   * Matches an existing record of {@code typeName} on the session's key columns and merges the incoming values
+   * Sets the properties of a row on a new record. {@link MutableDocument#set(Map)} skips EVERY {@code @}-prefixed key as foreign
+   * metadata, but only the record's own metadata names ({@code @rid}, {@code @type}...) are: any other {@code @}-prefixed name
+   * ({@code @special}) is an ordinary property, as the gRPC inserts and the JSONL import keep it. Setting each name through the
+   * positional setter keeps those and still leaves the reserved ones out, which that setter would refuse (issue #15234).
+   */
+  private static void setProperties(final MutableDocument record, final Map<String, Object> properties) {
+    for (final Map.Entry<String, Object> property : properties.entrySet())
+      if (!MutableDocument.isReservedName(property.getKey()))
+        record.set(property.getKey(), property.getValue());
+  }
+
+  /**
+   * Matches an existing record of {@code type} on the session's key columns and merges the incoming values
    * onto it: the {@code updateColumnsOnConflict} when the session names some, every non-key property sent
    * otherwise. A property whose incoming value is absent or null is left as it is, so nothing can be nulled
    * through this path. An edge's endpoints are never rewritten - {@code set()} would bypass the graph engine's
@@ -716,16 +889,17 @@ public class WebSocketInsertSession {
    * {@code updateColumnsOnConflict} finds no value and is skipped like any absent column. The same rules as
    * gRPC's {@code applyConflictUpdates}.
    *
-   * @return {@code false} when no record matched, in which case the caller inserts
+   * @return {@link UpsertOutcome#NO_MATCH} when no record matched, in which case the caller inserts. A veto is not "no match", or
+   * the caller would insert a second record for the key (issue #10084)
    */
-  private boolean updateExisting(final String typeName, final Map<String, Object> properties) {
-    try (final ResultSet rs = lookupByKey(typeName, properties)) {
+  private UpsertOutcome updateExisting(final DocumentType type, final Map<String, Object> properties) {
+    try (final ResultSet rs = lookupByKey(type, properties)) {
       if (!rs.hasNext())
-        return false;
+        return UpsertOutcome.NO_MATCH;
 
       final Result match = rs.next();
       if (!match.isElement())
-        return false;
+        return UpsertOutcome.NO_MATCH;
 
       final MutableDocument existing = match.getElement().get().asDocument().modify();
       // The upsert writes the client's values, not values computed from the record read: no stale-read refusal (#8610)
@@ -734,7 +908,8 @@ public class WebSocketInsertSession {
       final boolean mergeAll = options.updateColumnsOnConflict.isEmpty();
       final Iterable<String> columns = mergeAll ? properties.keySet() : options.updateColumnsOnConflict;
       for (final String column : columns) {
-        if (column.startsWith("@"))
+        // The record's metadata is not a property; any other @-prefixed name is (issue #15234)
+        if (MutableDocument.isReservedName(column))
           continue;
         if (mergeAll && options.keyColumnSet.contains(column))
           continue;
@@ -743,35 +918,69 @@ public class WebSocketInsertSession {
           continue;
         existing.set(column, value);
       }
-      existing.save();
-      return true;
+      // an update a BeforeRecordUpdateListener vetoed is not counted as one
+      return existing.saveReportingVeto() ? UpsertOutcome.UPDATED : UpsertOutcome.VETOED;
     }
   }
 
-  /** @return the record of {@code typeName} carrying this row's key values, or {@code null} when there is none */
-  private RID findByKey(final String typeName, final Map<String, Object> properties) {
+  /**
+   * @return the first of the session's key columns the row leaves absent or null, the value the key lookup would bind, or
+   * {@code null} when every key column has a value (issue #13240). A composite key with any part null is as unmatchable as a
+   * single null key.
+   */
+  private String missingKeyColumn(final Map<String, Object> properties) {
+    for (final String key : options.keyColumns)
+      if (properties.get(key) == null)
+        return key;
+    return null;
+  }
+
+  /** @return the record of {@code type} carrying this row's key values, or {@code null} when there is none */
+  private RID findByKey(final DocumentType type, final Map<String, Object> properties) {
     if (options.keyColumns.isEmpty())
       return null;
-    try (final ResultSet rs = lookupByKey(typeName, properties)) {
+    try (final ResultSet rs = lookupByKey(type, properties)) {
       return rs.hasNext() ? rs.next().getIdentity().orElse(null) : null;
     }
   }
 
   /**
    * {@code SELECT FROM type WHERE k1 = ? AND k2 = ?} on the session's key columns. Identifiers are
-   * backtick-quoted so a client-supplied name cannot inject SQL; the values stay parameters.
+   * backtick-quoted so a client-supplied name cannot inject SQL; the values stay parameters, each one as its column STORES it
+   * ({@link #storedValue}).
    */
-  private ResultSet lookupByKey(final String typeName, final Map<String, Object> properties) {
+  private ResultSet lookupByKey(final DocumentType type, final Map<String, Object> properties) {
     final List<String> keys = options.keyColumns;
-    final StringBuilder sql = new StringBuilder("SELECT FROM ").append(Identifier.quote(typeName)).append(" WHERE ");
+    final StringBuilder sql = new StringBuilder("SELECT FROM ").append(Identifier.quote(type.getName())).append(" WHERE ");
     final Object[] params = new Object[keys.size()];
     for (int i = 0; i < params.length; i++) {
+      final String key = keys.get(i);
       if (i > 0)
         sql.append(" AND ");
-      sql.append(Identifier.quote(keys.get(i))).append(" = ?");
-      params[i] = properties.get(keys.get(i));
+      sql.append(Identifier.quote(key)).append(" = ?");
+
+      final Object value = properties.get(key);
+      final Property property = value == null ? null : type.getPolymorphicPropertyIfExists(key);
+      params[i] = property == null ? value : storedValue(value, property);
     }
     return database.query("sql", sql.toString(), params);
+  }
+
+  /**
+   * The value of a key column as the column holds it, which is what a key lookup has to compare. The insert applies the declared
+   * type of each column to the value it writes: a DATETIME keeps milliseconds, a DATETIME_SECOND seconds, a DATETIME_MICROS
+   * microseconds. A key looked up as the row sent it, a timestamp with nanoseconds, equals no stored value, so an upsert or an ignore
+   * of a row stored already did not find it and inserted it again on every send (issue #15235). Same as the gRPC inserts.
+   * <p>
+   * The property is read from the schema for every row, as the insert reads it: a session outlives the schema it started with.
+   */
+  private Object storedValue(final Object value, final Property property) {
+    try {
+      return Type.convert(database, value, property.getType().getJavaImplementation(database), property);
+    } catch (final RuntimeException e) {
+      // A value the column cannot hold matches nothing, and the insert that follows refuses it with the engine's own message
+      return value;
+    }
   }
 
   private String keyValues(final Map<String, Object> properties) {
@@ -803,14 +1012,47 @@ public class WebSocketInsertSession {
     return second != null && !second.isBlank() ? second : null;
   }
 
+  /** What an upsert by key did: a veto is not "no match", or the caller would insert a second record for the key. */
+  private enum UpsertOutcome {NO_MATCH, UPDATED, VETOED}
+
   /** Per-chunk tallies, the shape of the gRPC {@code BatchAck} counters. */
   private static final class ChunkCounts {
+    private final boolean   concealErrors;
+    // WHETHER A SERVER FAULT OF THIS CHUNK WAS LOGGED WITH ITS STACK TRACE ALREADY: THE NEXT ONES ARE LOGGED WITHOUT
+    private       boolean   serverFaultTraced;
     private       JSONArray errors = new JSONArray();
     private       long      inserted;
     private       long      updated;
     private       long      ignored;
     private       long      failed;
     private       boolean   wholeChunkFailed;
+
+    private ChunkCounts(final boolean concealErrors) {
+      this.concealErrors = concealErrors;
+    }
+
+    /**
+     * Counts the outcome of an upsert by key, answering whether a record matched (so nothing is to be inserted). A write a
+     * listener vetoed is counted as ignored: the row was refused on purpose, not applied and not failed (issue #10084).
+     */
+    private boolean upserted(final UpsertOutcome outcome) {
+      switch (outcome) {
+      case UPDATED -> updated++;
+      case VETOED -> ignored++;
+      case NO_MATCH -> {
+        return false;
+      }
+      }
+      return true;
+    }
+
+    /** Counts a create, which a {@code BeforeRecordCreateListener} may have vetoed (issue #10084). */
+    private void inserted(final boolean created) {
+      if (created)
+        inserted++;
+      else
+        ignored++;
+    }
 
     /** Adds the tallies of a committed attempt to the chunk's running totals. */
     private void absorb(final ChunkCounts other) {
@@ -827,15 +1069,34 @@ public class WebSocketInsertSession {
       errors.put(error(rowIndex, codeOf(e), e));
     }
 
+    /**
+     * A row refused because a key column it is matched on is absent or null: the {@code MISSING_KEY} code of the gRPC
+     * {@code InsertError}, with {@code field} naming the column (issue #13240).
+     */
+    private void missingKey(final int rowIndex, final String column, final InsertSessionOptions.ConflictMode mode) {
+      failed++;
+      final JSONObject error = error(rowIndex, "MISSING_KEY", new IllegalArgumentException(
+          "Key column '" + column + "' is null or absent: conflictMode '" + mode.name().toLowerCase(Locale.ROOT)
+              + "' matches records by keyColumns and a null key matches none, so the row is refused"));
+      error.put("field", column);
+      errors.put(error);
+    }
+
     /** A row refused because its key is already taken: the {@code CONFLICT} code of the gRPC {@code InsertError}. */
     private void conflict(final int rowIndex, final DuplicatedKeyException e) {
       failed++;
       errors.put(error(rowIndex, "CONFLICT", e));
     }
 
-    /** A duplicate the engine reported on a commit rather than on a row is still a conflict, not a server fault. */
+    /**
+     * A duplicate the engine reported on a commit rather than on a row is still a conflict, not a server fault. Nor is a
+     * refusal by a node that is not the leader and names the one that is: {@code NOT_LEADER}, which tells a client to
+     * send the load to {@code leaderAddress} rather than report a broken server (issue #9868).
+     */
     private static String codeOf(final Exception e) {
-      return e instanceof DuplicatedKeyException ? "CONFLICT" : "DB_ERROR";
+      if (e instanceof DuplicatedKeyException)
+        return "CONFLICT";
+      return ServerIsNotTheLeaderException.redirectIn(e) != null ? "NOT_LEADER" : "DB_ERROR";
     }
 
     /**
@@ -853,13 +1114,37 @@ public class WebSocketInsertSession {
       errors.put(error(-1, codeOf(e), e));
     }
 
-    private static JSONObject error(final int rowIndex, final String code, final Exception e) {
+    /**
+     * One {@code errors} entry. The code and the exception class are what a client branches on and stay; the message is
+     * the engine's text - for a conflict, the key VALUES the row carried - and production mode conceals it, logging it at
+     * {@code FINE} when the client caused it, as a bulk load can refuse thousands of rows by design (issue #8749). A
+     * server fault is logged with its stack trace once per chunk: a chunk whose every row fails for the same server-side
+     * reason must not write a trace per row.
+     */
+    private JSONObject error(final int rowIndex, final String code, final Exception e) {
       final JSONObject error = new JSONObject();
       error.put("rowIndex", rowIndex);
       error.put("code", code);
-      error.put("message", e.getMessage() != null ? e.getMessage() : e.toString());
+      final boolean traceServerFault = !serverFaultTraced;
+      if (concealErrors && ErrorCategory.of(e) == ErrorCategory.SERVER)
+        serverFaultTraced = true;
+      error.put("message", ErrorConcealment.clientMessage(concealErrors, WebSocketInsertSession.class, "/ws insert row " + rowIndex,
+          e.getMessage() != null ? e.getMessage() : e.toString(), e, Level.FINE, traceServerFault));
       error.put("exception", e.getClass().getName());
+      putLeaderAddress(error, e);
       return error;
     }
+  }
+
+  /**
+   * Adds {@code leaderAddress} to {@code json} when {@code e} is a leader refusal that names the leader (issue #9868). A
+   * field of its own rather than a sentence in the message: the message is concealed in production mode, and the
+   * exception's {@code getMessage()} never carried the address anyway. The address is the one the HTTP handler and the
+   * gRPC trailers already hand out for the same refusal, so it reveals nothing those do not.
+   */
+  static void putLeaderAddress(final JSONObject json, final Throwable e) {
+    final ServerIsNotTheLeaderException refusal = ServerIsNotTheLeaderException.redirectIn(e);
+    if (refusal != null)
+      json.put("leaderAddress", refusal.getLeaderAddress());
   }
 }

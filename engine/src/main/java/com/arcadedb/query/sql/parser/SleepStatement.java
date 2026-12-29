@@ -21,10 +21,12 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 
 import java.util.Map;
 import java.util.Objects;
@@ -42,10 +44,16 @@ public class SleepStatement extends SimpleExecStatement {
     final ResultInternal item = new ResultInternal(context.getDatabase());
     item.setProperty("operation", "sleep");
 
-    final long millis = ((Number) expression.execute((Identifiable) null, context)).longValue();
+    // A value that is not a number is the script's mistake, not the server's: refuse it the way LIMIT refuses one (issue #11893)
+    final Object value = expression.execute((Identifiable) null, context);
+    if (!(value instanceof Number number))
+      throw new TypeMismatchException("Invalid value for SLEEP: " + value + ". SLEEP takes a number of milliseconds");
+    // A duration that is not positive is no pause: Thread.sleep refuses a negative one
+    final long millis = Math.max(0L, number.longValue());
 
     try {
-      Thread.sleep(millis);
+      // In slices that check the command: the pause ends when the statement is terminated or the command deadline passes
+      WorkGuard.forCommandDeadline(context).sleep(millis);
       item.setProperty("result", "OK");
       item.setProperty("millis", millis);
     } catch (final InterruptedException e) {
@@ -87,5 +95,12 @@ public class SleepStatement extends SimpleExecStatement {
   public int hashCode() {
     return expression != null ? expression.hashCode() : 0;
   }
+
+  /** The row only reports that the pause happened (issue #11385). */
+  @Override
+  public boolean returnsAcknowledgementOnly() {
+    return true;
+  }
+
 }
 /* JavaCC - OriginalChecksum=2ea765ee266d4215414908b0e09c0779 (do not edit this line) */

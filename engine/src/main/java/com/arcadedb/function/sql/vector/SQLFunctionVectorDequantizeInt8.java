@@ -20,6 +20,7 @@ package com.arcadedb.function.sql.vector;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.function.FunctionArity;
 import com.arcadedb.function.sql.vector.SQLFunctionVectorQuantizeInt8.QuantizationResult;
 import com.arcadedb.query.sql.executor.CommandContext;
 import java.util.List;
@@ -56,27 +57,45 @@ public class SQLFunctionVectorDequantizeInt8 extends SQLFunctionVectorAbstract {
   }
 
   @Override
+  public int getMinArgs() {
+    return 1;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 3;
+  }
+
+  /**
+   * The accepted counts are 1 or 3, never 2, which a contiguous min..max cannot say. Every wrong count, the gap included, is
+   * refused here in one wording, so the call-site gate and this function never describe the accepted counts differently.
+   */
+  @Override
+  public void checkArity(final Object[] args) {
+    final int count = args == null ? 0 : args.length;
+    if (count != 1 && count != 3)
+      throw FunctionArity.mismatch(NAME, "1 or 3 arguments", count);
+  }
+
+  @Override
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
       final CommandContext context) {
-    if (params == null || params.length < 1)
-      throw new CommandSQLParsingException(getSyntax());
+    checkArity(params);
 
     // Object form: vectorDequantizeInt8(<result of vectorQuantizeInt8>) - min/max come from the result.
     if (params.length == 1) {
       final Object quantizedObj = params[0];
       if (quantizedObj == null)
         return null;
-      if (!(quantizedObj instanceof QuantizationResult qr))
+      final QuantizationResult qr = QuantizationResult.of(quantizedObj);
+      if (qr == null)
         throw new CommandSQLParsingException(
             "Single-argument form expects the result of vector.quantizeInt8(), found: " + quantizedObj.getClass()
                 .getSimpleName() + ". Otherwise call vector.dequantizeInt8(<bytes>, <min>, <max>).");
       return dequantize(qr.quantized(), qr.min(), qr.max());
     }
 
-    // 2-arg form is intentionally unsupported: either 1 (result object) or 3 (bytes, min, max).
-    if (params.length != 3)
-      throw new CommandSQLParsingException(getSyntax());
-
+    // Three arguments: checkArity() refused every other count.
     final Object quantizedObj = params[0];
     if (quantizedObj == null)
       return null;
@@ -90,7 +109,8 @@ public class SQLFunctionVectorDequantizeInt8 extends SQLFunctionVectorAbstract {
     // Scalars that conflict with the embedded values would dequantize to a wrong scale and are almost
     // certainly a caller mistake, so they are rejected loudly rather than silently ignored. This runs before
     // the scalar null-guard below, otherwise (result, null, null) would wrongly short-circuit to null.
-    if (quantizedObj instanceof QuantizationResult qr) {
+    final QuantizationResult qr = QuantizationResult.of(quantizedObj);
+    if (qr != null) {
       if (conflictsWithEmbedded(minObj, qr.min()))
         throw new CommandSQLParsingException("Explicit min (" + minObj + ") conflicts with the result's embedded min ("
             + qr.min() + "); omit min/max when passing a vector.quantizeInt8() result.");
@@ -146,13 +166,17 @@ public class SQLFunctionVectorDequantizeInt8 extends SQLFunctionVectorAbstract {
     if (quantized.length == 0)
       throw new CommandSQLParsingException("Quantized vector cannot be empty");
 
+    if (!Float.isFinite(min) || !Float.isFinite(max))
+      throw new CommandSQLParsingException("Min and max must be finite, found min=" + min + ", max=" + max);
+
     if (min > max)
       throw new CommandSQLParsingException("Min (" + min + ") must be <= max (" + max + ")");
 
     final float[] result = new float[quantized.length];
-    final float range = max - min;
+    // In double, as vector.quantizeInt8 computes it: max - min of two finite floats can overflow a float
+    final double range = (double) max - min;
 
-    if (range == 0.0f) {
+    if (range == 0.0) {
       // All values were the same, return min value for all
       for (int i = 0; i < quantized.length; i++) {
         result[i] = min;
@@ -162,8 +186,8 @@ public class SQLFunctionVectorDequantizeInt8 extends SQLFunctionVectorAbstract {
         // Reverse quantization: value = (((quantized + 128) / 255) * range) + min
         // Convert signed byte [-128, 127] back to [0, 255] range by adding 128
         final int scaled = (int) quantized[i] + 128; // Convert to [0, 255]
-        final float normalized = scaled / 255.0f; // [0, 1]
-        result[i] = normalized * range + min;
+        final double normalized = scaled / 255.0; // [0, 1]
+        result[i] = (float) (normalized * range + min);
       }
     }
 
@@ -175,24 +199,13 @@ public class SQLFunctionVectorDequantizeInt8 extends SQLFunctionVectorAbstract {
       return byteArray;
     } else if (quantized instanceof Object[] objArray) {
       final byte[] result = new byte[objArray.length];
-      for (int i = 0; i < objArray.length; i++) {
-        if (objArray[i] instanceof Number num) {
-          result[i] = num.byteValue();
-        } else {
-          throw new CommandSQLParsingException("Quantized elements must be numbers, found: " + objArray[i].getClass().getSimpleName());
-        }
-      }
+      for (int i = 0; i < objArray.length; i++)
+        result[i] = toInt8Code(objArray[i]);
       return result;
     } else if (quantized instanceof List<?> list) {
       final byte[] result = new byte[list.size()];
-      for (int i = 0; i < list.size(); i++) {
-        final Object elem = list.get(i);
-        if (elem instanceof Number num) {
-          result[i] = num.byteValue();
-        } else {
-          throw new CommandSQLParsingException("Quantized elements must be numbers, found: " + elem.getClass().getSimpleName());
-        }
-      }
+      for (int i = 0; i < result.length; i++)
+        result[i] = toInt8Code(list.get(i));
       return result;
     } else {
       throw new CommandSQLParsingException("Quantized vector must be an array or list, found: " + quantized.getClass().getSimpleName());

@@ -93,6 +93,12 @@ updates:
       # Dependabot PR that touches native/pom.xml.
       - dependency-name: "org.apache.groovy:*"
         update-types: ["version-update:semver-major"]
+      # swagger-core 3 moved to Jackson 3 (tools.jackson), and swagger-parser, which the server's OpenAPI tests use to
+      # validate the served spec, has no release built against it yet (2.1.48 still calls the Jackson 2 API of core 2,
+      # e.g. Yaml.mapper(), and fails with NoSuchMethodError). The bump to 3.0.0 (#11085) went in with [skip ci] and
+      # broke OpenApiSpecGenerationIT and OpenApiDocsEndpointIT. Lift this once swagger-parser ships a core 3 build.
+      - dependency-name: "io.swagger.core.v3:*"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -122,7 +128,7 @@ updates:
     open-pull-requests-limit: 10
     ignore:
       - dependency-name: "eclipse-temurin"
-        versions: [ ">21" ]
+        versions: [ ">25" ]
 
   # Studio Frontend Dependencies (npm) - HIGH PRIORITY
   - package-ecosystem: "npm"
@@ -163,7 +169,7 @@ updates:
       ui-visualization:
         patterns:
           - "cytoscape*"
-          - "apexcharts"
+          - "echarts"
           - "codemirror"
           - "notyf"
           - "clipboard"
@@ -180,9 +186,6 @@ updates:
           - "copy-webpack-plugin"
           - "css-loader"
           - "style-loader"
-          - "file-loader"
-          - "url-loader"
-          - "html-webpack-plugin"
         update-types:
           - "patch"
           - "minor"
@@ -270,17 +273,6 @@ updates:
       default-days: 3
     open-pull-requests-limit: 10
 
-  # Bindings Python
-  - package-ecosystem: "uv"
-    directory: "/bindings/python"
-    schedule:
-      interval: weekly
-      day: "sunday"
-    # See the shared cooldown note at the head of this file.
-    cooldown:
-      default-days: 3
-    open-pull-requests-limit: 10
-
   # E2E Go Testing Dependencies
   - package-ecosystem: "gomod"
     directory: "/e2e-go"
@@ -301,10 +293,10 @@ updates:
         update-types:
           - "minor"
           - "patch"
-    # Every file in /e2e-go is a *_test.go, so the module declares only three
-    # direct requirements (neo4j-go-driver, testify, testcontainers-go) and
+    # Every file in /e2e-go is a *_test.go, so the module declares only four
+    # direct requirements (neo4j-go-driver, pgx, testify, testcontainers-go) and
     # everything else is marked `// indirect`. Without this, version updates
-    # only ever consider those three, and the transitive tree silently drifts
+    # only ever consider those four, and the transitive tree silently drifts
     # however far behind the direct deps' own floors allow.
     allow:
       - dependency-type: "all"

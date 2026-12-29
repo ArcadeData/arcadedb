@@ -21,20 +21,28 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.exception.CommandParameterMissingException;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.SqlAstInspector;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
-import com.arcadedb.utility.CollectionUtils;
 
 import java.util.*;
+import java.util.logging.Level;
 import java.util.stream.Collectors;
 
 public class WhereClause extends SimpleNode {
+  /** What {@link #estimate} answers when an indexed function cannot tell how many records it returns (issue #9908). */
+  public static final long UNKNOWN_ESTIMATE = -1L;
+
   public BooleanExpression baseExpression;
   protected List<AndBlock>    flattened;
 
@@ -94,7 +102,8 @@ public class WhereClause extends SimpleNode {
    * @param oClass
    *
    * @return an estimation of the number of records of this class returned applying this filter, 0 if and only if sure that no
-   * records are returned
+   * records are returned, {@link #UNKNOWN_ESTIMATE} when the filter is answered by an indexed function that cannot tell how many
+   * records it returns (issue #9908): such a filter is still an index lookup, not a scan, but it is NOT a small result
    */
   public long estimate(final DocumentType oClass, final long threshold, final CommandContext context) {
     long count = context.getDatabase().countType(oClass.getName(), true);
@@ -106,6 +115,7 @@ public class WhereClause extends SimpleNode {
     }
 
     long indexesCount = 0L;
+    boolean unknown = false;
     final List<AndBlock> flattenedConditions = flatten();
     final Collection<TypeIndex> indexes = oClass.getAllIndexes(true);
     for (final AndBlock condition : flattenedConditions) {
@@ -114,21 +124,32 @@ public class WhereClause extends SimpleNode {
 
       long conditionEstimation = Long.MAX_VALUE;
 
+      boolean unknownCondition = false;
       if (indexedFunctConditions != null) {
         for (final BinaryCondition cond : indexedFunctConditions) {
           final FromClause from = new FromClause();
           from.item = new FromItem();
           from.item.setIdentifier(new Identifier(oClass.getName()));
           final long newCount = cond.estimateIndexed(from, context);
-          if (newCount < conditionEstimation) {
+          // A NEGATIVE ESTIMATION MEANS "CANNOT BE ESTIMATED", NOT "FEWER THAN ANYTHING": TAKEN AS A COUNT IT WON EVERY
+          // COMPARISON AND MADE MATCH MATERIALIZE THE WHOLE RESULT OF A SEARCH_INDEX NODE AS IF IT WERE TINY (ISSUE #9908)
+          if (newCount < 0)
+            unknownCondition = true;
+          else if (newCount < conditionEstimation)
             conditionEstimation = newCount;
-          }
         }
-      } else {
-        final Map<String, Object> conditions = getEqualityOperations(condition, context);
+      }
 
-        for (final Index index : indexes) {
-          if (index.getType().equals(Schema.INDEX_TYPE.FULL_TEXT))
+      // THE EQUALITIES ON INDEXED PROPERTIES BOUND THE BLOCK TOO, NEXT TO AN INDEXED FUNCTION AS WELL: THEY USED TO BE SKIPPED AS
+      // SOON AS THE BLOCK HAD ONE, SO "SEARCH_INDEX(...) AND code = 'X'" STAYED UNBOUNDED WHEN THE INDEX ON code KNEW BETTER (#9908)
+      final Map<String, Object> conditions = getEqualityOperations(condition, context);
+
+      for (final TypeIndex index : indexes) {
+        try {
+          // An index created or dropped by a concurrent DDL is no source for an estimation
+          if (!index.isReadyForQueries())
+            continue;
+          if (index.getType() == Schema.INDEX_TYPE.FULL_TEXT)
             continue;
 
           final List<String> indexedFields = index.getPropertyNames();
@@ -141,39 +162,78 @@ public class WhereClause extends SimpleNode {
             }
           }
           if (nMatchingKeys > 0) {
-            final long newCount = estimateFromIndex(index, conditions, nMatchingKeys);
+            final long newCount = estimateFromIndex(index, conditions, nMatchingKeys, threshold);
             if (newCount < conditionEstimation) {
               conditionEstimation = newCount;
             }
           }
+        } catch (final RuntimeException e) {
+          // Dropped or rebuilt while reading it: no source for an estimation. A drop that starts after isReadyForQueries() deletes
+          // the sub-index files under the cursor, which reads as the page manager's "File with id n was not found"
+          if (!TypeIndex.isStaleRead(index, e))
+            throw e;
+          LogManager.instance().log(this, Level.FINE, "Index '%s' skipped while estimating: %s", index.getName(), e.getMessage());
         }
+      }
+
+      // ANY KNOWN BOUND OF AN AND-BLOCK BOUNDS THE WHOLE BLOCK, SO THE BLOCK IS UNKNOWN ONLY WHEN NO CONDITION HAS ONE
+      if (unknownCondition && conditionEstimation == Long.MAX_VALUE) {
+        unknown = true;
+        continue;
       }
       if (conditionEstimation > count) {
         return count;
       }
       indexesCount += conditionEstimation;
     }
-    return Math.min(indexesCount, count);
+    // A BRANCH THAT NEEDS A SCAN WAS ALREADY ANSWERED WITH count ABOVE; OTHERWISE ONE UNKNOWN BRANCH MAKES THE UNION UNKNOWN
+    return unknown ? UNKNOWN_ESTIMATE : Math.min(indexesCount, count);
   }
 
-  private long estimateFromIndex(final Index index, final Map<String, Object> conditions, final int nMatchingKeys) {
-    if (nMatchingKeys < 1) {
+  /**
+   * How many entries the index holds under the leading {@code nMatchingKeys} values of the equalities, or {@code Long.MAX_VALUE}
+   * when that is no usable bound. The entries are counted, at most {@code limit} of them: reaching the limit says only "not
+   * small", and counting past it would walk every entry of a common key at planning time. The count used to be computed for a
+   * full key and then dropped, and a partial key answered the cursor's estimateSize(), -1 on an LSM index, which callers took
+   * for a count below every bound (issue #9908).
+   */
+  private long estimateFromIndex(final Index index, final Map<String, Object> conditions, final int nMatchingKeys, final long limit) {
+    if (nMatchingKeys < 1)
       throw new IllegalArgumentException("Cannot estimate from an index with zero keys");
-    }
-    List<String> definitionFields = index.getPropertyNames();
-    Object[] key = new Object[nMatchingKeys];
+
+    final List<String> definitionFields = index.getPropertyNames();
+    final Type[] keyTypes = ((IndexInternal) index).getKeyTypes();
+    final Object[] key = new Object[nMatchingKeys];
+    for (int i = 0; i < nMatchingKeys; i++)
+      key[i] = conditions.get(definitionFields.get(i));
+    // A DOUBLE OR FLOAT EQUALS EVERY DECIMAL THAT NARROWS TO IT, A FLOAT EVERY DOUBLE: THE ENTRIES OF THE KEY IT CONVERTS TO ARE NO BOUND,
+    // AND A BOUND OF 0 EMPTIES A MATCH (ISSUES #15853 AND #15884)
+    if (FloatingKeyBound.hasLooseSlot(keyTypes, key))
+      return Long.MAX_VALUE;
     for (int i = 0; i < nMatchingKeys; i++) {
-      Object keyValue = convert(conditions.get(definitionFields.get(i)), ((IndexInternal) index).getKeyTypes()[i]);
-      key[i] = keyValue;
+      key[i] = convert(key[i], keyTypes[i]);
+      // A VALUE THAT DOES NOT CONVERT TO THE KEY TYPE (OR A LITERAL null) WOULD READ THE NULL ENTRIES, WHICH "= value" NEVER MATCHES
+      if (key[i] == null)
+        return Long.MAX_VALUE;
     }
-    if (key != null) {
-      if (conditions.size() == definitionFields.size()) {
-        CollectionUtils.countEntries(index.get(key));
-      } else if (index.supportsOrderedIterations()) {
-        return ((TypeIndex) index).range(true, key, true, key, true).estimateSize();
+
+    final IndexCursor cursor;
+    if (nMatchingKeys == definitionFields.size())
+      cursor = index.get(key);
+    else if (index.supportsOrderedIterations())
+      cursor = ((TypeIndex) index).range(true, key, true, key, true);
+    else
+      return Long.MAX_VALUE;
+
+    try (cursor) {
+      long entries = 0;
+      while (cursor.hasNext()) {
+        cursor.next();
+        if (++entries >= limit)
+          return Long.MAX_VALUE;
       }
+      return entries;
     }
-    return Long.MAX_VALUE;
   }
 
   /**
@@ -253,6 +313,25 @@ public class WhereClause extends SimpleNode {
     flattened = null;
   }
 
+  /**
+   * Whether the condition reads an aggregate outside of a subquery, as {@code (count(*) = 3)} in a projection does (issue #14846).
+   */
+  public boolean isAggregate(final CommandContext context) {
+    return baseExpression != null && baseExpression.isAggregate(context);
+  }
+
+  /**
+   * The condition evaluated after the aggregation, with every aggregate it reads replaced by the alias the aggregation step
+   * computes it under. This clause is left untouched.
+   */
+  public WhereClause splitForAggregation(final AggregateProjectionSplit aggregateSplit, final CommandContext context) {
+    if (!isAggregate(context))
+      return this;
+    final WhereClause result = new WhereClause();
+    result.baseExpression = baseExpression.splitForAggregation(aggregateSplit, context);
+    return result;
+  }
+
   public BooleanExpression getBaseExpression() {
     return baseExpression;
   }
@@ -289,6 +368,28 @@ public class WhereClause extends SimpleNode {
     }
 
     return json;
+  }
+
+  /**
+   * {@link Statement#checkParametersBound(Map)} for a condition parsed on its own, such as the {@code where} option of
+   * {@code vector.neighbors} (issue #13232): refuses a {@code :name}, of the condition or of a subquery in it, that
+   * {@code parameters} holds no key for, where it would be read as {@code null} and the condition would match nothing without
+   * a word. A key bound to {@code null} is a value. Only the name binds, with or without its colon: the position of a
+   * placeholder counts within this text, so in the parameters of the enclosing statement it is another value, or none.
+   *
+   * @param parameters the parameters of the enclosing statement, or null for none
+   *
+   * @throws CommandParameterMissingException naming every placeholder with no key, in the order the condition mentions them
+   */
+  public void checkNamedParametersBound(final Map<String, Object> parameters) {
+    final Set<String> missing = new LinkedHashSet<>(0);
+    SqlAstInspector.allNodesMatch(this, node -> {
+      if (node instanceof NamedParameter named && !named.isBoundByNameIn(parameters))
+        missing.add(named.paramName);
+      return true;
+    });
+    if (!missing.isEmpty())
+      throw new CommandParameterMissingException(missing.toArray(new String[0]));
   }
 }
 /* JavaCC - OriginalChecksum=e8015d01ce1ab2bc337062e9e3f2603e (do not edit this line) */

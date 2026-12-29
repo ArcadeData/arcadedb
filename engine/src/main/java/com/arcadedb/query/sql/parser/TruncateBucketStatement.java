@@ -24,6 +24,9 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.ObjectInUseException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -55,44 +58,60 @@ public class TruncateBucketStatement extends DDLStatement {
     final Bucket bucket;
     final String resolvedBucketName;
 
-    try {
-      if (bucketNumber != null) {
-        // Bucket specified by ID. The null-tolerant lookups here and below are deliberate (#5636): the throwing
-        // getBucketById(int) / getBucketByName(String) raise in exactly the case these branches test for, which
-        // left both unreachable and let the outer catch double the message ("Bucket not found: Bucket with id
-        // '9999' was not found").
-        final int bucketId = bucketNumber.getValue().intValue();
-        bucket = schema.getBucketByIdIfExists(bucketId);
-        if (bucket == null) {
-          throw new CommandExecutionException("Bucket with id " + bucketId + " not found");
-        }
-        resolvedBucketName = bucket.getName();
-      } else if (bucketName != null) {
-        // Bucket specified by name
-        resolvedBucketName = bucketName.getStringValue();
-        bucket = schema.getBucketByNameIfExists(resolvedBucketName);
-        if (bucket == null) {
-          throw new CommandExecutionException("Bucket '" + resolvedBucketName + "' not found");
-        }
-      } else {
-        throw new CommandExecutionException("Bucket name or id is required");
-      }
-    } catch (final CommandExecutionException e) {
-      throw e;
-    } catch (final Exception e) {
-      throw new CommandExecutionException("Bucket not found: " + e.getMessage(), e);
-    }
+    // A missing bucket is the caller's mistake, raised as the SchemaException DROP BUCKET raises for it (issue #11384): a plain
+    // CommandExecutionException was a server fault on every protocol (XX000 on the Postgres wire)
+    if (bucketNumber != null) {
+      // Bucket specified by ID. The null-tolerant lookups here and below are deliberate (#5636): the throwing
+      // getBucketById(int) / getBucketByName(String) raise in exactly the case these branches test for, which
+      // left both unreachable and let an outer catch double the message ("Bucket not found: Bucket with id
+      // '9999' was not found").
+      final int bucketId = bucketNumber.getValue().intValue();
+      bucket = schema.getBucketByIdIfExists(bucketId);
+      if (bucket == null)
+        throw new SchemaException("Bucket with id " + bucketId + " not found");
+      resolvedBucketName = bucket.getName();
+    } else if (bucketName != null) {
+      // Bucket specified by name
+      resolvedBucketName = bucketName.getStringValue();
+      bucket = schema.getBucketByNameIfExists(resolvedBucketName);
+      if (bucket == null)
+        throw new SchemaException("Bucket '" + resolvedBucketName + "' not found");
+    } else
+      throw new CommandExecutionException("Bucket name or id is required");
 
     // Check if the bucket is associated with a vertex or edge type
     final DocumentType type = schema.getTypeByBucketId(bucket.getFileId());
+    // A bucket a type keeps for its own use without owning it (the edge-list buckets of a vertex bucket, the stripe buckets of a promoted
+    // vertex, the paired buckets of EXTERNAL values) is emptied with that type, UNSAFE or not, and CHECK DATABASE ... FIX repairs it. A bucket
+    // no type owns or keeps any more (issue #11335) is truncated as any other
+    if (type == null) {
+      final DocumentType keptBy = schema.getInvolvedTypeByBucketId(bucket.getFileId());
+      // a vertex or an edge type that holds records is emptied with UNSAFE only
+      if (keptBy != null)
+        throw new InvalidArgumentException(
+            "Bucket '" + resolvedBucketName + "' is an internal bucket of the type '" + keptBy.getName() + "' and cannot be truncated. Use 'TRUNCATE TYPE "
+                + keptBy.getName() + (keptBy instanceof VertexType || keptBy instanceof EdgeType ? " UNSAFE" : "") + "' to empty the type");
+
+      // the edge-list bucket of a vertex bucket detached from its type is kept by no type, but its vertices still point into it (issue #15495)
+      final String vertexBucket = DropBucketStatement.vertexBucketUsingEdgeLists(db, resolvedBucketName);
+      if (vertexBucket != null)
+        throw new InvalidArgumentException(
+            "Bucket '" + resolvedBucketName + "' holds the edge lists of the vertices in the bucket '" + vertexBucket
+                + "' and cannot be truncated while that bucket has records. Use 'TRUNCATE BUCKET " + vertexBucket
+                + "' to empty the vertex bucket first");
+    }
+    // refused whole, UNSAFE or not: only the refresh of a materialized view or a continuous aggregate writes its backing type
+    // (issue #11020), and the per-record refusal would leave the records deleted before it
+    if (type != null)
+      schema.getEmbedded().checkBackingTypeWrite(type.getName(), "truncate a bucket of");
     if (type != null && !unsafe) {
       final long recordCount = db.countBucket(resolvedBucketName);
       if (recordCount > 0) {
         if (type instanceof VertexType) {
-          throw new CommandExecutionException(
+          throw new ObjectInUseException(
               "'TRUNCATE BUCKET' command cannot be used on not empty vertex bucket. Apply the 'UNSAFE' keyword to force it (at your own risk)");
         } else if (type instanceof EdgeType) {
-          throw new CommandExecutionException(
+          throw new ObjectInUseException(
               "'TRUNCATE BUCKET' command cannot be used on not empty edge bucket. Apply the 'UNSAFE' keyword to force it (at your own risk)");
         }
       }

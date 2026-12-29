@@ -18,21 +18,23 @@
  */
 package com.arcadedb.remote.grpc;
 
+import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.server.grpc.FacetProtocol;
 import com.arcadedb.server.grpc.GrpcRecord;
 import com.arcadedb.server.grpc.QueryResult;
-import io.grpc.StatusException;
-import io.grpc.StatusRuntimeException;
 import io.grpc.stub.BlockingClientCall;
 import com.arcadedb.log.LogManager;
 import java.util.logging.Level;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -49,6 +51,7 @@ class StreamingResultSet implements ResultSet {
   // warns, it does not prevent it), so publish this flag with a happens-before edge to the reader in hasNext.
   private volatile boolean                         streamExhausted = false;
   private       Result                             nextResult      = null;
+  private       FacetResults                       facets          = null;
 
   StreamingResultSet(BlockingClientCall<?, QueryResult> stream, RemoteGrpcDatabase db) {
     this.stream = stream;
@@ -78,10 +81,15 @@ class StreamingResultSet implements ResultSet {
       while (stream.hasNext()) {
         final QueryResult queryResult = stream.read();
 
-        if (LogManager.instance().isDebugEnabled()) {
+        if (LogManager.instance().isLoggable(this, Level.FINE)) {
           LogManager.instance().log(this, Level.FINE, "Received batch with %d records, isLastBatch=%s", queryResult.getRecordsCount(),
               queryResult.getIsLastBatch());
         }
+
+        // FACETS queries: the server attaches the facets to the terminal batch only, which may carry no records
+        if (queryResult.hasFacets())
+          // the values decoded as the rows' are
+          facets = FacetProtocol.fromProto(queryResult.getFacets(), db::grpcValueToObject);
 
         if (queryResult.getRecordsCount() == 0) {
           if (queryResult.getIsLastBatch()) {
@@ -103,16 +111,8 @@ class StreamingResultSet implements ResultSet {
       streamExhausted = true;
       return false;
 
-    } catch (StatusRuntimeException | StatusException e) {
-      db.handleGrpcException(e);
-      throw new IllegalStateException("unreachable");
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new RuntimeException("Stream interrupted", e);
-    } catch (RuntimeException re) {
-      throw re;
-    } catch (Exception e) {
-      throw new RuntimeException("Stream failed", e);
+    } catch (final Exception e) {
+      throw db.streamReadFailure(e);
     }
   }
 
@@ -121,10 +121,11 @@ class StreamingResultSet implements ResultSet {
    */
   protected Iterator<Result> convertBatchToResults(QueryResult queryResult) {
     List<Result> results = new ArrayList<>(queryResult.getRecordsCount());
+    final Set<String> absentTypes = new HashSet<>();
 
     for (GrpcRecord grpcRecord : queryResult.getRecordsList()) {
       // Use the existing grpcRecordToResult method from RemoteGrpcDatabase
-      Result result = db.grpcRecordToResult(grpcRecord);
+      Result result = db.grpcRecordToResult(grpcRecord, absentTypes);
       results.add(result);
     }
 
@@ -143,6 +144,15 @@ class StreamingResultSet implements ResultSet {
     nextResult = null;
     totalProcessed.incrementAndGet();
     return result;
+  }
+
+  /**
+   * The facets of a FACETS query, null until the terminal batch was read and null for a query without FACETS. They arrive with the
+   * last batch, so they are available at the latest once {@link #hasNext()} returned false.
+   */
+  @Override
+  public FacetResults getFacets() {
+    return facets;
   }
 
   @Override

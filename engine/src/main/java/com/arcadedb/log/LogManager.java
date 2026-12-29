@@ -43,7 +43,6 @@ public class LogManager {
   private static final ThreadLocal<Correlation>      CORRELATION_INSTANCE = new ThreadLocal<>();
   private static final LogManager                    instance             = new LogManager();
   private static volatile TraceContextSupplier       traceContextSupplier = null;
-  private              boolean                        debug                = false;
   // VOLATILE BECAUSE setLogger() IS A RUNTIME PATH - GlobalConfiguration.LOG_IMPL SWAPS THE LOGGER FROM AN
   // ARBITRARY THREAD WHILE OTHERS ARE LOGGING - AND EVERY log() OVERLOAD READS IT
   private volatile     Logger                         logger;
@@ -211,126 +210,155 @@ public class LogManager {
     return logger;
   }
 
+  // Every log() asks the logger for the level BEFORE it reads the thread's log context: disabled FINE lines sit on per-row paths
+  // (gRPC result encoding, page apply, vector search), and each one paid a thread-local lookup for an argument the logger then
+  // threw away (#12357). A logger that does not override isLoggable() answers true, and keeps receiving every message.
   public void log(final Object requester, final Level level, final String message) {
-    logger.log(requester, level, message, null, CONTEXT_INSTANCE.get());
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, null, CONTEXT_INSTANCE.get());
   }
 
   public void log(final Object requester, final Level level, final String message, final Throwable throwable) {
-    logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get());
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get());
   }
 
   public void log(final Object requester, final Level level, final String message, final Object... args) {
-    logger.log(requester, level, message, null, CONTEXT_INSTANCE.get(), args);
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, null, CONTEXT_INSTANCE.get(), args);
   }
 
   public void log(final Object requester, final Level level, final String message, final Throwable throwable,
                   final Object... args) {
-    logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get(), args);
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get(), args);
   }
 
   public void log(final Object requester, final Level level, final String message, final Throwable throwable,
                   final Object arg1) {
-    logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get(), arg1, null, null, null, null, null, null
-        , null, null,
-        null, null, null, null, null, null, null, null);
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get(), arg1,
+          null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
   }
 
   public void log(final Object requester, final Level level, final String message, final Object arg1) {
-    logger.log(requester, level, message, null, CONTEXT_INSTANCE.get(), arg1, null, null, null, null, null, null,
-        null, null, null,
-        null, null, null, null, null, null, null);
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, null, CONTEXT_INSTANCE.get(), arg1,
+          null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
   }
 
   public void log(final Object requester, final Level level, final String message, final Throwable throwable,
                   final Object arg1,
                   final Object arg2) {
-    logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get(), arg1, arg2, null, null, null, null, null
-        , null, null,
-        null, null, null, null, null, null, null, null);
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get(), arg1, arg2,
+          null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
   }
 
   public void log(final Object requester, final Level level, final String message, final Object arg1,
                   final Object arg2) {
-    logger.log(requester, level, message, null, CONTEXT_INSTANCE.get(), arg1, arg2, null, null, null, null, null,
-        null, null, null,
-        null, null, null, null, null, null, null);
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, null, CONTEXT_INSTANCE.get(), arg1, arg2,
+          null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
   }
 
   public void log(final Object requester, final Level level, final String message, final Throwable throwable,
                   final Object arg1,
                   final Object arg2, final Object arg3) {
-    logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get(), arg1, arg2, arg3, null, null, null, null
-        , null, null,
-        null, null, null, null, null, null, null, null);
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get(), arg1, arg2, arg3,
+          null, null, null, null, null, null, null, null, null, null, null, null, null, null);
   }
 
   public void log(final Object requester, final Level level, final String message, final Object arg1, final Object arg2,
                   final Object arg3) {
-    logger.log(requester, level, message, null, CONTEXT_INSTANCE.get(), arg1, arg2, arg3, null, null, null, null,
-        null, null, null,
-        null, null, null, null, null, null, null);
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, null, CONTEXT_INSTANCE.get(), arg1, arg2, arg3,
+          null, null, null, null, null, null, null, null, null, null, null, null, null, null);
   }
 
   public void log(final Object requester, final Level level, final String message, final Throwable throwable,
                   final Object arg1,
                   final Object arg2, final Object arg3, final Object arg4) {
-    logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get(), arg1, arg2, arg3, arg4, null, null, null
-        , null, null,
-        null, null, null, null, null, null, null, null);
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get(), arg1, arg2, arg3, arg4,
+          null, null, null, null, null, null, null, null, null, null, null, null, null);
   }
 
   public void log(final Object requester, final Level level, final String message, final Object arg1, final Object arg2,
                   final Object arg3, final Object arg4) {
-    logger.log(requester, level, message, null, CONTEXT_INSTANCE.get(), arg1, arg2, arg3, arg4, null, null, null,
-        null, null, null,
-        null, null, null, null, null, null, null);
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, null, CONTEXT_INSTANCE.get(), arg1, arg2, arg3, arg4,
+          null, null, null, null, null, null, null, null, null, null, null, null, null);
   }
 
   public void log(final Object requester, final Level level, final String message, final Throwable throwable,
                   final Object arg1,
                   final Object arg2, final Object arg3, final Object arg4, final Object arg5) {
-    logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get(), arg1, arg2, arg3, arg4, arg5, null, null
-        , null, null,
-        null, null, null, null, null, null, null, null);
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get(), arg1, arg2, arg3, arg4, arg5,
+          null, null, null, null, null, null, null, null, null, null, null, null);
   }
 
   public void log(final Object requester, final Level level, final String message, final Object arg1, final Object arg2,
                   final Object arg3, final Object arg4, final Object arg5) {
-    logger.log(requester, level, message, null, CONTEXT_INSTANCE.get(), arg1, arg2, arg3, arg4, arg5, null, null,
-        null, null, null,
-        null, null, null, null, null, null, null);
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, null, CONTEXT_INSTANCE.get(), arg1, arg2, arg3, arg4, arg5,
+          null, null, null, null, null, null, null, null, null, null, null, null);
   }
 
   public void log(final Object requester, final Level level, final String message, final Throwable throwable,
                   final Object arg1,
                   final Object arg2, final Object arg3, final Object arg4, final Object arg5, final Object arg6) {
-    logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get(), arg1, arg2, arg3, arg4, arg5, arg6, null
-        , null, null,
-        null, null, null, null, null, null, null, null);
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get(), arg1, arg2, arg3, arg4, arg5, arg6,
+          null, null, null, null, null, null, null, null, null, null, null);
   }
 
   public void log(final Object requester, final Level level, final String message, final Object arg1, final Object arg2,
                   final Object arg3, final Object arg4, final Object arg5, final Object arg6) {
-    logger.log(requester, level, message, null, CONTEXT_INSTANCE.get(), arg1, arg2, arg3, arg4, arg5, arg6, null,
-        null, null, null,
-        null, null, null, null, null, null, null);
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, null, CONTEXT_INSTANCE.get(), arg1, arg2, arg3, arg4, arg5, arg6,
+          null, null, null, null, null, null, null, null, null, null, null);
   }
 
   public void log(final Object requester, final Level level, final String message, final Throwable throwable,
                   final Object arg1,
                   final Object arg2, final Object arg3, final Object arg4, final Object arg5, final Object arg6,
                   final Object arg7) {
-    logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get(), arg1, arg2, arg3, arg4, arg5, arg6, arg7
-        , null, null,
-        null, null, null, null, null, null, null, null);
+    final Logger logger = this.logger;
+    if (logger.isLoggable(requester, level))
+      logger.log(requester, level, message, throwable, CONTEXT_INSTANCE.get(), arg1, arg2, arg3, arg4, arg5, arg6, arg7,
+          null, null, null, null, null, null, null, null, null, null);
   }
 
-  public boolean isDebugEnabled() {
-    return debug;
-  }
-
-  public void setDebugEnabled(boolean value) {
-    debug = value;
+  /**
+   * Cheap pre-check for hot paths: false when a message at this level would be dropped, so the caller can skip building
+   * (and boxing) its arguments. It follows the real logging configuration, so a guard written as
+   * {@code isLoggable(this, Level.FINE)} opens exactly when the requester's logger is set to {@code FINE}.
+   * <p>
+   * It is the only such pre-check on purpose: {@code isDebugEnabled()} read a flag that lost its last writer in a code
+   * clean-up, so every guard behind it was unreachable whatever the configuration said, and it was removed rather than
+   * rewired so that no new guard can be written against a second, diverging notion of "debug" (#9984).
+   */
+  public boolean isLoggable(final Object requester, final Level level) {
+    return logger.isLoggable(requester, level);
   }
 
   public void flush() {

@@ -24,12 +24,14 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.InternalBucketNaming;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.utility.InterleavedIterator;
@@ -43,6 +45,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntPredicate;
 import java.util.logging.Level;
 
 /**
@@ -100,6 +103,8 @@ public class StripedEdgeList extends EdgeLinkedList {
    * EdgeLinkedList.loadChunkForWrite), a read skips the momentarily unresolvable chain, so counts/iterations
    * during a concurrent commit can transiently under-report instead of failing. */
   private static final AtomicLong                      LAST_SKIPPED_CHAIN_WARN = new AtomicLong();
+  // Zero-length, so sharing it is safe: there is no element to write
+  private static final Bucket[]                        EMPTY_POOL              = new Bucket[0];
 
   private final DatabaseInternal database;
   private       StripeDirectory  directory;
@@ -119,6 +124,75 @@ public class StripedEdgeList extends EdgeLinkedList {
    */
   public static String stripeBucketName(final String typeName, final int slot) {
     return InternalBucketNaming.superNodeStripeBucketName(typeName, slot);
+  }
+
+  /**
+   * The slot of {@code bucketName} in the stripe pool of {@code typeName}, or -1 when it is not one of that pool's names. A
+   * stripe name is the pool prefix followed by the bare slot number: an edge-list bucket whose name happens to start the same
+   * way ends in '_out_edges'/'_in_edges' instead, so it is never misread as one.
+   */
+  public static int stripeSlotOf(final String typeName, final String bucketName) {
+    final String prefix = InternalBucketNaming.Convention.SUPER_NODE_STRIPE.compose(typeName);
+    final int digits = bucketName.length() - prefix.length();
+    // At most 9 digits: a slot is an int, and a longer suffix is not a name this pool ever composed
+    if (digits < 1 || digits > 9 || !bucketName.startsWith(prefix))
+      return -1;
+    // A slot is composed without leading zeros: '_sn_stripe_01' is not a name this pool ever had
+    if (digits > 1 && bucketName.charAt(prefix.length()) == '0')
+      return -1;
+    int slot = 0;
+    for (int i = prefix.length(); i < bucketName.length(); i++) {
+      final char c = bucketName.charAt(i);
+      if (c < '0' || c > '9')
+        return -1;
+      slot = slot * 10 + (c - '0');
+    }
+    return slot;
+  }
+
+  /**
+   * The existing buckets of the stripe pool of {@code typeName}, indexed by slot ({@code null} for a slot with no bucket),
+   * or an empty array when the type never promoted a vertex. Pools are created contiguously from slot 0
+   * ({@link #createStripePool}), so the walk stops at the first gap AT OR PAST {@code configuredStripes} and covers a pool
+   * of any size, past or present; gaps below it (a partially created pool) are stepped over.
+   * <p>
+   * The one answer to "which files hold this type's stripe chains?": the type's involved buckets (per-file permission map
+   * and explicit type lock, issue #9780), its rename and its drop all read it.
+   * <p>
+   * A bucket a TYPE owns is never a stripe, whatever its name: the promotion refuses to adopt one ({@link #ensureStripePool}),
+   * so it holds that type's records and its slot reads as a gap. Taken for a stripe, the type named in it locked another
+   * type's data, moved it on a rename and dropped it with itself. Ownership is the schema's current answer
+   * ({@link LocalSchema#isBucketOwnedByAType}), the one the per-file maps are rebuilt to.
+   */
+  public static Bucket[] getStripePool(final Schema schema, final String typeName, final int configuredStripes) {
+    final LocalSchema localSchema = schema.getEmbedded();
+    return getStripePool(schema, typeName, configuredStripes, localSchema::isBucketOwnedByAType);
+  }
+
+  /**
+   * {@link #getStripePool(Schema, String, int)} under the ownership {@code ownedByAType} answers: the rebuild of the per-file maps
+   * passes the bucket-to-type map it is computing, so the pool it records is the one every later walk finds.
+   */
+  public static Bucket[] getStripePool(final Schema schema, final String typeName, final int configuredStripes,
+      final IntPredicate ownedByAType) {
+    // POOLS ARE CREATED FROM SLOT 0: no slot 0 = this type never promoted. The common case, one lookup.
+    final Bucket first = schema.getBucketByNameIfExists(stripeBucketName(typeName, 0));
+    if (first == null)
+      return EMPTY_POOL;
+
+    final List<Bucket> pool = new ArrayList<>(Math.max(configuredStripes, 1));
+    pool.add(ownedByAType.test(first.getFileId()) ? null : first);
+    for (int i = 1; ; i++) {
+      final Bucket bucket = schema.getBucketByNameIfExists(stripeBucketName(typeName, i));
+      if (bucket == null && i >= configuredStripes)
+        break;
+      pool.add(bucket != null && !ownedByAType.test(bucket.getFileId()) ? bucket : null);
+    }
+    // Trailing gaps below the configured count carry no bucket, nor does a slot a type owns
+    int size = pool.size();
+    while (size > 0 && pool.get(size - 1) == null)
+      --size;
+    return size == 0 ? EMPTY_POOL : pool.subList(0, size).toArray(new Bucket[size]);
   }
 
   /**
@@ -154,7 +228,9 @@ public class StripedEdgeList extends EdgeLinkedList {
     if (ready)
       return true;
 
-    if (database.getEmbedded() == database) {
+    // The commit of a linked database writes here holding the read lock (#15819): deferred, as in a wrapped database
+    final boolean linkedCommit = database.getTransactionIfExists() instanceof TransactionContext tx && tx.isApplyingLinkedChanges();
+    if (database.getEmbedded() == database && !linkedCommit) {
       // EMBEDDED: SCHEMA OPS ARE LOCAL AND NON-TRANSACTIONAL, SAFE TO CREATE INLINE. Why this is safe mid-user-
       // transaction: bucket creation applies immediately to the local schema (its durability is independent of
       // the open data transaction), there is no replication ordering to violate (the HA hazard the deferred
@@ -171,7 +247,7 @@ public class StripedEdgeList extends EdgeLinkedList {
       }
     }
 
-    // WRAPPED (SERVER/HA) DATABASE: DEFER THE DDL OUTSIDE THE CURRENT TRANSACTION. The guard key is released
+    // WRAPPED (SERVER/HA) DATABASE, OR THE COMMIT OF A LINKED ONE: DEFER THE DDL OUTSIDE THE CURRENT TRANSACTION. The guard key is released
     // in the helper thread's finally: if that thread ever HUNG inside the schema call (rather than throwing),
     // the key would stay pinned and the type could not promote until restart - acceptable, because a hung
     // schema operation means the database has bigger problems than a deferred promotion, and promotion is a
@@ -253,6 +329,11 @@ public class StripedEdgeList extends EdgeLinkedList {
 
   @Override
   public void add(final RID edgeRID, final RID vertexRID) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null)
+      // #15840: whichever way this append is committed, the vertex must not have been deleted meanwhile
+      tx.noteEdgeListOwner(vertex.getIdentity());
+
     // FAST PATH: use the read-only directory view. A possibly stale stripe head is SAFE - an in-place append
     // into an older chunk lands mid-chain, which is valid for the unordered edge list - and crucially the
     // directory page is neither anchored nor modified, so a plain append never takes the directory file's
@@ -309,10 +390,11 @@ public class StripedEdgeList extends EdgeLinkedList {
     if (!chunk.add(edgeRID, vertexRID))
       return false;
     database.updateRecord(chunk);
-    // Commutative in-chunk append: track it so a commit-time page conflict rebases instead of retrying.
+    // Commutative in-chunk append: track it so a commit-time page conflict rebases instead of retrying. With the vertex and the
+    // direction of the list, so the rebase can check the chunk is still in it (#11591).
     final TransactionContext tx = database.getTransactionIfExists();
     if (tx != null)
-      tx.trackEdgeAppend(chunk.getIdentity(), edgeRID, vertexRID);
+      tx.trackEdgeAppend(chunk.getIdentity(), edgeRID, vertexRID, vertex.getIdentity(), direction == Vertex.DIRECTION.OUT);
     return true;
   }
 
@@ -332,6 +414,12 @@ public class StripedEdgeList extends EdgeLinkedList {
     return iterator;
   }
 
+  /** Interleaved, so a caller that looks for recent entries finds them without walking whole stripes first. */
+  @Override
+  public Iterator<Pair<RID, RID>> wholeEntryIterator() {
+    return interleaved(EdgeLinkedList::wholeEntryIterator, true);
+  }
+
   @Override
   public Iterator<Edge> edgeIterator(final String... edgeTypes) {
     return interleaved(chain -> chain.edgeIterator(edgeTypes));
@@ -348,10 +436,10 @@ public class StripedEdgeList extends EdgeLinkedList {
    * stripe's worth of edges pointing at a record that is gone - the same reasoning as {@code chainsForNeighbour}.
    */
   @Override
-  public Iterator<Edge> edgeIteratorForRemoval() {
+  Iterator<Edge> edgeIteratorForRemoval(final DeletedSelfLoops deletedSelfLoops) {
     final MultiIterator<Edge> iterator = new MultiIterator<>();
     for (final EdgeLinkedList chain : allChains(true))
-      iterator.addIterator(chain.edgeIterator());
+      iterator.addIterator(chain.edgeIteratorForRemoval(deletedSelfLoops));
     return iterator;
   }
 
@@ -375,11 +463,24 @@ public class StripedEdgeList extends EdgeLinkedList {
       }
   }
 
+  /**
+   * Only the stripe of each generation that can hold {@code neighbor} ({@link #chainsForNeighbour}): the other stripes
+   * hold no entry for it, and loading their heads cost a page each on every probe of a bound pair (issue #14851). Newest
+   * generation first, the order of the read walks and of {@link #removeEdge}.
+   * <p>
+   * STRICT, like {@link #containsVertex}: this walk answers the same question for {@code GraphEngine.getEdgesConnectedTo},
+   * which feeds MERGE dedup and the bound-pair expand, so a stripe head that is not visible yet is a retryable conflict and
+   * not a missing edge. Before, it walked every stripe best-effort and skipped such a head silently.
+   */
   @Override
   public Iterator<Edge> edgeIteratorConnectedTo(final RID neighbor, final String... edgeTypes) {
+    final List<EdgeLinkedList> chains = chainsForNeighbour(neighbor);
+    final int size = chains.size();
+    if (size == 1)
+      return chains.getFirst().edgeIteratorConnectedTo(neighbor, edgeTypes);
     final MultiIterator<Edge> iterator = new MultiIterator<>();
-    for (final EdgeLinkedList chain : allChains(false))
-      iterator.addIterator(chain.edgeIteratorConnectedTo(neighbor, edgeTypes));
+    for (int i = size - 1; i >= 0; i--)
+      iterator.addIterator(chains.get(i).edgeIteratorConnectedTo(neighbor, edgeTypes));
     return iterator;
   }
 
@@ -393,6 +494,52 @@ public class StripedEdgeList extends EdgeLinkedList {
     // Interleaved like vertexIterator: this is the same walk with the vertex records left unloaded
     // (GraphEngine.getConnectedVertexRIDs), so swapping one for the other must not change the order.
     return interleaved(chain -> chain.ridIterator(edgeTypes));
+  }
+
+  @Override
+  public EdgeEntryRIDIterator entryRidIterator(final String... edgeTypes) {
+    // The same walk as ridIterator, in the same order, and the edge of an entry is asked of the chain that returned it
+    final MultiIterator<RID> entries = interleaved(chain -> chain.entryRidIterator(edgeTypes));
+    return new EdgeEntryRIDIterator() {
+      @Override
+      public boolean hasNext() {
+        return entries.hasNext();
+      }
+
+      @Override
+      public RID next() {
+        return entries.next();
+      }
+
+      @Override
+      public RID getEdgeRID() {
+        Iterator<RID> source = entries.getLastSource();
+        while (source instanceof InterleavedIterator<RID> interleaved)
+          source = interleaved.getLastSource();
+        if (source instanceof EdgeEntryRIDIterator entry)
+          return entry.getEdgeRID();
+        throw new IllegalStateException("No entry: next() has not returned one yet");
+      }
+    };
+  }
+
+  /**
+   * Unlike {@link #entryRidIterator}, a stripe chain whose head cannot be loaded is not skipped: the list is answered null,
+   * not as the shorter list the other chains make. The chains are concatenated, one live cursor at a time, since a caller
+   * counting the entries has no use for the interleaved order.
+   */
+  @Override
+  Iterator<RID> wholeEntryRidIterator() {
+    final List<EdgeLinkedList> chains;
+    try {
+      chains = allChains(true);
+    } catch (final ConcurrentModificationException e) {
+      return null;
+    }
+    final MultiIterator<RID> entries = new MultiIterator<>();
+    for (final EdgeLinkedList chain : chains)
+      entries.addIterator(chain.entryRidIterator());
+    return entries;
   }
 
   @Override
@@ -450,21 +597,40 @@ public class StripedEdgeList extends EdgeLinkedList {
   }
 
   @Override
+  public void countInto(final EdgeBucketMask[] edgeMasks, final EdgeBucketMask[] neighborMasks, final boolean[] skipSelfLoops,
+      final long[] counts) {
+    for (final EdgeLinkedList chain : allChains(false))
+      chain.countInto(edgeMasks, neighborMasks, skipSelfLoops, counts);
+  }
+
+  @Override
   public JSONArray toJSON() {
     final JSONArray array = new JSONArray();
     for (final EdgeLinkedList chain : allChains(false)) {
       final JSONArray chainArray = chain.toJSON();
       for (int i = 0; i < chainArray.length(); ++i)
-        array.put(chainArray.getString(i));
+        array.put(chainArray.getJSONObject(i));
     }
     return array;
   }
 
   @Override
-  public void removeEdge(final Edge edge) {
-    // The edge lives in the stripe of its neighbour (per generation); the non-owning candidate chains no-op.
-    for (final EdgeLinkedList chain : chainsForNeighbour(direction == Vertex.DIRECTION.OUT ? edge.getIn() : edge.getOut()))
-      chain.removeEdge(edge);
+  public int removeEdge(final Edge edge) {
+    // The edge lives in the stripe of its neighbour (per generation); the non-owning candidate chains no-op. Stop at the
+    // first chain that removed an entry: a regular edge's RID is in one chain only, and a lightweight edge is located by
+    // (edge type bucket, neighbour), which every generation holding a twin matches - walking on would remove one twin per
+    // generation instead of the single entry the classic layout removes (#10314).
+    // NEWEST generation first, the order of the read walks (#14685): a twin has no identity of its own, so the entry removed is
+    // the first match in this order. A delete during a walk of this list then removes the twin the walk gave, as the classic
+    // layout does from its newest segment. Oldest first removed a twin the walk had not reached yet, and the walk then missed
+    // the twin it gave.
+    final List<EdgeLinkedList> chains = chainsForNeighbour(direction == Vertex.DIRECTION.OUT ? edge.getIn() : edge.getOut());
+    for (int i = chains.size() - 1; i >= 0; i--) {
+      final int removed = chains.get(i).removeEdge(edge);
+      if (removed > 0)
+        return removed;
+    }
+    return 0;
   }
 
   @Override
@@ -489,7 +655,7 @@ public class StripedEdgeList extends EdgeLinkedList {
     final TransactionContext tx = database.getTransactionIfExists();
     if (tx != null)
       tx.poisonEdgeAppendPage(directory.getIdentity());
-    directory.delete();
+    database.getGraphEngine().deleteEdgeListRecord(directory);
   }
 
   /**
@@ -529,15 +695,19 @@ public class StripedEdgeList extends EdgeLinkedList {
    * {@code d x size}, for the whole walk: every bounded read gets rank fidelity in proportion to what it asked
    * for, without anyone having to tell the edge list what the query's LIMIT was.
    */
-  private <T> Iterator<T> interleaved(final ChainIteratorFactory<T> factory) {
+  private <T> MultiIterator<T> interleaved(final ChainIteratorFactory<T> factory) {
+    // NOT strict: a read tolerates a chain whose head is not visible yet, see addChain.
+    return interleaved(factory, false);
+  }
+
+  private <T> MultiIterator<T> interleaved(final ChainIteratorFactory<T> factory, final boolean strict) {
     final MultiIterator<T> iterator = new MultiIterator<>();
     final List<EdgeLinkedList> chains = new ArrayList<>();
     final long rounds = database.getConfiguration().getValueAsInteger(GlobalConfiguration.GRAPH_SUPERNODE_INTERLEAVE_ROUNDS);
     for (int g = directory.getGenerationCount() - 1; g >= 0; g--) {
       chains.clear();
       for (int s = 0; s < directory.getStripes(g); s++)
-        // NOT strict: a read tolerates a chain whose head is not visible yet, see addChain.
-        addChain(chains, directory.getHead(g, s), false);
+        addChain(chains, directory.getHead(g, s), strict);
 
       final int size = chains.size();
       if (size == 0)
@@ -600,7 +770,9 @@ public class StripedEdgeList extends EdgeLinkedList {
     if (headRID == null)
       return;
     try {
-      chains.add(new EdgeLinkedList(vertex, direction, (EdgeSegment) database.lookupByRID(headRID, true)));
+      final EdgeLinkedList chain = new EdgeLinkedList(vertex, direction, (EdgeSegment) database.lookupByRID(headRID, true));
+      chain.shareCensusWith(this);
+      chains.add(chain);
     } catch (final RecordNotFoundException e) {
       if (strict)
         // MUTATING (or dedup-feeding) caller: skipping the chain would silently commit an incomplete operation

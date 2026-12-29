@@ -20,20 +20,16 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.BootstrapFingerprint;
-import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
-import com.arcadedb.server.ServerDatabase;
+import com.arcadedb.server.PeerRequest;
 import com.arcadedb.server.http.handler.LeaderDial;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
 
-import java.io.File;
 import java.io.IOException;
-import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -105,6 +101,10 @@ import java.util.logging.Level;
  */
 class BootstrapElection {
 
+  /** How long the transfer to the elected source waits for it to be proven reachable (issue #8714). */
+  static final long REACHABILITY_WAIT_MS = 2_000L;
+  private static final long REACHABILITY_POLL_MS = 100L;
+
   /**
    * Single attempt outcome. Used by tests; production code only inspects {@link #COMMITTED} vs
    * the rest to know whether the protocol can stop running on subsequent leader changes.
@@ -136,6 +136,14 @@ class BootstrapElection {
   static final String PASS_DATABASES = "databases";
   static final String PASS_COMMITTED = "committed";
 
+  /**
+   * Member of one database of a {@code /bootstrap-state} answer, beside {@code fingerprint} and {@code lastTxId} (issue
+   * #15924): {@code false} when the fingerprint was computed over files that may miss a committed page. Sent only then.
+   * Absent from the answer of a node that predates it, and from every settled one, which both read as {@code true}; a
+   * reader that predates it ignores it. The two older members mean what they always meant.
+   */
+  static final String STATE_SETTLED = "settled";
+
   private final RaftHAServer            haServer;
   private final ArcadeDBServer          server;
   // Tracks per-database whether the bootstrap protocol has been attempted in this leader's
@@ -163,6 +171,11 @@ class BootstrapElection {
   // HA_BOOTSTRAP_TIMEOUT_MS (default 120s); capping each attempt lets an unreachable/slow peer be
   // retried rather than consuming the whole budget in one hung attempt.
   long                                  probeAttemptTimeoutMs         = 5_000L;
+  // What the elected source gives its own copies to settle before it commits their baselines, on top of the wait of
+  // the sample itself and shared by the databases of one pass (issue #15924). A failed page write is retried every
+  // second, so this covers a disk that refused a write once; one that keeps refusing costs the pass this much, once.
+  // Package-private and non-final so tests can shorten it.
+  long                                  resettleMaxWaitMs             = 2 * BootstrapFingerprint.SETTLE_MAX_WAIT_MILLIS;
 
   BootstrapElection(final RaftHAServer haServer, final ArcadeDBServer server) {
     this.haServer = haServer;
@@ -254,8 +267,48 @@ class BootstrapElection {
   }
 
   /**
+   * The targeted transfer to the elected source, screened and budgeted like the hand-off drivers (issue #8714). While a
+   * targeted transfer is pending Ratis refuses every write on this leader, so a source that died after answering the
+   * collection must not hold the whole bootstrap timeout: the budget is the slice a hand-off candidate gets
+   * ({@link RaftClusterManager#candidateTransferBudgetMs}), and the transfer is only issued once the source is proven
+   * reachable by {@link RaftHAServer#followerContactPeers()}, waiting at most {@link #REACHABILITY_WAIT_MS} for the
+   * first acknowledgement of this leader's term.
+   *
+   * @throws IllegalStateException if the source is not proven reachable, so the pass fails and is retried next term
+   */
+  void transferToElectedSource(final String sourceId, final long timeoutMs) {
+    transferToElectedSource(sourceId, timeoutMs, REACHABILITY_WAIT_MS);
+  }
+
+  void transferToElectedSource(final String sourceId, final long timeoutMs, final long reachabilityWaitMs) {
+    transferToElectedSource(sourceId, timeoutMs, reachabilityWaitMs, () -> {
+    });
+  }
+
+  /** As above, running {@code beforeTransfer} once the source is proven reachable and just before the transfer is issued. */
+  void transferToElectedSource(final String sourceId, final long timeoutMs, final long reachabilityWaitMs,
+      final Runnable beforeTransfer) {
+    final long budgetMs = RaftClusterManager.candidateTransferBudgetMs(timeoutMs, timeoutMs);
+    final long reachabilityDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.min(budgetMs, reachabilityWaitMs));
+    // Follower contact only, not the service-gap screen of handoffReachablePeers(): during bootstrap every node may
+    // report a gap for a database it has not loaded yet, and the elected source is chosen for its data, not its readiness.
+    while (!haServer.followerContactPeers().contains(sourceId)) {
+      if (System.nanoTime() - reachabilityDeadline >= 0)
+        throw new IllegalStateException("elected source " + sourceId + " is not reachable from this leader");
+      try {
+        Thread.sleep(REACHABILITY_POLL_MS);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException("interrupted while waiting for elected source " + sourceId, e);
+      }
+    }
+    beforeTransfer.run();
+    haServer.transferLeadership(sourceId, budgetMs);
+  }
+
+  /**
    * Holds this node's own copies of {@code dbNames} for the pass {@code passId} it is running (issue #8409), with no
-   * deadline at all - see {@link ArcadeStateMachine#holdOwnBootstrapPass}.
+   * deadline at all - see {@link BootstrapPasses#holdOwnBootstrapPass}.
    * <p>
    * A follower's hold needs a deadline because a leader that dies mid-pass sends it no conclusion. This hold is taken
    * by the pass itself, on its own thread, and every way out of {@link #runIfEligible} settles it: the conclusion in
@@ -331,7 +384,8 @@ class BootstrapElection {
           final boolean https = url.startsWith("https://");
           if (https && client == null)
             continue;
-          final HttpRequest request = bootstrapStateRequestTo(url, haServer.getClusterToken(), probeAttemptTimeoutMs, body);
+          final HttpRequest request = bootstrapStateRequestTo(url, useSSL, haServer.getClusterToken(), probeAttemptTimeoutMs,
+              body);
           sends.add((https ? client : HTTP).sendAsync(request, HttpResponse.BodyHandlers.ofString()));
           sentTo.add(peerByUrl.get(url));
         }
@@ -417,7 +471,13 @@ class BootstrapElection {
     if (commitIndex < 0L)
       return false; // division not ready / transient read failure: never treat as an empty log (#4800)
     final ArcadeStateMachine stateMachine = haServer.getStateMachine();
-    return stateMachine != null && stateMachine.hasNeverAppliedApplicationEntry();
+    if (stateMachine == null)
+      return false;
+    // A node whose Raft storage was formatted can lead a cluster that kept its log (issue #16213): it received the entries, and
+    // may not have applied them yet. Its file no longer closes the gate, so the entries must: a ready leader has applied them
+    if (stateMachine.appliedIndexes.arePositionsOfUnverifiedLog() && !MaterializedViewRecovery.awaitLeaderReady(haServer))
+      return false;
+    return stateMachine.hasNeverAppliedApplicationEntry();
   }
 
   /**
@@ -495,9 +555,8 @@ class BootstrapElection {
     }
 
     // The fallback is the rule, but it is not silent: these probes carry the cluster token, and an operator who
-    // set arcadedb.ssl.enabled has no other way to learn that some of them went out in the clear (issue #7546).
-    if (useSSL && peerAddresses.values().stream().anyMatch(url -> url.startsWith("http://")))
-      PlainHttpFallbackNotice.sayOnce(BootstrapElection.class, "probing its bootstrap-state");
+    // set arcadedb.ssl.enabled has no other way to learn that some of them went out in the clear (issue #7546). It is
+    // said by PeerRequest as each probe is built, in queryPeer (issue #9999).
 
     // One client for the whole fan-out, closed when it has finished. collectRemoteStatesWithRetry cancels a
     // timed-out future rather than waiting on it, so a send CAN still be running when close() is reached;
@@ -720,22 +779,23 @@ class BootstrapElection {
    * {@link #fetchBootstrapState}, so both reach the endpoint with the same credentials (issue #6124) and
    * on the same scheme (issue #7563).
    */
-  static HttpRequest bootstrapStateRequestTo(final String url, final String clusterToken, final long timeoutMs) {
-    return bootstrapStateRequestTo(url, clusterToken, timeoutMs, "{}");
+  static HttpRequest bootstrapStateRequestTo(final String url, final boolean sslEnabled, final String clusterToken,
+      final long timeoutMs) {
+    return bootstrapStateRequestTo(url, sslEnabled, clusterToken, timeoutMs, "{}");
   }
 
-  /** As {@link #bootstrapStateRequestTo(String, String, long)}, carrying {@code body} (issue #8368). */
-  static HttpRequest bootstrapStateRequestTo(final String url, final String clusterToken, final long timeoutMs,
-      final String body) {
-    final HttpRequest.Builder builder = HttpRequest.newBuilder()
-        .uri(URI.create(url))
+  /**
+   * As {@link #bootstrapStateRequestTo(String, boolean, String, long)}, carrying {@code body} (issue #8368).
+   * {@code sslEnabled} is this node's {@code arcadedb.ssl.enabled}: a plain {@code url} under it is a fallback, and is
+   * said (issue #9999).
+   */
+  static HttpRequest bootstrapStateRequestTo(final String url, final boolean sslEnabled, final String clusterToken,
+      final long timeoutMs, final String body) {
+    return PeerRequest.newRequest(url, sslEnabled, BootstrapElection.class, "probing its bootstrap-state", clusterToken)
         .timeout(Duration.ofMillis(timeoutMs))
         .header("Content-Type", "application/json")
-        .POST(HttpRequest.BodyPublishers.ofString(body));
-    if (clusterToken != null && !clusterToken.isBlank())
-      builder.header("X-ArcadeDB-Cluster-Token", clusterToken);
-    builder.header("X-ArcadeDB-Forwarded-User", "root");
-    return builder.build();
+        .POST(HttpRequest.BodyPublishers.ofString(body))
+        .build();
   }
 
   /**
@@ -749,7 +809,7 @@ class BootstrapElection {
    * still a live shape, and the test predates this change.
    */
   static HttpRequest bootstrapStateRequest(final String httpAddr, final String clusterToken, final long timeoutMs) {
-    return bootstrapStateRequestTo(chooseUrl(httpAddr, null, false), clusterToken, timeoutMs);
+    return bootstrapStateRequestTo(chooseUrl(httpAddr, null, false), false, clusterToken, timeoutMs);
   }
 
   /**
@@ -772,7 +832,7 @@ class BootstrapElection {
   /**
    * Parses a {@code /bootstrap-state} response body into the reported {@code (fingerprint, lastTxId)}
    * per database, restricted to {@code dbFilter}. Throws on a malformed body; callers decide whether
-   * that is retryable.
+   * that is retryable. A database without the {@link #STATE_SETTLED} member is a settled one (issue #15924).
    */
   static Map<String, ArcadeStateMachine.BootstrapBaseline> parseBootstrapState(final String body,
       final Set<String> dbFilter) {
@@ -789,7 +849,8 @@ class BootstrapElection {
       final String name = db.getString("name");
       if (dbFilter != null && !dbFilter.contains(name))
         continue;
-      result.put(name, new ArcadeStateMachine.BootstrapBaseline(db.getString("fingerprint"), db.getLong("lastTxId")));
+      result.put(name, new ArcadeStateMachine.BootstrapBaseline(db.getString("fingerprint"), db.getLong("lastTxId"),
+          db.getBoolean(STATE_SETTLED, true)));
     }
     return result;
   }
@@ -808,10 +869,8 @@ class BootstrapElection {
     final String url = chooseUrl(httpAddr, httpsAddr, useSSL);
     if (url == null)
       return null;
-    if (useSSL && url.startsWith("http://"))
-      PlainHttpFallbackNotice.sayOnce(BootstrapElection.class, "probing its bootstrap-state");
     try {
-      final HttpRequest request = bootstrapStateRequestTo(url, clusterToken, timeoutMs);
+      final HttpRequest request = bootstrapStateRequestTo(url, useSSL, clusterToken, timeoutMs);
       // Bounded by sendBounded rather than by the request timeout alone, which on JDK 21-25 stops at the response
       // headers: a leader that stalls inside its body would otherwise park the state-machine thread asking for its
       // bootstrap baselines with no bound at all (issue #8472).
@@ -859,7 +918,18 @@ class BootstrapElection {
     return queryPeer(peerId, url, dbFilter, attemptTimeoutMs, httpsClient, "{}");
   }
 
-  /** As above, with the probe carrying {@code body} - the pass's announce, from {@link #collectStates}. */
+  /**
+   * This node's {@code arcadedb.ssl.enabled}: under it a probe to a plain URL is a fallback (issue #9999). {@code false}
+   * with no server, which only a unit test that builds the election without one has.
+   */
+  private boolean sslEnabled() {
+    return server != null && server.getConfiguration().getValueAsBoolean(GlobalConfiguration.NETWORK_USE_SSL);
+  }
+
+  /**
+   * As {@link #queryPeer(RaftPeerId, String, Set, long, HttpClient)}, with the probe carrying {@code body} - the pass's
+   * announce, from {@link #collectStates}.
+   */
   CompletableFuture<ProbeOutcome> queryPeer(final RaftPeerId peerId, final String url, final Set<String> dbFilter,
       final long attemptTimeoutMs, final HttpClient httpsClient, final String body) {
     final boolean https = url.startsWith("https://");
@@ -874,7 +944,8 @@ class BootstrapElection {
       return CompletableFuture.completedFuture(
           ProbeOutcome.fatal("no HTTPS client could be built from the cluster truststore"));
 
-    final HttpRequest request = bootstrapStateRequestTo(url, haServer.getClusterToken(), attemptTimeoutMs, body);
+    final HttpRequest request = bootstrapStateRequestTo(url, sslEnabled(), haServer.getClusterToken(), attemptTimeoutMs,
+        body);
 
     return (https ? httpsClient : HTTP).sendAsync(request, HttpResponse.BodyHandlers.ofString())
         .thenApply(resp -> {
@@ -930,7 +1001,8 @@ class BootstrapElection {
 
       final Map<String, PeerState> result = new HashMap<>();
       for (final Map.Entry<String, ArcadeStateMachine.BootstrapBaseline> e : parseBootstrapState(json, dbFilter).entrySet())
-        result.put(e.getKey(), new PeerState(peerId, e.getKey(), e.getValue().fingerprint(), e.getValue().lastTxId()));
+        result.put(e.getKey(), new PeerState(peerId, e.getKey(), e.getValue().fingerprint(), e.getValue().lastTxId(),
+            e.getValue().settled()));
       return ProbeOutcome.ok(result);
     } catch (final Exception e) {
       return ProbeOutcome.retryable(MALFORMED_ANSWER + e.getMessage());
@@ -940,18 +1012,19 @@ class BootstrapElection {
   /** Prefix of the {@link ProbeOutcome#detail()} {@link #probeOutcomeOf} gives an answer it cannot parse. */
   static final String MALFORMED_ANSWER = "malformed JSON: ";
 
-  private Map<String, PeerState> computeLocalStates(final RaftPeerId localId, final Set<String> dbFilter) {
+  // @VisibleForTesting
+  Map<String, PeerState> computeLocalStates(final RaftPeerId localId, final Set<String> dbFilter) {
     final Map<String, PeerState> result = new HashMap<>();
-    for (final String dbName : server.getDatabaseNames()) {
+    final long settleDeadline = System.currentTimeMillis() + BootstrapFingerprint.SETTLE_MAX_WAIT_MILLIS;
+    for (final String dbName : server.getOpenOrIdleDatabaseNames()) {
       if (!dbFilter.contains(dbName))
         continue;
       try {
-        final ServerDatabase serverDb = server.getDatabase(dbName);
-        final DatabaseInternal embedded = serverDb.getWrappedDatabaseInstance().getEmbedded();
-        if (!(embedded instanceof LocalDatabase localDb))
+        final ArcadeStateMachine.BootstrapBaseline local = ArcadeStateMachine.localBootstrapState(server.getDatabaseForOperator(dbName),
+            BootstrapDivergenceCheck.settleBudget(settleDeadline));
+        if (local == null)
           continue;
-        final String fp = BootstrapFingerprint.compute(new File(localDb.getDatabasePath()));
-        result.put(dbName, new PeerState(localId, dbName, fp, localDb.getLastTransactionId()));
+        result.put(dbName, new PeerState(localId, dbName, local.fingerprint(), local.lastTxId(), local.settled()));
       } catch (final Exception e) {
         LogManager.instance().log(this, Level.WARNING,
             "Bootstrap: cannot compute local state for '%s': %s", dbName, e.getMessage());
@@ -962,8 +1035,8 @@ class BootstrapElection {
 
   private List<String> collectLocalDatabaseNames() {
     final List<String> out = new ArrayList<>();
-    for (final String dbName : server.getDatabaseNames())
-      if (!dbName.startsWith("."))
+    for (final String dbName : server.getOpenOrIdleDatabaseNames())
+      if (!ArcadeDBServer.isReservedDatabaseName(dbName))
         out.add(dbName);
     return out;
   }
@@ -1002,13 +1075,18 @@ class BootstrapElection {
       final Set<String> toHold = new HashSet<>(states.keySet());
       toHold.addAll(held);
       final ArcadeStateMachine stateMachine = haServer.getStateMachine();
-      if (stateMachine != null)
-        stateMachine.announceBootstrapPass(passId, toHold, 2L * timeoutMs);
+      // Announced only once the source is proven reachable, so a screen that refuses leaves the unbounded self-hold alone.
+      // Deliberately not rolled back if the transfer itself then fails: that is the behaviour of a failed transfer before #8714
+      final Runnable announce = () -> {
+        if (stateMachine != null)
+          stateMachine.announceBootstrapPass(passId, toHold, 2L * timeoutMs);
+      };
       try {
-        haServer.transferLeadership(source.toString(), timeoutMs);
+        transferToElectedSource(source.toString(), timeoutMs, REACHABILITY_WAIT_MS, announce);
       } catch (final Exception e) {
         LogManager.instance().log(this, Level.WARNING,
-            "Bootstrap: leadership transfer to %s failed: %s; will retry next term", source, e.getMessage());
+            "Bootstrap: leadership transfer to %s failed or was not issued (a slow source may exceed its budget slice): %s; "
+                + "will retry next term", source, e.getMessage());
         throw new RuntimeException(e);
       }
       return Outcome.TRANSFERRED;
@@ -1019,8 +1097,17 @@ class BootstrapElection {
     boolean anyCommitted = false;
     final List<String> dbNames = new ArrayList<>(states.keySet());
     Collections.sort(dbNames);
+
+    // Every sample is settled BEFORE the first baseline is committed (issue #15924): the apply of that one closes first
+    // formation, so a database left out of this pass gets no baseline from a later one.
+    final Map<String, PeerState> toCommit = settledLocalStates(states, dbNames, localId);
+
     for (final String dbName : dbNames) {
-      final PeerState local = localStateFor(states.get(dbName), localId);
+      final PeerState sampled = localStateFor(states.get(dbName), localId);
+      final PeerState local = sampled == null ? null : toCommit.get(dbName);
+      if (sampled != null && local == null)
+        // Not settled, said by settledLocalStates
+        continue;
       if (local == null || local.lastTxId < 0) {
         // The elected source contributes no usable bootstrap state for this database, so there is
         // nothing to seed from it and its baseline is skipped. This is only reachable when an operator
@@ -1117,6 +1204,65 @@ class BootstrapElection {
     return best;
   }
 
+  /**
+   * The local sample of every database the elected source reported, the unsettled ones taken again (issue #15924). A
+   * database whose sample is still not settled is left out, and gets no baseline.
+   * <p>
+   * An unsettled sample pairs the fingerprint of files that miss a committed page with a {@code lastTxId} that counts
+   * it. Committed as the baseline, it would make every follower holding the same data read its own copy as a
+   * mismatched one and download this node's, and would be recorded on every node as the content the cluster started
+   * from. So the pair is taken again, with a wait of its own: {@link #resettleMaxWaitMs}, shared by the databases of the
+   * pass. Nothing writes to these copies meanwhile, the pass holds them (issue #8409).
+   * <p>
+   * A copy that does not settle within that is on a disk that keeps refusing a write, or behind a flush suspended for
+   * longer than the pass can wait. Its baseline is skipped rather than the whole pass failed: the other databases are
+   * not held back by it, and a failed pass is only run again at the next leader change, which may never come. The
+   * followers keep their copies of it, as they do for a database the source reported no state for.
+   */
+  // @VisibleForTesting
+  Map<String, PeerState> settledLocalStates(final Map<String, List<PeerState>> states, final List<String> dbNames,
+      final RaftPeerId localId) {
+    final Map<String, PeerState> result = new HashMap<>();
+    long deadline = -1L;
+    for (final String dbName : dbNames) {
+      PeerState local = localStateFor(states.get(dbName), localId);
+      if (local == null)
+        continue;
+      if (!local.settled && local.lastTxId >= 0) {
+        if (deadline < 0)
+          deadline = System.currentTimeMillis() + resettleMaxWaitMs;
+        local = sampleLocalStateAgain(local, BootstrapDivergenceCheck.settleBudget(deadline));
+        if (!local.settled) {
+          LogManager.instance().log(this, Level.SEVERE,
+              """
+              Bootstrap: the copy of '%s' on the elected source %s still misses at least one committed page on disk \
+              (a page write failed, or the page flush did not drain; see the warnings logged before), so its \
+              fingerprint describes older files than its lastTxId=%d. No baseline is committed for it: the peers keep \
+              their own copies of it, which are NOT verified against this one. To make a peer adopt this node's copy \
+              once its disk accepts writes again, run POST /api/v1/cluster/resync/%s on that peer.""",
+              dbName, localId, local.lastTxId, dbName);
+          continue;
+        }
+      }
+      result.put(dbName, local);
+    }
+    return result;
+  }
+
+  /** The local sample of one database taken again, waiting up to {@code maxWaitMillis} for it to settle; the first one when it cannot be read. */
+  private PeerState sampleLocalStateAgain(final PeerState first, final long maxWaitMillis) {
+    try {
+      final ArcadeStateMachine.BootstrapBaseline again = ArcadeStateMachine.localBootstrapState(
+          server.getDatabaseForOperator(first.dbName), maxWaitMillis, true);
+      if (again != null)
+        return new PeerState(first.peerId, first.dbName, again.fingerprint(), again.lastTxId(), again.settled());
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Bootstrap: cannot compute local state for '%s' again: %s", first.dbName, e.getMessage());
+    }
+    return first;
+  }
+
   /** Returns the local peer's state for a database from its per-peer state list, or {@code null}. */
   private static PeerState localStateFor(final List<PeerState> peerStates, final RaftPeerId localId) {
     if (peerStates == null)
@@ -1138,8 +1284,17 @@ class BootstrapElection {
     return fingerprint.substring(0, 8) + "..." + fingerprint.substring(fingerprint.length() - 8);
   }
 
-  /** Per-peer per-database state collected during bootstrap. */
-  record PeerState(RaftPeerId peerId, String dbName, String fingerprint, long lastTxId) {
+  /**
+   * Per-peer per-database state collected during bootstrap.
+   *
+   * @param settled {@code false} when the fingerprint was computed over files that may miss a committed page (issue
+   *                #15924). The source is elected on {@code lastTxId} alone, so only the local sample's is read: the
+   *                pair the elected source commits
+   */
+  record PeerState(RaftPeerId peerId, String dbName, String fingerprint, long lastTxId, boolean settled) {
+    PeerState(final RaftPeerId peerId, final String dbName, final String fingerprint, final long lastTxId) {
+      this(peerId, dbName, fingerprint, lastTxId, true);
+    }
   }
 
   /** A single peer probe, injected so {@link #collectRemoteStatesWithRetry} is testable without HTTP. */

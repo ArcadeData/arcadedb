@@ -18,7 +18,6 @@
 package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.exception.TimeoutException;
-import com.arcadedb.function.DistinctNumericKey;
 import com.arcadedb.query.opencypher.InternalVariables;
 import com.arcadedb.query.opencypher.LoadCSVRowContext;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
@@ -26,6 +25,7 @@ import com.arcadedb.query.opencypher.ast.ReturnClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.LabelReplacements;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.HeapEstimator;
@@ -33,6 +33,7 @@ import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -62,6 +63,11 @@ public class WithStep extends AbstractExecutionStep {
   private final WithClause withClause;
   private final ExpressionEvaluator evaluator;
   private final boolean skipLimitDeferred;
+  // THE WHERE FILTERS THE ROWS LEFT BY THE SKIP AND THE LIMIT (ISSUE #11762)
+  private final boolean whereAfterPaging;
+  // SET BY THE PLANNER WHEN ANY WRITE PRECEDES THIS WITH (EVEN ONE AN EARLIER BARRIER COVERS, WHICH THEN DRAINS A SECOND TIME AT NO COST):
+  // A LIMIT 0 THEN STILL DRAINS ITS INPUT, WHICH IS WHAT RUNS THE WRITES BEHIND IT
+  private boolean drainOnZeroLimit;
 
   // THE KEYS A DISTINCT REMEMBERS, UNDER THE PER-OPERATION CAP AND THE HEAP BUDGET OF ALL THE QUERIES (ISSUES #8585,
   // #8591). ON THE STEP: THE CLOSE() OF A QUERY REACHES THE STEPS, NOT THEIR RESULT SETS
@@ -75,6 +81,12 @@ public class WithStep extends AbstractExecutionStep {
     // Defer SKIP/LIMIT to downstream steps when ORDER BY is present,
     // so sorting happens before pagination
     this.skipLimitDeferred = withClause.getOrderByClause() != null;
+    this.whereAfterPaging = withClause.isWhereAfterPaging();
+  }
+
+  /** Makes a {@code LIMIT 0} drain its input, like {@code LimitStep} does, so the writes behind it run. */
+  public void setDrainOnZeroLimit(final boolean drainOnZeroLimit) {
+    this.drainOnZeroLimit = drainOnZeroLimit;
   }
 
   @Override
@@ -86,10 +98,14 @@ public class WithStep extends AbstractExecutionStep {
       private final List<Result> buffer = new ArrayList<>();
       private int bufferIndex = 0;
       private boolean finished = false;
-      private final Set<List<Object>> seenResults = withClause.isDistinct() ? new HashSet<>() : null;
+      private final Set<GroupKeyValues> seenResults = withClause.isDistinct() ? new HashSet<>() : null;
+      // THE KEYS OF CONSECUTIVE ROWS: A VALUE THE ROW BEFORE HELD AS WELL IS NOT CANONICALIZED AND HASHED AGAIN (ISSUE #10254)
+      private GroupKeyValues.Builder distinctKeys;
       private final OperationHeapLimit distinctLimit = withClause.isDistinct() ? distinctHeapLimit(context, "WITH DISTINCT") : null;
       private int skipped = 0;
       private int returned = 0;
+      // The failure of a row met after others were projected into the buffer: raised once those are consumed (issue #13683)
+      private RuntimeException pendingFailure;
 
       @Override
       public boolean hasNext() {
@@ -97,8 +113,23 @@ public class WithStep extends AbstractExecutionStep {
           return true;
         }
 
+        if (pendingFailure != null) {
+          final RuntimeException failure = pendingFailure;
+          pendingFailure = null;
+          finish();
+          throw failure;
+        }
+
         if (finished) {
           return false;
+        }
+
+        // The input is asked from this frame, not from under fetchMore() and fillBuffer(): a chain of WITH clauses nests one pull
+        // per clause, so what is on that path is on the thread's stack once per clause. Without SKIP and LIMIT only, where
+        // fetchMore() asks the input before anything else; with them it may not ask it at all
+        if (withClause.getSkip() == null && withClause.getLimit() == null) {
+          openInput();
+          prevResults.hasNext();
         }
 
         // Fetch more results
@@ -114,11 +145,7 @@ public class WithStep extends AbstractExecutionStep {
         return buffer.get(bufferIndex++);
       }
 
-      private void fetchMore(final int n) {
-        buffer.clear();
-        bufferIndex = 0;
-
-        // Initialize prevResults on first call
+      private void openInput() {
         if (prevResults == null) {
           if (hasPrevious) {
             prevResults = prev.syncPull(context, nRecords);
@@ -147,6 +174,13 @@ public class WithStep extends AbstractExecutionStep {
             };
           }
         }
+      }
+
+      private void fetchMore(final int n) {
+        buffer.clear();
+        bufferIndex = 0;
+
+        openInput();
 
         // Evaluate SKIP/LIMIT expressions (only when not deferred to downstream)
         final Integer limit = !skipLimitDeferred && withClause.getLimit() != null
@@ -156,11 +190,41 @@ public class WithStep extends AbstractExecutionStep {
 
         // Check if LIMIT has been reached
         if (limit != null && returned >= limit) {
+          // LIMIT 0 returns nothing, but like LimitStep it still drains the input so the writes behind it run
+          if (limit == 0 && drainOnZeroLimit) {
+            final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+            while (prevResults.hasNext()) {
+              guard.check();
+              prevResults.next();
+            }
+          }
           finish();
           return;
         }
 
-        // Fetch up to n results from previous step
+        try {
+          fillBuffer(n, limit, skipVal);
+        } catch (final RuntimeException e) {
+          // The rows projected before the failing one are the consumer's first: the failure is raised when it reaches it, as a
+          // streaming executor does (issue #13683). A failure on the first row of the batch has nothing to hold back
+          if (buffer.isEmpty())
+            throw e;
+          pendingFailure = e;
+          return;
+        }
+
+        // Pulled one row at a time (a RowAtATimeStep after it, issue #13120), it does not look ahead for another row once it holds
+        // this one: the step before it can be one that buffers, and asking it pulls the next row through the write before it, which
+        // would run for that row before the clause after this WITH has written for the current one (issue #14476). The next
+        // call finds out when there is none, as it does for a row the WHERE refused
+        final boolean exhausted = (n > 1 || buffer.isEmpty()) && !prevResults.hasNext();
+        if (exhausted || (limit != null && returned >= limit)) {
+          finish();
+        }
+      }
+
+      /** Projects up to {@code n} rows of the previous step into the buffer, under the WHERE, DISTINCT, SKIP and LIMIT. */
+      private void fillBuffer(final int n, final Integer limit, final Integer skipVal) {
         while (buffer.size() < n && prevResults.hasNext()) {
           if (limit != null && returned >= limit)
             break;
@@ -174,19 +238,11 @@ public class WithStep extends AbstractExecutionStep {
             // Project the result
             final ResultInternal projectedResult = projectResult(inputResult);
 
-            // Apply WHERE clause filtering using a merged scope that contains
-            // both the pre-projection variables AND the projected aliases.
-            // In Cypher, WITH c WHERE r IS NULL can reference 'r' (pre-projection)
-            // and WITH a.name2 AS name WHERE name = 'B' can reference 'name' (projected).
-            if (withClause.getWhereClause() != null) {
-              final ResultInternal mergedScope = new ResultInternal();
-              for (final String prop : inputResult.getPropertyNames())
-                mergedScope.setProperty(prop, inputResult.getProperty(prop));
-              for (final String prop : projectedResult.getPropertyNames())
-                mergedScope.setProperty(prop, projectedResult.getProperty(prop));
-              if (!evaluateWhereClause(mergedScope))
-                continue;
-            }
+            // Apply WHERE clause filtering on the incoming scope merged with the projection. A WHERE after a SKIP or a
+            // LIMIT filters the paged rows instead (issue #11762): see below, or the steps the planner chains after the
+            // ORDER BY.
+            if (withClause.getWhereClause() != null && !whereAfterPaging && !passesWhere(inputResult, projectedResult))
+              continue;
 
             // Apply DISTINCT
             if (withClause.isDistinct()) {
@@ -203,15 +259,29 @@ public class WithStep extends AbstractExecutionStep {
               // (issue #6541).
               final List<String> names = new TreeSet<>(projectedResult.getPropertyNames()).stream()
                   .filter(name -> !InternalVariables.isInternal(name)).toList();
-              final List<Object> resultKey = DistinctNumericKey.buildKey(names, projectedResult::getProperty);
+              if (distinctKeys == null)
+                distinctKeys = new GroupKeyValues.Builder(names.size() * 2);
+              // A node a label write replaced is keyed by its original identity, so the rows projected before and after the
+              // write are one row (issue #10614)
+              final LabelReplacements replacements = LabelReplacements.existing(context);
+              final GroupKeyValues resultKey = replacements == null ?
+                  distinctKeys.build(names, projectedResult::getProperty) :
+                  distinctKeys.build(names, name -> replacements.distinctKey(projectedResult.getProperty(name)));
               if (!seenResults.add(resultKey))
                 continue;
-              distinctLimit.add(seenResults.size(), resultKey, HeapEstimator.HASH_ENTRY_BYTES);
+              distinctLimit.add(seenResults.size(), resultKey.canonicalValues(), HeapEstimator.HASH_ENTRY_BYTES);
             }
 
             // Apply SKIP (only when not deferred to downstream)
             if (skipVal != null && skipped < skipVal) {
               skipped++;
+              continue;
+            }
+
+            // The paging of a WITH without ORDER BY happens here, so does the WHERE that filters the paged rows: a row it refuses
+            // still counts against the LIMIT (issue #11762)
+            if (whereAfterPaging && !skipLimitDeferred && !passesWhere(inputResult, projectedResult)) {
+              returned++;
               continue;
             }
 
@@ -235,10 +305,6 @@ public class WithStep extends AbstractExecutionStep {
               cost += System.nanoTime() - begin;
           }
         }
-
-        if (!prevResults.hasNext() || (limit != null && returned >= limit)) {
-          finish();
-        }
       }
 
       // No more input row: the DISTINCT keys are not needed anymore, even if the consumer keeps the result set open
@@ -246,6 +312,7 @@ public class WithStep extends AbstractExecutionStep {
         finished = true;
         if (seenResults != null) {
           seenResults.clear();
+          distinctKeys = null;
           distinctLimit.release();
         }
       }
@@ -296,12 +363,18 @@ public class WithStep extends AbstractExecutionStep {
   }
 
   /**
-   * Evaluates WHERE clause predicate on the input result (before projection).
+   * Evaluates the WHERE predicate on a merged scope that holds both the pre-projection variables AND the projected aliases: in
+   * Cypher, {@code WITH c WHERE r IS NULL} can reference {@code r} (pre-projection) and {@code WITH a.name2 AS name WHERE
+   * name = 'B'} can reference {@code name} (projected).
    */
-  private boolean evaluateWhereClause(final Result inputResult) {
-    final BooleanExpression predicate =
-        withClause.getWhereClause().getConditionExpression();
-    return Boolean.TRUE.equals(predicate.evaluateTernary(inputResult, context));
+  private boolean passesWhere(final Result inputResult, final Result projectedResult) {
+    final ResultInternal mergedScope = new ResultInternal();
+    for (final String prop : inputResult.getPropertyNames())
+      mergedScope.setProperty(prop, inputResult.getProperty(prop));
+    for (final String prop : projectedResult.getPropertyNames())
+      mergedScope.setProperty(prop, projectedResult.getProperty(prop));
+    final BooleanExpression predicate = withClause.getWhereClause().getConditionExpression();
+    return Boolean.TRUE.equals(predicate.evaluateTernary(mergedScope, context));
   }
 
   @Override

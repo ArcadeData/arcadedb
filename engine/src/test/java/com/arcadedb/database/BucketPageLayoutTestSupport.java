@@ -37,8 +37,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Shared fixtures for the tests that drive a bucket page into a specific PHYSICAL layout - a full page, a page with
  * no free tail at all - and then assert what the engine made of it. Extracted once the third such test class
- * ({@code Issue6149PlaceholderPrefersChunksTest}, next to {@code Issue5279ConcurrentUpdateTest} and
- * {@code Issue6129ChunkedSlotMergeTest}) would have copied these verbatim for a fourth time.
+ * ({@code ChunkedRecordStorageTest.PlaceholderPrefersChunks}, next to {@code ConcurrentRecordWriteTest.ConcurrentUpdate} and
+ * {@code ChunkedRecordStorageTest.ChunkedSlotMerge}) would have copied these verbatim for a fourth time.
  * <p>
  * The layout these build is a contract of its own: change how a page fills up or how a spill claims the free tail,
  * and every test below has to be re-read, not just re-run. Keeping the fixtures in one place is what makes that
@@ -64,6 +64,11 @@ public abstract class BucketPageLayoutTestSupport extends TestHelper {
    * @return the RID of the last record that landed on page 0.
    */
   protected RID fillFirstPage(final String typeName) {
+    return fillFirstPage(database, typeName);
+  }
+
+  /** {@link #fillFirstPage(String)} on a given database, for tests that do not extend this class (Tasks 15 and 19 of plan 3). */
+  public static RID fillFirstPage(final Database database, final String typeName) {
     final String filler = "f".repeat(8 * 1024);
     final RID[] result = new RID[1];
     database.transaction(() -> {
@@ -99,10 +104,18 @@ public abstract class BucketPageLayoutTestSupport extends TestHelper {
    * @return the RID of the record that seals the page, so a caller can free the tail again by deleting it.
    */
   protected RID sealFirstPage(final String typeName) {
-    final RID last = fillFirstPage(typeName);
+    return sealFirstPage(database, typeName);
+  }
+
+  /**
+   * {@link #sealFirstPage(String)} on a given database, so that tests outside this class hierarchy (the columnar applier
+   * ones) build real placeholders the same way.
+   */
+  public static RID sealFirstPage(final Database database, final String typeName) {
+    final RID last = fillFirstPage(database, typeName);
     database.transaction(() -> last.asDocument(true).modify().set("v", "s".repeat(70 * 1024)).save());
 
-    final Map<String, Object> layout = bucketStats(typeName);
+    final Map<String, Object> layout = bucketStats(database, typeName);
     assertThat((Long) layout.get("totalMultiPageRecords"))
         .as("sealing page 0 of " + typeName + " requires the last record to spill into chunks, taking the free tail "
             + "with it - it did not: " + layout)
@@ -112,6 +125,11 @@ public abstract class BucketPageLayoutTestSupport extends TestHelper {
 
   /** Physical layout of a single-bucket type: how many records are placeholders, chunked, and so on. */
   protected Map<String, Object> bucketStats(final String typeName) {
+    return bucketStats(database, typeName);
+  }
+
+  /** {@link #bucketStats(String)} on a given database. */
+  public static Map<String, Object> bucketStats(final Database database, final String typeName) {
     final LocalBucket bucket = (LocalBucket) database.getSchema().getType(typeName).getBuckets(false).getFirst();
     final Map<String, Object>[] stats = new Map[1];
     database.transaction(() -> stats[0] = bucket.check(0, false));
@@ -135,8 +153,8 @@ public abstract class BucketPageLayoutTestSupport extends TestHelper {
    * the layout that produced #6217, and the one every chunked-read test needs. The RID at index {@code i} sits at
    * slot {@code i} of page 0.
    * <p>
-   * Lifted here from {@code Issue6217ChunkedReadFalseConflictTest} once
-   * {@code Issue6258ChunkedReadRetryAndCorruptionTest} needed the same layout.
+   * Lifted here from {@code ChunkedRecordStorageTest.ChunkedReadFalseConflict} once
+   * {@code ChunkedRecordStorageTest.ChunkedReadRetryAndCorruption} needed the same layout.
    */
   protected RID[] createChunkedRecords(final String typeName) {
     final RID[] rids = new RID[CHUNKED_RECORDS];
@@ -275,6 +293,35 @@ public abstract class BucketPageLayoutTestSupport extends TestHelper {
     final int slot = (int) (rid.getPosition() % maxRecordsInPageOf(rid));
     // PAGE_RECORD_TABLE_OFFSET == PAGE_RECORD_COUNT_IN_PAGE_OFFSET(0) + SHORT_SERIALIZED_SIZE; one uint per slot.
     return (int) page.readUnsignedInt(Binary.SHORT_SERIALIZED_SIZE + slot * Binary.INT_SERIALIZED_SIZE);
+  }
+
+  /**
+   * Gives {@code rid}'s slot back the size it would have had before #10859, when a record was padded to 5 bytes only: an
+   * empty document then took a slot of 7 bytes, smaller than the 9 of a placeholder pointer, which is the shape the
+   * small-slot tests (#10617, #10637, #10669, #10859) are about. Every database written before #10859 is full of them,
+   * and nothing writes them any more. Only the size marker is rewritten, as an in-place overwrite of a shorter record
+   * leaves it: the bytes the slot no longer declares stay where they are, a hole until the page is packed.
+   *
+   * @return the slot's footprint after the rewrite.
+   */
+  protected int shrinkToUnpaddedSize(final RID rid) {
+    final int[] footprint = new int[1];
+    database.transaction(() -> {
+      final DatabaseInternal db = (DatabaseInternal) database;
+      // A record never written, so its buffer is the serializer's own, not the padded one the slot was read into
+      final Document stored = rid.asDocument(true);
+      final MutableDocument fresh = database.newDocument(stored.getTypeName()).fromMap(stored.toMap(false));
+      final int unpadded = Math.max(5, db.getSerializer().serialize(db, fresh).size());
+      onSlot(rid, page -> {
+        final int offset = recordOffsetOf(page, rid);
+        final long[] size = page.readNumberAndSize(offset);
+        assertThat(size[0]).as("a plain record, padded to at least the unpadded size").isGreaterThanOrEqualTo(unpadded);
+        assertThat(page.writeNumber(offset, unpadded)).as("the size marker keeps its length").isEqualTo((int) size[1]);
+        footprint[0] = unpadded + (int) size[1];
+        return 0L;
+      });
+    });
+    return footprint[0];
   }
 
   /** Frees a slot without touching anything that references it: an interrupted repair, or physical corruption. */

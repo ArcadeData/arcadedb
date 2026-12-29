@@ -22,28 +22,92 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.index.IndexException;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalExecutionPlan;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.SqlAstInspector;
 
 import com.arcadedb.query.OperationType;
+import com.arcadedb.query.ProfiledLimitScope;
 import com.arcadedb.schema.TimeSeriesTypeBuilder;
 import com.arcadedb.utility.CollectionUtils;
+import com.arcadedb.utility.NumberUtils;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.IntFunction;
+import java.util.logging.Level;
 
 public class Statement extends SimpleNode {
+  /**
+   * How many attempts in all a query gets when the index its plan reads is gone by the time it starts (issue #9331). The last
+   * of them plans without the key indexes of the types it reads (issue #9615), see {@link #openResultSetPlanningAgainOnStaleIndex}.
+   */
+  protected static final int STALE_INDEX_PLAN_MAX_ATTEMPTS = 3;
+
+  /** The variable a sub-query reads the enclosing query through. */
+  static final String PARENT_VARIABLE = "$parent";
+
   // Only for internal use!!! (caching)
   public Statement originalStatement;
   public String    originalStatementAsString;
   public Limit     limit   = null;
   public Timeout   timeout = null;
+  // See isAnswerCappedAtProfiledQuota(): only ever set on a statement a script parsed for one execution
+  private boolean  answerCappedAtProfiledQuota;
   // Only for internal use: memo of CorrelatedSubQueryCache#isCacheable(this), null until first asked. The answer is a
   // reflective walk of this (immutable once parsed) tree, and the same parsed instance is handed out by the statement
   // cache to every execution of the same text, so it is computed once rather than on every execution.
   public volatile Boolean resultCacheable;
+  // Memo of what the statements nested in this one do (issue #9628): a reflective walk of the (immutable once parsed)
+  // tree, so computed once per parsed instance. Transient so the AST walkers never mistake it for part of the tree.
+  // Valid because nothing adds a statement to a parsed tree after it is classified: rewrites happen on the text before
+  // parsing and planners work on copy(), which starts with no memo.
+  private transient volatile NestedClassification nestedClassification;
+  // Memo of dottedFunctionNames(): the same reflective walk of the immutable tree, once per parsed instance
+  private transient volatile String[] dottedFunctionNames;
+  // Memo of positionalParameterBounds(): the same reflective walk of the immutable tree, once per parsed instance
+  private transient volatile ParameterBounds positionalParameterBounds;
+  // Memo of placeholders(): the ? and :name nodes of the tree, in the order the walk meets them, or null when it cannot be read
+  private transient volatile InputParameter[] placeholders;
+  // Set while the statement is built, before it is handed out, on a statement written with more literals than a shape records
+  // (issue #12605, see excludeFromPlanCache()). A copy of a statement whose plans can reach the cache carries it, since the
+  // planners work on copies of the nested statements: SELECT (its own plan) and UPDATE/DELETE (their source plan) do. A statement
+  // type that starts caching a plan of its own must be marked where the AST builder creates it (SQLASTBuilder.planned) and carry
+  // the mark in its copy() too
+  transient boolean excludedFromPlanCache;
+
+  /**
+   * How many positional values a statement must be bound to ({@code required}) and may be bound to ({@code accepted}).
+   *
+   * @param required the placeholders a positional binding must fill
+   * @param accepted the values it may hold, at least {@code required}
+   */
+  private record ParameterBounds(int required, int accepted) {
+  }
+
+  // a tree that could not be read: nothing is refused on a count that is not known
+  private static final ParameterBounds UNKNOWN_BOUNDS = new ParameterBounds(0, Integer.MAX_VALUE);
+
+  /**
+   * What the statements nested in a statement do, folded into the statement's own classification: whether they all
+   * write nothing, whether any changes the schema, and the operation types the statement reports once they are added.
+   */
+  private record NestedClassification(boolean idempotent, boolean ddl, Set<OperationType> operationTypes) {
+  }
 
   public Statement() {
   }
@@ -53,10 +117,22 @@ public class Statement extends SimpleNode {
   }
 
   /**
+   * The plain name of a {@code WITH} setting key, without the back-ticks a quoted identifier is written in. The key is an
+   * {@code Expression} wrapping an {@code Identifier}, and {@code Expression.toString()} renders it as written, so a name quoted
+   * because it is a reserved word, such as {@code `parallel`}, reached the importer with the back-ticks in it (issue #11367).
+   */
+  protected static String settingName(final Expression key) {
+    return key.isBaseIdentifier() ? key.getDefaultAlias().getStringValue() : key.toString();
+  }
+
+  /**
    * Renders a {@code WITH key = value, ...} clause for the statements that carry a free-form settings map
    * (REBUILD INDEX, REBUILD TYPE, IMPORT/EXPORT/BACKUP DATABASE). Appends nothing when {@code settings} is empty.
    * Shared so every one of them stays in sync: before this, {@code EXPORT}/{@code BACKUP DATABASE} and
    * {@code REBUILD INDEX} silently dropped their {@code WITH} clause when re-rendered to text (issue #6428).
+   * <p>
+   * Every such map must be insertion-ordered: a {@code HashMap} re-rendered the clause in an arbitrary order, and one that
+   * differed between a statement and its own copy (issue #9650).
    */
   protected static void appendWithSettings(final Map<Expression, Expression> settings, final Map<String, Object> params,
       final StringBuilder builder) {
@@ -72,6 +148,16 @@ public class Statement extends SimpleNode {
       builder.append(" = ");
       entry.getValue().toString(params, builder);
     }
+  }
+
+  /**
+   * A downsampling tier's trailing {@code OFFSET} clause, or nothing for the epoch-aligned grid (issue #8798). Signed,
+   * because the grammar allows a minus in front of the amount and a grid shifted the other way is the common case.
+   */
+  protected static String renderTierOffset(final long offsetMs) {
+    if (offsetMs == 0)
+      return "";
+    return " OFFSET " + (offsetMs < 0 ? "-" : "") + renderDuration(Math.abs(offsetMs));
   }
 
   /**
@@ -205,42 +291,486 @@ public class Statement extends SimpleNode {
     return createExecutionPlan(context);
   }
 
+  /**
+   * Plans the statement and runs the first batch of its plan; when an index the planner or a step reads has been dropped or
+   * rebuilt meanwhile (issue #9331) it plans the statement again. The planner validates an index, picks it, and reads it again
+   * a few calls later; the steps read it once more when they start. A concurrent {@code DROP INDEX} in any of those gaps left
+   * a plan that no longer matches the schema, and the {@link IndexException} reached the caller of a read-only query.
+   * <p>
+   * Only the planning and the first batch are covered: an index dropped after the first rows were returned surfaces as the
+   * {@link IndexException} of {@code FetchFromIndexStep}, which beats a silently short answer. Before the first row nothing has
+   * been returned, so running the statement again is safe (a function with side effects, such as {@code sequence.next()},
+   * would run twice, but the exception comes from the index, before the first row). {@link LocalResultSet} computes the first
+   * row when it is created, so that row is inside the loop.
+   * <p>
+   * {@code planner} answers the plan of each attempt, from 1 to {@link #STALE_INDEX_PLAN_MAX_ATTEMPTS}. Every attempt after the
+   * first plans without the cache, which may still hold the stale plan. Planning again picks the index of the same name when a
+   * concurrent DDL recreated it, and a DDL that keeps dropping and recreating it can take that one away too, attempt after
+   * attempt (issue #9615). The last attempt therefore plans without the key indexes of the types it reads, which no DDL can take
+   * away under it: a scan answers what such an index would have, slower.
+   *
+   * @param rowCap the rows the caller of the statement reads at most, handed to the plan of every attempt before the first row is
+   *               pulled (see {@link com.arcadedb.query.ResultRowCapScope}, issue #12016); {@code 0} for none
+   */
+  protected ResultSet openResultSetPlanningAgainOnStaleIndex(final IntFunction<InternalExecutionPlan> planner, final int rowCap) {
+    for (int attempt = 1; ; attempt++) {
+      InternalExecutionPlan plan = null;
+      try {
+        plan = planner.apply(attempt);
+        // Before the first row: the result set below pulls it (issue #12016)
+        if (rowCap > 0)
+          plan.applyRowCap(rowCap);
+        return new LocalResultSet(plan);
+      } catch (final IndexException e) {
+        if (attempt >= STALE_INDEX_PLAN_MAX_ATTEMPTS)
+          throw e;
+        // The last attempt reads the types without their key indexes: a full scan, worth a warning to an operator
+        final boolean lastAttemptNext = attempt + 1 >= STALE_INDEX_PLAN_MAX_ATTEMPTS;
+        LogManager.instance().log(this, lastAttemptNext ? Level.WARNING : Level.INFO,
+            "Planning the statement again after attempt %d%s, its index was dropped or rebuilt: %s", null, attempt,
+            lastAttemptNext ? " without the key indexes of its types (a scan)" : "", e.getMessage());
+        if (plan != null)
+          try {
+            plan.close();
+          } catch (final RuntimeException closeFailure) {
+            // The stale index is the reason for the retry, not the close of the plan it spoiled
+            e.addSuppressed(closeFailure);
+          }
+      }
+    }
+  }
+
   public Statement copy() {
     throw new UnsupportedOperationException("IMPLEMENT copy() ON " + getClass().getSimpleName());
   }
 
+  /**
+   * Whether this statement, used as a sub-query, reads the record of the enclosing query ({@code $parent}): the planner asks it
+   * of every statement between parentheses in a projection, a WHERE or a LET, to run it once or once per row.
+   * <p>
+   * Only the kinds whose plan runs when its rows are pulled answer: SELECT, MATCH, TRAVERSE, the statements that wrap one of
+   * them, and INSERT, CREATE VERTEX and CREATE EDGE, which share a plan that executes on its first pull (an INSERT that
+   * reads nothing of the outer row runs once, one that does runs for each row, issue #15255). The plan of every
+   * other kind (UPDATE, DELETE, MOVE VERTEX, DDL, script statements) only runs through its own {@code executeInternal()}:
+   * pulled as a sub-query it answers no row and writes nothing, so such a statement is refused here, with an error that says
+   * what a sub-query takes, rather than accepted and silently skipped. It used to end in a bare
+   * {@code UnsupportedOperationException("Implement XStatement.refersToParent()")}.
+   */
   public boolean refersToParent() {
-    throw new UnsupportedOperationException("Implement " + getClass().getSimpleName() + ".refersToParent()");
-  }
-
-  public boolean isIdempotent() {
-    return false;
-  }
-
-  public boolean isDDL() {
-    return this instanceof DDLStatement;
+    throw new CommandExecutionException(
+        "This statement cannot be used as a sub-query, only SELECT, MATCH, TRAVERSE, INSERT, CREATE VERTEX and CREATE EDGE can: " + this);
   }
 
   /**
-   * Returns the set of operation types this statement performs.
-   * Subclasses should override to provide accurate classification.
-   * Default: if idempotent returns READ, if DDL returns SCHEMA, otherwise CREATE+UPDATE+DELETE.
+   * The answer to {@link #refersToParent()} for the kinds that do not walk their own parts: correlated when the rendered text
+   * names the {@code $parent} variable outside a string literal.
+   * <p>
+   * The text is the authority rather than a walk of the parts, because the walk is only as complete as its least complete
+   * node (an array selector, an UPDATE item and an INSERT body answer nothing), and the two mistakes do not cost the same: a
+   * reference that is missed plans the statement as a global LET, where it runs once without the outer row, while one that
+   * is seen where there is none only runs the statement once per row. A reference inside a sub-query of the statement counts
+   * as well, as it does for a SELECT ({@code SubqueryExpression.refersToParent()}, issue #12714): how far up it reads depends
+   * on the contexts between, which the text does not tell. It is asked while planning, never per record.
+   */
+  protected boolean namesParentVariable() {
+    return namesParentVariable(toString());
+  }
+
+  /**
+   * True when {@code text}, a rendered statement, names the {@code $parent} variable. A quoted string literal is skipped, so
+   * {@code SET note = 'see $parent'} names nothing, and so are a back-quoted identifier, which is a property name
+   * ({@code SET `see $parent` = 1}), and a longer variable that only starts with it ({@code $parentId}).
+   * A literal left open means the text was not read the way the parser reads it: the answer is then the cautious one.
+   */
+  static boolean namesParentVariable(final String text) {
+    final int length = text.length();
+    char quote = 0;
+    for (int i = 0; i < length; i++) {
+      final char c = text.charAt(i);
+      if (quote == '\'' || quote == '"') {
+        if (c == '\\')
+          i++;
+        else if (c == quote)
+          quote = 0;
+      } else if (c == '`')
+        quote = quote == '`' ? 0 : '`';
+      else if (quote == 0 && (c == '\'' || c == '"'))
+        quote = c;
+      else if (quote == 0 && c == '$' && text.regionMatches(true, i, PARENT_VARIABLE, 0, PARENT_VARIABLE.length())) {
+        final int end = i + PARENT_VARIABLE.length();
+        if (end == length || !Character.isJavaIdentifierPart(text.charAt(end)))
+          return true;
+      }
+    }
+    return (quote == '\'' || quote == '"') && text.toLowerCase(Locale.ROOT).contains(PARENT_VARIABLE);
+  }
+
+  /**
+   * Whether executing this statement writes nothing: this statement itself ({@link #isIdempotentItself()}) and every
+   * statement nested in it, wherever SQL admits one - a LET, a projection, a FROM target, a block body (issue #9628).
+   * {@code query()}, the HTTP query routes, HA follower routing and the MCP gates all rely on this answer, so it must
+   * never be taken from the top node alone: {@code SELECT FROM (INSERT ...)} writes.
+   */
+  public boolean isIdempotent() {
+    return isIdempotentItself() && nestedClassification().idempotent();
+  }
+
+  /**
+   * The names of the functions this statement calls, at any depth, by a name with a dot in it: the shape of a call into a function
+   * library, whose body the statement does not hold ({@link SqlAstInspector#dottedFunctionNames}). Computed once per parsed
+   * instance, and an empty array, shared, for the statements that call none.
+   */
+  public String[] getDottedFunctionNames() {
+    String[] result = dottedFunctionNames;
+    if (result == null) {
+      result = SqlAstInspector.dottedFunctionNames(this);
+      dottedFunctionNames = result;
+    }
+    return result;
+  }
+
+  /**
+   * Whether this statement, leaving aside the statements nested in it, writes nothing. Subclasses override this, never
+   * {@link #isIdempotent()}, so a nested write cannot be forgotten.
+   */
+  protected boolean isIdempotentItself() {
+    return false;
+  }
+
+  /**
+   * Whether what this statement returns only acknowledges what it did, rather than being data the caller asked for: the records
+   * an INSERT with no RETURN clause wrote, the count of an UPDATE, the row describing a schema change, a function-library change,
+   * a lock or a SLEEP (issues #11017, #11312, #11385). ArcadeDB answers such a statement with those rows on every protocol, and a
+   * protocol whose clients expect a status for it answers it without them: PostgreSQL announces it as {@code NoData} and ends it
+   * with a bare {@code CommandComplete}, the way it answers {@code CREATE TABLE} or an INSERT, where a result set is refused by
+   * the drivers ({@code executeUpdate()}: "A result was returned when none was expected").
+   * <p>
+   * A property of the statement and not a list of classes kept by a protocol, so a new statement decides it where it is written,
+   * and {@code StatementAcknowledgementCensusTest} (census module) fails on a statement class nobody decided for. The default is
+   * {@code false}: a statement whose rows are a report the caller reads (CHECK DATABASE, BACKUP DATABASE, EXPLAIN) or a query.
+   * The answer concerns this statement alone, never the statements nested in it.
+   */
+  public boolean returnsAcknowledgementOnly() {
+    return false;
+  }
+
+  /** Whether this statement, or a statement nested in it, changes the schema. */
+  public boolean isDDL() {
+    return this instanceof DDLStatement || nestedClassification().ddl();
+  }
+
+  /**
+   * Whether this statement commits its work itself, in batches, when it runs outside a transaction of its caller, and so must
+   * not be wrapped in one on the caller's behalf: an entry point that opens a transaction around every command (the auto-commit
+   * wrapper of {@code POST /api/v1/command}) would make all of its work one transaction held in memory to the end (issue #11728).
+   * A transaction the caller opened itself still contains it.
+   */
+  public boolean managesItsOwnTransactions() {
+    return false;
+  }
+
+  /**
+   * Whether this statement is a transaction control, {@code BEGIN}, {@code COMMIT} or {@code ROLLBACK}. Sent as a request of its
+   * own outside any transaction or session of the caller, it acts on the transaction the server opens around that one request
+   * and ends with it, so a server refuses it there (issue #12202).
+   */
+  public boolean isTransactionControl() {
+    return false;
+  }
+
+  /**
+   * Whether running this statement can execute a {@code RETURN} that ends the script holding it (issue #11892): a RETURN itself,
+   * or a block (IF with either of its branches, FOREACH, WHILE) holding a statement that can, at any depth. The script executor
+   * asks it of every line that is not the last one, to tell the lines it has to run for their answer from the lines it only
+   * drains, so a block that is not recognised here has its RETURN drained and the script goes on as if it had not run.
+   * <p>
+   * Structural, not a reflective walk: only the blocks a RETURN can be written in are descended into, so it stays cheap enough
+   * to be asked again on every iteration of a loop.
+   */
+  public boolean containsReturn() {
+    return false;
+  }
+
+  /** Whether any of the statements {@linkplain #containsReturn() can execute a RETURN}. A null list holds none. */
+  public static boolean anyContainsReturn(final List<? extends Statement> statements) {
+    if (statements != null)
+      for (final Statement statement : statements)
+        if (statement.containsReturn())
+          return true;
+    return false;
+  }
+
+  /**
+   * Whether this statement reports on the files of the node that runs it and writes nothing, so a replica of a cluster must run
+   * it itself rather than forward it to the leader: forwarded, it answers for the leader's files, and a replica whose own copy
+   * drifted is reported clean (issues #12347, #12348). Deliberately apart from {@link #isIdempotent()}, which also opens a
+   * statement to {@code query()} and to the read-only gates of the protocols. False by default.
+   */
+  public boolean inspectsTheLocalNode() {
+    return false;
+  }
+
+  /**
+   * Returns the set of operation types executing this statement performs: its own ({@link #getOperationTypesItself()})
+   * plus the writes of every statement nested in it (issue #9628). Never empty.
    */
   public Set<OperationType> getOperationTypes() {
-    if (isDDL())
+    return nestedClassification().operationTypes();
+  }
+
+  /**
+   * The operation types this statement performs itself, leaving aside the statements nested in it. Subclasses override
+   * this, never {@link #getOperationTypes()}. Default: SCHEMA for a DDL, READ when {@link #isIdempotentItself()},
+   * otherwise CREATE+UPDATE+DELETE. A pure container (a block, a LET) answers the empty set: it is what it runs.
+   */
+  protected Set<OperationType> getOperationTypesItself() {
+    if (this instanceof DDLStatement)
       return CollectionUtils.singletonSet(OperationType.SCHEMA);
-    if (isIdempotent())
+    if (isIdempotentItself())
       return CollectionUtils.singletonSet(OperationType.READ);
     return Set.of(OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE);
+  }
+
+  /**
+   * Whether the statements nested in this one are executed as part of executing it. Only EXPLAIN answers false. A DDL
+   * that stores a statement to run later (a materialized view's query) is still walked: a nested read adds nothing to a
+   * statement with operations of its own, so only a nested write could change its answer, and over-reporting a stored
+   * write is the safe direction, while an expression a DDL evaluates now ({@code ALTER TYPE ... CUSTOM k = (INSERT ...)})
+   * must not be missed.
+   */
+  protected boolean executesNestedStatements() {
+    return true;
+  }
+
+  private NestedClassification nestedClassification() {
+    NestedClassification result = nestedClassification;
+    if (result == null) {
+      result = classifyNested();
+      nestedClassification = result;
+    }
+    return result;
+  }
+
+  /**
+   * One flat walk over every statement this one executes, nested at any depth, folding in what each does itself. Flat
+   * rather than asking each nested statement for its own aggregate, so classifying a deeply nested statement never
+   * recurses.
+   */
+  private NestedClassification classifyNested() {
+    final Set<OperationType> own = getOperationTypesItself();
+    if (!executesNestedStatements())
+      return new NestedClassification(true, false, own.isEmpty() ? CollectionUtils.singletonSet(OperationType.READ) : own);
+
+    final boolean[] idempotent = { true };
+    final boolean[] ddl = { false };
+    final EnumSet<OperationType> types = EnumSet.noneOf(OperationType.class);
+    types.addAll(own);
+    final boolean complete = SqlAstInspector.forEachNestedStatement(this, (nested, enclosing) -> {
+      if (!nested.isIdempotentItself())
+        idempotent[0] = false;
+      if (nested instanceof DDLStatement)
+        ddl[0] = true;
+      // A NESTED READ ADDS NOTHING TO A STATEMENT THAT HAS OPERATIONS OF ITS OWN: A WRITE THAT READS TO FIND WHAT IT
+      // WRITES (INSERT ... FROM SELECT, MOVE VERTEX (SELECT ...)) IS CLASSIFIED BY ITS WRITE, AS IT ALWAYS WAS. A
+      // CONTAINER (A BLOCK, A LET, PROFILE) HAS NONE, SO IT REPORTS WHAT ITS BODY DOES, READ INCLUDED: IF { BACKUP } IS
+      // READ+CREATE, EXACTLY LIKE BACKUP
+      final Set<OperationType> nestedTypes = nested.getOperationTypesItself();
+      if (enclosing.getOperationTypesItself().isEmpty())
+        types.addAll(nestedTypes);
+      else
+        for (final OperationType type : nestedTypes)
+          if (type != OperationType.READ)
+            types.add(type);
+      return nested.executesNestedStatements();
+    });
+
+    if (!complete)
+      // PART OF THE TREE COULD NOT BE READ: ASSUME IT DOES EVERYTHING, SO NO READ-ONLY GATE ADMITS IT
+      return new NestedClassification(false, true, Collections.unmodifiableSet(EnumSet.of(OperationType.CREATE, OperationType.UPDATE,
+          OperationType.DELETE, OperationType.SCHEMA)));
+
+    final Set<OperationType> result;
+    if (types.isEmpty())
+      result = CollectionUtils.singletonSet(OperationType.READ);
+    else if (types.size() == own.size())
+      // TYPES STARTED AS A COPY OF OWN AND ONLY GREW: SAME SIZE MEANS NOTHING WAS ADDED, SO KEEP THE SUBCLASS'S OWN SET
+      result = own;
+    else
+      result = Collections.unmodifiableSet(types);
+    return new NestedClassification(idempotent[0], ddl[0], result);
   }
 
   public boolean executionPlanCanBeCached() {
     return false;
   }
 
+  /**
+   * Keeps the plans of this statement, and of every statement nested in it, out of the execution plan cache: the statement was
+   * parsed from a text with more literals than {@link LiteralParameterizer#MAX_LITERALS}, which the statement cache keeps out
+   * too (issue #12350). Every key a plan of it could be cached under - its own text, the rendered read side of an UPDATE or
+   * DELETE, the rendered text of a LET subquery - can hold every literal, so only an exact resend could hit the entry, while the
+   * plan holds the tree for as long as it lives (issue #12605). The literals can be in any nested statement, so the AST builder
+   * calls this on each SELECT, UPDATE and DELETE as it creates it, and the parser on the statement it hands out: no walk of the
+   * finished tree is needed, which for such a text is tens of thousands of nodes on every execution, and could not mark anything
+   * where the fields of the tree cannot be read reflectively. Called while the statement is built only, before it is handed out.
+   */
+  public void excludeFromPlanCache() {
+    excludedFromPlanCache = true;
+  }
+
+  /** Whether {@link #excludeFromPlanCache()} was called on this statement. */
+  public boolean isExcludedFromPlanCache() {
+    return excludedFromPlanCache;
+  }
+
+  /**
+   * Refuses positional values that do not match the placeholders of the statements, before any of them runs (issue #10721). A value
+   * no placeholder reads was dropped without a word - a list spread into several values for one {@code IN ?} answered fewer rows -
+   * and a placeholder with no value was bound to {@code null}. A {@code ?} and a {@code :name} each take the value at their position
+   * (a script numbers them across all its statements), so every one of them needs a value, {@code null} included. A Postgres-style
+   * {@code $N} reads the value at position N and may leave the lower ones unread, as Postgres does, so it only widens how many values
+   * are accepted. Values bound by name are not positional and are not counted.
+   *
+   * @param statements every statement of a script, bound to the values together
+   * @param values     how many positional values the caller passed
+   *
+   * @throws CommandSQLParsingException if the values are more or fewer than the placeholders
+   */
+  public static void checkPositionalParameterCount(final Iterable<? extends Statement> statements, final int values) {
+    int required = 0;
+    int accepted = 0;
+    for (final Statement statement : statements) {
+      final ParameterBounds bounds = statement.positionalParameterBounds();
+      required = Math.max(required, bounds.required());
+      accepted = Math.max(accepted, bounds.accepted());
+    }
+    checkPositionalParameterCount(required, accepted, values);
+  }
+
+  /** {@link #checkPositionalParameterCount(Iterable, int)} for this statement alone. */
+  public void checkPositionalParameterCount(final int values) {
+    final ParameterBounds bounds = positionalParameterBounds();
+    checkPositionalParameterCount(bounds.required(), bounds.accepted(), values);
+  }
+
+  private static void checkPositionalParameterCount(final int required, final int accepted, final int values) {
+    if (values < required || values > accepted)
+      throw new CommandSQLParsingException(
+          "The statement has " + required + " positional parameter" + (required == 1 ? "" : "s") + " but " + values + " value"
+              + (values == 1 ? " was" : "s were") + " passed: every placeholder takes exactly one value, null included" + (
+              values > accepted ? ", and a list meant for one placeholder (as in 'IN ?') is passed as one value" : ""));
+  }
+
+  /**
+   * Refuses parameters bound by name that leave a placeholder of the statements without a value, before any of them runs (issue
+   * #11098): a {@code ?} or a {@code :name} with no key in the map was bound to {@code null} without a word, so an {@code INSERT}
+   * stored {@code null} and a {@code WHERE v = ?} matched nothing. A key bound to {@code null} is a value: it binds {@code null}.
+   * A {@code ?} is keyed by its position ({@code "0"} for the first); a {@code :name} by its name, the name with its colon, or its
+   * position, the keys it reads. A Postgres-style {@code $N} is left alone: when no value is bound at its position it reads the
+   * variable of that name, so a missing key is not an error there. Literals the statement cache turned into parameters are
+   * bound by the engine and always present.
+   *
+   * @param statements every statement of a script, bound to the parameters together
+   * @param parameters the parameters bound by name, or null for none
+   *
+   * @throws CommandParameterMissingException naming every placeholder with no key, in the order the statements mention them
+   */
+  public static void checkParametersBound(final Iterable<? extends Statement> statements, final Map<String, Object> parameters) {
+    Set<String> missing = null;
+    for (final Statement statement : statements)
+      missing = statement.collectMissingParameters(parameters, missing);
+    if (missing != null)
+      throw new CommandParameterMissingException(missing.toArray(new String[0]));
+  }
+
+  /** {@link #checkParametersBound(Iterable, Map)} for this statement alone. */
+  public void checkParametersBound(final Map<String, Object> parameters) {
+    final Set<String> missing = collectMissingParameters(parameters, null);
+    if (missing != null)
+      throw new CommandParameterMissingException(missing.toArray(new String[0]));
+  }
+
+  private Set<String> collectMissingParameters(final Map<String, Object> parameters, Set<String> missing) {
+    final InputParameter[] nodes = placeholders();
+    if (nodes == null)
+      // a tree that could not be read: nothing is refused on placeholders that are not known
+      return missing;
+    for (final InputParameter node : nodes) {
+      final String key;
+      if (node instanceof PositionalParameter positional) {
+        key = positional.key();
+        if (parameters != null && parameters.containsKey(key))
+          continue;
+      } else {
+        final NamedParameter named = (NamedParameter) node;
+        if (named.isBoundIn(parameters))
+          continue;
+        key = named.paramName;
+      }
+      if (missing == null)
+        missing = new LinkedHashSet<>();
+      missing.add(key);
+    }
+    return missing;
+  }
+
+  private InputParameter[] placeholders() {
+    InputParameter[] nodes = placeholders;
+    if (nodes == null) {
+      final List<InputParameter> found = new ArrayList<>(0);
+      final boolean readable = SqlAstInspector.allNodesMatch(this, node -> {
+        if (node instanceof PositionalParameter || node instanceof NamedParameter)
+          found.add((InputParameter) node);
+        return true;
+      });
+      nodes = readable ? found.toArray(new InputParameter[0]) : null;
+      if (nodes == null)
+        return null;
+      placeholders = nodes;
+    }
+    return nodes;
+  }
+
+  /** The position a {@code ?} or a {@code :name} takes its positional value from, or -1 for any other node. */
+  private static int sequentialParameterNumber(final SimpleNode node) {
+    if (node instanceof PositionalParameter parameter)
+      return parameter.paramNumber;
+    if (node instanceof NamedParameter parameter)
+      // -1 for a literal the statement cache extracted: bound by name only, it takes no positional value
+      return parameter.paramNumber;
+    return -1;
+  }
+
+  /** The position a Postgres-style {@code $N} reads, or -1 for any other node. The key is at most Integer.MAX_VALUE - 1. */
+  private static int dollarParameterNumber(final SimpleNode node) {
+    final String key = node instanceof Identifier identifier ? identifier.positionalParameterKey() : null;
+    return key != null ? Integer.parseInt(key) : -1;
+  }
+
+  private ParameterBounds positionalParameterBounds() {
+    ParameterBounds bounds = positionalParameterBounds;
+    if (bounds == null) {
+      final int[] counts = { 0, 0 };
+      final boolean readable = SqlAstInspector.allNodesMatch(this, node -> {
+        counts[0] = Math.max(counts[0], sequentialParameterNumber(node) + 1);
+        counts[1] = Math.max(counts[1], dollarParameterNumber(node) + 1);
+        return true;
+      });
+      bounds = readable ? new ParameterBounds(counts[0], Math.max(counts[0], counts[1])) : UNKNOWN_BOUNDS;
+      positionalParameterBounds = bounds;
+    }
+    return bounds;
+  }
+
+  /** The plan-cache key; the parameter-number suffix applies to the computed text, not to the raw text the parser presets. */
   public String getOriginalStatement() {
-    if (originalStatementAsString == null)
-      originalStatementAsString = originalStatement.toString();
+    if (originalStatementAsString == null) {
+      final String text = originalStatement.toString();
+      // NO PARAMETER, NO NUMBERS TO TELL APART: SKIP THE TREE WALK
+      originalStatementAsString = text.indexOf('?') < 0 && text.indexOf(':') < 0 ?
+          text :
+          text + SqlAstInspector.parameterNumbersSuffix(originalStatement);
+    }
     return originalStatementAsString;
   }
 
@@ -268,6 +798,144 @@ public class Statement extends SimpleNode {
     if (timeout.val.longValue() > -1)
       this.timeout = timeout;
   }
+
+  /**
+   * The {@code resultSetLimit} of the current user's security groups when it is tighter than this statement's own LIMIT, else -1:
+   * the quota is a ceiling, and a LIMIT below it stays in force. A LIMIT given as a parameter ({@code LIMIT :n}, {@code LIMIT ?})
+   * is compared by the value {@code params} binds to it, like a literal; only a LIMIT whose value cannot be known here (no value
+   * bound, a value that is not a number, an expression) is taken as no limit, and the quota applies.
+   * <p>
+   * Read only, on purpose. A statement is shared: the database's statement cache hands the same instance to every user and
+   * thread that runs the same text, so a quota written into it caps everybody after the user it belongs to. A caller that
+   * gets a value here applies it to a {@link #copy()}.
+   *
+   * @param params the parameters bound to this execution, keyed as {@link InputParameter#getValue(Map)} reads them; may be null
+   */
+  protected long tighterProfiledLimit(final DatabaseInternal database, final Map<String, Object> params) {
+    // A STATEMENT THAT WRITES RECORDS WRITES EVERY RECORD IT MATCHES AND ANSWERS THE QUOTA OF ROWS (SEE takesProfiledLimit)
+    if (!takesProfiledLimit())
+      return -1L;
+    // A STATEMENT RUN AS A PART OF ONE ALREADY CAPPED - THE BODY OF A FUNCTION AN openCypher STATEMENT CALLS - READS EVERY ROW
+    // IT MATCHES: THE OUTER STATEMENT CAPS WHAT IT ANSWERS (ISSUE #12888)
+    if (ProfiledLimitScope.isActive())
+      return -1L;
+    final long profiled = database.getResultSetLimit();
+    if (profiled < 0)
+      return -1L;
+    final Number own = ownLimit(params);
+    return own == null || own.longValue() < 0 || own.longValue() > profiled ? profiled : -1L;
+  }
+
+  /**
+   * Whether the {@code resultSetLimit} of the current user's groups is written into this statement's LIMIT. A statement that reads
+   * answers the quota and nothing else, as a LIMIT does. One that writes records (UPDATE, DELETE) does not take it: the quota
+   * does not limit writes, it caps the rows the statement answers (issue #12888), which its plan does once the records are written.
+   */
+  protected boolean takesProfiledLimit() {
+    return true;
+  }
+
+  /**
+   * Whether the plan of this statement caps the rows it answers at the {@code resultSetLimit} of the current user's groups: a
+   * statement of a script that writes records, which {@link #applyTighterProfiledLimit} marks where it gives a statement that
+   * reads its LIMIT. Never set on a statement the statement cache shares: the one the query engine executes caps its plan when
+   * it executes, and one nested in another statement (a LET clause, a subquery) is not capped, as a nested SELECT is not.
+   */
+  public final boolean isAnswerCappedAtProfiledQuota() {
+    return answerCappedAtProfiledQuota;
+  }
+
+  /** The value of this statement's LIMIT for an execution bound to {@code params}, or null when it has none or it is unknown. */
+  private Number ownLimit(final Map<String, Object> params) {
+    if (limit == null)
+      return null;
+    if (limit.num != null)
+      return limit.num.getValue();
+    if (limit.inputParam != null && limit.inputParam.getValue(params) instanceof Number bound)
+      return bound;
+    return null;
+  }
+
+  /**
+   * This statement as the current user runs it from the query engine: itself, or a copy carrying the {@code resultSetLimit} of the
+   * user's groups where it is tighter than its own LIMIT. Never this statement modified, for the reason given in
+   * {@link #tighterProfiledLimit}: the query engine used to write the limit into it, so one capped user capped every later user of
+   * the same text, root included, and replaced a LIMIT tighter than the cap with the cap.
+   * <p>
+   * Itself by default, at no cost: only a statement whose plan reads its LIMIT has a quota to carry, and those override this with
+   * {@link #copyWithTighterProfiledLimit}. A SELECT and a MATCH do not: they apply the limit, together with the
+   * {@code readTimeout}, to a copy of their own when they execute, which also covers the paths that execute them without the query
+   * engine.
+   *
+   * @param params the parameters bound to this execution, which a {@code LIMIT :n} or {@code LIMIT ?} reads; may be null
+   */
+  public Statement withProfiledResultSetLimit(final DatabaseInternal database, final Map<String, Object> params) {
+    return this;
+  }
+
+  /**
+   * {@link #withProfiledResultSetLimit(DatabaseInternal, Map)} for positional parameters. They are keyed by position, the way
+   * every statement keys them, only when the user has a quota: a user without one pays nothing.
+   */
+  public final Statement withProfiledResultSetLimit(final DatabaseInternal database, final Object[] positionalParams) {
+    if (database.getResultSetLimit() < 0)
+      return this;
+
+    // ONLY A LIMIT GIVEN AS A PARAMETER READS THEM
+    Map<String, Object> params = null;
+    if (limit != null && limit.inputParam != null && positionalParams != null && positionalParams.length > 0) {
+      params = new HashMap<>(positionalParams.length * 2);
+      for (int i = 0; i < positionalParams.length; i++)
+        params.put(String.valueOf(i), positionalParams[i]);
+    }
+    return withProfiledResultSetLimit(database, params);
+  }
+
+  /**
+   * {@link #withProfiledResultSetLimit} for a statement whose plan reads its LIMIT and that is planned on every execution. The
+   * copy of the parse tree is paid on every execution of a user whose quota is tighter, and only then: the price of never writing
+   * that quota into the instance the other users share.
+   */
+  protected final Statement copyWithTighterProfiledLimit(final DatabaseInternal database, final Map<String, Object> params) {
+    final long profiledLimit = tighterProfiledLimit(database, params);
+    if (profiledLimit < 0)
+      return this;
+
+    final Statement statement = copy();
+    statement.setLimit(new Limit().setValue(NumberUtils.saturateToInt(profiledLimit)));
+    return statement;
+  }
+
+  /**
+   * Writes the {@code resultSetLimit} of the current user's groups into this statement's LIMIT where it is tighter than its own,
+   * as {@link #copyWithTighterProfiledLimit} does into a copy. Only for a statement no other user or execution shares: one a
+   * script parsed for this execution and plans without the query engine, for the reason {@link #tighterProfiledLimit} gives.
+   *
+   * @param params the parameters bound to this execution, which a {@code LIMIT :n} or {@code LIMIT ?} reads; may be null
+   */
+  public final void applyTighterProfiledLimit(final DatabaseInternal database, final Map<String, Object> params) {
+    if (!takesProfiledLimit()) {
+      // A STATEMENT THAT WRITES: ITS PLAN CAPS THE ROWS IT ANSWERS ONCE EVERY RECORD IS WRITTEN
+      answerCappedAtProfiledQuota = true;
+      return;
+    }
+    final long profiledLimit = tighterProfiledLimit(database, params);
+    if (profiledLimit > -1)
+      setLimit(new Limit().setValue(NumberUtils.saturateToInt(profiledLimit)));
+  }
+
+  /**
+   * {@link #tighterProfiledLimit} for the {@code readTimeout} of the current user's groups and this statement's TIMEOUT, which the
+   * grammar takes as a literal only.
+   */
+  protected long tighterProfiledTimeout(final DatabaseInternal database) {
+    final long profiled = database.getReadTimeout();
+    if (profiled < 0)
+      return -1L;
+    final Number own = timeout != null ? timeout.getVal() : null;
+    return own == null || own.longValue() < 0 || own.longValue() > profiled ? profiled : -1L;
+  }
+
   @Override
   public Map<String, Object> toJSON() {
     final Map<String, Object> json = super.toJSON();

@@ -19,6 +19,7 @@
 package com.arcadedb.mcp.tools;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.mcp.MCPToolArgumentException;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -27,6 +28,9 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.mcp.MCPConfiguration;
+import com.arcadedb.mcp.MCPDispatcher;
+import com.arcadedb.mcp.MCPRefusalException;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.Collections;
@@ -46,6 +50,8 @@ public class QueryTool {
   public static JSONObject getDefinition() {
     return new JSONObject()
         .put("name", "query")
+        // Open world: a read-only Cypher LOAD CSV fetches remote URLs unless the server disabled it
+        .put("annotations", MCPToolUtils.annotations("Run a read-only query", true, false, true, true))
         .put("description",
             """
             Execute a read-only (idempotent) query against an ArcadeDB database. Use this for SELECT, MATCH, and other read operations. \
@@ -73,24 +79,35 @@ public class QueryTool {
             .put("required", new JSONArray().put("database").put("query")));
   }
 
+  /** Charges the answer only while it is built: for a caller that does not keep it accounted while it is sent. */
   public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
       final MCPConfiguration config) {
-    final String databaseName = args.getString("database");
-    final String language = args.getString("language", "cypher");
-    final String query = args.getString("query");
-    final int limit = args.getInt("limit", DEFAULT_LIMIT);
+    try (final ResponseHeap heap = new ResponseHeap(MCPDispatcher.HEAP_OPERATION)) {
+      return execute(server, user, args, config, heap);
+    }
+  }
+
+  /**
+   * @param heap what the answer is charged to while it is built, until the caller has sent it
+   */
+  public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
+      final MCPConfiguration config, final ResponseHeap heap) {
+    final String databaseName = MCPToolUtils.requireString(args, "database");
+    final String language = MCPToolUtils.optionalString(args, "language", "cypher");
+    final String query = MCPToolUtils.requireString(args, "query");
+    final int limit = MCPToolUtils.intArgument(args, "limit", DEFAULT_LIMIT);
     if (limit < 1 || limit > MAX_LIMIT)
-      throw new IllegalArgumentException("'limit' must be between 1 and " + MAX_LIMIT);
+      throw new MCPToolArgumentException("'limit' must be between 1 and " + MAX_LIMIT);
 
     final MCPToolUtils.DatabaseAccess access = MCPToolUtils.resolveDatabase(
         server, user, databaseName, config, MCPToolUtils.RequiredAccess.READ);
     final Database database = access.database();
 
-    // Verify the query is actually read-only using semantic analysis
-    final QueryEngine engine = database.getQueryEngine(language);
+    // Verify the query is actually read-only using semantic analysis: idempotent, and no operation type but a read
+    final QueryEngine engine = MCPToolUtils.analyzableQueryEngine(database, language);
     final QueryEngine.AnalyzedQuery analyzed = engine.analyze(query);
-    if (!analyzed.isIdempotent())
-      throw new SecurityException(
+    if (!analyzed.writesNothing())
+      throw new MCPRefusalException(
           "Query contains write operations. Use execute_command tool instead of query tool");
 
     final JsonSerializer serializer = JsonSerializer.createJsonSerializer()
@@ -106,7 +123,7 @@ public class QueryTool {
       int count = 0;
       while (resultSet.hasNext() && count < limit) {
         final Result row = resultSet.next();
-        records.put(serializer.serializeResult(database, row));
+        records.put(serializer.serializeResult(database, row, heap.encodingBudget(database)));
         count++;
       }
     }

@@ -18,149 +18,103 @@
  */
 package com.arcadedb.query.opencypher.executor;
 
+import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.query.opencypher.LinkedPatterns;
+import com.arcadedb.query.opencypher.planner.GatelessPlan;
+import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
+import com.arcadedb.query.opencypher.executor.steps.OptimizedOptionalStep;
+import com.arcadedb.query.opencypher.executor.steps.OptimizedSegmentStep;
+import com.arcadedb.query.opencypher.planner.SubqueryBodyPlanner;
 import com.arcadedb.ContextConfiguration;
-import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
-import com.arcadedb.function.graph.IdFunction;
-import com.arcadedb.graph.GraphTraversalProvider;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
-import com.arcadedb.graph.Vertex;
-import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.log.LogManager;
-import com.arcadedb.query.opencypher.ast.AllReduceExpression;
-import com.arcadedb.query.opencypher.ast.ArithmeticExpression;
-import com.arcadedb.query.opencypher.ast.BooleanCoercionExpression;
+import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
-import com.arcadedb.query.opencypher.ast.BooleanWrapperExpression;
-import com.arcadedb.query.opencypher.ast.CallClause;
-import com.arcadedb.query.opencypher.ast.CaseAlternative;
-import com.arcadedb.query.opencypher.ast.CaseExpression;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
-import com.arcadedb.query.opencypher.ast.CollectExpression;
-import com.arcadedb.query.opencypher.ast.ComparisonExpression;
-import com.arcadedb.query.opencypher.ast.ComparisonExpressionWrapper;
-import com.arcadedb.query.opencypher.ast.CountExpression;
-import com.arcadedb.query.opencypher.ast.CreateClause;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
-import com.arcadedb.query.opencypher.ast.DeleteClause;
 import com.arcadedb.query.opencypher.ast.Direction;
-import com.arcadedb.query.opencypher.ast.ExistsExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
-import com.arcadedb.query.opencypher.ast.ForeachClause;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
-import com.arcadedb.query.opencypher.ast.InExpression;
-import com.arcadedb.query.opencypher.ast.IsNullExpression;
-import com.arcadedb.query.opencypher.ast.LabelCheckExpression;
-import com.arcadedb.query.opencypher.ast.ListComprehensionExpression;
-import com.arcadedb.query.opencypher.ast.ListExpression;
-import com.arcadedb.query.opencypher.ast.ListIndexExpression;
-import com.arcadedb.query.opencypher.ast.ListPredicateExpression;
-import com.arcadedb.query.opencypher.ast.ListSliceExpression;
-import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LoadCSVClause;
-import com.arcadedb.query.opencypher.ast.LogicalExpression;
-import com.arcadedb.query.opencypher.ast.MapExpression;
-import com.arcadedb.query.opencypher.ast.MapProjectionExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
-import com.arcadedb.query.opencypher.ast.MergeClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
-import com.arcadedb.query.opencypher.ast.OrderByClause;
-import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PathPattern;
-import com.arcadedb.query.opencypher.ast.PatternComprehensionExpression;
-import com.arcadedb.query.opencypher.ast.PatternPredicateExpression;
-import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
-import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
-import com.arcadedb.query.opencypher.ast.ReduceExpression;
-import com.arcadedb.query.opencypher.ast.RegexExpression;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
-import com.arcadedb.query.opencypher.ast.RemoveClause;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
-import com.arcadedb.query.opencypher.ast.SetClause;
 import com.arcadedb.query.opencypher.ast.SimpleCypherStatement;
-import com.arcadedb.query.opencypher.ast.ShortestPathExpression;
 import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
 import com.arcadedb.query.opencypher.ast.StarExpression;
-import com.arcadedb.query.opencypher.ast.StringMatchExpression;
-import com.arcadedb.query.opencypher.ast.SubqueryClause;
-import com.arcadedb.query.opencypher.ast.TernaryLogicalExpression;
 import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
-import com.arcadedb.query.opencypher.executor.operators.FilterOperator;
+import com.arcadedb.query.opencypher.executor.operators.EdgeIndexSeek;
+import com.arcadedb.query.opencypher.executor.operators.EdgeTypeScan;
 import com.arcadedb.query.opencypher.executor.operators.GAVExpandAll;
-import com.arcadedb.query.opencypher.executor.operators.GAVFusedChainOperator;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
+import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
+import com.arcadedb.query.opencypher.executor.operators.NodeIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
+import com.arcadedb.query.opencypher.executor.steps.AcyclicPathCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.AggregationStep;
-import com.arcadedb.query.opencypher.executor.steps.AntiJoinChainOp;
 import com.arcadedb.query.opencypher.executor.steps.CSRCountStep;
 import com.arcadedb.query.opencypher.executor.steps.CallStep;
 import com.arcadedb.query.opencypher.executor.steps.ConstantCountStep;
-import com.arcadedb.query.opencypher.executor.steps.CountChainedEdgesStep;
 import com.arcadedb.query.opencypher.executor.steps.CountEdgesReturnStep;
 import com.arcadedb.query.opencypher.executor.steps.CountEdgesStep;
 import com.arcadedb.query.opencypher.executor.steps.CountOp;
 import com.arcadedb.query.opencypher.executor.steps.CreateStep;
-import com.arcadedb.query.opencypher.executor.steps.DegreeProductOp;
 import com.arcadedb.query.opencypher.executor.steps.DeleteStep;
-import com.arcadedb.query.opencypher.executor.steps.EagerStep;
-import com.arcadedb.query.opencypher.executor.steps.ExpandPathStep;
 import com.arcadedb.query.opencypher.executor.steps.FilterPropertiesStep;
 import com.arcadedb.query.opencypher.executor.steps.FinalProjectionStep;
-import com.arcadedb.query.opencypher.executor.steps.ForeachStep;
 import com.arcadedb.query.opencypher.executor.steps.GAVOneHopScanStep;
 import com.arcadedb.query.opencypher.executor.steps.GroupByAggregationStep;
-import com.arcadedb.query.opencypher.executor.steps.IndexMinMaxStep;
-import com.arcadedb.query.opencypher.executor.steps.IndexSeekStep;
 import com.arcadedb.query.opencypher.executor.steps.LimitStep;
-import com.arcadedb.query.opencypher.executor.steps.LoadCSVStep;
-import com.arcadedb.query.opencypher.executor.steps.MatchEdgeByIndexStep;
 import com.arcadedb.query.opencypher.executor.steps.MatchNodeStep;
 import com.arcadedb.query.opencypher.executor.steps.MatchRelationshipStep;
 import com.arcadedb.query.opencypher.executor.steps.MergeStep;
 import com.arcadedb.query.opencypher.executor.steps.OptionalMatchStep;
 import com.arcadedb.query.opencypher.executor.steps.OrderByStep;
-import com.arcadedb.query.opencypher.executor.steps.PairHashJoinOp;
-import com.arcadedb.query.opencypher.executor.steps.PartitionedTriangleOp;
+import com.arcadedb.query.opencypher.executor.steps.ParallelRowSource;
+import com.arcadedb.query.opencypher.executor.steps.ProductCountStep;
 import com.arcadedb.query.opencypher.executor.steps.ProjectReturnStep;
 import com.arcadedb.query.opencypher.executor.steps.PropagateChainOp;
-import com.arcadedb.query.opencypher.executor.steps.QuantifiedPathStep;
 import com.arcadedb.query.opencypher.executor.steps.RemoveStep;
+import com.arcadedb.query.opencypher.executor.steps.SeededBindingsStep;
 import com.arcadedb.query.opencypher.executor.steps.SetStep;
-import com.arcadedb.query.opencypher.executor.steps.ShortestPathStep;
 import com.arcadedb.query.opencypher.executor.steps.SkipStep;
 import com.arcadedb.query.opencypher.executor.steps.SubqueryStep;
-import com.arcadedb.query.opencypher.executor.steps.TypeCountStep;
 import com.arcadedb.query.opencypher.executor.steps.UnionStep;
 import com.arcadedb.query.opencypher.executor.steps.UnwindStep;
 import com.arcadedb.query.opencypher.executor.steps.VariableProjectionStep;
 import com.arcadedb.query.opencypher.executor.steps.WithStep;
 import com.arcadedb.query.opencypher.executor.steps.ZeroLengthPathStep;
-import com.arcadedb.query.opencypher.planner.CypherEagernessAnalyzer;
-import com.arcadedb.query.opencypher.optimizer.CypherOptimizer;
+import com.arcadedb.query.opencypher.optimizer.AnchorSelector;
+import com.arcadedb.query.opencypher.optimizer.plan.AnchorSelection;
+import com.arcadedb.query.opencypher.optimizer.plan.LogicalNode;
+import com.arcadedb.query.opencypher.optimizer.plan.LogicalPlan;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
-import com.arcadedb.query.opencypher.procedures.CypherProcedure;
-import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
-import com.arcadedb.query.opencypher.rewriter.ExpressionRewriter;
-import com.arcadedb.index.RangeIndex;
-import com.arcadedb.index.TypeIndex;
-import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.query.opencypher.optimizer.rules.IndexSelectionRule;
+import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
+import com.arcadedb.query.opencypher.optimizer.statistics.IndexStatistics;
+import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
+import com.arcadedb.query.opencypher.parser.ReturnScope;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
-import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
-import com.arcadedb.schema.VertexType;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -168,25 +122,28 @@ import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.ExecutionStep;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.IteratorResultSet;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.executor.ParallelRecordScan;
 import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.StatementDeadlineScope;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.sql.parser.ExplainResultSet;
 
 import java.util.ArrayList;
-import java.util.Collection;
+import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 
 /**
@@ -194,6 +151,8 @@ import java.util.logging.Level;
  * Contains the chain of execution steps and executes them.
  * <p>
  * Phase 4: Enhanced with Cost-Based Query Optimizer support.
+ *
+ * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class CypherExecutionPlan {
   /**
@@ -203,6 +162,49 @@ public class CypherExecutionPlan {
    */
   private static final String ROW_COUNT_ALIAS = " rowCount";
 
+  /** How the errors of the heap limits name the rows a write statement answers. */
+  private static final String WRITE_ANSWER_OPERATION = "write statement result";
+
+  /** The rows a seeded body ({@code CALL { }}, a subquery expression) reads at a time when its caller names no demand. */
+  public static final int SEEDED_BATCH_SIZE = 100;
+
+  /**
+   * The steps a seeded chain may be built of to be run again for the next outer row (issue #12136). Each one keeps the
+   * state of a run in the result set its {@code syncPull} returns, opens what it reads again on the next call, and gives
+   * back on {@code close()} what one run held, which is what lets {@link OptionalMatchStep} already run its inner chain
+   * once per input row. Anything else - a count push-down answering for the seed's own vertex, an eager barrier holding the
+   * rows of the first run, a nested {@code CALL { }}, a step whose class this list does not name exactly - is built again
+   * for every outer row as before.
+   */
+  private static final Set<Class<? extends AbstractExecutionStep>> RE_RUNNABLE_STEPS = Set.of(
+      MatchNodeStep.class, MatchRelationshipStep.class, ZeroLengthPathStep.class, AcyclicPathCheckStep.class,
+      OptionalMatchStep.class, FilterPropertiesStep.class, UnwindStep.class, WithStep.class, ProjectReturnStep.class,
+      VariableProjectionStep.class, AggregationStep.class, GroupByAggregationStep.class, OrderByStep.class, SkipStep.class,
+      LimitStep.class, FinalProjectionStep.class, SeededBindingsStep.class, OptimizedSegmentStep.class,
+      OptimizedOptionalStep.class);
+
+  /**
+   * How much smaller than its label an index seek's estimated rows must be for a count to be left to the ordinary plan rather than
+   * pushed down (issue #11680). The pipeline pays more per row than a push-down pays per vertex it walks: on the issue's graph an
+   * anchored chain walked a Record in about 0.25 us and a Section in about 2 us, while the seek plus expansion produced a row in
+   * at most 13 us. A factor of 100 keeps the seek ahead even at that worst ratio, so only a seek that clearly reads a small part of
+   * the label declines the push-down. With the optimizer's estimates that is a UNIQUE key, or a key of three columns or more; the
+   * estimate of a NOTUNIQUE key is an average over its keys, so the entries of the key sought are counted, up to this share of the
+   * label (issue #11889).
+   */
+  private static final int SELECTIVE_ANCHOR_LABEL_SHARE = 100;
+
+  /**
+   * How much smaller than its label the range of an index range seek must be, counted, for a count to be left to the ordinary
+   * plan rather than pushed down (issue #11889). The optimizer estimates any range at a fixed share of the label, so the range
+   * is counted instead, up to this share. Only the optimizer's plan seeks a range. On a graph of 60,000 vertices and 120,000
+   * relationships the range seek plus its expansion was faster than the push-down at every range up to a quarter of the label,
+   * in every shape measured (a star with a filtered arm and without, and a chain in either direction), and the two cost about
+   * the same between a quarter and half of it; past half the star without a filtered arm was faster pushed down (61 ms against
+   * 131 ms over the whole label).
+   */
+  private static final int RANGE_ANCHOR_LABEL_SHARE = 4;
+
   private final DatabaseInternal     database;
   private final CypherStatement      statement;
   private final Map<String, Object>  parameters;
@@ -210,14 +212,132 @@ public class CypherExecutionPlan {
   /** Name of the step that runs the optimizer's physical operators, first in the chain it builds. */
   private static final String OPTIMIZED_MATCH_STEP_NAME = "OptimizedMatchStep";
   private final PhysicalPlan         physicalPlan;
+  // What the optimizer threw on this statement, null when it did not fail: told by EXPLAIN and PROFILE (issue #15585)
+  private final Exception            optimizerFailure;
   private final ExpressionEvaluator  expressionEvaluator;
 
-  // Query-level counter for unique anonymous variable names across MATCH clauses
-  private int anonymousVarCounter = 0;
+  /** See {@link #foldedCountPlan()}: null until computed, empty when there is nothing to fold. */
+  private volatile Optional<CypherExecutionPlan> foldedCountPlan;
+  /**
+   * The plan whose ordinary pipeline runs when the count push-downs decline this statement: this one, or, for the folded plan of
+   * {@link #foldedCountPlan()}, the plan it was folded from, which keeps the physical plan the folded one is built without
+   * (issue #11680). Set before the folded plan is published.
+   */
+  private CypherExecutionPlan pipelinePlan = this;
+  /**
+   * Whether the names of the seed row are global to this body, as the variables a {@code CALL (x) { }} scope clause imports and the
+   * outer variables of an {@code EXISTS { }}, {@code COUNT { }} or {@code COLLECT { }} body are: a {@code WITH} of the body that
+   * does not list them leaves them readable (issue #14315). An old-style importing {@code WITH} is a projection of its own and is
+   * not global.
+   */
+  private boolean seedGlobalToBody;
+
+  /**
+   * Marks the plan of a body whose seed names are global to it (see {@link #seedGlobalToBody}), before it is run. The plan of a
+   * {@code CALL (x) { }} body and of an {@code EXISTS { }}, {@code COUNT { }} or {@code COLLECT { }} body is.
+   *
+   * @return this plan
+   */
+  public CypherExecutionPlan withSeedGlobalToBody(final boolean global) {
+    this.seedGlobalToBody = global;
+    return this;
+  }
+
+  /** Who plans the subquery bodies of the statement when this plan is the one of the whole statement (#15593). */
+  private SubqueryBodyPlanner bodyPlanner = SubqueryBodyPlanner.DEFAULT;
+
+  /**
+   * Whether this plan counts a part of a disconnected pattern, which runs with a seed row as a body does and is none: its statement is
+   * made again for each execution, so planning it would cost each of them and leave a plan in the cache nothing finds again.
+   */
+  private boolean countPart;
+
+  /**
+   * Sets who plans the subquery bodies of the statement, before the plan is run.
+   *
+   * @return this plan
+   */
+  public CypherExecutionPlan withBodyPlanner(final SubqueryBodyPlanner planner) {
+    this.bodyPlanner = planner;
+    return this;
+  }
+
+  /**
+   * The plans of the runs of MATCH clauses of this body, for a seed row of the names {@link #seededPlanNames} (#15593). Set only under
+   * {@link SubqueryPlans}, like {@link #seededChain}.
+   */
+  private PhysicalPlan seededPlan;
+  private Set<String>  seededPlanNames;
+  /** Whether {@link #seededPlan} was made with no Graph Analytical View to read, and the epoch of the plan cache it was made in. */
+  private boolean      seededPlanWithoutViews;
+  private long         seededPlanEpoch;
+
+  /** False when the steps of this plan, and of the plans nested in it, take no node from a Graph Analytical View (issue #15997). */
+  private boolean viewNodes = true;
+
+  /**
+   * Says, before this plan is run, whether its steps may take nodes from a Graph Analytical View: not in a branch of a UNION next to
+   * one that writes, see {@link UnionStatement#anotherBranchWrites} (issue #15997).
+   *
+   * @return this plan
+   */
+  public CypherExecutionPlan withViewNodes(final boolean viewNodes) {
+    this.viewNodes = viewNodes;
+    return this;
+  }
+
+  /**
+   * The step chain the last seeded run of this body built, kept to run the next outer row of the same statement execution on
+   * (issue #12136). Set only where {@link SubqueryPlans#runsChainsAgain}, so for a statement that cannot write, and only for a chain
+   * {@link #canRunAgain} accepts. Read and written by the thread the statement runs on.
+   */
+  private SeededChain seededChain;
+  /**
+   * The seed names for which {@link #tryCountRowsPushDown} found no push-down, so the next outer row skips asking again
+   * (issue #12136). For a statement that cannot write only, like {@link #seededChain}.
+   */
+  private Set<String> countRowsPushDownDeclinedFor;
+  /** The branch plans of a UNION body, built on its first seeded run and run again for every later one (issue #12136). */
+  private List<CypherExecutionPlan> seededBranchPlans;
+  /**
+   * Built with {@link #seededBranchPlans}: the queries of branch {@code i} are the ones from {@code [i]} to {@code [i + 1]}
+   * (excluded) of {@link UnionStatement#getLeafQueries}, more than one when the branch is a braced UNION (issue #16026).
+   */
+  private int[] seededBranchLeaves;
+  /**
+   * For the body of a {@code CALL { }}: the predicates of the enclosing statement in force where the body starts, which selected
+   * the records a write of the body targets (issue #12593). Null for a statement of its own.
+   */
+  private SelectionPredicates enclosingSelection;
+  /**
+   * For a UNION body whose branches import different outer variables: the enclosing predicates query {@code i} of
+   * {@link UnionStatement#getLeafQueries} sees, in place of {@link #enclosingSelection} (issue #14991). Null otherwise.
+   */
+  private SelectionPredicates[] branchEnclosingSelections;
+
+  /** Marks {@link #declaredColumns} as read and found unknown before the run. */
+  private static final Object NO_DECLARED_COLUMNS = new Object();
+  /** The columns the statement declares, read once (see {@link #declaredColumns()}): null until then. */
+  private volatile Object declaredColumns;
 
   // UNION support
   private final List<CypherExecutionPlan> unionSubqueryPlans;
   private final boolean                   unionRemoveDuplicates;
+
+  /** Recognises the MATCH shapes a count operator answers without materializing a row per match. */
+  private final CountStarShapeDetector countStarShapes;
+
+  /** Chains the execution steps of the statement, clause by clause. */
+  final CypherStepBuilder stepBuilder;
+
+  /** Splits a WHERE into what the scan of a node can apply and what is left for a filter step. */
+  final FilterPushdown filterPushdown;
+
+  /** Decides which hops of a MATCH clause could match the same relationship. */
+  final HopEdgeTrackingAnalyzer hopEdges;
+
+  /** Recognises the aggregating statements a single step answers in place of the MATCH pipeline. */
+  private final AggregationShortcutPlanner aggregationShortcuts;
 
   /**
    * Constructor for backward compatibility (without optimizer, without evaluator).
@@ -275,14 +395,41 @@ public class CypherExecutionPlan {
       final Map<String, Object> parameters, final ContextConfiguration configuration,
       final PhysicalPlan physicalPlan, final ExpressionEvaluator expressionEvaluator,
       final List<CypherExecutionPlan> unionSubqueryPlans, final boolean unionRemoveDuplicates) {
+    this(database, statement, parameters, configuration, physicalPlan, expressionEvaluator, unionSubqueryPlans, unionRemoveDuplicates,
+        null);
+  }
+
+  /**
+   * Creates the plan of a statement the optimizer may have failed on.
+   *
+   * @param physicalPlan     the plan of the optimizer, null when it has none
+   * @param optimizerFailure what the optimizer threw, null when it did not fail
+   */
+  public CypherExecutionPlan(final DatabaseInternal database, final CypherStatement statement,
+      final Map<String, Object> parameters, final ContextConfiguration configuration,
+      final PhysicalPlan physicalPlan, final ExpressionEvaluator expressionEvaluator, final Exception optimizerFailure) {
+    this(database, statement, parameters, configuration, physicalPlan, expressionEvaluator, null, false, optimizerFailure);
+  }
+
+  private CypherExecutionPlan(final DatabaseInternal database, final CypherStatement statement,
+      final Map<String, Object> parameters, final ContextConfiguration configuration,
+      final PhysicalPlan physicalPlan, final ExpressionEvaluator expressionEvaluator,
+      final List<CypherExecutionPlan> unionSubqueryPlans, final boolean unionRemoveDuplicates, final Exception optimizerFailure) {
     this.database = database;
     this.statement = statement;
     this.parameters = parameters;
     this.configuration = configuration;
     this.physicalPlan = physicalPlan;
+    this.optimizerFailure = optimizerFailure;
     this.expressionEvaluator = expressionEvaluator;
     this.unionSubqueryPlans = unionSubqueryPlans;
     this.unionRemoveDuplicates = unionRemoveDuplicates;
+    this.hopEdges = new HopEdgeTrackingAnalyzer(database, parameters);
+    this.filterPushdown = new FilterPushdown(parameters);
+    this.countStarShapes = new CountStarShapeDetector(this, database, statement);
+    this.aggregationShortcuts = new AggregationShortcutPlanner(this, database, statement, physicalPlan, expressionEvaluator);
+    this.stepBuilder = new CypherStepBuilder(this, database, statement, parameters, physicalPlan, expressionEvaluator,
+        hopEdges, filterPushdown, aggregationShortcuts);
   }
 
   /**
@@ -330,11 +477,142 @@ public class CypherExecutionPlan {
    * @return result set
    */
   public ResultSet execute(final CommandContext outerContext, final boolean profiling) {
-    if (!profiling)
-      return executeStreaming(outerContext, null);
+    if (!profiling) {
+      final ResultSet rows = executeStreaming(outerContext, null);
+      // Only a top-level statement answers a caller that reads the LIMIT back, and only one that declares a LIMIT pays the
+      // wrapper (issue #12154)
+      return outerContext == null && declaresStatementLimit() ? new StatementLimitResultSet(rows) : rows;
+    }
 
     final StreamingProfile profile = new StreamingProfile();
     return profile.attach(executeStreaming(outerContext, profile));
+  }
+
+  /**
+   * Whether the rows this statement answers are bounded by a LIMIT it declares: the LIMIT of its {@code RETURN}, or of every
+   * branch of a {@code UNION}. A LIMIT of a {@code WITH} bounds the rows of a later clause, not the answer.
+   */
+  private boolean declaresStatementLimit() {
+    if (unionSubqueryPlans != null && !unionSubqueryPlans.isEmpty()) {
+      for (final CypherExecutionPlan branch : unionSubqueryPlans)
+        if (!branch.declaresStatementLimit())
+          return false;
+      return true;
+    }
+    return statement.getReturnClause() != null && statement.getLimit() != null;
+  }
+
+  /**
+   * The columns this statement declares, in order, by the rule Bolt and HTTP announce them with ({@link ReturnScope#declaredColumns}):
+   * its RETURN items, or the fields a standalone CALL yields. {@code null} when they are not known before it runs (a write with no
+   * RETURN, a {@code RETURN *} over a scope only the run knows, a CALL of a procedure not known without an explicit YIELD). A
+   * {@code UNION}, which can be a branch of another one, declares those of its first branch, the order it answers its rows in. Read
+   * from the statement once, on the first call: a plan a cache keeps and runs again does not walk the statement on every run.
+   */
+  @SuppressWarnings("unchecked")
+  public List<String> declaredColumns() {
+    Object columns = declaredColumns;
+    if (columns == null) {
+      final List<String> declared = statement == null ? null : ReturnScope.declaredColumns(statement);
+      columns = declared != null ? List.copyOf(declared) : NO_DECLARED_COLUMNS;
+      declaredColumns = columns;
+    }
+    return columns == NO_DECLARED_COLUMNS ? null : (List<String>) columns;
+  }
+
+  /**
+   * The LIMIT this statement declares on the rows it answers, evaluated against its parameters, or 0 when it declares none
+   * or it cannot be evaluated here (the execution reports that error itself). A {@code UNION} answers at most the sum of the
+   * LIMITs of its branches, and is unbounded when one branch is.
+   * <p>
+   * What the HTTP endpoints raise their default row cap to, as they do with the LIMIT of a SQL plan (issue #12154): the
+   * value can only raise that cap, so a LIMIT smaller than it changes nothing there.
+   */
+  int getStatementLimit() {
+    return Math.max(0, declaredLimit());
+  }
+
+  /** {@link #getStatementLimit()}, telling "no LIMIT" (-1) from a LIMIT 0, which bounds a UNION branch to no rows. */
+  private int declaredLimit() {
+    if (unionSubqueryPlans != null && !unionSubqueryPlans.isEmpty()) {
+      long sum = 0;
+      for (final CypherExecutionPlan branch : unionSubqueryPlans) {
+        final int branchLimit = branch.declaredLimit();
+        if (branchLimit < 0)
+          return -1;
+        sum += branchLimit;
+      }
+      return (int) Math.min(sum, Integer.MAX_VALUE);
+    }
+
+    if (statement.getReturnClause() == null || statement.getLimit() == null)
+      return -1;
+
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    context.setInputParameters(parameters);
+    setupFunctionResolver(context);
+    try {
+      final CypherFunctionFactory functionFactory = expressionEvaluator != null ? expressionEvaluator.getFunctionFactory() : null;
+      return new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getLimit(), new ResultInternal(), context);
+    } catch (final RuntimeException e) {
+      // The LimitStep evaluates the same expression and fails the statement with the reason: nothing to raise a cap to here
+      return -1;
+    }
+  }
+
+  /**
+   * The rows of a top-level statement that declares a LIMIT, answering {@link ResultSet#getStatementLimit()} with it. A
+   * Cypher statement builds no {@link ExecutionPlan} for its rows, which is where SQL keeps the value, and a plan made up
+   * only to carry it would reach every consumer that reads plans (the server profiler, the HTTP explain) as one.
+   * Evaluated on demand: a caller that never asks pays nothing but the delegation.
+   */
+  private final class StatementLimitResultSet implements ResultSet {
+    private final ResultSet delegate;
+
+    private StatementLimitResultSet(final ResultSet delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public boolean hasNext() {
+      return delegate.hasNext();
+    }
+
+    @Override
+    public Result next() {
+      return delegate.next();
+    }
+
+    @Override
+    public void close() {
+      delegate.close();
+    }
+
+    @Override
+    public void reset() {
+      delegate.reset();
+    }
+
+    @Override
+    public Optional<ExecutionPlan> getExecutionPlan() {
+      return delegate.getExecutionPlan();
+    }
+
+    @Override
+    public Optional<QueryStatistics> getStatistics() {
+      return delegate.getStatistics();
+    }
+
+    @Override
+    public FacetResults getFacets() {
+      return delegate.getFacets();
+    }
+
+    @Override
+    public int getStatementLimit() {
+      return CypherExecutionPlan.this.getStatementLimit();
+    }
   }
 
   /**
@@ -351,9 +629,20 @@ public class CypherExecutionPlan {
     context.setDatabase(database);
     context.setInputParameters(parameters);
     context.setProfiling(profile != null);
+    // A statement that writes nothing hands out the rows of its sorts and aggregations as they are, without asking for the
+    // transaction's copies of the records they hold (issue #12565)
+    context.setCurrentRecordsOnly(WrittenCopy.holdsCurrentRecordsOnly(statement.isReadOnly(), outerContext));
     setupFunctionResolver(context);
+    bindConfiguration(context);
+    installCommandDeadline(context, outerContext);
     CypherFunctionHelper.inheritStatementTime(context, outerContext);
     inheritIncomingEdgeLookup(context, outerContext);
+    inheritGraphViewPins(context, outerContext);
+    SubqueryPlans.install(context, outerContext, statement, bodyPlanner);
+    // A branch of a write UNION shares the label replacements of the whole statement: a later branch's label write deletes
+    // the records the rows of an earlier branch hold, and the UNION redirects them with that map (issue #10614)
+    if (outerContext != null && !statement.isReadOnly() && LabelReplacements.existing(outerContext) != null)
+      LabelReplacements.inherit(context, outerContext);
 
     AbstractExecutionStep rootStep;
 
@@ -372,11 +661,11 @@ public class CypherExecutionPlan {
         // Use optimizer - execute physical operators directly
         // Note: For Phase 4, we only optimize MATCH patterns
         // RETURN, ORDER BY, LIMIT are still handled by execution steps
-        rootStep = buildExecutionStepsWithOptimizer(context);
+        rootStep = stepBuilder.buildExecutionStepsWithOptimizer(context);
       } else {
         // Fall back to non-optimized execution
         // This path correctly handles clause ordering (UNWIND before MATCH), VLP patterns, etc.
-        rootStep = buildExecutionSteps(context);
+        rootStep = stepBuilder.buildExecutionSteps(context);
       }
     }
 
@@ -390,8 +679,27 @@ public class CypherExecutionPlan {
       return new IteratorResultSet(new ArrayList<ResultInternal>().iterator());
     }
 
+    final StatementDeadlineScope.Scope outerScope = StatementDeadlineScope.enter(context);
+    final ResultSet rows;
+    try {
+      rows = runSteps(rootStep, context);
+    } finally {
+      StatementDeadlineScope.exit(outerScope);
+    }
+    // The rows of a write are held already, those of a read are produced while they are iterated
+    return statement.isReadOnly() ? StatementDeadlineScope.bind(context, rows) : rows;
+  }
+
+  private ResultSet runSteps(final AbstractExecutionStep rootStep, final BasicCommandContext context) {
     // Execute the step chain
-    final ResultSet resultSet = rootStep.syncPull(context, 100);
+    final ResultSet resultSet;
+    try {
+      resultSet = rootStep.syncPull(context, 100);
+    } catch (final RuntimeException | Error e) {
+      // A step that writes eagerly can fail here, after a label write already held the slots it freed (issue #12336)
+      LabelReplacements.endOfStatement(context);
+      throw e;
+    }
 
     // IMPORTANT: For write operations, we need to materialize the ResultSet immediately
     // to force execution (since ResultSet is lazy). This is crucial for CREATE/SET/DELETE/MERGE/REMOVE
@@ -403,42 +711,51 @@ public class CypherExecutionPlan {
       // Materialize the ResultSet to force write operation execution. The drain is the statement, so the
       // command deadline is tested here too - nothing downstream of it can (issue #6266).
       final WorkGuard guard = WorkGuard.forCommandDeadline(context);
-      final List<ResultInternal> materializedResults = new ArrayList<>();
+      // With no RETURN clause (or GQL FINISH) the statement answers no rows, the write side effects still happening (issue #3365
+      // section 1.3): none is kept. The rows it does answer are held under both heap limits until the result set is closed
+      final HeldRows answer = writeAnswersNoRows() ? null : new HeldRows(OperationHeapLimit.of(context, WRITE_ANSWER_OPERATION));
       try {
         while (resultSet.hasNext()) {
           guard.check();
-          materializedResults.add((ResultInternal) resultSet.next());
+          final Result row = resultSet.next();
+          if (answer != null)
+            answer.keep(row);
         }
+        // A DELETE that deletes its nodes once its input is used up applies the deletes of the rows a LIMIT left unread. On the
+        // success path only: a failed statement is not read again for deletes its rollback discards (issue #13673)
+        DeleteStep.completeDelayedDeletes(context);
+        // A row produced before a later row's label write still holds what that write deleted: answered with the live
+        // records instead (issue #10614)
+        if (answer != null)
+          redirectHeldRows(context, answer);
+      } catch (final RuntimeException | Error e) {
+        // The rows kept so far are answered to no one: their heap goes back now
+        if (answer != null)
+          answer.close();
+        throw e;
       } finally {
         // Nothing reads the step chain after the drain: its cursors, and the heap its buffers reserved from the budget
         // of all the queries, go back now rather than when the garbage collector finds the chain (issue #8591)
-        resultSet.close();
+        try {
+          resultSet.close();
+        } finally {
+          // ... and no binding of a record a label write replaced is left to resolve: its slot may be reused (issue #12336),
+          // and the heap its replacements were charged goes back (issue #15421), also when closing a step fails
+          LabelReplacements.endOfStatement(context);
+        }
       }
       // Surface the CRUD-count accumulator built up by the mutation steps (CreateStep, SetStep,
       // DeleteStep, RemoveStep, MergeStep) on the returned result set. Always present after a
       // write statement, even if it performed no actual mutation (containsUpdates() is false then).
       final QueryStatistics stats = context.getStatistics();
 
-      // A bare CALL (no YIELD/RETURN, e.g. a write-classified custom function or write procedure) is its
-      // own projection: CallStep already yields its implicit "all columns" row, so a missing RETURN clause
-      // here does not mean "side effects only" the way it does for CREATE/SET/DELETE/MERGE/REMOVE. Issue #6446.
-      // Deliberately scoped to a CALL that is the statement's ONLY clause: a CALL chained after other
-      // clauses (e.g. WITH ... CALL proc() YIELD x, or multiple chained CALLs), still with no trailing
-      // RETURN, is a separate, narrower gap left for #6450 rather than widened here.
-      final List<ClauseEntry> clauses = statement.getClausesInOrder();
-      final boolean bareCallOwnsProjection = clauses.size() == 1 && clauses.get(0).getType() == ClauseEntry.ClauseType.CALL;
-
-      // If no RETURN clause (or GQL FINISH was used), return empty results
-      // (write side effects still happened). Issue #3365 section 1.3.
-      if (statement.hasFinishClause() || (statement.getReturnClause() == null && !bareCallOwnsProjection)) {
+      if (answer == null) {
         final IteratorResultSet empty = new IteratorResultSet(Collections.<Result>emptyList().iterator());
         empty.setStatistics(stats);
         return empty;
       }
-      // Return the materialized results
-      final IteratorResultSet out = new IteratorResultSet(materializedResults.iterator());
-      out.setStatistics(stats);
-      return out;
+      answer.setStatistics(stats);
+      return answer;
     }
 
     // Read-only path: GQL FINISH still suppresses any rows the MATCH would have produced.
@@ -464,12 +781,57 @@ public class CypherExecutionPlan {
    * correlated {@code COUNT { }} probe and every UNION branch runs on a context of its own (issue #6266).
    * <p>
    * What reaching the deadline means travels with it: an outer {@code TIMEOUT n RETURN} must end the nested
-   * plan's rows too, not abort it with the exception the clause promised not to raise (issue #6304).
+   * plan's rows too, not abort it with the exception the clause promised not to raise (issue #6304). So does the
+   * statement's termination switch, for the same reason: a nested plan is part of the statement (issue #9680).
    */
   private static void inheritCommandDeadline(final BasicCommandContext context, final CommandContext outerContext) {
-    if (outerContext != null)
+    if (outerContext != null) {
       context.setCommandDeadline(outerContext.getCommandDeadline(), outerContext.getCommandDeadlineDescription(),
           outerContext.isCommandDeadlinePartial());
+      final RunningQuery runningQuery = outerContext.getRunningQuery();
+      if (runningQuery != null)
+        context.setRunningQuery(runningQuery);
+    }
+  }
+
+  /**
+   * The deadline a plan's context starts with: the enclosing statement's for a nested plan (a UNION branch included, which runs on
+   * a context of its own), and for a top-level statement the one the {@code readTimeout} of its user's groups gives it.
+   */
+  private void installCommandDeadline(final BasicCommandContext context, final CommandContext outerContext) {
+    if (outerContext != null)
+      inheritCommandDeadline(context, outerContext);
+    else
+      boundByReadTimeout(context);
+  }
+
+  /**
+   * Bounds a top-level statement that reads by the {@code readTimeout} of the groups of the user running it, as a SQL SELECT or
+   * MATCH is: the whole statement shares one deadline, every guarded loop of every step reads it, and the nested plans inherit it
+   * (see {@link #inheritCommandDeadline}). The bucket scans carried that timeout alone until now, each on a clock of its own, so
+   * an index seek, an expansion, an UNWIND, an aggregation or a procedure ran past it.
+   * <p>
+   * Resolved from the user at the moment the statement starts and kept on its context, never on the plan: the physical plan is
+   * shared through the plan cache by every user of the same text. The earlier of this deadline and the command's own
+   * ({@code arcadedb.command.timeout}) wins, and a timeout that is not positive adds no bound, as a {@code TIMEOUT 0} clause adds
+   * none. A statement that writes keeps the pace it had, as a SQL UPDATE or DELETE does.
+   */
+  private void boundByReadTimeout(final BasicCommandContext context) {
+    if (!statement.isReadOnly())
+      return;
+
+    final long readTimeout = database.getReadTimeout();
+    if (readTimeout <= 0)
+      return;
+
+    // Saturating, and one below Long.MAX_VALUE, which stands for "no deadline at all"
+    final long now = System.currentTimeMillis();
+    final long deadline = readTimeout > Long.MAX_VALUE - 1 - now ? Long.MAX_VALUE - 1 : now + readTimeout;
+    // The command's own bound is the stricter one, and it carries its own description
+    if (context.getCommandDeadline() <= deadline)
+      return;
+
+    context.setCommandDeadline(deadline, "group readTimeout of " + readTimeout + "ms", false);
   }
 
   /**
@@ -480,6 +842,28 @@ public class CypherExecutionPlan {
   private static void inheritIncomingEdgeLookup(final BasicCommandContext context, final CommandContext outerContext) {
     if (outerContext != null)
       context.setIncomingEdgeLookup(outerContext.getIncomingEdgeLookup());
+  }
+
+  /**
+   * Makes a nested plan read the graph views through the pins of the statement it is part of, and a top-level plan open that
+   * statement's scope (issue #10415): every operator of the statement, the nested plans' included, then reads one snapshot of
+   * each view however many times it is rebuilt meanwhile, until the statement itself commits (issue #15593). A plan that takes
+   * no node from a view narrows the scope for itself and the plans nested in it (issue #15997).
+   */
+  private void inheritGraphViewPins(final BasicCommandContext context, final CommandContext outerContext) {
+    final GraphViewPins outerPins = outerContext != null ? outerContext.getGraphViewPins() : null;
+    final GraphViewPins pins = outerPins != null ? outerPins.forBody() : new GraphViewPins();
+    context.setGraphViewPins(viewNodes ? pins : pins.withholdingNodes());
+  }
+
+  /** Whether the plan holds the optimizer's plans of runs of MATCH clauses, which steps of the chain run (#15769). */
+  private boolean hasSegmentPlans() {
+    return physicalPlan != null && physicalPlan.hasSegments();
+  }
+
+  /** Whether the statement runs on {@link #getPhysicalPlan}, all of it or some of its runs of MATCH clauses. */
+  public boolean runsPhysicalPlan() {
+    return hasSegmentPlans() || canUseOptimizedPhysicalPlan();
   }
 
   private boolean canUseOptimizedPhysicalPlan() {
@@ -502,53 +886,140 @@ public class CypherExecutionPlan {
    * @return result set from the inner query execution
    */
   public ResultSet executeWithSeedRow(final Result seedRow, final CommandContext outerContext) {
+    return executeWithSeedRow(seedRow, outerContext, SEEDED_BATCH_SIZE);
+  }
+
+  /**
+   * Makes this plan, the body of a {@code CALL { }}, check its writes against {@code enclosing} too: the predicates of the
+   * enclosing statement the body sees, in force where it starts (issue #12593). Set before the body is first run.
+   */
+  public void setEnclosingSelection(final SelectionPredicates enclosing) {
+    this.enclosingSelection = enclosing;
+  }
+
+  /**
+   * {@link #setEnclosingSelection}, for a UNION body whose branches see different outer variables: query {@code i} of
+   * {@link UnionStatement#getLeafQueries} checks its writes against {@code perBranch[i]}, the enclosing predicates on the variables
+   * that query imports (issue #14991).
+   */
+  public void setBranchEnclosingSelections(final SelectionPredicates[] perBranch) {
+    this.branchEnclosingSelections = perBranch;
+  }
+
+  SelectionPredicates getEnclosingSelection() {
+    return enclosingSelection;
+  }
+
+  /**
+   * {@link #executeWithSeedRow(Result, CommandContext)}, reading {@code batchSize} rows at a time: a {@code CALL { }} whose
+   * rows stream asks for no more than its own consumer did, so the {@code LIMIT 3} after it reads three rows of the body
+   * and not a batch of a hundred (issue #11082).
+   */
+  public ResultSet executeWithSeedRow(final Result seedRow, final CommandContext outerContext, final int batchSize) {
+    return executeWithSeedRows(seedRow, null, outerContext, batchSize);
+  }
+
+  /**
+   * {@link #executeWithSeedRow(Result, CommandContext, int)} for a UNION body whose branches each see their own outer
+   * variables: query {@code i} of {@link UnionStatement#getLeafQueries} runs seeded with {@code branchSeedRows[i]}. A
+   * {@code CALL { }} with implicit scope imports into a branch only what that branch's own importing {@code WITH} names
+   * (issue #14991).
+   */
+  public ResultSet executeWithBranchSeedRows(final Result[] branchSeedRows, final CommandContext outerContext, final int batchSize) {
+    return executeWithSeedRows(branchSeedRows[0], branchSeedRows, outerContext, batchSize);
+  }
+
+  /** Runs one branch of a UNION body, handing a braced UNION the seed rows of the queries it combines (issue #16026). */
+  private ResultSet executeSeededBranch(final int branch, final Result seedRow, final Result[] branchSeedRows,
+      final CommandContext outerContext, final int batchSize) {
+    final CypherExecutionPlan plan = seededBranchPlans.get(branch);
+    if (branchSeedRows == null)
+      return plan.executeWithSeedRow(seedRow, outerContext, batchSize);
+    final int from = seededBranchLeaves[branch];
+    if (plan.statement instanceof UnionStatement)
+      return plan.executeWithBranchSeedRows(Arrays.copyOfRange(branchSeedRows, from, seededBranchLeaves[branch + 1]), outerContext,
+          batchSize);
+    return plan.executeWithSeedRow(branchSeedRows[from], outerContext, batchSize);
+  }
+
+  private ResultSet executeWithSeedRows(final Result seedRow, final Result[] branchSeedRows, final CommandContext outerContext,
+      final int batchSize) {
     // Handle UNION inside CALL subqueries: execute each branch with the seed row
     if (statement instanceof UnionStatement unionStmt) {
-      final List<CypherExecutionPlan> branchPlans = new ArrayList<>();
-      for (final CypherStatement branch : unionStmt.getQueries())
-        branchPlans.add(new CypherExecutionPlan(database, branch, parameters, configuration, null, expressionEvaluator));
+      if (seededBranchPlans == null) {
+        final List<CypherStatement> branches = unionStmt.getQueries();
+        final List<CypherExecutionPlan> plans = new ArrayList<>(branches.size());
+        final int[] leaves = new int[branches.size() + 1];
+        for (int i = 0; i < branches.size(); i++) {
+          leaves[i + 1] = leaves[i] + (branches.get(i) instanceof UnionStatement nested ? nested.getLeafQueries().size() : 1);
+          final CypherExecutionPlan branchPlan = new CypherExecutionPlan(database, branches.get(i), parameters, configuration, null,
+              expressionEvaluator).withSeedGlobalToBody(seedGlobalToBody)
+              .withViewNodes(viewNodes && !unionStmt.anotherBranchWrites(branches.get(i)));
+          if (SubqueryPlans.of(outerContext) == null)
+            CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.SEEDED_UNION_BRANCH, branches.get(i));
+          if (branchEnclosingSelections == null)
+            branchPlan.setEnclosingSelection(enclosingSelection);
+          else if (branches.get(i) instanceof UnionStatement)
+            branchPlan.setBranchEnclosingSelections(Arrays.copyOfRange(branchEnclosingSelections, leaves[i], leaves[i + 1]));
+          else
+            branchPlan.setEnclosingSelection(branchEnclosingSelections[leaves[i]]);
+          plans.add(branchPlan);
+        }
+        seededBranchLeaves = leaves;
+        seededBranchPlans = plans;
+      }
+      final List<CypherExecutionPlan> branchPlans = seededBranchPlans;
 
       final boolean removeDuplicates = !unionStmt.isAllUnionAll();
       final BasicCommandContext ctx = new BasicCommandContext();
       ctx.setDatabase(database);
       ctx.setInputParameters(parameters);
       setupFunctionResolver(ctx);
-      // The deadline is inherited because the WorkGuard below reads it; nothing else is, because nothing else
+      // The deadline is inherited because the UnionStep's WorkGuard reads it; nothing else is, because nothing else
       // is read. No expression is ever evaluated against this ctx - each branch re-enters this method with the
       // REAL outerContext - so inheriting the statement clock here would be dead weight.
       inheritCommandDeadline(ctx, outerContext);
 
-      // Execute each branch with the seed row, collect all results
-      final WorkGuard unionGuard = WorkGuard.forCommandDeadline(ctx);
-      final List<ResultInternal> allResults = new ArrayList<>();
-      final Set<String> seen = removeDuplicates ? new HashSet<>() : null;
-      for (final CypherExecutionPlan branchPlan : branchPlans) {
-        // No inherit() here on purpose: the branch runs through this same method with the REAL outerContext,
-        // so it takes the non-union path below and does its own inherit under the same gate. A second copy
-        // here would be one more thing to keep in step with that gate (issue #6977).
-        try (final ResultSet rs = branchPlan.executeWithSeedRow(seedRow, outerContext)) {
-          while (rs.hasNext()) {
-            unionGuard.check();
-            final Result row = rs.next();
-            if (removeDuplicates) {
-              final String key = buildResultKey(row);
-              if (!seen.add(key))
-                continue;
-            }
-            final ResultInternal copy = new ResultInternal();
-            for (final String prop : row.getPropertyNames())
-              copy.setProperty(prop, row.getProperty(prop));
-            allResults.add(copy);
-          }
-        }
+      // Each branch runs seeded with the row, one after the other and only as far as the consumer pulls: collecting every
+      // branch first ran the whole body for a LIMIT the first branch could satisfy (issue #11082). The UNION de-duplicates
+      // on the canonical keys of the statement-level UNION, under the same heap limit.
+      // Each branch runs through this same method with the REAL outerContext, so it takes the non-union path below and
+      // does its own inherit (issue #6977). The UNION itself inherits the map too, under the same gate, only to key its rows:
+      // a replaced node held as the original by one branch and as the replacement by a later one is one row (issue #10614)
+      if (outerContext != null && !statement.isReadOnly()) {
+        LabelReplacements.inherit(ctx, outerContext);
+        // A write in the body of a CALL reaches the copies of lists and maps the outer clauses indexed (issue #11754)
+        HeldCollectionRefresher.inherit(ctx, outerContext);
+        // ...and the nodes and relationships the statement created, which its outer clauses may still write (issue #14551)
+        CreatedReadonlyRecords.inherit(ctx, outerContext);
       }
-      return new IteratorResultSet(allResults.iterator());
+      // The body runs again for the next outer row: a branch that writes then writes after the rows of every branch of this run
+      final int branchesToLoad = statement.isReadOnly() ? 0 : branchPlans.size();
+      final UnionStep unionStep = new UnionStep(branchPlans, removeDuplicates, branchesToLoad,
+          i -> executeSeededBranch(i, seedRow, branchSeedRows, outerContext, batchSize), ctx);
+      return unionStep.syncPull(ctx, batchSize);
+    }
+
+    final Set<String> seedNames = seedRow.getPropertyNames();
+    // The chain an earlier outer row of this statement built, run again for this one (issue #12136)
+    final SubqueryPlans plans = SubqueryPlans.of(outerContext);
+    final SubqueryPlans subqueryPlans = plans != null && plans.runsChainsAgain() ? plans : null;
+    final SeededChain reusable = seededChain;
+    if (subqueryPlans != null && reusable != null && reusable.serves(seedNames, outerContext)) {
+      subqueryPlans.chainReused();
+      reusable.seedStep.seed(seedRow);
+      if (!statement.isReadOnly())
+        MatchedContent.of(reusable.context).bodyRuns(statement.getClausesInOrder());
+      return reusable.rootStep.syncPull(reusable.context, batchSize);
     }
 
     final BasicCommandContext context = new BasicCommandContext();
     context.setDatabase(database);
     context.setInputParameters(parameters);
+    // The seed row comes from the enclosing statement: it holds only current records when that statement does (issue #12565)
+    context.setCurrentRecordsOnly(WrittenCopy.holdsCurrentRecordsOnly(statement.isReadOnly(), outerContext));
     setupFunctionResolver(context);
+    bindConfiguration(context);
     // Only share the outer statistics accumulator for a write CALL body: getStatistics() lazily
     // allocates, so sharing it unconditionally would allocate a QueryStatistics even for a
     // fully read-only CALL, violating the "read queries allocate nothing" constraint.
@@ -559,56 +1030,153 @@ public class CypherExecutionPlan {
       // deleted (issue #6977). Same gate as the statistics above - a read-only body performs no label write and
       // must not make the enclosing statement allocate a map for one.
       LabelReplacements.inherit(context, outerContext);
+      // ...and so does the refresher of the lists and maps the statement holds: a write in the body has to reach the copies
+      // the outer clauses indexed (issue #11754)
+      HeldCollectionRefresher.inherit(context, outerContext);
+      // ...and the record of what the statement created, which the body and the outer clauses write alike (issue #14551)
+      CreatedReadonlyRecords.inherit(context, outerContext);
+      // ...and what the records the statement writes held before, which selected the rows of the outer clauses (issue #16158)
+      MatchedContent.inherit(context, outerContext);
+      MatchedContent.of(context).bodyRuns(statement.getClausesInOrder());
     }
     inheritCommandDeadline(context, outerContext);
     CypherFunctionHelper.inheritStatementTime(context, outerContext);
     inheritIncomingEdgeLookup(context, outerContext);
+    inheritGraphViewPins(context, outerContext);
+    SubqueryPlans.install(context, outerContext, statement, bodyPlanner);
+    // A CALL { ... } IN TRANSACTIONS in a body that a batch runs is not the statement's outermost one (issue #13872)
+    SubqueryStep.inheritInsideBatch(context, outerContext);
+    CommittedContent.inherit(context, outerContext);
 
-    // Create a seed step that returns the seed row
-    final AbstractExecutionStep seedStep = new AbstractExecutionStep(context) {
-      private boolean consumed = false;
-
-      @Override
-      public ResultSet syncPull(final CommandContext ctx, final int nRecords) {
-        if (consumed)
-          return new IteratorResultSet(List.<ResultInternal>of().iterator());
-        consumed = true;
-        // Copy the seed row into a ResultInternal
-        final ResultInternal seedResult = new ResultInternal();
-        for (final String prop : seedRow.getPropertyNames())
-          seedResult.setProperty(prop, seedRow.getProperty(prop));
-        return new IteratorResultSet(List.of(seedResult).iterator());
-      }
-
-      @Override
-      public String getName() {
-        return "SubquerySeedRowStep";
-      }
-
-      @Override
-      public String getType() {
-        return getName();
-      }
-
-      @Override
-      public String prettyPrint(final int depth, final int indent) {
-        return "  ".repeat(Math.max(0, depth * indent)) + "+ SUBQUERY SEED ROW";
-      }
-    };
+    final SeedRowStep seedStep = new SeedRowStep(context);
+    seedStep.seed(seedRow);
 
     // Build execution steps with the seed as the initial step
     final List<ClauseEntry> clausesInOrder = statement.getClausesInOrder();
+    final SeedCorrelation correlation = seedCorrelationOf(seedRow);
     final AbstractExecutionStep rootStep;
     if (clausesInOrder != null && !clausesInOrder.isEmpty())
-      rootStep = buildExecutionStepsWithOrder(context, clausesInOrder, seedStep, seedCorrelationOf(seedRow),
-          seedRow.getPropertyNames());
+      rootStep = stepBuilder.buildExecutionStepsWithOrder(context, clausesInOrder, seedStep, correlation, seedNames,
+          seedGlobalToBody ? seedStep::currentSeed : null,
+          plans != null && !countPart ? () -> seededPlan(plans, seedNames, context) : null);
     else
       rootStep = seedStep; // Fallback: just return the seed
 
     if (rootStep == null)
       return new IteratorResultSet(new ArrayList<ResultInternal>().iterator());
 
-    return rootStep.syncPull(context, 100);
+    if (subqueryPlans != null) {
+      subqueryPlans.chainBuilt();
+      if (canRunAgain(rootStep, seedStep) && seedValuesCannotChangeThePlan(correlation))
+        seededChain = new SeededChain(Set.copyOf(seedNames), outerContext, context, seedStep, rootStep);
+    }
+
+    return rootStep.syncPull(context, batchSize);
+  }
+
+  /**
+   * The plans of the runs of MATCH clauses of this body for the outer row at hand. What a statement writes for one outer row can end the
+   * plan of the row before (#15593): its transaction holds changes, which no view shows, or a CREATE made the type the body reads.
+   */
+  private PhysicalPlan seededPlan(final SubqueryPlans plans, final Set<String> seedNames, final CommandContext context) {
+    // Of a branch of a UNION next to one that writes, and of what is nested in it, no hop reads a view (#15961)
+    final boolean readsViews = !GraphViewPins.withholdsNodes(context);
+    if (seededPlan != null && seedNames.equals(seededPlanNames) && (plans.runsChainsAgain()
+        || seededPlanEpoch == database.getCypherPlanCache().getInvalidationEpoch()
+        && seededPlanWithoutViews == (!readsViews || GraphTraversalProviderRegistry.isAnyProviderWithheld(database))
+        && !seededPlan.readsAnUnavailableView()))
+      return seededPlan;
+
+    // Read before the body is planned: what changes meanwhile ends the plan
+    final long epoch = database.getCypherPlanCache().getInvalidationEpoch();
+    final boolean withoutViews = !readsViews || GraphTraversalProviderRegistry.isAnyProviderWithheld(database);
+    seededPlan = plans.getBodyPlanner().plan(database, statement, parameters, seedNames, seedGlobalToBody, readsViews);
+    seededPlanNames = Set.copyOf(seedNames);
+    seededPlanEpoch = epoch;
+    seededPlanWithoutViews = withoutViews;
+    return seededPlan;
+  }
+
+  /** Whether every step from {@code rootStep} down to the seed is one {@link #RE_RUNNABLE_STEPS} names. */
+  private static boolean canRunAgain(final AbstractExecutionStep rootStep, final SeedRowStep seedStep) {
+    AbstractExecutionStep step = rootStep;
+    while (step != seedStep) {
+      if (step == null || !RE_RUNNABLE_STEPS.contains(step.getClass()) || !(step.getPrev() instanceof AbstractExecutionStep previous))
+        return false;
+      step = previous;
+    }
+    return true;
+  }
+
+  /**
+   * Whether the chain built for this seed row is the chain every other row with the same names would get. Apart from the
+   * names, the build reads the seed only in the correlated count push-downs, and only to ask whether a read name holds a
+   * vertex ({@link CountStarShapeDetector#boundVertexRid}): a chain built where one holds null or a scalar may have been denied
+   * a push-down the next row would get, so it is not kept.
+   */
+  private boolean seedValuesCannotChangeThePlan(final SeedCorrelation correlation) {
+    if (!correlation.isSeedable() || !correlation.isCorrelated())
+      return true;
+    for (final String name : correlation.readNames())
+      if (CountStarShapeDetector.boundVertexRid(database, CountStarShapeDetector.boundElement(correlation.boundValue(name))) == null)
+        return false;
+    return true;
+  }
+
+  /** A seeded chain kept for the next outer row: valid for the same seed names, under the same enclosing context. */
+  private record SeededChain(Set<String> seedNames, CommandContext outerContext, BasicCommandContext context,
+                             SeedRowStep seedStep, AbstractExecutionStep rootStep) {
+    boolean serves(final Set<String> names, final CommandContext outer) {
+      return outer == outerContext && seedNames.equals(names);
+    }
+  }
+
+  /** The first step of a seeded body: hands on the outer row it was last given, once per run. */
+  private static final class SeedRowStep extends AbstractExecutionStep {
+    private Result  seedRow;
+    private boolean consumed;
+
+    private SeedRowStep(final CommandContext context) {
+      super(context);
+    }
+
+    /** Starts a run of the chain for {@code row}. */
+    void seed(final Result row) {
+      this.seedRow = row;
+      this.consumed = false;
+    }
+
+    /** The outer row this run of the chain is for. */
+    Result currentSeed() {
+      return seedRow;
+    }
+
+    @Override
+    public ResultSet syncPull(final CommandContext ctx, final int nRecords) {
+      if (consumed)
+        return new IteratorResultSet(List.<ResultInternal>of().iterator());
+      consumed = true;
+      // Copy the seed row into a ResultInternal
+      final ResultInternal seedResult = new ResultInternal();
+      for (final String prop : seedRow.getPropertyNames())
+        seedResult.setProperty(prop, seedRow.getProperty(prop));
+      return new IteratorResultSet(List.of(seedResult).iterator());
+    }
+
+    @Override
+    public String getName() {
+      return "SubquerySeedRowStep";
+    }
+
+    @Override
+    public String getType() {
+      return getName();
+    }
+
+    @Override
+    public String prettyPrint(final int depth, final int indent) {
+      return "  ".repeat(Math.max(0, depth * indent)) + "+ SUBQUERY SEED ROW";
+    }
   }
 
   /**
@@ -658,6 +1226,12 @@ public class CypherExecutionPlan {
     if (statement.getSkip() != null || statement.getLimit() != null)
       return null;
 
+    // Declined for an earlier outer row with the same names, and the values cannot change that (issue #12136)
+    final SubqueryPlans plans = SubqueryPlans.of(outerContext);
+    final SubqueryPlans subqueryPlans = plans != null && plans.runsChainsAgain() ? plans : null;
+    if (subqueryPlans != null && seedRow != null && seedRow.getPropertyNames().equals(countRowsPushDownDeclinedFor))
+      return null;
+
     final SeedCorrelation correlation = seedCorrelationOf(seedRow);
     if (!correlation.isSeedable())
       return null;
@@ -672,10 +1246,14 @@ public class CypherExecutionPlan {
     setupFunctionResolver(context);
     inheritCommandDeadline(context, outerContext);
     inheritIncomingEdgeLookup(context, outerContext);
+    inheritGraphViewPins(context, outerContext);
 
     final AbstractExecutionStep countStep = tryCountPushDown(context, true, correlation);
-    if (countStep == null)
+    if (countStep == null) {
+      if (subqueryPlans != null && seedRow != null && seedValuesCannotChangeThePlan(correlation))
+        countRowsPushDownDeclinedFor = Set.copyOf(seedRow.getPropertyNames());
       return null;
+    }
 
     try (final ResultSet resultSet = countStep.syncPull(context, 1)) {
       if (!resultSet.hasNext())
@@ -689,7 +1267,7 @@ public class CypherExecutionPlan {
    * <b>Which</b> of the names the seed row carries this statement could read, and the row that bound them - what the
    * count push-downs need in order to decide whether the correlation is one they can start from.
    * <p>
-   * The question is asked because of the two count push-downs in {@link #buildExecutionStepsWithOrder}: they answer
+   * The question is asked because of the two count push-downs in {@link CypherStepBuilder#buildExecutionStepsWithOrder}: they answer
    * from the schema and the CSR arrays and never look at the incoming rows, so they are only valid for a body that
    * does not read one, <i>or</i> for one whose every read name is a position the operator can seed itself from.
    * Asking whether the seed row <b>carries</b> a variable, rather than whether the body <b>reads</b> one, was correct
@@ -748,7 +1326,7 @@ public class CypherExecutionPlan {
    * {@link #UNCORRELATED} keeps every push-down, {@link #UNKNOWN} keeps none, and a named correlation keeps only the
    * ones that can start from a bound anchor.
    */
-  private static final class SeedCorrelation {
+  static final class SeedCorrelation {
     /** The body reads none of the seeded names, so the seed cannot change its answer (issue #5686). */
     static final SeedCorrelation UNCORRELATED = new SeedCorrelation(null, Set.of());
     /** The body's shape is one {@link CypherReferencedVariables} does not model, so what it reads is not known. */
@@ -783,17 +1361,6 @@ public class CypherExecutionPlan {
     }
   }
 
-  private static String buildResultKey(final Result result) {
-    final StringBuilder sb = new StringBuilder();
-    for (final String prop : result.getPropertyNames()) {
-      sb.append(prop).append("=");
-      final Object value = result.getProperty(prop);
-      sb.append(value == null ? "null" : value.toString());
-      sb.append("|");
-    }
-    return sb.toString();
-  }
-
   /**
    * Executes a UNION query by combining results from all subqueries.
    *
@@ -809,14 +1376,17 @@ public class CypherExecutionPlan {
     context.setDatabase(database);
     context.setInputParameters(parameters);
     context.setProfiling(profile != null);
+    context.setCurrentRecordsOnly(WrittenCopy.holdsCurrentRecordsOnly(statement.isReadOnly(), outerContext));
     setupFunctionResolver(context);
+    installCommandDeadline(context, outerContext);
     // Every branch runs on a context of its own, so the statement clock has to travel from here into each of
     // them - and into here from an enclosing statement when this UNION is a CALL body (issue #7052).
     CypherFunctionHelper.inheritStatementTime(context, outerContext);
     inheritIncomingEdgeLookup(context, outerContext);
+    inheritGraphViewPins(context, outerContext);
+    SubqueryPlans.install(context, outerContext, statement, bodyPlanner);
 
-    final UnionStep unionStep =
-        new UnionStep(unionSubqueryPlans, unionRemoveDuplicates, context);
+    final UnionStep unionStep = newUnionStep(context);
 
     if (profile != null) {
       profile.rootStep = unionStep;
@@ -829,20 +1399,42 @@ public class CypherExecutionPlan {
 
     // Write UNION: materialize to force each branch's mutation steps to execute (mirroring the
     // non-union write path), then surface the summed per-branch statistics.
-    final ResultSet rs = unionStep.syncPull(context, 100);
-    final List<Result> rows = new ArrayList<>();
-    try {
+    shareLabelReplacementsWithBranches(context, outerContext);
+    // The rows of every branch together, under both heap limits until the result set is closed
+    final HeldRows rows = new HeldRows(OperationHeapLimit.of(context, WRITE_ANSWER_OPERATION));
+    try (final ResultSet rs = unionStep.syncPull(context, 100)) {
       while (rs.hasNext())
-        rows.add(rs.next());
+        rows.keep(rs.next());
+      // A row of an earlier branch still holds what a later branch's label write deleted (issue #10614)
+      redirectHeldRows(context, rows);
+    } catch (final RuntimeException | Error e) {
+      rows.close();
+      throw e;
     } finally {
-      rs.close();
+      LabelReplacements.endOfStatement(context);
     }
-    final IteratorResultSet out = new IteratorResultSet(rows.iterator());
     // Always attach the accumulator for a write UNION, even when no branch actually mutated
     // anything (aggregated.containsUpdates() false then): presence signals "this was a write",
     // mirroring the non-union write path above.
-    out.setStatistics(unionStep.getAggregatedStatistics());
-    return out;
+    rows.setStatistics(unionStep.getAggregatedStatistics());
+    return rows;
+  }
+
+  /** The step that runs the branches of this statement-level UNION. */
+  private UnionStep newUnionStep(final CommandContext context) {
+    final int branchesToLoad = statement instanceof UnionStatement union ? union.lastWritingBranch() : 0;
+    return new UnionStep(unionSubqueryPlans, unionRemoveDuplicates, branchesToLoad, context);
+  }
+
+  /**
+   * Gives the context of a write UNION the label replacements every branch shares (the branches inherit them, see
+   * {@code executeStreaming}): the enclosing statement's when it has one, else a map of its own, which the UNION ends.
+   */
+  private static void shareLabelReplacementsWithBranches(final CommandContext unionContext, final CommandContext outerContext) {
+    if (LabelReplacements.existing(outerContext) != null)
+      LabelReplacements.inherit(unionContext, outerContext);
+    else
+      LabelReplacements.of(unionContext);
   }
 
   /**
@@ -851,17 +1443,38 @@ public class CypherExecutionPlan {
    * CASE, etc.) that evaluate their children directly.
    */
   private void setupFunctionResolver(final BasicCommandContext context) {
-    if (expressionEvaluator != null) {
-      final CypherFunctionFactory factory = expressionEvaluator.getFunctionFactory();
-      context.setVariable(FunctionCallExpression.FUNCTION_RESOLVER_KEY,
-          (Function<String, StatelessFunction>) name -> {
-            try {
-              return factory.getFunctionExecutor(name);
-            } catch (final Exception e) {
-              return null;
-            }
-          });
-    }
+    // A read-only statement cannot change what an unindexed chained MATCH re-reads, so it may answer from a snapshot (issue #8695)
+    context.setVariable(MatchNodeStep.READ_ONLY_STATEMENT_KEY, statement.isReadOnly());
+    context.setVariable(MatchNodeStep.STATEMENT_KEY, statement);
+    if (expressionEvaluator != null)
+      installFunctionResolver(context, expressionEvaluator.getFunctionFactory());
+  }
+
+  /**
+   * Hands the context the configuration the command was given, which for a command a server runs is the server's own: a database
+   * the server opens inherits none of it, so a step that reads a server setting (LOAD CSV, the directories local files may be
+   * read from) finds it nowhere else. A command given none leaves the context with the defaults, which read the process-wide
+   * values.
+   */
+  private void bindConfiguration(final BasicCommandContext context) {
+    if (configuration != null)
+      context.setConfiguration(configuration);
+  }
+
+  /**
+   * Makes the functions of {@code factory} resolvable by a {@link FunctionCallExpression} evaluated against {@code context}.
+   * Every context an expression is evaluated against needs it, not only an execution plan's: a logical expression calls
+   * {@link FunctionCallExpression#evaluate} directly (issue #9940, the condition of a conditional query).
+   */
+  public static void installFunctionResolver(final BasicCommandContext context, final CypherFunctionFactory factory) {
+    context.setVariable(FunctionCallExpression.FUNCTION_RESOLVER_KEY,
+        (Function<String, StatelessFunction>) name -> {
+          try {
+            return factory.getFunctionExecutor(name);
+          } catch (final Exception e) {
+            return null;
+          }
+        });
   }
 
   /**
@@ -887,6 +1500,10 @@ public class CypherExecutionPlan {
     final AbstractExecutionStep countPushDown = countPushDownForDescription();
     if (countPushDown != null) {
       explainOutput.append("Using Count Push-Down\n\n");
+      if (optimizerFailure != null) {
+        appendOptimizerFailure(explainOutput);
+        explainOutput.append("\n");
+      }
       explainOutput.append("Execution Plan:\n");
       appendStepChain(explainOutput, countPushDown);
       explainOutput.append("\n");
@@ -894,26 +1511,38 @@ public class CypherExecutionPlan {
     }
 
     if (canUseOptimizedPhysicalPlan()) {
+      // Not a second optimization: buildExecutionStepsWithOptimizer wraps THIS plan's physicalPlan - the same
+      // instance the text below is printed from - so the structured steps and the text cannot describe two
+      // different plans. Built BEFORE the operators are printed: building the steps can fold an aggregation into
+      // the operators (a fused chain counting its paths, issue #9738), which the operators' text must show.
+      Exception stepsFailure = null;
+      if (countPushDown == null)
+        try {
+          describedSteps = stepChainOf(stepsForDescription());
+        } catch (final Exception e) {
+          stepsFailure = e;
+        }
+
       explainOutput.append(countPushDown != null
           ? "Using Cost-Based Query Optimizer (superseded by the count push-down above)\n\n"
           : "Using Cost-Based Query Optimizer\n\n");
       explainOutput.append("Physical Plan:\n");
       explainOutput.append(physicalPlan.getRootOperator().explain(0));
       explainOutput.append("\n");
-      explainOutput.append(String.format("Total Estimated Cost: %.2f\n", physicalPlan.getTotalEstimatedCost()));
-      explainOutput.append(String.format("Total Estimated Rows: %d\n", physicalPlan.getTotalEstimatedCardinality()));
+      explainOutput.append(String.format(Locale.ROOT, "Total Estimated Cost: %.2f\n", physicalPlan.getTotalEstimatedCost()));
+      explainOutput.append(String.format(Locale.ROOT, "Total Estimated Rows: %d\n", physicalPlan.getTotalEstimatedCardinality()));
       if (countPushDown == null) {
-        // Not a second optimization: buildExecutionStepsWithOptimizer wraps THIS plan's physicalPlan - the same
-        // instance the text above is printed from - so the structured steps and the text cannot describe two
-        // different plans.
-        try {
-          describedSteps = stepChainOf(stepsForDescription());
+        if (stepsFailure == null)
           appendStepsAfterTheOptimizedMatch(explainOutput, describedSteps);
-        } catch (final Exception e) {
+        else {
           explainOutput.append("\n");
-          appendPlanBuildFailure(explainOutput, e);
+          appendPlanBuildFailure(explainOutput, stepsFailure);
         }
       }
+    } else if (countPushDown == null && hasSegmentPlans()) {
+      // The optimizer planned some runs of MATCH clauses on their own (#15769): each is a step of the chain, which shows its plan
+      explainOutput.append("Using Cost-Based Query Optimizer for runs of MATCH clauses\n\n");
+      describedSteps = appendPlanDescription(explainOutput);
     } else if (isUnion()) {
       // A UNION has no plan of its own to be optimized or not: the planner leaves its physicalPlan null and plans
       // each branch on its own, so a branch below can perfectly well be the optimizer's while the union is not.
@@ -923,7 +1552,11 @@ public class CypherExecutionPlan {
       describedSteps = appendPlanDescription(explainOutput);
     } else if (countPushDown == null) {
       explainOutput.append("Using Traditional Execution (Non-Optimized)\n\n");
-      explainOutput.append("Reason: Query pattern not yet supported by optimizer\n\n");
+      if (optimizerFailure != null)
+        appendOptimizerFailure(explainOutput);
+      else
+        explainOutput.append("Reason: Query pattern not yet supported by optimizer\n");
+      explainOutput.append("\n");
       describedSteps = appendPlanDescription(explainOutput);
     }
 
@@ -956,6 +1589,7 @@ public class CypherExecutionPlan {
       for (int i = 0; i < unionSubqueryPlans.size(); i++) {
         output.append("  Branch ").append(i + 1).append(":\n");
         final StringBuilder branchOutput = new StringBuilder();
+        unionSubqueryPlans.get(i).appendOptimizerFailure(branchOutput);
         allSteps.addAll(unionSubqueryPlans.get(i).appendPlanDescription(branchOutput));
         output.append(branchOutput.toString().indent(2));
       }
@@ -981,6 +1615,30 @@ public class CypherExecutionPlan {
     output.append("Execution Plan:\n");
     appendStepChain(output, rootStep);
     return stepChainOf(rootStep);
+  }
+
+  /** Says that the optimizer failed on this statement, if it did. The message of the exception is in the server log only. */
+  /**
+   * The optimizer failures of the branches of a UNION, each under its path ("Branch 1.2: " for the second leaf of a braced UNION
+   * that is the first branch), since PROFILE does not describe the branches the way EXPLAIN does.
+   */
+  private void appendBranchOptimizerFailures(final StringBuilder output, final String parentPath) {
+    if (!isUnion())
+      return;
+    for (int i = 0; i < unionSubqueryPlans.size(); i++) {
+      final CypherExecutionPlan branch = unionSubqueryPlans.get(i);
+      final String path = parentPath + (i + 1);
+      if (branch.optimizerFailure != null) {
+        output.append("Branch ").append(path).append(": ");
+        branch.appendOptimizerFailure(output);
+      }
+      branch.appendBranchOptimizerFailures(output, path + ".");
+    }
+  }
+
+  private void appendOptimizerFailure(final StringBuilder output) {
+    if (optimizerFailure != null)
+      output.append("Optimizer failed: ").append(optimizerFailure.getClass().getSimpleName()).append(", see the log\n");
   }
 
   /**
@@ -1013,7 +1671,8 @@ public class CypherExecutionPlan {
     context.setDatabase(database);
     context.setInputParameters(parameters);
     setupFunctionResolver(context);
-    return canUseOptimizedPhysicalPlan() ? buildExecutionStepsWithOptimizer(context) : buildExecutionSteps(context);
+    inheritGraphViewPins(context, null);
+    return canUseOptimizedPhysicalPlan() ? stepBuilder.buildExecutionStepsWithOptimizer(context) : stepBuilder.buildExecutionSteps(context);
   }
 
   /**
@@ -1084,6 +1743,27 @@ public class CypherExecutionPlan {
   }
 
   /**
+   * Whether a WRITE statement answers no rows: it has no RETURN clause, so it is run for its side effects only, or it ends
+   * with GQL FINISH. Shared by the streaming {@link #execute} and the eager {@link #profile()}, so PROFILE of a write answers
+   * the rows the write answers - none for a RETURN-less one, where it used to answer whatever the last write clause passed
+   * on (issue #11386).
+   */
+  private boolean writeAnswersNoRows() {
+    if (statement.hasFinishClause())
+      return true;
+    if (statement.getReturnClause() != null)
+      return false;
+    // A bare CALL (no YIELD/RETURN, e.g. a write-classified custom function or write procedure) is its
+    // own projection: CallStep already yields its implicit "all columns" row, so a missing RETURN clause
+    // here does not mean "side effects only" the way it does for CREATE/SET/DELETE/MERGE/REMOVE. Issue #6446.
+    // Deliberately scoped to a CALL that is the statement's ONLY clause: a CALL chained after other
+    // clauses (e.g. WITH ... CALL proc() YIELD x, or multiple chained CALLs), still with no trailing
+    // RETURN, is a separate, narrower gap left for #6450 rather than widened here.
+    final List<ClauseEntry> clauses = statement.getClausesInOrder();
+    return clauses.size() != 1 || clauses.get(0).getType() != ClauseEntry.ClauseType.CALL;
+  }
+
+  /**
    * Executes the query with profiling enabled and <b>eagerly</b>: every row is pulled into heap before this method
    * returns, and the rows are returned alongside the profile via {@code getExecutionPlan()}. The javadoc here used
    * to claim the results were discarded and that the return was an {@code ExplainResultSet}; neither has been true
@@ -1103,20 +1783,38 @@ public class CypherExecutionPlan {
     context.setDatabase(database);
     context.setInputParameters(parameters);
     setupFunctionResolver(context);
+    bindConfiguration(context);
+    installCommandDeadline(context, null);
     context.setProfiling(true);
+    context.openGraphViewPins();
+    SubqueryPlans.install(context, null, statement, bodyPlanner);
 
-    final InternalResultSet results = new InternalResultSet();
-    String errorMessage = null;
-    AbstractExecutionStep rootStep = null;
-    boolean countPushedDown = false;
-
+    final HeldRows results = new HeldRows(OperationHeapLimit.of(context, "PROFILE result"));
+    final StatementDeadlineScope.Scope outerScope = StatementDeadlineScope.enter(context);
     try {
+      AbstractExecutionStep rootStep = null;
+      boolean countPushedDown = false;
+      // The rows the statement answers, as execute() answers them: the run is still drained for its side effects, but a
+      // RETURN-less write (or a FINISH) keeps none. It kept the rows its last write clause passed on, which a client iterating
+      // the profiled write read as phantom records (issue #11386)
+      final boolean keepRows = statement.isReadOnly() ? !statement.hasFinishClause() : !writeAnswersNoRows();
+
+      // A failure ends the statement here, as it ends the statement PROFILE wraps: it reaches the caller, so the transaction
+      // around the statement rolls back what was written before it. It used to be caught into the profile text, which
+      // answered a failed write with no rows and no error and let its writes commit (issue #10252); Neo4j's PROFILE fails too
       if (unionSubqueryPlans != null && !unionSubqueryPlans.isEmpty()) {
-        final UnionStep unionStep =
-            new UnionStep(unionSubqueryPlans, unionRemoveDuplicates, context);
-        try (final ResultSet resultSet = unionStep.syncPull(context, Integer.MAX_VALUE)) {
-          while (resultSet.hasNext())
-            results.add(resultSet.next());
+        final UnionStep unionStep = newUnionStep(context);
+        if (!statement.isReadOnly())
+          shareLabelReplacementsWithBranches(context, null);
+        try (final ResultSet resultSet = unionStep.syncPull(context, AbstractExecutionStep.DEFAULT_FETCH_RECORDS_PER_PULL)) {
+          while (resultSet.hasNext()) {
+            final Result row = resultSet.next();
+            if (keepRows)
+              results.keep(row);
+          }
+          redirectHeldRows(context, results);
+        } finally {
+          LabelReplacements.endOfStatement(context);
         }
       } else {
         // FAST PATH: Count-push-down (same logic as execute())
@@ -1125,32 +1823,89 @@ public class CypherExecutionPlan {
 
         if (rootStep == null) {
           if (canUseOptimizedPhysicalPlan()) {
-            rootStep = buildExecutionStepsWithOptimizer(context);
+            rootStep = stepBuilder.buildExecutionStepsWithOptimizer(context);
           } else
-            rootStep = buildExecutionSteps(context);
+            rootStep = stepBuilder.buildExecutionSteps(context);
         }
 
         if (rootStep != null) {
-          try (final ResultSet resultSet = rootStep.syncPull(context, Integer.MAX_VALUE)) {
-            while (resultSet.hasNext())
-              results.add(resultSet.next());
+          // Pulled as execute() pulls it, a batch at a time: a step hands on its whole input however small the batch is, so
+          // the batch only bounds what each step buffers per pull
+          try (final ResultSet resultSet = rootStep.syncPull(context, AbstractExecutionStep.DEFAULT_FETCH_RECORDS_PER_PULL)) {
+            while (resultSet.hasNext()) {
+              final Result row = resultSet.next();
+              if (keepRows)
+                results.keep(row);
+            }
+            // as execute() does: the deletes a LIMIT left to a delayed DELETE, on the success path only (issue #13673)
+            DeleteStep.completeDelayedDeletes(context);
+            redirectHeldRows(context, results);
+          } finally {
+            // The run is drained: no binding of a record a label write replaced is left to resolve (issue #12336)
+            LabelReplacements.endOfStatement(context);
           }
         }
       }
-    } catch (final Exception e) {
-      errorMessage = e.getMessage();
+
+      final long endTime = System.nanoTime();
+      final long rowCount = results.countEntries();
+
+      results.setPlan(buildProfilePlan(context, rootStep, countPushedDown, endTime - startTime, rowCount));
+      // Surface the CRUD-count accumulator built up by the mutation steps during the profiled run,
+      // mirroring execute()'s write path so a profiled write still reports its counters. Read-only
+      // statements never attach a statistics accumulator, matching execute()'s read path.
+      if (!statement.isReadOnly())
+        results.setStatistics(context.getStatistics());
+      return results;
+    } catch (final RuntimeException | Error e) {
+      // The rows kept so far are not answered to anyone: their heap goes back now, not when the garbage collector finds the context
+      results.close();
+      throw e;
+    } finally {
+      StatementDeadlineScope.exit(outerScope);
+    }
+  }
+
+  /**
+   * The rows of a profiled run or of a write statement, held until the caller closes the result set. Each row kept is counted
+   * against the element cap of one operation and its estimated size charged to the heap budget of the query, and both are given
+   * back by {@link #close()}.
+   */
+  private static final class HeldRows extends InternalResultSet {
+    private final OperationHeapLimit heapLimit;
+
+    private HeldRows(final OperationHeapLimit heapLimit) {
+      this.heapLimit = heapLimit;
     }
 
-    final long endTime = System.nanoTime();
-    final long rowCount = results.countEntries();
+    private void keep(final Result row) {
+      add(row);
+      heapLimit.add(countEntries(), row);
+    }
 
-    results.setPlan(buildProfilePlan(context, rootStep, countPushedDown, endTime - startTime, rowCount, errorMessage));
-    // Surface the CRUD-count accumulator built up by the mutation steps during the profiled run,
-    // mirroring execute()'s write path so a profiled write still reports its counters. Read-only
-    // statements never attach a statistics accumulator, matching execute()'s read path.
-    if (!statement.isReadOnly())
-      results.setStatistics(context.getStatistics());
-    return results;
+    @Override
+    public void close() {
+      super.close();
+      heapLimit.release();
+    }
+  }
+
+  /**
+   * Points every row a write is about to answer at the live records, when the statement replaced any (issue #10614). A row leaves
+   * the write step as soon as it is written, so a LATER row's label write can delete a record it still holds: a row waiting in a
+   * barrier further down (an ORDER BY, a DISTINCT, the drain of the statement itself) kept the deleted vertex and the deleted
+   * re-attached edges of its path, and the client was answered with records that no longer exist - the Bolt serializer failed on
+   * them with a {@code RecordNotFoundException}. Called once the statement has produced every row and before
+   * {@link LabelReplacements#endOfStatement}, while the map still answers for the replaced RIDs. The rows are redirected in
+   * place; a statement that replaced nothing pays one check.
+   */
+  private static void redirectHeldRows(final CommandContext context, final InternalResultSet results) {
+    final LabelReplacements replacements = LabelReplacements.existing(context);
+    if (replacements == null || replacements.isEmpty())
+      return;
+    while (results.hasNext())
+      replacements.redirect(results.next());
+    results.reset();
   }
 
   /**
@@ -1161,21 +1916,21 @@ public class CypherExecutionPlan {
    *
    * @param elapsedNanos wall clock of the run being described
    * @param rowCount     rows the run produced - for the streaming path, rows the caller actually pulled
-   * @param errorMessage the failure that ended the run, or {@code null}
    */
   private OpenCypherExplainExecutionPlan buildProfilePlan(final CommandContext context,
-      final AbstractExecutionStep rootStep, final boolean countPushedDown, final long elapsedNanos, final long rowCount,
-      final String errorMessage) {
+      final AbstractExecutionStep rootStep, final boolean countPushedDown, final long elapsedNanos, final long rowCount) {
     final StringBuilder profileOutput = new StringBuilder();
     profileOutput.append("OpenCypher Query Profile\n");
     profileOutput.append("========================\n\n");
     if (Boolean.TRUE.equals(context.getVariable(CommandContext.CSR_ACCELERATED_VAR)))
       profileOutput.append("CSR-accelerated via Graph Analytical View\n");
-    profileOutput.append(String.format("Execution Time: %.3f ms\n", elapsedNanos / 1_000_000.0));
-    profileOutput.append(String.format("Rows Returned: %d\n", rowCount));
-
-    if (errorMessage != null)
-      profileOutput.append(String.format("\nError: %s\n", errorMessage));
+    profileOutput.append(String.format(Locale.ROOT, "Execution Time: %.3f ms\n", elapsedNanos / 1_000_000.0));
+    profileOutput.append(String.format(Locale.ROOT, "Rows Returned: %d\n", rowCount));
+    appendOptimizerFailure(profileOutput);
+    appendBranchOptimizerFailures(profileOutput, "");
+    final String subqueryChains = SubqueryPlans.describe(context);
+    if (subqueryChains != null)
+      profileOutput.append(subqueryChains);
 
     // Collect execution steps for structured plan data
     final List<ExecutionStep> executionSteps = stepChainOf(rootStep);
@@ -1192,19 +1947,21 @@ public class CypherExecutionPlan {
           ? "\nExecution Plan (Cost-Based Optimizer, superseded by the count push-down above):\n"
           : "\nExecution Plan (Cost-Based Optimizer):\n");
       profileOutput.append(physicalPlan.getRootOperator().explain(0));
-      profileOutput.append(String.format("\nEstimated Cost: %.2f\n", physicalPlan.getTotalEstimatedCost()));
-      profileOutput.append(String.format("Estimated Rows: %d\n", physicalPlan.getTotalEstimatedCardinality()));
+      profileOutput.append(String.format(Locale.ROOT, "\nEstimated Cost: %.2f\n", physicalPlan.getTotalEstimatedCost()));
+      profileOutput.append(String.format(Locale.ROOT, "Estimated Rows: %d\n", physicalPlan.getTotalEstimatedCardinality()));
       if (!countPushedDown)
         appendStepsAfterTheOptimizedMatch(profileOutput, executionSteps);
     } else if (!countPushedDown) {
-      profileOutput.append("\nExecution Plan (Traditional):\n");
+      profileOutput.append(hasSegmentPlans() ? "\nExecution Plan (Cost-Based Optimizer for runs of MATCH clauses):\n" :
+          "\nExecution Plan (Traditional):\n");
       if (rootStep != null)
         appendStepChain(profileOutput, rootStep);
       else
         profileOutput.append("No execution steps generated\n");
     }
 
-    return new OpenCypherExplainExecutionPlan(profileOutput.toString(), executionSteps, elapsedNanos);
+    // The plan of the profiled rows carries the statement's LIMIT, where a SQL plan carries it (issue #12154)
+    return new OpenCypherExplainExecutionPlan(profileOutput.toString(), executionSteps, elapsedNanos, getStatementLimit());
   }
 
   /**
@@ -1273,7 +2030,13 @@ public class CypherExecutionPlan {
       //
       // Reading the clock rather than stopping it: a caller that inspects progress mid-stream and asks again at
       // the end must get the elapsed of the whole run the second time, not the reading frozen by the first ask.
-      return Optional.of(buildProfilePlan(context, rootStep, countPushedDown, elapsedSoFar(), rowCount, null));
+      return Optional.of(buildProfilePlan(context, rootStep, countPushedDown, elapsedSoFar(), rowCount));
+    }
+
+    /** Without building the profile the plan would carry it in (issue #12154). */
+    @Override
+    public int getStatementLimit() {
+      return CypherExecutionPlan.this.getStatementLimit();
     }
 
     /** The run's elapsed: final once the run has ended, and how long it has been going otherwise. */
@@ -1289,2753 +2052,122 @@ public class CypherExecutionPlan {
   }
 
   /**
-   * Builds execution steps using the optimized physical plan.
-   * Phase 4: Integrates physical operators with execution steps.
-   * <p>
-   * Strategy:
-   * - Physical operators handle MATCH pattern execution (optimized)
-   * - Execution steps handle RETURN, ORDER BY, SKIP, LIMIT (unchanged)
+   * Whether the step is the one that runs the optimizer's physical plan, which is what the shortcuts reading that plan's
+   * operators require of the step they replace.
+   */
+  static boolean isOptimizedMatchStep(final AbstractExecutionStep step) {
+    return step instanceof OptimizedMatchStep;
+  }
+
+  /** The step that runs the optimizer's physical plan, first in the chain {@link CypherStepBuilder} builds on it. */
+  AbstractExecutionStep newOptimizedMatchStep(final CommandContext context) {
+    return new OptimizedMatchStep(context);
+  }
+
+  /**
+   * Hands the statement's SKIP to the index scan at the root of the operators that {@code matchStep} runs, which then passes over
+   * those rows itself (issue #11954). Only for a plan {@link CypherStepBuilder} checked can count its skipped rows in the scan.
    *
-   * @param context command context
-   *
-   * @return root execution step
+   * @return whether the scan takes the SKIP: false when {@code matchStep} is not this plan's step or no index scan is at the root
+   * of its operators, the SKIP then being left to the step that discards the rows
    */
-  private AbstractExecutionStep buildExecutionStepsWithOptimizer(final CommandContext context) {
-    // Get function factory from evaluator for steps that need it
-    final CypherFunctionFactory functionFactory = expressionEvaluator != null ?
-        expressionEvaluator.getFunctionFactory() : null;
-
-    // Create a wrapper step that executes the physical operators
-    AbstractExecutionStep currentStep = new AbstractExecutionStep(context) {
-      private ResultSet operatorResults = null;
-      private boolean closed = false;
-
-      @Override
-      public ResultSet syncPull(final CommandContext ctx, final int nRecords) {
-        // Once closed this step stays closed: re-executing the operator tree here would open a second
-        // set of cursors that the already-spent close() chain would never reach.
-        if (operatorResults == null && !closed) {
-          // Execute physical operators on first pull
-          operatorResults = physicalPlan.getRootOperator().execute(ctx, nRecords);
-        }
-        return operatorResults != null ? operatorResults : new IteratorResultSet(Collections.<Result>emptyList().iterator());
-      }
-
-      /**
-       * The physical-operator tree hangs off this step's result set, not off a previous step, so
-       * without this override the close() chain stopped one step short of the operators and every
-       * cursor they hold stayed open for as long as the plan was retained (issue #7010, and #5635
-       * for why an index cursor has to be closed explicitly).
-       */
-      @Override
-      public void close() {
-        if (!closed) {
-          closed = true;
-          if (operatorResults != null)
-            operatorResults.close();
-        }
-        super.close();
-      }
-
-      @Override
-      public String getName() {
-        return OPTIMIZED_MATCH_STEP_NAME;
-      }
-
-      @Override
-      public String getType() {
-        return getName();
-      }
-
-      @Override
-      public String prettyPrint(final int depth, final int indent) {
-        return "  ".repeat(Math.max(0, depth * indent)) + "+ OPTIMIZED MATCH (physical operators)\n" +
-            physicalPlan.explain();
-      }
-    };
-
-    // Apply post-MATCH operations using clausesInOrder to respect the order they appear
-    // in the query (e.g. WITH before UNWIND, not the other way around).
-    final List<ClauseEntry> clausesInOrder = statement.getClausesInOrder();
-    // MATCH clauses seen since the last WITH (or since the start), i.e. the ones that actually feed
-    // whichever DELETE segment is reached next - see matchClausesNeedEagerDelete().
-    final List<MatchClause> currentSegmentMatchClauses = new ArrayList<>();
-    // See buildExecutionStepsWithOrder(): the same read/write barrier analysis, over the same clause list
-    // (issue #7171). This path never sees a CALL or a FOREACH, so only CREATE and MERGE are weighed here.
-    final CypherEagernessAnalyzer eagerness = new CypherEagernessAnalyzer();
-    final Set<String> optimizerBoundVariables = new HashSet<>();
-    if (clausesInOrder != null) {
-      for (final ClauseEntry entry : clausesInOrder) {
-        switch (entry.getType()) {
-        case MATCH: {
-          // MATCH pattern is handled by the optimizer above, but WHERE clauses
-          // attached to MATCH clauses still need to be applied as filters.
-          final MatchClause matchClause = entry.getTypedClause();
-          currentSegmentMatchClauses.add(matchClause);
-          eagerness.observeRead(matchClause);
-          collectPatternVariables(matchClause, optimizerBoundVariables);
-          if (matchClause.hasWhereClause()) {
-            final FilterPropertiesStep filterStep =
-                new FilterPropertiesStep(matchClause.getWhereClause(), context);
-            filterStep.setPrevious(currentStep);
-            currentStep = filterStep;
-          }
-          break;
-        }
-
-        case CREATE: {
-          final CreateClause createClause = entry.getTypedClause();
-          if (!createClause.isEmpty()) {
-            if (eagerness.needsBarrier(createClause, optimizerBoundVariables))
-              currentStep = withEagerBarrier(currentStep, context, eagerness);
-            final CreateStep createStep = new CreateStep(createClause, context, functionFactory);
-            createStep.setPrevious(currentStep);
-            currentStep = createStep;
-          }
-          break;
-        }
-
-        case SET: {
-          final SetClause setClause = entry.getTypedClause();
-          if (!setClause.isEmpty() && !absorbsSet(currentStep, setClause)) {
-            final SetStep setStep = new SetStep(setClause, context, functionFactory);
-            setStep.setPrevious(currentStep);
-            currentStep = setStep;
-          }
-          break;
-        }
-
-        case DELETE: {
-          final DeleteClause deleteClause = entry.getTypedClause();
-          if (!deleteClause.isEmpty()) {
-            final DeleteStep deleteStep = new DeleteStep(deleteClause, context,
-                matchClausesNeedEagerDelete(currentSegmentMatchClauses));
-            deleteStep.setPrevious(currentStep);
-            currentStep = deleteStep;
-          }
-          break;
-        }
-
-        case REMOVE: {
-          final RemoveClause removeClause = entry.getTypedClause();
-          if (!removeClause.isEmpty()) {
-            final RemoveStep removeStep = new RemoveStep(removeClause, context, functionFactory);
-            removeStep.setPrevious(currentStep);
-            currentStep = removeStep;
-          }
-          break;
-        }
-
-        case MERGE: {
-          final MergeClause mergeClause = entry.getTypedClause();
-          if (eagerness.needsBarrier(mergeClause, optimizerBoundVariables))
-            currentStep = withEagerBarrier(currentStep, context, eagerness);
-          final MergeStep mergeStep = new MergeStep(mergeClause, context, functionFactory);
-          mergeStep.setPrevious(currentStep);
-          currentStep = mergeStep;
-          break;
-        }
-
-        case UNWIND: {
-          final UnwindClause unwindClause = entry.getTypedClause();
-          final UnwindStep unwindStep = new UnwindStep(unwindClause, context, functionFactory);
-          unwindStep.setPrevious(currentStep);
-          currentStep = unwindStep;
-          optimizerBoundVariables.add(unwindClause.getVariable());
-          break;
-        }
-
-        case WITH: {
-          final WithClause withClause = entry.getTypedClause();
-          currentStep = buildWithStepForOptimizer(withClause, currentStep, context, functionFactory);
-          if (withClause.hasAggregations())
-            eagerness.observeAggregationBoundary();
-          applyProjectionToScope(withClause.getItems(), optimizerBoundVariables);
-          // A WITH boundary starts a new segment: MATCH clauses before it no longer feed a DELETE
-          // that comes after it (issue #6631). Unlike buildExecutionStepsWithOrder()'s WITH case, a
-          // plain clear() here (no taint tracking for a DELETE that plainly forwards a disconnected
-          // variable through this WITH) is safe: CypherExecutionPlanner.shouldUseOptimizer() already
-          // refuses to build a physical plan at all when a mutating clause (DELETE included) follows any
-          // WITH, so this method never builds a DELETE fed by an already-cleared segment.
-          currentSegmentMatchClauses.clear();
-          break;
-        }
-
-        case LOAD_CSV: {
-          final LoadCSVClause loadCSVClause = entry.getTypedClause();
-          final LoadCSVStep loadCSVStep = new LoadCSVStep(loadCSVClause, context, functionFactory);
-          loadCSVStep.setPrevious(currentStep);
-          currentStep = loadCSVStep;
-          break;
-        }
-
-        case FOREACH:
-        case SUBQUERY:
-        case CALL:
-        case RETURN:
-          // Handled elsewhere or not applicable here
-          break;
-        }
-      }
-    }
-
-    // Statement-level WHERE clause (not scoped to any MATCH clause)
-    if (statement.getWhereClause() != null && currentStep != null) {
-      final FilterPropertiesStep filterStep = new FilterPropertiesStep(statement.getWhereClause(), context);
-      filterStep.setPrevious(currentStep);
-      currentStep = filterStep;
-    }
-
-    // Step 7: RETURN clause (if any)
-    if (statement.getReturnClause() != null) {
-      // Try count-edges optimization: MATCH (p)-[:TYPE]->(x) RETURN expr, count(x) AS cnt
-      final AbstractExecutionStep countOpt = tryOptimizeMatchCountReturn(
-          statement.getClausesInOrder(), statement.getReturnClause(), currentStep, context);
-      if (countOpt != null) {
-        currentStep = countOpt;
-      } else if (statement.getReturnClause().hasAggregations()) {
-        // One row per edge of a one-hop pattern, read from a Graph Analytical View instead of the operators (#8335)
-        final AbstractExecutionStep gavScan = tryGAVOneHopScan(context);
-        if (gavScan != null)
-          currentStep = gavScan;
-
-        // Check if there are also non-aggregated expressions (implicit GROUP BY)
-        if (statement.getReturnClause().hasNonAggregations()) {
-          // Use GROUP BY aggregation step (implicit grouping)
-          final GroupByAggregationStep groupByAggStep =
-              new GroupByAggregationStep(
-                  statement.getReturnClause(), context, functionFactory);
-          groupByAggStep.setPrevious(currentStep);
-          currentStep = groupByAggStep;
-        } else {
-          // Use aggregation step for pure aggregations (no grouping)
-          final AggregationStep aggStep = new AggregationStep(statement.getReturnClause(), context, functionFactory);
-          aggStep.setPrevious(currentStep);
-          currentStep = aggStep;
-        }
-      } else {
-        // Use regular projection for non-aggregation expressions
-        final ProjectReturnStep returnStep = new ProjectReturnStep(statement.getReturnClause(), context,
-            functionFactory);
-        returnStep.setPrevious(currentStep);
-        currentStep = returnStep;
-      }
-    }
-
-    // Step 8: ORDER BY (if any), unless the operators already produce the rows in that order from an index (issue #8422)
-    if (statement.getOrderByClause() != null && !physicalPlan.isIndexOrdered()) {
-      // Evaluate LIMIT before creating OrderByStep for Top-K optimization
-      // When SKIP is also present, TopK must keep SKIP + LIMIT results so SKIP can discard from them
-      Integer limitVal = statement.getLimit() != null ?
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getLimit(),
-              new ResultInternal(), context) : null;
-      if (limitVal != null && statement.getSkip() != null) {
-        final int skipVal = new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getSkip(),
-            new ResultInternal(), context);
-        limitVal = limitVal + skipVal;
-      }
-
-      // Top-K must account for SKIP so enough rows survive after skipping
-      final Integer skipVal = statement.getSkip() != null ?
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getSkip(),
-              new ResultInternal(), context) : null;
-      final Integer topKVal = limitVal != null ? limitVal + (skipVal != null ? skipVal : 0) : null;
-
-      final OrderByStep orderByStep =
-          new OrderByStep(statement.getOrderByClause(), context, functionFactory, topKVal);
-      orderByStep.setPrevious(currentStep);
-      currentStep = orderByStep;
-    }
-
-    // Step 9: SKIP (if any)
-    if (statement.getSkip() != null) {
-      final SkipStep skipStep =
-          new SkipStep(new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getSkip(),
-              new ResultInternal(), context), context);
-      skipStep.setPrevious(currentStep);
-      currentStep = skipStep;
-    }
-
-    // Step 10: LIMIT (if any)
-    if (statement.getLimit() != null) {
-      final int limitVal = new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getLimit(),
-          new ResultInternal(), context);
-      final LimitStep limitStep = new LimitStep(limitVal, context);
-      limitStep.setPrevious(currentStep);
-      currentStep = limitStep;
-    }
-
-    // Step 11: Final projection - filter to only requested RETURN properties
-    // This removes intermediate variables that were needed for ORDER BY but shouldn't be in the final result
-    if (statement.getReturnClause() != null && currentStep != null) {
-      final FinalProjectionStep finalProjectionStep = new FinalProjectionStep(statement.getReturnClause(), context);
-      finalProjectionStep.setPrevious(currentStep);
-      currentStep = finalProjectionStep;
-    }
-
-    return currentStep;
-  }
-
-  /**
-   * Checks if the query contains a CALL subquery clause.
-   * The optimizer path doesn't handle SUBQUERY steps, so we fall back to the
-   * non-optimized execution path when subqueries are present.
-   */
-  private boolean hasSubqueryClause() {
-    final List<ClauseEntry> clausesInOrder = statement.getClausesInOrder();
-    if (clausesInOrder == null || clausesInOrder.isEmpty())
+  boolean passSkipToScan(final AbstractExecutionStep matchStep, final int skip) {
+    if (!(matchStep instanceof OptimizedMatchStep step) || !(physicalPlan.getRootOperator() instanceof NodeIndexRangeScan))
       return false;
-
-    for (final ClauseEntry entry : clausesInOrder) {
-      if (entry.getType() == ClauseEntry.ClauseType.SUBQUERY)
-        return true;
-    }
-    return false;
-  }
-
-  /**
-   * Builds the execution step chain from the parsed statement.
-   */
-  private AbstractExecutionStep buildExecutionSteps(final CommandContext context) {
-    // Check if we have clause order information available
-    final List<ClauseEntry> clausesInOrder = statement.getClausesInOrder();
-    if (clausesInOrder != null && !clausesInOrder.isEmpty()) {
-      return buildExecutionStepsWithOrder(context, clausesInOrder);
-    }
-    // Fall back to legacy processing if no order info
-    return buildExecutionStepsLegacy(context);
-  }
-
-  /**
-   * Builds execution steps respecting the order clauses appear in the query.
-   * This is essential for queries like UNWIND...MATCH where UNWIND must run first.
-   */
-  private AbstractExecutionStep buildExecutionStepsWithOrder(final CommandContext context,
-      final List<ClauseEntry> clausesInOrder) {
-    return buildExecutionStepsWithOrder(context, clausesInOrder, null, SeedCorrelation.UNCORRELATED, Set.of());
-  }
-
-  /**
-   * Builds execution steps respecting clause order, optionally seeded with an initial step.
-   * When initialStep is provided (e.g., for CALL subqueries), it serves as the starting point
-   * of the step chain, providing input rows to the first clause.
-   *
-   * @param correlation        which of the seeded names this body reads, and the row that bound them. A body that
-   *                           reads none of them is answered the same way with the seed as without it; a body that
-   *                           reads one at a position an operator can start its walk from is answered from that one
-   *                           anchor. Both are what let the count push-downs below still apply.
-   * @param seedVariableNames  the seed row's own variable names, empty when there is no seed. Pre-populates
-   *                           {@code boundVariables} the way an explicit leading {@code WITH} would: without it, a
-   *                           body's first clause has no way to tell that one of its own pattern variables (a
-   *                           relationship in particular - see #5696) is not fresh but already carries the outer
-   *                           binding, because {@link CypherVariableUsage#isEdgeVariableReferenced} only sees this
-   *                           body's own text, never the enclosing query that actually names it again.
-   */
-  private AbstractExecutionStep buildExecutionStepsWithOrder(final CommandContext context,
-      final List<ClauseEntry> clausesInOrder,
-      final AbstractExecutionStep initialStep, final SeedCorrelation correlation, final Set<String> seedVariableNames) {
-    AbstractExecutionStep currentStep = initialStep;
-
-    // Get function factory from evaluator for steps that need it
-    final CypherFunctionFactory functionFactory = expressionEvaluator != null ?
-        expressionEvaluator.getFunctionFactory() : null;
-
-    // Track variables bound across MATCH clauses so subsequent MATCHes
-    // can detect already-bound variables and avoid Cartesian products
-    final Set<String> boundVariables = new HashSet<>(seedVariableNames);
-
-    // MATCH clauses seen since the last WITH (or since the start), i.e. the ones that actually feed
-    // whichever DELETE/FOREACH segment is reached next - see matchClausesNeedEagerDelete().
-    final List<MatchClause> currentSegmentMatchClauses = new ArrayList<>();
-    // Variables bound by a segment that needed the eager guard (disconnected patterns, or a
-    // variable-length relationship), kept forever once tainted (even across a WITH that merely forwards
-    // them unchanged) - see closeMatchSegment() and deleteMayTargetTaintedVariable().
-    final Set<String> disconnectedTaintedVariables = new HashSet<>();
-
-    // Shape of everything read so far, weighed against each write clause's own shape to decide where an
-    // eager read/write barrier has to go so the query never reads back what it just created (issue #7171).
-    final CypherEagernessAnalyzer eagerness = new CypherEagernessAnalyzer();
-
-    // Both count push-downs answer from the schema and the CSR arrays alone: they read the statement's patterns and
-    // never look at the incoming rows. That makes the enumerating form of them wrong the moment the seed row binds
-    // one of those pattern variables - a seeded body counting `MATCH (n)-[:KNOWS]->(m)` with `n` already bound to one
-    // vertex would be answered with the count over every `n` in the graph.
-    //
-    // A body that READS none of the seeded names keeps them as they are: an uncorrelated body - `MATCH (n:P) RETURN
-    // COLLECT { MATCH (m:Big) RETURN count(m) }`, or a `CALL { }` that imports nothing - has taken no name from the
-    // enclosing query, so ignoring the seed cannot change its answer and a large type keeps its O(1) count (#5686).
-    //
-    // A body that reads one keeps the chain push-down in its SEEDED form: the walk starts from the RID the outer row
-    // bound rather than from a label's bucket set, which is the same question asked of one anchor instead of all of
-    // them, and an O(degree) read rather than a scan (#5758). Which names are read is decided by
-    // CypherReferencedVariables, which answers "unknown" for every shape it does not model, and an unknown
-    // correlation takes no push-down at all - being unsure costs the optimization rather than the correctness.
-    if (correlation.isSeedable()) {
-      // OPTIMIZATION: the O(1) Type.count() push-down and the CSR one for chain/star/triangle/pair-join patterns.
-      // Instead of materializing all paths (O(paths) memory), counts are propagated through the CSR arrays
-      // level-by-level (O(nodes) memory). Critical for large-fanout chains.
-      final AbstractExecutionStep countStep = tryCountPushDown(context, false, correlation);
-      if (countStep != null)
-        return countStep;
-    }
-
-    // Special case: no MATCH as first clause (standalone expressions, WITH before MATCH, etc.)
-    // E.g., RETURN abs(-42), WITH collect([0, 0.0]) AS numbers UNWIND ...
-    // Skip this when a seed step is provided (e.g., CALL subquery) since the seed provides input
-    final boolean firstClauseIsMatch = !clausesInOrder.isEmpty() &&
-        clausesInOrder.get(0).getType() == ClauseEntry.ClauseType.MATCH;
-    if (initialStep == null && !firstClauseIsMatch) {
-      // Create a dummy row to evaluate expressions against
-      final ResultInternal dummyRow = new ResultInternal();
-      final List<Result> singleRow = List.of(dummyRow);
-
-      // Return the single row via an initial step
-      currentStep = new AbstractExecutionStep(context) {
-        private boolean consumed = false;
-
-        @Override
-        public ResultSet syncPull(final CommandContext ctx, final int nRecords) {
-          if (consumed) {
-            return new IteratorResultSet(List.<ResultInternal>of().iterator());
-          }
-          consumed = true;
-          return new IteratorResultSet(singleRow.iterator());
-        }
-
-        // Both sites that build this step produce the same thing - one dummy row for a statement whose
-        // expressions stand on their own - so they deliberately share a name and aggregate together in the
-        // profiler's per-step statistics.
-        @Override
-        public String getName() {
-          return "DummyRowStep";
-        }
-
-        @Override
-        public String getType() {
-          return getName();
-        }
-
-        @Override
-        public String prettyPrint(final int depth, final int indent) {
-          return "  ".repeat(Math.max(0, depth * indent)) + "+ DUMMY ROW (for standalone expressions)";
-        }
-      };
-    }
-
-    // Process clauses in order (indexed loop to support look-ahead for optimizations)
-    for (int entryIndex = 0; entryIndex < clausesInOrder.size(); entryIndex++) {
-      final ClauseEntry entry = clausesInOrder.get(entryIndex);
-      switch (entry.getType()) {
-      case UNWIND:
-        final UnwindClause unwindClause = entry.getTypedClause();
-        final UnwindStep unwindStep =
-            new UnwindStep(unwindClause, context, functionFactory);
-        if (currentStep != null) {
-          unwindStep.setPrevious(currentStep);
-        }
-        currentStep = unwindStep;
-        // Track the UNWIND variable as bound so subsequent MATCH clauses can
-        // push down WHERE predicates referencing it (e.g., WHERE a.uid = e.src)
-        boundVariables.add(unwindClause.getVariable());
-        break;
-
-      case LOAD_CSV:
-        final LoadCSVClause loadCSVClause = entry.getTypedClause();
-        final LoadCSVStep loadCSVStep =
-            new LoadCSVStep(loadCSVClause, context, functionFactory);
-        if (currentStep != null) {
-          loadCSVStep.setPrevious(currentStep);
-        }
-        currentStep = loadCSVStep;
-        boundVariables.add(loadCSVClause.getVariable());
-        break;
-
-      case MATCH:
-        final MatchClause matchClause = entry.getTypedClause();
-        currentSegmentMatchClauses.add(matchClause);
-        eagerness.observeRead(matchClause);
-        if (matchClause.isOptional()) {
-          // Try chained count optimization first (handles 2 consecutive OPTIONAL MATCH + count)
-          final AbstractExecutionStep chainedOptimized = tryOptimizeChainedOptionalMatchCount(
-              matchClause, clausesInOrder, entryIndex, currentStep, context, boundVariables);
-          if (chainedOptimized != null) {
-            currentStep = chainedOptimized;
-            // The optimization swallows the next OPTIONAL MATCH whole, so its patterns are read without ever
-            // reaching this switch: fold them into the read footprint before skipping past them.
-            if (clausesInOrder.get(entryIndex + 1).getType() == ClauseEntry.ClauseType.MATCH)
-              eagerness.observeRead(clausesInOrder.get(entryIndex + 1).getTypedClause());
-            entryIndex += 2; // skip both the next OPTIONAL MATCH and the WITH clause
-            // Update boundVariables from the WITH clause
-            final WithClause nextWith = ((ClauseEntry) clausesInOrder.get(entryIndex)).getTypedClause();
-            applyProjectionToScope(nextWith.getItems(), boundVariables);
-            // the skipped WITH starts a new segment (issue #6631)
-            closeMatchSegment(currentSegmentMatchClauses, disconnectedTaintedVariables);
-            propagateTaintThroughRenames(nextWith, disconnectedTaintedVariables);
-            break;
-          }
-
-          // Try single OPTIONAL MATCH count optimization
-          final AbstractExecutionStep optimized = tryOptimizeOptionalMatchCount(
-              matchClause, clausesInOrder, entryIndex, currentStep, context, boundVariables);
-          if (optimized != null) {
-            currentStep = optimized;
-            entryIndex++; // skip the WITH clause (already handled)
-            // Update boundVariables from the WITH clause
-            final WithClause nextWith = ((ClauseEntry) clausesInOrder.get(entryIndex)).getTypedClause();
-            applyProjectionToScope(nextWith.getItems(), boundVariables);
-            // the skipped WITH starts a new segment (issue #6631)
-            closeMatchSegment(currentSegmentMatchClauses, disconnectedTaintedVariables);
-            propagateTaintThroughRenames(nextWith, disconnectedTaintedVariables);
-            break;
-          }
-        }
-        currentStep = buildMatchStep(matchClause, currentStep, context, boundVariables);
-        break;
-
-      case WITH:
-        final WithClause withClause = entry.getTypedClause();
-        currentStep = buildWithStep(withClause, currentStep, context, functionFactory);
-        // An explicit WITH resets the scope to its own output variables; WITH * forwards the incoming one
-        applyProjectionToScope(withClause.getItems(), boundVariables);
-        // A WITH boundary starts a new segment (issue #6631) - but a WITH that plainly forwards a
-        // variable bound by a disconnected-pattern MATCH (e.g. WITH n, o) does not resolve the #6491
-        // hazard for that variable, since rows still flow through it one at a time rather than being
-        // fully consumed; closeMatchSegment() taints it before the segment is cleared.
-        closeMatchSegment(currentSegmentMatchClauses, disconnectedTaintedVariables);
-        // A rename (WITH n AS m) doesn't change how rows flow either - propagate the taint onto the
-        // new name too, or a later DELETE of m would find nothing tainted under that name.
-        propagateTaintThroughRenames(withClause, disconnectedTaintedVariables);
-        // Only an aggregating WITH provably drains the enumerations feeding it, closing the #7171 hazard for
-        // everything read before it; a plain forwarding WITH leaves them just as open as they were.
-        if (withClause.hasAggregations())
-          eagerness.observeAggregationBoundary();
-        break;
-
-      case MERGE:
-        final MergeClause mergeClause = entry.getTypedClause();
-        if (currentStep != null && eagerness.needsBarrier(mergeClause, boundVariables))
-          currentStep = withEagerBarrier(currentStep, context, eagerness);
-        final MergeStep mergeStep =
-            new MergeStep(mergeClause, context, functionFactory);
-        if (currentStep != null) {
-          mergeStep.setPrevious(currentStep);
-        }
-        currentStep = mergeStep;
-        break;
-
-      case CREATE:
-        final CreateClause createClause = entry.getTypedClause();
-        if (!createClause.isEmpty()) {
-          if (currentStep != null && eagerness.needsBarrier(createClause, boundVariables))
-            currentStep = withEagerBarrier(currentStep, context, eagerness);
-          final CreateStep createStep = new CreateStep(createClause, context, functionFactory);
-          if (currentStep != null) {
-            createStep.setPrevious(currentStep);
-          }
-          currentStep = createStep;
-        }
-        break;
-
-      case SET:
-        final SetClause setClause = entry.getTypedClause();
-        if (!setClause.isEmpty() && currentStep != null && !absorbsSet(currentStep, setClause)) {
-          final SetStep setStep =
-              new SetStep(setClause, context, functionFactory);
-          setStep.setPrevious(currentStep);
-          currentStep = setStep;
-        }
-        break;
-
-      case REMOVE:
-        final RemoveClause removeClause = entry.getTypedClause();
-        if (!removeClause.isEmpty() && currentStep != null) {
-          final RemoveStep removeStep =
-              new RemoveStep(removeClause, context, functionFactory);
-          removeStep.setPrevious(currentStep);
-          currentStep = removeStep;
-        }
-        break;
-
-      case DELETE:
-        final DeleteClause deleteClause = entry.getTypedClause();
-        if (!deleteClause.isEmpty() && currentStep != null) {
-          final boolean eagerMaterialize = matchClausesNeedEagerDelete(currentSegmentMatchClauses)
-              || deleteMayTargetTaintedVariable(deleteClause.getVariables(), disconnectedTaintedVariables);
-          final DeleteStep deleteStep = new DeleteStep(deleteClause, context, eagerMaterialize);
-          deleteStep.setPrevious(currentStep);
-          currentStep = deleteStep;
-        }
-        break;
-
-      case RETURN:
-        // RETURN is handled at the end
-        break;
-
-      case CALL:
-        final CallClause callClause = entry.getTypedClause();
-        // A write procedure is opaque to the planner - merge.relationship takes its type as a runtime
-        // argument - so it conflicts with every read still in flight ahead of it (issue #7171).
-        if (currentStep != null && eagerness.needsBarrierForWriteProcedure()
-            && SimpleCypherStatement.isWriteProcedureCall(callClause))
-          currentStep = withEagerBarrier(currentStep, context, eagerness);
-        final CallStep callStep =
-            new CallStep(callClause, context, functionFactory);
-        if (currentStep != null) {
-          callStep.setPrevious(currentStep);
-        }
-        // Detect count-only pattern: CALL ... YIELD ... RETURN count(*)
-        // When detected, enable fast-path that skips per-row Result object creation
-        if (isFollowedByCountOnlyReturn(clausesInOrder, entryIndex)) {
-          callStep.setCountOnlyOptimization(true);
-        }
-        currentStep = callStep;
-        // A CALL binds the names it yields the way UNWIND binds its variable: they belong to the scope a
-        // following MATCH starts from, not to that MATCH's own clause. Registering them is what lets the
-        // MATCH push a predicate that reads one of them down into its scan, and what keeps a yielded
-        // relationship out of the MATCH's clause-scoped uniqueness set (issue #7165).
-        collectCallOutputVariables(callClause, boundVariables);
-        break;
-
-      case FOREACH:
-        final ForeachClause foreachClause = entry.getTypedClause();
-        final boolean foreachEagerMaterialize = foreachClause.containsDelete()
-            && (matchClausesNeedEagerDelete(currentSegmentMatchClauses)
-                || deleteMayTargetTaintedVariable(collectForeachDeleteTargetVariables(foreachClause), disconnectedTaintedVariables));
-        final boolean foreachEagerExecution =
-            database.getConfiguration().getValueAsBoolean(GlobalConfiguration.OPENCYPHER_FOREACH_EAGER_READ)
-                && graphReadFollows(clausesInOrder, entryIndex);
-        if (currentStep != null && eagerness.needsBarrier(foreachClause, boundVariables))
-          currentStep = withEagerBarrier(currentStep, context, eagerness);
-        final ForeachStep foreachStep =
-            new ForeachStep(foreachClause, context, functionFactory, foreachEagerMaterialize, foreachEagerExecution);
-        if (currentStep != null) {
-          foreachStep.setPrevious(currentStep);
-        }
-        currentStep = foreachStep;
-        break;
-
-      case SUBQUERY:
-        final SubqueryClause subqueryClause = entry.getTypedClause();
-        final SubqueryStep subqueryStep =
-            new SubqueryStep(subqueryClause, context, database, parameters, expressionEvaluator);
-        if (currentStep != null) {
-          subqueryStep.setPrevious(currentStep);
-        }
-        currentStep = subqueryStep;
-        // What the subquery returns joins the outer scope, exactly as a CALL's YIELD names do, so a following
-        // MATCH can push a predicate that reads one of them into its scan instead of filtering behind it.
-        collectSubqueryOutputVariables(subqueryClause, boundVariables);
-        break;
-      }
-    }
-
-    // Apply statement-level WHERE clause if present
-    if (statement.getWhereClause() != null && currentStep != null) {
-      final FilterPropertiesStep filterStep = new FilterPropertiesStep(statement.getWhereClause(), context);
-      filterStep.setPrevious(currentStep);
-      currentStep = filterStep;
-    }
-
-    // Process RETURN clause
-    if (statement.getReturnClause() != null && currentStep != null) {
-      // OPTIMIZATION: try CountEdgesReturnStep to avoid materializing target vertices
-      // Only if no statement-level WHERE (which would require filtering before aggregation)
-      final AbstractExecutionStep countOpt = statement.getWhereClause() == null
-          ? tryOptimizeMatchCountReturn(clausesInOrder, statement.getReturnClause(), currentStep, context)
-          : null;
-      if (countOpt != null)
-        currentStep = countOpt;
-      else if (statement.getReturnClause().hasAggregations()) {
-        if (statement.getReturnClause().hasNonAggregations()) {
-          final GroupByAggregationStep groupByAggStep =
-              new GroupByAggregationStep(
-                  statement.getReturnClause(), context, functionFactory);
-          groupByAggStep.setPrevious(currentStep);
-          currentStep = groupByAggStep;
-        } else {
-          final AggregationStep aggStep = new AggregationStep(statement.getReturnClause(), context, functionFactory);
-          aggStep.setPrevious(currentStep);
-          currentStep = aggStep;
-        }
-      } else {
-        final ProjectReturnStep returnStep = new ProjectReturnStep(statement.getReturnClause(), context,
-            functionFactory);
-        returnStep.setPrevious(currentStep);
-        currentStep = returnStep;
-      }
-    }
-
-    // ORDER BY
-    if (statement.getOrderByClause() != null && currentStep != null) {
-      // Evaluate LIMIT before creating OrderByStep for Top-K optimization
-      // When SKIP is also present, TopK must keep SKIP + LIMIT results
-      Integer limitVal = statement.getLimit() != null ?
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getLimit(),
-              new ResultInternal(), context) : null;
-      if (limitVal != null && statement.getSkip() != null) {
-        final int skipVal = new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getSkip(),
-            new ResultInternal(), context);
-        limitVal = limitVal + skipVal;
-      }
-
-      // Top-K must account for SKIP so enough rows survive after skipping
-      final Integer skipVal = statement.getSkip() != null ?
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getSkip(),
-              new ResultInternal(), context) : null;
-      final Integer topKVal = limitVal != null ? limitVal + (skipVal != null ? skipVal : 0) : null;
-
-      final OrderByStep orderByStep =
-          new OrderByStep(statement.getOrderByClause(), context, functionFactory, topKVal);
-      orderByStep.setPrevious(currentStep);
-      currentStep = orderByStep;
-    }
-
-    // SKIP
-    if (statement.getSkip() != null && currentStep != null) {
-      final SkipStep skipStep =
-          new SkipStep(new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getSkip(),
-              new ResultInternal(), context), context);
-      skipStep.setPrevious(currentStep);
-      currentStep = skipStep;
-    }
-
-    // LIMIT
-    if (statement.getLimit() != null && currentStep != null) {
-      final Integer limitVal = new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getLimit(),
-          new ResultInternal(), context);
-      final LimitStep limitStep = new LimitStep(limitVal, context);
-      limitStep.setPrevious(currentStep);
-      currentStep = limitStep;
-    }
-
-    // Final projection
-    if (statement.getReturnClause() != null && currentStep != null) {
-      final FinalProjectionStep finalProjectionStep = new FinalProjectionStep(statement.getReturnClause(), context);
-      finalProjectionStep.setPrevious(currentStep);
-      currentStep = finalProjectionStep;
-    }
-
-    return currentStep;
-  }
-
-  /**
-   * Builds execution step for a WITH clause.
-   */
-  private AbstractExecutionStep buildWithStep(final WithClause withClause,
-      AbstractExecutionStep currentStep, final CommandContext context,
-      final CypherFunctionFactory functionFactory) {
-    if (withClause.hasAggregations()) {
-      if (withClause.hasNonAggregations()) {
-        final GroupByAggregationStep groupByStep =
-            new GroupByAggregationStep(
-                new ReturnClause(withClause.getItems(), false),
-                context, functionFactory);
-        if (currentStep != null) {
-          groupByStep.setPrevious(currentStep);
-        }
-        currentStep = groupByStep;
-      } else {
-        final AggregationStep aggStep =
-            new AggregationStep(
-                new ReturnClause(withClause.getItems(), false),
-                context, functionFactory);
-        if (currentStep != null) {
-          aggStep.setPrevious(currentStep);
-        }
-        currentStep = aggStep;
-      }
-
-      // Apply WHERE clause after aggregation (post-aggregation filtering, like SQL HAVING)
-      if (withClause.getWhereClause() != null) {
-        final FilterPropertiesStep filterStep =
-            new FilterPropertiesStep(withClause.getWhereClause(), context);
-        filterStep.setPrevious(currentStep);
-        currentStep = filterStep;
-      }
-    } else {
-      final WithStep withStep =
-          new WithStep(withClause, context, functionFactory);
-      if (currentStep != null) {
-        withStep.setPrevious(currentStep);
-      }
-      currentStep = withStep;
-    }
-
-    // Apply ORDER BY if present in WITH
-    if (withClause.getOrderByClause() != null) {
-      // Evaluate LIMIT before creating OrderByStep for Top-K optimization
-      // When SKIP is also present, TopK must keep SKIP + LIMIT results
-      Integer limitVal = withClause.getLimit() != null ?
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(withClause.getLimit(),
-              new ResultInternal(), context) : null;
-      final Integer originalLimitVal = limitVal;
-      if (limitVal != null && withClause.getSkip() != null) {
-        final int skipVal = new ExpressionEvaluator(functionFactory).evaluateSkipLimit(withClause.getSkip(),
-            new ResultInternal(), context);
-        limitVal = limitVal + skipVal;
-      }
-
-      // Top-K must account for SKIP so enough rows survive after skipping
-      final Integer skipVal = withClause.getSkip() != null ?
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(withClause.getSkip(),
-              new ResultInternal(), context) : null;
-      final Integer topKVal = limitVal != null ? limitVal + (skipVal != null ? skipVal : 0) : null;
-
-      final OrderByStep orderByStep =
-          new OrderByStep(withClause.getOrderByClause(), context, functionFactory, topKVal);
-      if (currentStep != null)
-        orderByStep.setPrevious(currentStep);
-      currentStep = orderByStep;
-
-      // Chain SKIP/LIMIT after ORDER BY so pagination happens after sorting
-      if (skipVal != null) {
-        final SkipStep skipStep = new SkipStep(skipVal, context);
-        skipStep.setPrevious(currentStep);
-        currentStep = skipStep;
-      }
-      if (withClause.getLimit() != null) {
-        final LimitStep limitStep = new LimitStep(originalLimitVal, context);
-        limitStep.setPrevious(currentStep);
-        currentStep = limitStep;
-      }
-
-      // Strip non-projected variables that were kept for ORDER BY evaluation
-      currentStep = addWithProjection(withClause, currentStep, context);
-    }
-
-    return currentStep;
-  }
-
-  /**
-   * Builds a WITH step for the optimizer path, including GAV fusion attempt for aggregations.
-   */
-  private AbstractExecutionStep buildWithStepForOptimizer(final WithClause withClause,
-      AbstractExecutionStep currentStep, final CommandContext context,
-      final CypherFunctionFactory functionFactory) {
-    if (withClause.hasAggregations()) {
-      if (withClause.hasNonAggregations()) {
-        // Try to fuse aggregation into the GAVFusedChainOperator for parallel count(*)
-        if (!tryFuseAggregationIntoChain(withClause, currentStep)) {
-          // Fallback: GROUP BY aggregation (implicit grouping)
-          final GroupByAggregationStep groupByStep =
-              new GroupByAggregationStep(
-                  new ReturnClause(withClause.getItems(), false),
-                  context, functionFactory);
-          groupByStep.setPrevious(currentStep);
-          currentStep = groupByStep;
-        }
-      } else {
-        // Pure aggregation (no grouping)
-        final AggregationStep aggStep =
-            new AggregationStep(
-                new ReturnClause(withClause.getItems(), false),
-                context, functionFactory);
-        aggStep.setPrevious(currentStep);
-        currentStep = aggStep;
-      }
-
-      // Apply WHERE clause after aggregation (post-aggregation filtering, like SQL HAVING)
-      if (withClause.getWhereClause() != null) {
-        final FilterPropertiesStep filterStep =
-            new FilterPropertiesStep(withClause.getWhereClause(), context);
-        filterStep.setPrevious(currentStep);
-        currentStep = filterStep;
-      }
-    } else {
-      // Regular WITH step (no aggregation)
-      final WithStep withStep =
-          new WithStep(withClause, context, functionFactory);
-      withStep.setPrevious(currentStep);
-      currentStep = withStep;
-    }
-
-    // Apply ORDER BY if present in WITH
-    if (withClause.getOrderByClause() != null) {
-      Integer limitVal = withClause.getLimit() != null ?
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(withClause.getLimit(),
-              new ResultInternal(), context) : null;
-      final Integer originalLimitVal = limitVal;
-      if (limitVal != null && withClause.getSkip() != null) {
-        final int skipVal = new ExpressionEvaluator(functionFactory).evaluateSkipLimit(withClause.getSkip(),
-            new ResultInternal(), context);
-        limitVal = limitVal + skipVal;
-      }
-
-      final Integer skipVal = withClause.getSkip() != null ?
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(withClause.getSkip(),
-              new ResultInternal(), context) : null;
-      final Integer topKVal = limitVal != null ? limitVal + (skipVal != null ? skipVal : 0) : null;
-
-      final OrderByStep orderByStep =
-          new OrderByStep(withClause.getOrderByClause(), context, functionFactory, topKVal);
-      orderByStep.setPrevious(currentStep);
-      currentStep = orderByStep;
-
-      if (skipVal != null) {
-        final SkipStep skipStep = new SkipStep(skipVal, context);
-        skipStep.setPrevious(currentStep);
-        currentStep = skipStep;
-      }
-      if (withClause.getLimit() != null) {
-        final LimitStep limitStep = new LimitStep(originalLimitVal, context);
-        limitStep.setPrevious(currentStep);
-        currentStep = limitStep;
-      }
-
-      currentStep = addWithProjection(withClause, currentStep, context);
-    }
-
-    return currentStep;
-  }
-
-  /**
-   * Applies a {@code WITH} projection to the set of variables in scope after it.
-   * <p>
-   * An explicit projection list resets the scope to exactly what it names, which is what makes a variable the
-   * following clauses do not import unavailable. {@code WITH *} names nothing: it forwards the incoming scope
-   * unchanged, so the names stay bound (#6311). Treating its single {@code "*"} item as if it were a projected
-   * variable used to leave the scope holding the literal name {@code *} and nothing else, which is how a
-   * variable shared with a following MATCH stopped being recognised as already bound - and a shared variable
-   * that is not recognised is a Cartesian product rather than a join. A {@code WITH *, expr AS alias} both
-   * forwards and adds.
-   * <p>
-   * The star is recognised by {@link ReturnClause.ReturnItem#isStar()}, not by the projected name being {@code *}:
-   * a user can write a variable called {@code `*`}, and {@code WITH n AS `*`} is an ordinary projection that resets
-   * the scope to that one name, not a star that forwards it (issue #6334).
-   */
-  private static void applyProjectionToScope(final List<ReturnClause.ReturnItem> items, final Set<String> scope) {
-    boolean forwardsAll = false;
-    final List<String> projected = new ArrayList<>(items.size());
-    for (final ReturnClause.ReturnItem item : items) {
-      if (item.isStar())
-        forwardsAll = true;
-      else {
-        final String alias = item.getAlias();
-        projected.add(alias != null ? alias : item.getExpression().getText());
-      }
-    }
-    if (!forwardsAll)
-      scope.clear();
-    scope.addAll(projected);
-  }
-
-  /**
-   * Builds execution step for a MATCH clause.
-   * Backward-compatible overload without bound variable tracking.
-   */
-  private AbstractExecutionStep buildMatchStep(final MatchClause matchClause, AbstractExecutionStep currentStep,
-      final CommandContext context) {
-    return buildMatchStep(matchClause, currentStep, context, new HashSet<>());
-  }
-
-  /**
-   * Builds execution step for a MATCH clause with bound variable tracking.
-   *
-   * @param matchClause    the MATCH clause to build
-   * @param currentStep    current step in the execution chain
-   * @param context        command context
-   * @param boundVariables set of variable names already bound in previous steps (updated in-place)
-   */
-  private AbstractExecutionStep buildMatchStep(final MatchClause matchClause, AbstractExecutionStep currentStep,
-      final CommandContext context, final Set<String> boundVariables) {
-    if (!matchClause.hasPathPatterns()) {
-      return currentStep;
-    }
-
-    final AbstractExecutionStep stepBeforeMatch = currentStep;
-    // Handed to every relationship step of this clause BY REFERENCE, never copied: a step built for an early
-    // hop has to observe the names later hops add, and it does because planning finishes long before the first
-    // row is pulled. Copying it at a call site "to be safe" would give that step a scope missing the very
-    // variables the uniqueness rule has to compare against, which is the bug this whole file's #7165 comments
-    // are about, reintroduced one hop at a time.
-    final Set<String> matchVariables = new HashSet<>();
-    // The other half of the relationship-uniqueness scope: see clauseRelationshipVariables().
-    final Set<String> clauseRelVariables = clauseRelationshipVariables(matchClause);
-    final boolean isOptional = matchClause.isOptional();
-
-    // Reorder independent (disconnected) comma-separated pattern parts so the expensive edge-bearing
-    // component drives the Cartesian product as the outer loop regardless of the written order
-    // (issue #5117). The legacy path chains parts left-deep and re-executes every later part once per
-    // outer row; writing a cheap standalone node first would otherwise re-run an expensive traversal
-    // once per node. Scoped to a leading, non-optional MATCH (no prior input row) so it never
-    // interacts with input-driven reverse-traversal or OPTIONAL null semantics. Cartesian product is
-    // commutative, so the result set is unchanged.
-    final List<PathPattern> pathPatterns = (!isOptional && stepBeforeMatch == null
-        && matchClause.getPathPatterns().size() > 1)
-        ? reorderIndependentComponents(matchClause.getPathPatterns())
-        : matchClause.getPathPatterns();
-
-    // Extract ID filters from WHERE clause (if present) for pushdown optimization
-    final WhereClause whereClause = matchClause.hasWhereClause() ? matchClause.getWhereClause() :
-        statement.getWhereClause();
-
-    AbstractExecutionStep matchChainStart = null;
-
-    for (int patternIndex = 0; patternIndex < pathPatterns.size(); patternIndex++) {
-      final PathPattern pathPattern = pathPatterns.get(patternIndex);
-
-      if (pathPattern.isSingleNode()) {
-        final NodePattern nodePattern = pathPattern.getFirstNode();
-        final String variable = nodePattern.getVariable() != null ? nodePattern.getVariable() :
-            ("  nd" + anonymousVarCounter++);
-        matchVariables.add(variable);
-
-        // Optimization: when the variable is already bound from a previous clause AND
-        // the new node pattern carries no additional constraints (no labels, no inline
-        // properties), skip the redundant MatchNodeStep - the carried binding already
-        // satisfies the empty constraint. We can only skip safely if the carried
-        // value is guaranteed to be a vertex (i.e. it came from a non-OPTIONAL MATCH).
-        // When the pattern adds labels or inline properties, MatchNodeStep must run
-        // so the constraints are checked against the bound vertex (and a null binding
-        // from an OPTIONAL MATCH correctly filters the row out - issue #4102).
-        if (boundVariables.contains(variable)
-            && !nodePattern.hasLabels()
-            && !nodePattern.hasProperties()) {
-          // Variable already bound and no new constraints - skip creating a new MatchNodeStep
-          // But still handle zero-length named paths
-          final String singlePathVar = pathPattern.hasPathVariable() ? pathPattern.getPathVariable() : null;
-          if (singlePathVar != null) {
-            matchVariables.add(singlePathVar);
-            final ZeroLengthPathStep zeroPathStep = new ZeroLengthPathStep(variable, singlePathVar, context);
-            zeroPathStep.setPrevious(currentStep);
-            currentStep = zeroPathStep;
-            // With no MatchNodeStep created above, this is the first step of the OPTIONAL chain and has to be
-            // registered as such: OptionalMatchStep feeds every input row into matchChainStart, and the next
-            // pattern part re-seats matchChainStart on its own head, so a chain start left null here would
-            // orphan this step and leave the path variable permanently unbound (issue #6544).
-            if (isOptional && matchChainStart == null)
-              matchChainStart = zeroPathStep;
-          }
-          continue;
-        }
-
-        // OPTIMIZATION: Extract ID filter for this variable to avoid Cartesian product
-        final String idFilter = extractIdFilter(whereClause, variable);
-        // OPTIMIZATION: Extract WHERE predicates referencing only available variables for pushdown
-        final BooleanExpression pushdownFilter = extractPushdownFilter(whereClause, variable,
-            boundVariables, matchVariables);
-        final MatchNodeStep matchStep = new MatchNodeStep(variable, nodePattern, context, idFilter,
-            pushdownFilter);
-
-        if (isOptional) {
-          if (matchChainStart == null) {
-            matchChainStart = matchStep;
-            currentStep = matchStep;
-          } else {
-            matchStep.setPrevious(currentStep);
-            currentStep = matchStep;
-          }
-        } else {
-          if (currentStep != null) {
-            matchStep.setPrevious(currentStep);
-          }
-          currentStep = matchStep;
-        }
-
-        // Handle zero-length named paths: p = (n)
-        // Note: matchChainStart must stay pointed at matchStep (the actual chain head that
-        // OptionalMatchStep feeds each input row into) - it was already correctly assigned above.
-        // Reassigning it to zeroPathStep here would make OptionalMatchStep call
-        // zeroPathStep.setPrevious(...) directly, discarding the setPrevious(currentStep) link to
-        // matchStep below and leaving zeroPathStep with no previous step (issue #6378).
-        final String singlePathVar = pathPattern.hasPathVariable() ? pathPattern.getPathVariable() : null;
-        if (singlePathVar != null) {
-          matchVariables.add(singlePathVar);
-          final ZeroLengthPathStep zeroPathStep = new ZeroLengthPathStep(variable, singlePathVar, context);
-          zeroPathStep.setPrevious(currentStep);
-          currentStep = zeroPathStep;
-        }
-      } else if (pathPattern instanceof ShortestPathPattern) {
-        // Handle shortestPath or allShortestPaths patterns
-        final ShortestPathPattern shortestPathPattern = (ShortestPathPattern) pathPattern;
-        final NodePattern sourceNode = pathPattern.getFirstNode();
-        final NodePattern targetNode = pathPattern.getLastNode();
-        final String sourceVar = sourceNode.getVariable() != null ? sourceNode.getVariable() :
-            ("  src" + anonymousVarCounter++);
-        final String targetVar = targetNode.getVariable() != null ? targetNode.getVariable() :
-            ("  tgt" + anonymousVarCounter++);
-        final String pathVariable = pathPattern.hasPathVariable() ? pathPattern.getPathVariable() : null;
-
-        // Track path variable
-        if (pathVariable != null) {
-          matchVariables.add(pathVariable);
-        }
-
-        // For shortestPath, both endpoints must be matched first
-        // Check both boundVariables (from previous MATCH clauses) and matchVariables (from earlier
-        // patterns in this same MATCH clause) to avoid re-matching already-bound variables
-
-        // Source node matching (if not already bound)
-        if (!boundVariables.contains(sourceVar) && !matchVariables.contains(sourceVar)) {
-          final String sourceIdFilter = extractIdFilter(whereClause, sourceVar);
-          final BooleanExpression sourcePushdown = extractPushdownFilter(whereClause, sourceVar,
-              boundVariables, matchVariables);
-          final MatchNodeStep sourceStep = new MatchNodeStep(sourceVar, sourceNode, context, sourceIdFilter,
-              sourcePushdown);
-          if (currentStep != null) {
-            sourceStep.setPrevious(currentStep);
-          }
-          currentStep = sourceStep;
-          if (isOptional && matchChainStart == null)
-            matchChainStart = sourceStep;
-          matchVariables.add(sourceVar); // Track as bound for subsequent patterns
-        }
-
-        // Target node matching (if not already bound)
-        if (!boundVariables.contains(targetVar) && !matchVariables.contains(targetVar)) {
-          final String targetIdFilter = extractIdFilter(whereClause, targetVar);
-          final BooleanExpression targetPushdown = extractPushdownFilter(whereClause, targetVar,
-              boundVariables, matchVariables);
-          final MatchNodeStep targetStep = new MatchNodeStep(targetVar, targetNode, context, targetIdFilter,
-              targetPushdown);
-          if (currentStep != null) {
-            targetStep.setPrevious(currentStep);
-          }
-          currentStep = targetStep;
-          if (isOptional && matchChainStart == null)
-            matchChainStart = targetStep;
-          matchVariables.add(targetVar); // Track as bound for subsequent patterns
-        }
-
-        // Now add the ShortestPathStep to compute the path
-        final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable,
-            shortestPathPattern, context);
-        if (currentStep != null) {
-          shortestStep.setPrevious(currentStep);
-        }
-        currentStep = shortestStep;
-
-        if (isOptional && matchChainStart == null) {
-          matchChainStart = shortestStep;
-        }
-      } else {
-        // Issue #740: drive a single-hop pattern from the edge type's own index when the endpoints are
-        // unselective and the edge carries a full-key equality filter, mirroring the SQL FETCH FROM INDEX
-        // path. Only attempted as the leading (seed) step of a non-optional MATCH whose WHERE clause is
-        // re-applied above, so the index seek is always a safe prefilter.
-        if (!isOptional && currentStep == null) {
-          final MatchEdgeByIndexStep edgeIndexSeed = tryBuildEdgeIndexScanSeed(matchClause, pathPattern,
-              boundVariables, matchVariables, context);
-          if (edgeIndexSeed != null) {
-            currentStep = edgeIndexSeed;
-            continue;
-          }
-        }
-
-        NodePattern sourceNode = pathPattern.getFirstNode();
-        String sourceVar = sourceNode.getVariable() != null ? sourceNode.getVariable() :
-            ("  src" + anonymousVarCounter++);
-        final String writtenSourceVar = sourceVar;
-
-        final boolean reversedFromIndexedAnchor =
-            shouldReverseVariableLengthPathFromIndexedAnchor(matchClause, pathPattern);
-        boolean reversed = reversedFromIndexedAnchor;
-        if (reversed) {
-          sourceNode = pathPattern.getLastNode();
-          sourceVar = sourceNode.getVariable();
-        }
-
-        // Check if source node variable is already bound (either from previous MATCH or
-        // from earlier patterns in this same MATCH clause)
-        boolean sourceAlreadyBound = stepBeforeMatch != null &&
-            (boundVariables.contains(sourceVar) || matchVariables.contains(sourceVar));
-
-        // OPTIMIZATION: For single-hop patterns where source is unbound but target IS bound,
-        // reverse the traversal direction. Instead of scanning all source vertices and checking
-        // if each connects to the bound target (O(N)), start from the bound target and follow
-        // edges in the reverse direction (O(degree)).
-        // Example: OPTIONAL MATCH (c:Comment)-[:COMMENTED_ON]->(q) where q is bound
-        // Without reversal: scan all Comments → check if each connects to q (slow!)
-        // With reversal: start from q → follow INCOMING COMMENTED_ON edges (fast!)
-        if (!reversed && !sourceAlreadyBound && pathPattern.getRelationshipCount() == 1
-            && !pathPattern.getRelationship(0).isVariableLength()) {
-          final NodePattern targetNode = pathPattern.getLastNode();
-          final String targetVar = targetNode.getVariable();
-          if (targetVar != null && stepBeforeMatch != null
-              && (boundVariables.contains(targetVar) || matchVariables.contains(targetVar))) {
-            // Target IS bound - reverse the traversal. Over an edge type declared unidirectional the reversed hop
-            // reads the incoming side no vertex stores, which the step answers through the query's lookup
-            // (issue #8625): one scan of the type instead of a scan of the source side for every bound target.
-            reversed = true;
-            sourceNode = targetNode;
-            sourceVar = targetVar;
-            sourceAlreadyBound = true;
-          }
-        }
-
-        if (!sourceAlreadyBound) {
-          matchVariables.add(sourceVar);
-        }
-
-        // Always create MatchNodeStep even for bound variables - it handles them
-        // correctly (uses bound vertex and validates labels/properties)
-        final String sourceIdFilter = sourceAlreadyBound ? null : extractIdFilter(whereClause, sourceVar);
-        final BooleanExpression sourcePushdown = sourceAlreadyBound ? null :
-            extractPushdownFilter(whereClause, sourceVar, boundVariables, matchVariables);
-        final AbstractExecutionStep sourceStep;
-        if (reversedFromIndexedAnchor && physicalPlan.getAnchor().getPropertyValue() instanceof InListValues) {
-          final var anchor = physicalPlan.getAnchor();
-          sourceStep = new IndexSeekStep(anchor.getVariable(), anchor.getIndex().getTypeName(),
-              anchor.getPropertyName(), anchor.getPropertyValue(), anchor.getIndex().getIndexName(),
-              anchor.getIndex().getPropertyNames(),
-              anchor.getEstimatedCost(), anchor.getEstimatedCardinality(), context);
-        } else
-          sourceStep = new MatchNodeStep(sourceVar, sourceNode, context, sourceIdFilter, sourcePushdown);
-
-        if (isOptional) {
-          if (matchChainStart == null) {
-            matchChainStart = sourceStep;
-            currentStep = sourceStep;
-          } else {
-            sourceStep.setPrevious(currentStep);
-            currentStep = sourceStep;
-          }
-        } else {
-          if (currentStep != null) {
-            sourceStep.setPrevious(currentStep);
-          }
-          currentStep = sourceStep;
-        }
-
-        final String pathVariable = pathPattern.hasPathVariable() ? pathPattern.getPathVariable() : null;
-        if (pathVariable != null) {
-          matchVariables.add(pathVariable);
-        }
-
-        // Handle zero-length named paths: p = (n) with no relationships
-        if (pathVariable != null && pathPattern.getRelationshipCount() == 0) {
-          final ZeroLengthPathStep zeroPathStep = new ZeroLengthPathStep(sourceVar, pathVariable, context);
-          if (isOptional) {
-            if (matchChainStart == null) {
-              zeroPathStep.setPrevious(currentStep);
-              matchChainStart = zeroPathStep;
-            } else
-              zeroPathStep.setPrevious(currentStep);
-          } else
-            zeroPathStep.setPrevious(currentStep);
-          currentStep = zeroPathStep;
-        }
-
-        // Track current source variable through multi-hop patterns
-        // For the first hop, use sourceVar; for subsequent hops, use the previous targetVar
-        String currentSourceVar = sourceVar;
-
-        // Smart GAV eligibility: for each anonymous hop, check whether any other hop of the same MATCH
-        // clause - this pattern part or another one across a comma - could be the same physical edge. If
-        // none can, a null relVar enables the fast path (GAV/CSR). If one can, generate an internal
-        // anonymous variable to force edge-loading, so relationship uniqueness has something to compare.
-        final boolean[] hopNeedsEdgeTracking = computeHopEdgeTrackingNeeds(pathPatterns, patternIndex);
-
-        for (int i = 0; i < pathPattern.getRelationshipCount(); i++) {
-          final RelationshipPattern relPattern = pathPattern.getRelationship(i);
-          final NodePattern targetNode = pathPattern.getNode(i + 1);
-          // Named edge: keep user variable if actually referenced in the query or if VLP
-          // (VLP steps always need the variable for pre-bound path validation).
-          // For unreferenced fixed-length edges, treat as anonymous for GAV eligibility.
-          // Anonymous edge: null if GAV-eligible, internal var if edge tracking needed.
-          final String relVar;
-          if (relPattern instanceof QuantifiedPathPattern)
-            // A quantified group binds no relationship of its own: its inner relationship variables are
-            // group variables bound to lists by QuantifiedPathStep, and it does its own isomorphism
-            // bookkeeping. Handing it a synthetic edge-tracking variable would register a name in
-            // matchVariables that nothing ever binds.
-            relVar = null;
-          else if (relPattern.getVariable() != null && !relPattern.getVariable().isEmpty()) {
-            if (relPattern.isVariableLength() || CypherVariableUsage.isEdgeVariableReferenced(statement, relPattern.getVariable())
-                || boundVariables.contains(relPattern.getVariable()))
-              relVar = relPattern.getVariable();
-            else
-              relVar = hopNeedsEdgeTracking[i] ? ("  rel" + anonymousVarCounter++) : null;
-          } else
-            relVar = hopNeedsEdgeTracking[i] ? ("  rel" + anonymousVarCounter++) : null;
-          String targetVar = targetNode.getVariable() != null ? targetNode.getVariable() :
-              ("  tgt" + anonymousVarCounter++);
-
-          // When reversed, swap source/target variables and use the original source as target.
-          // This mapping only holds for a single-relationship pattern: the written source is the
-          // end of the one reversed hop. Both entry points into `reversed` enforce that (the
-          // bound-target reversal below and shouldReverseVariableLengthPathFromIndexedAnchor);
-          // reversing a longer pattern requires rebuilding the whole pattern back to front.
-          final String effectiveSourceVar;
-          final String effectiveTargetVar;
-          final NodePattern effectiveTargetNode;
-          final Direction directionOverride;
-          if (reversed) {
-            effectiveSourceVar = currentSourceVar; // already swapped to bound target
-            effectiveTargetVar = writtenSourceVar;
-            targetVar = effectiveTargetVar;
-            effectiveTargetNode = pathPattern.getFirstNode(); // original source becomes target for label filtering
-            directionOverride = relPattern.getDirection().reverse();
-          } else {
-            effectiveSourceVar = currentSourceVar;
-            effectiveTargetVar = targetVar;
-            effectiveTargetNode = targetNode;
-            directionOverride = null;
-          }
-
-          // Track relationship and target variables for cross-MATCH uniqueness scoping.
-          // Only add variables that are NEW to this MATCH clause — already-bound variables
-          // (from previous MATCHes or WITH) should not be treated as new match variables,
-          // otherwise OPTIONAL MATCH will incorrectly classify them when setting NULLs.
-          if (relVar != null && !boundVariables.contains(relVar))
-            matchVariables.add(relVar);
-          if (!boundVariables.contains(effectiveTargetVar))
-            matchVariables.add(effectiveTargetVar);
-
-          AbstractExecutionStep nextStep;
-          if (relPattern instanceof QuantifiedPathPattern quantified) {
-            // GQL Quantified Path Pattern, Phase B (issue #4531): a repeated inner sub-pattern that no
-            // variable-length hop can express. Its inner variables surface here as group variables.
-            for (final String groupVariable : quantified.getGroupVariables())
-              if (!boundVariables.contains(groupVariable))
-                matchVariables.add(groupVariable);
-            nextStep = new QuantifiedPathStep(effectiveSourceVar, effectiveTargetVar, pathVariable,
-                bindsGroupPathVariable(pathPattern), quantified, effectiveTargetNode, matchVariables,
-                clauseRelVariables, context);
-          } else if (relPattern.isVariableLength()) {
-            // DFS, not BFS: DFS's active stack is bounded by maxHops regardless of branching
-            // factor, while BFS's frontier queue must hold an entire level's children before it
-            // can dequeue the first one - level-order expansion via a single FIFO queue offers no
-            // way around that. A MATCH's result order is unspecified without ORDER BY, so this is
-            // a pure implementation-strategy change, not a semantic one (#6097).
-            nextStep = new ExpandPathStep(effectiveSourceVar, pathVariable, relVar, effectiveTargetVar, relPattern,
-                false, effectiveTargetNode, pathPattern.getEffectivePathMode(), matchVariables,
-                clauseRelVariables, directionOverride, reversed, context);
-          } else {
-            // #6311: the names a hop must identity-check its target against are the ones the row already
-            // carries when the hop RUNS: everything bound before this MATCH plus everything this MATCH has
-            // bound so far (earlier comma-separated patterns, earlier hops). Snapshot them here rather than
-            // handing the step the planner's live `boundVariables` set: that set is mutated after the clause
-            // is planned - which is what used to supply this clause's own variables - and a following WITH
-            // clears it, so the join on a variable shared between two patterns of the SAME MATCH silently
-            // degraded into a Cartesian product the moment a `WITH *` followed.
-            //
-            // The snapshot also carries this hop's own target and relationship names, added just above. That is
-            // deliberate and costs nothing: the check reads a name only when the row ALSO already holds a vertex
-            // under it, and a name this hop is about to bind for the first time is absent from the row. Excluding
-            // them would instead need the set rebuilt per hop in the opposite order, for no gain.
-            final Set<String> targetIdentityVars = new HashSet<>(boundVariables);
-            targetIdentityVars.addAll(matchVariables);
-
-            // An IN hop over an edge type declared unidirectional reads the incoming side no vertex stores: the step
-            // answers it through the query's lookup (issue #8625), so the hop is walked as written. The
-            // relationship-uniqueness scope is published once the clause is complete.
-            nextStep = new MatchRelationshipStep(effectiveSourceVar, relVar, effectiveTargetVar, relPattern,
-                pathVariable, effectiveTargetNode, targetIdentityVars, matchVariables, clauseRelVariables,
-                directionOverride, reversed, context);
-          }
-
-          // Update source for next hop in multi-hop patterns
-          currentSourceVar = effectiveTargetVar;
-
-          if (isOptional && matchChainStart == null) {
-            matchChainStart = nextStep;
-            currentStep = nextStep;
-          } else {
-            nextStep.setPrevious(currentStep);
-            currentStep = nextStep;
-          }
-        }
-      }
-    }
-
-    // Apply WHERE clause scoped to this MATCH
-    if (matchClause.hasWhereClause() && currentStep != null) {
-      final FilterPropertiesStep filterStep = new FilterPropertiesStep(matchClause.getWhereClause(), context);
-
-      if (isOptional) {
-        filterStep.setPrevious(currentStep);
-        currentStep = filterStep;
-        if (matchChainStart == null) {
-          matchChainStart = filterStep;
-        }
-      } else {
-        filterStep.setPrevious(currentStep);
-        currentStep = filterStep;
-      }
-    }
-
-    // Wrap in OptionalMatchStep if this is an OPTIONAL MATCH
-    if (isOptional && matchChainStart != null) {
-      final OptionalMatchStep optionalStep =
-          new OptionalMatchStep(matchChainStart, currentStep, matchVariables, context);
-
-      if (stepBeforeMatch != null) {
-        optionalStep.setPrevious(stepBeforeMatch);
-      }
-      currentStep = optionalStep;
-    }
-
-    // Update bound variables with newly bound variables from this MATCH
-    boundVariables.addAll(matchVariables);
-
-    return currentStep;
-  }
-
-  /**
-   * Adds the names a {@code CALL { }} subquery makes visible to the clauses that follow it: its own
-   * {@code RETURN} items, which join the outer scope rather than replacing it. A {@code RETURN *} forwards the
-   * subquery body's own variables rather than listing them here, so it contributes nothing. That costs the
-   * push-down below and nothing else: the join against a variable the subquery already bound is enforced when
-   * the following MATCH runs, against the value the row carries, not from this bookkeeping - a
-   * {@code RETURN *} subquery answers exactly as the same query written with an explicit list, or with
-   * {@code WITH}, which is what {@link
-   * com.arcadedb.query.opencypher.CypherClauseScopedRelationshipUniquenessIssue7165Test} pins.
-   */
-  private static void collectSubqueryOutputVariables(final SubqueryClause subqueryClause,
-      final Set<String> boundVariables) {
-    final ReturnClause returnClause = subqueryClause.getInnerStatement() != null ?
-        subqueryClause.getInnerStatement().getReturnClause() : null;
-    if (returnClause == null)
-      return;
-    for (final ReturnClause.ReturnItem item : returnClause.getReturnItems())
-      if (!item.isStar())
-        boundVariables.add(item.getOutputName());
-  }
-
-  /**
-   * Adds the names a {@code CALL} makes visible to the clauses that follow it: the YIELD aliases when the
-   * clause lists them, otherwise the procedure's own declared output fields, which is what {@code YIELD *}
-   * and a bare {@code CALL} put into the row. A name the registry does not know contributes nothing: it may
-   * still run - an ArcadeDB SQL function reached through {@code CALL} resolves further down in
-   * {@link com.arcadedb.query.opencypher.executor.steps.CallStep} - it just declares no output fields to read
-   * here. What is missed is the push-down below, never a row: relationship uniqueness is scoped to the MATCH
-   * clause's own variables and asks this set nothing.
-   */
-  private static void collectCallOutputVariables(final CallClause callClause, final Set<String> boundVariables) {
-    if (callClause.hasYield() && !callClause.isYieldAll()) {
-      for (final CallClause.YieldItem item : callClause.getYieldItems())
-        boundVariables.add(item.getOutputName());
-      return;
-    }
-    final CypherProcedure procedure = CypherProcedureRegistry.get(callClause.getProcedureName());
-    if (procedure == null)
-      return;
-    final List<String> yieldFields = procedure.getYieldFields();
-    if (yieldFields != null)
-      boundVariables.addAll(yieldFields);
-  }
-
-  /**
-   * Builds a {@link MatchEdgeByIndexStep} seed for a single-hop pattern whose edge type has an index
-   * whose key, or a leading prefix of it, is covered by equality or {@code IN}-list predicates on the
-   * edge variable, when neither endpoint is selective (issue #740). Returns {@code null} - deferring to
-   * the ordinary vertex-scan + expansion plan - whenever any precondition is not met. On success it also
-   * registers the source, target and edge variables in {@code matchVariables}, since the seed step binds
-   * all three.
-   * <p>
-   * Safety: the seek returns every edge whose leading key columns take one of the predicate values - a
-   * superset of the rows the MATCH's WHERE clause keeps, whether the key is complete or a prefix and
-   * whether a column is pinned to one value or to a list. That WHERE clause is re-applied by the
-   * {@link FilterPropertiesStep} added above this step, so the seek can never let through a row the
-   * unoptimised plan would have rejected.
-   */
-  private MatchEdgeByIndexStep tryBuildEdgeIndexScanSeed(final MatchClause matchClause,
-      final PathPattern pathPattern, final Set<String> boundVariables, final Set<String> matchVariables,
-      final CommandContext context) {
-    // The WHERE clause must belong to this MATCH so its FilterPropertiesStep re-validates above the seed.
-    if (!matchClause.hasWhereClause() || matchClause.getWhereClause() == null)
-      return null;
-    if (pathPattern.hasPathVariable() || pathPattern.getRelationshipCount() != 1)
-      return null;
-
-    final RelationshipPattern rel = pathPattern.getRelationship(0);
-    if (rel.isVariableLength() || rel.hasProperties() || rel.hasWhereExpression()
-        || rel.getPropertiesParameterName() != null)
-      return null;
-
-    // Only a directed hop maps unambiguously to the edge's out/in endpoints; BOTH is skipped.
-    final Direction dir = rel.getDirection();
-    if (dir != Direction.OUT && dir != Direction.IN)
-      return null;
-
-    // Exactly one edge type, which must be a declared edge type.
-    if (!rel.hasTypes() || rel.getTypes().size() != 1)
-      return null;
-    final String edgeTypeName = rel.getTypes().get(0);
-    if (!context.getDatabase().getSchema().existsType(edgeTypeName)
-        || !(context.getDatabase().getSchema().getType(edgeTypeName) instanceof EdgeType edgeType))
-      return null;
-
-    // The WHERE clause references the edge, so the edge must carry a named variable that is still free.
-    final String edgeVar = rel.getVariable();
-    if (edgeVar == null || edgeVar.isEmpty()
-        || boundVariables.contains(edgeVar) || matchVariables.contains(edgeVar))
-      return null;
-
-    // Both endpoints must be unselective (no labels, no inline properties) and not already bound - there
-    // is nothing to validate on them beyond what the WHERE filter above already re-checks. Note that a
-    // variable repeated at both endpoints is unselective by this measure yet still constrains the hop; see
-    // MatchEdgeByIndexStep's class javadoc for why the step, not this test, enforces it (issue #7008).
-    final NodePattern srcNode = pathPattern.getFirstNode();
-    final NodePattern tgtNode = pathPattern.getLastNode();
-    if (isSelectiveEndpoint(srcNode, boundVariables, matchVariables)
-        || isSelectiveEndpoint(tgtNode, boundVariables, matchVariables))
-      return null;
-
-    // Collect the row-independent equality and IN-list predicates on the edge variable from the WHERE clause.
-    final Map<String, Object> predicates = new LinkedHashMap<>();
-    extractEdgeKeyPredicates(edgeVar, matchClause.getWhereClause().getConditionExpression(), predicates);
-    if (predicates.isEmpty())
-      return null;
-
-    // Pick the index whose longest leading key prefix is covered by those predicates: a complete key is an
-    // exact lookup, a prefix walks the contiguous range of the ordered index sharing it (the same seek
-    // NodeIndexSeek performs for a vertex anchor, and the one SQL performs for `WHERE transactionId IN (...)`
-    // on a (transactionId, date) index). On an equal prefix the narrower index wins: nothing extra to walk.
-    // Polymorphic, for the same reason node patterns are (issue #7021): an index declared on a parent edge
-    // type is inherited by this one, and a relationship pattern already matches every subtype of the type it
-    // names. MatchEdgeByIndexStep filters an inherited index's cursor back down to that same rule.
-    TypeIndex bestIndex = null;
-    int bestPrefix = 0;
-    for (final TypeIndex index : edgeType.getAllIndexes(true)) {
-      if (index.getType() != Schema.INDEX_TYPE.LSM_TREE)
-        continue; // a full-text or vector index does not answer an equality on its key
-      final List<String> keyProps = index.getPropertyNames();
-      int prefix = 0;
-      while (prefix < keyProps.size() && predicates.containsKey(keyProps.get(prefix)))
-        prefix++;
-      if (prefix == 0)
-        continue;
-      if (prefix < keyProps.size() && !index.supportsOrderedIterations())
-        continue; // a prefix seek needs the range cursor
-      if (bestIndex == null || prefix > bestPrefix
-          || (prefix == bestPrefix && keyProps.size() < bestIndex.getPropertyNames().size())) {
-        bestIndex = index;
-        bestPrefix = prefix;
-      }
-    }
-    if (bestIndex == null)
-      return null;
-
-    final String[] propertyNames = new String[bestPrefix];
-    final Object[] keyValues = new Object[bestPrefix];
-    for (int i = 0; i < bestPrefix; i++) {
-      propertyNames[i] = bestIndex.getPropertyNames().get(i);
-      keyValues[i] = predicates.get(propertyNames[i]);
-    }
-
-    final String effectiveSourceVar = srcNode.getVariable() != null ? srcNode.getVariable()
-        : ("  src" + anonymousVarCounter++);
-    final String effectiveTargetVar = tgtNode.getVariable() != null ? tgtNode.getVariable()
-        : ("  tgt" + anonymousVarCounter++);
-
-    matchVariables.add(effectiveSourceVar);
-    matchVariables.add(effectiveTargetVar);
-    matchVariables.add(edgeVar);
-
-    return new MatchEdgeByIndexStep(edgeTypeName, propertyNames, keyValues, bestIndex.getName(), dir,
-        effectiveSourceVar, edgeVar, effectiveTargetVar, context);
-  }
-
-  /** An endpoint is selective (and so must anchor the plan itself) if it has labels, inline properties, or is already bound. */
-  private boolean isSelectiveEndpoint(final NodePattern node, final Set<String> boundVariables,
-      final Set<String> matchVariables) {
-    if (node.hasLabels() || node.hasDynamicLabels() || node.hasProperties())
-      return true;
-    final String var = node.getVariable();
-    return var != null && (boundVariables.contains(var) || matchVariables.contains(var));
-  }
-
-  /**
-   * Collects the predicates on the edge variable that can seed an index seek, keyed by property: the value each
-   * property is pinned to, as the {@link Expression} of an {@code edgeVar.property = <value>} equality (or
-   * reversed) or as the {@link InListValues} of an {@code edgeVar.property IN [...]}. The two are kept apart even
-   * for a one-element list, since that element may be a parameter standing for a whole list ({@code IN $ids}),
-   * which the seek expands into one key per element where an equality would seek the list as a single key. Only
-   * row-independent values qualify (a literal, a parameter, or a function of those such as {@code date('...')});
-   * a value that would need the current row cannot seed a static lookup, so its predicate is left out and the
-   * optimization simply does not apply to it.
-   * <p>
-   * An {@code AND} contributes both sides; when both pin the same property the one with fewer values is kept, as
-   * either already bounds the rows. An {@code OR} contributes a property only when <em>both</em> sides pin it, as
-   * the union of the two sides' values: a row satisfying the disjunction takes one of its sides' values, so the
-   * union is a superset - whereas a property pinned on one side only bounds nothing about rows from the other.
-   * {@code (t.k = 'a' OR t.k = 'b')} therefore seeds the same two-key seek as {@code t.k IN ['a', 'b']}.
-   */
-  private void extractEdgeKeyPredicates(final String edgeVar, final BooleanExpression expression,
-      final Map<String, Object> predicates) {
-    if (expression == null)
-      return;
-
-    if (expression instanceof BooleanWrapperExpression wrapper) {
-      extractEdgeKeyPredicates(edgeVar, wrapper.getBooleanExpression(), predicates);
-      return;
-    }
-    if (expression instanceof LogicalExpression logical) {
-      if (logical.getOperator() == LogicalExpression.Operator.AND) {
-        extractEdgeKeyPredicates(edgeVar, logical.getLeft(), predicates);
-        extractEdgeKeyPredicates(edgeVar, logical.getRight(), predicates);
-      } else if (logical.getOperator() == LogicalExpression.Operator.OR) {
-        final Map<String, Object> left = new LinkedHashMap<>();
-        final Map<String, Object> right = new LinkedHashMap<>();
-        extractEdgeKeyPredicates(edgeVar, logical.getLeft(), left);
-        extractEdgeKeyPredicates(edgeVar, logical.getRight(), right);
-        for (final Map.Entry<String, Object> entry : left.entrySet()) {
-          final Object otherSide = right.get(entry.getKey());
-          if (otherSide == null)
-            continue;
-          final List<Expression> union = new ArrayList<>(edgeKeyValues(entry.getValue()));
-          union.addAll(edgeKeyValues(otherSide));
-          addEdgeKeyPredicate(predicates, entry.getKey(), new InListValues(union));
-        }
-      }
-      return;
-    }
-
-    if (expression instanceof InExpression inExpr) {
-      // No negated form to decline: Cypher has no NOT IN operator. The negation is written NOT x IN list and
-      // parses as a TernaryLogicalExpression(NOT) around this node, which this walk has no branch for.
-      if (!(inExpr.getExpression() instanceof PropertyAccessExpression prop) || !edgeVar.equals(prop.getVariableName()))
-        return;
-      List<Expression> list = inExpr.getList();
-      // A list literal (x IN [a, b, c]) is parsed as a single ListExpression element: unwrap it to its values.
-      if (list != null && list.size() == 1 && list.getFirst() instanceof ListExpression listExpr)
-        list = listExpr.getElements();
-      if (list == null || list.isEmpty())
-        return;
-      for (final Expression element : list)
-        if (!isRowIndependentExpression(element))
-          return;
-      addEdgeKeyPredicate(predicates, prop.getPropertyName(), new InListValues(list));
-      return;
-    }
-
-    if (!(expression instanceof ComparisonExpression comparison)
-        || comparison.getOperator() != ComparisonExpression.Operator.EQUALS)
-      return;
-
-    final Expression left = comparison.getLeft();
-    final Expression right = comparison.getRight();
-    if (left instanceof PropertyAccessExpression prop && edgeVar.equals(prop.getVariableName())
-        && isRowIndependentExpression(right))
-      addEdgeKeyPredicate(predicates, prop.getPropertyName(), right);
-    else if (right instanceof PropertyAccessExpression prop && edgeVar.equals(prop.getVariableName())
-        && isRowIndependentExpression(left))
-      addEdgeKeyPredicate(predicates, prop.getPropertyName(), left);
-  }
-
-  /** Keeps the value with fewer candidates for a property pinned twice: either already bounds the seek. */
-  private static void addEdgeKeyPredicate(final Map<String, Object> predicates, final String property, final Object value) {
-    final Object existing = predicates.get(property);
-    if (existing == null || edgeKeyValues(value).size() < edgeKeyValues(existing).size())
-      predicates.put(property, value);
-  }
-
-  /** The candidate expressions behind a seed value: the one of an equality, the elements of an IN-list. */
-  private static List<Expression> edgeKeyValues(final Object value) {
-    return value instanceof InListValues inList ? inList.getValues() : List.of((Expression) value);
-  }
-
-  /** True when an expression can be evaluated without a row: a literal, a parameter, or a function of such. */
-  private boolean isRowIndependentExpression(final Expression expression) {
-    if (expression instanceof LiteralExpression || expression instanceof ParameterExpression)
-      return true;
-    if (expression instanceof FunctionCallExpression func) {
-      for (final Expression arg : func.getArguments())
-        if (!isRowIndependentExpression(arg))
-          return false;
-      return true;
-    }
-    return false;
-  }
-
-  /**
-   * The physical operators do not yet implement variable-length expansion, but their cost-based
-   * anchor selection is still useful to the traditional executor. Limit this bridge to a single
-   * relationship whose indexed target can be reached through stored incoming adjacency.
-   * <p>
-   * Two of the conditions below are load-bearing rather than merely conservative:
-   * <ul>
-   *   <li>a single relationship, because the reversal in {@code buildMatchStep} maps the one hop
-   *   back onto the written source node and cannot express a longer reversed pattern;</li>
-   *   <li>a single-property index, because {@code NodeIndexSeek} and {@link IndexSeekStep} seek
-   *   with a one-element key, which a composite index rejects.</li>
-   * </ul>
-   * The remaining conditions bound the shapes this bridge has been proven against; see issue #5358
-   * for the tracked relaxations and for the native variable-length expansion operator that makes
-   * this bridge unnecessary.
-   */
-  private boolean shouldReverseVariableLengthPathFromIndexedAnchor(final MatchClause matchClause,
-      final PathPattern pathPattern) {
-    if (physicalPlan == null || physicalPlan.getAnchor() == null || !physicalPlan.getAnchor().useIndex()
-        || physicalPlan.getAnchor().isRangeScan() || physicalPlan.getAnchor().getIndex() == null
-        || physicalPlan.getAnchor().getIndex().getPropertyNames() == null
-        || physicalPlan.getAnchor().getIndex().getPropertyNames().size() != 1)
-      return false;
-    if (!statement.isReadOnly() || statement.hasUnwindBeforeMatch() || statement.hasWithBeforeMatch()
-        || statement.hasSubquery() || statement.hasWriteBeforeMatch()
-        || statement.getMatchClauses().size() != 1 || matchClause.isOptional()
-        || matchClause.getPathPatterns().size() != 1 || pathPattern.getRelationshipCount() != 1)
-      return false;
-
-    if (physicalPlan.getAnchor().getPropertyValue() instanceof InListValues) {
-      final NodePattern indexedTarget = pathPattern.getLastNode();
-      final String indexedType = physicalPlan.getAnchor().getIndex().getTypeName();
-      if (indexedTarget.hasProperties() || indexedTarget.hasDynamicLabels()
-          || indexedTarget.getLabels().size() != 1 || indexedType == null
-          || !indexedType.equals(indexedTarget.getLabels().getFirst()))
-        return false;
-    }
-
-    final RelationshipPattern relationship = pathPattern.getRelationship(0);
-    if (!relationship.isVariableLength() || !relationship.hasTypes()
-        || isAnyEdgeTypeUnidirectional(relationship.getTypes()))
-      return false;
-
-    final String sourceVariable = pathPattern.getFirstNode().getVariable();
-    final String targetVariable = pathPattern.getLastNode().getVariable();
-    return targetVariable != null && !targetVariable.equals(sourceVariable)
-        && targetVariable.equals(physicalPlan.getAnchor().getVariable());
-  }
-
-  /**
-   * Returns true when a named path over {@code pathPattern} names nothing but a single quantified group,
-   * which ISO/IEC 39075 §15.4 (grouped path assignment) binds to a {@code LIST<PATH>} - one path per
-   * repetition - rather than to one path.
-   * <p>
-   * A path that also spans ordinary hops around the group has no such list form and stays a single
-   * concatenated path, so the distinction is made here, on the written pattern, and not inside the step.
-   */
-  private static boolean bindsGroupPathVariable(final PathPattern pathPattern) {
-    return pathPattern.getRelationshipCount() == 1
-        && pathPattern.getRelationship(0) instanceof QuantifiedPathPattern;
-  }
-
-  /**
-   * Reorders the comma-separated pattern parts of a MATCH so that independent (disconnected)
-   * components are evaluated cheapest-to-recompute last (issue #5117).
-   * <p>
-   * Parts that share at least one node variable belong to the same connected component and keep
-   * their written order (intra-component order drives the reverse-traversal / bound-variable
-   * optimizations and must be preserved). Independent components are stable-sorted by descending
-   * relationship count: an edge-bearing component is more expensive to re-execute and typically more
-   * selective, so it must drive the left-deep nested-loop Cartesian product as the outer loop, while
-   * cheap standalone-node components become the inner loop that is re-scanned per outer row.
-   * <p>
-   * The Cartesian product of disconnected parts is commutative, so the returned order yields the same
-   * result set. When there is a single connected component the input list is returned unchanged.
-   * <p>
-   * Safety gate: reordering is only attempted when every part is <i>structurally pure</i> - it has no
-   * inline node/relationship properties, no dynamic labels, and no inline relationship WHERE. Those
-   * are the only places one part can reference a variable defined by another part (e.g. the
-   * correlated {@code MATCH (person), (p:Person {name: person.name})...} rewrite emitted by
-   * {@code COUNT { ... }}). Such a reference is a data dependency that forbids moving the referencing
-   * part ahead of its producer; when any part is impure we conservatively keep the written order. The
-   * top-level WHERE is intentionally ignored here because it is re-applied by a filter step after the
-   * whole match chain, so it never constrains the safe ordering.
-   */
-  private static List<PathPattern> reorderIndependentComponents(final List<PathPattern> pathPatterns) {
-    final int n = pathPatterns.size();
-
-    // Node variables per pattern part (anonymous nodes never bridge two parts). Bail out entirely if
-    // any part is impure, since an inline expression could reference another part's variable.
-    final List<Set<String>> partVars = new ArrayList<>(n);
-    for (final PathPattern part : pathPatterns) {
-      if (!isStructurallyPure(part))
-        return pathPatterns;
-      final Set<String> vars = new HashSet<>();
-      for (final NodePattern node : part.getNodes())
-        if (node.getVariable() != null)
-          vars.add(node.getVariable());
-      partVars.add(vars);
-    }
-
-    // Union-find: connect parts sharing at least one node variable.
-    final int[] parent = new int[n];
-    for (int i = 0; i < n; i++)
-      parent[i] = i;
-    for (int i = 0; i < n; i++)
-      for (int j = i + 1; j < n; j++)
-        if (!Collections.disjoint(partVars.get(i), partVars.get(j)))
-          parent[find(parent, i)] = find(parent, j);
-
-    // Group parts by component root, preserving first-appearance order within each component.
-    final LinkedHashMap<Integer, List<Integer>> components = new LinkedHashMap<>();
-    for (int i = 0; i < n; i++)
-      components.computeIfAbsent(find(parent, i), k -> new ArrayList<>()).add(i);
-
-    // Order the parts inside every component so the most selective occurrence of a shared variable
-    // binds first (issue #5116). A node variable may repeat across single-node parts with different
-    // label constraints (e.g. (n0), (n0:L1:L5)); chaining the bare occurrence first would bind n0 to
-    // every node (full scan) and only afterwards filter by the labels. Stable-sorting the single-node
-    // parts by descending label count lifts the labeled occurrence ahead of the bare one, so the
-    // variable is bound to the small label class and the bare occurrence is then skipped. Relationship
-    // parts (the traversal spine) keep their absolute positions, so this never reorders a traversal.
-    for (final List<Integer> component : components.values())
-      reorderSingleNodePartsBySelectivity(pathPatterns, component);
-
-    if (components.size() < 2)
-      return rebuild(pathPatterns, components.values()); // single component: only within-part order changed
-
-    // Stable sort components by descending relationship count, then by descending label count so the
-    // more selective component drives the Cartesian product as the outer loop. The label-count
-    // tie-break makes the chosen order independent of the textual order (issue #5116): two disconnected
-    // node components (0 relationships each) that differ only in their label constraints would otherwise
-    // be left in written order, so swapping them changed which one re-scanned per outer row. Only when
-    // both counts tie do we fall back to the earliest original index.
-    final List<List<Integer>> ordered = new ArrayList<>(components.values());
-    ordered.sort((a, b) -> {
-      final int wa = componentRelationshipCount(pathPatterns, a);
-      final int wb = componentRelationshipCount(pathPatterns, b);
-      if (wa != wb)
-        return Integer.compare(wb, wa);
-      final int la = componentLabelCount(pathPatterns, a);
-      final int lb = componentLabelCount(pathPatterns, b);
-      if (la != lb)
-        return Integer.compare(lb, la);
-      return Integer.compare(a.get(0), b.get(0));
-    });
-
-    return rebuild(pathPatterns, ordered);
-  }
-
-  private static List<PathPattern> rebuild(final List<PathPattern> pathPatterns,
-      final Iterable<List<Integer>> ordered) {
-    final List<PathPattern> result = new ArrayList<>(pathPatterns.size());
-    for (final List<Integer> component : ordered)
-      for (final int idx : component)
-        result.add(pathPatterns.get(idx));
-    return result;
-  }
-
-  /**
-   * Reorders the single-node parts of a component in place so the ones carrying more labels come
-   * first, while relationship-bearing parts keep their absolute positions. Stable within equal label
-   * counts, so the outcome is independent of the textual order of otherwise-equivalent occurrences.
-   */
-  private static void reorderSingleNodePartsBySelectivity(final List<PathPattern> pathPatterns,
-      final List<Integer> component) {
-    // Collect the positions occupied by single-node parts and the part indices sitting in them.
-    final List<Integer> slots = new ArrayList<>();
-    final List<Integer> singleNodeParts = new ArrayList<>();
-    for (int pos = 0; pos < component.size(); pos++) {
-      final int partIndex = component.get(pos);
-      if (pathPatterns.get(partIndex).isSingleNode()) {
-        slots.add(pos);
-        singleNodeParts.add(partIndex);
-      }
-    }
-    if (singleNodeParts.size() < 2)
-      return; // nothing to reorder
-
-    // Stable sort the single-node parts by descending label count (most selective first).
-    singleNodeParts.sort((a, b) -> Integer.compare(
-        pathPatterns.get(b).getFirstNode().getLabels().size(),
-        pathPatterns.get(a).getFirstNode().getLabels().size()));
-
-    // Refill the single-node slots in the new order; relationship parts stay where they were.
-    for (int i = 0; i < slots.size(); i++)
-      component.set(slots.get(i), singleNodeParts.get(i));
-  }
-
-  private static int componentLabelCount(final List<PathPattern> pathPatterns, final List<Integer> component) {
-    int count = 0;
-    for (final int idx : component)
-      for (final NodePattern node : pathPatterns.get(idx).getNodes())
-        count += node.getLabels().size();
-    return count;
-  }
-
-  /**
-   * A pattern part is <i>structurally pure</i> when it carries no inline node/relationship properties,
-   * no dynamic labels, and no inline relationship WHERE. Only these constructs can embed an expression
-   * that references another part's variable, so a pure part can never depend on a sibling part and is
-   * always safe to reorder. Static labels, relationship types, direction and variable-length bounds do
-   * not reference row variables and are ignored.
-   */
-  private static boolean isStructurallyPure(final PathPattern part) {
-    for (final NodePattern node : part.getNodes()) {
-      if (node.hasProperties() || node.getPropertiesParameterName() != null || node.hasDynamicLabels()
-          || node.hasWhereExpression())
-        return false;
-    }
-    for (int i = 0; i < part.getRelationshipCount(); i++) {
-      final RelationshipPattern rel = part.getRelationship(i);
-      if (rel.hasProperties() || rel.getPropertiesParameterName() != null || rel.hasWhereExpression())
-        return false;
-    }
+    step.skipInScan = skip;
     return true;
   }
 
-  private static int componentRelationshipCount(final List<PathPattern> pathPatterns, final List<Integer> component) {
-    int count = 0;
-    for (final int idx : component)
-      count += pathPatterns.get(idx).getRelationshipCount();
-    return count;
-  }
-
-  private static int find(final int[] parent, final int x) {
-    int root = x;
-    while (parent[root] != root)
-      root = parent[root];
-    // Path compression.
-    int node = x;
-    while (parent[node] != root) {
-      final int next = parent[node];
-      parent[node] = root;
-      node = next;
-    }
-    return root;
-  }
-
   /**
-   * True when the given MATCH clauses, combined, have disconnected path patterns (see
-   * {@link MatchClause#hasDisconnectedPathPatterns(List)}). A DELETE fed by such a MATCH must fully
-   * read the upstream row set before deleting anything, or a later row can dereference a vertex/edge an
-   * earlier row already deleted (issue #6491).
-   * <p>
-   * Checked across every MATCH clause combined, not one clause at a time: a disconnected/cross-join
-   * shape can be spelled as comma-separated patterns within one {@code MATCH} or as separate,
-   * consecutive {@code MATCH} keywords, and the step-chaining below treats both spellings identically
-   * (a fresh {@code MatchNodeStep} chained onto {@code currentStep} either way), so both carry the same
-   * hazard.
-   * <p>
-   * Callers pass only the MATCH clause(s) of the segment feeding the DELETE/FOREACH in question
-   * (the MATCH clauses since the last WITH, tracked as {@code currentSegmentMatchClauses} while
-   * walking {@code clausesInOrder}), not every MATCH clause in the whole statement: a multi-segment
-   * statement with more than one WITH-separated MATCH/DELETE pair must not force eager materialization
-   * on a DELETE whose own segment has no disconnected pattern just because an unrelated, earlier
-   * segment does (issue #6631).
+   * The step that executes the physical operators of the optimized MATCH. A label scan or a scan of relationship types at the root of the operators can
+   * also hand its rows to an aggregation that consumes them in the workers of a parallel scan (issue #8797).
    */
-  private static boolean matchClausesHaveDisconnectedPatterns(final List<MatchClause> matchClauses) {
-    return MatchClause.hasDisconnectedPathPatterns(matchClauses);
-  }
+  private final class OptimizedMatchStep extends AbstractExecutionStep implements ParallelRowSource {
+    private ResultSet operatorResults = null;
+    private boolean closed = false;
+    // The rows of the statement's SKIP the index scan at the root passes over itself (issue #11954), see passSkipToScan()
+    private int skipInScan = 0;
 
-  /**
-   * True when a DELETE (or a FOREACH containing one) fed by the given MATCH clause(s) must read its whole
-   * upstream row set before applying the first deletion, because that MATCH can let a later row observe
-   * what an earlier row's deletion already removed.
-   * <p>
-   * Two independent shapes carry that hazard, and either one alone is enough:
-   * <ul>
-   *   <li>disconnected path patterns, which re-enumerate one component per row of the other and so can
-   *       bind the very same vertex/edge from more than one row (issue #6491);</li>
-   *   <li>a variable-length or quantified relationship, whose depth-first traverser keeps edge-segment
-   *       cursors open across the rows it is still producing, so a {@code DETACH DELETE} of a bound node
-   *       unlinks chunks that same cursor is about to follow (issue #7023).</li>
-   * </ul>
-   *
-   * The answer is deliberately segment-wide rather than per-variable: it is not narrowed to whether the
-   * DELETE's own target is one of the variables the hazardous pattern binds, so {@code MATCH (a)-[*1..3]->(b),
-   * (c:Foo) DETACH DELETE c} materializes eagerly even though {@code c} touches neither the cross join's
-   * other component nor the traversed edges. That over-approximation is inherited from the #6491 gate this
-   * extends and is kept on purpose - a DELETE reaches the graph through more than its named target
-   * (DETACH sweeps incident edges; a path variable expands to entities never named in the DELETE), so
-   * proving non-overlap is harder than it looks, and getting it wrong reintroduces a wrong-results bug to
-   * save memory on a shape that is rare in practice.
-   *
-   * @param matchClauses the MATCH clause(s) of the segment feeding the write clause (the ones since the
-   *                     last WITH), not every MATCH clause of the statement - see issue #6631
-   */
-  private static boolean matchClausesNeedEagerDelete(final List<MatchClause> matchClauses) {
-    return matchClausesHaveDisconnectedPatterns(matchClauses)
-        || MatchClause.hasVariableLengthRelationships(matchClauses);
-  }
-
-  /**
-   * Hands a {@code SET} to the {@code CREATE} or {@code MERGE} step right before it when that step can write it with
-   * the node it creates, so a new node is saved once instead of twice (issue #8735).
-   *
-   * @return true when the step applies the clause and no step is to be added for it
-   */
-  private static boolean absorbsSet(final AbstractExecutionStep previous, final SetClause setClause) {
-    if (previous instanceof MergeStep mergeStep)
-      return mergeStep.absorbSet(setClause);
-    if (previous instanceof CreateStep createStep)
-      return createStep.absorbSet(setClause);
-    return false;
-  }
-
-  /**
-   * Inserts the eager read/write barrier of issue #7171 ahead of a write clause: everything the pipeline has
-   * read is drained into memory before the first row reaches the write, so no enumeration is still open while
-   * the write adds entities it could match. Where the barrier is needed is decided by
-   * {@link CypherEagernessAnalyzer}, which keeps it off every shape whose writes cannot feed a read.
-   */
-  private static AbstractExecutionStep withEagerBarrier(final AbstractExecutionStep currentStep,
-      final CommandContext context, final CypherEagernessAnalyzer eagerness) {
-    if (currentStep == null)
-      return null;
-    final EagerStep eagerStep = new EagerStep(context);
-    eagerStep.setPrevious(currentStep);
-    // The barrier closes every enumeration behind it, so the writes that follow it need no second one.
-    eagerness.observeBarrier();
-    return eagerStep;
-  }
-
-  /**
-   * Adds every node and relationship variable a MATCH binds to {@code target}. Used to tell a CREATE/MERGE node
-   * that names an already-matched entity (a reference) from one that creates a new entity, which is what stops
-   * {@code MATCH (a:A), (b:B) MERGE (a)-[:R]->(b)} from being read as creating unlabelled vertices.
-   */
-  private static void collectPatternVariables(final MatchClause matchClause, final Set<String> target) {
-    for (final PathPattern pathPattern : matchClause.getPathPatterns()) {
-      for (final NodePattern node : pathPattern.getNodes())
-        if (node.getVariable() != null)
-          target.add(node.getVariable());
-      for (final RelationshipPattern relationship : pathPattern.getRelationships())
-        if (relationship.getVariable() != null)
-          target.add(relationship.getVariable());
+    OptimizedMatchStep(final CommandContext context) {
+      super(context);
     }
-  }
 
-  /**
-   * Closes the MATCH segment tracked in {@code currentSegmentMatchClauses} at a WITH boundary: if the
-   * segment being closed needs the eager guard at all ({@link #matchClausesNeedEagerDelete}), every node
-   * AND relationship variable it bound is added to {@code disconnectedTaintedVariables} before the
-   * segment list is cleared for the next one - a disconnected MATCH can rebind the same underlying edge
-   * across rows exactly as it can a vertex, and a variable-length traverser is mid-walk over both (see
-   * {@code DeleteStep}'s own {@code eagerMaterialize} field doc), so {@code DELETE r} needs the same
-   * guard as {@code DELETE n}.
-   * <p>
-   * A WITH that plainly forwards such a variable (e.g. {@code WITH n, o}) does not neutralize the
-   * issue #6491 hazard for it: rows out of a disconnected-pattern MATCH still flow one at a time through
-   * a non-aggregating WITH, so a later DELETE of that same variable can still race a not-yet-produced
-   * row exactly as it would with no WITH in between. Once tainted, a variable stays tainted for the rest
-   * of the statement - this can only make {@link #deleteMayTargetTaintedVariable} keep guarding a DELETE
-   * that no longer strictly needs it (e.g. after several more WITH-forwarding hops), never miss one that
-   * does; see the class-level trade-off note on {@link #matchClausesHaveDisconnectedPatterns}.
-   */
-  private static void closeMatchSegment(final List<MatchClause> currentSegmentMatchClauses,
-      final Set<String> disconnectedTaintedVariables) {
-    if (matchClausesNeedEagerDelete(currentSegmentMatchClauses))
-      for (final MatchClause match : currentSegmentMatchClauses)
-        for (final PathPattern path : match.getPathPatterns()) {
-          for (final NodePattern node : path.getNodes())
-            if (node.getVariable() != null)
-              disconnectedTaintedVariables.add(node.getVariable());
-          for (final RelationshipPattern relationship : path.getRelationships())
-            if (relationship.getVariable() != null)
-              disconnectedTaintedVariables.add(relationship.getVariable());
-        }
-    currentSegmentMatchClauses.clear();
-  }
-
-  /**
-   * Propagates taint through a {@code WITH ... AS alias} rename: a rename doesn't change how rows flow
-   * any more than a same-name passthrough does (see {@link #closeMatchSegment}), so if the item being
-   * renamed is a bare reference to an already-tainted variable, its new alias is tainted too - otherwise
-   * a later DELETE of the alias would find nothing tainted under that name, even though it is exactly as
-   * hazardous as deleting the original variable would have been.
-   * <p>
-   * Only a bare variable reference is recognised as "the same entity under a new name" ({@code WITH n AS
-   * m}); an item computed from a tainted variable by any other expression ({@code WITH n.id AS m}, {@code
-   * WITH count(n) AS m}) produces a value that is no longer that entity, so it carries no taint forward.
-   */
-  private static void propagateTaintThroughRenames(final WithClause withClause,
-      final Set<String> disconnectedTaintedVariables) {
-    if (disconnectedTaintedVariables.isEmpty())
-      return;
-    for (final ReturnClause.ReturnItem item : withClause.getItems())
-      if (!item.isStar() && item.getAlias() != null
-          && item.getExpression() instanceof VariableExpression variableExpression
-          && disconnectedTaintedVariables.contains(variableExpression.getVariableName()))
-        disconnectedTaintedVariables.add(item.getAlias());
-  }
-
-  /**
-   * True when at least one of the given DELETE targets might read a variable in {@code
-   * disconnectedTaintedVariables} - see {@link #closeMatchSegment}.
-   * <p>
-   * A target that is a bare variable name is checked directly. A target that is a chained-access or
-   * function-call expression (e.g. {@code endNode(r)}, {@code p.node.id}) is not parsed here - it is
-   * conservatively treated as a possible reference to any tainted variable, mirroring how {@code
-   * DeleteStep} itself only special-cases the plain-variable form and falls back to full expression
-   * evaluation otherwise.
-   */
-  private static boolean deleteMayTargetTaintedVariable(final List<String> deleteTargets,
-      final Set<String> disconnectedTaintedVariables) {
-    if (disconnectedTaintedVariables.isEmpty() || deleteTargets == null)
-      return false;
-    for (final String target : deleteTargets) {
-      if (target.indexOf('.') < 0 && target.indexOf('[') < 0 && target.indexOf('(') < 0) {
-        if (disconnectedTaintedVariables.contains(target))
-          return true;
-      } else
-        return true; // non-trivial expression: cannot rule out a reference to a tainted variable
-    }
-    return false;
-  }
-
-  /**
-   * Collects the DELETE target variables of every DELETE clause in a FOREACH body, including nested
-   * FOREACH bodies - the same traversal as {@link ForeachClause#containsDelete()}, but gathering the
-   * targets instead of just checking for their presence.
-   */
-  private static List<String> collectForeachDeleteTargetVariables(final ForeachClause foreachClause) {
-    final List<String> targets = new ArrayList<>();
-    collectForeachDeleteTargetVariables(foreachClause, targets);
-    return targets;
-  }
-
-  private static void collectForeachDeleteTargetVariables(final ForeachClause foreachClause, final List<String> targets) {
-    for (final ClauseEntry entry : foreachClause.getInnerClauses()) {
-      if (entry.getType() == ClauseEntry.ClauseType.DELETE) {
-        final DeleteClause deleteClause = entry.getTypedClause();
-        if (deleteClause.getVariables() != null)
-          targets.addAll(deleteClause.getVariables());
-      } else if (entry.getType() == ClauseEntry.ClauseType.FOREACH) {
-        collectForeachDeleteTargetVariables((ForeachClause) entry.getTypedClause(), targets);
+    @Override
+    public ResultSet syncPull(final CommandContext ctx, final int nRecords) {
+      // Once closed this step stays closed: re-executing the operator tree here would open a second
+      // set of cursors that the already-spent close() chain would never reach.
+      if (operatorResults == null && !closed) {
+        // Execute physical operators on first pull. A skip is only set by passSkipToScan(), which saw an index scan at the root
+        final PhysicalOperator root = physicalPlan.getRootOperator();
+        operatorResults = skipInScan > 0 && root instanceof NodeIndexRangeScan scan ?
+            scan.execute(ctx, nRecords, skipInScan) :
+            root.execute(ctx, nRecords);
       }
-    }
-  }
-
-  /**
-   * Legacy method for building execution steps (fixed order).
-   * Used when clause order information is not available.
-   * <p>
-   * It has no {@code CALL} handling, and needs none: {@link com.arcadedb.query.opencypher.parser.StatementBuilder}
-   * is the only thing that puts a {@code CallClause} on a statement and it always appends the matching entry to
-   * {@code clausesInOrder}, so a statement carrying a CALL never reaches here - this method runs only when that
-   * list is null or empty. Should that ever stop holding, a {@code case CALL:} added here has to register the
-   * clause's YIELD names the way the ordered builder does (see {@link #collectCallOutputVariables}), or a
-   * predicate reading one of them silently stops being pushed into the following MATCH's scan. Relationship
-   * uniqueness is not at stake either way: its scope comes from the MATCH clause's own AST rather than from
-   * what earlier clauses registered, which is the whole point of #7165.
-   */
-  private AbstractExecutionStep buildExecutionStepsLegacy(final CommandContext context) {
-    AbstractExecutionStep currentStep = null;
-
-    // Get function factory from evaluator for steps that need it
-    final CypherFunctionFactory functionFactory = expressionEvaluator != null ?
-        expressionEvaluator.getFunctionFactory() : null;
-
-    // OPTIMIZATION: the O(1) Type.count() push-down and the CSR one for chain/star/triangle/pair-join patterns.
-    final AbstractExecutionStep countStep = tryCountPushDown(context, false);
-    if (countStep != null)
-      return countStep;
-
-    // Special case: RETURN without MATCH (standalone expressions)
-    // E.g., RETURN abs(-42), RETURN 1+1
-    if (statement.getMatchClauses().isEmpty() && statement.getReturnClause() != null) {
-      // Create a dummy row to evaluate expressions against
-      final ResultInternal dummyRow = new ResultInternal();
-      final List<Result> singleRow = List.of(dummyRow);
-
-      // Return the single row via an initial step
-      currentStep = new AbstractExecutionStep(context) {
-        private boolean consumed = false;
-
-        @Override
-        public ResultSet syncPull(final CommandContext ctx, final int nRecords) {
-          if (consumed) {
-            return new IteratorResultSet(List.<ResultInternal>of().iterator());
-          }
-          consumed = true;
-          return new IteratorResultSet(singleRow.iterator());
-        }
-
-        // Both sites that build this step produce the same thing - one dummy row for a statement whose
-        // expressions stand on their own - so they deliberately share a name and aggregate together in the
-        // profiler's per-step statistics.
-        @Override
-        public String getName() {
-          return "DummyRowStep";
-        }
-
-        @Override
-        public String getType() {
-          return getName();
-        }
-
-        @Override
-        public String prettyPrint(final int depth, final int indent) {
-          return "  ".repeat(Math.max(0, depth * indent)) + "+ DUMMY ROW (for standalone expressions)";
-        }
-      };
+      return operatorResults != null ? operatorResults : new IteratorResultSet(Collections.<Result>emptyList().iterator());
     }
 
-    // Track variables bound across MATCH clauses so subsequent MATCHes
-    // can detect already-bound variables and avoid Cartesian products
-    final Set<String> legacyBoundVariables = new HashSet<>();
-
-    // Step 1: MATCH clauses - fetch nodes
-    // Process ALL MATCH clauses (not just the first)
-    if (!statement.getMatchClauses().isEmpty()) {
-      for (final MatchClause matchClause : statement.getMatchClauses()) {
-        if (matchClause.hasPathPatterns()) {
-          // Phase 2+: Use parsed path patterns
-          final List<PathPattern> pathPatterns = matchClause.getPathPatterns();
-
-          // Track the step before this MATCH clause for OPTIONAL MATCH wrapping
-          final AbstractExecutionStep stepBeforeMatch = currentStep;
-          // By reference, never copied - see the note in buildMatchStep().
-          final Set<String> matchVariables = new HashSet<>();
-          final Set<String> clauseRelVariables = clauseRelationshipVariables(matchClause);
-          final boolean isOptional = matchClause.isOptional();
-
-          // For optional match, we build the match chain separately (not chained to stepBeforeMatch)
-          // Then wrap it in OptionalMatchStep which manages the input
-          AbstractExecutionStep matchChainStart = null;
-
-          // Process all comma-separated patterns in the MATCH clause
-          for (int patternIndex = 0; patternIndex < pathPatterns.size(); patternIndex++) {
-            final PathPattern pathPattern = pathPatterns.get(patternIndex);
-
-            if (pathPattern instanceof ShortestPathPattern) {
-              // Handle shortestPath or allShortestPaths patterns in legacy path
-              final ShortestPathPattern shortestPathPattern = (ShortestPathPattern) pathPattern;
-              final NodePattern sourceNode = pathPattern.getFirstNode();
-              final NodePattern targetNode = pathPattern.getLastNode();
-              final String sourceVar = sourceNode.getVariable() != null ? sourceNode.getVariable() :
-                  ("  src" + anonymousVarCounter++);
-              final String targetVar = targetNode.getVariable() != null ? targetNode.getVariable() :
-                  ("  tgt" + anonymousVarCounter++);
-              final String pathVariable = pathPattern.hasPathVariable() ? pathPattern.getPathVariable() : null;
-
-              // Track path variable
-              if (pathVariable != null) {
-                matchVariables.add(pathVariable);
-              }
-
-              // Check both legacyBoundVariables (from previous MATCH clauses) and matchVariables (from earlier
-              // patterns in this same MATCH clause) to avoid re-matching already-bound variables
-
-              // Source node matching (if not already bound)
-              if (!legacyBoundVariables.contains(sourceVar) && !matchVariables.contains(sourceVar)) {
-                final WhereClause matchWhere = matchClause.hasWhereClause() ? matchClause.getWhereClause() :
-                    statement.getWhereClause();
-                final String sourceIdFilter = extractIdFilter(matchWhere, sourceVar);
-                final BooleanExpression sourcePushdown = extractPushdownFilter(matchWhere, sourceVar,
-                    legacyBoundVariables, matchVariables);
-                final MatchNodeStep sourceStep = new MatchNodeStep(sourceVar, sourceNode, context, sourceIdFilter,
-                    sourcePushdown);
-                if (currentStep != null) {
-                  sourceStep.setPrevious(currentStep);
-                }
-                currentStep = sourceStep;
-                if (isOptional && matchChainStart == null)
-                  matchChainStart = sourceStep;
-                matchVariables.add(sourceVar);
-              }
-
-              // Target node matching (if not already bound)
-              if (!legacyBoundVariables.contains(targetVar) && !matchVariables.contains(targetVar)) {
-                final WhereClause matchWhere = matchClause.hasWhereClause() ? matchClause.getWhereClause() :
-                    statement.getWhereClause();
-                final String targetIdFilter = extractIdFilter(matchWhere, targetVar);
-                final BooleanExpression targetPushdown = extractPushdownFilter(matchWhere, targetVar,
-                    legacyBoundVariables, matchVariables);
-                final MatchNodeStep targetStep = new MatchNodeStep(targetVar, targetNode, context, targetIdFilter,
-                    targetPushdown);
-                if (currentStep != null) {
-                  targetStep.setPrevious(currentStep);
-                }
-                currentStep = targetStep;
-                if (isOptional && matchChainStart == null)
-                  matchChainStart = targetStep;
-                matchVariables.add(targetVar);
-              }
-
-              // Now add the ShortestPathStep to compute the path
-              final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable,
-                  shortestPathPattern, context);
-              if (currentStep != null) {
-                shortestStep.setPrevious(currentStep);
-              }
-              currentStep = shortestStep;
-
-              if (isOptional && matchChainStart == null) {
-                matchChainStart = shortestStep;
-              }
-            } else if (pathPattern.isSingleNode()) {
-              // Simple node pattern: MATCH (n:Person) or MATCH (a), (b)
-              final NodePattern nodePattern = pathPattern.getFirstNode();
-              final String variable = nodePattern.getVariable() != null ? nodePattern.getVariable() :
-                  ("  nd" + anonymousVarCounter++);
-              matchVariables.add(variable); // Track variable for OPTIONAL MATCH
-
-              // Check if this variable was already bound in a previous MATCH clause
-              if (legacyBoundVariables.contains(variable)) {
-                // Variable already bound - skip creating a new MatchNodeStep
-                continue;
-              }
-
-              // OPTIMIZATION: Extract ID filter from WHERE clause (if present) for pushdown
-              final WhereClause matchWhere = matchClause.hasWhereClause() ? matchClause.getWhereClause() :
-                  statement.getWhereClause();
-              final String idFilter = extractIdFilter(matchWhere, variable);
-              // OPTIMIZATION: Extract WHERE predicates for inline pushdown
-              final BooleanExpression pushdownFilter = extractPushdownFilter(matchWhere, variable,
-                  legacyBoundVariables, matchVariables);
-              final MatchNodeStep matchStep = new MatchNodeStep(variable, nodePattern, context, idFilter,
-                  pushdownFilter);
-
-              if (isOptional) {
-                // For optional match, chain within the match steps only
-                if (matchChainStart == null) {
-                  matchChainStart = matchStep;
-                  currentStep = matchStep;
-                } else {
-                  matchStep.setPrevious(currentStep);
-                  currentStep = matchStep;
-                }
-              } else {
-                // For regular match, chain to previous step
-                if (currentStep != null) {
-                  matchStep.setPrevious(currentStep);
-                }
-                currentStep = matchStep;
-              }
-            } else {
-              // Relationship pattern: MATCH (a)-[r]->(b)
-              final NodePattern sourceNode = pathPattern.getFirstNode();
-              final String sourceVar = sourceNode.getVariable() != null ? sourceNode.getVariable() :
-                  ("  src" + anonymousVarCounter++);
-
-              // Check if source node is already bound (for multiple MATCH clauses or OPTIONAL MATCH)
-              final boolean sourceAlreadyBound = stepBeforeMatch != null &&
-                  (legacyBoundVariables.contains(sourceVar) || matchVariables.contains(sourceVar));
-
-              if (!sourceAlreadyBound) {
-                // Only track the source variable if we're creating a new binding for it
-                matchVariables.add(sourceVar);
-
-                // OPTIMIZATION: Extract ID filter from WHERE clause (if present) for pushdown
-                final WhereClause matchWhere = matchClause.hasWhereClause() ? matchClause.getWhereClause() :
-                    statement.getWhereClause();
-                final String sourceIdFilter = extractIdFilter(matchWhere, sourceVar);
-                // OPTIMIZATION: Extract WHERE predicates for inline pushdown
-                final BooleanExpression sourcePushdown = extractPushdownFilter(matchWhere, sourceVar,
-                    legacyBoundVariables, matchVariables);
-
-                // Start with source node (or chain if we have previous patterns)
-                final MatchNodeStep sourceStep = new MatchNodeStep(sourceVar, sourceNode, context, sourceIdFilter,
-                    sourcePushdown);
-
-                if (isOptional) {
-                  // For optional match, chain within the match steps only
-                  if (matchChainStart == null) {
-                    matchChainStart = sourceStep;
-                    currentStep = sourceStep;
-                  } else {
-                    sourceStep.setPrevious(currentStep);
-                    currentStep = sourceStep;
-                  }
-                } else {
-                  // For regular match, chain to previous step
-                  if (currentStep != null) {
-                    sourceStep.setPrevious(currentStep);
-                  }
-                  currentStep = sourceStep;
-                }
-              } else {
-                // Source is already bound - for optional match, start the chain with
-                // a dummy step or set currentStep to null to indicate we'll start
-                // directly with the relationship step
-                // The relationship step will look for sourceVar in the input
-                if (isOptional && matchChainStart == null) {
-                  // We'll start the optional chain with the relationship step
-                  currentStep = null;
-                }
-              }
-
-              // Add relationship traversal for each relationship in the path
-              // Check if this path has a named variable (e.g., p = (a)-[r]->(b))
-              final String pathVariable = pathPattern.hasPathVariable() ? pathPattern.getPathVariable() : null;
-              if (pathVariable != null) {
-                matchVariables.add(pathVariable); // Track path variable
-              }
-
-              // Handle zero-length named paths: p = (n) with no relationships
-              if (pathVariable != null && pathPattern.getRelationshipCount() == 0) {
-                final ZeroLengthPathStep zeroPathStep = new ZeroLengthPathStep(sourceVar, pathVariable, context);
-                if (isOptional) {
-                  if (matchChainStart == null) {
-                    zeroPathStep.setPrevious(currentStep);
-                    matchChainStart = zeroPathStep;
-                  } else
-                    zeroPathStep.setPrevious(currentStep);
-                } else
-                  zeroPathStep.setPrevious(currentStep);
-                currentStep = zeroPathStep;
-              }
-
-              // Track current source variable through multi-hop patterns
-              // For the first hop, use sourceVar; for subsequent hops, use the previous targetVar
-              String currentSourceVar = sourceVar;
-
-              // Smart GAV eligibility: same clause-scoped analysis as the ordered path
-              final boolean[] hopNeedsEdgeTrackingLegacy = computeHopEdgeTrackingNeeds(pathPatterns, patternIndex);
-
-              for (int i = 0; i < pathPattern.getRelationshipCount(); i++) {
-                final RelationshipPattern relPattern = pathPattern.getRelationship(i);
-                final NodePattern targetNode = pathPattern.getNode(i + 1);
-                final String relVar;
-                if (relPattern instanceof QuantifiedPathPattern)
-                  relVar = null; // see the matching note in the ordered builder above
-                else if (relPattern.getVariable() != null && !relPattern.getVariable().isEmpty()) {
-                  if (relPattern.isVariableLength() || CypherVariableUsage.isEdgeVariableReferenced(statement, relPattern.getVariable()))
-                    relVar = relPattern.getVariable();
-                  else
-                    relVar = hopNeedsEdgeTrackingLegacy[i] ? ("  rel" + anonymousVarCounter++) : null;
-                } else
-                  relVar = hopNeedsEdgeTrackingLegacy[i] ? ("  rel" + anonymousVarCounter++) : null;
-                final String targetVar = targetNode.getVariable() != null ? targetNode.getVariable() :
-                    ("  tgt" + anonymousVarCounter++);
-
-                // Track relationship and target variables for cross-MATCH uniqueness scoping
-                if (relVar != null)
-                  matchVariables.add(relVar);
-                matchVariables.add(targetVar);
-
-                AbstractExecutionStep nextStep;
-                if (relPattern instanceof QuantifiedPathPattern quantified) {
-                  // GQL Quantified Path Pattern, Phase B (issue #4531) - see the ordered builder above
-                  for (final String groupVariable : quantified.getGroupVariables())
-                    if (!legacyBoundVariables.contains(groupVariable))
-                      matchVariables.add(groupVariable);
-                  nextStep = new QuantifiedPathStep(currentSourceVar, targetVar, pathVariable,
-                      bindsGroupPathVariable(pathPattern), quantified, targetNode, matchVariables, clauseRelVariables,
-                      context);
-                } else if (relPattern.isVariableLength()) {
-                  // Variable-length path - pass path variable, relationship variable, and target node for label
-                  // filtering.
-                  // DFS, not BFS: see the matching comment in the optimizer plan builder above (#6097).
-                  nextStep = new ExpandPathStep(currentSourceVar, pathVariable, relVar, targetVar, relPattern, false,
-                      targetNode, pathPattern.getEffectivePathMode(), matchVariables, clauseRelVariables, context);
-                } else {
-                  // Fixed-length relationship - pass path variable, target node pattern, and bound variables.
-                  // #6311: the same snapshot rule as the ordered builder above - the hop identity-checks its
-                  // target against what the row carries when it RUNS, so it gets the names bound before this
-                  // MATCH plus the ones this MATCH has bound so far (this hop's own included, harmlessly - see
-                  // the note there), never the planner's live set, which a following WITH empties.
-                  final Set<String> targetIdentityVars = new HashSet<>(legacyBoundVariables);
-                  targetIdentityVars.addAll(matchVariables);
-                  nextStep = new MatchRelationshipStep(currentSourceVar, relVar, targetVar, relPattern, pathVariable,
-                      targetNode, targetIdentityVars, matchVariables, clauseRelVariables, context);
-                }
-
-                // Update source for next hop in multi-hop patterns
-                currentSourceVar = targetVar;
-
-                // Chain the relationship step
-                if (isOptional && matchChainStart == null) {
-                  // This is the first step in the optional match chain
-                  matchChainStart = nextStep;
-                  // Don't set previous yet - OptionalMatchStep will manage the input
-                  currentStep = nextStep;
-                } else if (sourceAlreadyBound && currentStep == null) {
-                  // For non-optional match where source is already bound and we didn't create a MatchNodeStep
-                  // The relationship step becomes the first step, but it will pull from stepBeforeMatch
-                  nextStep.setPrevious(stepBeforeMatch);
-                  currentStep = nextStep;
-                } else {
-                  nextStep.setPrevious(currentStep);
-                  currentStep = nextStep;
-                }
-              }
-            }
-          }
-
-          // Apply WHERE clause scoped to this MATCH (if present)
-          // For OPTIONAL MATCH, this filters within the optional match chain
-          if (matchClause.hasWhereClause() && currentStep != null) {
-            final FilterPropertiesStep filterStep = new FilterPropertiesStep(matchClause.getWhereClause(), context);
-
-            if (isOptional) {
-              // For OPTIONAL MATCH: apply WHERE within the match chain (before wrapping)
-              filterStep.setPrevious(currentStep);
-              currentStep = filterStep;
-              // Update matchChainStart if this is the first step
-              if (matchChainStart == null) {
-                matchChainStart = filterStep;
-              }
-            } else {
-              // For regular MATCH: apply WHERE after the match
-              filterStep.setPrevious(currentStep);
-              currentStep = filterStep;
-            }
-          }
-
-          // Wrap in OptionalMatchStep if this is an OPTIONAL MATCH
-          if (isOptional && matchChainStart != null) {
-            // We built a separate match chain - wrap it in OptionalMatchStep
-            // Pass matchChainStart (first step) for feeding input and currentStep (last step)
-            // for pulling results through the entire chain including any filter steps
-            final OptionalMatchStep optionalStep =
-                new OptionalMatchStep(matchChainStart, currentStep, matchVariables, context);
-
-            // OptionalMatchStep pulls from stepBeforeMatch
-            if (stepBeforeMatch != null) {
-              optionalStep.setPrevious(stepBeforeMatch);
-            }
-
-            // The output of OptionalMatchStep becomes currentStep
-            currentStep = optionalStep;
-          }
-
-          // Update bound variables with newly bound variables from this MATCH
-          legacyBoundVariables.addAll(matchVariables);
-        } else {
-          // Phase 1: Use raw pattern string - create a simple stub
-          final ResultInternal stubResult = new ResultInternal();
-          stubResult.setProperty("message", "Pattern parsing not available for: " + matchClause.getPattern());
-          return null;
-        }
+    /**
+     * The physical-operator tree hangs off this step's result set, not off a previous step, so
+     * without this override the close() chain stopped one step short of the operators and every
+     * cursor they hold stayed open for as long as the plan was retained (issue #7010, and #5635
+     * for why an index cursor has to be closed explicitly).
+     */
+    @Override
+    public void close() {
+      if (!closed) {
+        closed = true;
+        if (operatorResults != null)
+          operatorResults.close();
       }
+      super.close();
     }
 
-    // Step 2: WHERE clause - now scoped to individual MATCH clauses (applied above)
-    // Statement-level WHERE is only for non-MATCH contexts (WITH, etc.)
-    if (statement.getWhereClause() != null && currentStep != null) {
-      final FilterPropertiesStep filterStep = new FilterPropertiesStep(statement.getWhereClause(), context);
-      filterStep.setPrevious(currentStep);
-      currentStep = filterStep;
+    @Override
+    public String getName() {
+      return OPTIMIZED_MATCH_STEP_NAME;
     }
 
-    // Step 2.5: UNWIND clauses - expand lists into rows (can be chained)
-    for (final UnwindClause unwindClause : statement.getUnwindClauses()) {
-      final UnwindStep unwindStep =
-          new UnwindStep(unwindClause, context, functionFactory);
-      if (currentStep != null) {
-        unwindStep.setPrevious(currentStep);
-      }
-      // else: Standalone UNWIND (no previous step)
-      currentStep = unwindStep;
+    @Override
+    public String getType() {
+      return getName();
     }
 
-    // Step 2.6: WITH clauses - project and transform results (can be chained)
-    for (final WithClause withClause : statement.getWithClauses()) {
-      // Handle aggregations in WITH clause
-      if (withClause.hasAggregations()) {
-        if (withClause.hasNonAggregations()) {
-          // GROUP BY aggregation (implicit grouping)
-          final GroupByAggregationStep groupByStep =
-              new GroupByAggregationStep(
-                  new ReturnClause(withClause.getItems(), false),
-                  context, functionFactory);
-          if (currentStep != null) {
-            groupByStep.setPrevious(currentStep);
-          }
-          currentStep = groupByStep;
-        } else {
-          // Pure aggregation (no grouping)
-          final AggregationStep aggStep =
-              new AggregationStep(
-                  new ReturnClause(withClause.getItems(), false),
-                  context, functionFactory);
-          if (currentStep != null) {
-            aggStep.setPrevious(currentStep);
-          }
-          currentStep = aggStep;
-        }
-
-        // Apply WHERE clause after aggregation (post-aggregation filtering, like SQL HAVING)
-        if (withClause.getWhereClause() != null) {
-          final FilterPropertiesStep filterStep =
-              new FilterPropertiesStep(withClause.getWhereClause(), context);
-          if (currentStep != null) {
-            filterStep.setPrevious(currentStep);
-          }
-          currentStep = filterStep;
-        }
-      } else {
-        // Regular WITH step (no aggregation)
-        final WithStep withStep =
-            new WithStep(withClause, context, functionFactory);
-        if (currentStep != null) {
-          withStep.setPrevious(currentStep);
-        }
-        currentStep = withStep;
-      }
-
-      // Apply ORDER BY if present in WITH
-      if (withClause.getOrderByClause() != null) {
-        // Evaluate LIMIT before creating OrderByStep for Top-K optimization
-        // When SKIP is also present, TopK must keep SKIP + LIMIT results
-        Integer limitVal = withClause.getLimit() != null ?
-            new ExpressionEvaluator(functionFactory).evaluateSkipLimit(withClause.getLimit(),
-                new ResultInternal(), context) : null;
-        final Integer originalLimitVal = limitVal;
-        if (limitVal != null && withClause.getSkip() != null) {
-          final int skipVal = new ExpressionEvaluator(functionFactory).evaluateSkipLimit(withClause.getSkip(),
-              new ResultInternal(), context);
-          limitVal = limitVal + skipVal;
-        }
-
-        // Top-K must account for SKIP so enough rows survive after skipping
-        final Integer skipVal = withClause.getSkip() != null ?
-            new ExpressionEvaluator(functionFactory).evaluateSkipLimit(withClause.getSkip(),
-                new ResultInternal(), context) : null;
-        final Integer topKVal = limitVal != null ? limitVal + (skipVal != null ? skipVal : 0) : null;
-
-        final OrderByStep orderByStep =
-            new OrderByStep(withClause.getOrderByClause(), context, functionFactory, topKVal);
-        if (currentStep != null)
-          orderByStep.setPrevious(currentStep);
-        currentStep = orderByStep;
-
-        // Chain SKIP/LIMIT after ORDER BY so pagination happens after sorting
-        if (skipVal != null) {
-          final SkipStep skipStep = new SkipStep(skipVal, context);
-          skipStep.setPrevious(currentStep);
-          currentStep = skipStep;
-        }
-        if (withClause.getLimit() != null) {
-          final LimitStep limitStep = new LimitStep(originalLimitVal, context);
-          limitStep.setPrevious(currentStep);
-          currentStep = limitStep;
-        }
-
-        // Strip non-projected variables that were kept for ORDER BY evaluation
-        currentStep = addWithProjection(withClause, currentStep, context);
-      }
+    @Override
+    public String prettyPrint(final int depth, final int indent) {
+      return "  ".repeat(Math.max(0, depth * indent)) + "+ OPTIMIZED MATCH (physical operators)\n" +
+          physicalPlan.explain();
     }
 
-    // The read/write barrier analysis of buildExecutionStepsWithOrder(), over the flat clause lists this
-    // method works from (issue #7171). It only runs for a statement with no tracked clause order, which is
-    // single-segment by construction, so the whole MATCH list is the read footprint for both writes below.
-    // legacyBoundVariables already holds every variable the MATCH clauses above bound, which is what tells a
-    // CREATE/MERGE node that names an existing entity from one that creates a new one.
-    final CypherEagernessAnalyzer eagerness = new CypherEagernessAnalyzer();
-    for (final MatchClause matchClause : statement.getMatchClauses())
-      eagerness.observeRead(matchClause);
-
-    // Step 3: MERGE clause - find or create pattern
-    if (statement.getMergeClause() != null) {
-      if (currentStep != null && eagerness.needsBarrier(statement.getMergeClause(), legacyBoundVariables))
-        currentStep = withEagerBarrier(currentStep, context, eagerness);
-      final MergeStep mergeStep = new MergeStep(
-          statement.getMergeClause(), context, functionFactory);
-      // MERGE is typically standalone, but can be chained
-      if (currentStep != null) {
-        mergeStep.setPrevious(currentStep);
-      }
-      currentStep = mergeStep;
+    @Override
+    public String parallelVariable() {
+      final PhysicalOperator root = physicalPlan.getRootOperator();
+      if (root instanceof NodeByLabelScan scan)
+        return scan.getVariable();
+      if (root instanceof EdgeTypeScan scan)
+        return scan.parallelVariable();
+      if (root instanceof EdgeIndexSeek seek)
+        return seek.parallelVariable();
+      // An adaptive range scan that may give way to a label scan, which then runs in the workers (issue #11873)
+      return root instanceof NodeIndexRangeScan rangeScan && rangeScan.mayServeInParallel() ? rangeScan.getVariable() : null;
     }
 
-    // Step 4: CREATE clause - create vertices/edges
-    if (statement.getCreateClause() != null && !statement.getCreateClause().isEmpty()) {
-      if (currentStep != null && eagerness.needsBarrier(statement.getCreateClause(), legacyBoundVariables))
-        currentStep = withEagerBarrier(currentStep, context, eagerness);
-      final CreateStep createStep = new CreateStep(statement.getCreateClause(), context, functionFactory);
-      if (currentStep != null) {
-        // Chained CREATE (after MATCH/WHERE)
-        createStep.setPrevious(currentStep);
-      }
-      // else: Standalone CREATE (no previous step)
-      currentStep = createStep;
+    @Override
+    public ParallelRecordScan planParallelRows(final CommandContext ctx, final List<BooleanExpression> filters) {
+      // Only before the operators were pulled: a started scan cannot be taken over
+      if (operatorResults != null || closed)
+        return null;
+      final PhysicalOperator root = physicalPlan.getRootOperator();
+      if (root instanceof NodeByLabelScan scan)
+        return scan.planParallelRows(ctx, filters);
+      if (root instanceof EdgeTypeScan scan)
+        return scan.newStep(ctx).planParallelRows(ctx, filters);
+      // A range read to decide and then served sequentially hands this step the rows that serve it, so the range is read
+      // once (issue #13761); close() closes them whether or not they were pulled
+      if (root instanceof EdgeIndexSeek seek)
+        return seek.planParallelRows(ctx, filters, rows -> operatorResults = rows);
+      return root instanceof NodeIndexRangeScan rangeScan ?
+          rangeScan.planParallelRows(ctx, filters, skipInScan, rows -> operatorResults = rows) : null;
     }
-
-    // Step 5: SET clause - update properties
-    if (statement.getSetClause() != null && !statement.getSetClause().isEmpty() && currentStep != null
-        && !absorbsSet(currentStep, statement.getSetClause())) {
-      final SetStep setStep = new SetStep(
-          statement.getSetClause(), context, functionFactory);
-      setStep.setPrevious(currentStep);
-      currentStep = setStep;
-    }
-
-    // Step 6: DELETE clause - delete vertices/edges
-    // Unscoped (statement.getMatchClauses()) is fine here, unlike the other two DeleteStep construction
-    // sites (issue #6631): this method only runs when statement.getClausesInOrder() is null/empty, which
-    // for a real parsed statement only happens when it has no tracked clauses of any kind - a
-    // WITH-containing, multi-segment statement always populates clausesInOrder. This method is also
-    // single-segment by construction regardless (it reads statement.getDeleteClause() and
-    // statement.getMatchClauses() - one flat list each, not one per WITH-delimited segment), so it never
-    // sees the multi-segment shape #6631 is about.
-    if (statement.getDeleteClause() != null && !statement.getDeleteClause().isEmpty() && currentStep != null) {
-      final DeleteStep deleteStep = new DeleteStep(
-          statement.getDeleteClause(), context, matchClausesNeedEagerDelete(statement.getMatchClauses()));
-      deleteStep.setPrevious(currentStep);
-      currentStep = deleteStep;
-    }
-
-    // Step 6a: REMOVE clauses - remove properties
-    for (final RemoveClause removeClause : statement.getRemoveClauses()) {
-      if (!removeClause.isEmpty() && currentStep != null) {
-        final RemoveStep removeStep = new RemoveStep(removeClause, context, functionFactory);
-        removeStep.setPrevious(currentStep);
-        currentStep = removeStep;
-      }
-    }
-
-    // Step 7: RETURN clause - project results or aggregate
-    if (statement.getReturnClause() != null && currentStep != null) {
-      // Try count-edges optimization: MATCH (p)-[:TYPE]->(x) RETURN expr, count(x) AS cnt
-      final AbstractExecutionStep countOpt = tryOptimizeMatchCountReturn(
-          statement.getClausesInOrder(), statement.getReturnClause(), currentStep, context);
-      if (countOpt != null) {
-        currentStep = countOpt;
-      } else if (statement.getReturnClause().hasAggregations()) {
-        // Check if there are also non-aggregated expressions (implicit GROUP BY)
-        if (statement.getReturnClause().hasNonAggregations()) {
-          // Use GROUP BY aggregation step (implicit grouping)
-          final GroupByAggregationStep groupByAggStep =
-              new GroupByAggregationStep(
-                  statement.getReturnClause(), context, functionFactory);
-          groupByAggStep.setPrevious(currentStep);
-          currentStep = groupByAggStep;
-        } else {
-          // Use aggregation step for pure aggregations (no grouping)
-          final AggregationStep aggStep = new AggregationStep(statement.getReturnClause(), context, functionFactory);
-          aggStep.setPrevious(currentStep);
-          currentStep = aggStep;
-        }
-      } else {
-        // Use regular projection for non-aggregation expressions
-        final ProjectReturnStep returnStep = new ProjectReturnStep(statement.getReturnClause(), context,
-            functionFactory);
-        returnStep.setPrevious(currentStep);
-        currentStep = returnStep;
-      }
-    }
-
-    // Step 8: ORDER BY clause - sort results
-    if (statement.getOrderByClause() != null && currentStep != null) {
-      // Evaluate LIMIT before creating OrderByStep for Top-K optimization
-      // When SKIP is also present, TopK must keep SKIP + LIMIT results
-      Integer limitVal = statement.getLimit() != null ?
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getLimit(), new ResultInternal(),
-              context) : null;
-      if (limitVal != null && statement.getSkip() != null) {
-        final int skipVal = new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getSkip(),
-            new ResultInternal(), context);
-        limitVal = limitVal + skipVal;
-      }
-
-      // Top-K must account for SKIP so enough rows survive after skipping
-      final Integer skipVal = statement.getSkip() != null ?
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getSkip(), new ResultInternal(),
-              context) : null;
-      final Integer topKVal = limitVal != null ? limitVal + (skipVal != null ? skipVal : 0) : null;
-
-      final OrderByStep orderByStep = new OrderByStep(
-          statement.getOrderByClause(), context, functionFactory, topKVal);
-      orderByStep.setPrevious(currentStep);
-      currentStep = orderByStep;
-    }
-
-    // Step 9: SKIP clause - skip first N results
-    if (statement.getSkip() != null && currentStep != null) {
-      final SkipStep skipStep = new SkipStep(
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getSkip(), new ResultInternal(),
-              context), context);
-      skipStep.setPrevious(currentStep);
-      currentStep = skipStep;
-    }
-
-    // Step 10: LIMIT clause - limit number of results
-    if (statement.getLimit() != null && currentStep != null) {
-      final Integer limitVal = new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getLimit(),
-          new ResultInternal(),
-          context);
-      final LimitStep limitStep = new LimitStep(limitVal, context);
-      limitStep.setPrevious(currentStep);
-      currentStep = limitStep;
-    }
-
-    // Step 11: Final projection - filter to only requested RETURN properties
-    // This removes intermediate variables that were needed for ORDER BY but shouldn't be in the final result
-    if (statement.getReturnClause() != null && currentStep != null) {
-      final FinalProjectionStep finalProjectionStep = new FinalProjectionStep(statement.getReturnClause(), context);
-      finalProjectionStep.setPrevious(currentStep);
-      currentStep = finalProjectionStep;
-    }
-
-    return currentStep;
   }
 
   /**
@@ -4048,14 +2180,22 @@ public class CypherExecutionPlan {
     return physicalPlan;
   }
 
+  /** What the optimizer threw on this statement, null when it did not fail (issue #15585). */
+  public Exception getOptimizerFailure() {
+    return optimizerFailure;
+  }
+
   /**
    * Checks if any of the given edge type names correspond to a unidirectional edge type.
    * Unidirectional edges only store outgoing links on the source vertex - the target vertex
    * has no incoming edge records. This means reverse traversal (IN direction) returns 0 results.
    */
-  private boolean isAnyEdgeTypeUnidirectional(final List<String> edgeTypeNames) {
+  boolean isAnyEdgeTypeUnidirectional(final List<String> edgeTypeNames) {
     if (edgeTypeNames == null || edgeTypeNames.isEmpty())
       return false;
+    if (DatabaseLinks.hasLinks(database))
+      // ONE A LINKED DATABASE STORES IS KNOWN HERE BY THE VERTEX IT ENDS IN
+      return !LinkedPatterns.areStoredElsewhere(database.getSchema(), edgeTypeNames);
     for (final String typeName : edgeTypeNames)
       if (database.getSchema().existsType(typeName)
           && database.getSchema().getType(typeName) instanceof EdgeType et
@@ -4070,7 +2210,7 @@ public class CypherExecutionPlan {
    * otherwise - matching how {@code boundVariables} containment is checked elsewhere for the
    * same items.
    */
-  private static Set<String> groupingKeyVariableNames(final List<ReturnClause.ReturnItem> groupingKeys) {
+  static Set<String> groupingKeyVariableNames(final List<ReturnClause.ReturnItem> groupingKeys) {
     final Set<String> names = new HashSet<>();
     for (final ReturnClause.ReturnItem key : groupingKeys)
       names.add(key.getExpression() instanceof VariableExpression
@@ -4150,7 +2290,7 @@ public class CypherExecutionPlan {
    * happens through a cartesian-product MATCH, a variable-length hop, or any other clause that
    * introduces a variable the WITH does not group by).
    */
-  private static boolean isRowPerGroupUpToClause(final List<ClauseEntry> clausesInOrder, final int currentIndex,
+  static boolean isRowPerGroupUpToClause(final List<ClauseEntry> clausesInOrder, final int currentIndex,
       final Set<String> groupingKeyVariables) {
     for (int i = 0; i < currentIndex; i++) {
       final Set<String> introduced = variablesIntroducedByClause(clausesInOrder.get(i));
@@ -4164,1229 +2304,6 @@ public class CypherExecutionPlan {
   }
 
   /**
-   * Attempts to optimize chained OPTIONAL MATCH + count() pattern.
-   * <p>
-   * Detects pattern:
-   * OPTIONAL MATCH (bound)-[r1:TYPE1]->(intermediate)
-   * OPTIONAL MATCH (target)-[r2:TYPE2]->(intermediate)
-   * WITH bound, count(target) AS cnt
-   * <p>
-   * Uses vertex.getVertices() for first hop + vertex.countEdges() for second hop,
-   * avoiding materialization of target vertices.
-   *
-   * @return optimized CountChainedEdgesStep if pattern matches, null otherwise
-   */
-  private AbstractExecutionStep tryOptimizeChainedOptionalMatchCount(final MatchClause firstMatch,
-      final List<ClauseEntry> clausesInOrder,
-      final int currentIndex,
-      final AbstractExecutionStep currentStep,
-      final CommandContext context,
-      final Set<String> boundVariables) {
-    // 1. First OPTIONAL MATCH must have exactly one path pattern (single hop)
-    if (!firstMatch.hasPathPatterns() || firstMatch.getPathPatterns().size() != 1)
-      return null;
-
-    final PathPattern firstPattern = firstMatch.getPathPatterns().get(0);
-    if (firstPattern.getRelationshipCount() != 1)
-      return null;
-
-    final RelationshipPattern firstRel = firstPattern.getRelationship(0);
-    if (firstRel.isVariableLength())
-      return null;
-
-    // No property constraints
-    if (firstRel.getProperties() != null && !firstRel.getProperties().isEmpty())
-      return null;
-
-    // No WHERE clause
-    if (firstMatch.hasWhereClause())
-      return null;
-
-    // 2. Next clause must be another OPTIONAL MATCH
-    if (currentIndex + 1 >= clausesInOrder.size())
-      return null;
-
-    final ClauseEntry secondEntry = clausesInOrder.get(currentIndex + 1);
-    if (secondEntry.getType() != ClauseEntry.ClauseType.MATCH)
-      return null;
-
-    final MatchClause secondMatch = secondEntry.getTypedClause();
-    if (!secondMatch.isOptional())
-      return null;
-
-    // Second OPTIONAL MATCH must also have exactly one path pattern (single hop)
-    if (!secondMatch.hasPathPatterns() || secondMatch.getPathPatterns().size() != 1)
-      return null;
-
-    final PathPattern secondPattern = secondMatch.getPathPatterns().get(0);
-    if (secondPattern.getRelationshipCount() != 1)
-      return null;
-
-    final RelationshipPattern secondRel = secondPattern.getRelationship(0);
-    if (secondRel.isVariableLength())
-      return null;
-
-    // No property constraints
-    if (secondRel.getProperties() != null && !secondRel.getProperties().isEmpty())
-      return null;
-
-    // No WHERE clause
-    if (secondMatch.hasWhereClause())
-      return null;
-
-    // 3. After second OPTIONAL MATCH must be a WITH clause
-    if (currentIndex + 2 >= clausesInOrder.size())
-      return null;
-
-    final ClauseEntry withEntry = clausesInOrder.get(currentIndex + 2);
-    if (withEntry.getType() != ClauseEntry.ClauseType.WITH)
-      return null;
-
-    final WithClause withClause = withEntry.getTypedClause();
-
-    // WITH must have aggregations + non-aggregations
-    if (!withClause.hasAggregations() || !withClause.hasNonAggregations())
-      return null;
-
-    // WITH must not have ORDER BY, SKIP, LIMIT, WHERE
-    if (withClause.getOrderByClause() != null || withClause.getSkip() != null
-        || withClause.getLimit() != null || withClause.getWhereClause() != null)
-      return null;
-
-    // 4. Analyze the pattern structure
-    // First pattern: (node1)-[r1]->(node2)
-    final NodePattern firstNode1 = firstPattern.getFirstNode();
-    final NodePattern firstNode2 = firstPattern.getLastNode();
-    final String firstVar1 = firstNode1.getVariable();
-    final String firstVar2 = firstNode2.getVariable();
-
-    if (firstVar1 == null || firstVar2 == null)
-      return null;
-
-    // Check node patterns don't have property constraints
-    if (firstNode1.getProperties() != null && !firstNode1.getProperties().isEmpty())
-      return null;
-    if (firstNode2.getProperties() != null && !firstNode2.getProperties().isEmpty())
-      return null;
-
-    // Second pattern: (node3)-[r2]->(node4)
-    final NodePattern secondNode1 = secondPattern.getFirstNode();
-    final NodePattern secondNode2 = secondPattern.getLastNode();
-    final String secondVar1 = secondNode1.getVariable();
-    final String secondVar2 = secondNode2.getVariable();
-
-    if (secondVar1 == null || secondVar2 == null)
-      return null;
-
-    // Check node patterns don't have property constraints
-    if (secondNode1.getProperties() != null && !secondNode1.getProperties().isEmpty())
-      return null;
-    if (secondNode2.getProperties() != null && !secondNode2.getProperties().isEmpty())
-      return null;
-
-    // 5. Determine the pattern structure
-    // We need: (bound)-[r1]->(intermediate) and (target)-[r2]->(intermediate)
-    // where bound is already in boundVariables and intermediate is the shared node
-
-    // Check which variable is bound
-    final String boundVar;
-    final String intermediateVar;
-    final boolean firstVarIsBound = boundVariables.contains(firstVar1);
-    final boolean secondVarIsBound = boundVariables.contains(firstVar2);
-
-    if (firstVarIsBound && !secondVarIsBound) {
-      boundVar = firstVar1;
-      intermediateVar = firstVar2;
-    } else if (secondVarIsBound && !firstVarIsBound) {
-      boundVar = firstVar2;
-      intermediateVar = firstVar1;
-    } else {
-      return null; // Both bound or neither bound
-    }
-
-    // The intermediate variable must appear in the second pattern
-    final String targetVar;
-    if (secondVar1.equals(intermediateVar)) {
-      targetVar = secondVar2;
-    } else if (secondVar2.equals(intermediateVar)) {
-      targetVar = secondVar1;
-    } else {
-      return null; // Patterns don't share a variable
-    }
-
-    // 6. Analyze the WITH clause
-    final List<ReturnClause.ReturnItem> groupingKeys = new ArrayList<>();
-    FunctionCallExpression countExpr = null;
-    String countAlias = null;
-    int aggregationCount = 0;
-
-    for (final ReturnClause.ReturnItem item : withClause.getItems()) {
-      if (item.getExpression().containsAggregation()) {
-        aggregationCount++;
-        if (!(item.getExpression() instanceof FunctionCallExpression))
-          return null;
-        final FunctionCallExpression funcExpr = (FunctionCallExpression) item.getExpression();
-        if (!"count".equals(funcExpr.getFunctionName()))
-          return null;
-        if (funcExpr.isDistinct())
-          return null;
-        if (funcExpr.getArguments().size() != 1 || !(funcExpr.getArguments().get(0) instanceof VariableExpression))
-          return null;
-        countExpr = funcExpr;
-        countAlias = item.getAlias() != null ? item.getAlias() : item.getExpression().getText();
-      } else
-        groupingKeys.add(item);
-    }
-
-    // Must have exactly one count aggregation
-    if (aggregationCount != 1 || countExpr == null)
-      return null;
-
-    // A preceding clause that fans a single input row out into several rows for the same
-    // grouping-key values invalidates this optimization: CountEdgesStep emits one output row
-    // PER input row, so the WITH aggregation would see per-row counts instead of one grouped
-    // count (issue #6629). Any variable introduced upstream that is not itself part of the
-    // grouping key is a potential fan-out source (UNWIND, LOAD CSV, a cartesian-product MATCH,
-    // a variable-length hop, ...) and rules the fast path out.
-    if (!isRowPerGroupUpToClause(clausesInOrder, currentIndex, groupingKeyVariableNames(groupingKeys)))
-      return null;
-
-    // Count argument must be the target variable
-    final String countArgVariable = ((VariableExpression) countExpr.getArguments().get(0)).getVariableName();
-    if (!countArgVariable.equals(targetVar))
-      return null;
-
-    // All grouping keys must reference already-bound variables
-    for (final ReturnClause.ReturnItem key : groupingKeys) {
-      final String keyExprText = key.getExpression() instanceof VariableExpression
-          ? ((VariableExpression) key.getExpression()).getVariableName()
-          : key.getExpression().getText();
-      if (!boundVariables.contains(keyExprText))
-        return null;
-    }
-
-    // Note: the bound vertex does not need to be among the grouping keys itself - see the identical
-    // reasoning in tryOptimizeOptionalMatchCount (issue #6629): CountChainedEdgesStep groups its
-    // input rows by the grouping-key VALUES and sums the per-row count within each group.
-
-    // 7. Compute directions and types
-    // First hop: bound -> intermediate
-    final Vertex.DIRECTION firstHopDirection;
-    final Direction firstRelDirection = firstRel.getDirection();
-
-    if (firstVar1.equals(boundVar)) {
-      // bound is firstNode
-      if (firstRelDirection == Direction.OUT)
-        firstHopDirection = Vertex.DIRECTION.OUT;
-      else if (firstRelDirection == Direction.IN)
-        firstHopDirection = Vertex.DIRECTION.IN;
-      else
-        firstHopDirection = Vertex.DIRECTION.BOTH;
-    } else {
-      // bound is lastNode — reverse the direction
-      if (firstRelDirection == Direction.OUT)
-        firstHopDirection = Vertex.DIRECTION.IN;
-      else if (firstRelDirection == Direction.IN)
-        firstHopDirection = Vertex.DIRECTION.OUT;
-      else
-        firstHopDirection = Vertex.DIRECTION.BOTH;
-    }
-
-    // Second hop: direction is FROM intermediate's perspective (used in intermediate.countEdges())
-    // The pattern describes direction between target and intermediate, so we must compute
-    // the direction as seen by the intermediate vertex.
-    final Vertex.DIRECTION secondHopDirection;
-    final Direction secondRelDirection = secondRel.getDirection();
-
-    if (secondVar1.equals(targetVar)) {
-      // target is firstNode, intermediate is lastNode
-      // Pattern: (target)-[OUT]->(intermediate) means edges come IN to intermediate
-      if (secondRelDirection == Direction.OUT)
-        secondHopDirection = Vertex.DIRECTION.IN;
-      else if (secondRelDirection == Direction.IN)
-        secondHopDirection = Vertex.DIRECTION.OUT;
-      else
-        secondHopDirection = Vertex.DIRECTION.BOTH;
-    } else {
-      // target is lastNode, intermediate is firstNode
-      // Pattern: (intermediate)-[OUT]->(target) means edges go OUT from intermediate
-      if (secondRelDirection == Direction.OUT)
-        secondHopDirection = Vertex.DIRECTION.OUT;
-      else if (secondRelDirection == Direction.IN)
-        secondHopDirection = Vertex.DIRECTION.IN;
-      else
-        secondHopDirection = Vertex.DIRECTION.BOTH;
-    }
-
-    // Edge types
-    final List<String> firstRelTypes = firstRel.getTypes();
-    final String[] firstHopTypes = firstRelTypes != null && !firstRelTypes.isEmpty()
-        ? firstRelTypes.toArray(new String[0]) : null;
-
-    final List<String> secondRelTypes = secondRel.getTypes();
-    final String[] secondHopTypes = secondRelTypes != null && !secondRelTypes.isEmpty()
-        ? secondRelTypes.toArray(new String[0]) : null;
-
-    // Build pass-through aliases map
-    final Map<String, String> passThroughAliases = new LinkedHashMap<>();
-    for (final ReturnClause.ReturnItem key : groupingKeys) {
-      final String alias = key.getAlias() != null ? key.getAlias() : key.getExpression().getText();
-      final String varName = key.getExpression() instanceof VariableExpression
-          ? ((VariableExpression) key.getExpression()).getVariableName()
-          : key.getExpression().getText();
-      passThroughAliases.put(alias, varName);
-    }
-
-    // Build the optimized step
-    final CountChainedEdgesStep chainedStep = new CountChainedEdgesStep(
-        boundVar, firstHopDirection, firstHopTypes, secondHopDirection, secondHopTypes,
-        countAlias, passThroughAliases, context);
-    if (currentStep != null)
-      chainedStep.setPrevious(currentStep);
-
-    return chainedStep;
-  }
-
-  /**
-   * Attempts to optimize OPTIONAL MATCH + count() pattern into a direct countEdges() call.
-   * <p>
-   * Detects pattern: OPTIONAL MATCH (x)-[r:TYPE]->(y) ... WITH y, count(x) AS cnt
-   * where the OPTIONAL MATCH variables are only used for counting.
-   *
-   * @return optimized CountEdgesStep if pattern matches, null otherwise
-   */
-  private AbstractExecutionStep tryOptimizeOptionalMatchCount(final MatchClause matchClause,
-      final List<ClauseEntry> clausesInOrder,
-      final int currentIndex,
-      final AbstractExecutionStep currentStep,
-      final CommandContext context,
-      final Set<String> boundVariables) {
-
-    // 1. Must be OPTIONAL MATCH with exactly one path pattern
-    if (!matchClause.hasPathPatterns() || matchClause.getPathPatterns().size() != 1)
-      return null;
-
-    final PathPattern pathPattern = matchClause.getPathPatterns().get(0);
-
-    // 2. Must have exactly one relationship (single hop, not variable-length)
-    if (pathPattern.getRelationshipCount() != 1)
-      return null;
-
-    final RelationshipPattern relPattern = pathPattern.getRelationship(0);
-    if (relPattern.isVariableLength())
-      return null;
-
-    // 3. No property constraints on the relationship
-    if (relPattern.getProperties() != null && !relPattern.getProperties().isEmpty())
-      return null;
-
-    // 4. No WHERE clause on the OPTIONAL MATCH
-    if (matchClause.hasWhereClause())
-      return null;
-
-    // 5. Next clause must be a WITH
-    if (currentIndex + 1 >= clausesInOrder.size())
-      return null;
-
-    final ClauseEntry nextEntry = clausesInOrder.get(currentIndex + 1);
-    if (nextEntry.getType() != ClauseEntry.ClauseType.WITH)
-      return null;
-
-    final WithClause withClause = nextEntry.getTypedClause();
-
-    // WITH must have aggregations + non-aggregations (group by)
-    if (!withClause.hasAggregations() || !withClause.hasNonAggregations())
-      return null;
-
-    // WITH must not have ORDER BY, SKIP, LIMIT, WHERE (keep optimization simple)
-    if (withClause.getOrderByClause() != null || withClause.getSkip() != null
-        || withClause.getLimit() != null || withClause.getWhereClause() != null)
-      return null;
-
-    // Classify WITH items into grouping keys and aggregations
-    final List<ReturnClause.ReturnItem> groupingKeys = new ArrayList<>();
-    FunctionCallExpression countExpr = null;
-    String countAlias = null;
-    int aggregationCount = 0;
-
-    for (final ReturnClause.ReturnItem item : withClause.getItems()) {
-      if (item.getExpression().containsAggregation()) {
-        aggregationCount++;
-        // Must be exactly count(variable) — a direct FunctionCallExpression
-        if (!(item.getExpression() instanceof FunctionCallExpression))
-          return null;
-        final FunctionCallExpression funcExpr = (FunctionCallExpression) item.getExpression();
-        if (!"count".equals(funcExpr.getFunctionName()))
-          return null;
-        // 9. count must not be DISTINCT
-        if (funcExpr.isDistinct())
-          return null;
-        // count argument must be a simple variable
-        if (funcExpr.getArguments().size() != 1 || !(funcExpr.getArguments().get(0) instanceof VariableExpression))
-          return null;
-        countExpr = funcExpr;
-        countAlias = item.getAlias() != null ? item.getAlias() : item.getExpression().getText();
-      } else
-        groupingKeys.add(item);
-    }
-
-    // Must have exactly one aggregation
-    if (aggregationCount != 1 || countExpr == null)
-      return null;
-
-    // A preceding clause that fans a single input row out into several rows for the same
-    // grouping-key values invalidates this optimization: CountEdgesStep emits one output row
-    // PER input row, so the WITH aggregation would see per-row counts instead of one grouped
-    // count (issue #6629). Any variable introduced upstream that is not itself part of the
-    // grouping key is a potential fan-out source (UNWIND, LOAD CSV, a cartesian-product MATCH,
-    // a variable-length hop, ...) and rules the fast path out.
-    if (!isRowPerGroupUpToClause(clausesInOrder, currentIndex, groupingKeyVariableNames(groupingKeys)))
-      return null;
-
-    // Get the count argument variable name
-    final String countArgVariable = ((VariableExpression) countExpr.getArguments().get(0)).getVariableName();
-
-    // 6/7. Identify bound and unbound endpoints
-    final NodePattern firstNode = pathPattern.getFirstNode();
-    final NodePattern lastNode = pathPattern.getLastNode();
-    final String firstVar = firstNode.getVariable();
-    final String lastVar = lastNode.getVariable();
-
-    if (firstVar == null || lastVar == null)
-      return null;
-
-    // Check node patterns don't have property constraints (would need filtering)
-    if (firstNode.getProperties() != null && !firstNode.getProperties().isEmpty())
-      return null;
-    if (lastNode.getProperties() != null && !lastNode.getProperties().isEmpty())
-      return null;
-
-    // Determine which endpoint is bound and which is unbound
-    final String boundVar;
-    final String unboundVar;
-    final boolean firstIsBound = boundVariables.contains(firstVar);
-    final boolean lastIsBound = boundVariables.contains(lastVar);
-
-    if (firstIsBound && !lastIsBound) {
-      boundVar = firstVar;
-      unboundVar = lastVar;
-    } else if (lastIsBound && !firstIsBound) {
-      boundVar = lastVar;
-      unboundVar = firstVar;
-    } else
-      return null; // Both bound or neither bound — can't optimize
-
-    // The count argument must be the unbound variable
-    if (!countArgVariable.equals(unboundVar))
-      return null;
-
-    // 8. Relationship variable (if named) must NOT be referenced in grouping keys
-    final String relVar = relPattern.getVariable();
-    if (relVar != null) {
-      for (final ReturnClause.ReturnItem key : groupingKeys) {
-        if (key.getExpression().getText().contains(relVar))
-          return null;
-      }
-    }
-
-    // All grouping keys must reference only already-bound variables
-    for (final ReturnClause.ReturnItem key : groupingKeys) {
-      final String keyExprText = key.getExpression() instanceof VariableExpression
-          ? ((VariableExpression) key.getExpression()).getVariableName()
-          : key.getExpression().getText();
-      if (!boundVariables.contains(keyExprText))
-        return null;
-    }
-
-    // Note: the bound vertex does not need to be among the grouping keys itself - CountEdgesStep
-    // groups its input rows by the grouping-key VALUES and sums the per-row edge count within each
-    // group (issue #6629), so it is correct even when several input rows (a fan-out MATCH hop, an
-    // UNWIND) share the same grouping key but carry different bound-vertex identities, e.g.
-    // MATCH (q)-[:HAS_ANSWER]->(a) OPTIONAL MATCH (a)-[:HAS_COMMENT]->(c) WITH q, count(c) AS cnt.
-
-    // Compute direction relative to bound vertex
-    // Pattern direction is from firstNode to lastNode
-    final Vertex.DIRECTION direction;
-    final Direction relDirection = relPattern.getDirection();
-
-    if (firstVar.equals(boundVar)) {
-      // bound is firstNode
-      if (relDirection == Direction.OUT)
-        direction = Vertex.DIRECTION.OUT;
-      else if (relDirection == Direction.IN)
-        direction = Vertex.DIRECTION.IN;
-      else
-        direction = Vertex.DIRECTION.BOTH;
-    } else {
-      // bound is lastNode — reverse the direction
-      if (relDirection == Direction.OUT)
-        direction = Vertex.DIRECTION.IN;
-      else if (relDirection == Direction.IN)
-        direction = Vertex.DIRECTION.OUT;
-      else
-        direction = Vertex.DIRECTION.BOTH;
-    }
-
-    // Edge types
-    final List<String> relTypes = relPattern.getTypes();
-    final String[] edgeTypes = relTypes != null && !relTypes.isEmpty()
-        ? relTypes.toArray(new String[0]) : null;
-
-    // Build pass-through aliases map
-    final Map<String, String> passThroughAliases = new LinkedHashMap<>();
-    for (final ReturnClause.ReturnItem key : groupingKeys) {
-      final String alias = key.getAlias() != null ? key.getAlias() : key.getExpression().getText();
-      final String varName = key.getExpression() instanceof VariableExpression
-          ? ((VariableExpression) key.getExpression()).getVariableName()
-          : key.getExpression().getText();
-      passThroughAliases.put(alias, varName);
-    }
-
-    // Build the optimized step
-    final CountEdgesStep countEdgesStep = new CountEdgesStep(
-        boundVar, direction, edgeTypes, countAlias, passThroughAliases, context);
-    if (currentStep != null)
-      countEdgesStep.setPrevious(currentStep);
-
-    return countEdgesStep;
-  }
-
-  /**
-   * Attempts to optimize MATCH + RETURN count() into a direct countEdges() call.
-   * <p>
-   * Detects pattern:
-   * MATCH (p:Label)-[:TYPE]->(x) RETURN expr(p) AS alias, count(x) AS cnt
-   * <p>
-   * Replaces MatchRelationshipStep + GroupByAggregationStep with CountEdgesReturnStep,
-   * avoiding materialization of all target vertices.
-   * <p>
-   * Requirements:
-   * - Exactly one MATCH clause (non-optional) with exactly one single-hop relationship
-   * - No WHERE clause on the MATCH
-   * - RETURN has exactly one count() aggregation on the target variable
-   * - count() is not DISTINCT
-   * - Target variable is not used in grouping expressions
-   * - No relationship property filters
-   * - No target node property filters
-   *
-   * @return optimized CountEdgesReturnStep if pattern matches, null otherwise
-   */
-  /**
-   * Tries to fuse a GROUP BY count(*) aggregation into the GAVFusedChainOperator.
-   * When successful, the chain aggregates internally in parallel — bypassing the
-   * single-threaded GroupByAggregationStep entirely.
-   *
-   * @return true if fused successfully, false to fall back to GroupByAggregationStep
-   */
-  private boolean tryFuseAggregationIntoChain(final WithClause withClause,
-      final AbstractExecutionStep currentStep) {
-    if (physicalPlan == null || !(physicalPlan.getRootOperator() instanceof GAVFusedChainOperator))
-      return false;
-
-    // Check WITH items: need non-aggregated grouping keys + exactly one count(*) or count(var)
-    final List<String> groupVarNames = new ArrayList<>();
-    final List<String> groupOutputNames = new ArrayList<>();
-    String countOutput = null;
-    int aggCount = 0;
-
-    for (final var item : withClause.getItems()) {
-      final Expression expr = item.getExpression();
-      if (expr.isAggregation() && expr instanceof FunctionCallExpression funcExpr) {
-        if (!"count".equals(funcExpr.getFunctionName()) || funcExpr.isDistinct())
-          return false;
-        aggCount++;
-        countOutput = item.getOutputName();
-      } else if (expr instanceof VariableExpression varExpr) {
-        groupVarNames.add(varExpr.getVariableName());
-        groupOutputNames.add(item.getOutputName() != null ? item.getOutputName() : varExpr.getVariableName());
-      } else
-        return false; // complex grouping expression — can't fuse
-    }
-
-    if (aggCount != 1 || countOutput == null || groupVarNames.size() > 2)
-      return false; // only support 1-2 grouping keys packed into a long
-
-    final GAVFusedChainOperator chain = (GAVFusedChainOperator) physicalPlan.getRootOperator();
-    chain.setFusedAggregation(
-        groupVarNames.toArray(new String[0]),
-        groupOutputNames.toArray(new String[0]),
-        countOutput);
-    return true;
-  }
-
-  /**
-   * Replaces the rows of {@code MATCH (a:A)-[:T]->(b:B) [WHERE pred(a, b)]}, feeding an aggregating RETURN, with a
-   * {@link GAVOneHopScanStep} that reads both endpoints from a Graph Analytical View (issue #8335). The optimizer's plan
-   * for such a query scans {@code A} through its records and expands every source through the view; the view then
-   * serves the traversal but not the rows around it, which cost several times the traversal itself.
-   * <p>
-   * The replacement answers the same rows only under conditions checked here, and declines otherwise:
-   * <ul>
-   *   <li>the statement is one non-optional MATCH of a single fixed-length relationship feeding the RETURN, with no
-   *   relationship variable, no path variable and no inline property map or WHERE on any element of the pattern: the
-   *   pattern's WHERE clause is the only filter, and the step evaluates it whole;</li>
-   *   <li>the optimizer planned it as a full label scan expanded through the view, possibly filtered - never an index
-   *   seek, which a selective predicate on the source is better served by;</li>
-   *   <li>the view is ready, not stale, and covers every vertex type the two labels can match, so enumerating its nodes
-   *   finds every source the label scan would; with no label on the far end, it covers every vertex type (a
-   *   transaction holding changes the view cannot see gets no view at all from the registry).</li>
-   * </ul>
-   * The walk always starts from the outgoing end of the relationship, where every edge type keeps its adjacency.
-   *
-   * @return the step producing the pattern's rows, or null to keep the optimizer's plan
-   */
-  private AbstractExecutionStep tryGAVOneHopScan(final CommandContext context) {
-    if (physicalPlan == null || statement.getWhereClause() != null || statement.getClausesInOrder() == null)
-      return null;
-    // The sources come in the view's order rather than the label scan's: only where that order cannot show
-    if (!CypherOptimizer.rowOrderIsInvisible(statement))
-      return null;
-
-    MatchClause matchClause = null;
-    for (final ClauseEntry entry : statement.getClausesInOrder()) {
-      if (entry.getType() == ClauseEntry.ClauseType.MATCH && matchClause == null)
-        matchClause = entry.getTypedClause();
-      else if (entry.getType() != ClauseEntry.ClauseType.RETURN)
-        return null;
-    }
-    if (matchClause == null || matchClause.isOptional() || !matchClause.hasPathPatterns()
-        || matchClause.getPathPatterns().size() != 1)
-      return null;
-
-    final PathPattern path = matchClause.getPathPatterns().getFirst();
-    if (path instanceof ShortestPathPattern || path.hasPathVariable() || path.getRelationshipCount() != 1)
-      return null;
-
-    final RelationshipPattern relationship = path.getRelationship(0);
-    if (relationship instanceof QuantifiedPathPattern || relationship.isVariableLength()
-        || relationship.getVariable() != null || relationship.hasProperties()
-        || relationship.getPropertiesParameterName() != null || relationship.hasWhereExpression())
-      return null;
-
-    final NodePattern first = path.getFirstNode();
-    final NodePattern last = path.getLastNode();
-    if (!isPlainNodePattern(first) || !isPlainNodePattern(last))
-      return null;
-    if (first.getVariable() != null && first.getVariable().equals(last.getVariable()))
-      return null;
-
-    // Walk from the outgoing end
-    final boolean fromFirst = relationship.getDirection() != Direction.IN;
-    final NodePattern source = fromFirst ? first : last;
-    final NodePattern target = fromFirst ? last : first;
-    final Vertex.DIRECTION direction =
-        relationship.getDirection() == Direction.BOTH ? Vertex.DIRECTION.BOTH : Vertex.DIRECTION.OUT;
-
-    if (!source.hasLabels())
-      return null;
-
-    // The label the optimizer scans must be one of the pattern's two: the step enumerates the view by the pattern's
-    // labels, so a plan scanning anything else (a rule widening or rewriting the anchor label) is not the plan it
-    // replaces, and is kept
-    final String scannedLabel = scannedLabelExpandedThroughView(physicalPlan.getRootOperator());
-    if (scannedLabel == null || !(scannedLabel.equals(source.getFirstLabel())
-        || (target.hasLabels() && scannedLabel.equals(target.getFirstLabel()))))
-      return null;
-
-    final List<String> types = relationship.getTypes();
-    final String[] edgeTypes = types != null && !types.isEmpty() ? types.toArray(new String[0]) : null;
-    final GraphTraversalProvider provider = GraphTraversalProviderRegistry.findProvider(database, edgeTypes);
-    if (provider == null || provider.isStale())
-      return null;
-
-    final int[] sourceBuckets = coveredVertexBuckets(provider, source.getFirstLabel());
-    if (sourceBuckets == null)
-      return null;
-    final int[] targetBuckets;
-    if (target.hasLabels()) {
-      targetBuckets = coveredVertexBuckets(provider, target.getFirstLabel());
-      if (targetBuckets == null)
-        return null;
-    } else {
-      if (!provider.coversVertexType(null))
-        return null;
-      targetBuckets = null;
-    }
-
-    final BooleanExpression where = matchClause.hasWhereClause() ? matchClause.getWhereClause().getConditionExpression() : null;
-    BooleanExpression sourceFilter = null;
-    BooleanExpression edgeFilter = where;
-    if (where != null && source.getVariable() != null) {
-      sourceFilter = WhereClause.extractForVariables(where, Set.of(source.getVariable()));
-      edgeFilter = WhereClause.residualForVariables(where, Set.of(source.getVariable()));
-    }
-
-    return new GAVOneHopScanStep(provider, source.getVariable(), source.getFirstLabel(), target.getVariable(),
-        target.hasLabels() ? target.getFirstLabel() : null, direction, edgeTypes, sourceFilter, edgeFilter, sourceBuckets,
-        targetBuckets, context);
-  }
-
-  /** A node with at most one static label and nothing else to match: no property map, no inline WHERE. */
-  private static boolean isPlainNodePattern(final NodePattern node) {
-    return !node.hasProperties() && node.getPropertiesParameterName() == null && !node.hasWhereExpression()
-        && !node.hasDynamicLabels() && !node.isLabelDisjunction() && (node.getLabels() == null || node.getLabels().size() <= 1);
-  }
-
-  /**
-   * The label scanned when the operator tree is a full label scan expanded once through a view, with filters anywhere
-   * in between - the plan {@link GAVOneHopScanStep} replaces - or null for anything else: an index seek, a second
-   * expansion, a join, a plan the optimizer preferred for a reason the step cannot reproduce.
-   */
-  private static String scannedLabelExpandedThroughView(final PhysicalOperator root) {
-    int expansions = 0;
-    for (PhysicalOperator current = root; current != null; current = current.getChild()) {
-      if (current instanceof GAVExpandAll)
-        ++expansions;
-      else if (current instanceof NodeByLabelScan scan)
-        return expansions == 1 && current.getChild() == null ? scan.getLabel() : null;
-      else if (!(current instanceof FilterOperator))
-        return null;
-    }
-    return null;
-  }
-
-  /**
-   * The buckets of the vertices carrying {@code label}, sub-types included, or null when the label is not a vertex
-   * type or the view leaves out some of those types: enumerating the view would then miss vertices the label matches.
-   */
-  private int[] coveredVertexBuckets(final GraphTraversalProvider provider, final String label) {
-    if (label == null || !database.getSchema().existsType(label))
-      return null;
-    final DocumentType type = database.getSchema().getType(label);
-    if (!(type instanceof VertexType))
-      return null;
-
-    final List<DocumentType> pending = new ArrayList<>();
-    pending.add(type);
-    final Set<String> visited = new HashSet<>();
-    while (!pending.isEmpty()) {
-      final DocumentType current = pending.removeLast();
-      if (!visited.add(current.getName()))
-        continue;
-      if (!provider.coversVertexType(current.getName()))
-        return null;
-      pending.addAll(current.getSubTypes());
-    }
-
-    final var buckets = type.getBuckets(true);
-    final int[] ids = new int[buckets.size()];
-    for (int i = 0; i < ids.length; i++)
-      ids[i] = buckets.get(i).getFileId();
-    return ids;
-  }
-
-  private AbstractExecutionStep tryOptimizeMatchCountReturn(
-      final List<ClauseEntry> clausesInOrder,
-      final ReturnClause returnClause,
-      final AbstractExecutionStep currentStep,
-      final CommandContext context) {
-
-    if (returnClause == null || !returnClause.hasAggregations() || !returnClause.hasNonAggregations())
-      return null;
-    if (returnClause.isDistinct())
-      return null;
-
-    // Find the single non-optional MATCH clause.
-    // Bail out if any OPTIONAL MATCH, WITH, or UNWIND exists — the optimization only
-    // works for simple MATCH...RETURN patterns without intermediate transformations.
-    MatchClause matchClause = null;
-    int matchCount = 0;
-    for (final ClauseEntry entry : clausesInOrder) {
-      if (entry.getType() == ClauseEntry.ClauseType.MATCH) {
-        final MatchClause mc = entry.getTypedClause();
-        if (mc.isOptional())
-          return null;
-        matchClause = mc;
-        matchCount++;
-      } else if (entry.getType() == ClauseEntry.ClauseType.WITH
-          || entry.getType() == ClauseEntry.ClauseType.UNWIND)
-        return null; // Intermediate WITH/UNWIND changes the result set shape
-    }
-    if (matchCount != 1 || matchClause == null)
-      return null;
-
-    // Must have exactly one path pattern with one relationship
-    if (!matchClause.hasPathPatterns() || matchClause.getPathPatterns().size() != 1)
-      return null;
-
-    final PathPattern pathPattern = matchClause.getPathPatterns().get(0);
-    if (pathPattern.getRelationshipCount() != 1)
-      return null;
-
-    final RelationshipPattern relPattern = pathPattern.getRelationship(0);
-    if (relPattern.isVariableLength())
-      return null;
-    if (relPattern.getProperties() != null && !relPattern.getProperties().isEmpty())
-      return null;
-
-    // No WHERE clause
-    if (matchClause.hasWhereClause())
-      return null;
-
-    // Get source and target nodes
-    final NodePattern sourceNode = pathPattern.getFirstNode();
-    final NodePattern targetNode = pathPattern.getLastNode();
-    final String sourceVar = sourceNode.getVariable();
-    final String targetVar = targetNode.getVariable();
-
-    // At least one side must have a variable
-    if (sourceVar == null && targetVar == null)
-      return null;
-
-    // Target node must not have property filters (would need filtering)
-    if (targetNode.getProperties() != null && !targetNode.getProperties().isEmpty())
-      return null;
-    // Source node must not have property filters
-    if (sourceNode.getProperties() != null && !sourceNode.getProperties().isEmpty())
-      return null;
-
-    // Classify RETURN items into grouping and aggregation
-    final List<ReturnClause.ReturnItem> groupingItems = new ArrayList<>();
-    FunctionCallExpression countExpr = null;
-    String countAlias = null;
-    int aggregationCount = 0;
-
-    for (final ReturnClause.ReturnItem item : returnClause.getReturnItems()) {
-      if (item.getExpression().containsAggregation()) {
-        aggregationCount++;
-        if (!(item.getExpression() instanceof FunctionCallExpression))
-          return null;
-        final FunctionCallExpression funcExpr = (FunctionCallExpression) item.getExpression();
-        if (!"count".equals(funcExpr.getFunctionName()))
-          return null;
-        if (funcExpr.isDistinct())
-          return null;
-
-        // Accept count(variable) or count(*) — in a single-hop MATCH, count(*) equals count(targetVar)
-        if (funcExpr.getArguments().size() == 1 && funcExpr.getArguments().get(0) instanceof VariableExpression) {
-          // count(variable) — variable must be target or source (the expand endpoint)
-        } else if (funcExpr.getArguments().size() == 1 && funcExpr.getArguments().get(0) instanceof StarExpression) {
-          // count(*) — equivalent to counting edges in single-hop MATCH
-        } else
-          return null;
-
-        countExpr = funcExpr;
-        countAlias = item.getAlias() != null ? item.getAlias() : item.getExpression().getText();
-      } else
-        groupingItems.add(item);
-    }
-
-    if (aggregationCount != 1 || countExpr == null)
-      return null;
-
-    // Determine which side is the anchor (the one with grouping keys) and which is the counted side
-    // Standard pattern: MATCH (anchor)-[:TYPE]->(counted) RETURN anchor.prop, count(counted)
-    // Reverse pattern: MATCH (:Type)-[:TYPE]->(anchor) RETURN anchor.prop, count(*)
-    final String countArgVar;
-    if (countExpr.getArguments().get(0) instanceof StarExpression)
-      countArgVar = null; // count(*) — edges will be counted from anchor side
-    else
-      countArgVar = ((VariableExpression) countExpr.getArguments().get(0)).getVariableName();
-
-    // Determine the anchor variable: the one used in grouping (non-aggregated RETURN items)
-    // For normal pattern: anchor=sourceVar, counted=targetVar
-    // For reverse pattern (Q9): anchor=targetVar (b:Badge), source has no variable
-    final String anchorVar;
-    final NodePattern anchorNode;
-    final Vertex.DIRECTION countDirection;
-
-    if (sourceVar != null && (countArgVar == null || countArgVar.equals(targetVar))) {
-      // Normal: anchor=source, count target's edges
-      anchorVar = sourceVar;
-      anchorNode = sourceNode;
-      final Direction relDirection = relPattern.getDirection();
-      countDirection = relDirection == Direction.OUT ? Vertex.DIRECTION.OUT
-          : relDirection == Direction.IN ? Vertex.DIRECTION.IN : Vertex.DIRECTION.BOTH;
-    } else if (targetVar != null && (countArgVar == null || countArgVar.equals(sourceVar))) {
-      // Reverse: anchor=target, count source's edges (reverse direction). Over an edge type declared unidirectional
-      // that is the incoming side no vertex stores, which the step counts through the query's lookup (issue #8625)
-      anchorVar = targetVar;
-      anchorNode = targetNode;
-      final Direction relDirection = relPattern.getDirection();
-      // Reverse direction since we're counting from the other end
-      countDirection = relDirection == Direction.OUT ? Vertex.DIRECTION.IN
-          : relDirection == Direction.IN ? Vertex.DIRECTION.OUT : Vertex.DIRECTION.BOTH;
-    } else
-      return null;
-
-    // Grouping expressions are evaluated on the anchor row only, so they must not reference
-    // any other variable (the counted node, a named relationship, etc.). Anything else must
-    // fall back to the general GroupByAggregationStep that sees the fully expanded rows (#5206).
-    for (final ReturnClause.ReturnItem item : groupingItems)
-      if (!referencesOnlyVariable(item.getExpression(), anchorVar))
-        return null;
-
-    // Edge types
-    final List<String> relTypes = relPattern.getTypes();
-    final String[] edgeTypes = relTypes != null && !relTypes.isEmpty()
-        ? relTypes.toArray(new String[0]) : null;
-
-    // Build grouping expressions and aliases
-    final Expression[] groupingExpressions = new Expression[groupingItems.size()];
-    final String[] groupingAliases = new String[groupingItems.size()];
-    for (int i = 0; i < groupingItems.size(); i++) {
-      final ReturnClause.ReturnItem item = groupingItems.get(i);
-      groupingExpressions[i] = item.getExpression();
-      groupingAliases[i] = item.getAlias() != null ? item.getAlias() : item.getExpression().getText();
-    }
-
-    // The optimized step replaces MatchRelationshipStep + GroupByAggregationStep.
-    // Walk back to find the MatchNodeStep — the previous step chain may vary:
-    // - Legacy path: MatchNodeStep → MatchRelationshipStep (currentStep)
-    // - Optimizer path: physical operator wrapper step (currentStep)
-    // In either case, we need the step that provides anchor vertices.
-    AbstractExecutionStep nodeStep = currentStep;
-    // Try to find MatchNodeStep: walk back through MatchRelationshipStep if present
-    if (nodeStep instanceof MatchRelationshipStep) {
-      nodeStep = (AbstractExecutionStep) nodeStep.getPrev();
-      // The step the counts replace the expansion on must be the one that binds the anchor, and nothing but it: a
-      // chain that also scans the counted side would count the anchor's edges once per row of that scan
-      if (!(nodeStep instanceof MatchNodeStep matchNode) || !anchorVar.equals(matchNode.getVariable())
-          || nodeStep.getPrev() instanceof MatchNodeStep)
-        return null;
-    }
-    // For optimizer path: the physical operator wrapper already handles the full traversal,
-    // so we need to rebuild with just a MatchNodeStep for the anchor variable.
-    if (!(nodeStep instanceof MatchNodeStep))
-      nodeStep = new MatchNodeStep(anchorVar, anchorNode, context);
-
-    // Determine target label for filtering (the counted node's label, if any). The step keys the
-    // filter on one name, which is not what a conjunction or a disjunction asks for, so a label set
-    // that name cannot stand for declines the push-down (issue #6322).
-    final NodePattern countedNode = anchorNode == sourceNode ? targetNode : sourceNode;
-    if (!hasPushDownRepresentableLabel(countedNode))
-      return null;
-    final String targetLabel = countedNode.hasLabels() ? countedNode.getLabels().get(0) : null;
-
-    final CountEdgesReturnStep countStep = new CountEdgesReturnStep(
-        anchorVar, countDirection, edgeTypes, countAlias, targetLabel,
-        groupingExpressions, groupingAliases, context,
-        expressionEvaluator != null ? expressionEvaluator.getFunctionFactory() : null);
-    countStep.setPrevious(nodeStep);
-    return countStep;
-  }
-
-  /**
-   * Returns true only if the expression is guaranteed to reference no variable other than
-   * {@code allowedVar}. Used to validate the count-edges fast path (#5206): grouping
-   * expressions are evaluated on the anchor row alone, so a reference to any other pattern
-   * variable (counted node, named relationship) would silently evaluate to null. Unknown
-   * expression types are conservatively treated as referencing other variables.
-   */
-  private static boolean referencesOnlyVariable(final Expression expr, final String allowedVar) {
-    if (expr == null)
-      return true;
-    if (expr instanceof LiteralExpression || expr instanceof ParameterExpression || expr instanceof StarExpression)
-      return true;
-    if (expr instanceof VariableExpression varExpr)
-      return varExpr.getVariableName().equals(allowedVar);
-    if (expr instanceof PropertyAccessExpression propAccess)
-      return propAccess.getVariableName().equals(allowedVar);
-    if (expr instanceof FunctionCallExpression funcExpr) {
-      for (final Expression arg : funcExpr.getArguments())
-        if (!referencesOnlyVariable(arg, allowedVar))
-          return false;
-      return true;
-    }
-    if (expr instanceof ArithmeticExpression arith)
-      return referencesOnlyVariable(arith.getLeft(), allowedVar) && referencesOnlyVariable(arith.getRight(), allowedVar);
-    if (expr instanceof CaseExpression caseExpr) {
-      if (!referencesOnlyVariable(caseExpr.getCaseExpression(), allowedVar))
-        return false;
-      for (final CaseAlternative alternative : caseExpr.getAlternatives())
-        if (!referencesOnlyVariable(alternative.getWhenExpression(), allowedVar)
-            || !referencesOnlyVariable(alternative.getThenExpression(), allowedVar))
-          return false;
-      return referencesOnlyVariable(caseExpr.getElseExpression(), allowedVar);
-    }
-    if (expr instanceof ListExpression listExpr) {
-      for (final Expression element : listExpr.getElements())
-        if (!referencesOnlyVariable(element, allowedVar))
-          return false;
-      return true;
-    }
-    if (expr instanceof ListIndexExpression listIndex)
-      return referencesOnlyVariable(listIndex.getListExpression(), allowedVar)
-          && referencesOnlyVariable(listIndex.getIndexExpression(), allowedVar);
-    if (expr instanceof ListSliceExpression listSlice)
-      return referencesOnlyVariable(listSlice.getListExpression(), allowedVar)
-          && referencesOnlyVariable(listSlice.getFromExpression(), allowedVar)
-          && referencesOnlyVariable(listSlice.getToExpression(), allowedVar);
-    if (expr instanceof MapExpression mapExpr) {
-      for (final Expression value : mapExpr.getEntries().values())
-        if (!referencesOnlyVariable(value, allowedVar))
-          return false;
-      return true;
-    }
-    if (expr instanceof TernaryLogicalExpression ternary)
-      return referencesOnlyVariable(ternary.getLeft(), allowedVar) && referencesOnlyVariable(ternary.getRight(), allowedVar);
-    if (expr instanceof BooleanWrapperExpression boolWrapper)
-      return booleanReferencesOnlyVariable(boolWrapper.getBooleanExpression(), allowedVar);
-    if (expr instanceof ComparisonExpressionWrapper compWrapper)
-      return booleanReferencesOnlyVariable(compWrapper.getComparison(), allowedVar);
-    // Unknown expression type: assume it may reference other variables
-    return false;
-  }
-
-  private static boolean booleanReferencesOnlyVariable(final BooleanExpression expr, final String allowedVar) {
-    if (expr == null)
-      return true;
-    if (expr instanceof ComparisonExpression comp)
-      return referencesOnlyVariable(comp.getLeft(), allowedVar) && referencesOnlyVariable(comp.getRight(), allowedVar);
-    if (expr instanceof LogicalExpression logical)
-      return booleanReferencesOnlyVariable(logical.getLeft(), allowedVar)
-          && booleanReferencesOnlyVariable(logical.getRight(), allowedVar);
-    if (expr instanceof IsNullExpression isNull)
-      return referencesOnlyVariable(isNull.getExpression(), allowedVar);
-    if (expr instanceof BooleanCoercionExpression coercion)
-      return referencesOnlyVariable(coercion.getExpression(), allowedVar);
-    if (expr instanceof InExpression inExpr) {
-      if (!referencesOnlyVariable(inExpr.getExpression(), allowedVar))
-        return false;
-      for (final Expression element : inExpr.getList())
-        if (!referencesOnlyVariable(element, allowedVar))
-          return false;
-      return true;
-    }
-    if (expr instanceof StringMatchExpression strMatch)
-      return referencesOnlyVariable(strMatch.getExpression(), allowedVar)
-          && referencesOnlyVariable(strMatch.getPattern(), allowedVar);
-    if (expr instanceof RegexExpression regex)
-      return referencesOnlyVariable(regex.getExpression(), allowedVar)
-          && referencesOnlyVariable(regex.getPattern(), allowedVar);
-    if (expr instanceof LabelCheckExpression labelCheck)
-      return referencesOnlyVariable(labelCheck.getVariableExpression(), allowedVar);
-    // Unknown boolean expression type: assume it may reference other variables
-    return false;
-  }
-
-  /**
-   * Attempts to create an optimized TYPE COUNT step for simple count queries.
-   * <p>
-   * Optimizes queries matching this pattern:
-   * MATCH (variable:TypeName) RETURN COUNT(variable) as alias
-   * <p>
-   * Requirements:
-   * - Exactly one MATCH clause with one node pattern that has a label
-   * - No WHERE clause
-   * - RETURN clause with exactly one item: COUNT(variable) or COUNT(*)
-   * - No other clauses (WITH, ORDER BY, etc.); SKIP and LIMIT are applied to the row it produces
-   * <p>
-   * Uses O(1) database.countType() instead of O(n) iteration.
-   *
-   * @param context       command context
-   * @param countRowsMode see {@link #typeCountOutputAlias}, which is what it selects here
-   *
-   * @return optimized TypeCountStep if pattern matches, null otherwise
-   */
-  private AbstractExecutionStep tryCreateTypeCountOptimization(final CommandContext context,
-      final boolean countRowsMode) {
-    // Must have exactly one MATCH clause
-    if (statement.getMatchClauses() == null || statement.getMatchClauses().size() != 1)
-      return null;
-
-    final MatchClause matchClause = statement.getMatchClauses().get(0);
-
-    // Must not be OPTIONAL MATCH
-    if (matchClause.isOptional())
-      return null;
-
-    // Must not have WHERE clause
-    if (matchClause.hasWhereClause() || statement.getWhereClause() != null)
-      return null;
-
-    // Must have path patterns
-    if (!matchClause.hasPathPatterns() || matchClause.getPathPatterns().size() != 1)
-      return null;
-
-    final PathPattern pathPattern = matchClause.getPathPatterns().get(0);
-
-    // Must be a single node pattern (not a relationship pattern)
-    if (!pathPattern.isSingleNode())
-      return null;
-
-    final NodePattern nodePattern = pathPattern.getFirstNode();
-
-    // Node must have at least one label
-    if (!nodePattern.hasLabels())
-      return null;
-
-    // Only a single label can be counted with the O(1) countType() shortcut. A multi-label
-    // conjunction pattern (n:A:B) has no single type representing "instanceOf A AND instanceOf B"
-    // (each label maps to its own supertype, and the composite type also carries any other
-    // labels the node was created with), so counting by the first label alone would over-count
-    // (issue #5084). Multi-label (and label-disjunction) patterns fall back to the regular
-    // materialization path, which filters on every label correctly.
-    if (nodePattern.getLabels().size() != 1 || nodePattern.isLabelDisjunction())
-      return null;
-
-    // Node must not have property constraints
-    if (nodePattern.hasProperties())
-      return null;
-
-    final String variable = nodePattern.getVariable();
-    final String typeName = nodePattern.getLabels().get(0);
-
-    // MATCH (n:Label) matches only vertices. If the label collides with an existing edge or
-    // document type (labels and relationship types are separate namespaces in Cypher), the O(1)
-    // countType() shortcut would wrongly count those edges/documents. Fall back to the regular
-    // path (MatchNodeStep), which yields 0 rows for a non-vertex label. A non-existent type is
-    // left to TypeCountStep, which already returns 0 for it (issue #5226, consistent with #5194).
-    if (context.getDatabase().getSchema().existsType(typeName)
-        && !(context.getDatabase().getSchema().getType(typeName) instanceof VertexType))
-      return null;
-
-    final String outputAlias = typeCountOutputAlias(countRowsMode, variable);
-    if (outputAlias == null)
-      return null;
-
-    // Must not have any other clauses that would invalidate the optimization
-    if (!statement.getUnwindClauses().isEmpty())
-      return null;
-
-    if (!statement.getWithClauses().isEmpty())
-      return null;
-
-    if (statement.getOrderByClause() != null)
-      return null;
-
-    if (statement.getCreateClause() != null && !statement.getCreateClause().isEmpty())
-      return null;
-
-    if (statement.getSetClause() != null && !statement.getSetClause().isEmpty())
-      return null;
-
-    if (statement.getDeleteClause() != null && !statement.getDeleteClause().isEmpty())
-      return null;
-
-    if (!statement.getRemoveClauses().isEmpty())
-      return null;
-
-    if (statement.getMergeClause() != null)
-      return null;
-
-    // Reject any remaining clause type that the typed accessors above do not cover (FOREACH,
-    // CALL, SUBQUERY, LOAD_CSV, FINISH, ...). These can carry write side effects (e.g. a
-    // FOREACH ... CREATE) or alter the result set, and short-circuiting to a bare TypeCountStep
-    // would silently discard them (issue #5166: FOREACH CREATE nodes were never persisted).
-    // The optimization is only valid for a query made of exactly the single MATCH and the RETURN.
-    if (statement.getClausesInOrder() != null)
-      for (final ClauseEntry clause : statement.getClausesInOrder()) {
-        final ClauseEntry.ClauseType type = clause.getType();
-        if (type != ClauseEntry.ClauseType.MATCH && type != ClauseEntry.ClauseType.RETURN)
-          return null;
-      }
-
-    // All conditions met - create optimized TypeCountStep
-    return new TypeCountStep(typeName, outputAlias, context);
-  }
-
-  /**
-   * Optimizes {@code MATCH (n:Label) RETURN min(n.prop)} (and {@code max}) into a read of one end of the index on the
-   * property (issue #8666), as SQL's {@code MIN FROM INDEX} does.
-   * <p>
-   * The shape is the type count's: one non-optional MATCH of one labelled node, no WHERE or property map, nothing but
-   * the RETURN, whose only item is the aggregate. On top of that the index has to hold exactly the values the aggregate
-   * looks at, in the order Cypher gives them:
-   * <ul>
-   *   <li>defined on the label itself, not inherited: a parent's index also holds the siblings' vertices;</li>
-   *   <li>on that property alone, ordered, and skipping the vertices with no value (with {@code NULL_STRATEGY INDEX} its
-   *   first entry can be a null, which {@code min} and {@code max} ignore);</li>
-   *   <li>case sensitive, on a key type whose index order is Cypher's ({@link CypherOptimizer#INDEX_ORDERED_KEY_TYPES},
-   *   the set the ORDER BY from an index already relies on).</li>
-   * </ul>
-   *
-   * @return the step, or null when the statement or the schema is not that shape, which leaves the aggregate to scan
-   */
-  private AbstractExecutionStep tryCreateIndexMinMaxOptimization(final CommandContext context) {
-    if (statement.getMatchClauses() == null || statement.getMatchClauses().size() != 1)
-      return null;
-    final MatchClause matchClause = statement.getMatchClauses().getFirst();
-    if (matchClause.isOptional() || matchClause.hasWhereClause() || statement.getWhereClause() != null
-        || !matchClause.hasPathPatterns() || matchClause.getPathPatterns().size() != 1)
-      return null;
-    final PathPattern pathPattern = matchClause.getPathPatterns().getFirst();
-    if (!pathPattern.isSingleNode())
-      return null;
-    final NodePattern nodePattern = pathPattern.getFirstNode();
-    if (nodePattern.getVariable() == null || !nodePattern.hasLabels() || nodePattern.getLabels().size() != 1
-        || nodePattern.isLabelDisjunction() || nodePattern.hasProperties())
-      return null;
-
-    // The statement is the MATCH and the RETURN, nothing else (a write, a WITH or an UNWIND would be dropped)
-    if (!isMatchReturnOnlyStatement() || !statement.getWithClauses().isEmpty() || !statement.getUnwindClauses().isEmpty())
-      return null;
-
-    final ReturnClause returnClause = statement.getReturnClause();
-    if (returnClause == null || returnClause.isDistinct() || returnClause.getReturnItems().size() != 1)
-      return null;
-    final ReturnClause.ReturnItem returnItem = returnClause.getReturnItems().getFirst();
-    if (!(returnItem.getExpression() instanceof FunctionCallExpression function) || function.getArguments().size() != 1
-        || !(function.getArguments().getFirst() instanceof PropertyAccessExpression access)
-        || !nodePattern.getVariable().equals(access.getVariableName()))
-      return null;
-    final boolean max;
-    if ("max".equalsIgnoreCase(function.getFunctionName()))
-      max = true;
-    else if ("min".equalsIgnoreCase(function.getFunctionName()))
-      max = false;
-    else
-      return null;
-
-    final String typeName = nodePattern.getLabels().getFirst();
-    final String propertyName = access.getPropertyName();
-    final Schema schema = context.getDatabase().getSchema();
-    if (!schema.existsType(typeName) || !(schema.getType(typeName) instanceof VertexType type))
-      return null;
-    final Property property = type.getPolymorphicPropertyIfExists(propertyName);
-    if (property == null || !CypherOptimizer.INDEX_ORDERED_KEY_TYPES.contains(property.getType()))
-      return null;
-
-    final TypeIndex index = type.getIndexByProperties(propertyName);
-    if (!(index instanceof RangeIndex) || !index.supportsOrderedIterations() || index.getType() != Schema.INDEX_TYPE.LSM_TREE
-        || index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX || index.getMetadata() == null
-        || index.getMetadata().isCaseInsensitive(0))
-      return null;
-
-    return new IndexMinMaxStep(typeName, propertyName, max, returnItem.getOutputName(), context);
-  }
-
-  /**
-   * The name a {@link TypeCountStep} over a single-node pattern publishes its count under, or null when the RETURN
-   * is not asking for that count.
-   * <p>
-   * {@code count(*)} is accepted alongside {@code count(<the MATCH variable>)}: a single-node pattern produces
-   * exactly one row per node, so the two are the same number. Before issue #5715 this detector required the
-   * argument to name the variable while every {@code count(*)} detector required at least one relationship, so
-   * {@code MATCH (m:Big) RETURN count(*)} - the spelling Neo4j documents - fell between the two and scanned. With
-   * the star accepted the pattern does not even need to bind a variable, so {@code MATCH (:Big) RETURN count(*)} is
-   * answered too.
-   */
-  private String typeCountOutputAlias(final boolean countRowsMode, final String matchVariable) {
-    if (countRowsMode)
-      return rowCountAlias();
-
-    final ReturnClause returnClause = statement.getReturnClause();
-    if (returnClause == null || returnClause.isDistinct() || returnClause.getReturnItems().size() != 1)
-      return null;
-
-    final ReturnClause.ReturnItem returnItem = returnClause.getReturnItems().get(0);
-    if (!(returnItem.getExpression() instanceof FunctionCallExpression funcExpr))
-      return null;
-    if (!"count".equalsIgnoreCase(funcExpr.getFunctionName()) || funcExpr.getArguments().size() != 1)
-      return null;
-
-    final Expression countArg = funcExpr.getArguments().get(0);
-    if (countArg instanceof VariableExpression varExpr) {
-      if (matchVariable == null || !matchVariable.equals(varExpr.getVariableName()))
-        return null;
-    } else if (!(countArg instanceof StarExpression))
-      return null;
-
-    return returnItem.getOutputName();
-  }
-
-  /**
    * Extracts ID filters from a WHERE clause for a specific variable.
    * Looks for predicates like: ID(variable) = "value" or ID(variable) = $param
    * <p>
@@ -5397,7 +2314,7 @@ public class CypherExecutionPlan {
    * Adds a VariableProjectionStep after ORDER BY + SKIP + LIMIT to strip non-projected
    * variables that were kept in the merged scope for ORDER BY evaluation.
    */
-  private AbstractExecutionStep addWithProjection(final WithClause withClause,
+  AbstractExecutionStep addWithProjection(final WithClause withClause,
       AbstractExecutionStep currentStep, final CommandContext context) {
     // Collect projected variable names from WITH items
     final Set<String> projectedVars = new LinkedHashSet<>();
@@ -5418,781 +2335,7 @@ public class CypherExecutionPlan {
    * @return the ID value to filter by, or null if no ID filter found
    */
 
-  /**
-   * Extracts WHERE predicates that can be pushed down into a MatchNodeStep.
-   * Only predicates referencing the current variable (and already-bound variables) are eligible.
-   * The pushed-down predicates are evaluated inline during scanning, reducing pipeline overhead.
-   *
-   * @param whereClause    the WHERE clause to analyze
-   * @param currentVar     the variable being scanned by the MatchNodeStep
-   * @param boundVariables variables bound in previous MATCH clauses
-   * @param matchVariables variables bound earlier in the current MATCH clause
-   * @return the extractable predicate, or null if none qualifies
-   */
-  private BooleanExpression extractPushdownFilter(final WhereClause whereClause, final String currentVar,
-      final Set<String> boundVariables, final Set<String> matchVariables) {
-    if (whereClause == null || whereClause.getConditionExpression() == null)
-      return null;
-
-    // Available variables = already bound + already matched in this clause + the current variable
-    final Set<String> available = new HashSet<>();
-    available.addAll(boundVariables);
-    available.addAll(matchVariables);
-    available.add(currentVar);
-
-    final BooleanExpression extracted = WhereClause.extractForVariables(whereClause.getConditionExpression(), available);
-    // Strip {@code id(var) = X} / {@code elementId(var) = X} predicates whose RHS is statically
-    // resolvable (literal or parameter): the static idFilter optimisation already enforces them via
-    // direct RID lookup, so re-evaluating them in the row-by-row pushdown filter is wasted work and
-    // would also drop the row after id() was made Neo4j-compatible (returns Long instead of an RID
-    // string, issue #4183) because the cross-type comparison Long vs. String fails. Predicates with
-    // dynamic RHS (e.g. {@code id(a) = b.id}) are left alone because extractIdFilter does not consume
-    // them.
-    return stripStaticIdEqualities(extracted);
-  }
-
-  /**
-   * Removes every top-level {@code id(var) = X} / {@code elementId(var) = X} equality (in either argument order) whose RHS resolves to a constant at plan time
-   * (literal or parameter). Walks AND chains; leaves OR / NOT subtrees untouched because the static idFilter optimisation only consumes AND-chained equalities.
-   */
-  private BooleanExpression stripStaticIdEqualities(final BooleanExpression expr) {
-    if (expr == null)
-      return null;
-
-    if (expr instanceof ComparisonExpression comp
-        && comp.getOperator() == ComparisonExpression.Operator.EQUALS) {
-      if (isStaticIdEquality(comp.getLeft(), comp.getRight())
-          || isStaticIdEquality(comp.getRight(), comp.getLeft()))
-        return null;
-    }
-
-    if (expr instanceof LogicalExpression logical && logical.getOperator() == LogicalExpression.Operator.AND) {
-      final BooleanExpression left = stripStaticIdEqualities(logical.getLeft());
-      final BooleanExpression right = stripStaticIdEqualities(logical.getRight());
-      if (left != null && right != null)
-        return new LogicalExpression(LogicalExpression.Operator.AND, left, right);
-      if (left != null)
-        return left;
-      return right;
-    }
-
-    return expr;
-  }
-
-  private boolean isStaticIdEquality(final Expression idSide, final Expression valueSide) {
-    if (!(idSide instanceof FunctionCallExpression func))
-      return false;
-    final String name = func.getFunctionName();
-    if (!("id".equalsIgnoreCase(name) || "elementid".equalsIgnoreCase(name)) || func.getArguments().size() != 1)
-      return false;
-    if (!(func.getArguments().get(0) instanceof VariableExpression))
-      return false;
-    if (valueSide instanceof LiteralExpression)
-      return true;
-    if (valueSide instanceof ParameterExpression paramExpr)
-      return parameters != null && parameters.containsKey(paramExpr.getParameterName());
-    return false;
-  }
-
-  /**
-   * Determines which hops of one comma-separated pattern part have to bind their edge so that Cypher's
-   * relationship uniqueness can be enforced.
-   * <p>
-   * Uniqueness is scoped to the whole MATCH clause, not to one pattern part: two parts separated by a comma
-   * are one pattern and may never bind the same relationship (two separate MATCH clauses may - that is the
-   * documented difference between the comma and a second MATCH). The check itself is a comparison against the
-   * edges the row already carries, so a hop that is never asked to bind its edge is invisible to it. Scoping
-   * this analysis to a single part therefore did not merely miss an optimisation, it dropped the constraint:
-   * a part that cannot collide with itself - a single hop, typically - bound nothing, and the hop of a later
-   * part had nothing to compare against (issue #6310).
-   * <p>
-   * A hop is left free - which is what keeps it on the GAV/CSR fast path - only when no other hop in the
-   * clause can be the same physical edge:
-   * <ul>
-   *   <li>the only hop in the clause has nothing to collide with;</li>
-   *   <li>two hops whose edge types are disjoint in the schema are always different edges. An edge has
-   *   exactly one type, so a hop's type list is a disjunction: the pair is disjoint only when every
-   *   combination is. Subtyping counts as overlap - {@code [:BASE]} and {@code [:SUB]} both match a
-   *   {@code SUB} edge;</li>
-   *   <li>two hops whose OUT or IN endpoint patterns are type-disjoint cannot be the same edge either,
-   *   whatever their types.</li>
-   * </ul>
-   *
-   * @param clausePatterns the comma-separated pattern parts of the MATCH clause being planned
-   * @param patternIndex   index in {@code clausePatterns} of the part being planned
-   *
-   * @return boolean array, true at index i if hop i of that part must bind its edge
-   */
-  private boolean[] computeHopEdgeTrackingNeeds(final List<PathPattern> clausePatterns, final int patternIndex) {
-    final PathPattern pathPattern = clausePatterns.get(patternIndex);
-    final boolean[] needs = new boolean[pathPattern.getRelationshipCount()];
-
-    for (int i = 0; i < needs.length; i++) {
-      for (int p = 0; p < clausePatterns.size() && !needs[i]; p++) {
-        final PathPattern other = clausePatterns.get(p);
-        for (int j = 0; j < other.getRelationshipCount(); j++) {
-          if (p == patternIndex && i == j)
-            continue;
-          if (hopsCanMatchTheSameEdge(pathPattern, i, other, j)) {
-            needs[i] = true;
-            break;
-          }
-        }
-      }
-    }
-    return needs;
-  }
-
-  /**
-   * Whether two hops of the same MATCH clause could bind the same physical edge, and so have to be compared
-   * against each other for relationship uniqueness. Conservative: it answers yes unless the schema proves
-   * otherwise, because a wrong no silently returns rows Cypher forbids.
-   */
-  private boolean hopsCanMatchTheSameEdge(final PathPattern patternI, final int hopI, final PathPattern patternJ,
-      final int hopJ) {
-    final RelationshipPattern relI = patternI.getRelationship(hopI);
-    final RelationshipPattern relJ = patternJ.getRelationship(hopJ);
-
-    // A hop capped at zero edges - [*0..0] - binds none, so it has nothing to share with anybody.
-    if (bindsNoEdge(relI) || bindsNoEdge(relJ))
-      return false;
-
-    // A GQL quantified group (issue #4531) binds whatever its inner pattern's own hops bind, but the
-    // synthetic hop standing in for it carries PLACEHOLDER types and direction, not the inner ones -
-    // neither test below can say anything true about it. Answer conservatively here rather than let
-    // those placeholders decide it indirectly, which is what QuantifiedPathPattern's class javadoc asks
-    // of every loop over getRelationships(). This is load-bearing: a "no" would let
-    // computeHopEdgeTrackingNeeds drop the sibling hop's relationship variable, and without it on the
-    // row QuantifiedPathStep#collectBoundRelationships cannot see that edge and the group would reuse
-    // it, breaking relationship isomorphism.
-    if (relI instanceof QuantifiedPathPattern || relJ instanceof QuantifiedPathPattern)
-      return true;
-
-    if (relI.hasTypes() && relJ.hasTypes() && edgeTypesAreDisjoint(relI.getTypes(), relJ.getTypes()))
-      return false;
-
-    return !areHopsDisjointByEndpointLabels(patternI, hopI, patternJ, hopJ);
-  }
-
-  /**
-   * Whether no edge in the schema can satisfy both type lists. An edge carries exactly one type, so each list
-   * is a disjunction and the two are disjoint only when every pair of alternatives is.
-   */
-  private boolean edgeTypesAreDisjoint(final List<String> typesI, final List<String> typesJ) {
-    for (final String typeI : typesI)
-      for (final String typeJ : typesJ)
-        if (!labelsAreTypeDisjoint(typeI, typeJ))
-          return false;
-    return true;
-  }
-
-  /**
-   * Every relationship variable a MATCH clause writes, whether or not this clause is the one that binds it.
-   * <p>
-   * The other half of the uniqueness scope, alongside the variables the clause binds. A relationship variable
-   * an earlier clause already bound - a {@code CALL}'s yield, a {@code WITH} - is still one of this clause's
-   * relationship patterns when the clause names it again, so it is a co-participant the clause's other
-   * patterns must be distinct from. The freshly-bound set alone cannot say so: it deliberately omits an
-   * already-bound name, because {@code OPTIONAL MATCH} nulls what it lists and must not null a carried
-   * binding.
-   */
-  private static Set<String> clauseRelationshipVariables(final MatchClause matchClause) {
-    if (!matchClause.hasPathPatterns())
-      return Set.of();
-    Set<String> variables = null;
-    for (final PathPattern pathPattern : matchClause.getPathPatterns())
-      for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
-        final String variable = relationship.getVariable();
-        if (variable != null && !variable.isEmpty()) {
-          if (variables == null)
-            variables = new HashSet<>();
-          variables.add(variable);
-        }
-        if (relationship instanceof QuantifiedPathPattern quantified) {
-          if (variables == null)
-            variables = new HashSet<>();
-          // A group's variables are its node ones as well as its relationship ones, and both are taken, exactly
-          // as the clause's own variable set takes them. Nothing is read from a name the row holds a vertex
-          // under: every consumer of this set asks whether the value is an Edge first.
-          variables.addAll(quantified.getGroupVariables());
-        }
-      }
-    return variables == null ? Set.of() : variables;
-  }
-
-  /**
-   * Checks if two hops of the same MATCH clause - each one identified by its pattern part and its index
-   * inside it, so the pair may straddle a comma - are guaranteed to match different physical edges based
-   * on the vertex labels at their edge endpoints.
-   * <p>
-   * An edge has exactly one OUT vertex and one IN vertex. If we can prove that the OUT vertex
-   * (or IN vertex) for hop i must be of a different type than for hop j, the edges are distinct.
-   * <p>
-   * Uses the pattern direction to map pattern nodes to edge OUT/IN endpoints:
-   * <ul>
-   *   <li>OUT direction: edge OUT = source node (node[i]), edge IN = target node (node[i+1])</li>
-   *   <li>IN direction: edge OUT = target node (node[i+1]), edge IN = source node (node[i])</li>
-   *   <li>BOTH direction: cannot determine mapping → conservative (not disjoint)</li>
-   *   <li>a hop that can span more than one edge: the mapping describes the whole path, not one edge
-   *   → conservative (not disjoint)</li>
-   * </ul>
-   */
-  private boolean areHopsDisjointByEndpointLabels(final PathPattern patternI, final int hopI,
-      final PathPattern patternJ, final int hopJ) {
-    final RelationshipPattern relI = patternI.getRelationship(hopI);
-    final RelationshipPattern relJ = patternJ.getRelationship(hopJ);
-
-    // A variable-length hop's endpoint patterns constrain its first and last edge only: everything in
-    // between starts and ends at a node the pattern says nothing about, so proving the declared endpoints
-    // disjoint proves nothing about those edges. Only a hop pinned to a single edge can be argued about
-    // this way; the type proof above stays valid, since every edge of the hop must match its type list.
-    if (spansMoreThanOneEdge(relI) || spansMoreThanOneEdge(relJ))
-      return false;
-
-    final Direction dirI = relI.getDirection();
-    final Direction dirJ = relJ.getDirection();
-
-    // BOTH direction: can't determine which node is the edge's OUT/IN vertex
-    if (dirI == Direction.BOTH || dirJ == Direction.BOTH)
-      return false;
-
-    // Map pattern nodes to edge endpoints based on direction
-    final NodePattern edgeOutI = dirI == Direction.OUT ? patternI.getNode(hopI) : patternI.getNode(hopI + 1);
-    final NodePattern edgeOutJ = dirJ == Direction.OUT ? patternJ.getNode(hopJ) : patternJ.getNode(hopJ + 1);
-    final NodePattern edgeInI = dirI == Direction.OUT ? patternI.getNode(hopI + 1) : patternI.getNode(hopI);
-    final NodePattern edgeInJ = dirJ == Direction.OUT ? patternJ.getNode(hopJ + 1) : patternJ.getNode(hopJ);
-
-    // If the OUT vertex labels are type-disjoint, the edges are different
-    if (nodeLabelsAreTypeDisjoint(edgeOutI, edgeOutJ))
-      return true;
-
-    // If the IN vertex labels are type-disjoint, the edges are different
-    return nodeLabelsAreTypeDisjoint(edgeInI, edgeInJ);
-  }
-
-  /** Whether the hop is pinned to zero edges, and so binds none at all. */
-  private static boolean bindsNoEdge(final RelationshipPattern rel) {
-    final Integer maxHops = rel.getMaxHops();
-    return rel.isVariableLength() && maxHops != null && maxHops == 0;
-  }
-
-  /** Whether the hop can bind more than one edge, so its declared endpoints are not one edge's endpoints. */
-  private static boolean spansMoreThanOneEdge(final RelationshipPattern rel) {
-    if (!rel.isVariableLength())
-      return false;
-    final Integer maxHops = rel.getMaxHops();
-    return maxHops == null || maxHops > 1;
-  }
-
-  /**
-   * Checks whether two node patterns have labels that are type-disjoint in the schema,
-   * meaning no vertex can match both patterns simultaneously.
-   * <p>
-   * Two labels are disjoint if neither is a supertype/subtype of the other AND no type
-   * in the schema is a subtype of both (which would allow a vertex to match both labels).
-   * <p>
-   * A node can write more than one label, and this is the one place where reading only the first of
-   * them can go wrong in <em>either</em> direction, because the answer is a proof rather than a
-   * filter: the caller uses it to conclude that two hops cannot be the same edge, so a wrong "yes"
-   * drops matches (issue #6322). The two spellings are therefore taken apart:
-   * <ul>
-   *   <li>{@code (a:A:B)} requires both, so proving <em>any</em> of its labels disjoint from any of
-   *   the other node's requirements proves the nodes disjoint;</li>
-   *   <li>{@code (a:A|B)} requires either, so the pattern is only disjoint when <em>every</em>
-   *   alternative is.</li>
-   * </ul>
-   * Reading the first label alone answers the conjunction too narrowly, which merely misses an
-   * opportunity, and the disjunction too widely, which is the wrong answer.
-   */
-  private boolean nodeLabelsAreTypeDisjoint(final NodePattern node1, final NodePattern node2) {
-    if (!node1.hasLabels() || !node2.hasLabels())
-      return false; // Without labels, can't prove disjointness
-
-    // Every alternative of node1 must be disjoint from every alternative of node2. A conjunction is
-    // a single alternative listing all its labels; a disjunction is one alternative per label.
-    for (final List<String> alternative1 : labelAlternatives(node1))
-      for (final List<String> alternative2 : labelAlternatives(node2))
-        if (!alternativesAreTypeDisjoint(alternative1, alternative2))
-          return false;
-
-    return true;
-  }
-
-  /**
-   * The label sets a node pattern accepts: one set holding every label for a conjunction, one
-   * single-label set per alternative for a disjunction.
-   */
-  private static List<List<String>> labelAlternatives(final NodePattern node) {
-    if (!node.isLabelDisjunction())
-      return List.of(node.getLabels());
-
-    final List<List<String>> alternatives = new ArrayList<>(node.getLabels().size());
-    for (final String label : node.getLabels())
-      alternatives.add(List.of(label));
-    return alternatives;
-  }
-
-  /**
-   * Whether two conjunctions of labels cannot be satisfied by the same vertex, which holds as soon as
-   * one label of the first is type-disjoint from one label of the second.
-   */
-  private boolean alternativesAreTypeDisjoint(final List<String> labels1, final List<String> labels2) {
-    for (final String label1 : labels1)
-      for (final String label2 : labels2)
-        if (labelsAreTypeDisjoint(label1, label2))
-          return true;
-    return false;
-  }
-
-  /** Whether no vertex in the schema can carry both labels. */
-  private boolean labelsAreTypeDisjoint(final String label1, final String label2) {
-    if (label1.equals(label2))
-      return false; // Same label → not disjoint
-
-    if (!database.getSchema().existsType(label1) || !database.getSchema().existsType(label2))
-      return false; // Unknown type → conservative
-
-    final DocumentType type1 = database.getSchema().getType(label1);
-    final DocumentType type2 = database.getSchema().getType(label2);
-
-    // Direct hierarchy check: if one extends the other, not disjoint
-    if (type1.instanceOf(label2) || type2.instanceOf(label1))
-      return false;
-
-    // Check for common subtypes: if any type extends both, a vertex could match both labels
-    for (final DocumentType schemaType : database.getSchema().getTypes())
-      if (schemaType.instanceOf(label1) && schemaType.instanceOf(label2))
-        return false;
-
-    return true;
-  }
-
-  /**
-   * Attempts to optimize a linear chain MATCH with {@code RETURN count(*)} into a
-   * CSR count-push-down step that avoids materializing intermediate rows.
-   * <p>
-   * Detects pattern:
-   * <pre>
-   *   MATCH (a:A)-[:T1]->(b:B)-[:T2]->(c:C) ... RETURN count(*) AS alias
-   * </pre>
-   * <p>
-   * Requirements:
-   * <ul>
-   *   <li>Exactly one non-optional MATCH clause with exactly one path pattern</li>
-   *   <li>No WHERE clause (neither MATCH-level nor statement-level)</li>
-   *   <li>RETURN has exactly one item: count(*)</li>
-   *   <li>At least one relationship in the path (otherwise use TypeCountStep)</li>
-   *   <li>All relationships are fixed-length and anonymous (no edge variables)</li>
-   *   <li>No path variable</li>
-   *   <li>No other clauses (WITH, CREATE, etc.)</li>
-   * </ul>
-   *
-   * @return optimized CountChainPathsStep if pattern matches, null otherwise
-   */
-  /**
-   * Checks if the clause at the given index in the clause list is followed by a RETURN clause
-   * that contains only count(*) aggregations (no property access needed from procedure results).
-   * Used to enable the count-only fast path in CallStep.
-   */
-  /**
-   * Tells whether any clause after {@code clauseIndex} reads the graph, which makes the updating
-   * clause at {@code clauseIndex} eager with respect to that read (issue #6922).
-   * <p>
-   * The pipeline pulls in batches of 100 rows, so a write step that applies one batch of writes per
-   * pull lets a following reader observe a snapshot taken at an arbitrary batch boundary rather than
-   * the pre- or post-write graph. openCypher resolves the same read/write conflict by making the
-   * update eager; this predicate decides when to pay for that.
-   * <p>
-   * The set is deliberately conservative on CALL: a procedure is opaque here, so any procedure call
-   * after the update counts as a read - which is what {@code CALL meta.stats()} in issue #6922 is.
-   * SUBQUERY counts because a CALL { ... } block can contain a MATCH.
-   * <p>
-   * A later FOREACH counts only when its own body reads. MATCH and CALL are not valid inside a FOREACH
-   * body at all, so that means a MERGE (at any nesting depth), or an expression that reads: the list
-   * the FOREACH iterates, or - because the grammar lets a general expression stand wherever a value
-   * does - a CREATE property value, a SET right-hand side, or a DELETE/REMOVE target. Those clauses
-   * act on variables the row already carries, but the values they compute need not.
-   * <p>
-   * A terminal RETURN's ORDER BY is deliberately NOT scanned. It is parsed onto the statement rather
-   * than onto the ReturnClause, and unlike the WITH case just below it is unreachable: OrderByStep
-   * materializes its whole input before the comparator that evaluates those expressions ever runs, so
-   * the FOREACH has already finished by then no matter what this predicate answered.
-   * <p>
-   * RETURN, WITH and UNWIND are not reads in themselves - they project rows the pipeline already
-   * produced - but the expressions they carry can be. {@code EXISTS { }}, {@code COUNT { }} and
-   * {@code COLLECT { }} run a real query against the live graph per row, and a pattern predicate,
-   * pattern comprehension or shortestPath() traverses it, so those clauses are scanned for such an
-   * expression instead of being waved through on their clause type alone.
-   *
-   * @param clausesInOrder the query's clauses in textual order
-   * @param clauseIndex    index of the updating clause, or a negative value when it is not in the list
-   */
-  private boolean graphReadFollows(final List<ClauseEntry> clausesInOrder, final int clauseIndex) {
-    if (clauseIndex < 0)
-      return false;
-    for (int i = clauseIndex + 1; i < clausesInOrder.size(); i++) {
-      final ClauseEntry laterClause = clausesInOrder.get(i);
-      switch (laterClause.getType()) {
-      case MATCH:
-      case MERGE:
-      case CALL:
-      case SUBQUERY:
-        return true;
-      case FOREACH:
-        if (foreachBodyReadsGraph(laterClause.getTypedClause()))
-          return true;
-        break;
-      case RETURN:
-        if (returnItemsReadGraph(((ReturnClause) laterClause.getClause()).getReturnItems()))
-          return true;
-        break;
-      case WITH:
-        final WithClause withClause = laterClause.getTypedClause();
-        if (returnItemsReadGraph(withClause.getItems()))
-          return true;
-        if (withClause.getWhereClause() != null
-            && expressionReadsGraph(withClause.getWhereClause().getConditionExpression()))
-          return true;
-        if (withClause.getOrderByClause() != null)
-          for (final OrderByClause.OrderByItem orderByItem : withClause.getOrderByClause().getItems())
-            if (expressionReadsGraph(orderByItem.getExpressionAST()))
-              return true;
-        break;
-      case UNWIND:
-        if (expressionReadsGraph(((UnwindClause) laterClause.getClause()).getListExpression()))
-          return true;
-        break;
-      case SET:
-        if (setItemsReadGraph(laterClause.getTypedClause()))
-          return true;
-        break;
-      case REMOVE:
-        if (removeItemsReadGraph(laterClause.getTypedClause()))
-          return true;
-        break;
-      default:
-        break;
-      }
-    }
-    return false;
-  }
-
-  /**
-   * Tells whether a SET clause reads the graph. Every right-hand side counts - the assigned value, an expression
-   * target, a dynamic property key, and a Cypher 25 dynamic label ({@code SET n:$(expr)}, issue #7059) - because
-   * each is evaluated per row against the live graph. Shared by {@link #graphReadFollows(List, int)} and
-   * {@link #foreachBodyReadsGraph(ForeachClause)} so a SET is classified the same wherever it sits.
-   */
-  private boolean setItemsReadGraph(final SetClause setClause) {
-    for (final SetClause.SetItem setItem : setClause.getItems())
-      if (expressionReadsGraph(setItem.getValueExpression()) || expressionReadsGraph(setItem.getKeyExpression())
-          || expressionReadsGraph(setItem.getTargetExpression())
-          || expressionsReadGraph(setItem.getLabelExpressions()))
-        return true;
-    return false;
-  }
-
-  /** {@link #setItemsReadGraph(SetClause)}, for the dynamic key and dynamic label of a REMOVE clause. */
-  private boolean removeItemsReadGraph(final RemoveClause removeClause) {
-    for (final RemoveClause.RemoveItem removeItem : removeClause.getItems())
-      if (expressionReadsGraph(removeItem.getKeyExpression())
-          || expressionsReadGraph(removeItem.getLabelExpressions()))
-        return true;
-    return false;
-  }
-
-  /**
-   * Tells whether a FOREACH reads the graph: a MERGE in its body at any nesting depth, or a read in
-   * the list expression it iterates over. Used by {@link #graphReadFollows(List, int)} so that a read
-   * tucked inside a following FOREACH arms the eager mode just like a bare one would (issue #6922).
-   */
-  private boolean foreachBodyReadsGraph(final ForeachClause foreachClause) {
-    // The list a FOREACH drives off is an expression like any other: it can be a pattern
-    // comprehension or hold a subquery, and it is evaluated per row against the live graph.
-    if (expressionReadsGraph(foreachClause.getListExpression()))
-      return true;
-    for (final ClauseEntry innerClause : foreachClause.getInnerClauses()) {
-      switch (innerClause.getType()) {
-      case MERGE:
-        return true;
-      case FOREACH:
-        if (foreachBodyReadsGraph(innerClause.getTypedClause()))
-          return true;
-        break;
-      case CREATE:
-        if (createValuesReadGraph(innerClause.getTypedClause()))
-          return true;
-        break;
-      case SET:
-        if (setItemsReadGraph(innerClause.getTypedClause()))
-          return true;
-        break;
-      case REMOVE:
-        if (removeItemsReadGraph(innerClause.getTypedClause()))
-          return true;
-        break;
-      case DELETE:
-        for (final Expression deleteExpression : ((DeleteClause) innerClause.getClause()).getExpressions())
-          if (expressionReadsGraph(deleteExpression))
-            return true;
-        break;
-      default:
-        break;
-      }
-    }
-    return false;
-  }
-
-  /**
-   * Tells whether a CREATE inside a FOREACH body reads the graph through one of its property values.
-   * <p>
-   * The pattern itself creates rather than matches, but the grammar lets a general expression stand
-   * as a property value, and a general expression can be {@code count { ... }}: in
-   * {@code FOREACH (x IN [1] | CREATE (:S {n: count {{ MATCH (m:L1) }}}))} the value is evaluated per
-   * row against the live graph, which makes the FOREACH before it a reader after all.
-   */
-  private boolean createValuesReadGraph(final CreateClause createClause) {
-    for (final PathPattern pathPattern : createClause.getPathPatterns()) {
-      for (final NodePattern nodePattern : pathPattern.getNodes())
-        if (propertyValuesReadGraph(nodePattern.getProperties()) || expressionsReadGraph(nodePattern.getDynamicLabels()))
-          return true;
-      for (final RelationshipPattern relationshipPattern : pathPattern.getRelationships())
-        if (propertyValuesReadGraph(relationshipPattern.getProperties()))
-          return true;
-    }
-    return false;
-  }
-
-  /**
-   * Tells whether any value of an inline property map reads the graph. The map holds already-evaluated
-   * literals alongside unevaluated {@code Expression} nodes, so every value is offered to the detector
-   * and a non-expression simply answers false.
-   */
-  private boolean propertyValuesReadGraph(final Map<String, Object> properties) {
-    if (properties == null)
-      return false;
-    for (final Object value : properties.values())
-      if (expressionReadsGraph(value))
-        return true;
-    return false;
-  }
-
-  private boolean expressionsReadGraph(final List<Expression> expressions) {
-    if (expressions == null)
-      return false;
-    for (final Expression expression : expressions)
-      if (expressionReadsGraph(expression))
-        return true;
-    return false;
-  }
-
-  private boolean returnItemsReadGraph(final List<ReturnClause.ReturnItem> returnItems) {
-    for (final ReturnClause.ReturnItem returnItem : returnItems)
-      if (expressionReadsGraph(returnItem.getExpression()))
-        return true;
-    return false;
-  }
-
-  /**
-   * Tells whether an expression tree holds anything that goes back to the graph while the row is
-   * being projected: a subquery expression ({@code EXISTS { }}, {@code COUNT { }}, {@code COLLECT { }},
-   * which all run a real query per row through {@code CorrelatedSubqueryRunner}) or a pattern that is
-   * traversed ({@code (n)-->()} as a predicate, a pattern comprehension, {@code shortestPath()}).
-   * Used by {@link #graphReadFollows(List, int)} for issue #6922.
-   */
-  private boolean expressionReadsGraph(final Object expression) {
-    if (expression == null)
-      return false;
-    final GraphReadDetector detector = new GraphReadDetector();
-    detector.rewrite(expression);
-    return detector.found;
-  }
-
-  /**
-   * Walks an expression tree looking for a node that reads the graph, reusing {@link ExpressionRewriter}'s
-   * traversal instead of re-deriving one: the check sits in the {@code rewrite} entry point every node
-   * passes through, so it also catches the expression types the rewriter's own dispatch does not know
-   * (COUNT and COLLECT subqueries among them). Nothing is rewritten - every visit returns its input.
-   * <p>
-   * Eighteen of the base class's visits return without recursing into what they wrap, and each one can
-   * hide a real case here: {@code size(collect {{ ... }})} behind {@code visitFunctionCall}, and
-   * {@code WHERE exists {{ ... }}} behind the boolean coercion/wrapper pair. Every one is overridden
-   * below rather than filled in on the shared base class, where every other rewriter would inherit a
-   * traversal change none of them asked for. {@code visitUnknown} then closes the remaining hole: a
-   * type the base dispatch does not know at all counts as a read rather than as a leaf.
-   */
-  private static final class GraphReadDetector extends ExpressionRewriter {
-    private boolean found = false;
-
-    @Override
-    public Object rewrite(final Object expression) {
-      if (found || expression == null)
-        return expression;
-      if (expression instanceof ExistsExpression || expression instanceof CountExpression
-          || expression instanceof CollectExpression || expression instanceof PatternPredicateExpression
-          || expression instanceof PatternComprehensionExpression || expression instanceof ShortestPathExpression) {
-        found = true;
-        return expression;
-      }
-      // The general expression parser builds this for a top-level AND/OR/XOR/NOT, so it is far too
-      // common to leave to the conservative visitUnknown default: doing so would arm the eager mode
-      // behind every `RETURN a AND b` following a FOREACH, whether or not anything there reads.
-      if (expression instanceof TernaryLogicalExpression ternary) {
-        rewrite(ternary.getLeft());
-        if (!found)
-          rewrite(ternary.getRight());
-        return expression;
-      }
-      return super.rewrite(expression);
-    }
-
-    /**
-     * Fails CLOSED where the base class fails open: an expression type {@link ExpressionRewriter}'s
-     * dispatch does not know is treated as a possible read rather than waved through.
-     * <p>
-     * For the rewriters the base class was written for, an unreached subtree costs an optimization.
-     * Here it costs correctness - a missed read leaves the FOREACH streaming and the query answers
-     * from a batch-boundary snapshot - so the two defaults have to differ. This also covers
-     * {@code CypherExpressionBuilder.ChainedPropertyAccessExpression} (package-private, so it cannot
-     * be dispatched on by type from here) and any {@code Expression} subtype added later, which would
-     * otherwise each need their own fix to this class.
-     */
-    @Override
-    protected Object visitUnknown(final Object expression) {
-      found = true;
-      return expression;
-    }
-
-    @Override
-    protected Expression visitFunctionCall(final FunctionCallExpression expr) {
-      return descend(expr, expr.getArguments());
-    }
-
-    @Override
-    protected BooleanExpression visitBooleanCoercion(final BooleanCoercionExpression expr) {
-      return descend(expr, expr.getExpression());
-    }
-
-    @Override
-    protected Expression visitBooleanWrapper(final BooleanWrapperExpression expr) {
-      return descend(expr, expr.getBooleanExpression());
-    }
-
-    @Override
-    protected Expression visitCase(final CaseExpression expr) {
-      rewrite(expr.getCaseExpression());
-      for (final CaseAlternative alternative : expr.getAlternatives()) {
-        rewrite(alternative.getWhenExpression());
-        rewrite(alternative.getThenExpression());
-      }
-      return descend(expr, expr.getElseExpression());
-    }
-
-    @Override
-    protected Expression visitList(final ListExpression expr) {
-      return descend(expr, expr.getElements());
-    }
-
-    @Override
-    protected Expression visitMap(final MapExpression expr) {
-      return descend(expr, expr.getEntries().values());
-    }
-
-    @Override
-    protected Expression visitMapProjection(final MapProjectionExpression expr) {
-      for (final MapProjectionExpression.ProjectionElement element : expr.getElements())
-        rewrite(element.getExpression());
-      return expr;
-    }
-
-    @Override
-    protected Expression visitListComprehension(final ListComprehensionExpression expr) {
-      rewrite(expr.getListExpression());
-      rewrite(expr.getWhereExpression());
-      return descend(expr, expr.getMapExpression());
-    }
-
-    @Override
-    protected Expression visitListPredicate(final ListPredicateExpression expr) {
-      rewrite(expr.getListExpression());
-      return descend(expr, expr.getWhereExpression());
-    }
-
-    @Override
-    protected Expression visitReduce(final ReduceExpression expr) {
-      rewrite(expr.getInitialValue());
-      rewrite(expr.getListExpression());
-      return descend(expr, expr.getReduceExpression());
-    }
-
-    @Override
-    protected Expression visitAllReduce(final AllReduceExpression expr) {
-      rewrite(expr.getInitialValue());
-      rewrite(expr.getListExpression());
-      rewrite(expr.getReduceExpression());
-      return descend(expr, expr.getPredicateExpression());
-    }
-
-    @Override
-    protected Expression visitListIndex(final ListIndexExpression expr) {
-      rewrite(expr.getListExpression());
-      return descend(expr, expr.getIndexExpression());
-    }
-
-    @Override
-    protected Expression visitListSlice(final ListSliceExpression expr) {
-      rewrite(expr.getListExpression());
-      rewrite(expr.getFromExpression());
-      return descend(expr, expr.getToExpression());
-    }
-
-    @Override
-    protected Expression visitArithmetic(final ArithmeticExpression expr) {
-      rewrite(expr.getLeft());
-      return descend(expr, expr.getRight());
-    }
-
-    @Override
-    protected BooleanExpression visitIn(final InExpression expr) {
-      rewrite(expr.getExpression());
-      return descend(expr, expr.getList());
-    }
-
-    @Override
-    protected BooleanExpression visitIsNull(final IsNullExpression expr) {
-      return descend(expr, expr.getExpression());
-    }
-
-    @Override
-    protected BooleanExpression visitStringMatch(final StringMatchExpression expr) {
-      rewrite(expr.getExpression());
-      return descend(expr, expr.getPattern());
-    }
-
-    @Override
-    protected BooleanExpression visitRegex(final RegexExpression expr) {
-      rewrite(expr.getExpression());
-      return descend(expr, expr.getPattern());
-    }
-
-    @Override
-    protected BooleanExpression visitLabelCheck(final LabelCheckExpression expr) {
-      return descend(expr, expr.getVariableExpression());
-    }
-
-    private <T> T descend(final T expr, final Object child) {
-      rewrite(child);
-      return expr;
-    }
-
-    private <T> T descend(final T expr, final Collection<? extends Object> children) {
-      for (final Object child : children)
-        rewrite(child);
-      return expr;
-    }
-  }
-
-  private boolean isFollowedByCountOnlyReturn(final List<ClauseEntry> clausesInOrder, final int callIndex) {
+  boolean isFollowedByCountOnlyReturn(final List<ClauseEntry> clausesInOrder, final int callIndex) {
     if (callIndex < 0)
       return false;
     final ReturnClause returnClause = statement.getReturnClause();
@@ -6204,12 +2347,13 @@ public class CypherExecutionPlan {
       if (type != ClauseEntry.ClauseType.RETURN)
         return false; // There's a WITH, ORDER BY, etc. between CALL and RETURN
     }
-    // Check that ALL return items are aggregation functions (count, sum, avg, etc.)
-    // and none access individual row properties
+    // Check that ALL return items are count(*): the fast path replaces the procedure rows with empty ones, so any
+    // aggregate that reads a yielded column (count(DISTINCT x), max(x), sum(x)...) would see nothing (issue #9341)
     for (final ReturnClause.ReturnItem item : returnClause.getReturnItems()) {
       if (!(item.getExpression() instanceof FunctionCallExpression func))
         return false;
-      if (!func.isAggregation())
+      if (!"count".equalsIgnoreCase(func.getFunctionName()) || func.isDistinct() || func.getArguments().size() != 1
+          || !(func.getArguments().get(0) instanceof StarExpression))
         return false;
     }
     return true;
@@ -6233,9 +2377,67 @@ public class CypherExecutionPlan {
     final FunctionCallExpression func = (FunctionCallExpression) item.getExpression();
     if (!"count".equals(func.getFunctionName()))
       return null;
-    if (func.getArguments().size() != 1 || !(func.getArguments().get(0) instanceof StarExpression))
+    if (func.getArguments().size() != 1)
       return null;
-    return item.getAlias() != null ? item.getAlias() : "count(*)";
+    final Expression argument = func.getArguments().get(0);
+    if (argument instanceof StarExpression)
+      return item.getAlias() != null ? item.getAlias() : "count(*)";
+    // count(e) skips only the rows where e is null, and a variable a non-optional MATCH binds is never null there: it counts
+    // the rows count(*) does (issue #9600). DISTINCT is a different question.
+    if (argument instanceof VariableExpression variable && !func.isDistinct() && isBoundByEveryRow(variable.getVariableName()))
+      return item.getOutputName();
+    return null;
+  }
+
+  /**
+   * Whether a node or relationship position of a non-optional MATCH binds the name, so no matched row carries it as null.
+   * Sound only for what {@link #isMatchReturnOnlyStatement()} admits: with no WITH, UNWIND or CALL nothing can bind the name
+   * again before the RETURN. A quantified group's own variables are not positions of the outer path and are not found here.
+   */
+  private boolean isBoundByEveryRow(final String name) {
+    if (statement.getMatchClauses() == null)
+      return false;
+    for (final MatchClause match : statement.getMatchClauses()) {
+      if (match.isOptional() || !match.hasPathPatterns())
+        continue;
+      for (final PathPattern path : match.getPathPatterns()) {
+        for (int i = 0; i <= path.getRelationshipCount(); i++)
+          if (name.equals(path.getNode(i).getVariable()))
+            return true;
+        for (int i = 0; i < path.getRelationshipCount(); i++)
+          if (name.equals(path.getRelationship(i).getVariable()))
+            return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Whether a relationship's variable is named nowhere else in the MATCH clauses, the case where naming it constrains
+   * nothing. A count push-down reads the statement only once {@link #isMatchReturnOnlyStatement()} and a count-only RETURN
+   * have settled that nothing else reads it, so a variable written once is as good as anonymous; one written twice is the
+   * same relationship at two positions, a join the operators do not express.
+   * <p>
+   * It reads the statement's MATCH clauses, not the clause a detector was handed: a clause joined from the statement's own
+   * parts holds the same relationships under the same names, and a name written in another clause is a join all the same.
+   */
+  boolean isNamedOnce(final String name) {
+    int occurrences = 0;
+    for (final MatchClause match : statement.getMatchClauses()) {
+      if (!match.hasPathPatterns())
+        continue;
+      for (final PathPattern path : match.getPathPatterns()) {
+        if (name.equals(path.getPathVariable()))
+          ++occurrences;
+        for (int i = 0; i <= path.getRelationshipCount(); i++)
+          if (name.equals(path.getNode(i).getVariable()))
+            ++occurrences;
+        for (int i = 0; i < path.getRelationshipCount(); i++)
+          if (name.equals(path.getRelationship(i).getVariable()))
+            ++occurrences;
+      }
+    }
+    return occurrences == 1;
   }
 
   /**
@@ -6248,7 +2450,7 @@ public class CypherExecutionPlan {
    * produces, by {@link #applySkipAndLimit}, so they do not disqualify a statement; {@code ORDER BY} still does,
    * because sorting by an aggregate alias is the ordinary pipeline's business.
    */
-  private boolean isMatchReturnOnlyStatement() {
+  boolean isMatchReturnOnlyStatement() {
     if (statement.getOrderByClause() != null)
       return false;
     if (statement.getClausesInOrder() == null)
@@ -6266,7 +2468,7 @@ public class CypherExecutionPlan {
    * <p>
    * They used to be two independent detectors reached from different places: {@code tryOptimizeCountStar} from
    * {@link #execute()}, before the optimizer dispatch, and {@code tryCreateTypeCountOptimization} only from
-   * {@link #buildExecutionStepsWithOrder}, which a top-level query reaches only when the optimizer declines it. A
+   * {@link CypherStepBuilder#buildExecutionStepsWithOrder}, which a top-level query reaches only when the optimizer declines it. A
    * single-label {@code MATCH (m:Big) RETURN count(m)} satisfies the optimizer, so the O(1) counter was available to
    * a subquery body and not to the plainest counting query there is (issue #5715).
    * <p>
@@ -6277,7 +2479,7 @@ public class CypherExecutionPlan {
    *                      value of a {@code count()} it projects - what {@code COUNT { }} asks for. See
    *                      {@link #countPushDownAlias}.
    */
-  private AbstractExecutionStep tryCountPushDown(final CommandContext context, final boolean countRowsMode) {
+  AbstractExecutionStep tryCountPushDown(final CommandContext context, final boolean countRowsMode) {
     return tryCountPushDown(context, countRowsMode, SeedCorrelation.UNCORRELATED);
   }
 
@@ -6286,21 +2488,127 @@ public class CypherExecutionPlan {
    *                    chain operator can seed itself from a bound anchor, so a correlated body reaches that one
    *                    alone; an uncorrelated one reaches every detector, as before.
    */
-  private AbstractExecutionStep tryCountPushDown(final CommandContext context, final boolean countRowsMode,
+  AbstractExecutionStep tryCountPushDown(final CommandContext context, final boolean countRowsMode,
       final SeedCorrelation correlation) {
     if (!correlation.isSeedable())
       return null;
 
+    if (!correlation.isCorrelated()) {
+      // A WITH that only passes variables on changes no row count, so the push-downs read the statement with it
+      // folded away (issue #9597). A correlated body is left as it is: what the seed row binds is named by the body's
+      // own text, and a WITH that drops a seeded name makes the same name a new variable after it.
+      final CypherExecutionPlan folded = foldedCountPlan();
+      if (folded != null)
+        return folded.tryCountPushDown(context, countRowsMode, correlation);
+    }
+
     // The O(1) type counter answers "how many vertices carry this label", which is not a question a bound anchor
     // narrows: a seeded MATCH (q:Q) is one vertex tested against a label, not a count over the label.
-    AbstractExecutionStep step = correlation.isCorrelated() ? null : tryCreateTypeCountOptimization(context, countRowsMode);
+    AbstractExecutionStep step = correlation.isCorrelated() ? null : aggregationShortcuts.tryCreateTypeCountOptimization(context, countRowsMode);
     if (step == null && !countRowsMode && !correlation.isCorrelated())
-      step = tryCreateIndexMinMaxOptimization(context);
+      step = aggregationShortcuts.tryCreateIndexMinMaxOptimization(context);
+    // Asked before the pattern detectors, which are written for one connected pattern
+    if (step == null && !correlation.isCorrelated())
+      step = tryCartesianProductCount(context, countRowsMode);
     if (step == null)
       step = tryOptimizeCountStar(context, countRowsMode, correlation);
     if (step == null)
       return null;
     return applySkipAndLimit(step, context);
+  }
+
+  /**
+   * The plan of this statement with its pass-through {@code WITH} clauses folded away, which is what the count
+   * push-downs read (issue #9597); null when there is no {@code WITH} to fold or one that is not a pass-through. See
+   * {@link PassThroughWithFolder}.
+   */
+  private CypherExecutionPlan foldedCountPlan() {
+    // Computed without a lock: two threads racing only fold the same statement twice. The folded plan answers null
+    // here itself, because a statement with no WITH left folds to the very same statement, which ends the recursion
+    Optional<CypherExecutionPlan> folded = foldedCountPlan;
+    if (folded == null) {
+      final CypherStatement foldedStatement = countPushDownForm();
+      if (foldedStatement == statement)
+        folded = Optional.empty();
+      else {
+        final CypherExecutionPlan foldedPlan = new CypherExecutionPlan(database, foldedStatement, parameters, configuration, null,
+            expressionEvaluator);
+        CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.FOLDED_COUNT, foldedStatement);
+        foldedPlan.pipelinePlan = this;
+        folded = Optional.of(foldedPlan);
+      }
+      foldedCountPlan = folded;
+    }
+    return folded.orElse(null);
+  }
+
+  /**
+   * The statement the count push-downs read: the folded one, or this plan's own when there is nothing to fold or the fold
+   * is refused. A plan is built for every execution while the statement is cached, so the answer is kept on the statement
+   * (issue #9652): a statement no push-down takes used to fold itself again on every execution only to learn that.
+   */
+  private CypherStatement countPushDownForm() {
+    if (!(statement instanceof SimpleCypherStatement simple))
+      return statement;
+    CypherStatement form = simple.getCountPushDownForm();
+    if (form == null) {
+      final CypherStatement folded = PassThroughWithFolder.fold(statement);
+      form = folded != null ? folded : statement;
+      simple.setCountPushDownForm(form);
+    }
+    return form;
+  }
+
+  /**
+   * The count of a MATCH made of parts that share no variable, as the product of the parts' counts (issue #9596), or
+   * null when the statement is one part or its parts do not multiply (see {@link DisconnectedCountParts}).
+   * <p>
+   * Each part is counted by a plan of its own, with whatever that plan takes: a count push-down, or the row pipeline
+   * over the part alone. Either way the cost is the sum of the parts' costs instead of their product, which is the
+   * difference between three O(1) counts and building 4.9 billion rows.
+   */
+  private AbstractExecutionStep tryCartesianProductCount(final CommandContext context, final boolean countRowsMode) {
+    final String alias = countPushDownAlias(countRowsMode);
+    if (alias == null || !isMatchReturnOnlyStatement())
+      return null;
+    if (DatabaseLinks.hasLinks(database))
+      // The operators below count from the buckets and the statistics of this database, and an edge can end in a linked one
+      return null;
+    final List<CypherStatement> parts = DisconnectedCountParts.split(statement, hopEdges::hopsCanMatchTheSameEdge);
+    if (parts == null)
+      return null;
+
+    final List<ProductCountStep.Part> counted = new ArrayList<>(parts.size());
+    for (final CypherStatement part : parts) {
+      final CypherExecutionPlan partPlan = new CypherExecutionPlan(database, part, parameters, configuration, null,
+          expressionEvaluator);
+      partPlan.countPart = true;
+      CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.DISCONNECTED_COUNT_PART, part);
+      counted.add(new ProductCountStep.Part() {
+        @Override
+        public long count(final CommandContext ctx) {
+          return partPlan.countRows(new ResultInternal(), ctx);
+        }
+
+        @Override
+        public String describe(final int depth, final int indent) {
+          return partPlan.describeRowCount(depth, indent);
+        }
+      });
+    }
+    return new ProductCountStep(counted, alias, context);
+  }
+
+  /** How {@link #countRows} would count this statement's rows, for EXPLAIN: the push-down it takes, or the pipeline. */
+  private String describeRowCount(final int depth, final int indent) {
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    context.setInputParameters(parameters);
+    setupFunctionResolver(context);
+    final AbstractExecutionStep step = tryCountPushDown(context, true);
+    if (step != null)
+      return step.prettyPrint(depth, indent);
+    return "  ".repeat(Math.max(0, depth * indent)) + "+ ROW PIPELINE (the rows of this part are produced and counted)";
   }
 
   /**
@@ -6331,7 +2639,7 @@ public class CypherExecutionPlan {
     }
     if (statement.getLimit() != null) {
       final LimitStep limitStep =
-          new LimitStep(evaluator.evaluateSkipLimit(statement.getLimit(), new ResultInternal(), context), context);
+          stepBuilder.newLimitStep(evaluator.evaluateSkipLimit(statement.getLimit(), new ResultInternal(), context), context);
       limitStep.setPrevious(currentStep);
       currentStep = limitStep;
     }
@@ -6357,7 +2665,7 @@ public class CypherExecutionPlan {
    * Both detectors ask it, and it is one method rather than a branch in each of them for the reason this whole issue
    * exists: a precondition written down twice is a precondition that drifts.
    */
-  private String rowCountAlias() {
+  String rowCountAlias() {
     return returnPreservesRowCount() ? ROW_COUNT_ALIAS : null;
   }
 
@@ -6369,7 +2677,7 @@ public class CypherExecutionPlan {
    * <p>
    * <b>This is a wider shape than the one the ordinary push-down accepts</b>, which is a {@code RETURN} of exactly one
    * count item. {@code RETURN *} and a projection of several non-aggregating items are both accepted here, and both
-   * are outside what {@code CypherUncorrelatedSubqueryCountPushDownIssue5686Test} asserts
+   * are outside what {@code CypherCountPushDownRegressionTest.UncorrelatedSubqueryCountPushDown} asserts
    * {@link CypherReferencedVariables} models - that tie is about the other entry point and does not carry over to
    * this one. What makes the widening safe is that no projection can add or drop a row, so the row count is the match
    * count whatever the body names - the seed row included, since a seeded body's projection cannot change how many
@@ -6413,6 +2721,16 @@ public class CypherExecutionPlan {
     return false;
   }
 
+  /** Whether a path pattern of the MATCH clauses holds a relationship. */
+  private boolean hasRelationship() {
+    for (final MatchClause match : statement.getMatchClauses())
+      if (match.hasPathPatterns())
+        for (final PathPattern path : match.getPathPatterns())
+          if (path.getRelationshipCount() > 0)
+            return true;
+    return false;
+  }
+
   /** Whether every relationship of the MATCH clauses is written as an outgoing hop. */
   private boolean allRelationshipsOutgoing() {
     for (final MatchClause match : statement.getMatchClauses())
@@ -6432,13 +2750,28 @@ public class CypherExecutionPlan {
     final String alias = countPushDownAlias(countRowsMode);
     if (alias == null || !isMatchReturnOnlyStatement())
       return null;
-
-    // Count-push-down operators reason only about node labels and edge types; they cannot honor
-    // inline property filters (e.g. (a:Node {id: 1})) or dynamic labels on the pattern's nodes.
-    // If any node carries such a filter, skip all push-down detectors so the query falls back to
-    // the normal materialization pipeline, which applies the filter. See issue #5071.
-    if (hasInlineNodePropertyOrDynamicLabel())
+    if (DatabaseLinks.hasLinks(database))
+      // The operators below count from the buckets and the statistics of this database, and an edge can end in a linked one
       return null;
+
+    // Every operator below counts walks over edges: the edge count takes one hop, the chain at least one, the anti-join
+    // chain at least two, the star at least one arm, the triangle a three-hop cycle, the pair join a one-hop and a
+    // two-hop pattern, the joined chain the chain or anti-join over joined parts. A MATCH with no relationship is left to
+    // what was asked before this - the type count, the index min/max, the product of parts - or to the pipeline. A
+    // detector added below that can take one has to be asked before this check. Answered without reading the WHERE: a
+    // count of single nodes filtered on an indexed property is among the commonest statements there are, no detector
+    // below takes it, and each of them used to parse its WHERE on every execution to find that out (issue #9652)
+    if (!hasRelationship())
+      return null;
+
+    // A dynamic label is not a name any count operator can filter on, so the query falls back to the normal
+    // materialization pipeline, which applies it (issue #5071). An inline property filter (e.g. (a:Node {id: 1})) is a
+    // per-vertex predicate that the chain and star operators (issue #9595), the anti-join and the pair join (issue #9608)
+    // apply on top of the label; the triangle operator reasons only about labels and edge types, so it is not asked
+    // about a pattern carrying one.
+    if (hasDynamicLabel())
+      return null;
+    final boolean inlineProperties = hasInlineNodeProperty();
 
     // The operators read adjacency lists directly, in whichever direction their anchors call for: over an edge type
     // declared unidirectional that can be the incoming side, which no vertex stores. The chain operator walks an
@@ -6449,19 +2782,26 @@ public class CypherExecutionPlan {
     if (unidirectional && (correlation.isCorrelated() || !allRelationshipsOutgoing()))
       return null;
 
-    CountOp op = tryDetectChainCountStar(context.getDatabase(), correlation);
+    // The edge count reads totals rather than walking from an anchor, so it has nothing to seed from a bound name
+    CountOp op = correlation.isCorrelated() ? null : countStarShapes.tryDetectEdgeCountStar(context.getDatabase());
+    if (op == null)
+      op = countStarShapes.tryDetectChainCountStar(context.getDatabase(), correlation, context);
     // Only the chain operator can start its walk from an anchor the outer row bound. The star, triangle, pair-join
     // and anti-join ones all derive their anchor set from a label, so a correlated body is left to the ordinary
     // pipeline rather than answered over every vertex carrying that label (issue #5758).
     if (op == null && !correlation.isCorrelated() && !unidirectional) {
-      op = tryDetectAntiJoinChainCountStar();
+      op = countStarShapes.tryDetectAntiJoinChainCountStar(context);
       if (op == null)
-        op = tryDetectStarCountStar();
+        op = countStarShapes.tryDetectStarCountStar(context);
+      if (op == null && !inlineProperties)
+        op = countStarShapes.tryDetectTriangleCountStar();
+      if (op == null && !inlineProperties)
+        op = countStarShapes.tryDetectSingleTriangleCountStar();
       if (op == null)
-        op = tryDetectTriangleCountStar();
-      if (op == null)
-        op = tryDetectPairJoinCountStar();
+        op = countStarShapes.tryDetectPairJoinCountStar(context);
     }
+    if (op == null)
+      op = countStarShapes.tryDetectJoinedChainCountStar(context, correlation, unidirectional);
     if (op == null)
       return null;
 
@@ -6474,7 +2814,120 @@ public class CypherExecutionPlan {
     if (mandatoryPatternElementIsEmpty(context.getDatabase()))
       return new ConstantCountStep(0L, alias, context);
 
+    // Every operator above walks a label: the chain visits every vertex of its first node's label, the star every vertex of its
+    // central node's label, and an anchor's inline map or WHERE equality only filters what they visit. A statement whose
+    // ordinary plan starts from a selective index seek costs that seek and the expansion from it, the same at any graph size,
+    // which is what the same statement with sum(1) gets; pushed down it cost the whole label (issue #11680). A correlated body
+    // is seeded from the anchor its outer row bound, and a chain from the vertex a UNIQUE key pins (issue #11594), so neither
+    // has a label to walk: that walk costs the seek and the paths of one vertex, without a row per path.
+    if (!correlation.isCorrelated() && !(op instanceof PropagateChainOp chain && chain.isSeeded())
+        && pipelinePlan.ordinaryPlanSeeksASelectiveAnchor(context))
+      return null;
+
     return new CSRCountStep(op, alias, context);
+  }
+
+  /**
+   * Whether the ordinary plan of this statement starts from an index seek, or a lookup by id, that finds a few vertices of a
+   * label (issue #11680). That plan costs the seek and the expansion from what it finds, the same at any graph size, while a
+   * count push-down walks a whole label to reach the same answer.
+   * <p>
+   * The anchor is the one the ordinary plan actually starts from, so the answer is never "seekable" for a plan that would scan:
+   * the optimizer's own anchor when its physical plan runs, which an index-backed node always wins (issue #5306), and otherwise
+   * the first node of the first MATCH clause, which is where the pipeline of {@link CypherStepBuilder#buildExecutionSteps} and
+   * {@link CypherStepBuilder#buildExecutionStepsWithOrder} starts. Both are judged by {@link AnchorSelector}, the estimate the optimizer plans
+   * with, rather than by a second index matcher, and where that estimate cannot tell, by counting what the seek finds, see
+   * {@link #isSelectiveSeek}.
+   */
+  private boolean ordinaryPlanSeeksASelectiveAnchor(final CommandContext context) {
+    final StatisticsProvider statistics = new StatisticsProvider(database);
+    if (canUseOptimizedPhysicalPlan())
+      return isSelectiveSeek(physicalPlan.getAnchor(), statistics, context);
+
+    final List<MatchClause> matchClauses = statement.getMatchClauses();
+    if (matchClauses == null || matchClauses.isEmpty())
+      return false;
+    final MatchClause first = matchClauses.getFirst();
+    if (first.isOptional() || !first.hasPathPatterns())
+      return false;
+    final PathPattern path = first.getPathPatterns().getFirst();
+    if (path instanceof ShortestPathPattern)
+      return false;
+    final NodePattern node = path.getFirstNode();
+    // the pipeline reads the clause's own WHERE, or the statement's when the clause has none, exactly as here
+    final WhereClause where = first.hasWhereClause() ? first.getWhereClause() : statement.getWhereClause();
+    // a lookup by id finds one record at most
+    if (node.getVariable() != null && extractIdFilter(where, node.getVariable()) != null)
+      return true;
+    // so does one of a single hop's target, which the pipeline then starts from, or of its relationship (issue #12134)
+    if (path.getRelationshipCount() == 1) {
+      final String target = path.getLastNode().getVariable();
+      final String relationship = path.getRelationship(0).getVariable();
+      if ((target != null && extractIdFilter(where, target) != null) || (relationship != null
+          && extractIdFilter(where, relationship) != null))
+        return true;
+    }
+    // only a single static label lets the node step seek an index (MatchNodeStep.computeVertexIterator)
+    if (node.hasDynamicLabels() || !node.hasLabels() || node.getLabels().size() != 1)
+      return false;
+
+    // The node judged over its own pattern and WHERE alone: an OPTIONAL clause's predicates do not narrow where the pipeline starts
+    final LogicalPlan plan = LogicalPlan.fromAST(new SimpleCypherStatement("", List.of(new MatchClause(List.of(path), false, where)),
+        null, null, false, false, false));
+    statistics.collectStatistics(node.getLabels());
+    final LogicalNode firstNode = plan.getPatternNodes().values().iterator().next();
+    final AnchorSelection anchor = new AnchorSelector(statistics, new CostModel(statistics)).evaluateNodeDirect(firstNode, plan);
+    // the node step seeks an equality, never a range
+    return anchor != null && !anchor.isRangeScan() && !anchor.isTextSearch() && isSelectiveSeek(anchor, statistics, context);
+  }
+
+  /**
+   * Whether an anchor is an index seek that finds few vertices of the label it seeks (issues #11680, #11889).
+   * <ul>
+   * <li>An equality seek is when the optimizer's estimate says so: one row of a UNIQUE index whose whole key is bound, or fewer
+   * than one row in {@link #SELECTIVE_ANCHOR_LABEL_SHARE} of the label. That estimate is an average over the keys of a
+   * NOTUNIQUE index, so otherwise the entries of the key sought are counted, up to that share of the label.</li>
+   * <li>A range seek is when its entries, counted, are fewer than one in {@link #RANGE_ANCHOR_LABEL_SHARE} of the label: the
+   * optimizer estimates any range at a fixed share of the label whatever its bounds.</li>
+   * </ul>
+   * The entries are counted, with the parameters of this execution bound, by the operator the optimizer builds for the anchor,
+   * the very one its plan runs. The count stops at the cap and loads no record: it costs at most that many index entries read,
+   * against a push-down that walks the whole label. It does not catch what the operator refuses with (an index the schema no
+   * longer offers, a timeout): the plan was built from the schema it reads, and the seek would refuse the same way.
+   */
+  private static boolean isSelectiveSeek(final AnchorSelection anchor, final StatisticsProvider statistics,
+      final CommandContext context) {
+    // a TEXT index search is costed at a fixed share of the label, and its candidates are known only once its trigrams are read
+    if (anchor == null || !anchor.useIndex() || anchor.isTextSearch() || anchor.getNode() == null)
+      return false;
+    // a lookup by id finds one record per id at most
+    if (anchor.isIdSeek())
+      return true;
+    final LogicalNode node = anchor.getNode();
+    // the indexes of every type (#15730), weighed against every vertex the user may read: one that walks a type is no seek
+    if (anchor.isMultiTypeSeek())
+      return anchor.getMultiTypeSeek().walked() == 0
+          && Math.max(1L, anchor.getEstimatedCardinality()) * SELECTIVE_ANCHOR_LABEL_SHARE < statistics.getReadableVertexCardinality();
+    final long labelVertices = statistics.getMatchingVertexCardinality(node.getLabels(), node.isLabelDisjunction());
+    if (!anchor.isRangeScan()) {
+      final long rows = Math.max(1L, anchor.getEstimatedCardinality());
+      final IndexStatistics index = anchor.getIndex();
+      if (rows == 1L && index != null && index.isUnique() && anchor.getKeyValues().size() == index.getPropertyNames().size())
+        return true;
+      if (rows * SELECTIVE_ANCHOR_LABEL_SHARE < labelVertices)
+        return true;
+    }
+
+    final PhysicalOperator seek = new IndexSelectionRule(statistics, new CostModel(statistics)).createAnchorOperator(anchor);
+    if (seek instanceof NodeIndexRangeScan range) {
+      final long cap = labelVertices / RANGE_ANCHOR_LABEL_SHARE;
+      return cap > 0 && range.countEntries(context, cap) < cap;
+    }
+    if (seek instanceof NodeIndexSeek equality) {
+      final long cap = labelVertices / SELECTIVE_ANCHOR_LABEL_SHARE;
+      return cap > 0 && equality.countEntries(context, cap) < cap;
+    }
+    return false;
   }
 
   /**
@@ -6540,1235 +2993,84 @@ public class CypherExecutionPlan {
    * once by scanning the bucket, under its file lock; that cold start is paid by the first query to ask for the
    * count either way, and every one after it is O(1).
    * <p>
-   * It is only meaningful for a type whose instances <b>are</b> records: a LIGHTWEIGHT edge type keeps no edge
-   * record, so its counter is 0 while its edges exist in the vertices' edge lists, and it answers "not empty" here.
+   * It is only meaningful for a type whose instances <b>are</b> records: an edge type may keep no edge
+   * record (light edges, declared LIGHTWEIGHT or not), so its counter is 0 while its edges exist in the vertices' edge
+   * lists, and every edge type answers "not empty" here.
    * <p>
    * It is asked by name, and a name is not a namespace: a node label matches only vertices, but a document or edge
    * type may carry the same name, and a populated one of those answers "not empty" for a label no vertex has. That
    * costs the early-out and nothing else - the push-down then runs and computes the same 0, because it filters on
-   * the label's buckets, which hold no vertex either. {@link #tryCreateTypeCountOptimization} has to guard the
+   * the label's buckets, which hold no vertex either. {@link AggregationShortcutPlanner#tryCreateTypeCountOptimization} has to guard the
    * collision because it answers <i>from</i> the counter; this only decides whether to skip work.
    */
   private static boolean typeIsProvablyEmpty(final Database db, final String name) {
     final Schema schema = db.getSchema();
+    if (DatabaseLinks.hasLinks(schema))
+      return false;
     if (!schema.existsType(name))
       return true;
 
     final DocumentType type = schema.getType(name);
-    if (EdgeType.holdsLightweightEdges(type))
+    // an edge type with no record is not an empty one: light edges keep no record, and they exist in a type that never
+    // declared LIGHTWEIGHT as well (MutableVertex.newLightEdge accepts it, and so did the batch before #9383), so the
+    // flag only says where they are expected (#9389)
+    if (type.getType() == Edge.RECORD_TYPE)
       return false;
 
     return db.countType(name, true) == 0;
   }
 
   /**
-   * Returns true if any node in any MATCH path pattern carries an inline property filter
-   * (e.g. {@code {id: 1}} or {@code $props}) or a dynamic label. Such filters cannot be honored by
-   * the count-push-down operators, which key purely off node labels and edge types. See issue #5071.
+   * Returns true if any node in any MATCH path pattern carries a dynamic label, which no count-push-down operator can
+   * filter on: they key off node labels and edge types (issue #5071).
    */
-  private boolean hasInlineNodePropertyOrDynamicLabel() {
+  private boolean hasDynamicLabel() {
+    return anyMatchNode(NodePattern::hasDynamicLabels);
+  }
+
+  /**
+   * Returns true if any node in any MATCH path pattern carries an inline property filter (e.g. {@code {id: 1}} or
+   * {@code $props}). Every count operator but the triangle one applies it, as a per-vertex predicate (issues #9595, #9608).
+   */
+  private boolean hasInlineNodeProperty() {
+    return anyMatchNode(NodePattern::hasProperties);
+  }
+
+  private boolean anyMatchNode(final Predicate<NodePattern> test) {
     if (statement.getMatchClauses() == null)
       return false;
     for (final MatchClause mc : statement.getMatchClauses()) {
       if (!mc.hasPathPatterns())
         continue;
       for (final PathPattern pp : mc.getPathPatterns())
-        for (int i = 0; i <= pp.getRelationshipCount(); i++) {
-          final NodePattern node = pp.getNode(i);
-          if (node.hasProperties() || node.hasDynamicLabels())
+        for (int i = 0; i <= pp.getRelationshipCount(); i++)
+          if (test.test(pp.getNode(i)))
             return true;
-        }
     }
     return false;
   }
 
-  private CountOp tryDetectChainCountStar(final Database db, final SeedCorrelation correlation) {
-    // Exactly one MATCH clause
-    if (statement.getMatchClauses() == null || statement.getMatchClauses().size() != 1)
-      return null;
-    final MatchClause matchClause = statement.getMatchClauses().get(0);
-    if (matchClause.isOptional())
-      return null;
-
-    // WHERE: allow simple inequality (var1 <> var2) or no WHERE
-    String inequalityVar1 = null;
-    String inequalityVar2 = null;
-    final WhereClause whereClause = matchClause.hasWhereClause() ? matchClause.getWhereClause() : statement.getWhereClause();
-    if (whereClause != null) {
-      final String[] ineqPair = extractSimpleInequality(whereClause);
-      if (ineqPair == null)
-        return null;
-      inequalityVar1 = ineqPair[0];
-      inequalityVar2 = ineqPair[1];
-    }
-
-    // Exactly one path pattern with at least one relationship
-    if (!matchClause.hasPathPatterns() || matchClause.getPathPatterns().size() != 1)
-      return null;
-    final PathPattern pathPattern = matchClause.getPathPatterns().get(0);
-    if (pathPattern.getRelationshipCount() < 1)
-      return null;
-    if (pathPattern.hasPathVariable())
-      return null;
-
-    // All relationships must be fixed-length, anonymous, no properties
-    final int hopCount = pathPattern.getRelationshipCount();
-    final String[] nodeLabels = new String[hopCount + 1];
-    final String[] edgeTypes = new String[hopCount];
-    final Vertex.DIRECTION[] directions = new Vertex.DIRECTION[hopCount];
-
-    for (int i = 0; i <= hopCount; i++) {
-      final NodePattern node = pathPattern.getNode(i);
-      // One name per hop is all the operator carries, and a conjunction or a disjunction is not one
-      // name; rather than count a set the pattern did not describe, decline (issue #6322).
-      if (!hasPushDownRepresentableLabel(node))
-        return null;
-      nodeLabels[i] = node.hasLabels() ? node.getLabels().get(0) : null;
-    }
-
-    for (int i = 0; i < hopCount; i++) {
-      final RelationshipPattern rel = pathPattern.getRelationship(i);
-      if (rel.isVariableLength())
-        return null;
-      if (rel.getVariable() != null && !rel.getVariable().isEmpty())
-        return null;
-      if (rel.hasProperties())
-        return null;
-      if (!rel.hasTypes() || rel.getTypes().size() != 1)
-        return null;
-
-      edgeTypes[i] = rel.getTypes().get(0);
-      final Direction dir = rel.getDirection();
-      if (dir == Direction.OUT)
-        directions[i] = Vertex.DIRECTION.OUT;
-      else if (dir == Direction.IN)
-        directions[i] = Vertex.DIRECTION.IN;
-      else
-        directions[i] = Vertex.DIRECTION.BOTH;
-    }
-
-    // Resolve inequality variable positions in the chain
-    int inequalityIdxA = -1;
-    int inequalityIdxB = -1;
-    if (inequalityVar1 != null) {
-      for (int i = 0; i <= hopCount; i++) {
-        final NodePattern node = pathPattern.getNode(i);
-        final String nv = node.getVariable();
-        if (nv != null) {
-          if (nv.equals(inequalityVar1))
-            inequalityIdxA = i;
-          else if (nv.equals(inequalityVar2))
-            inequalityIdxB = i;
-        }
-      }
-      if (inequalityIdxA < 0 || inequalityIdxB < 0)
-        return null;
-    }
-
-    // Count-push-down does NOT enforce edge uniqueness, so it's only safe when no two hops can bind the same edge
-    if (!chainHopsAreUnique(db, edgeTypes, inequalityIdxA, inequalityIdxB))
-      return null;
-
-    if (!correlation.isCorrelated())
-      return new PropagateChainOp(nodeLabels, edgeTypes, directions, inequalityIdxA, inequalityIdxB);
-
-    return seededChainOp(db, correlation, pathPattern, nodeLabels, edgeTypes, directions, inequalityVar1 != null);
-  }
-
-  /**
-   * Whether no two hops of a chain can bind the same edge, so that counting adjacency paths is counting relationship
-   * paths (issues #6322, #8426). Two hops can share an edge only when their types overlap, and overlap is
-   * inheritance-aware: a {@code KC} edge matches both {@code [:K]} and {@code [:KC]} when {@code KC EXTENDS K}.
-   * <p>
-   * The one thing that rescues an overlapping pair is an inequality between the vertices two hops apart: hops
-   * {@code i} and {@code i + 1} bind the same edge only when the vertices around them coincide, {@code v(i) = v(i + 2)}.
-   * It protects that pair alone. A pair further apart, or a second overlapping pair, is not protected by any single
-   * inequality (a three-hop chain with {@code WHERE a <> d} still lets its first and third hop bind one edge), so the
-   * chain is declined.
-   */
-  private static boolean chainHopsAreUnique(final Database db, final String[] edgeTypes, final int inequalityIdxA,
-      final int inequalityIdxB) {
-    int overlappingPairs = 0;
-    int overlapFirstHop = -1;
-    int overlapSecondHop = -1;
-    for (int i = 0; i < edgeTypes.length; i++)
-      for (int j = i + 1; j < edgeTypes.length; j++)
-        if (CypherOptimizer.edgeTypesMayOverlap(db.getSchema(), edgeTypes[i], edgeTypes[j])) {
-          ++overlappingPairs;
-          overlapFirstHop = i;
-          overlapSecondHop = j;
-        }
-
-    if (overlappingPairs == 0)
-      return true;
-    if (overlappingPairs > 1 || overlapSecondHop != overlapFirstHop + 1 || inequalityIdxA < 0)
-      return false;
-
-    final int low = Math.min(inequalityIdxA, inequalityIdxB);
-    final int high = Math.max(inequalityIdxA, inequalityIdxB);
-    return low == overlapFirstHop && high == overlapFirstHop + 2;
-  }
-
-  /**
-   * The same chain walked from the vertex the outer row bound, or null when the correlation is not one anchor at one
-   * end of the chain.
-   * <p>
-   * The enumerating operator seeds its propagation from a label's bucket set, which is why a body reading a seeded
-   * name had to lose the push-down: {@code MATCH (q)-[:LINKS]->(x:Q) RETURN count(*)} with {@code q} bound would have
-   * been answered with the count over every {@code q} in the graph. A bound anchor does not make that count expensive
-   * though, it makes it cheaper - an O(degree) read of the adjacency arrays - so the guard narrows from "the body
-   * reads a seeded name" to "the body reads a seeded name at a position this operator cannot seed from" (issue
-   * #5758).
-   * <p>
-   * What it can seed from is <b>one</b> name, bound to <b>one</b> vertex, at <b>one</b> end of the chain:
-   * <ul>
-   * <li>Two seeded names are two anchor sets, and the propagation carries one.</li>
-   * <li>A name written at two positions - {@code (q)-[:LINKS]->(q)} - is an equality between the two ends that the
-   * propagation does not enforce; it would count every path, not the returning ones.</li>
-   * <li>A name in the middle of the chain would have to be walked outwards in both directions at once.</li>
-   * <li>A name read somewhere other than a node position - only in the projection, say - names no position at all,
-   * so {@code anchorIdx} stays -1 and the same test refuses it.</li>
-   * <li>An inequality is refused outright: its two positions are indexes into the chain, and the reversal below
-   * would have to renumber them for a case worth no complication.</li>
-   * </ul>
-   * The far end is reached by reversing the chain rather than by a second walk: {@code (a)-[:E]->(b)} counted from
-   * {@code b} is {@code (b)<-[:E]-(a)}, which is the same arrays read the other way. That is what keeps
-   * {@code COUNT { (:Person)-[:KNOWS]->(p) }} - "how many know me" - on the fast path alongside its mirror.
-   * <p>
-   * <b>The bound value is always the outer one.</b> The whole thing rests on the seeded name still meaning what the
-   * outer row bound, and what could break that is a body rebinding the name for itself. It cannot: the only clauses
-   * that bind a name to something other than a pattern position are {@code UNWIND} and {@code WITH}, and
-   * {@link #isMatchReturnOnlyStatement()} - asked by {@link #tryOptimizeCountStar} before any detector runs - admits
-   * nothing but {@code MATCH} and {@code RETURN}. A body's own {@code MATCH (q:Q)} written under an outer {@code q}
-   * is not a rebinding but the correlation itself, which is exactly what this seeds from.
-   */
-  private CountOp seededChainOp(final Database db, final SeedCorrelation correlation, final PathPattern pathPattern,
-      final String[] nodeLabels, final String[] edgeTypes, final Vertex.DIRECTION[] directions,
-      final boolean hasInequality) {
-    if (!correlation.isSeedable() || hasInequality || correlation.readNames().size() != 1)
-      return null;
-
-    final String seededName = correlation.readNames().iterator().next();
-    final int hopCount = edgeTypes.length;
-
-    int anchorIdx = -1;
-    for (int i = 0; i <= hopCount; i++)
-      if (seededName.equals(pathPattern.getNode(i).getVariable())) {
-        if (anchorIdx >= 0)
-          return null;
-        anchorIdx = i;
-      }
-
-    if (anchorIdx != 0 && anchorIdx != hopCount)
-      return null;
-
-    final Object bound = boundElement(correlation.boundValue(seededName));
-    final RID anchorRid = boundVertexRid(db, bound);
-    if (anchorRid == null)
-      return null;
-    // The bound vertex itself when the row holds one that reads its own edge lists, so the seeded walk does not load
-    // it again. A GAVVertex is left out on purpose: it is not a VertexInternal, and it answers adjacency from
-    // whichever provider produced it, which may hold only part of the graph (issue #5757).
-    final VertexInternal anchorVertex = bound instanceof VertexInternal vertex ? vertex : null;
-
-    if (anchorIdx == 0)
-      return new PropagateChainOp(nodeLabels, edgeTypes, directions, -1, -1, anchorRid, anchorVertex);
-
-    return new PropagateChainOp(reversed(nodeLabels), reversed(edgeTypes), reversedDirections(directions), -1, -1,
-        anchorRid, anchorVertex);
-  }
-
-  /**
-   * The RID of a bound value that is a vertex, or null for anything else.
-   * <p>
-   * A node pattern matches only vertices, so a name bound to a scalar, to a document or to an edge matches nothing.
-   * Rather than teach the operator to answer 0 for those, they are left to the ordinary pipeline, which is the only
-   * thing here that knows what each of them means - and which is what answered them before this existed.
-   */
-  private static RID boundVertexRid(final Database db, final Object bound) {
-    if (!(bound instanceof Identifiable identifiable))
-      return null;
-
-    final RID rid = identifiable.getIdentity();
-    if (rid == null)
-      return null;
-    return db.getSchema().getTypeByBucketId(rid.getBucketId()) instanceof VertexType ? rid : null;
-  }
-
-  /** What a bound name holds: a row carries its element inside a {@link Result}. */
-  private static Object boundElement(final Object value) {
-    return value instanceof Result result ? result.getElement().orElse(null) : value;
-  }
-
-  private static String[] reversed(final String[] values) {
-    final String[] out = new String[values.length];
-    for (int i = 0; i < values.length; i++)
-      out[i] = values[values.length - 1 - i];
-    return out;
-  }
-
-  /** Reverses the hop order and flips each direction, so the chain reads identically from its far end. */
-  private static Vertex.DIRECTION[] reversedDirections(final Vertex.DIRECTION[] directions) {
-    final Vertex.DIRECTION[] out = new Vertex.DIRECTION[directions.length];
-    for (int i = 0; i < directions.length; i++) {
-      final Vertex.DIRECTION direction = directions[directions.length - 1 - i];
-      if (direction == Vertex.DIRECTION.OUT)
-        out[i] = Vertex.DIRECTION.IN;
-      else if (direction == Vertex.DIRECTION.IN)
-        out[i] = Vertex.DIRECTION.OUT;
-      else
-        out[i] = Vertex.DIRECTION.BOTH;
-    }
-    return out;
-  }
-
-  /**
-   * Attempts to optimize a star-join pattern with {@code RETURN count(*)}.
-   * <p>
-   * Detects patterns where multiple MATCH/OPTIONAL MATCH path patterns share a single
-   * central node variable, and all other nodes are anonymous. For each central node,
-   * the count is the product of degrees (or max(1,degree) for optional arms).
-   * <p>
-   * Covers Q4: {@code MATCH (:Tag)<-[:HAS_TAG]-(m:Message)-[:HAS_CREATOR]->(:Person), (m)<-[:LIKES]-(:Person), (m)<-[:REPLY_OF]-(:Comment)}
-   * Covers Q7: same mandatory + OPTIONAL MATCH arms
-   *
-   * @return optimized CountStarJoinStep if pattern matches, null otherwise
-   */
-  private CountOp tryDetectStarCountStar() {
-    // Must have at least one MATCH clause
-    if (statement.getMatchClauses() == null || statement.getMatchClauses().isEmpty())
-      return null;
-
-    // No statement-level WHERE
-    if (statement.getWhereClause() != null)
-      return null;
-
-    // Find the central variable: the one that appears in multiple path patterns.
-    // First pass: count occurrences of each variable across all path patterns.
-    final HashMap<String, Integer> varCounts = new HashMap<>();
-    for (final MatchClause mc : statement.getMatchClauses()) {
-      if (!mc.hasPathPatterns())
+  /** Whether two positions of the path bind the same node variable, i.e. the path closes on a vertex it already visited. */
+  static boolean repeatsNodeVariable(final PathPattern pathPattern) {
+    final int nodeCount = pathPattern.getRelationshipCount() + 1;
+    for (int i = 0; i < nodeCount; i++) {
+      final String variable = pathPattern.getNode(i).getVariable();
+      if (variable == null || variable.isEmpty())
         continue;
-      for (final PathPattern pp : mc.getPathPatterns())
-        for (int i = 0; i <= pp.getRelationshipCount(); i++) {
-          final String nv = pp.getNode(i).getVariable();
-          if (nv != null && !nv.isEmpty())
-            varCounts.merge(nv, 1, Integer::sum);
-        }
+      for (int j = i + 1; j < nodeCount; j++)
+        if (variable.equals(pathPattern.getNode(j).getVariable()))
+          return true;
     }
-    // The central variable must be the ONLY variable appearing in multiple patterns.
-    // If two or more variables appear in multiple patterns, it's a pair-join, not a star.
-    String centralVar = null;
-    String centralLabel = null;
-    for (final var entry : varCounts.entrySet())
-      if (entry.getValue() > 1) {
-        if (centralVar != null)
-          return null; // two shared variables → not a star join (likely a pair join)
-        centralVar = entry.getKey();
-      }
-    if (centralVar == null)
-      return null; // no variable appears in multiple patterns
-
-    // Find the label for the central variable. The variable is written once per arm and the
-    // operator enumerates one type of central node, so every occurrence has to agree on it: a label
-    // set the single name cannot stand for, or two occurrences naming different types, declines the
-    // push-down and leaves the query to the ordinary pipeline, which applies each of them (#6322).
-    // An inline property filter or dynamic label on any occurrence is just as unenforceable as a
-    // rejected label set - the operator has no way to check either - so it declines the push-down
-    // too, exactly as the arm-endpoint loop below does (#6431). In practice this is caught earlier
-    // by hasInlineNodePropertyOrDynamicLabel() in tryOptimizeCountStar (#5071); this check exists so
-    // the detector is correct standing alone, not only in combination with that outer guard.
-    for (final MatchClause mc : statement.getMatchClauses()) {
-      if (!mc.hasPathPatterns()) continue;
-      for (final PathPattern pp : mc.getPathPatterns())
-        for (int i = 0; i <= pp.getRelationshipCount(); i++) {
-          final NodePattern node = pp.getNode(i);
-          if (!centralVar.equals(node.getVariable()))
-            continue;
-          if (node.hasProperties() || node.hasDynamicLabels())
-            return null;
-          if (!node.hasLabels())
-            continue;
-          if (!hasPushDownRepresentableLabel(node))
-            return null;
-          if (labelsConflict(centralLabel, node.getLabels().get(0)))
-            return null;
-          centralLabel = node.getLabels().get(0);
-        }
-    }
-
-    final ArrayList<DegreeProductOp.Arm> armList = new ArrayList<>();
-
-    for (final MatchClause matchClause : statement.getMatchClauses()) {
-      if (matchClause.hasWhereClause())
-        return null;
-      if (!matchClause.hasPathPatterns())
-        return null;
-      final boolean isOptional = matchClause.isOptional();
-
-      for (final PathPattern pathPattern : matchClause.getPathPatterns()) {
-        if (pathPattern.hasPathVariable())
-          return null;
-
-        if (pathPattern.getRelationshipCount() < 1) {
-          // Single-node pattern: skip (e.g., anchor node for central variable)
-          if (pathPattern.isSingleNode())
-            continue;
-          return null;
-        }
-
-        // Find the central variable's position in this path pattern.
-        // Non-central named variables are ignored — they're endpoint bindings
-        // that don't affect the degree-product logic for count(*).
-        int centralNodeIdx = -1;
-        for (int i = 0; i <= pathPattern.getRelationshipCount(); i++) {
-          final NodePattern node = pathPattern.getNode(i);
-          if (centralVar.equals(node.getVariable())) {
-            centralNodeIdx = i;
-            break;
-          }
-        }
-
-        if (centralNodeIdx < 0)
-          return null;
-
-        final int totalHops = pathPattern.getRelationshipCount();
-
-        // Every non-central node of the arm - the far endpoint and any interior node of a multi-hop
-        // arm alike - is a label, inline property filter, or dynamic label the degree product cannot
-        // enforce: it counts degree off the arm's edge types and directions alone, with no field on
-        // Arm for a per-hop endpoint type or filter, so (:Author), (:Author {status:'active'}) and ()
-        // built the same operator and the same, over-counted, answer. Decline the push-down rather
-        // than silently drop the filter, exactly as the central variable's own check already does
-        // above (issue #6337 for labels, #6431 for properties/dynamic labels, both siblings of #6322).
-        for (int i = 0; i <= totalHops; i++) {
-          if (i == centralNodeIdx)
-            continue;
-          final NodePattern node = pathPattern.getNode(i);
-          if (node.hasLabels() || node.hasProperties() || node.hasDynamicLabels())
-            return null;
-        }
-
-        if (centralNodeIdx == 0) {
-          final DegreeProductOp.Arm arm = buildArmForward(pathPattern, 0, totalHops, isOptional);
-          if (arm == null) return null;
-          armList.add(arm);
-        } else if (centralNodeIdx == totalHops) {
-          final DegreeProductOp.Arm arm = buildArmBackward(pathPattern, totalHops, 0, isOptional);
-          if (arm == null) return null;
-          armList.add(arm);
-        } else {
-          final DegreeProductOp.Arm leftArm = buildArmBackward(pathPattern, centralNodeIdx, 0, isOptional);
-          if (leftArm == null) return null;
-          armList.add(leftArm);
-          final DegreeProductOp.Arm rightArm = buildArmForward(pathPattern, centralNodeIdx, totalHops, isOptional);
-          if (rightArm == null) return null;
-          armList.add(rightArm);
-        }
-      }
-    }
-
-    if (centralVar == null || centralLabel == null || armList.isEmpty())
-      return null;
-
-    return new DegreeProductOp(centralLabel, armList.toArray(new DegreeProductOp.Arm[0]));
+    return false;
   }
 
   /**
-   * Detects the Q3 "triangle in country" pattern:
-   * <pre>
-   *   MATCH (co:Anchor)
-   *   MATCH (p1:Node)-[:CHAIN1]->(:Mid)-[:CHAIN2]->(co)
-   *   MATCH (p2:Node)-[:CHAIN1]->(:Mid)-[:CHAIN2]->(co)
-   *   MATCH (p3:Node)-[:CHAIN1]->(:Mid)-[:CHAIN2]->(co)
-   *   MATCH (p1)-[:TRI]-(p2)-[:TRI]-(p3)-[:TRI]-(p1)
-   *   RETURN count(*) AS count
-   * </pre>
-   * Requires: 5+ MATCH clauses, no WHERE, RETURN count(*), one cycle MATCH, three partition MATCHes.
+   * The ids the WHERE clause pins {@code variable} to - {@code id(v) = x}, {@code elementId(v) = x} or the {@code IN} of either over
+   * literals and parameters - for the node step to fetch by RID instead of scanning (issues #3216, #12134), or null.
    */
-  private CountOp tryDetectTriangleCountStar() {
-    if (statement.getMatchClauses() == null || statement.getMatchClauses().size() < 4)
+  static InListValues extractIdFilter(final WhereClause whereClause, final String variable) {
+    if (whereClause == null)
       return null;
-    if (statement.getWhereClause() != null)
-      return null;
-
-    // No MATCH clause should have WHERE
-    for (final MatchClause mc : statement.getMatchClauses())
-      if (mc.hasWhereClause() || mc.isOptional())
-        return null;
-
-    // Find the cycle MATCH: a path pattern where first and last node share the same variable
-    // e.g., (p1)-[:KNOWS]-(p2)-[:KNOWS]-(p3)-[:KNOWS]-(p1)
-    MatchClause cycleMC = null;
-    PathPattern cyclePP = null;
-    String cycleEdgeType = null;
-    final ArrayList<String> cycleVars = new ArrayList<>();
-    for (final MatchClause mc : statement.getMatchClauses()) {
-      if (!mc.hasPathPatterns() || mc.getPathPatterns().size() != 1)
-        continue;
-      final PathPattern pp = mc.getPathPatterns().get(0);
-      if (pp.getRelationshipCount() < 3)
-        continue;
-      final String firstVar = pp.getFirstNode().getVariable();
-      final String lastVar = pp.getLastNode().getVariable();
-      if (firstVar != null && firstVar.equals(lastVar) && pp.getRelationshipCount() == 3) {
-        // Check all relationships use the same edge type and are anonymous
-        boolean valid = true;
-        String edgeType = null;
-        for (int i = 0; i < 3; i++) {
-          final RelationshipPattern rel = pp.getRelationship(i);
-          if (rel.isVariableLength() || (rel.getVariable() != null && !rel.getVariable().isEmpty())
-              || !rel.hasTypes() || rel.getTypes().size() != 1) {
-            valid = false;
-            break;
-          }
-          if (edgeType == null)
-            edgeType = rel.getTypes().get(0);
-          else if (!edgeType.equals(rel.getTypes().get(0))) {
-            valid = false;
-            break;
-          }
-        }
-        if (valid) {
-          cycleMC = mc;
-          cyclePP = pp;
-          cycleEdgeType = edgeType;
-          // Collect the 3 distinct variables (first=last, so 3 unique vars)
-          for (int i = 0; i < 3; i++) {
-            final String nv = pp.getNode(i).getVariable();
-            if (nv != null && !cycleVars.contains(nv))
-              cycleVars.add(nv);
-          }
-          break;
-        }
-      }
-    }
-    if (cycleMC == null || cycleVars.size() != 3)
-      return null;
-
-    // Find the anchor MATCH: single node pattern (e.g., (co:Country))
-    String anchorVar = null;
-    for (final MatchClause mc : statement.getMatchClauses()) {
-      if (mc == cycleMC)
-        continue;
-      if (!mc.hasPathPatterns() || mc.getPathPatterns().size() != 1)
-        continue;
-      final PathPattern pp = mc.getPathPatterns().get(0);
-      if (pp.isSingleNode() && pp.getFirstNode().getVariable() != null) {
-        anchorVar = pp.getFirstNode().getVariable();
-        break;
-      }
-    }
-
-    // Find partition chain MATCHes: each cycle var linked to the anchor via a chain
-    // e.g., (p1:Person)-[:IS_LOCATED_IN]->(:City)-[:IS_PART_OF]->(co)
-    String[] partitionEdgeTypes = null;
-    Vertex.DIRECTION[] partitionDirections = null;
-    int chainMatchCount = 0;
-    for (final MatchClause mc : statement.getMatchClauses()) {
-      if (mc == cycleMC)
-        continue;
-      if (!mc.hasPathPatterns() || mc.getPathPatterns().size() != 1)
-        continue;
-      final PathPattern pp = mc.getPathPatterns().get(0);
-      if (pp.isSingleNode())
-        continue; // anchor match
-
-      // Check: first node is a cycle var, last node is anchor var
-      final String firstVar = pp.getFirstNode().getVariable();
-      final String lastVar = pp.getLastNode().getVariable();
-      if (firstVar == null || lastVar == null)
-        continue;
-      if (!cycleVars.contains(firstVar) || !lastVar.equals(anchorVar))
-        continue;
-
-      // Extract chain edge types and directions
-      final int hops = pp.getRelationshipCount();
-      final String[] chainET = new String[hops];
-      final Vertex.DIRECTION[] chainDir = new Vertex.DIRECTION[hops];
-      boolean valid = true;
-      for (int i = 0; i < hops; i++) {
-        final RelationshipPattern rel = pp.getRelationship(i);
-        if (rel.isVariableLength() || !rel.hasTypes() || rel.getTypes().size() != 1) {
-          valid = false;
-          break;
-        }
-        chainET[i] = rel.getTypes().get(0);
-        final Direction d = rel.getDirection();
-        chainDir[i] = d == Direction.OUT ? Vertex.DIRECTION.OUT
-            : d == Direction.IN ? Vertex.DIRECTION.IN : Vertex.DIRECTION.BOTH;
-      }
-      if (!valid)
-        continue;
-
-      // All chain MATCHes must have the same chain structure
-      if (partitionEdgeTypes == null) {
-        partitionEdgeTypes = chainET;
-        partitionDirections = chainDir;
-      } else {
-        if (chainET.length != partitionEdgeTypes.length)
-          return null;
-        for (int i = 0; i < chainET.length; i++)
-          if (!chainET[i].equals(partitionEdgeTypes[i]) || chainDir[i] != partitionDirections[i])
-            return null;
-      }
-      chainMatchCount++;
-    }
-
-    // Must have exactly 3 chain MATCHes (one per cycle variable)
-    if (chainMatchCount != 3 || partitionEdgeTypes == null)
-      return null;
-
-    return new PartitionedTriangleOp(partitionEdgeTypes, partitionDirections, cycleEdgeType);
-  }
-
-  /**
-   * Detects two comma-separated path patterns sharing two endpoint variables + count(*).
-   * One pattern is a single-hop "probe" edge, the other is a multi-hop "build" chain.
-   * <pre>
-   *   MATCH (p1:Person)-[:KNOWS]-(p2:Person),
-   *         (p1)<-[:HAS_CREATOR]-(c:Comment)-[:REPLY_OF]->(po:Post)-[:HAS_CREATOR]->(p2)
-   *   RETURN count(*) AS count
-   * </pre>
-   */
-  private CountOp tryDetectPairJoinCountStar() {
-    // Exactly one non-optional MATCH with exactly 2 path patterns
-    if (statement.getMatchClauses() == null || statement.getMatchClauses().size() != 1)
-      return null;
-    final MatchClause matchClause = statement.getMatchClauses().get(0);
-    if (matchClause.isOptional() || matchClause.hasWhereClause())
-      return null;
-    if (!matchClause.hasPathPatterns() || matchClause.getPathPatterns().size() != 2)
-      return null;
-    if (statement.getWhereClause() != null)
-      return null;
-
-    // Identify probe (single-hop) and build (multi-hop) patterns
-    final PathPattern pp0 = matchClause.getPathPatterns().get(0);
-    final PathPattern pp1 = matchClause.getPathPatterns().get(1);
-
-    PathPattern probePattern, buildPattern;
-    if (pp0.getRelationshipCount() == 1 && pp1.getRelationshipCount() >= 2) {
-      probePattern = pp0;
-      buildPattern = pp1;
-    } else if (pp1.getRelationshipCount() == 1 && pp0.getRelationshipCount() >= 2) {
-      probePattern = pp1;
-      buildPattern = pp0;
-    } else
-      return null; // Neither is single-hop
-
-    // Probe pattern: must be a single anonymous relationship with one edge type
-    final RelationshipPattern probeRel = probePattern.getRelationship(0);
-    if (probeRel.isVariableLength() || !probeRel.hasTypes() || probeRel.getTypes().size() != 1)
-      return null;
-    if (probeRel.getVariable() != null && !probeRel.getVariable().isEmpty())
-      return null;
-    final String probeEdgeType = probeRel.getTypes().get(0);
-    final Direction probeDir = probeRel.getDirection();
-    final Vertex.DIRECTION probeDirection = probeDir == Direction.OUT ? Vertex.DIRECTION.OUT
-        : probeDir == Direction.IN ? Vertex.DIRECTION.IN : Vertex.DIRECTION.BOTH;
-
-    // Get the two shared endpoint variables from probe pattern
-    final NodePattern probeNode1 = probePattern.getFirstNode();
-    final NodePattern probeNode2 = probePattern.getLastNode();
-    final String probeVar1 = probeNode1.getVariable();
-    final String probeVar2 = probeNode2.getVariable();
-    if (probeVar1 == null || probeVar2 == null)
-      return null;
-    if (!hasPushDownRepresentableLabel(probeNode1) || !hasPushDownRepresentableLabel(probeNode2))
-      return null;
-
-    // The two patterns name the same two variables, so a label written on the probe side constrains the arm
-    // that ends there just as one written on the build side does. Reading only the build side dropped it
-    // silently, on the CSR path and the OLTP one alike (issue #6304).
-    final String probeLabel1 = probeNode1.hasLabels() ? probeNode1.getLabels().get(0) : null;
-    final String probeLabel2 = probeNode2.hasLabels() ? probeNode2.getLabels().get(0) : null;
-
-    // Build pattern: extract chain and find which hops reach the shared endpoints
-    final int buildHops = buildPattern.getRelationshipCount();
-
-    // Find the build chain's start node (a non-shared variable, e.g., "c" in Q2)
-    // The shared variables (probeVar1, probeVar2) should appear as targets of hops
-    int startNodeIdx = -1;
-    for (int i = 0; i <= buildHops; i++) {
-      final String nv = buildPattern.getNode(i).getVariable();
-      if (nv != null && !nv.equals(probeVar1) && !nv.equals(probeVar2)) {
-        startNodeIdx = i;
-        break;
-      }
-    }
-    // If no non-shared named variable found, try anonymous nodes
-    if (startNodeIdx < 0) {
-      for (int i = 0; i <= buildHops; i++) {
-        final String nv = buildPattern.getNode(i).getVariable();
-        if (nv == null || nv.isEmpty()) {
-          startNodeIdx = i;
-          break;
-        }
-      }
-    }
-    if (startNodeIdx < 0)
-      return null;
-
-    // Determine the build chain start label
-    final NodePattern startNode = buildPattern.getNode(startNodeIdx);
-    if (!hasPushDownRepresentableLabel(startNode))
-      return null;
-    final String buildStartLabel = startNode.hasLabels() ? startNode.getLabels().get(0) : null;
-    if (buildStartLabel == null)
-      return null;
-
-    // Build two arms from startNodeIdx: backward (toward position 0) and forward (toward end).
-    // Each arm reaches one of the shared endpoint variables.
-
-    // Walk backward from startNodeIdx to find endpoint reaching probeVar1 or probeVar2
-    final ArrayList<String> bwdET = new ArrayList<>();
-    final ArrayList<Vertex.DIRECTION> bwdDir = new ArrayList<>();
-    final ArrayList<String> bwdLabels = new ArrayList<>();
-    String bwdEndpointVar = null;
-    for (int i = startNodeIdx - 1; i >= 0; i--) {
-      final RelationshipPattern rel = buildPattern.getRelationship(i);
-      if (rel.isVariableLength() || !rel.hasTypes() || rel.getTypes().size() != 1
-          || (rel.getVariable() != null && !rel.getVariable().isEmpty()))
-        return null;
-      bwdET.add(rel.getTypes().get(0));
-      final Direction d = rel.getDirection().reverse();
-      bwdDir.add(d == Direction.OUT ? Vertex.DIRECTION.OUT
-          : d == Direction.IN ? Vertex.DIRECTION.IN : Vertex.DIRECTION.BOTH);
-      final NodePattern targetNode = buildPattern.getNode(i);
-      if (!hasPushDownRepresentableLabel(targetNode))
-        return null;
-      bwdLabels.add(targetNode.hasLabels() ? targetNode.getLabels().get(0) : null);
-      final String nodeVar = targetNode.getVariable();
-      if (nodeVar != null && (nodeVar.equals(probeVar1) || nodeVar.equals(probeVar2))) {
-        bwdEndpointVar = nodeVar;
-        break;
-      }
-    }
-
-    // Walk forward from startNodeIdx to find the other endpoint
-    final ArrayList<String> fwdET = new ArrayList<>();
-    final ArrayList<Vertex.DIRECTION> fwdDir = new ArrayList<>();
-    final ArrayList<String> fwdLabels = new ArrayList<>();
-    String fwdEndpointVar = null;
-    for (int i = startNodeIdx; i < buildHops; i++) {
-      final RelationshipPattern rel = buildPattern.getRelationship(i);
-      if (rel.isVariableLength() || !rel.hasTypes() || rel.getTypes().size() != 1
-          || (rel.getVariable() != null && !rel.getVariable().isEmpty()))
-        return null;
-      fwdET.add(rel.getTypes().get(0));
-      final Direction d = rel.getDirection();
-      fwdDir.add(d == Direction.OUT ? Vertex.DIRECTION.OUT
-          : d == Direction.IN ? Vertex.DIRECTION.IN : Vertex.DIRECTION.BOTH);
-      final NodePattern targetNode = buildPattern.getNode(i + 1);
-      if (!hasPushDownRepresentableLabel(targetNode))
-        return null;
-      fwdLabels.add(targetNode.hasLabels() ? targetNode.getLabels().get(0) : null);
-      final String nodeVar = targetNode.getVariable();
-      if (nodeVar != null && (nodeVar.equals(probeVar1) || nodeVar.equals(probeVar2))) {
-        fwdEndpointVar = nodeVar;
-        break;
-      }
-    }
-
-    if (bwdEndpointVar == null || fwdEndpointVar == null)
-      return null;
-    if (bwdEndpointVar.equals(fwdEndpointVar))
-      return null; // Both arms reach the same endpoint
-
-    // Arm reaching probeVar1 and arm reaching probeVar2
-    final String[] arm1ET, arm2ET, arm1Labels, arm2Labels;
-    final Vertex.DIRECTION[] arm1Dir, arm2Dir;
-    if (bwdEndpointVar.equals(probeVar1)) {
-      arm1ET = bwdET.toArray(new String[0]);
-      arm1Dir = bwdDir.toArray(new Vertex.DIRECTION[0]);
-      arm1Labels = bwdLabels.toArray(new String[0]);
-      arm2ET = fwdET.toArray(new String[0]);
-      arm2Dir = fwdDir.toArray(new Vertex.DIRECTION[0]);
-      arm2Labels = fwdLabels.toArray(new String[0]);
-    } else {
-      arm1ET = fwdET.toArray(new String[0]);
-      arm1Dir = fwdDir.toArray(new Vertex.DIRECTION[0]);
-      arm1Labels = fwdLabels.toArray(new String[0]);
-      arm2ET = bwdET.toArray(new String[0]);
-      arm2Dir = bwdDir.toArray(new Vertex.DIRECTION[0]);
-      arm2Labels = bwdLabels.toArray(new String[0]);
-    }
-
-    // Each arm's last hop lands on a shared variable, which is the one the probe pattern may also have
-    // labelled. Both labels are in force, and the operator carries one per hop: when the two disagree the
-    // filter is their intersection, which one name cannot express, so the push-down declines and the ordinary
-    // pipeline - which evaluates both - answers instead.
-    if (labelsConflict(arm1Labels[arm1Labels.length - 1], probeLabel1)
-        || labelsConflict(arm2Labels[arm2Labels.length - 1], probeLabel2))
-      return null;
-    if (probeLabel1 != null)
-      arm1Labels[arm1Labels.length - 1] = probeLabel1;
-    if (probeLabel2 != null)
-      arm2Labels[arm2Labels.length - 1] = probeLabel2;
-
-    return new PairHashJoinOp(buildStartLabel, arm1ET, arm1Dir, arm1Labels,
-        arm2ET, arm2Dir, arm2Labels, probeEdgeType, probeDirection);
-  }
-
-  /**
-   * Whether a count push-down can express this node's labels as the single name it keys a bucket set on.
-   * <p>
-   * {@code (a:A:B)} keeps only what carries both and {@code (a:A|B)} keeps what carries either; taking the first
-   * of the list turns each of them into {@code (a:A)}, which is neither. An operator built on that filter counts
-   * a set the pattern did not describe, so the detector declines and leaves the query to the ordinary pipeline
-   * (issue #6304, extended to the remaining detectors by issue #6322).
-   * <p>
-   * The one place a multi-label node is <em>not</em> answered by declining is
-   * {@link #nodeLabelsAreTypeDisjoint(NodePattern, NodePattern)}, which produces a proof rather than a filter
-   * and takes the two spellings apart instead.
-   */
-  private static boolean hasPushDownRepresentableLabel(final NodePattern node) {
-    return !node.hasLabels() || (node.getLabels().size() == 1 && !node.isLabelDisjunction());
-  }
-
-  /** Whether two labels written on the same variable name different types, which no single label can stand for. */
-  private static boolean labelsConflict(final String a, final String b) {
-    return a != null && b != null && !a.equals(b);
-  }
-
-  /**
-   * Extracts a simple inequality predicate from a WHERE clause.
-   * Returns [var1, var2] if the WHERE is exactly "var1 <> var2", null otherwise.
-   */
-  private static String[] extractSimpleInequality(final WhereClause whereClause) {
-    if (whereClause == null || whereClause.getConditionExpression() == null)
-      return null;
-    final BooleanExpression condition = whereClause.getConditionExpression();
-    if (!(condition instanceof ComparisonExpression))
-      return null;
-    final ComparisonExpression cmp = (ComparisonExpression) condition;
-    if (cmp.getOperator() != ComparisonExpression.Operator.NOT_EQUALS)
-      return null;
-    final Expression left = cmp.getLeft();
-    final Expression right = cmp.getRight();
-    if (!(left instanceof VariableExpression) || !(right instanceof VariableExpression))
-      return null;
-    return new String[]{((VariableExpression) left).getVariableName(),
-        ((VariableExpression) right).getVariableName()};
-  }
-
-  /**
-   * Detects a chain pattern with a negative path predicate (anti-join) in WHERE.
-   * <p>
-   * Handles patterns like:
-   * <pre>
-   *   MATCH (p1:Person)-[:KNOWS]-(p2:Person)-[:KNOWS]-(p3:Person)-[:HAS_INTEREST]->(t:Tag)
-   *   WHERE NOT (p1)-[:KNOWS]-(p3) AND p1 <> p3
-   *   RETURN count(*) AS count
-   * </pre>
-   * The WHERE clause must contain a negated single-hop pattern predicate between two chain nodes,
-   * optionally combined with a simple inequality via AND.
-   */
-  private CountOp tryDetectAntiJoinChainCountStar() {
-    // Exactly one MATCH clause
-    if (statement.getMatchClauses() == null || statement.getMatchClauses().size() != 1)
-      return null;
-    final MatchClause matchClause = statement.getMatchClauses().get(0);
-    if (matchClause.isOptional())
-      return null;
-
-    // Must have a WHERE clause with an anti-join pattern
-    final WhereClause whereClause = matchClause.hasWhereClause() ? matchClause.getWhereClause() : statement.getWhereClause();
-    if (whereClause == null || whereClause.getConditionExpression() == null)
-      return null;
-
-    // Parse the WHERE clause: extract anti-join pattern and optional inequality
-    final AntiJoinInfo antiJoin = extractAntiJoinInfo(whereClause);
-    if (antiJoin == null)
-      return null;
-
-    // Exactly one path pattern with at least one relationship
-    if (!matchClause.hasPathPatterns() || matchClause.getPathPatterns().size() != 1)
-      return null;
-    final PathPattern pathPattern = matchClause.getPathPatterns().get(0);
-    if (pathPattern.getRelationshipCount() < 2) // need at least 2 hops for anti-join to make sense
-      return null;
-    if (pathPattern.hasPathVariable())
-      return null;
-
-    // Extract chain structure
-    final int hopCount = pathPattern.getRelationshipCount();
-    final String[] nodeLabels = new String[hopCount + 1];
-    final String[] edgeTypes = new String[hopCount];
-    final Vertex.DIRECTION[] directions = new Vertex.DIRECTION[hopCount];
-
-    for (int i = 0; i <= hopCount; i++) {
-      final NodePattern node = pathPattern.getNode(i);
-      // One name per hop is all the operator carries, and a conjunction or a disjunction is not one
-      // name; rather than count a set the pattern did not describe, decline (issue #6322).
-      if (!hasPushDownRepresentableLabel(node))
-        return null;
-      nodeLabels[i] = node.hasLabels() ? node.getLabels().get(0) : null;
-    }
-
-    for (int i = 0; i < hopCount; i++) {
-      final RelationshipPattern rel = pathPattern.getRelationship(i);
-      if (rel.isVariableLength())
-        return null;
-      if (rel.getVariable() != null && !rel.getVariable().isEmpty())
-        return null;
-      if (rel.hasProperties())
-        return null;
-      if (!rel.hasTypes() || rel.getTypes().size() != 1)
-        return null;
-
-      edgeTypes[i] = rel.getTypes().get(0);
-      final Direction dir = rel.getDirection();
-      if (dir == Direction.OUT)
-        directions[i] = Vertex.DIRECTION.OUT;
-      else if (dir == Direction.IN)
-        directions[i] = Vertex.DIRECTION.IN;
-      else
-        directions[i] = Vertex.DIRECTION.BOTH;
-    }
-
-    // Resolve anti-join variable positions in the chain
-    int antiJoinSourceIdx = -1;
-    int antiJoinTargetIdx = -1;
-    for (int i = 0; i <= hopCount; i++) {
-      final NodePattern node = pathPattern.getNode(i);
-      final String nv = node.getVariable();
-      if (nv != null) {
-        if (nv.equals(antiJoin.sourceVar))
-          antiJoinSourceIdx = i;
-        if (nv.equals(antiJoin.targetVar))
-          antiJoinTargetIdx = i;
-      }
-    }
-    if (antiJoinSourceIdx < 0 || antiJoinTargetIdx < 0)
-      return null;
-
-    // Do NOT swap source/target — the direction depends on the original order.
-    // AntiJoinChainOp handles both cases:
-    //   Case A (Q9): anti-join from anchor(0) to later position → merge-scan
-    //   Case B (Q8): anti-join from later position to anchor(0) → per-frontier binary search
-
-    // Resolve inequality positions (if present)
-    int inequalityIdxA = -1;
-    int inequalityIdxB = -1;
-    if (antiJoin.inequalityVar1 != null) {
-      for (int i = 0; i <= hopCount; i++) {
-        final NodePattern node = pathPattern.getNode(i);
-        final String nv = node.getVariable();
-        if (nv != null) {
-          if (nv.equals(antiJoin.inequalityVar1))
-            inequalityIdxA = i;
-          else if (nv.equals(antiJoin.inequalityVar2))
-            inequalityIdxB = i;
-        }
-      }
-      if (inequalityIdxA < 0 || inequalityIdxB < 0)
-        return null;
-    }
-
-    return new AntiJoinChainOp(nodeLabels, edgeTypes, directions,
-        antiJoinSourceIdx, antiJoinTargetIdx,
-        antiJoin.antiJoinEdgeType, antiJoin.antiJoinDirection,
-        inequalityIdxA, inequalityIdxB);
-  }
-
-  /**
-   * Information extracted from a WHERE clause containing an anti-join pattern.
-   */
-  private static final class AntiJoinInfo {
-    final String sourceVar;
-    final String targetVar;
-    final String antiJoinEdgeType;
-    final Vertex.DIRECTION antiJoinDirection;
-    final String inequalityVar1; // null if no inequality
-    final String inequalityVar2;
-
-    AntiJoinInfo(final String sourceVar, final String targetVar,
-        final String antiJoinEdgeType, final Vertex.DIRECTION antiJoinDirection,
-        final String inequalityVar1, final String inequalityVar2) {
-      this.sourceVar = sourceVar;
-      this.targetVar = targetVar;
-      this.antiJoinEdgeType = antiJoinEdgeType;
-      this.antiJoinDirection = antiJoinDirection;
-      this.inequalityVar1 = inequalityVar1;
-      this.inequalityVar2 = inequalityVar2;
-    }
-  }
-
-  /**
-   * Extracts anti-join pattern info from a WHERE clause.
-   * <p>
-   * Supported forms:
-   * <ul>
-   *   <li>{@code WHERE NOT (a)-[:TYPE]-(b)} — anti-join only</li>
-   *   <li>{@code WHERE NOT (a)-[:TYPE]-(b) AND a <> b} — anti-join + inequality (either order)</li>
-   * </ul>
-   *
-   * @return extracted info, or null if the WHERE clause doesn't match
-   */
-  private static AntiJoinInfo extractAntiJoinInfo(final WhereClause whereClause) {
-    if (whereClause == null || whereClause.getConditionExpression() == null)
-      return null;
-
-    final BooleanExpression condition = whereClause.getConditionExpression();
-
-    // Case 1: Simple negated pattern predicate — either PatternPredicateExpression(negated=true)
-    // or LogicalExpression(NOT, PatternPredicateExpression)
-    final PatternPredicateExpression directNeg = extractNegatedPattern(condition);
-    if (directNeg != null)
-      return extractFromPatternPredicate(directNeg, null, null);
-
-    // Case 2: AND of two conditions (anti-join + inequality, in either order)
-    if (condition instanceof LogicalExpression) {
-      final LogicalExpression logical = (LogicalExpression) condition;
-      if (logical.getOperator() != LogicalExpression.Operator.AND)
-        return null;
-
-      final BooleanExpression left = logical.getLeft();
-      final BooleanExpression right = logical.getRight();
-
-      // Try: left = anti-join, right = inequality
-      final PatternPredicateExpression leftNeg = extractNegatedPattern(left);
-      if (leftNeg != null && right instanceof ComparisonExpression) {
-        final String[] ineq = extractInequalityFromComparison((ComparisonExpression) right);
-        if (ineq != null)
-          return extractFromPatternPredicate(leftNeg, ineq[0], ineq[1]);
-      }
-
-      // Try: left = inequality, right = anti-join
-      final PatternPredicateExpression rightNeg = extractNegatedPattern(right);
-      if (rightNeg != null && left instanceof ComparisonExpression) {
-        final String[] ineq = extractInequalityFromComparison((ComparisonExpression) left);
-        if (ineq != null)
-          return extractFromPatternPredicate(rightNeg, ineq[0], ineq[1]);
-      }
-    }
-
-    return null;
-  }
-
-  /**
-   * Extracts a negated pattern predicate from a boolean expression.
-   * Handles two forms:
-   * <ul>
-   *   <li>{@code PatternPredicateExpression(isNegated=true)}</li>
-   *   <li>{@code LogicalExpression(NOT, PatternPredicateExpression)}</li>
-   * </ul>
-   *
-   * @return the pattern predicate (always with isNegated semantics), or null
-   */
-  private static PatternPredicateExpression extractNegatedPattern(final BooleanExpression expr) {
-    if (expr instanceof PatternPredicateExpression) {
-      final PatternPredicateExpression ppe = (PatternPredicateExpression) expr;
-      return ppe.isNegated() ? ppe : null;
-    }
-    if (expr instanceof LogicalExpression) {
-      final LogicalExpression logical = (LogicalExpression) expr;
-      if (logical.getOperator() == LogicalExpression.Operator.NOT
-          && logical.getLeft() instanceof PatternPredicateExpression) {
-        // NOT wrapping a non-negated pattern predicate = negated pattern
-        return (PatternPredicateExpression) logical.getLeft();
-      }
-    }
-    return null;
-  }
-
-  /**
-   * Extracts anti-join info from a negated pattern predicate.
-   * The pattern must be a single-hop, single-type, anonymous relationship between two variables.
-   */
-  /**
-   * Extracts anti-join info from a pattern predicate expression.
-   * The pattern must be a single-hop, single-type, anonymous relationship between two variables.
-   * Note: the negation may come from either PatternPredicateExpression.isNegated() or from
-   * a wrapping LogicalExpression(NOT, ...) — the caller ensures negation semantics.
-   */
-  private static AntiJoinInfo extractFromPatternPredicate(final PatternPredicateExpression ppe,
-      final String inequalityVar1, final String inequalityVar2) {
-    final PathPattern pp = ppe.getPathPattern();
-    if (pp == null || pp.getRelationshipCount() != 1)
-      return null;
-
-    final RelationshipPattern rel = pp.getRelationship(0);
-    if (rel.isVariableLength())
-      return null;
-    if (!rel.hasTypes() || rel.getTypes().size() != 1)
-      return null;
-
-    final String sourceVar = pp.getFirstNode().getVariable();
-    final String targetVar = pp.getLastNode().getVariable();
-    if (sourceVar == null || targetVar == null)
-      return null;
-
-    final String edgeType = rel.getTypes().get(0);
-    final Direction dir = rel.getDirection();
-    final Vertex.DIRECTION direction = dir == Direction.OUT ? Vertex.DIRECTION.OUT
-        : dir == Direction.IN ? Vertex.DIRECTION.IN : Vertex.DIRECTION.BOTH;
-
-    return new AntiJoinInfo(sourceVar, targetVar, edgeType, direction,
-        inequalityVar1, inequalityVar2);
-  }
-
-  /**
-   * Extracts inequality info from a comparison expression.
-   * Returns [var1, var2] if the expression is "var1 <> var2", null otherwise.
-   */
-  private static String[] extractInequalityFromComparison(final ComparisonExpression cmp) {
-    if (cmp.getOperator() != ComparisonExpression.Operator.NOT_EQUALS)
-      return null;
-    final Expression left = cmp.getLeft();
-    final Expression right = cmp.getRight();
-    if (!(left instanceof VariableExpression) || !(right instanceof VariableExpression))
-      return null;
-    return new String[]{((VariableExpression) left).getVariableName(),
-        ((VariableExpression) right).getVariableName()};
-  }
-
-  /**
-   * Builds a star-join arm going forward from centralIdx toward endIdx in the path pattern.
-   * Direction is preserved as-is from the pattern.
-   */
-  private DegreeProductOp.Arm buildArmForward(final PathPattern pathPattern, final int centralIdx,
-      final int endIdx, final boolean optional) {
-    final int hops = endIdx - centralIdx;
-    final String[] edgeTypes = new String[hops];
-    final Vertex.DIRECTION[] directions = new Vertex.DIRECTION[hops];
-    for (int i = 0; i < hops; i++) {
-      final RelationshipPattern rel = pathPattern.getRelationship(centralIdx + i);
-      if (rel.isVariableLength() || (rel.getVariable() != null && !rel.getVariable().isEmpty())
-          || rel.hasProperties() || !rel.hasTypes() || rel.getTypes().size() != 1)
-        return null;
-      edgeTypes[i] = rel.getTypes().get(0);
-      final Direction dir = rel.getDirection();
-      directions[i] = dir == Direction.OUT ? Vertex.DIRECTION.OUT
-          : dir == Direction.IN ? Vertex.DIRECTION.IN : Vertex.DIRECTION.BOTH;
-    }
-    return new DegreeProductOp.Arm(edgeTypes, directions, optional);
-  }
-
-  /**
-   * Builds a star-join arm going backward from centralIdx toward endIdx in the path pattern.
-   * Directions are reversed since we traverse from the central node toward position 0.
-   */
-  private DegreeProductOp.Arm buildArmBackward(final PathPattern pathPattern, final int centralIdx,
-      final int endIdx, final boolean optional) {
-    final int hops = centralIdx - endIdx;
-    final String[] edgeTypes = new String[hops];
-    final Vertex.DIRECTION[] directions = new Vertex.DIRECTION[hops];
-    for (int i = 0; i < hops; i++) {
-      // Walk backward from centralIdx: rel at (centralIdx-1), (centralIdx-2), ...
-      final RelationshipPattern rel = pathPattern.getRelationship(centralIdx - 1 - i);
-      if (rel.isVariableLength() || (rel.getVariable() != null && !rel.getVariable().isEmpty())
-          || rel.hasProperties() || !rel.hasTypes() || rel.getTypes().size() != 1)
-        return null;
-      edgeTypes[i] = rel.getTypes().get(0);
-      // Reverse direction since we're traversing the arm in the opposite direction
-      final Direction dir = rel.getDirection().reverse();
-      directions[i] = dir == Direction.OUT ? Vertex.DIRECTION.OUT
-          : dir == Direction.IN ? Vertex.DIRECTION.IN : Vertex.DIRECTION.BOTH;
-    }
-    return new DegreeProductOp.Arm(edgeTypes, directions, optional);
-  }
-
-  private String extractIdFilter(final WhereClause whereClause, final String variable) {
-    if (whereClause == null || whereClause.getConditionExpression() == null)
-      return null;
-
-    final BooleanExpression condition = whereClause.getConditionExpression();
-
-    // Try to extract ID filter from the condition expression
-    // The condition may be an AND expression containing multiple predicates
-    // We need to find the one that matches: ID(variable) = value
-    return extractIdFilterFromExpression(condition, variable);
-  }
-
-  /**
-   * Recursively extracts ID filter from a boolean expression.
-   */
-  private String extractIdFilterFromExpression(final BooleanExpression expr, final String variable) {
-    if (expr == null)
-      return null;
-
-    // Check if this is a comparison expression (ID(var) = value)
-    if (expr instanceof ComparisonExpression) {
-      final ComparisonExpression compExpr = (ComparisonExpression) expr;
-
-      // Check if left side is ID(variable) or elementId(variable)
-      final Expression left = compExpr.getLeft();
-      if (left instanceof FunctionCallExpression) {
-        final FunctionCallExpression funcExpr = (FunctionCallExpression) left;
-        final String funcName = funcExpr.getFunctionName();
-        if (("id".equalsIgnoreCase(funcName) || "elementid".equalsIgnoreCase(funcName))
-            && funcExpr.getArguments().size() == 1) {
-          final Expression arg = funcExpr.getArguments().get(0);
-          if (arg instanceof VariableExpression) {
-            final VariableExpression varExpr = (VariableExpression) arg;
-            if (variable.equals(varExpr.getVariableName())) {
-              // Found ID(variable) - extract the value from right side
-              final Expression right = compExpr.getRight();
-              return evaluateIdValue(right);
-            }
-          }
-        }
-      }
-    }
-
-    // Check if this is a logical AND expression - recursively search both sides
-    if (expr instanceof LogicalExpression) {
-      final LogicalExpression logExpr = (LogicalExpression) expr;
-      if (logExpr.getOperator() == LogicalExpression.Operator.AND) {
-        final String leftResult = extractIdFilterFromExpression(logExpr.getLeft(), variable);
-        if (leftResult != null)
-          return leftResult;
-        return extractIdFilterFromExpression(logExpr.getRight(), variable);
-      }
-    }
-
-    return null;
-  }
-
-  /**
-   * Evaluates an expression to extract the ID value (literal or parameter).
-   */
-  private String evaluateIdValue(final Expression expr) {
-    if (expr == null)
-      return null;
-
-    // Handle literal values: strings already have the RID format; numeric literals come from id()
-    // (Long-encoded RID, issue #4183) and must be decoded back to a #bucketId:offset string so the
-    // downstream MatchNodeStep can resolve the record via newRID.
-    if (expr instanceof LiteralExpression) {
-      final LiteralExpression litExpr = (LiteralExpression) expr;
-      final Object value = litExpr.getValue();
-      return toRidString(value);
-    }
-
-    // Handle parameter references
-    if (expr instanceof ParameterExpression) {
-      final ParameterExpression paramExpr = (ParameterExpression) expr;
-      final String paramName = paramExpr.getParameterName();
-      if (parameters != null && parameters.containsKey(paramName)) {
-        final Object value = parameters.get(paramName);
-        return toRidString(value);
-      }
-    }
-
-    // Handle property access for UNWIND scenarios (e.g., row.source_id)
-    if (expr instanceof PropertyAccessExpression) {
-      // Can't evaluate at plan time - would need runtime context
-      // This is handled differently via parameter substitution
-      return null;
-    }
-
-    return null;
-  }
-
-  private static String toRidString(final Object value) {
-    if (value == null)
-      return null;
-    if (value instanceof Number number)
-      return IdFunction.decodeLongToRidString(number.longValue());
-    return value.toString();
+    return IdSeekValues.find(whereClause.getConditionExpression(), variable);
   }
 }

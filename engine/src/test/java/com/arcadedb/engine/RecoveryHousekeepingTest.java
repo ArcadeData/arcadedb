@@ -36,7 +36,6 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Timer;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -45,6 +44,8 @@ import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.spy;
 
@@ -149,9 +150,8 @@ class RecoveryHousekeepingTest extends TestHelper {
     manager.checkIntegrity();
     assertThat(manager.replayed).containsExactly(FIRST_TX, FIRST_TX + 1);
 
-    final Field field = TransactionManager.class.getDeclaredField("activeWALFilePool");
-    field.setAccessible(true);
-    final WALFile active = ((WALFile[]) field.get(manager))[0];
+    // THE SLOT IS EMPTY UNTIL A COMMIT NEEDS A FILE (#10234): OPEN IT AS THAT COMMIT WOULD
+    final WALFile active = manager.openWALFileForTesting(0);
     final Path runtimeWal = Path.of(active.getFilePath());
     try (FileChannel channel = FileChannel.open(runtimeWal, StandardOpenOption.WRITE)) {
       writeFully(channel, transaction(FIRST_TX + 2, LARGE_DELTA));
@@ -195,7 +195,10 @@ class RecoveryHousekeepingTest extends TestHelper {
   private void assertStopWaitsForInFlightPass(final Consumer<TransactionManager> stop) throws Exception {
     final ObservingManager manager = installManager();
     final ProbeWALFile parked = new ProbeWALFile(Path.of(database.getDatabasePath(), "txlog_parked_test.wal"), true);
-    manager.replaceActiveWALFileForTesting(0, parked).close();
+    // THE SLOT MAY HOLD NO FILE YET: ONE IS OPENED BY THE FIRST COMMIT THAT NEEDS IT (#10234)
+    final WALFile previous = manager.replaceActiveWALFileForTesting(0, parked);
+    if (previous != null)
+      previous.close();
 
     final Thread pass = new Thread(manager::runWALHousekeeping, "recovery-housekeeping-pass-test");
     pass.setDaemon(true);
@@ -243,10 +246,15 @@ class RecoveryHousekeepingTest extends TestHelper {
         .contains("Recovery of database '%s' did not complete");
   }
 
-  /** The arguments of every log call {@code action} makes: requester, level, message format, exception, context, args. */
+  /**
+   * The arguments of every log call {@code action} makes: requester, level, message format, exception, context, args. The spy
+   * accepts every level: LogManager hands a logger only the messages it says it would publish (#12357), and the test profile
+   * holds com.arcadedb at SEVERE, under the WARNING lines asserted here.
+   */
   private static List<Object[]> captureLogs(final Runnable action) {
     final Logger previous = LogManager.instance().getLogger();
     final Logger capture = spy(previous);
+    doReturn(true).when(capture).isLoggable(any(), any());
     LogManager.instance().setLogger(capture);
     try {
       action.run();
@@ -316,9 +324,7 @@ class RecoveryHousekeepingTest extends TestHelper {
 
     ObservingManager(final DatabaseInternal db) throws Exception {
       super(db);
-      final Field field = TransactionManager.class.getDeclaredField("task");
-      field.setAccessible(true);
-      ((Timer) field.get(this)).cancel();
+      cancelHousekeepingForTesting();
     }
 
     @Override
@@ -360,7 +366,7 @@ class RecoveryHousekeepingTest extends TestHelper {
   }
 
   private static ByteBuffer transaction(final long txId, final int deltaSize) {
-    // The same format used by Issue4508TornWALRecoveryTest, with a large valid page delta to cross rotation's limit.
+    // The same format used by WalFileCorruptionTest.TornWALRecovery, with a large valid page delta to cross rotation's limit.
     final int segmentSize = 24 + deltaSize;
     final ByteBuffer buffer = ByteBuffer.allocate(24 + segmentSize + 12);
     buffer.putLong(txId).putLong(1L).putInt(1).putInt(segmentSize);

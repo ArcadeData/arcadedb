@@ -18,10 +18,16 @@
  */
 package com.arcadedb.remote.grpc;
 
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.HostUtil;
+import com.arcadedb.remote.RemoteAlreadyExistsException;
 import com.arcadedb.remote.RemoteException;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.grpc.AcceptDivergedDatabaseRequest;
+import com.arcadedb.server.grpc.AcceptDivergedDatabaseResponse;
+import com.arcadedb.server.grpc.AcceptStaleSnapshotRequest;
+import com.arcadedb.server.grpc.AcceptStaleSnapshotResponse;
 import com.arcadedb.server.grpc.AlignDatabaseRequest;
 import com.arcadedb.server.grpc.ApiTokenInfo;
 import com.arcadedb.server.grpc.ArcadeDbAdminServiceGrpc;
@@ -40,6 +46,7 @@ import com.arcadedb.server.grpc.DeleteGroupRequest;
 import com.arcadedb.server.grpc.DeleteUserRequest;
 import com.arcadedb.server.grpc.DisconnectClusterRequest;
 import com.arcadedb.server.grpc.DropDatabaseRequest;
+import com.arcadedb.server.grpc.ExportSecurityRequest;
 import com.arcadedb.server.grpc.GetBackupConfigRequest;
 import com.arcadedb.server.grpc.GetBackupConfigResponse;
 import com.arcadedb.server.grpc.GetProgressRequest;
@@ -48,10 +55,11 @@ import com.arcadedb.server.grpc.GetServerEventsResponse;
 import com.arcadedb.server.grpc.HealthRequest;
 import com.arcadedb.server.grpc.ImportDatabaseRequest;
 import com.arcadedb.server.grpc.ImportProgress;
+import com.arcadedb.server.grpc.ImportSecurityRequest;
+import com.arcadedb.server.grpc.ImportSecurityResponse;
 import com.arcadedb.server.grpc.ListApiTokensRequest;
 import com.arcadedb.server.grpc.ListBackupsRequest;
 import com.arcadedb.server.grpc.ListDatabasesRequest;
-import com.arcadedb.server.grpc.ListDatabasesResponse;
 import com.arcadedb.server.grpc.ListGroupsRequest;
 import com.arcadedb.server.grpc.ListSessionsRequest;
 import com.arcadedb.server.grpc.ListUsersRequest;
@@ -90,10 +98,13 @@ import io.grpc.DecompressorRegistry;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.StatusException;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.netty.shaded.io.netty.channel.EventLoopGroup;
 import io.grpc.netty.shaded.io.netty.channel.nio.NioEventLoopGroup;
 import io.grpc.netty.shaded.io.netty.channel.socket.nio.NioSocketChannel;
+import io.grpc.netty.shaded.io.netty.handler.ssl.SslContext;
+import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
 import io.grpc.stub.AbstractStub;
 import io.grpc.stub.BlockingClientCall;
 
@@ -150,6 +161,7 @@ public class RemoteGrpcServer implements AutoCloseable {
 
   private final List<ClientInterceptor> interceptors;
   private final boolean                 plaintext;
+  private final GrpcClientTls           tls;
   private final boolean                 allowInsecureCredentials;
   // Whole decision is fixed at construction (host/plaintext/opt-in are all final): true means credentials would
   // travel in cleartext to a non-loopback host and must be refused. Resolving it once keeps the credential-attach
@@ -191,7 +203,23 @@ public class RemoteGrpcServer implements AutoCloseable {
 
   public RemoteGrpcServer(final String host, final int port, final String user, final String pass, boolean plaintext,
       List<ClientInterceptor> interceptors, final long defaultTimeoutMs, final boolean allowInsecureCredentials) {
+    this(host, port, user, pass, plaintext, null, interceptors, defaultTimeoutMs, allowInsecureCredentials);
+  }
 
+  /**
+   * Opens a TLS channel configured by {@code tls}: which certificates to trust, an optional client certificate and an optional
+   * authority override (issue #14401). Credentials always travel over TLS here, so the cleartext guard does not apply.
+   */
+  public RemoteGrpcServer(final String host, final int port, final String user, final String pass, final GrpcClientTls tls,
+      List<ClientInterceptor> interceptors, final long defaultTimeoutMs) {
+    this(host, port, user, pass, false, Objects.requireNonNull(tls, "tls"), interceptors, defaultTimeoutMs, false);
+  }
+
+  private RemoteGrpcServer(final String host, final int port, final String user, final String pass, final boolean plaintext,
+      final GrpcClientTls tls, List<ClientInterceptor> interceptors, final long defaultTimeoutMs,
+      final boolean allowInsecureCredentials) {
+
+    this.tls = tls;
     this.host = Objects.requireNonNull(host, "host");
 
     this.port = port;
@@ -222,6 +250,9 @@ public class RemoteGrpcServer implements AutoCloseable {
 //				.decompressorRegistry(DecompressorRegistry.getDefaultInstance())
 //				.compressorRegistry(CompressorRegistry.getDefaultInstance());
 
+    // Built BEFORE the event loop group: a certificate that cannot be read fails here, with nothing allocated to release
+    final SslContext sslContext = !plaintext && tls != null ? buildSslContext() : null;
+
     eventLoopGroup = new NioEventLoopGroup();
 
     NettyChannelBuilder chBuilder = NettyChannelBuilder.forAddress(host, port)
@@ -240,9 +271,27 @@ public class RemoteGrpcServer implements AutoCloseable {
 
     if (plaintext)
       chBuilder.usePlaintext();
+    else if (sslContext != null) {
+      chBuilder.sslContext(sslContext);
+      if (tls.getAuthority() != null)
+        chBuilder.overrideAuthority(tls.getAuthority());
+    }
 
     channel = chBuilder.build();
     channelGeneration++;
+  }
+
+  private SslContext buildSslContext() {
+    try {
+      final SslContextBuilder ssl = GrpcSslContexts.forClient();
+      if (tls.getTrustCertificate() != null)
+        ssl.trustManager(tls.getTrustCertificate().toFile());
+      if (tls.getClientCertificate() != null)
+        ssl.keyManager(tls.getClientCertificate().toFile(), tls.getClientPrivateKey().toFile());
+      return ssl.build();
+    } catch (final Exception e) {
+      throw new IllegalStateException("Cannot build the TLS context of the gRPC channel to '" + host + "': " + e.getMessage(), e);
+    }
   }
 
   /**
@@ -430,18 +479,11 @@ public class RemoteGrpcServer implements AutoCloseable {
    * Returns the list of database names from the server.
    */
   public List<String> listDatabases() {
-
-    ListDatabasesResponse resp = null;
-
-    try {
-
-      resp = withDeadline(adminServiceBlockingV2Stub(), defaultTimeoutMs)
-          .listDatabases(ListDatabasesRequest.newBuilder().setCredentials(buildCredentials()).build());
-      return resp.getDatabasesList();
-    } catch (StatusException e) {
-
-      throw new RuntimeException("Failed to list databases: " + e.getMessage(), e);
-    }
+    // THE ADMIN MAPPING EVERY OTHER READ OF THIS CLIENT USES, SO A REFUSED CREDENTIAL IS A SecurityException AND A DEADLINE A
+    // TimeoutException RATHER THAN A BARE RuntimeException AROUND THE STATUS (ISSUE #11393)
+    return call("list databases",
+        stub -> stub.listDatabases(ListDatabasesRequest.newBuilder().setCredentials(buildCredentials()).build()), false)
+        .getDatabasesList();
   }
 
   /**
@@ -478,6 +520,18 @@ public class RemoteGrpcServer implements AutoCloseable {
               .setIfNotExists(ifNotExists).build())
           .getCreated();
     } catch (StatusException e) {
+      // Only the unknown outcome goes through the mapper; every other failure keeps the RuntimeException this method
+      // has always thrown, so a caller matching on it (e.g. an ALREADY_EXISTS refusal) sees no change (issue #8822)
+      if (GrpcClientErrorMapper.outcomeUnknown(e))
+        throw GrpcClientErrorMapper.toAutoCommitWriteException(e, "create database");
+      // A failed TLS handshake proves nothing was sent, so it is not an unknown outcome; it is reported as the TLS error it
+      // is rather than as the generic wrapper below (issue #14401)
+      if (GrpcClientErrorMapper.isTlsHandshakeFailure(e))
+        throw GrpcClientErrorMapper.toException(e);
+      // A taken name is the one refusal with a type of its own (#10075): still a RuntimeException, and the message still
+      // carries the status name callers match on
+      if (GrpcClientErrorMapper.isNameTaken(e))
+        throw new RemoteAlreadyExistsException("Failed to create database: " + e.getMessage(), e);
       throw new RuntimeException("Failed to create database: " + e.getMessage(), e);
     }
   }
@@ -507,6 +561,11 @@ public class RemoteGrpcServer implements AutoCloseable {
               .setIfExists(ifExists).build())
           .getDropped();
     } catch (StatusException e) {
+      // Same split as createDatabase: only the unknown outcome changes type
+      if (GrpcClientErrorMapper.outcomeUnknown(e))
+        throw GrpcClientErrorMapper.toAutoCommitWriteException(e, "drop database");
+      if (GrpcClientErrorMapper.isTlsHandshakeFailure(e))
+        throw GrpcClientErrorMapper.toException(e);
       throw new RuntimeException("Failed to drop database: " + e.getMessage(), e);
     }
   }
@@ -521,7 +580,7 @@ public class RemoteGrpcServer implements AutoCloseable {
    * Opens a database on the server, loading it if it was closed.
    */
   public void openDatabase(final String database) {
-    call("open database", stub -> stub.openDatabase(
+    callWrite("open database", stub -> stub.openDatabase(
         OpenDatabaseRequest.newBuilder().setCredentials(buildCredentials()).setName(database).build()));
   }
 
@@ -529,22 +588,22 @@ public class RemoteGrpcServer implements AutoCloseable {
    * Closes a database on the server and removes it from the server's cache. The files stay on disk.
    */
   public void closeDatabase(final String database) {
-    call("close database", stub -> stub.closeDatabase(
+    callWrite("close database", stub -> stub.closeDatabase(
         CloseDatabaseRequest.newBuilder().setCredentials(buildCredentials()).setName(database).build()));
   }
 
   public void alignDatabase(final String database) {
-    call("align database", stub -> stub.alignDatabase(
+    callWrite("align database", stub -> stub.alignDatabase(
         AlignDatabaseRequest.newBuilder().setCredentials(buildCredentials()).setName(database).build()));
   }
 
   public void setServerSetting(final String key, final String value) {
-    call("set server setting", stub -> stub.setServerSetting(
+    callWrite("set server setting", stub -> stub.setServerSetting(
         SetServerSettingRequest.newBuilder().setCredentials(buildCredentials()).setKey(key).setValue(value).build()));
   }
 
   public void setDatabaseSetting(final String database, final String key, final String value) {
-    call("set database setting", stub -> stub.setDatabaseSetting(
+    callWrite("set database setting", stub -> stub.setDatabaseSetting(
         SetDatabaseSettingRequest.newBuilder().setCredentials(buildCredentials()).setDatabase(database).setKey(key)
             .setValue(value).build()));
   }
@@ -566,11 +625,11 @@ public class RemoteGrpcServer implements AutoCloseable {
     databases.forEach((database, groups) -> request.putDatabases(database,
         UserGroups.newBuilder().addAllGroups(groups).build()));
 
-    call("create user", stub -> stub.createUser(request.build()));
+    callWrite("create user", stub -> stub.createUser(request.build()));
   }
 
   public void dropUser(final String user) {
-    call("drop user", stub -> stub.deleteUser(
+    callWrite("drop user", stub -> stub.deleteUser(
         DeleteUserRequest.newBuilder().setCredentials(buildCredentials()).setUser(user).build()));
   }
 
@@ -599,7 +658,7 @@ public class RemoteGrpcServer implements AutoCloseable {
       request.setDatabases(grants.build());
     }
 
-    call("update user", stub -> stub.updateUser(request.build()));
+    callWrite("update user", stub -> stub.updateUser(request.build()));
   }
 
   /**
@@ -630,12 +689,12 @@ public class RemoteGrpcServer implements AutoCloseable {
    * {@code groupConfig}, it is not merged into an existing group of the same name.
    */
   public void saveGroup(final String database, final String name, final JSONObject groupConfig) {
-    call("save group", stub -> stub.saveGroup(SaveGroupRequest.newBuilder().setCredentials(buildCredentials())
+    callWrite("save group", stub -> stub.saveGroup(SaveGroupRequest.newBuilder().setCredentials(buildCredentials())
         .setDatabase(database).setName(name).setGroupJson(groupConfig.toString()).build()));
   }
 
   public void deleteGroup(final String database, final String name) {
-    call("delete group", stub -> stub.deleteGroup(DeleteGroupRequest.newBuilder().setCredentials(buildCredentials())
+    callWrite("delete group", stub -> stub.deleteGroup(DeleteGroupRequest.newBuilder().setCredentials(buildCredentials())
         .setDatabase(database).setName(name).build()));
   }
 
@@ -670,7 +729,7 @@ public class RemoteGrpcServer implements AutoCloseable {
     if (permissions != null)
       request.setPermissionsJson(permissions.toString());
 
-    return call("create api token", stub -> stub.createApiToken(request.build()));
+    return callWrite("create api token", stub -> stub.createApiToken(request.build()));
   }
 
   /**
@@ -679,8 +738,44 @@ public class RemoteGrpcServer implements AutoCloseable {
    * by the server.
    */
   public void deleteApiToken(final String tokenHash) {
-    call("delete api token", stub -> stub.deleteApiToken(DeleteApiTokenRequest.newBuilder()
+    callWrite("delete api token", stub -> stub.deleteApiToken(DeleteApiTokenRequest.newBuilder()
         .setCredentials(buildCredentials()).setTokenHash(tokenHash).build()));
+  }
+
+  /**
+   * The users, groups and API tokens of the server as one document (root only, leader only, issue #15716). A database backup
+   * does not contain them. The document carries the password hashes, so it is a secret: like {@link #createApiToken}, this call
+   * is refused over a plaintext channel to a non-loopback host, and the server refuses a transport that does not protect it.
+   */
+  public JSONObject exportSecurity() {
+    return new JSONObject(call("export security", stub -> stub.exportSecurity(
+        ExportSecurityRequest.newBuilder().setCredentials(buildCredentials()).build())).getDocumentJson());
+  }
+
+  /**
+   * Installs a document {@link #exportSecurity()} returned (root only, leader only, issue #15716). A document that cannot be
+   * imported is refused with every reason, and changes nothing. An import the server could not complete raises a
+   * {@link NeedRetryException} whose message names what is in force: running the same import again is safe.
+   * <p>
+   * A document over 1 MiB is refused by the request limit of the gRPC admin service: {@code RemoteServer} imports it.
+   *
+   * @param mode        {@code merge}: an imported entry wins over the one with the same name, the others stay. {@code replace}:
+   *                    only the imported entries stay, plus {@code root}
+   * @param includeRoot whether {@code root} is imported too, instead of being left as it is
+   *
+   * @return how many {@code users}, {@code groups} and {@code apiTokens} were imported
+   */
+  public JSONObject importSecurity(final JSONObject document, final String mode, final boolean includeRoot) {
+    if (document == null)
+      throw new IllegalArgumentException("Security document is required");
+    if (mode == null || mode.isBlank())
+      throw new IllegalArgumentException("Import mode is required");
+
+    final ImportSecurityRequest request = ImportSecurityRequest.newBuilder().setCredentials(buildCredentials())
+        .setDocumentJson(document.toString()).setMode(mode).setIncludeRoot(includeRoot).build();
+    final ImportSecurityResponse response = callWrite("import security", stub -> stub.importSecurity(request));
+    return new JSONObject().put("users", response.getUsers()).put("groups", response.getGroups())
+        .put("apiTokens", response.getApiTokens());
   }
 
   public GetBackupConfigResponse getBackupConfig() {
@@ -689,7 +784,7 @@ public class RemoteGrpcServer implements AutoCloseable {
   }
 
   public void setBackupConfig(final JSONObject config) {
-    call("set backup config", stub -> stub.setBackupConfig(
+    callWrite("set backup config", stub -> stub.setBackupConfig(
         SetBackupConfigRequest.newBuilder().setCredentials(buildCredentials()).setConfigJson(config.toString()).build()));
   }
 
@@ -702,12 +797,12 @@ public class RemoteGrpcServer implements AutoCloseable {
    * Runs a full backup inline and returns the archive path.
    */
   public String triggerBackup(final String database) {
-    return call("trigger backup", stub -> stub.triggerBackup(
+    return callWrite("trigger backup", stub -> stub.triggerBackup(
         TriggerBackupRequest.newBuilder().setCredentials(buildCredentials()).setDatabase(database).build())).getBackupFile();
   }
 
   public void deleteBackup(final String database, final String fileName) {
-    call("delete backup", stub -> stub.deleteBackup(
+    callWrite("delete backup", stub -> stub.deleteBackup(
         DeleteBackupRequest.newBuilder().setCredentials(buildCredentials()).setDatabase(database).setFileName(fileName)
             .build()));
   }
@@ -724,18 +819,18 @@ public class RemoteGrpcServer implements AutoCloseable {
    * is the live recording's own bound, not this call's argument, if a recording was already in flight
    */
   public int profilerStart(final int timeoutSeconds) {
-    return call("profiler start", stub -> stub.profilerStart(
+    return callWrite("profiler start", stub -> stub.profilerStart(
         ProfilerStartRequest.newBuilder().setCredentials(buildCredentials()).setTimeoutSeconds(timeoutSeconds).build()))
         .getTimeoutSeconds();
   }
 
   public JSONObject profilerStop() {
-    return profilerDocument(call("profiler stop", stub -> stub.profilerStop(
+    return profilerDocument(callWrite("profiler stop", stub -> stub.profilerStop(
         ProfilerStopRequest.newBuilder().setCredentials(buildCredentials()).build())));
   }
 
   public void profilerReset() {
-    call("profiler reset", stub -> stub.profilerReset(
+    callWrite("profiler reset", stub -> stub.profilerReset(
         ProfilerResetRequest.newBuilder().setCredentials(buildCredentials()).build()));
   }
 
@@ -765,15 +860,16 @@ public class RemoteGrpcServer implements AutoCloseable {
   /**
    * Stops the server that answers this call, or - when {@code serverName} is not empty - the named
    * HA peer. The local shutdown is scheduled a second out server-side, so this call returns before
-   * the process exits.
+   * the process exits: a lost answer is therefore not the normal outcome, and is reported as an unknown one, like any
+   * other admin write (see {@link #callWrite}).
    */
   public void shutdown(final String serverName) {
-    call("shutdown", stub -> stub.shutdown(
+    callWrite("shutdown", stub -> stub.shutdown(
         ShutdownRequest.newBuilder().setCredentials(buildCredentials()).setServerName(serverName).build()));
   }
 
   public void disconnectCluster() {
-    call("disconnect cluster", stub -> stub.disconnectCluster(
+    callWrite("disconnect cluster", stub -> stub.disconnectCluster(
         DisconnectClusterRequest.newBuilder().setCredentials(buildCredentials()).build()));
   }
 
@@ -793,7 +889,7 @@ public class RemoteGrpcServer implements AutoCloseable {
    * every transport, and surfaces a refusal through {@code GrpcClientErrorMapper}.
    * <p>
    * <b>A join that succeeded but left a security document unseeded raises
-   * {@link com.arcadedb.exception.NeedRetryException}</b> (issue #7532, from the server's
+   * {@link NeedRetryException}</b> (issue #7532, from the server's
    * {@code UNAVAILABLE}, mapped here the way HTTP's 503 is on the other transport). It does <em>not</em> mean
    * the server failed to join - it is a committed cluster member by then - but that it is enforcing its own
    * copy of the named documents until the seed is reissued. Re-running this call does exactly that, and is
@@ -801,8 +897,36 @@ public class RemoteGrpcServer implements AutoCloseable {
    * server's log, so an operator driving the join over gRPC had nothing to branch on.
    */
   public void connectCluster(final String serverAddress) {
-    call("connect cluster", stub -> stub.connectCluster(
+    callWrite("connect cluster", stub -> stub.connectCluster(
         ConnectClusterRequest.newBuilder().setCredentials(buildCredentials()).setServerAddress(serverAddress).build()));
+  }
+
+  /**
+   * Lifts the quarantine standing on {@code database} of the server this client is connected to, accepting its copy as it
+   * is WITHOUT a resync (issue #9449), the twin of {@code POST /api/v1/cluster/accept-diverged/{database}}. Only allowed
+   * on a server that is the sole voter of its cluster, where no peer exists to resync from; the entry the quarantine
+   * skipped is not replayed. Root only.
+   * <p>
+   * A database with nothing standing on it raises the client's not-found error, a server that is not the sole voter (or
+   * runs without HA) its failed-precondition error, through {@code GrpcClientErrorMapper}.
+   */
+  public AcceptDivergedDatabaseResponse acceptDivergedDatabase(final String database) {
+    return callWrite("accept diverged database", stub -> stub.acceptDivergedDatabase(
+        AcceptDivergedDatabaseRequest.newBuilder().setCredentials(buildCredentials()).setDatabase(database).build()));
+  }
+
+  /**
+   * Lifts the node-wide stale-snapshot read floor of the server this client is connected to, accepting its databases as
+   * they are WITHOUT a resync (issue #9498), the twin of {@code POST /api/v1/cluster/accept-stale-snapshot}. Only allowed
+   * on a server that is the sole voter of its cluster; the entries between the floor and the snapshot marker are not
+   * replayed. Root only.
+   * <p>
+   * A server with no floor standing raises the client's not-found error, a server that is not the sole voter (or runs
+   * without HA) its failed-precondition error, through {@code GrpcClientErrorMapper}.
+   */
+  public AcceptStaleSnapshotResponse acceptStaleSnapshot() {
+    return callWrite("accept stale snapshot", stub -> stub.acceptStaleSnapshot(
+        AcceptStaleSnapshotRequest.newBuilder().setCredentials(buildCredentials()).build()));
   }
 
   /**
@@ -943,7 +1067,10 @@ public class RemoteGrpcServer implements AutoCloseable {
       }
       return last;
     } catch (final StatusException e) {
-      final RuntimeException mapped = GrpcClientErrorMapper.toException(e);
+      // Every one of these creates or replaces a database and runs to its end server-side whatever happens to the call,
+      // so a lost answer is an unknown outcome, never a retryable failure (issue #8822). The admin mapping, so a taken name is
+      // one here too: importDatabase creates a database (issue #10154)
+      final RuntimeException mapped = GrpcClientErrorMapper.toAdminException(e, operation, true);
       if (mapped.getMessage() == null || mapped.getMessage().isBlank())
         throw new RemoteException("Failed to " + operation, e);
       throw mapped;
@@ -992,13 +1119,37 @@ public class RemoteGrpcServer implements AutoCloseable {
    * {@code ServerIsNotTheLeaderException} carrying that address. Flattening the status to a message
    * string would throw the address away, which is the one thing the caller needs (issue #7304).
    *
+   * <p>
+   * For a read only: a lost answer stays a retryable {@link NeedRetryException}, because asking
+   * again changes nothing. An RPC that changes server state goes through {@link #callWrite} instead.
+   *
    * @param operation the operation name, used only when the failure carries no description of its own
    */
   private <T> T call(final String operation, final AdminCall<T> body) {
+    return call(operation, body, false);
+  }
+
+  /**
+   * {@link #call} for an RPC that changes server state. A status-only {@code UNAVAILABLE} that is not a failure to
+   * connect, or a client deadline that expired unanswered, may follow a request the server already applied, so it is an
+   * unknown outcome rather than a {@link NeedRetryException} (issue #8822). That holds for an
+   * idempotent write too, the line the HTTP client draws for every server command (issue #8136): only the caller knows
+   * whether asking again is harmless. An error the server classified (a class-name trailer, such as the
+   * {@code NeedRetryException} {@link #connectCluster} documents, or the one any admin RPC answers when a quorum could
+   * not be reached) keeps its type: the admin service names every {@code UNAVAILABLE} it authors (issue #10143).
+   */
+  private <T> T callWrite(final String operation, final AdminCall<T> body) {
+    return call(operation, body, true);
+  }
+
+  private <T> T call(final String operation, final AdminCall<T> body, final boolean write) {
     try {
       return body.run(withDeadline(adminServiceBlockingV2Stub(), defaultTimeoutMs));
     } catch (final StatusException e) {
-      final RuntimeException mapped = GrpcClientErrorMapper.toException(e);
+      // A taken user, token or database name has its own type; the generic mapping would read the same status as a
+      // duplicate key (#10075). Every admin call is checked because the admin service names a taken name in its own
+      // trailer (#10143), and an older server sends a trailer-less ALREADY_EXISTS for a taken name only
+      final RuntimeException mapped = GrpcClientErrorMapper.toAdminException(e, operation, write);
       if (mapped.getMessage() == null || mapped.getMessage().isBlank())
         throw new RemoteException("Failed to " + operation, e);
       throw mapped;

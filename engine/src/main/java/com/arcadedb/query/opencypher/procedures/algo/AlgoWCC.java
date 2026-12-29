@@ -32,7 +32,7 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 /**
- * Procedure: algo.wcc([config])
+ * Procedure: algo.wcc(relTypes?)
  * <p>
  * Finds Weakly Connected Components (WCC) in the graph. Two nodes belong to the same component
  * if there exists a path between them when all edges are treated as undirected. This is
@@ -88,33 +88,32 @@ public class AlgoWCC extends AbstractAlgoProcedure {
 
     final Database db = context.getDatabase();
 
-    final String[] relTypes = args.length > 0 ? extractRelTypes(args[0]) : null;
+    final String[] relTypes = extractRelTypes(argOrDefault(args, 0, null), context);
 
     // Try CSR-accelerated path: delegate to native min-label propagation on CSR arrays.
     // findProvider(relTypes) only returns a provider that covers every requested type, and
     // GraphAlgorithms.connectedComponents() takes the same relTypes and resolves each one to its
     // own CSR index (GraphAnalyticalView#getCSRIndex), so passing the filter through keeps the
     // parallel algorithm for a filtered call instead of dropping to the single-threaded BFS below.
-    final GraphTraversalProvider provider = findProvider(db, relTypes);
+    final GraphTraversalProvider provider = findProvider(db, relTypes, context);
     // Only while the view is not serving pending changes: the GraphAlgorithms kernel below reads its base CSR
     // arrays directly and sizes its result from the base node mapping, which is neither the current graph nor
     // as wide as the id space the view now reports - see GraphTraversalProvider#hasPendingChanges (issue #6792).
-    if (provider instanceof GraphAnalyticalView gav && !gav.hasPendingChanges()) {
+    if (provider instanceof GraphAnalyticalView.Pinned gav && !gav.hasPendingChanges()) {
       context.setVariable(CommandContext.CSR_ACCELERATED_VAR, true);
-      return executeWithCSR(context, gav, relTypes);
+      return executeWithCSR(gav, relTypes);
     }
 
     // Fall back to OLTP path
-    return executeWithOLTP(db, relTypes);
+    return executeWithOLTP(db, relTypes, context);
   }
 
-  private Stream<Result> executeWithCSR(final CommandContext context, final GraphAnalyticalView gav, final String[] relTypes) {
+  private Stream<Result> executeWithCSR(final GraphAnalyticalView.Pinned gav, final String[] relTypes) {
     final int n = gav.getNodeCount();
     if (n == 0)
       return Stream.empty();
 
     final int[] componentId = GraphAlgorithms.connectedComponents(gav, relTypes);
-    context.setVariable(CommandContext.RESULT_COUNT_HINT_VAR, (long) n);
 
     return IntStream.range(0, n).mapToObj(i -> {
       final ResultInternal result = new ResultInternal();
@@ -124,14 +123,16 @@ public class AlgoWCC extends AbstractAlgoProcedure {
     });
   }
 
-  private Stream<Result> executeWithOLTP(final Database db, final String[] relTypes) {
-    final GraphData graph = loadGraph(db, null, relTypes, null);
+  private Stream<Result> executeWithOLTP(final Database db, final String[] relTypes, final CommandContext context) {
+    final GraphData graph = loadGraph(db, null, relTypes, context);
 
     final int n = graph.nodeCount;
     if (n == 0)
       return Stream.empty();
-    final int[][] adj = graph.adjacency(Vertex.DIRECTION.BOTH, relTypes);
+    final int[][] adj = graph.adjacency(newWorkGuard(context), Vertex.DIRECTION.BOTH, relTypes);
 
+    // The component of every node, which the rows are read from, and the queue of the walk (issue #12554)
+    graph.memory().reserve(saturatingProduct(n, 2L * INT_BYTES), "the component ids and the walk queue", n + " nodes");
     final int[] componentId = new int[n];
     for (int i = 0; i < n; i++)
       componentId[i] = -1;

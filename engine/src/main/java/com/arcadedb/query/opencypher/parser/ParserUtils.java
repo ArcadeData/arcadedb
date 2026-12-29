@@ -19,13 +19,27 @@
 package com.arcadedb.query.opencypher.parser;
 
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.query.opencypher.InternalVariables;
+import com.arcadedb.query.opencypher.ast.BooleanExpression;
+import com.arcadedb.query.opencypher.ast.ComparisonExpression;
+import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.LabelCheckExpression;
+import com.arcadedb.query.opencypher.ast.LabelPredicate;
+import com.arcadedb.query.opencypher.ast.LiteralExpression;
+import com.arcadedb.query.opencypher.ast.LogicalExpression;
+import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
+import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
 
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.tree.ParseTree;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 
 /**
  * Utility methods for Cypher parser operations.
@@ -34,6 +48,43 @@ import java.util.List;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class ParserUtils {
+  // Numbers the internal variables newLabelExpressionVariable() hands out; global, see that method.
+  private static final AtomicLong LABEL_EXPRESSION_VARIABLE_COUNTER = new AtomicLong();
+  // Numbers the internal path variables newPathVariable() hands out; global for the same reason
+  private static final AtomicLong PATH_VARIABLE_COUNTER             = new AtomicLong();
+
+
+  /**
+   * The dotted name of a function or procedure, {@code namespace symbolicNameString} in the grammar, with every segment
+   * unescaped: {@code sql.`ts.timeBucket`} is {@code sql.ts.timeBucket}, as {@code `ts`.`timeBucket`} is
+   * {@code ts.timeBucket}. The raw {@code getText()} kept the backticks, so a quoted segment never named the function it
+   * quotes (issue #10441).
+   */
+  public static String qualifiedName(final Cypher25Parser.NamespaceContext namespace, final Cypher25Parser.SymbolicNameStringContext name) {
+    if (namespace == null || namespace.symbolicNameString().isEmpty())
+      return stripBackticks(name.getText());
+    final StringBuilder result = new StringBuilder();
+    for (final Cypher25Parser.SymbolicNameStringContext segment : namespace.symbolicNameString())
+      result.append(stripBackticks(segment.getText())).append('.');
+    return result.append(stripBackticks(name.getText())).toString();
+  }
+
+  /**
+   * True when {@code text} is exactly one backtick-quoted identifier: opening and closing backtick, and every backtick between
+   * them doubled (an escaped backtick). Text that merely starts and ends with a backtick, such as {@code `a` + `b`}, is not.
+   */
+  public static boolean isQuotedIdentifier(final String text) {
+    final int length = text != null ? text.length() : 0;
+    if (length < 3 || text.charAt(0) != '`' || text.charAt(length - 1) != '`')
+      return false;
+    for (int i = 1; i < length - 1; i++)
+      if (text.charAt(i) == '`') {
+        if (i + 1 >= length - 1 || text.charAt(i + 1) != '`')
+          return false;
+        i++;
+      }
+    return true;
+  }
 
   /**
    * Strips backticks from an escaped symbolic name.
@@ -89,13 +140,35 @@ public class ParserUtils {
     if (ctx == null)
       return PathLength.FIXED_SINGLE_HOP;
     if (ctx.single != null) {
-      final int exact = Integer.parseInt(ctx.single.getText());
+      final int exact = parseHopBound(ctx.single.getText());
       return new PathLength(exact, exact);
     }
-    final Integer minHops = ctx.from != null ? Integer.parseInt(ctx.from.getText()) : null;
-    final Integer maxHops = ctx.to != null ? Integer.parseInt(ctx.to.getText()) : null;
+    final Integer minHops = ctx.from != null ? parseHopBound(ctx.from.getText()) : null;
+    final Integer maxHops = ctx.to != null ? parseHopBound(ctx.to.getText()) : null;
     // Bare * with no range: [*] means [*1..] (min=1, max=unbounded).
     return minHops == null && maxHops == null ? new PathLength(1, null) : new PathLength(minHops, maxHops);
+  }
+
+  /**
+   * Reads a hop bound of a variable-length relationship ({@code [*2..5]}) or of a quantifier ({@code {1,3}}). The grammar takes
+   * any run of digits there, and a bound past the int range ({@code *1..9223372036854775807}, a common spelling of "no upper
+   * bound") is read as {@link Integer#MAX_VALUE}: no path of a graph that fits in memory has that many relationships, so as a
+   * maximum it is unbounded and as a minimum it matches nothing, the answers the bound itself gives. It used to fail the whole
+   * statement with a NumberFormatException (issue #14095). Any other text is refused as before.
+   */
+  public static int parseHopBound(final String text) {
+    try {
+      return Integer.parseInt(text);
+    } catch (final NumberFormatException e) {
+      if (text.isEmpty())
+        throw e;
+      for (int i = 0; i < text.length(); i++) {
+        final char c = text.charAt(i);
+        if (c < '0' || c > '9')
+          throw e;
+      }
+      return Integer.MAX_VALUE;
+    }
   }
 
   /**
@@ -131,6 +204,249 @@ public class ParserUtils {
     // backtick-quoted label name is a character of that name and not an operator.
     return hasOperator(ctx, Cypher25Parser.LabelExpression4Context.class)
         && !hasOperator(ctx, Cypher25Parser.LabelExpression3Context.class);
+  }
+
+  /**
+   * Returns the full label expression as a {@link LabelPredicate} tree when a label list plus the disjunction flag
+   * cannot say what it means, or {@code null} when they can.
+   * <p>
+   * {@link #extractLabels} and {@link #isLabelDisjunction} describe a plain conjunction ({@code :A:B}, {@code :A&B})
+   * and a plain disjunction ({@code :A|B}) exactly, and that is the form the planner turns into a label scan. A
+   * negation ({@code !A}), the wildcard ({@code %}) or a mix of {@code &} and {@code |} has no such description: read
+   * through those two methods alone it lost the operator without an error, so {@code (n:!A)} matched the {@code A}
+   * nodes (issue #8992). Every builder asks this first and evaluates the returned tree instead.
+   * <p>
+   * A dynamic {@code $any(expr)} has no such description either (it is a disjunction of what {@code expr} evaluates to, which
+   * a label list read as a conjunction lost, issue #12338), and a dynamic label under one of the operators above is a
+   * {@link LabelPredicate.Dynamic} operand of the tree, compiled with {@code parser} and evaluated per row (issue #12339:
+   * {@code [r:R&$('R')]} used to be refused).
+   *
+   * @param parser compiles the expression of a dynamic label
+   */
+  public static LabelPredicate buildLabelPredicate(final Cypher25Parser.LabelExpressionContext ctx,
+      final Function<Cypher25Parser.ExpressionContext, Expression> parser) {
+    if (ctx == null || isPlainLabelExpression(ctx))
+      return null;
+    return buildLabelPredicate(ctx.labelExpression4(), parser);
+  }
+
+  /**
+   * Relationship-pattern form of {@link #buildLabelPredicate(Cypher25Parser.LabelExpressionContext)}. A relationship
+   * pattern's type list always means "any of these types", so a conjunction of types ({@code [r:R&S]}) has no
+   * description in it either: it used to match both {@code R} and {@code S} relationships, while a relationship has
+   * exactly one type and Neo4j matches none.
+   */
+  public static LabelPredicate buildRelationshipTypePredicate(final Cypher25Parser.LabelExpressionContext ctx,
+      final Function<Cypher25Parser.ExpressionContext, Expression> parser) {
+    if (ctx == null)
+      return null;
+    if (isPlainLabelExpression(ctx) && !hasOperator(ctx, Cypher25Parser.LabelExpression3Context.class))
+      return null;
+    return buildLabelPredicate(ctx.labelExpression4(), parser);
+  }
+
+  /**
+   * Refuses the child at {@code index} of a pattern element when it is a node pattern written straight after another
+   * node pattern, {@code (a) (b)}. Juxtaposition is only valid around a parenthesized path; taking the second node as one
+   * more node of the chain silently dropped it with the labels and properties it carried (issue #14037). Both
+   * consumers of {@code patternElement}, the clause builder and the expression {@code shortestPath()} parser, call this
+   * so the rule and its message cannot drift apart.
+   */
+  public static void refuseJuxtaposedNodePattern(final Cypher25Parser.PatternElementContext ctx, final int index) {
+    if (index > 0 && ctx.getChild(index) instanceof Cypher25Parser.NodePatternContext
+        && ctx.getChild(index - 1) instanceof Cypher25Parser.NodePatternContext)
+      throw new CommandParsingException("InvalidSyntax: Juxtaposition is currently only supported for quantified path patterns");
+  }
+
+  /**
+   * A fresh name for a pattern element the query left anonymous but whose label expression has to be evaluated as a
+   * predicate over it. The {@link InternalVariables#PREFIX} keeps it out of {@code RETURN *} and out of the scope
+   * checks; the counter is global because a subquery body is built by a builder of its own, and two clauses binding
+   * the same generated name would be joined on it.
+   */
+  public static String newLabelExpressionVariable() {
+    return InternalVariables.PREFIX + "lblexpr" + LABEL_EXPRESSION_VARIABLE_COUNTER.getAndIncrement();
+  }
+
+  /**
+   * A fresh name for the path of a pattern the query left unnamed whose path has to be assembled anyway: an {@code ACYCLIC}
+   * pattern checked over its whole path (issue #14826). Kept out of {@code RETURN *} by the {@link InternalVariables#PREFIX}.
+   */
+  public static String newPathVariable() {
+    return InternalVariables.PREFIX + "path" + PATH_VARIABLE_COUNTER.getAndIncrement();
+  }
+
+  /**
+   * Whether the property map of a pattern element names a key more than once, as in {@code (b:B {id: 1, id: 2})}.
+   */
+  public static boolean repeatsAKey(final Cypher25Parser.MapContext ctx) {
+    final List<Cypher25Parser.PropertyKeyNameContext> keys = ctx.propertyKeyName();
+    if (keys.size() < 2)
+      return false;
+    final Set<String> seen = new HashSet<>(keys.size() * 2);
+    for (final Cypher25Parser.PropertyKeyNameContext key : keys)
+      if (!seen.add(stripBackticks(key.getText())))
+        return true;
+    return false;
+  }
+
+  /**
+   * The predicate a READ pattern element carries for the entries of its property map that repeat a key an earlier entry
+   * named: {@code var.key = value}, ANDed. Neo4j reads every entry of the map as a predicate, so a repeated key is a
+   * conjunction and {@code (b:B {id: 1, id: 2})} matches nothing; the map the pattern keeps holds the first entry of each
+   * key only, as the planner reads it (issue #14038). A write clause is not read this way: it keeps the last value, in Neo4j
+   * and here.
+   *
+   * @param variable the variable the pattern element is bound to
+   * @param ctx      the property map, for which {@link #repeatsAKey} answered true
+   * @param parser   parses the expression of an entry
+   */
+  public static BooleanExpression repeatedKeyChecks(final String variable, final Cypher25Parser.MapContext ctx,
+      final Function<Cypher25Parser.ExpressionContext, Expression> parser) {
+    final List<Cypher25Parser.PropertyKeyNameContext> keys = ctx.propertyKeyName();
+    final List<Cypher25Parser.ExpressionContext> values = ctx.expression();
+    final Set<String> seen = new HashSet<>(keys.size() * 2);
+    BooleanExpression checks = null;
+    for (int i = 0; i < keys.size() && i < values.size(); i++) {
+      final String key = stripBackticks(keys.get(i).getText());
+      if (seen.add(key))
+        continue;
+      final BooleanExpression check = new ComparisonExpression(new PropertyAccessExpression(variable, key),
+          ComparisonExpression.Operator.EQUALS, parser.apply(values.get(i)));
+      checks = andLabelCheck(checks, check);
+    }
+    return checks;
+  }
+
+  /**
+   * The predicate a pattern element carries for a label expression {@link #buildLabelPredicate} returned, checked
+   * against the element bound to {@code variable}.
+   */
+  public static LabelCheckExpression labelCheckOn(final String variable, final LabelPredicate predicate,
+      final Cypher25Parser.LabelExpressionContext ctx) {
+    return new LabelCheckExpression(new VariableExpression(variable), predicate, variable + ctx.getText()).ofPattern();
+  }
+
+  /**
+   * Compiles the Cypher 25 dynamic {@code $(expression)} labels of a label expression, or returns {@code null} when it has
+   * none.
+   */
+  public static List<Expression> parseDynamicLabels(final Cypher25Parser.LabelExpressionContext ctx,
+      final Function<Cypher25Parser.ExpressionContext, Expression> parser) {
+    if (ctx == null)
+      return null;
+    final List<Cypher25Parser.ExpressionContext> contexts = collectDynamicLabelContexts(ctx);
+    if (contexts.isEmpty())
+      return null;
+    final List<Expression> out = new ArrayList<>(contexts.size());
+    for (final Cypher25Parser.ExpressionContext expressionCtx : contexts)
+      out.add(parser.apply(expressionCtx));
+    return out;
+  }
+
+  /**
+   * The predicate a READ pattern element carries for a label expression with Cypher 25 dynamic {@code $(expr)} labels:
+   * {@code (b:$(expr))}, {@code (b:A|$(expr))}, {@code [r:$(expr)]}. Every read consumer of a pattern evaluates the
+   * element's inline predicate - the clause WHERE it is hoisted into, the single and the variable-length hop, OPTIONAL
+   * MATCH, pattern comprehensions and predicates, {@code COUNT { }}, {@code EXISTS { }} - so the dynamic label is honoured
+   * by all of them instead of only by the steps that read {@code NodePattern.getDynamicLabels()} (issue #11776). For a
+   * relationship, the static types are kept in the check too, since the pattern's type filter is then dropped.
+   * <p>
+   * On the anchor of a MATCH the dynamic expression is evaluated twice per row, once to pick the label scan and once by
+   * this check, so a non-deterministic expression ({@code rand()}) can disagree with itself.
+   */
+  public static LabelCheckExpression dynamicLabelCheckOn(final String variable, final List<String> staticLabels,
+      final List<Expression> dynamicLabels, final Cypher25Parser.LabelExpressionContext ctx) {
+    final LabelCheckExpression.LabelOperator operator = isLabelDisjunction(ctx) ?
+        LabelCheckExpression.LabelOperator.OR :
+        LabelCheckExpression.LabelOperator.AND;
+    return new LabelCheckExpression(new VariableExpression(variable), staticLabels, dynamicLabels, operator,
+        variable + ctx.getText()).ofPattern();
+  }
+
+  /**
+   * The static labels of a disjunction, as literal expressions, followed by its dynamic labels: the form a node pattern
+   * {@code (n:A|$(expr))} keeps, so the anchor scan still resolves every alternative and no consumer reads the static
+   * list alone as the filter (issue #11776).
+   */
+  public static List<Expression> staticLabelsFirst(final List<String> staticLabels, final List<Expression> dynamicLabels) {
+    final List<Expression> all = new ArrayList<>(staticLabels.size() + dynamicLabels.size());
+    for (final String label : staticLabels)
+      all.add(new LiteralExpression(label, label));
+    all.addAll(dynamicLabels);
+    return all;
+  }
+
+  /** ANDs a pattern element's label check (may be null) with its inline WHERE predicate (may be null). */
+  public static BooleanExpression andLabelCheck(final BooleanExpression labelCheck, final BooleanExpression where) {
+    if (labelCheck == null)
+      return where;
+    if (where == null)
+      return labelCheck;
+    return new LogicalExpression(LogicalExpression.Operator.AND, labelCheck, where);
+  }
+
+  private static boolean isPlainLabelExpression(final ParseTree node) {
+    if (!isFreeOfNegationAndWildcard(node))
+      return false;
+    return !(hasOperator(node, Cypher25Parser.LabelExpression4Context.class)
+        && hasOperator(node, Cypher25Parser.LabelExpression3Context.class));
+  }
+
+  private static boolean isFreeOfNegationAndWildcard(final ParseTree node) {
+    if (node instanceof Cypher25Parser.AnyLabelContext)
+      return false;
+    if (node instanceof Cypher25Parser.LabelExpression2Context le2 && !le2.EXCLAMATION_MARK().isEmpty())
+      return false;
+    if (node instanceof Cypher25Parser.DynamicLabelContext dynamic)
+      // $any(expr) is a disjunction of what expr evaluates to, which no flat label list says (issue #12338)
+      return dynamic.dynamicAnyAllExpression().ANY() == null;
+    for (int i = 0; i < node.getChildCount(); i++)
+      if (!isFreeOfNegationAndWildcard(node.getChild(i)))
+        return false;
+    return true;
+  }
+
+  private static LabelPredicate buildLabelPredicate(final Cypher25Parser.LabelExpression4Context ctx,
+      final Function<Cypher25Parser.ExpressionContext, Expression> parser) {
+    final List<Cypher25Parser.LabelExpression3Context> operands = ctx.labelExpression3();
+    if (operands.size() == 1)
+      return buildLabelPredicate(operands.getFirst(), parser);
+    final LabelPredicate[] out = new LabelPredicate[operands.size()];
+    for (int i = 0; i < out.length; i++)
+      out[i] = buildLabelPredicate(operands.get(i), parser);
+    return new LabelPredicate.Or(out);
+  }
+
+  private static LabelPredicate buildLabelPredicate(final Cypher25Parser.LabelExpression3Context ctx,
+      final Function<Cypher25Parser.ExpressionContext, Expression> parser) {
+    final List<Cypher25Parser.LabelExpression2Context> operands = ctx.labelExpression2();
+    if (operands.size() == 1)
+      return buildLabelPredicate(operands.getFirst(), parser);
+    final LabelPredicate[] out = new LabelPredicate[operands.size()];
+    for (int i = 0; i < out.length; i++)
+      out[i] = buildLabelPredicate(operands.get(i), parser);
+    return new LabelPredicate.And(out);
+  }
+
+  private static LabelPredicate buildLabelPredicate(final Cypher25Parser.LabelExpression2Context ctx,
+      final Function<Cypher25Parser.ExpressionContext, Expression> parser) {
+    final Cypher25Parser.LabelExpression1Context inner = ctx.labelExpression1();
+    LabelPredicate result;
+    if (inner instanceof Cypher25Parser.ParenthesizedLabelExpressionContext parenthesized)
+      result = buildLabelPredicate(parenthesized.labelExpression4(), parser);
+    else if (inner instanceof Cypher25Parser.AnyLabelContext)
+      result = LabelPredicate.AnyLabel.INSTANCE;
+    else if (inner instanceof Cypher25Parser.LabelNameContext)
+      result = new LabelPredicate.Name(stripBackticks(inner.getText()));
+    else {
+      final Cypher25Parser.DynamicAnyAllExpressionContext dynamic = ((Cypher25Parser.DynamicLabelContext) inner).dynamicAnyAllExpression();
+      result = new LabelPredicate.Dynamic(parser.apply(dynamic.expression()), dynamic.ANY() != null);
+    }
+    // '!!A' is A: only the parity of the marks matters.
+    if ((ctx.EXCLAMATION_MARK().size() & 1) == 1)
+      result = new LabelPredicate.Not(result);
+    return result;
   }
 
   /**
@@ -211,14 +527,15 @@ public class ParserUtils {
    * @return array of [variable, property], or null if invalid format
    */
   public static String[] extractPropertyParts(final String propertyExpression) {
-    if (propertyExpression == null || !propertyExpression.contains("."))
+    if (propertyExpression == null)
       return null;
 
-    final String[] parts = propertyExpression.split("\\.", 2);
-    if (parts.length == 2)
-      return parts;
+    // The first dot outside a backtick-quoted name: `a.b`.p is the property p of `a.b` (issue #13751)
+    final int dot = indexOfOutsideBackticks(propertyExpression, '.');
+    if (dot < 0)
+      return null;
 
-    return null;
+    return new String[] { propertyExpression.substring(0, dot), propertyExpression.substring(dot + 1) };
   }
 
   /**
@@ -351,6 +668,61 @@ public class ParserUtils {
   }
 
   /**
+   * The index of the first {@code c} that is not inside a backtick-quoted name, or -1. A quoted name is one identifier
+   * whatever it holds, so {@code `a.b`.p} has its property dot at 5, not at 2 (issue #13751). A doubled backtick inside
+   * the name is an escaped one: it closes and reopens the span, which leaves the state unchanged.
+   */
+  public static int indexOfOutsideBackticks(final String text, final char c) {
+    boolean inBackticks = false;
+    for (int i = 0; i < text.length(); i++) {
+      final char ch = text.charAt(i);
+      if (ch == '`')
+        inBackticks = !inBackticks;
+      else if (ch == c && !inBackticks)
+        return i;
+    }
+    return -1;
+  }
+
+  /**
+   * Splits {@code text} at every {@code separator} that is at the top level: not inside a string literal, a
+   * backtick-quoted name, or a pair of parentheses, brackets or braces. {@code f(a, g(b, c))} splits its arguments into
+   * {@code a} and {@code g(b, c)}, and {@code `a,b`} stays one name (issue #13751).
+   */
+  public static List<String> splitOutsideNesting(final String text, final char separator) {
+    final List<String> parts = new ArrayList<>();
+    int depth = 0;
+    boolean inBackticks = false;
+    char stringChar = 0;
+    int start = 0;
+    for (int i = 0; i < text.length(); i++) {
+      final char c = text.charAt(i);
+      if (stringChar != 0) {
+        if (c == '\\')
+          i++;
+        else if (c == stringChar)
+          stringChar = 0;
+      } else if (inBackticks) {
+        if (c == '`')
+          inBackticks = false;
+      } else if (c == '`')
+        inBackticks = true;
+      else if (c == '\'' || c == '"')
+        stringChar = c;
+      else if (c == '(' || c == '[' || c == '{')
+        depth++;
+      else if (c == ')' || c == ']' || c == '}')
+        depth--;
+      else if (c == separator && depth == 0) {
+        parts.add(text.substring(start, i));
+        start = i + 1;
+      }
+    }
+    parts.add(text.substring(start));
+    return parts;
+  }
+
+  /**
    * Find an operator outside parentheses in an expression string.
    * This is used to parse comparison expressions while respecting parenthesized sub-expressions.
    * Also tracks string literals and bracket depth.
@@ -363,11 +735,24 @@ public class ParserUtils {
     int parenDepth = 0;
     int bracketDepth = 0;
     boolean inString = false;
+    boolean inBackticks = false;
     char stringChar = 0;
     final int opLen = operator.length();
 
     for (int i = 0; i <= text.length() - opLen; i++) {
       final char c = text.charAt(i);
+
+      // A backtick-quoted name is one identifier whatever it holds (issue #13751). A doubled backtick inside it is an
+      // escaped one: it closes and reopens the span, which leaves the state unchanged.
+      if (inBackticks) {
+        if (c == '`')
+          inBackticks = false;
+        continue;
+      }
+      if (c == '`' && !inString) {
+        inBackticks = true;
+        continue;
+      }
 
       // Track string literals
       if ((c == '\'' || c == '"') && (i == 0 || text.charAt(i - 1) != '\\')) {

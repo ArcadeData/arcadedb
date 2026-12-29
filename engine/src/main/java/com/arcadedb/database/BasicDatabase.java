@@ -22,6 +22,7 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.database.async.ErrorCallback;
 import com.arcadedb.database.async.OkCallback;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.TransactionException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
@@ -107,7 +108,9 @@ public interface BasicDatabase extends AutoCloseable {
    * transaction is joined.
    *
    * @param txBlock       Transaction lambda to execute
-   * @param joinCurrentTx if active joins the current transaction, otherwise always create a new one
+   * @param joinCurrentTx if active joins the current transaction, otherwise always create a new one. A joined transaction
+   *                      belongs to the caller: if the block throws, it is left active and the exception is propagated, so
+   *                      the caller decides whether to roll it back (issue #10135)
    *
    * @return true if a new transaction has been created or false if an existent transaction has been joined
    */
@@ -117,27 +120,29 @@ public interface BasicDatabase extends AutoCloseable {
    * Executes a lambda in the transaction scope. If there is an active transaction, then the current transaction is temporarily parked and a new sub-transaction
    * is begun.  In case an exception is thrown inside the lambda method, the transaction is rolled back. If joinCurrentTx is true, otherwise the current active
    * transaction is joined. The difference with the method {@link #transaction(TransactionScope)} is that in case the NeedRetryException exception is thrown, the
-   * transaction is re-executed for a number of retries.
+   * transaction is re-executed, up to {@code attempts} executions of the block in total.
    *
    * @param txBlock       Transaction lambda to execute
    * @param joinCurrentTx if active joins the current transaction, otherwise always create a new one
-   * @param retries       number of retries in case the NeedRetryException exception is thrown
+   * @param attempts      maximum number of executions of the block in total, the first one included: 3 means the first run and at most two retries
+   *                      when NeedRetryException is thrown. A value below 1 runs the block once
    *
    * @return true if a new transaction has been created or false if an existent transaction has been joined
    */
-  boolean transaction(TransactionScope txBlock, boolean joinCurrentTx, int retries);
+  boolean transaction(TransactionScope txBlock, boolean joinCurrentTx, int attempts);
 
   /**
    * Executes a lambda in the transaction scope. If there is an active transaction, then the current transaction is parked and a new sub-transaction is begun
    * if joinCurrentTx is true, otherwise the current active transaction is joined.
    * The difference with the method {@link #transaction(TransactionScope)} is that in case the NeedRetryException exception is thrown, the transaction is
-   * re-executed for a number of retries.
+   * re-executed, up to {@code attempts} executions of the block in total.
    *
    * @param txBlock       Transaction lambda to execute
    * @param joinCurrentTx if active joins the current transaction, otherwise always create a new one
-   * @param attempts      number of attempts in case the NeedRetryException exception is thrown
+   * @param attempts      maximum number of executions of the block in total, the first one included: 3 means the first run and at most two retries
+   *                      when NeedRetryException is thrown. A value below 1 runs the block once
    * @param ok            callback invoked if the transaction completes the commit
-   * @param error         callback invoked if the transaction cannot complete the commit, after the rollback
+   * @param error         callback invoked, after the rollback, once for each attempt that fails to complete the commit (also for an attempt that is retried)
    *
    * @return true if a new transaction has been created or false if an existent transaction has been joined
    */
@@ -147,12 +152,18 @@ public interface BasicDatabase extends AutoCloseable {
   /**
    * Begins a new transaction. If a transaction is already begun, the current transaction is parked and a new sub-transaction is begun. The new sub-transaction
    * does not access to the content of the previous transaction. Sub transactions are totally isolated.
+   * <p>
+   * Sub-transactions are an embedded-engine feature: a remote database keeps one server-side transaction per session, so on a
+   * remote database a {@code begin()} while a transaction is already active throws a {@link TransactionException}.
    */
   void begin();
 
   /**
    * Begins a new transaction specifying the isolation level. If a transaction is already begun, the current transaction is parked and a new sub-transaction is
    * begun. The new sub-transaction does not access to the content of the previous transaction. Sub transactions are totally isolated.
+   * <p>
+   * As for {@link #begin()}, a remote database does not nest: a {@code begin()} while a transaction is already active throws a
+   * {@link TransactionException}.
    *
    * @param isolationLevel Isolation level between the following: READ_COMMITTED, REPEATABLE_READ, SERIALIZABLE
    */
@@ -160,11 +171,16 @@ public interface BasicDatabase extends AutoCloseable {
 
   /**
    * Commits the current transaction. If it was a sub-transaction, then the previous in the stack becomes active again.
+   * Committing with no active transaction throws a {@link TransactionException}.
    */
   void commit();
 
   /**
    * Rolls back the current transaction. If it was a sub-transaction, then the previous in the stack becomes active again.
+   * <p>
+   * With no active transaction (never begun, already committed or already rolled back) it does nothing and does not throw,
+   * on every implementation and in every open mode, read-only included: a defensive rollback in a {@code finally} block runs
+   * after a successful commit too, and must not turn a committed unit of work into a reported failure.
    */
   void rollback();
 

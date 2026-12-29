@@ -80,8 +80,8 @@ DEFINED: D E F I N E D;
 DEFINE: D E F I N E;
 
 // Ordering Keywords
-ORDER_BY: O R D E R WS+ B Y;
-GROUP_BY: G R O U P WS+ B Y;
+ORDER_BY: O R D E R GAP+ B Y;
+GROUP_BY: G R O U P GAP+ B Y;
 BY: B Y;
 COLLATE: C O L L A T E;
 ASC: A S C;
@@ -89,6 +89,14 @@ DESC: D E S C;
 LIMIT: L I M I T;
 SKIP_KW: S K I P;
 OFFSET: O F F S E T;
+// the SQL:2008 row-limiting clause, FETCH { FIRST | NEXT } [n] { ROW | ROWS } ONLY (issue #13772). The parser's identifier rule
+// takes every one of them, so a property, an alias or a function (first()) spelled like one keeps working
+FETCH: F E T C H;
+FIRST: F I R S T;
+NEXT: N E X T;
+ROW: R O W;
+ROWS: R O W S;
+ONLY: O N L Y;
 TIMEOUT: T I M E O U T;
 
 // Control Flow Keywords
@@ -100,6 +108,7 @@ WHILE_KW: W H I L E;
 BREAK: B R E A K;
 CONTINUE: C O N T I N U E;
 RETURN: R E T U R N;
+RETURNING: R E T U R N I N G;
 CASE: C A S E;
 WHEN: W H E N;
 THEN: T H E N;
@@ -255,6 +264,22 @@ MANUAL: M A N U A L;
 INCREMENTAL: I N C R E M E N T A L;
 TIMESERIES: T I M E S E R I E S;
 TAGS: T A G S;
+// FACETS clause (columnar faceting)
+FACETS: F A C E T S;
+TERMS: T E R M S;
+TOP: T O P;
+FILTER: F I L T E R;
+INCLUDE: I N C L U D E;
+MIN_COUNT: M I N UNDERSCORE C O U N T;
+MISSING: M I S S I N G;
+RANGES: R A N G E S;
+HISTOGRAM: H I S T O G R A M;
+CALENDAR: C A L E N D A R;
+FIXED: F I X E D;
+TIMEZONE: T I M E Z O N E;
+BOUNDS: B O U N D S;
+HIERARCHY: H I E R A R C H Y;
+STATS: S T A T S;
 FIELDS: F I E L D S;
 RETENTION: R E T E N T I O N;
 COMPACTION_INTERVAL: C O M P A C T I O N UNDERSCORE I N T E R V A L;
@@ -281,6 +306,7 @@ PROPERTIES: P R O P E R T I E S;
 COMPACTION: C O M P A C T I O N;
 COMPACT: C O M P A C T;
 THRESHOLD: T H R E S H O L D;
+CCH: C C H;
 
 // ============================================================================
 // COMPARISON OPERATORS
@@ -316,6 +342,8 @@ TYPE_ATTR: AT T Y P E;
 RID_ID_ATTR: AT R I D UNDERSCORE I D;
 RID_POS_ATTR: AT R I D UNDERSCORE P O S;
 PROPS_ATTR: AT P R O P S;
+// the only record attribute that had no bare spelling, so its rendering could not be read back (issue #11308)
+CAT_ATTR: AT C A T;
 
 // ============================================================================
 // OPERATORS
@@ -403,17 +431,22 @@ HASH: '#';
 
 INDEX_COLON: I N D E X COLON;
 
+// The name is part of the token, so that `indexvalues` stays an ordinary identifier everywhere else (a map key, a named argument).
+// It is a bare name or, as after `index:`, a back-tick quoted one: an index is named `Type[property]` unless CREATE INDEX names it,
+// and that cannot be written bare (issue #15030).
 INDEXVALUES_IDENTIFIER
-    : I N D E X V A L U E S COLON ('__@recordmap@___')? IDENTIFIER (( DOT | MINUS ) IDENTIFIER)*
+    : I N D E X V A L U E S COLON INDEXVALUES_NAME
     ;
 
 INDEXVALUESASC_IDENTIFIER
-    : I N D E X V A L U E S A S C COLON ('__@recordmap@___')? IDENTIFIER (( DOT | MINUS ) IDENTIFIER)*
+    : I N D E X V A L U E S A S C COLON INDEXVALUES_NAME
     ;
 
 INDEXVALUESDESC_IDENTIFIER
-    : I N D E X V A L U E S D E S C COLON ('__@recordmap@___')? IDENTIFIER (( DOT | MINUS ) IDENTIFIER)*
+    : I N D E X V A L U E S D E S C COLON INDEXVALUES_NAME
     ;
+
+fragment INDEXVALUES_NAME: QUOTED_IDENTIFIER | IDENTIFIER (( DOT | MINUS ) IDENTIFIER)*;
 
 // Parameterized bucket identifiers (must come before BUCKET_IDENTIFIER to take precedence)
 BUCKET_NAMED_PARAM: B U C K E T COLON COLON IDENTIFIER;          // bucket::paramName
@@ -543,6 +576,15 @@ BLOCK_COMMENT
 
 WS
     : [ \t\r\n\f]+ -> channel(HIDDEN)
+    ;
+
+// Whitespace or a comment (keep in sync with LINE_COMMENT / BLOCK_COMMENT below). A line comment must be closed by its line terminator
+// inside the token, otherwise a 'by' in the comment text could end ORDER/GROUP BY early (FROM Order -- by customer).
+// The two-word keywords ORDER BY / GROUP BY are single tokens, so comments between the words must be part of the token
+fragment GAP
+    : [ \t\r\n\f]
+    | '--' ' ' ~[\r\n]* '\r'? '\n'
+    | '/*' (~'*' | '*'+ ~[*/])* '*'+ '/'
     ;
 
 // ============================================================================

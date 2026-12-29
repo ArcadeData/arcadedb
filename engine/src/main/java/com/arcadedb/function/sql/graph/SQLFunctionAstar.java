@@ -26,20 +26,23 @@ import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.EdgeWeight;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.NodeEdgeWeights;
+import com.arcadedb.graph.RelationshipPattern;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.query.sql.executor.CommandContext;
-import com.arcadedb.query.sql.executor.MultiValue;
-import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.utility.FileUtils;
 
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.Locale;
 import java.util.Map;
@@ -53,26 +56,44 @@ import java.util.Set;
  * The first parameter is source record. The second parameter is destination record. The third parameter is a name of property that
  * represents 'weight' and fourth parameter represents the map of options.
  * <p>
- * If property is not defined in edge or is null, distance between vertexes are 0 .
+ * The weight follows {@link EdgeWeight}: an edge without a numeric weight weighs 1, and an edge whose weight is negative,
+ * NaN or infinite is not walked (issue #9443).
+ * <p>
+ * {@code maxDepth} is the number of edges a returned path may have (issue #10527), as it is for {@code shortestPath()}: the answer
+ * is the cheapest path of at most that many edges, or an empty list when there is none. A path is returned only when it ends at the
+ * destination, so {@code emptyIfMaxDepth}, which used to choose between an empty list and the path to wherever the search stood when
+ * it ran out of bound, is accepted and no longer changes the answer.
  *
  * @author Saeed Tabrizi (saeed a_t  nowcando.com)
  */
 public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
   public static final String NAME = "astar";
 
+  // NO EDGE TYPE NAMED: EVERY TYPE. SHARED, AS THE OLTP EXPANSION ASKS FOR IT ONCE PER NODE
+  private static final String[] ANY_EDGE_TYPE = new String[0];
+
   private static final Set<String> OPTIONS = Set.of(PARAM_DIRECTION, PARAM_EDGE_TYPE_NAMES, PARAM_VERTEX_AXIS_NAMES,
       PARAM_PARALLEL, PARAM_MAX_DEPTH, PARAM_EMPTY_IF_MAX_DEPTH, PARAM_TIE_BREAKER, PARAM_D_FACTOR, PARAM_HEURISTIC_FORMULA,
       PARAM_CUSTOM_HEURISTIC_FORMULA);
 
-  private         String              paramWeightFieldName = "weight";
-  private         long                currentDepth         = 0;
-  protected final Set<Vertex>         closedSet            = new HashSet<Vertex>();
-  protected final Map<Vertex, Vertex> cameFrom             = new HashMap<Vertex, Vertex>();
+  private String paramWeightFieldName = "weight";
+  // The weight of an edge without the weight property: APOC's defaultWeight when a Cypher caller sets one (issue #12103)
+  private double missingWeight        = EdgeWeight.MISSING;
+  // A relationship pattern whose alternatives mix directions ('KNOWS>|<LIKES'), which direction + edgeTypeNames cannot say, and
+  // the types it follows outgoing and incoming (null: none, empty: every type), worked out once and not per expanded vertex
+  private RelationshipPattern relationshipPattern;
+  private String[]            patternOutTypes;
+  private String[]            patternInTypes;
+  // The number of edges between the source and the vertex whose estimate is being asked for: the "depth" a heuristic receives
+  private long   currentDepth         = 0;
 
-  protected final Map<Vertex, Double>   gScore = new HashMap<Vertex, Double>();
-  protected final Map<Vertex, Double>   fScore = new HashMap<Vertex, Double>();
-  protected final PriorityQueue<Vertex> open   = new PriorityQueue<Vertex>(1,
-      (nodeA, nodeB) -> Double.compare(fScore.get(nodeA), fScore.get(nodeB)));
+  /**
+   * One way of reaching a vertex: what it cost, how many edges it took, and the label it was reached from. The search settles
+   * labels, not vertices (issue #10527): under a bound on the edges, the cheapest way to a vertex and the shortest way to it are two
+   * answers, and the dearer one can be the only one that leaves room for the rest of the path.
+   */
+  private record Label(Vertex vertex, double cost, double estimate, int edges, Label parent, long sequence) {
+  }
 
   public SQLFunctionAstar() {
     super(NAME);
@@ -95,51 +116,8 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
 
     final Document record = currentRecord != null ? (Document) currentRecord.getRecord() : null;
 
-    Object source = params[0];
-    if (MultiValue.isMultiValue(source)) {
-      if (MultiValue.getSize(source) > 1)
-        throw new IllegalArgumentException("Only one sourceVertex is allowed");
-      source = MultiValue.getFirstValue(source);
-      if (source instanceof Result && ((Result) source).isElement()) {
-        source = ((Result) source).getElement().get();
-      }
-    }
-
-    if (record != null && source instanceof String)
-      source = record.get((String) source);
-
-    if (source instanceof Identifiable) {
-      final Document elem = (Document) ((Identifiable) source).getRecord();
-      if (!(elem instanceof Vertex))
-        throw new IllegalArgumentException("The sourceVertex must be a vertex record");
-
-      paramSourceVertex = (Vertex) elem;
-    } else {
-      throw new IllegalArgumentException("The sourceVertex must be a vertex record");
-    }
-
-    Object dest = params[1];
-    if (MultiValue.isMultiValue(dest)) {
-      if (MultiValue.getSize(dest) > 1)
-        throw new IllegalArgumentException("Only one destinationVertex is allowed");
-      dest = MultiValue.getFirstValue(dest);
-      if (dest instanceof Result result && result.isElement()) {
-        dest = result.getElement().get();
-      }
-    }
-
-    if (record != null && dest instanceof String)
-      dest = record.get((String) dest);
-
-    if (dest instanceof Identifiable identifiable) {
-      final Document elem = (Document) identifiable.getRecord();
-      if (!(elem instanceof Vertex vertex)) {
-        throw new IllegalArgumentException("The destinationVertex must be a vertex record");
-      }
-      paramDestinationVertex = vertex;
-    } else {
-      throw new IllegalArgumentException("The destinationVertex must be a vertex record");
-    }
+    paramSourceVertex = SQLFunctionPathFinder.toVertex(params[0], record, "sourceVertex");
+    paramDestinationVertex = SQLFunctionPathFinder.toVertex(params[1], record, "destinationVertex");
 
     paramWeightFieldName = FileUtils.getStringContent(params[2]);
 
@@ -164,60 +142,76 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
     // algorithm (issue #6459) - astar()/dijkstra() previously had no timeout/interrupt check at all.
     final WorkGuard guard = WorkGuard.forCommand(ctx, NAME + "()");
 
-    open.add(start);
+    // One call can run on an instance a previous call used
+    route.clear();
 
-    // The cost of going from start to start is zero.
-    gScore.put(start, 0.0);
-    // For the first node, that value is completely heuristic.
-    fScore.put(start, getHeuristicCost(start, null, goal, ctx));
+    // maxDepth is the number of EDGES a returned path may have, as for shortestPath() (issues #10439, #10527). It used to be read
+    // against the number of vertices the loop had polled, which on a graph that branches says nothing about how deep the vertex at
+    // hand is: the destination was refused when polled past the count (dijkstra), and a path ending anywhere else was answered
+    // (astar). A path is returned only when it runs from the source to the destination, whatever emptyIfMaxDepth says.
+    if (paramMaxDepth < 0)
+      return getPath();
+    final boolean bounded = paramMaxDepth < Long.MAX_VALUE;
+    final int maxEdges = (int) Math.min(paramMaxDepth, Integer.MAX_VALUE);
+
+    final PriorityQueue<Label> open = new PriorityQueue<>(
+        Comparator.comparingDouble(Label::estimate).thenComparingLong(Label::sequence));
+    // The fewest edges among the labels already expanded at a vertex. Labels leave the queue in order of estimate, so a later label
+    // at the same vertex costs no less: it is dominated by an expanded one unless it has fewer edges, and without a bound the edges
+    // never matter, so the first one expanded settles the vertex
+    final Map<Vertex, Integer> expanded = new HashMap<>();
+    // The cheapest label pushed so far to each vertex, so a way that is neither cheaper nor shorter is not queued at all
+    final Map<Vertex, Label> cheapest = new HashMap<>();
+    long sequence = 0;
+
+    // The cost of going from start to start is zero. For the first node, the estimate is completely heuristic.
+    currentDepth = 0;
+    final Label first = new Label(start, 0.0, getHeuristicCost(start, null, goal, ctx), 0, null, sequence++);
+    open.add(first);
+    cheapest.put(start, first);
 
     while (!open.isEmpty()) {
       guard.check();
 
-      Vertex current = open.poll();
+      final Label current = open.poll();
+      final Vertex vertex = current.vertex();
 
-      // we discussed about this feature in https://github.com/orientechnologies/orientdb/pull/6002#issuecomment-212492687
-      if (paramEmptyIfMaxDepth && currentDepth >= paramMaxDepth) {
-        route.clear(); // to ensure our result is empty
-        return getPath();
-      }
-      // if start and goal vertex is equal so return current path from  cameFrom hash map
-      if (current.getIdentity().equals(goal.getIdentity()) || currentDepth >= paramMaxDepth) {
-
-        while (current != null) {
-          route.add(0, current);
-          current = cameFrom.get(current);
-        }
+      // Checked before the bound: the destination reached in exactly maxDepth edges is an answer, not a refusal
+      if (vertex.getIdentity().equals(goal.getIdentity())) {
+        for (Label label = current; label != null; label = label.parent())
+          route.add(0, label.vertex());
         return getPath();
       }
 
-      closedSet.add(current);
+      final Integer settled = expanded.get(vertex);
+      if (settled != null && (!bounded || settled <= current.edges()))
+        continue;
+      expanded.put(vertex, current.edges());
 
+      if (current.edges() >= maxEdges)
+        continue;
+
+      final int edges = current.edges() + 1;
       // Try CSR + edge property columns first for O(1) neighbor + weight access
-      final Map<Vertex, Double> neighborWeights = getNeighborWeightsCSR(current, ctx);
+      final Map<Vertex, Double> neighborWeights = getNeighborWeightsCSR(vertex, ctx);
       for (final Map.Entry<Vertex, Double> entry : neighborWeights.entrySet()) {
         final Vertex neighbor = entry.getKey();
         // Ignore the neighbor which is already evaluated.
-        if (closedSet.contains(neighbor))
+        final Integer neighborSettled = expanded.get(neighbor);
+        if (neighborSettled != null && (!bounded || neighborSettled <= edges))
           continue;
         // The distance from start to a neighbor
-        final double tentative_gScore = gScore.get(current) + entry.getValue();
-        final boolean contains = open.contains(neighbor);
+        final double cost = current.cost() + entry.getValue();
+        final Label best = cheapest.get(neighbor);
+        if (best != null && cost >= best.cost() && (!bounded || edges >= best.edges()))
+          continue;
 
-        if (!contains || tentative_gScore < gScore.get(neighbor)) {
-          gScore.put(neighbor, tentative_gScore);
-          fScore.put(neighbor, tentative_gScore + getHeuristicCost(neighbor, current, goal, ctx));
-
-          if (contains)
-            open.remove(neighbor);
-          open.offer(neighbor);
-          cameFrom.put(neighbor, current);
-        }
+        currentDepth = edges;
+        final Label label = new Label(neighbor, cost, cost + getHeuristicCost(neighbor, vertex, goal, ctx), edges, current, sequence++);
+        open.add(label);
+        if (best == null || cost < best.cost() || cost == best.cost() && edges < best.edges())
+          cheapest.put(neighbor, label);
       }
-
-      // Increment Depth Level
-      currentDepth++;
-
     }
 
     return getPath();
@@ -262,21 +256,28 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
     if (node == null)
       return result;
 
-    final GraphTraversalProvider provider = GraphTraversalProviderRegistry.findProvider(
-        ctx.getDatabase(), paramEdgeTypeNames);
+    // Pinned for the statement: the id, the weighted neighbours and their records come from one snapshot, and so does every node
+    // the search expands (issue #10415)
+    final GraphTraversalProvider provider = relationshipPattern == null ?
+        GraphTraversalProviderRegistry.findProvider(ctx, paramEdgeTypeNames) :
+        null;
     if (provider != null) {
       final int nodeId = provider.getNodeId(node.getIdentity());
       // edgeWeightsOf() answers null unless the provider can serve THIS property for EVERY type in play, and it
       // is the only thing that pairs a CSR edge with its own weight correctly. Assembling the neighbourhood here
       // got it wrong twice over (issue #6301): the neighbour list is merged and sorted across types while the
       // values are served per type, and a BOTH lookup has no adjacency slice at all, so it found no value for
-      // any edge and quietly priced the whole neighbourhood at MIN - free.
+      // any edge and quietly priced the whole neighbourhood at the old 0 default - free.
       final NodeEdgeWeights edges = nodeId >= 0 ?
-          provider.edgeWeightsOf(nodeId, paramDirection, paramWeightFieldName, MIN, paramEdgeTypeNames) : null;
+          provider.edgeWeightsOf(nodeId, paramDirection, paramWeightFieldName, missingWeight, paramEdgeTypeNames) :
+          null;
       if (edges != null) {
         final int[] neighborIds = edges.neighbors();
         final double[] weights = edges.weights();
         for (int i = 0; i < neighborIds.length; i++) {
+          // A negative weight breaks the invariant A* settles vertices by, so the edge is not walked (issue #9443)
+          if (!EdgeWeight.isWalkable(weights[i]))
+            continue;
           final RID neighborRid = provider.getRID(neighborIds[i]);
           if (neighborRid == null)
             continue;
@@ -296,18 +297,59 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
       }
     }
 
-    // OLTP fallback
-    for (final Edge edge : node.getEdges(paramDirection, paramEdgeTypeNames)) {
+    // OLTP fallback. A path search asks about the graph, not about what a vertex stores: the incoming side of a
+    // unidirectional edge type comes from the edges that end in the node, as the view above answers it (issue #8629)
+    if (relationshipPattern == null)
+      addNeighbors(node, ctx, paramDirection, paramEdgeTypeNames != null ? paramEdgeTypeNames : ANY_EDGE_TYPE, result);
+    else {
+      if (patternOutTypes != null)
+        addNeighbors(node, ctx, Vertex.DIRECTION.OUT, patternOutTypes, result);
+      if (patternInTypes != null)
+        addNeighbors(node, ctx, Vertex.DIRECTION.IN, patternInTypes, result);
+    }
+    return result;
+  }
+
+  private void addNeighbors(final Vertex node, final CommandContext ctx, final Vertex.DIRECTION direction, final String[] types,
+      final Map<Vertex, Double> result) {
+    for (final Iterator<Edge> edges = IncomingEdgeLookup.getEdges(ctx, node, direction, types); edges.hasNext(); ) {
+      final Edge edge = edges.next();
       try {
+        final double weight = getDistance(edge);
+        if (!EdgeWeight.isWalkable(weight))
+          continue;
         final Vertex neighbor = getNeighbor(node, edge, ctx.getDatabase());
         if (neighbor != null)
           // Same multigraph reduction as the CSR arm above (issue #8031).
-          result.merge(neighbor, getDistance(edge), Math::min);
+          result.merge(neighbor, weight, Math::min);
       } catch (final RecordNotFoundException e) {
         GhostEdgeReporter.reportSkipped(e);
       }
     }
-    return result;
+  }
+
+  /**
+   * Walks only the relationships an APOC relationship pattern follows ({@code 'KNOWS>|<LIKES'}: KNOWS outgoing, LIKES incoming),
+   * for the Cypher {@code algo.*} path finders (issue #12103). A pattern whose alternatives share one direction is said with the
+   * {@code direction} and {@code edgeTypeNames} options instead, which keep the graph analytical view's fast path.
+   * <p>
+   * Like every other field of this function, it is state of the call: the instance has to be one the call owns (the
+   * {@code algo.*} procedures create a new one each time), never one shared between concurrent calls.
+   */
+  public SQLFunctionAstar setRelationshipPattern(final RelationshipPattern pattern) {
+    this.relationshipPattern = pattern;
+    this.patternOutTypes = pattern != null ? pattern.typesFor(Vertex.DIRECTION.OUT) : null;
+    this.patternInTypes = pattern != null ? pattern.typesFor(Vertex.DIRECTION.IN) : null;
+    return this;
+  }
+
+  /**
+   * The weight of an edge without the weight property, {@link EdgeWeight#MISSING} unless set (APOC's {@code defaultWeight}).
+   * State of the call, as {@link #setRelationshipPattern} is.
+   */
+  public SQLFunctionAstar setMissingWeight(final double weight) {
+    this.missingWeight = weight;
+    return this;
   }
 
   private void bindAdditionalParams(final Object additionalParams, final SQLFunctionAstar astar) {
@@ -329,33 +371,31 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
     if (opts.containsKey(PARAM_VERTEX_AXIS_NAMES))
       astar.paramVertexAxisNames = stringArray(opts.get(PARAM_VERTEX_AXIS_NAMES));
 
-    if (opts.containsKey(PARAM_DIRECTION)) {
-      final Object raw = opts.get(PARAM_DIRECTION);
-      if (raw instanceof Vertex.DIRECTION direction)
-        astar.paramDirection = direction;
-      else
-        astar.paramDirection = Vertex.DIRECTION.valueOf(raw.toString().toUpperCase(Locale.ENGLISH));
-    }
+    // A null option is no option, as it is for every other one (FunctionOptions answers the default for it)
+    final Object rawDirection = opts.get(PARAM_DIRECTION);
+    if (rawDirection instanceof Vertex.DIRECTION direction)
+      astar.paramDirection = direction;
+    else if (rawDirection != null)
+      astar.paramDirection = Vertex.DIRECTION.valueOf(rawDirection.toString().toUpperCase(Locale.ENGLISH));
 
     astar.paramParallel = opts.getBoolean(PARAM_PARALLEL, astar.paramParallel);
-    astar.paramMaxDepth = opts.getLong(PARAM_MAX_DEPTH, astar.paramMaxDepth);
+    astar.paramMaxDepth = opts.getNonNegativeLong(PARAM_MAX_DEPTH, astar.paramMaxDepth);
     astar.paramEmptyIfMaxDepth = opts.getBoolean(PARAM_EMPTY_IF_MAX_DEPTH, astar.paramEmptyIfMaxDepth);
     astar.paramTieBreaker = opts.getBoolean(PARAM_TIE_BREAKER, astar.paramTieBreaker);
     astar.paramDFactor = opts.getDouble(PARAM_D_FACTOR, astar.paramDFactor);
 
-    if (opts.containsKey(PARAM_HEURISTIC_FORMULA)) {
-      final Object raw = opts.get(PARAM_HEURISTIC_FORMULA);
-      if (raw instanceof SQLHeuristicFormula formula)
-        astar.paramHeuristicFormula = formula;
-      else
-        astar.paramHeuristicFormula = SQLHeuristicFormula.valueOf(raw.toString().toUpperCase(Locale.ENGLISH));
-    }
+    final Object rawFormula = opts.get(PARAM_HEURISTIC_FORMULA);
+    final boolean formulaGiven = rawFormula != null;
+    if (rawFormula instanceof SQLHeuristicFormula formula)
+      astar.paramHeuristicFormula = formula;
+    else if (formulaGiven)
+      astar.paramHeuristicFormula = SQLHeuristicFormula.valueOf(rawFormula.toString().toUpperCase(Locale.ENGLISH));
 
     // The option the syntax advertises is now applied instead of being read into a field nothing consulted (issue
     // #6414). Supplying it selects CUSTOM, so a caller does not have to write the formula name twice; naming a
     // different formula alongside it is a contradiction rather than a precedence question, and says so.
     if (opts.containsKey(PARAM_CUSTOM_HEURISTIC_FORMULA)) {
-      if (opts.containsKey(PARAM_HEURISTIC_FORMULA) && astar.paramHeuristicFormula != SQLHeuristicFormula.CUSTOM)
+      if (formulaGiven && astar.paramHeuristicFormula != SQLHeuristicFormula.CUSTOM)
         throw new CommandSQLParsingException(
             "Options '" + PARAM_HEURISTIC_FORMULA + "' (" + astar.paramHeuristicFormula + ") and '"
                 + PARAM_CUSTOM_HEURISTIC_FORMULA + "' conflict for function '" + NAME
@@ -391,6 +431,9 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
    * restricts itself to {@code paramEdgeTypeNames} and this did not, so with an {@code edgeTypeNames} option in
    * play the heuristic could price a step off an edge of a type the search is forbidden to walk. The empty array
    * the option defaults to means "every type", which is how every other call site here already reads it.
+   * <p>
+   * {@link Double#POSITIVE_INFINITY} when no walkable edge joins the two (issue #9443): pricing a missing or
+   * unwalkable step at the missing-weight default would make it look like a hop the search could take.
    */
   @Override
   protected double getDistance(final Vertex node, final Vertex parent, final Vertex target) {
@@ -399,9 +442,9 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
       try {
         if (next.getOut().equals(target.getIdentity()) || next.getIn().equals(target.getIdentity())) {
           // getDistance(Edge), the same extraction the neighbourhood assembly uses, so an edge with no weight
-          // property costs MIN here too rather than being priced by a second, drifting copy of the rule.
+          // property costs the same here rather than being priced by a second, drifting copy of the rule.
           final double weight = getDistance(next);
-          if (weight < cheapest)
+          if (EdgeWeight.isWalkable(weight) && weight < cheapest)
             cheapest = weight;
         }
       } catch (final RecordNotFoundException rnf) {
@@ -409,20 +452,17 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
       }
     }
 
-    return cheapest == Double.POSITIVE_INFINITY ? MIN : cheapest;
+    return cheapest;
   }
 
+  /**
+   * The weight of {@code edge} by the rule every weighted path finder shares, {@link EdgeWeight#of(Object)}, except that an
+   * edge without a numeric weight weighs {@link #setMissingWeight the missing weight}, which is {@link EdgeWeight#MISSING}
+   * unless a caller set one. The graph analytical view's weight columns say the same, so a search answers alike with and
+   * without a view.
+   */
   protected double getDistance(final Edge edge) {
-    if (edge != null) {
-      final Object fieldValue = edge.get(paramWeightFieldName);
-      if (fieldValue != null)
-        if (fieldValue instanceof Float)
-          return (Float) fieldValue;
-        else if (fieldValue instanceof Number)
-          return ((Number) fieldValue).doubleValue();
-    }
-
-    return MIN;
+    return edge != null && edge.get(paramWeightFieldName) instanceof Number weight ? EdgeWeight.of(weight) : missingWeight;
   }
 
   @Override
@@ -446,14 +486,10 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
       final double g = doubleOrDefault(target.get(paramVertexAxisNames[0]), 0.0);
       hresult = getSimpleHeuristicCost(n, g, paramDFactor);
     } else if (paramVertexAxisNames.length == 2) {
-      if (parent == null)
-        parent = node;
       final double sx = doubleOrDefault(paramSourceVertex.get(paramVertexAxisNames[0]), 0);
       final double sy = doubleOrDefault(paramSourceVertex.get(paramVertexAxisNames[1]), 0);
       final double nx = doubleOrDefault(node.get(paramVertexAxisNames[0]), 0);
       final double ny = doubleOrDefault(node.get(paramVertexAxisNames[1]), 0);
-      final double px = doubleOrDefault(parent.get(paramVertexAxisNames[0]), 0);
-      final double py = doubleOrDefault(parent.get(paramVertexAxisNames[1]), 0);
       final double gx = doubleOrDefault(target.get(paramVertexAxisNames[0]), 0);
       final double gy = doubleOrDefault(target.get(paramVertexAxisNames[1]), 0);
 
@@ -475,7 +511,7 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
         break;
       }
       if (paramTieBreaker) {
-        hresult = getTieBreakingHeuristicCost(px, py, sx, sy, gx, gy, hresult);
+        hresult = getTieBreakingHeuristicCost(nx, ny, sx, sy, gx, gy, hresult);
       }
 
     } else {

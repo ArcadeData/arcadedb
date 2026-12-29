@@ -24,6 +24,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
+import com.arcadedb.engine.PageApplyListener;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.exception.DatabaseOperationException;
@@ -108,6 +109,12 @@ public class LSMVectorIndexCompacted extends PaginatedComponent {
     return mainIndex;
   }
 
+  /** The index, as for the pages of its mutable file. Not announced: a compaction adds and removes no vector. */
+  @Override
+  public PageApplyListener getPageApplyListener() {
+    return mainIndex;
+  }
+
   /**
    * Gets all vector entries from this compacted index.
    * <p>
@@ -137,19 +144,16 @@ public class LSMVectorIndexCompacted extends PaginatedComponent {
         int currentOffset = headerSize;
         for (int i = 0; i < numberOfEntries; i++) {
           // Read variable-sized vectorId
-          final long[] vectorIdAndSize = page.readNumberAndSize(currentOffset);
-          final int id = (int) vectorIdAndSize[0];
-          currentOffset += (int) vectorIdAndSize[1];
+          final int id = (int) page.readNumber(currentOffset);
+          currentOffset += page.readNumberSize(currentOffset);
 
           // Read variable-sized bucketId
-          final long[] bucketIdAndSize = page.readNumberAndSize(currentOffset);
-          final int bucketId = (int) bucketIdAndSize[0];
-          currentOffset += (int) bucketIdAndSize[1];
+          final int bucketId = (int) page.readNumber(currentOffset);
+          currentOffset += page.readNumberSize(currentOffset);
 
           // Read variable-sized position
-          final long[] positionAndSize = page.readNumberAndSize(currentOffset);
-          final long position = positionAndSize[0];
-          currentOffset += (int) positionAndSize[1];
+          final long position = page.readNumber(currentOffset);
+          currentOffset += page.readNumberSize(currentOffset);
 
           final RID rid = new RID(bucketId, position);
 

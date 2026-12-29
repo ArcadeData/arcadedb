@@ -20,9 +20,10 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
-import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.FakeArcadeDBServer;
 import com.arcadedb.server.monitor.HAReplicationStatsProvider.FollowerSample;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -34,8 +35,6 @@ import java.util.List;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 /**
  * Unit tests for {@link ClusterAlerts} single-bucket type detection: the core diagnostic behind the
@@ -65,7 +64,7 @@ class ClusterAlertsTest {
     db.command("sql", "CREATE VERTEX TYPE SingleBucketV BUCKETS 1");
     db.command("sql", "CREATE DOCUMENT TYPE SingleBucketD BUCKETS 1");
 
-    final List<String> flagged = ClusterAlerts.findSingleBucketTypes(db);
+    final List<String> flagged = ClusterAlerts.findSingleBucketTypes(db, null);
 
     assertThat(flagged).contains("SingleBucketV", "SingleBucketD");
   }
@@ -75,7 +74,7 @@ class ClusterAlertsTest {
     db.command("sql", "CREATE VERTEX TYPE MultiBucketV BUCKETS 8");
     db.command("sql", "CREATE EDGE TYPE MultiBucketE BUCKETS 8");
 
-    final List<String> flagged = ClusterAlerts.findSingleBucketTypes(db);
+    final List<String> flagged = ClusterAlerts.findSingleBucketTypes(db, null);
 
     assertThat(flagged).doesNotContain("MultiBucketV", "MultiBucketE");
   }
@@ -83,12 +82,12 @@ class ClusterAlertsTest {
   @Test
   void growingBucketCountClearsTheFlag() {
     db.command("sql", "CREATE VERTEX TYPE Account BUCKETS 1");
-    assertThat(ClusterAlerts.findSingleBucketTypes(db)).contains("Account");
+    assertThat(ClusterAlerts.findSingleBucketTypes(db, null)).contains("Account");
 
     // Add a second bucket to the live type: the contention diagnostic must clear.
     db.command("sql", "ALTER TYPE Account BUCKET +Account_extra1");
 
-    assertThat(ClusterAlerts.findSingleBucketTypes(db)).doesNotContain("Account");
+    assertThat(ClusterAlerts.findSingleBucketTypes(db, null)).doesNotContain("Account");
   }
 
   @Test
@@ -97,9 +96,52 @@ class ClusterAlertsTest {
     db.command("sql", "CREATE VERTEX TYPE Apple BUCKETS 1");
     db.command("sql", "CREATE VERTEX TYPE Mango BUCKETS 1");
 
-    final List<String> flagged = ClusterAlerts.findSingleBucketTypes(db);
+    final List<String> flagged = ClusterAlerts.findSingleBucketTypes(db, null);
 
     assertThat(flagged).isSorted();
+  }
+
+  @Test
+  void aTypeTheReaderMayNotReadIsNotNamed() {
+    db.command("sql", "CREATE DOCUMENT TYPE OpenSingle BUCKETS 1");
+    db.command("sql", "CREATE DOCUMENT TYPE HiddenSingle BUCKETS 1");
+    final Set<Integer> denied = Set.copyOf(db.getSchema().getType("HiddenSingle").getBucketIds(false));
+
+    final List<String> flagged = ClusterAlerts.findSingleBucketTypes(db, new SecurityDatabaseUser() {
+      @Override
+      public String getName() {
+        return "scoped";
+      }
+
+      @Override
+      public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
+        return true;
+      }
+
+      @Override
+      public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+        return !denied.contains(fileId);
+      }
+
+      @Override
+      public boolean requestAccessOnType(final String typeName, final ACCESS access) {
+        return !"HiddenSingle".equals(typeName);
+      }
+
+      @Override
+      public long getResultSetLimit() {
+        return -1;
+      }
+
+      @Override
+      public long getReadTimeout() {
+        return -1;
+      }
+    });
+
+    assertThat(flagged).contains("OpenSingle").doesNotContain("HiddenSingle");
+    // NO READER IS THE OPERATOR VIEW
+    assertThat(ClusterAlerts.findSingleBucketTypes(db, null)).contains("OpenSingle", "HiddenSingle");
   }
 
   // ---- leader-missing-databases alert (issue #4727) ----
@@ -203,7 +245,7 @@ class ClusterAlertsTest {
   @Test
   void stuckAtStaleTermAlertIsRaisedAsCritical() {
     final JSONArray alerts = new JSONArray();
-    ClusterAlerts.addStuckAtStaleTermAlert(true, alerts);
+    ClusterAlerts.addStuckAtStaleTermAlert(true, false, alerts);
 
     assertThat(alerts.length()).isEqualTo(1);
     final JSONObject alert = alerts.getJSONObject(0);
@@ -218,14 +260,13 @@ class ClusterAlertsTest {
   @Test
   void stuckAtStaleTermAlertIsAbsentWhenNotStuck() {
     final JSONArray empty = new JSONArray();
-    ClusterAlerts.addStuckAtStaleTermAlert(false, empty);
+    ClusterAlerts.addStuckAtStaleTermAlert(false, true, empty);
     assertThat(empty.length()).isZero();
   }
 
   @Test
   void scanIncludesStuckAtStaleTermAlertWhenFlagged() {
-    final ArcadeDBServer server = mock(ArcadeDBServer.class);
-    when(server.getDatabaseNames()).thenReturn(Set.of());
+    final FakeArcadeDBServer server = FakeArcadeDBServer.create();
 
     final JSONArray alerts = ClusterAlerts.scan(server, null, List.of(), Set.of(), null, null, null,
         new ClusterAlerts.NodeStatus(null, null, false, true), true);
@@ -236,8 +277,7 @@ class ClusterAlertsTest {
 
   @Test
   void scanOmitsStuckAtStaleTermAlertWhenNotFlagged() {
-    final ArcadeDBServer server = mock(ArcadeDBServer.class);
-    when(server.getDatabaseNames()).thenReturn(Set.of());
+    final FakeArcadeDBServer server = FakeArcadeDBServer.create();
 
     final JSONArray alerts = ClusterAlerts.scan(server, null, List.of(), Set.of(), null, null, null,
         new ClusterAlerts.NodeStatus(null, null, false, true), false);

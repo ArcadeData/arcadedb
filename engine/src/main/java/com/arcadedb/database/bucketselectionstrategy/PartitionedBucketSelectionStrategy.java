@@ -19,8 +19,8 @@
 package com.arcadedb.database.bucketselectionstrategy;
 
 import com.arcadedb.database.Database;
-import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
@@ -174,7 +174,8 @@ public class PartitionedBucketSelectionStrategy extends RoundRobinBucketSelectio
           + "normalisation that placement never applies, so the two spellings of one key sit in two buckets");
 
     for (final TypeIndex index : type.getAllIndexes(true))
-      if (!coversPartitionProperties(index.getPropertyNames()))
+      // an index no lookup reads (COLUMNAR answers facets only) has no lookup to prune
+      if (index.getType() != null && index.getType().isPlannable() && !coversPartitionProperties(index.getPropertyNames()))
         warnings.add("index '" + index.getName() + "' is on " + index.getPropertyNames() + " rather than the "
             + "partition properties " + propertyNames + ", so lookups through it cannot be pruned to one bucket and "
             + "fan out across all of them");
@@ -200,6 +201,25 @@ public class PartitionedBucketSelectionStrategy extends RoundRobinBucketSelectio
     }
 
     return super.getBucketIdByRecord(record, async);
+  }
+
+  /**
+   * Refuses a create of {@code record} into {@code bucket}, a bucket of the record's type named by the caller, when the type selects
+   * buckets by partition and the record's partition key maps to another bucket (issue #14697). The pruned lookups and the UNIQUE index
+   * of the type find a key only in the bucket it maps to, so a record in another one is missed by a lookup and lets a duplicate key in.
+   * Refused rather than routed: the caller named the bucket, and a record created in another one than asked would hide the mistake. A
+   * no-op for any other strategy. The caller checks that the bucket belongs to the record's type first.
+   */
+  public static void checkNamedBucket(final Document record, final Bucket bucket) {
+    final DocumentType documentType = record.getType();
+    if (documentType == null || !(documentType.getBucketSelectionStrategy() instanceof PartitionedBucketSelectionStrategy partitioned))
+      return;
+    final Bucket expected = documentType.getBucketIdByRecord(record, false);
+    if (expected.getFileId() != bucket.getFileId())
+      throw new IllegalArgumentException(
+          "Cannot create a record of type '" + documentType.getName() + "' in bucket '" + bucket.getName()
+              + "': the type selects buckets by the partition key " + partitioned.propertyNames + ", and the record's partition key maps to bucket '"
+              + expected.getName() + "'. Omit the bucket, or name bucket '" + expected.getName() + "'");
   }
 
   @Override
@@ -329,28 +349,12 @@ public class PartitionedBucketSelectionStrategy extends RoundRobinBucketSelectio
 
   /**
    * The class the binary deserializer will hand a temporal property back as, which is what decides whether the zone a
-   * record was placed under survives a round trip.
-   * <p>
-   * Asked of the serializer directly rather than through {@link Type#getJavaImplementation}, which resolves the
-   * configured implementation for {@code DATE} and {@code DATETIME} only and answers the static default
-   * ({@code LocalDateTime}) for the three precision subtypes. {@code BinarySerializer.deserializeValue} passes the
-   * configured {@code dateTimeImplementation} for all four datetime binary types, so reading the subtypes through that
-   * helper would report every one of them zone-free and admit exactly the configuration this guard exists to catch -
-   * measured: a {@code DATETIME_NANOS} partition key under {@code ZonedDateTime} let 3 of 6 writes of a single instant
-   * into a UNIQUE index.
-   * <p>
-   * {@code getJavaImplementation} is left alone deliberately. Its other caller is the write path's
-   * {@code convertValueToSchemaType}, where the same mismatch is inert - {@code Type.convert} returns an
-   * already-temporal value untouched, so the conversion target is never consulted for one - and changing it would
-   * alter the class a subtype property converts a String or a Long to, a wider behaviour change than this guard needs.
+   * record was placed under survives a round trip. {@link Type#getJavaImplementation} answers it for every DATETIME
+   * precision, the one place the write path asks too, so the two cannot drift apart again (a {@code DATETIME_NANOS} key
+   * read as zone-free under {@code ZonedDateTime} once let 3 of 6 writes of a single instant into a UNIQUE index).
    */
   private static Class<?> readBackClass(final Database database, final Type propertyType) {
-    if (!(database instanceof DatabaseInternal internal))
-      return propertyType.getJavaImplementation(database);
-
-    return propertyType == Type.DATE ?
-        internal.getSerializer().getDateImplementation() :
-        internal.getSerializer().getDateTimeImplementation();
+    return propertyType.getJavaImplementation(database);
   }
 
   /**

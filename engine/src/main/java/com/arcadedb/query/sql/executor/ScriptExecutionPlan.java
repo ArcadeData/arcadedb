@@ -24,6 +24,9 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.async.AsyncQuiesce;
+import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.sql.parser.BreakStatement;
 import com.arcadedb.query.sql.parser.DDLStatement;
 import com.arcadedb.query.sql.parser.Limit;
@@ -129,14 +132,29 @@ public class ScriptExecutionPlan implements InternalExecutionPlan {
    * {@link DDLStatement} that answers {@link DDLStatement#isBulkSchemaScopeSafe(DatabaseInternal)}, so a script that
    * mixes in DML, that contains a rebuild/refresh/truncate/compaction, or that indexes or repartitions a type which
    * already exists, keeps the pre-existing one-session-per-statement behaviour.
+   * <p>
+   * THE ASYNC WORKERS ARE QUIESCED BEFORE THE FRAME OPENS, NOT INSIDE IT. The frame is the database write lock, held
+   * across the whole script, and a statement in it that builds an index ({@code CREATE INDEX}, a {@code CREATE TYPE}
+   * with a super type or a unique constraint, a super type added by {@code ALTER TYPE}) waits for every worker to
+   * commit its open batch. A worker's commit takes the read lock this thread's write lock excludes, so the wait never
+   * ended, and every write behind the script queued on the lock for good. The statement run on its own already asks
+   * outside its frame ({@code CreateTypeAbstractStatement}); the batch is one frame, so it asks once, here. A nested
+   * quiescence on this thread rides on this one, and a database that never used async has nothing to park.
    */
   private void doExecute(final int n) {
     if (executed)
       return;
 
-    if (batchableAsOneSchemaSession())
-      context.getDatabase().getSchema().bulkChange(() -> doExecuteInternal(n));
-    else
+    if (batchableAsOneSchemaSession()) {
+      final DatabaseInternal database = context.getDatabase();
+      final long schemaChanges = DDLExecutionPlan.schemaChangesOf(database);
+      try (final AsyncQuiesce asyncPaused = database.quiesceAsync()) {
+        database.getSchema().bulkChange(() -> doExecuteInternal(n));
+      } finally {
+        // The schema is saved when the frame ends, so the statements inside it cannot tell (issue #14550)
+        DDLExecutionPlan.reportSchemaChangeSince(database, schemaChanges);
+      }
+    } else
       doExecuteInternal(n);
   }
 
@@ -167,7 +185,21 @@ public class ScriptExecutionPlan implements InternalExecutionPlan {
     return true;
   }
 
+  private void releaseScriptVariables() {
+    // The script that opened the query gives back what the variables of all its blocks hold
+    if (context.getParent() == null && QueryHeapBudget.isEnabled())
+      context.getQueryHeapTracker().releaseVariables();
+  }
+
   private void doExecuteInternal(final int n) {
+    try {
+      runScript(n);
+    } finally {
+      releaseScriptVariables();
+    }
+  }
+
+  private void runScript(final int n) {
     if (!executed) {
       executeUntilReturn();
       executed = true;
@@ -187,10 +219,19 @@ public class ScriptExecutionPlan implements InternalExecutionPlan {
           partial = lastStep.syncPull(context, n);
         }
 
-        if (lastStep instanceof ScriptLineStep step)
-          ((InternalResultSet) finalResult).setPlan(step.plan);
+        if (lastStep instanceof ScriptLineStep step) {
+          ((InternalResultSet) finalResult).setPlan(step.plan());
+          // the rows are drained, so a SELECT ... FACETS on the last line has its facets computed: they are the script's
+          ((InternalResultSet) finalResult).setFacets(step.plan().getFacets());
+        }
       }
     }
+  }
+
+  /** The facets of the last statement when it is a {@code SELECT ... FACETS}, null for any other script or before execution. */
+  @Override
+  public FacetResults getFacets() {
+    return finalResult == null ? null : finalResult.getFacets();
   }
 
   @Override
@@ -206,8 +247,27 @@ public class ScriptExecutionPlan implements InternalExecutionPlan {
   }
 
   public void chain(final InternalExecutionPlan nextPlan) {
+    chain(new ScriptLineStep(nextPlan, context));
+  }
+
+  /**
+   * Chains a line planned when the script reaches it (issue #14779): planned up front, a statement missed what the statements
+   * before it changed in the schema, a type or a bucket they created or an index they dropped.
+   */
+  public void chain(final Statement statement) {
+    chain(statement, false, 0);
+  }
+
+  /**
+   * @param noCache plans the statement without the execution plan cache
+   * @param rowCap  the rows the caller reads at most from this line, {@code 0} for none
+   */
+  public void chain(final Statement statement, final boolean noCache, final int rowCap) {
+    chain(new ScriptLineStep(statement, noCache, rowCap, context));
+  }
+
+  private void chain(final ScriptLineStep nextStep) {
     final ScriptLineStep lastStep = steps.isEmpty() ? null : steps.getLast();
-    final ScriptLineStep nextStep = new ScriptLineStep(nextPlan, context);
     if (lastStep != null)
       nextStep.setPrevious(lastStep);
 
@@ -246,8 +306,9 @@ public class ScriptExecutionPlan implements InternalExecutionPlan {
       if (step instanceof ReturnStep)
         return true;
 
-      if (step instanceof ScriptLineStep lineStep)
-        return lineStep.containsReturn();
+      // any line, not the first one: answering for the first line alone hid a RETURN written after it
+      if (step instanceof ScriptLineStep lineStep && lineStep.containsReturn())
+        return true;
     }
 
     return false;
@@ -322,6 +383,12 @@ public class ScriptExecutionPlan implements InternalExecutionPlan {
    * {@code null}
    */
   private ResultSet drainLine(final ScriptLineStep step) {
+    // A script of many short statements never spends long inside any one of them, so no guard in a loop would see a
+    // termination: each line checks it before it starts (issue #9680)
+    final RunningQuery runningQuery = context.getRunningQuery();
+    if (runningQuery != null)
+      runningQuery.checkNotTerminated("the script");
+
     final long deadline = context.getCommandDeadline();
     final String deadlineDescription = context.getCommandDeadlineDescription();
     final boolean deadlinePartial = context.isCommandDeadlinePartial();
@@ -337,6 +404,10 @@ public class ScriptExecutionPlan implements InternalExecutionPlan {
 
         lastResult = step.syncPull(context, DEFAULT_FETCH_RECORDS_PER_PULL);
       }
+      // The line is not the answer of the script and was read to the end: the rows an UPDATE holds give their heap back, so
+      // the iterations of a loop do not add up
+      if (step.plan instanceof UpdateExecutionPlan update)
+        update.discardAnswer();
       return null;
     } finally {
       context.setCommandDeadline(deadline, deadlineDescription, deadlinePartial);

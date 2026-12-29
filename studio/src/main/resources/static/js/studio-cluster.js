@@ -123,6 +123,12 @@ var CLUSTER_SECURITY_CAPABILITIES = [
  * missing, since the leader's gate decides on its own probe. Elsewhere it is `unverified` and gates nothing (issue
  * #8540): security writes are forwarded to the leader, whose probe may reach a peer this node cannot.
  *
+ * Except when `capabilitiesUnknownKind` is `ROUTE_MISSING` (issue #8655): the peer answered 404 on the capability
+ * route, so its build predates it. That is the peer's own answer, not this node's view of the path to it, so the
+ * leader's probe gets it too and refuses - the row is `missing` on every node. The kind is read rather than the
+ * reason's text, and a payload without it (every other kind, or a server that predates the field) keeps the #8540
+ * reading.
+ *
  * `ready` means no peer is known to lack the capability, and is what gates. `determinable` means every peer was
  * judged; `ready && !determinable` is "nothing known to block, but not all verified from here".
  */
@@ -142,7 +148,8 @@ function clusterCapabilityReadiness(data, capability) {
     var advertised = Array.isArray(peer.capabilities) ? peer.capabilities : null;
     if (advertised !== null && advertised.indexOf(capability) >= 0) continue;
 
-    if (advertised === null && !isLeader) {
+    var routeMissing = advertised === null && peer.capabilitiesUnknownKind === "ROUTE_MISSING";
+    if (advertised === null && !isLeader && !routeMissing) {
       if (peer.capabilitiesUnknownReason) readiness.unverified.push({ id: peer.id, reason: peer.capabilitiesUnknownReason });
       else readiness.unjudged.push(peer.id);
       continue;
@@ -150,7 +157,9 @@ function clusterCapabilityReadiness(data, capability) {
 
     readiness.missing.push({
       id: peer.id,
-      reason: peer.capabilitiesUnknownReason
+      reason: routeMissing
+        ? "answers the capability probe with HTTP 404, so it runs a build that predates the probe"
+        : peer.capabilitiesUnknownReason
         ? peer.capabilitiesUnknownReason
         : advertised !== null
           ? "answers the capability probe but does not advertise '" + capability + "', so it runs a build that predates it"
@@ -193,8 +202,9 @@ function clusterCapabilityPeerList(peers) {
  * The paragraph naming the peers this node could not verify (issue #8540), or "" when there are none. It says the
  * verdict is this node's view and that the leader decides on its own probe, because a follower cut off from a peer
  * the leader still reaches is exactly the case in which the change goes through. It does not claim the peer is
- * merely unreachable: a peer on a build without the capability route answers 404 and lands here too, and on a
- * follower the client cannot tell the two apart without matching the server's message text.
+ * merely unreachable: a server that predates `capabilitiesUnknownKind` does not say whether its probe got a 404, so
+ * a peer listed here may still run a build that predates the question (issue #8655 lists such a peer as missing
+ * whenever the kind says so).
  */
 function clusterCapabilityUnverifiedNote(gap) {
   if (!gap || !gap.unverified || gap.unverified.length === 0) return "";
@@ -287,7 +297,7 @@ function peerCapabilitiesLine(peer) {
         escapeHtml(advertised[i]) +
         "</span>";
     if (advertised.length === 0)
-      badges = '<span style="color:orange;">none - this build decodes no negotiated entry</span>';
+      badges = '<span class="studio-text-warning">none - this build decodes no negotiated entry</span>';
 
     var version = peer.version ? ' <span style="color:var(--text-secondary);">(' + escapeHtml(peer.version) + ")</span>" : "";
     return (
@@ -301,7 +311,7 @@ function peerCapabilitiesLine(peer) {
 
   var reason = peer.capabilitiesUnknownReason || "no answer to the capability probe yet";
   return (
-    '<div style="font-size:0.72rem; color:orange; margin-top:4px;">' +
+    '<div class="studio-text-warning" style="font-size:0.72rem; margin-top:4px;">' +
     '<i class="fas fa-puzzle-piece" style="margin-right:4px;"></i>capabilities unknown: ' +
     escapeHtml(reason) +
     "</div>"
@@ -422,7 +432,7 @@ function renderBootstrapBaselines(data) {
     container.append(
       '<div class="d-flex align-items-center justify-content-between py-1 px-2 mb-1" '
       + 'style="font-size:0.82rem; background:var(--bg-main); border-radius:6px; border:1px solid var(--border-light);">'
-      + '<div><i class="fa fa-database" style="color:var(--color-brand); margin-right:6px;"></i>'
+      + '<div><i class="fa fa-database" style="color:var(--color-brand-text); margin-right:6px;"></i>'
       + escapeHtml(db.name)
       + ' <span class="badge bg-info" style="font-size:0.6rem;">lastTxId=' + db.bootstrapLastTxId + '</span>'
       + ' <span style="color:var(--text-secondary); font-size:0.75rem; font-family:monospace;">'
@@ -453,14 +463,13 @@ function renderResyncRecovery(data) {
 
   for (var i = 0; i < dbs.length; i++) {
     var name = dbs[i].name;
-    var nameAttr = JSON.stringify(name).replace(/"/g, "&quot;");
     container.append(
       '<div class="d-flex align-items-center justify-content-between py-1 px-2 mb-1" '
       + 'style="font-size:0.82rem; background:var(--bg-main); border-radius:6px; border:1px solid var(--border-light);">'
-      + '<div><i class="fa fa-database" style="color:var(--color-brand); margin-right:6px;"></i>'
+      + '<div><i class="fa fa-database" style="color:var(--color-brand-text); margin-right:6px;"></i>'
       + escapeHtml(name) + '</div>'
       + '<div><button class="btn btn-sm btn-outline-danger" style="font-size:0.7rem; padding:1px 8px;" '
-      + 'onclick="resyncDatabase(' + nameAttr + ')" title="Drop this node\'s copy and re-acquire it from the leader">'
+      + studioAction("resyncDatabase", [name]) + ' title="Drop this node\'s copy and re-acquire it from the leader">'
       + '<i class="fa fa-sync-alt"></i> Resync from Leader</button></div>'
       + '</div>'
     );
@@ -586,14 +595,13 @@ function renderVerifyConsistency(data) {
 
   for (var i = 0; i < dbs.length; i++) {
     var name = dbs[i].name;
-    var nameAttr = JSON.stringify(name).replace(/"/g, "&quot;");
     container.append(
       '<div class="d-flex align-items-center justify-content-between py-1 px-2 mb-1" '
       + 'style="font-size:0.82rem; background:var(--bg-main); border-radius:6px; border:1px solid var(--border-light);">'
-      + '<div><i class="fa fa-database" style="color:var(--color-brand); margin-right:6px;"></i>'
+      + '<div><i class="fa fa-database" style="color:var(--color-brand-text); margin-right:6px;"></i>'
       + escapeHtml(name) + '</div>'
       + '<div><button class="btn btn-sm btn-outline-secondary" style="font-size:0.7rem; padding:1px 8px;" '
-      + 'onclick="verifyDatabase(' + nameAttr + ')" title="Compare this database\'s checksums across all nodes">'
+      + studioAction("verifyDatabase", [name]) + ' title="Compare this database\'s checksums across all nodes">'
       + '<i class="fa fa-check-double"></i> Verify</button></div>'
       + '</div>'
     );
@@ -634,7 +642,7 @@ function verifyDatabase(databaseName) {
       html += '</tbody></table>';
     }
     html += '</div>';
-    globalAlert("Consistency: " + escapeHtml(databaseName), html, ok ? "success" : "warning");
+    globalAlert("Consistency: " + databaseName, html, ok ? "success" : "warning");
   })
   .fail(function(jqXHR) { globalNotifyError(jqXHR.responseText); });
 }
@@ -669,20 +677,24 @@ function renderPresenceMatrix(data) {
   var nodes = presence.nodes || [];
   var dbs = presence.databases || [];
   var unreachable = presence.unreachable || [];
+  // Declared nodes the live configuration does not hold (issue #10933): what they lack is not a replication gap
+  var notInConfiguration = presence.notInConfiguration || [];
 
   var html = '<div class="table-responsive"><table class="table table-sm table-bordered" style="font-size:0.8rem;">';
   html += '<thead><tr><th>Database</th>';
   for (var n = 0; n < nodes.length; n++) {
     var isUnreachable = unreachable.indexOf(nodes[n]) >= 0;
+    var isNotMember = notInConfiguration.indexOf(nodes[n]) >= 0;
     html += '<th title="' + escapeHtml(nodes[n]) + '">' + escapeHtml(nodes[n])
-      + (isUnreachable ? ' <span class="badge bg-secondary">unreachable</span>' : '') + '</th>';
+      + (isUnreachable ? ' <span class="badge bg-secondary">unreachable</span>' : '')
+      + (isNotMember ? ' <span class="badge bg-warning text-dark">not in configuration</span>' : '') + '</th>';
   }
   html += '</tr></thead><tbody>';
 
   for (var d = 0; d < dbs.length; d++) {
     var db = dbs[d];
     var present = db.present || [];
-    html += '<tr><td><i class="fa fa-database" style="color:var(--color-brand); margin-right:6px;"></i>'
+    html += '<tr><td><i class="fa fa-database" style="color:var(--color-brand-text); margin-right:6px;"></i>'
       + escapeHtml(db.name) + '</td>';
     for (var c = 0; c < nodes.length; c++) {
       var has = present.indexOf(nodes[c]) >= 0;
@@ -765,8 +777,8 @@ function renderNodeCards(data) {
       // Only show a "lagging for" line once the node has actually been non-healthy for a while, so a
       // healthy follower's card stays clean.
       if (peer.laggingForMs != null && peer.laggingForMs > 0) {
-        var lagColor = peer.replicaStatus === "STALLED" ? "crimson" : "orange";
-        lagLine += '<div style="font-size:0.72rem; color:' + lagColor + '; margin-top:2px;">'
+        var lagClass = peer.replicaStatus === "STALLED" ? "studio-text-danger" : "studio-text-warning";
+        lagLine += '<div class="' + lagClass + '" style="font-size:0.72rem; margin-top:2px;">'
           + '<i class="fas fa-hourglass-half" style="margin-right:4px;"></i>lagging for '
           + escapeHtml(formatClusterDuration(peer.laggingForMs))
           + '</div>';
@@ -779,7 +791,7 @@ function renderNodeCards(data) {
     // (issue #6267).
     var addressWarning = "";
     if (peer.httpAddressAmbiguous) {
-      addressWarning = '<div style="font-size:0.72rem; color:orange; margin-top:2px;">'
+      addressWarning = '<div class="studio-text-warning" style="font-size:0.72rem; margin-top:2px;">'
         + '<i class="fas fa-exclamation-triangle" style="margin-right:4px;"></i>HTTP endpoint '
         + escapeHtml(peer.httpAddress || "")
         + " does not identify this peer alone: declare its 'http' port in arcadedb.ha.serverList"
@@ -833,20 +845,19 @@ function renderPeerManagement(data) {
 
     // Remove button only when local is leader and target is a follower. The leader cannot remove
     // itself: it must step down (or use Leave Cluster) so the resulting Raft config is valid.
-    // JSON.stringify + &quot; escaping keeps any characters in peer.id safe inside the attribute.
+    // studioAction escapes peer.id for the attribute, whatever characters it holds.
     // A peer already outside the configuration has nothing left to remove (issue #7040).
     var removeBtn = "";
     if (canManage && !isLeader && inConfiguration) {
-      var idAttr = JSON.stringify(peer.id).replace(/"/g, "&quot;");
       removeBtn = '<button class="btn btn-sm btn-outline-danger" style="font-size:0.7rem; padding:1px 8px;" '
-        + 'onclick="removePeer(' + idAttr + ')" title="Remove peer from the cluster">'
+        + studioAction("removePeer", [peer.id]) + ' title="Remove peer from the cluster">'
         + '<i class="fa fa-trash"></i></button>';
     }
 
     container.append(
       '<div class="d-flex align-items-center justify-content-between py-1 px-2 mb-1" '
       + 'style="font-size:0.82rem; background:var(--bg-main); border-radius:6px; border:1px solid var(--border-light);">'
-      + '<div><i class="fa fa-server" style="color:var(--color-brand); margin-right:6px;"></i>'
+      + '<div><i class="fa fa-server" style="color:var(--color-brand-text); margin-right:6px;"></i>'
       + escapeHtml(peer.id) + ' <span style="color:var(--text-secondary); font-size:0.75rem;">(' + escapeHtml(peer.address || "") + ')</span>'
       + localTag + ' ' + roleBadge + statusBadge + '</div>'
       + '<div>' + removeBtn + '</div>'
@@ -860,17 +871,17 @@ function addPeerPrompt() {
     '<div class="mb-2">'
     + '<label for="addPeerId" class="form-label" style="font-size:0.85rem;">Peer ID</label>'
     + '<input type="text" class="form-control" id="addPeerId" placeholder="e.g. ArcadeDB_2" '
-    + 'onkeydown="if (event.which === 13) document.getElementById(\'addPeerAddress\').focus()">'
+    + 'data-enter-focus="addPeerAddress">'
     + '</div>'
     + '<div class="mb-2">'
     + '<label for="addPeerAddress" class="form-label" style="font-size:0.85rem;">Raft Address</label>'
     + '<input type="text" class="form-control" id="addPeerAddress" placeholder="host:port (e.g. 192.168.1.2:2434)" '
-    + 'onkeydown="if (event.which === 13) document.getElementById(\'globalModalConfirmBtn\').click()">'
+    + 'data-enter-click="globalModalConfirmBtn">'
     + '</div>'
     + '<div class="mb-2">'
     + '<label for="addPeerName" class="form-label" style="font-size:0.85rem;">Friendly Name <span class="text-muted">(optional)</span></label>'
     + '<input type="text" class="form-control" id="addPeerName" placeholder="Optional display name" '
-    + 'onkeydown="if (event.which === 13) document.getElementById(\'globalModalConfirmBtn\').click()">'
+    + 'data-enter-click="globalModalConfirmBtn">'
     + '</div>'
     + '<p class="text-muted" style="font-size:0.75rem; margin-bottom:0;">'
     + 'The new peer must already be running and reachable on the Raft port.'

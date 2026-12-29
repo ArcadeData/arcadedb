@@ -20,18 +20,19 @@ package com.arcadedb.schema;
 
 import com.arcadedb.database.BasicDatabase;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.RecordEventsRegistry;
+import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.event.AfterRecordCreateListener;
 import com.arcadedb.event.AfterRecordDeleteListener;
 import com.arcadedb.event.AfterRecordUpdateListener;
+import com.arcadedb.event.BeforeRecordDeleteListener;
+import com.arcadedb.event.BeforeRecordUpdateListener;
+import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.log.LogManager;
-import com.arcadedb.query.sql.parser.FromClause;
-import com.arcadedb.query.sql.parser.FromItem;
 import com.arcadedb.query.sql.parser.Identifier;
-import com.arcadedb.query.sql.parser.SelectStatement;
-import com.arcadedb.query.sql.parser.Statement;
+import com.arcadedb.security.SecurityDatabaseUser;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.logging.Level;
 
@@ -122,12 +123,10 @@ public class MaterializedViewBuilder {
       throw new IllegalArgumentException("Materialized view name must not contain backtick characters");
     if (query == null || query.isEmpty())
       throw new IllegalArgumentException("Materialized view query is required");
-    if (refreshMode == null)
-      throw new IllegalArgumentException("Materialized view refresh mode is required");
-    // A negative interval is refused rather than carried: the SQL rendering has no expression for it, so the same
-    // builder body would store the caller's negative number embedded and something else remotely.
-    if (refreshInterval < 0)
-      throw new IllegalArgumentException("Materialized view refresh interval cannot be negative, was " + refreshInterval + "ms");
+    // A null mode, a negative interval and an interval on a non-PERIODIC mode are refused rather than carried: the SQL
+    // rendering has no expression for any of them, so the same builder body would store the caller's state embedded
+    // and fail remotely (issue #9380). An interval on MANUAL or INCREMENTAL is also one nothing ever schedules.
+    validateRefresh(refreshMode, refreshInterval);
   }
 
   /**
@@ -145,9 +144,8 @@ public class MaterializedViewBuilder {
    */
   public String toSQL() {
     validate();
-    if (refreshMode != MaterializedViewRefreshMode.PERIODIC && refreshInterval > 0)
-      throw new SchemaException("A refresh interval of " + refreshInterval + "ms on a " + refreshMode
-          + " materialized view has no CREATE MATERIALIZED VIEW expression: only REFRESH EVERY (PERIODIC) carries an interval");
+    // Rendered first so an inexpressible refresh fails before anything else is built
+    final String refreshClause = renderRefreshClause(refreshMode, refreshInterval);
 
     final StringBuilder sql = new StringBuilder(64 + query.length());
     sql.append("CREATE MATERIALIZED VIEW ");
@@ -156,11 +154,7 @@ public class MaterializedViewBuilder {
     sql.append(Identifier.quote(name)).append(" AS ");
     appendQuery(sql, query);
 
-    switch (refreshMode) {
-    case MANUAL -> sql.append(" REFRESH MANUAL");
-    case INCREMENTAL -> sql.append(" REFRESH INCREMENTAL");
-    case PERIODIC -> sql.append(" REFRESH EVERY ").append(renderInterval(refreshInterval));
-    }
+    sql.append(' ').append(refreshClause);
 
     if (buckets > 0)
       sql.append(" BUCKETS ").append(buckets);
@@ -187,6 +181,38 @@ public class MaterializedViewBuilder {
   }
 
   /**
+   * Refuses a refresh mode and interval pair that no {@code REFRESH} clause can express: a null mode, a negative interval,
+   * and an interval on a mode other than {@link MaterializedViewRefreshMode#PERIODIC} (only {@code REFRESH EVERY} carries
+   * one). Shared by {@link #renderRefreshClause} and by the embedded {@code LocalSchema.alterMaterializedView()}, so an
+   * alter refuses the same arguments embedded and remotely (issue #8726) instead of storing an interval nothing reads.
+   */
+  public static void validateRefresh(final MaterializedViewRefreshMode mode, final long intervalMs) {
+    if (mode == null)
+      throw new IllegalArgumentException("Materialized view refresh mode is required");
+    if (intervalMs < 0)
+      throw new IllegalArgumentException("Materialized view refresh interval cannot be negative, was " + intervalMs + "ms");
+    if (mode != MaterializedViewRefreshMode.PERIODIC && intervalMs > 0)
+      throw new SchemaException("A refresh interval of " + intervalMs + "ms on a " + mode
+          + " materialized view has no SQL expression: only REFRESH EVERY (PERIODIC) carries an interval");
+  }
+
+  /**
+   * The {@code REFRESH MANUAL | INCREMENTAL | EVERY <count> <unit>} clause shared by {@code CREATE MATERIALIZED VIEW}
+   * ({@link #toSQL()}) and {@code ALTER MATERIALIZED VIEW} (the remote {@code Schema.alterMaterializedView()}, issue
+   * #8726). Throws, rather than rendering something the server would read differently, for every pair
+   * {@link #validateRefresh} refuses and for a PERIODIC interval that is not a whole number of seconds or does not fit
+   * the grammar's integer literal.
+   */
+  public static String renderRefreshClause(final MaterializedViewRefreshMode mode, final long intervalMs) {
+    validateRefresh(mode, intervalMs);
+    return switch (mode) {
+      case MANUAL -> "REFRESH MANUAL";
+      case INCREMENTAL -> "REFRESH INCREMENTAL";
+      case PERIODIC -> "REFRESH EVERY " + renderInterval(intervalMs);
+    };
+  }
+
+  /**
    * {@code <count> <unit>} using the largest of HOUR/MINUTE/SECOND that divides the interval exactly. Zero renders as
    * {@code 0 SECOND}, which the statement reads as PERIODIC with no schedule - what an embedded {@code create()} with a
    * zero interval builds.
@@ -202,7 +228,7 @@ public class MaterializedViewBuilder {
         return count + " " + SQL_UNIT_NAMES[i];
       }
     throw new SchemaException("A refresh interval of " + millis
-        + "ms has no CREATE MATERIALIZED VIEW expression: the value must be a whole number of seconds and fit REFRESH EVERY's integer literal");
+        + "ms has no SQL expression: the value must be a whole number of seconds and fit REFRESH EVERY's integer literal");
   }
 
   /**
@@ -218,22 +244,28 @@ public class MaterializedViewBuilder {
       throw new SchemaException("Cannot create the materialized view '" + name + "' in place: "
           + database.getClass().getSimpleName() + " is not an embedded database. Use the builder returned by its own Schema");
 
+    // The schema permission is required to create, also when the view is already there and ignored
+    databaseInternal.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+
     final LocalSchema schema = (LocalSchema) databaseInternal.getSchema();
 
     // Check if view already exists
     if (schema.existsMaterializedView(name)) {
       if (ifNotExists)
         return schema.getMaterializedView(name);
-      throw new SchemaException("Materialized view '" + name + "' already exists");
+      throw new AlreadyExistsException(AlreadyExistsException.Kind.MATERIALIZED_VIEW, "Materialized view '" + name + "' already exists");
     }
 
     // Check if a type with this name already exists (backing type would conflict)
     if (schema.existsType(name))
-      throw new SchemaException("Cannot create materialized view '" + name +
+      throw new AlreadyExistsException(AlreadyExistsException.Kind.TYPE, "Cannot create materialized view '" + name +
           "': a type with the same name already exists");
 
-    // Parse the query to validate syntax and extract source types
-    final List<String> sourceTypeNames = extractSourceTypes(databaseInternal, query);
+    // Parse the query to validate syntax and extract every type it reads (issue #10205)
+    final MaterializedViewSources sources = MaterializedViewSources.of(databaseInternal, query);
+    if (refreshMode == MaterializedViewRefreshMode.INCREMENTAL)
+      sources.checkIncremental(name);
+    final List<String> sourceTypeNames = sources.typeNames();
 
     // Validate source types exist
     for (final String srcType : sourceTypeNames)
@@ -242,11 +274,31 @@ public class MaterializedViewBuilder {
 
     // Classify query complexity
     final boolean simple = MaterializedViewQueryClassifier.isSimple(query, databaseInternal);
+    // Only an INCREMENTAL view is maintained per changed record, so only one gets the source link (issue #11475)
+    final boolean perRecord = refreshMode == MaterializedViewRefreshMode.INCREMENTAL
+        && MaterializedViewQueryClassifier.isPerRecord(query, databaseInternal);
 
+    // The async quiescence is taken OUTSIDE the write lock of the frame, for the build of the index on the source link: an index
+    // build waits for the async workers to drain, and they need that lock to commit their batch (issue #10537). A view with no
+    // link builds no index and is created exactly as before, without pausing the workers (a null resource is not closed)
+    try (final AsyncQuiesce asyncPaused = perRecord ? databaseInternal.quiesceAsync() : null) {
+      return createInFrame(databaseInternal, schema, sourceTypeNames, simple, perRecord);
+    }
+  }
+
+  /** The creation proper, in one schema frame, under the async quiescence {@link #create()} holds. */
+  private MaterializedView createInFrame(final DatabaseInternal databaseInternal, final LocalSchema schema,
+      final List<String> sourceTypeNames, final boolean simple, final boolean perRecord) {
     // Wrap in recordFileChanges so that all schema mutations (backing type creation,
     // MV metadata registration, and initial data population) are replicated atomically
     // to HA replicas as a single schema change
     return schema.recordFileChanges(() -> {
+      // AGAIN UNDER THE WRITE LOCK, WHICH DROP TYPE TAKES TOO (#9978): a source type dropped after the check above would
+      // otherwise be registered as one this view depends on
+      for (final String srcType : sourceTypeNames)
+        if (!schema.existsType(srcType))
+          throw new SchemaException("Source type '" + srcType + "' referenced in materialized view query does not exist");
+
       // Create the backing document type (schema-less)
       final TypeBuilder<?> typeBuilder = schema.buildDocumentType().withName(name);
       if (buckets > 0)
@@ -261,7 +313,20 @@ public class MaterializedViewBuilder {
       final MaterializedViewImpl view = new MaterializedViewImpl(
           databaseInternal, name, query, name, sourceTypeNames,
           refreshMode, simple, refreshInterval);
+      view.setCreator(CreatorScope.current(databaseInternal));
       view.setStatus(MaterializedViewStatus.BUILDING);
+
+      // The source link is created with the backing type, before the first save and the initial refresh, so the schema that
+      // registers the view already carries it and the initial refresh writes it on every row (issue #11475)
+      if (perRecord) {
+        try {
+          MaterializedViewPerRecordRefresher.addLink(schema, view);
+        } catch (final Exception e) {
+          dropBackingTypeAfterFailure(schema);
+          throw e;
+        }
+        view.setPerRecord(true);
+      }
       synchronized (schema) {
         schema.materializedViews.put(name, view);
       }
@@ -275,13 +340,7 @@ public class MaterializedViewBuilder {
         synchronized (schema) {
           schema.materializedViews.remove(name);
         }
-        try {
-          schema.dropType(name);
-        } catch (final Exception dropEx) {
-          LogManager.instance().log(MaterializedViewBuilder.class, Level.WARNING,
-              "Failed to clean up backing type '%s' after materialized view creation failure: %s",
-              dropEx, name, dropEx.getMessage());
-        }
+        dropBackingTypeAfterFailure(schema);
         throw e;
       }
       schema.saveConfiguration();
@@ -294,20 +353,54 @@ public class MaterializedViewBuilder {
         schema.getMaterializedViewScheduler().schedule(databaseInternal, view);
 
       return view;
+    }, () -> {
+      long size = 2L * SchemaDocumentSize.TYPE_SIZE + SchemaValueSize.of(query) + SchemaDocumentSize.ofNewType(databaseInternal, name, buckets,
+          null);
+      for (final String sourceTypeName : sourceTypeNames)
+        size += SchemaValueSize.of(sourceTypeName) + 1L;
+      return size;
     });
   }
 
+  private void dropBackingTypeAfterFailure(final LocalSchema schema) {
+    try {
+      schema.dropType(name);
+    } catch (final Exception dropEx) {
+      LogManager.instance().log(MaterializedViewBuilder.class, Level.WARNING,
+          "Failed to clean up backing type '%s' after materialized view creation failure: %s",
+          dropEx, name, dropEx.getMessage());
+    }
+  }
+
+  /**
+   * Registers the view's listener on the polymorphic registry of every source type, the one triggers use too: a record of a
+   * subtype fires it, including a subtype created after the view, the way {@code SELECT FROM <source>} returns that record
+   * (issue #10205). Registered once per view: a second registration of the same view is a no-op. A grouped view maintained by delta
+   * (issue #11937) also listens before updates and deletes, for the state a record had before; no other view does, as a
+   * before-update listener on a vertex type costs every edge append the merge of edge lists (see {@code LocalDatabase.updateRecord}).
+   */
   static void registerListeners(final LocalSchema schema, final MaterializedViewImpl view,
       final List<String> sourceTypeNames) {
+    if (view.getChangeListener() != null)
+      return;
     final MaterializedViewChangeListener listener =
         new MaterializedViewChangeListener((DatabaseInternal) schema.getDatabase(), view);
     view.setChangeListener(listener);
+    schema.polymorphicListenerRegistered();
+    final boolean grouped = view.isGroupedDelta();
     for (final String srcType : sourceTypeNames) {
-      final DocumentType type = schema.getType(srcType);
-      type.getEvents().registerListener((AfterRecordCreateListener) listener);
-      type.getEvents().registerListener((AfterRecordUpdateListener) listener);
-      type.getEvents().registerListener((AfterRecordDeleteListener) listener);
+      final RecordEventsRegistry events = ((LocalDocumentType) schema.getType(srcType)).getTriggerEvents();
+      events.registerListener((AfterRecordCreateListener) listener);
+      events.registerListener((AfterRecordUpdateListener) listener);
+      events.registerListener((AfterRecordDeleteListener) listener);
+      if (grouped) {
+        events.registerListener((BeforeRecordUpdateListener) listener);
+        events.registerListener((BeforeRecordDeleteListener) listener);
+      }
     }
+    // Once registered on every source type (issue #15582): a transaction open now that wrote to a source type before this point
+    // captured nothing for the view, and its commit hands the view the pass that reads its writes
+    listener.registered(((DatabaseInternal) schema.getDatabase()).getTransactionManager().materializedViewListenersRegistered());
   }
 
   static void unregisterListeners(final LocalSchema schema, final MaterializedViewImpl view) {
@@ -317,25 +410,14 @@ public class MaterializedViewBuilder {
     for (final String srcType : view.getSourceTypeNames()) {
       if (!schema.existsType(srcType))
         continue;
-      final DocumentType type = schema.getType(srcType);
-      type.getEvents().unregisterListener((AfterRecordCreateListener) listener);
-      type.getEvents().unregisterListener((AfterRecordUpdateListener) listener);
-      type.getEvents().unregisterListener((AfterRecordDeleteListener) listener);
+      final RecordEventsRegistry events = ((LocalDocumentType) schema.getType(srcType)).getTriggerEvents();
+      events.unregisterListener((AfterRecordCreateListener) listener);
+      events.unregisterListener((AfterRecordUpdateListener) listener);
+      events.unregisterListener((AfterRecordDeleteListener) listener);
+      events.unregisterListener((BeforeRecordUpdateListener) listener);
+      events.unregisterListener((BeforeRecordDeleteListener) listener);
     }
     view.setChangeListener(null);
-  }
-
-  private static List<String> extractSourceTypes(final DatabaseInternal database, final String sql) {
-    final List<String> types = new ArrayList<>();
-    final Statement parsed = database.getStatementCache().get(sql);
-    if (parsed instanceof SelectStatement select) {
-      final FromClause from = select.getTarget();
-      if (from != null) {
-        final FromItem item = from.getItem();
-        if (item != null && item.getIdentifier() != null)
-          types.add(item.getIdentifier().getStringValue());
-      }
-    }
-    return types;
+    schema.polymorphicListenerUnregistered();
   }
 }

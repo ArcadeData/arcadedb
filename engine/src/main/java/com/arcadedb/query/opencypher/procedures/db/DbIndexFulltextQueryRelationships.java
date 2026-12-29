@@ -19,11 +19,12 @@
 package com.arcadedb.query.opencypher.procedures.db;
 
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.index.TypeIndex;
-import com.arcadedb.index.fulltext.FullTextSearch;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 
@@ -38,8 +39,8 @@ import java.util.stream.Stream;
  * {@code db.index.fulltext.queryRelationships()}.
  * </p>
  * <p>
- * The trailing {@code options} map is optional and carries {@code skip} and {@code limit}, exactly as on
- * {@link DbIndexFulltextQueryNodes}; see {@link FullTextQueryOptions} (issue #8103).
+ * The trailing {@code options} map is optional and carries {@code skip}, {@code limit}, {@code where} and {@code filter},
+ * exactly as on {@link DbIndexFulltextQueryNodes}; see {@link FullTextQueryOptions} (issues #8103, #11069).
  * </p>
  * <p>
  * Example (Neo4j-compatible):
@@ -93,24 +94,32 @@ public class DbIndexFulltextQueryRelationships implements CypherProcedure {
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
     validateArgs(args);
 
+    // a null argument is named, rather than dereferenced into a NullPointerException (issue #12809)
+    if (args[0] == null)
+      throw new InvalidArgumentException(DISPLAY_NAME + "(): indexName cannot be null");
+    if (args[1] == null)
+      throw new InvalidArgumentException(DISPLAY_NAME + "(): queryString cannot be null");
     final String indexName = args[0].toString();
     final String queryText = args[1].toString();
-    final FullTextQueryOptions options = FullTextQueryOptions.parse(DISPLAY_NAME, args);
+    final FullTextQueryOptions options = FullTextQueryOptions.parse(DISPLAY_NAME, args, context);
 
-    final TypeIndex typeIndex = FullTextSearch.resolveFullTextIndex(context.getDatabase(), indexName);
+    final List<TypeIndex> typeIndexes = FullTextIndexes.resolve(context.getDatabase(), indexName);
 
-    final DocumentType type = context.getDatabase().getSchema().getType(typeIndex.getTypeName());
-    if (!(type instanceof EdgeType))
-      throw new CommandSQLParsingException(
-          DISPLAY_NAME + "(): index '" + indexName + "' is a full-text index on node type '"
-              + type.getName() + "', use db.index.fulltext.queryNodes() instead");
+    for (final TypeIndex typeIndex : typeIndexes) {
+      final DocumentType type = context.getDatabase().getSchema().getType(typeIndex.getTypeName());
+      if (!(type instanceof EdgeType))
+        throw new CommandSQLParsingException(
+            DISPLAY_NAME + "(): index '" + indexName + "' is a full-text index on node type '"
+                + type.getName() + "', use db.index.fulltext.queryNodes() instead");
+    }
 
     // Asked for no rows: the index name and the query string have still been validated above, but there is nothing
     // left for the search itself to contribute.
     if (options.returnsNothing())
       return Stream.empty();
 
-    return options.rows(limit -> FullTextSearch.search(typeIndex, queryText, limit), "relationship",
-        rid -> rid.asEdge(true)).stream();
+    return options.rows(
+        (limit, filter) -> FullTextIndexes.search(typeIndexes, queryText, limit, WorkGuard.forCommandDeadline(context), filter),
+        "relationship", rid -> rid.asEdge(true)).stream();
   }
 }

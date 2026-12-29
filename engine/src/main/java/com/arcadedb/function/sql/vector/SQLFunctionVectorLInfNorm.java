@@ -19,7 +19,6 @@
 package com.arcadedb.function.sql.vector;
 
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 /**
@@ -41,10 +40,19 @@ public class SQLFunctionVectorLInfNorm extends SQLFunctionVectorAbstract {
   }
 
   @Override
+  public int getMinArgs() {
+    return 1;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 1;
+  }
+
+  @Override
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
       final CommandContext context) {
-    if (params == null || params.length != 1)
-      throw new CommandSQLParsingException(getSyntax());
+    checkArity(params);
 
     final Object vectorObj = params[0];
     if (vectorObj == null)
@@ -52,10 +60,7 @@ public class SQLFunctionVectorLInfNorm extends SQLFunctionVectorAbstract {
 
     final float[] vector = toFloatArray(vectorObj);
 
-    if (vector.length == 0)
-      throw new CommandSQLParsingException("Vector cannot be empty");
-
-    // Calculate L∞ norm: max absolute value
+    // Calculate L∞ norm: max absolute value. An empty vector folds to 0, as vector.l2Norm answers (issue #11052)
     float maxAbs = 0.0f;
     for (final float value : vector)
       maxAbs = Math.max(maxAbs, Math.abs(value));

@@ -43,19 +43,26 @@ public class SQLFunctionVectorToString extends SQLFunctionVectorAbstract {
   }
 
   @Override
+  public int getMinArgs() {
+    return 1;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 2;
+  }
+
+  @Override
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
       final CommandContext context) {
-    if (params == null || (params.length != 1 && params.length != 2))
-      throw new CommandSQLParsingException(getSyntax());
+    checkArity(params);
 
     final Object vectorObj = params[0];
     if (vectorObj == null)
       return null;
 
+    // An empty vector formats as an empty list, as the asString() method on it does (issue #11052)
     final float[] vector = toFloatArray(vectorObj);
-
-    if (vector.length == 0)
-      throw new CommandSQLParsingException("Vector cannot be empty");
 
     // Parse format (default: COMPACT)
     VectorUtils.StringFormat format = VectorUtils.StringFormat.COMPACT;

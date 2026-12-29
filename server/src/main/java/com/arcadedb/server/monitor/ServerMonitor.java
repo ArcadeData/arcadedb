@@ -19,6 +19,7 @@
 package com.arcadedb.server.monitor;
 
 import com.arcadedb.ContextConfiguration;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.event.ServerEventLog;
 import com.arcadedb.utility.FileUtils;
@@ -29,9 +30,9 @@ import java.io.File;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryMXBean;
 import java.lang.management.MemoryUsage;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
-import java.util.logging.Logger;
 
 /**
  * Monitor ArcadeDB's server health: free disk space on the databases' filesystem, available heap, and the
@@ -48,11 +49,11 @@ import java.util.logging.Logger;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class ServerMonitor {
-	private static final Logger LOGGER = Logger.getLogger(ServerMonitor.class.getName());
 	private static final int INTERVAL_TIME = 10_000;
 	private static final int MINS_30 = 30 * 60 * 1_000;
 	private static final int HOURS_24 = 24 * 60 * 60 * 1_000;
 	private static final float SAFEPOINT_SPIKE_THRESHOLD_PERC = 20F;
+	private static final double BYTES_PER_GB = 1024.0 * 1024.0 * 1024.0;
 	private final ArcadeDBServer server;
 	private volatile Thread checker;
 	private AtomicBoolean running = new AtomicBoolean(false);
@@ -88,15 +89,15 @@ public class ServerMonitor {
 				hotspotRuntimeMBean = new ObjectName("sun.management:type=HotspotRuntime");
 				if (mBeanServer.isRegistered(hotspotRuntimeMBean)) {
 					safepointMonitoringAvailable = true;
-					LOGGER.log(Level.FINE, "HotSpot safepoint monitoring is available");
+					LogManager.instance().log(this, Level.FINE, "HotSpot safepoint monitoring is available");
 				}
 			}
 			catch (Exception e) {
-				LOGGER.log(Level.FINE, "HotSpot safepoint monitoring is not available: " + e.getMessage());
+				LogManager.instance().log(this, Level.FINE, "HotSpot safepoint monitoring is not available: %s", e.getMessage());
 			}
 		}
 		catch (Exception e) {
-			LOGGER.log(Level.WARNING, "Failed to initialize JMX monitoring: " + e.getMessage(), e);
+			LogManager.instance().log(this, Level.WARNING, "Failed to initialize JMX monitoring: %s", e, e.getMessage());
 		}
 	}
 
@@ -123,7 +124,7 @@ public class ServerMonitor {
 			}
 			catch (Exception e) {
 				// Log the error but continue monitoring
-				LOGGER.log(Level.WARNING, "Error during server monitoring", e);
+				LogManager.instance().log(this, Level.WARNING, "Error during server monitoring", e);
 			}
 		}
 	}
@@ -144,15 +145,43 @@ public class ServerMonitor {
 				if (freeSpacePerc < 20) {
 					// REPORT THE SPIKE
 					server.getEventLog().reportEvent(ServerEventLog.EVENT_TYPE.WARNING, "JVM", null,
-							String.format("Available space on disk is only %.1f%% (%.2f GB free of %.2f GB total) on '%s'", freeSpacePerc,
-									freeSpace / (1024.0 * 1024.0 * 1024.0), totalSpace / (1024.0 * 1024.0 * 1024.0), monitoredDir.getPath()));
+							lowDiskMessage(freeSpacePerc, freeSpace, totalSpace, monitoredDir.getPath()));
 					diskSpaceWarnings.reported(System.currentTimeMillis());
 				}
 			}
 		}
 		catch (SecurityException e) {
-			LOGGER.log(Level.FINE, "Cannot check disk space due to security restrictions", e);
+			LogManager.instance().log(this, Level.FINE, "Cannot check disk space due to security restrictions", e);
 		}
+	}
+
+	/**
+	 * The body of the low-disk warning. Issue #9807: formatted with {@link Locale#ROOT}, not the JVM default locale. The text
+	 * is stored as a server event and served to any REST client by {@code GET /api/v1/server}, so it is an answer a client
+	 * reads, not a line only a human on this host reads: under a comma-decimal locale the figures carried a comma, under a
+	 * locale with its own numbering system they were not ASCII digits, and two nodes of one cluster answered differently.
+	 */
+	static String lowDiskMessage(final float freeSpacePerc, final long freeSpace, final long totalSpace, final String path) {
+		return String.format(Locale.ROOT, "Available space on disk is only %.1f%% (%.2f GB free of %.2f GB total) on '%s'", freeSpacePerc,
+				freeSpace / BYTES_PER_GB, totalSpace / BYTES_PER_GB, path);
+	}
+
+	/**
+	 * The body of the heap-pressure warning, locale-pinned for the same reason as {@link #lowDiskMessage} (issue #9807).
+	 */
+	static String heapPressureMessage(final float heapAvailablePerc, final long heapUsed, final long heapMax) {
+		return String.format(Locale.ROOT, "Server overloaded: available heap RAM is only %.1f%% (%.2f GB used of %.2f GB max)", heapAvailablePerc,
+				heapUsed / BYTES_PER_GB, heapMax / BYTES_PER_GB);
+	}
+
+	/**
+	 * The body of the JVM safepoint warning, locale-pinned for the same reason as {@link #lowDiskMessage} (issue #9968): it
+	 * reaches the same event log through the same call.
+	 */
+	static String safepointSpikeMessage(final float deltaPerc, final float previousIntervalAvgMs, final float currentIntervalAvgMs) {
+		return String.format(Locale.ROOT,
+				"Server overloaded: JVM Safepoint spiked up %.1f%% from the last sampling (avg time: %.2fms -> %.2fms)", deltaPerc,
+				previousIntervalAvgMs, currentIntervalAvgMs);
 	}
 
 	/**
@@ -190,20 +219,19 @@ public class ServerMonitor {
 				if (heapAvailablePerc < 20) {
 					// REPORT THE SPIKE
 					server.getEventLog().reportEvent(ServerEventLog.EVENT_TYPE.WARNING, "JVM", null,
-							String.format("Server overloaded: available heap RAM is only %.1f%% (%.2f GB used of %.2f GB max)",
-									heapAvailablePerc, heapUsed / (1024.0 * 1024.0 * 1024.0), heapMax / (1024.0 * 1024.0 * 1024.0)));
+							heapPressureMessage(heapAvailablePerc, heapUsed, heapMax));
 					heapWarnings.reported(System.currentTimeMillis());
 
 					// Do NOT force System.gc() here: a stop-the-world collection triggered precisely when the
 					// server is already under memory pressure can cascade into HA election timeouts. Log the
 					// critical condition and leave heap management to the JVM collector.
 					if (heapAvailablePerc < 10)
-						LOGGER.log(Level.WARNING, "Available heap RAM is critically low; relying on the JVM garbage collector");
+						LogManager.instance().log(this, Level.WARNING, "Available heap RAM is critically low; relying on the JVM garbage collector");
 				}
 			}
 		}
 		catch (Exception e) {
-			LOGGER.log(Level.FINE, "Error checking heap memory", e);
+			LogManager.instance().log(this, Level.FINE, "Error checking heap memory", e);
 		}
 	}
 
@@ -224,15 +252,14 @@ public class ServerMonitor {
 				final SafepointSpike spike = safepointSpikeDetector.sample(hotspotSafepointTime, hotspotSafepointCount);
 				if (spike != null && safepointWarnings.tryReport(System.currentTimeMillis()))
 					// REPORT THE SPIKE
-					server.getEventLog().reportEvent(ServerEventLog.EVENT_TYPE.WARNING, "JVM", null, String.format(
-							"Server overloaded: JVM Safepoint spiked up %.1f%% from the last sampling (avg time: %.2fms -> %.2fms)",
-							spike.deltaPerc(), spike.previousIntervalAvgMs(), spike.currentIntervalAvgMs()));
+					server.getEventLog().reportEvent(ServerEventLog.EVENT_TYPE.WARNING, "JVM", null,
+							safepointSpikeMessage(spike.deltaPerc(), spike.previousIntervalAvgMs(), spike.currentIntervalAvgMs()));
 			}
 		}
 		catch (Exception e) {
 			// If we can't access safepoint metrics, disable future attempts
 			safepointMonitoringAvailable = false;
-			LOGGER.log(Level.FINE, "Cannot access HotSpot safepoint metrics, disabling this monitoring", e);
+			LogManager.instance().log(this, Level.FINE, "Cannot access HotSpot safepoint metrics, disabling this monitoring", e);
 		}
 	}
 
@@ -246,7 +273,7 @@ public class ServerMonitor {
 			}
 			catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
-				LOGGER.log(Level.FINE, "Interrupted while stopping monitor thread", e);
+				LogManager.instance().log(this, Level.FINE, "Interrupted while stopping monitor thread", e);
 			}
 		}
 	}

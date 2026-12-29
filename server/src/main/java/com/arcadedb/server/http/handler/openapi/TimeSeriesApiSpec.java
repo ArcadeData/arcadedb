@@ -70,7 +70,9 @@ public class TimeSeriesApiSpec implements OpenApiContributor {
             The body may be gzip-compressed by sending Content-Encoding: gzip, in which case it is \
             bounded twice: by arcadedb.server.httpBodyContentMaxSize on the wire, and by \
             arcadedb.server.httpBodyContentDecompressedMaxSize once decoded. A body that decodes past \
-            the second answers 413 naming that setting and the ceiling. A fully accepted \
+            the second answers 413 naming that setting and the ceiling. gzip is the only coding \
+            decoded: a body declaring any other Content-Encoding, or gzip more than once, answers 415 \
+            and nothing of it is ingested. A fully accepted \
             request answers 204 with no body; a request whose samples could not all be applied \
             answers 400 with the counts of what was written and dropped, so a client can tell a total \
             rejection from a partial one.
@@ -97,13 +99,16 @@ public class TimeSeriesApiSpec implements OpenApiContributor {
     final ApiResponses responses = new ApiResponses();
     responses.addApiResponse("204", SpecBuilders.emptyResponse("All samples ingested"));
     responses.addApiResponse("400",
-        SpecBuilders.jsonResponse("Samples rejected, with the counts written and dropped",
-            "TimeSeriesWriteError"));
+        SpecBuilders.jsonResponse("Samples rejected, with the counts written and dropped. A request refused before any "
+            + "sample is read carries only 'error': an empty body, or a 'precision' that is none of ns, us (or u), ms and s "
+            + "in any case, where 'error' names the accepted values", "TimeSeriesWriteError"));
     responses.addApiResponse("401", SpecBuilders.errorResponse("Unauthorized"));
     responses.addApiResponse("403", SpecBuilders.errorResponse("Forbidden"));
     responses.addApiResponse("404", SpecBuilders.errorResponse(WRITE_STALE_SESSION_DESCRIPTION));
     responses.addApiResponse("413", SpecBuilders.errorResponse(
         "The gzip body decodes past arcadedb.server.httpBodyContentDecompressedMaxSize"));
+    responses.addApiResponse("415", SpecBuilders.errorResponse(
+        "The body declares a Content-Encoding other than gzip, or gzip more than once"));
     responses.addApiResponse("500", SpecBuilders.errorResponse("Internal server error"));
     responses.get("204").addHeaderObject(SESSION_HEADER, SpecBuilders.stringHeader(SESSION_RESPONSE_DESCRIPTION));
     post.setResponses(responses);
@@ -217,6 +222,11 @@ public class TimeSeriesApiSpec implements OpenApiContributor {
             + "value of zero or less is refused with 400 rather than read as a single bucket over the whole "
             + "range, and one with a fractional part is refused rather than truncated, because a bucket width "
             + "is exactly the sort of value a client computes by division."));
+    aggregation.addProperty("bucketOrigin", SpecBuilders.integer(
+        "Where the bucket grid starts, in epoch milliseconds. Buckets are multiples of 'bucketInterval' counted from "
+            + "this instant. Optional; the default is the Unix epoch, which was a Thursday at 00:00 UTC, so a one-week "
+            + "bucket starts on a Thursday and a one-day bucket at 00:00 UTC. A Monday origin gives Monday weeks and a "
+            + "local-midnight origin gives local days."));
     aggregation.addProperty("requests", SpecBuilders.arrayOf(request,
         "Aggregations to compute. Must name at least one; an empty array is refused with 400."));
     aggregation.setRequired(List.of("bucketInterval", "requests"));
@@ -237,7 +247,7 @@ public class TimeSeriesApiSpec implements OpenApiContributor {
     schema.addProperty("aggregation", aggregation);
     schema.addProperty("limit", SpecBuilders.integer(
         "Maximum rows to return for a raw (non-aggregated) query. Defaults to 20000. Ignored when "
-            + "'aggregation' is present."));
+            + "'aggregation' is present. The 'resultSetLimit' of the user's groups applies when it is lower."));
     schema.setRequired(List.of("type"));
     return schema;
   }
@@ -274,6 +284,8 @@ public class TimeSeriesApiSpec implements OpenApiContributor {
         "Aliases of the computed aggregations, in bucket value order"));
     schema.addProperty("buckets", SpecBuilders.arrayOf(bucket, "Buckets, ordered by timestamp"));
     schema.addProperty("count", SpecBuilders.integer("Number of buckets returned"));
+    schema.addProperty("truncated", SpecBuilders.bool(
+        "Whether the 'resultSetLimit' of the user's groups cut the answer to its oldest buckets"));
     schema.setRequired(List.of("type", "aggregations", "buckets", "count"));
     return schema;
   }
@@ -310,7 +322,16 @@ public class TimeSeriesApiSpec implements OpenApiContributor {
     schema.addProperty("unavailableTypes", SpecBuilders.arrayOf(
         SpecBuilders.string("Type name"),
         "Measurements naming a time-series type whose storage engine failed to load; see the server log for why"));
-    // 'error' plus the two counters are on every rejection; the three name lists are written only when they
+    schema.addProperty("undeclaredKeys", SpecBuilders.arrayOf(
+        SpecBuilders.string("'<measurement>.<key> (tag|field)'"),
+        "Tag or field keys the measurement's time-series type does not declare in that role; the samples carrying them "
+            + "were dropped. Capped at 100 entries. Set arcadedb.timeSeriesUndeclaredKeys=ignore to store such samples "
+            + "with the undeclared keys discarded instead"));
+    schema.addProperty("unreadableValues", SpecBuilders.arrayOf(
+        SpecBuilders.string("'<measurement>.<column> (tag|field): <reason>'"),
+        "Values the column of the time-series type cannot store, such as a datetime that is not a date or text in a numeric "
+            + "column; the samples carrying them were dropped, the reason names the column and its type. Capped at 100 entries"));
+    // 'error' plus the two counters are on every rejection; the name lists are written only when they
     // hold something, and 'requestId' only when the request carried a correlation id (issue #7578).
     schema.setRequired(List.of("error", "written", "dropped"));
     return schema;

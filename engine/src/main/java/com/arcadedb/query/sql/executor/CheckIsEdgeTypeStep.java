@@ -19,7 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.Database;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalEdgeType;
@@ -60,13 +60,13 @@ public class CheckIsEdgeTypeStep extends AbstractExecutionStep {
 
       final DocumentType targettypez = schema.getType(this.targetClass);
       if (targettypez == null)
-        throw new CommandExecutionException("Type not found: " + this.targetClass);
+        throw new SchemaException("Type not found: " + this.targetClass);
 
       if (targettypez instanceof LocalEdgeType)
         found = true;
 
       if (!found)
-        throw new CommandExecutionException("Type ' '" + this.targetClass + "' is not an Edge type");
+        throw new SchemaException("Type '" + this.targetClass + "' is not an edge type");
 
       return new InternalResultSet();
     } finally {

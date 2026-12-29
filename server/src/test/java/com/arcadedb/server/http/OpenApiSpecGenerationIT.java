@@ -426,6 +426,7 @@ class OpenApiSpecGenerationIT extends BaseGraphServerTest {
   private static final List<String> EXPECTED_CORE_OPERATIONS = List.of(
       // Core
       "GET /api/v1/server", "POST /api/v1/server",
+      "GET /api/v1/server/backups/{database}/{archive}", "DELETE /api/v1/server/backups/{database}/{archive}",
       "GET /api/v1/ready", "HEAD /api/v1/ready", "GET /api/v1/health", "HEAD /api/v1/health",
       "GET /api/v1/databases", "GET /api/v1/exists/{database}",
       "GET /api/v1/query/{database}/{language}/{command}", "POST /api/v1/query/{database}",
@@ -445,6 +446,18 @@ class OpenApiSpecGenerationIT extends BaseGraphServerTest {
       "GET /api/v1/server/groups", "POST /api/v1/server/groups", "DELETE /api/v1/server/groups",
       "GET /api/v1/server/api-tokens", "POST /api/v1/server/api-tokens",
       "DELETE /api/v1/server/api-tokens",
+      "GET /api/v1/server/security/export", "POST /api/v1/server/security/import",
+      // Support (Studio "Support" tab)
+      "GET /api/v1/server/support", "POST /api/v1/server/support/register", "DELETE /api/v1/server/support/register",
+      "POST /api/v1/server/support/installation",
+      "POST /api/v1/server/support/connect", "GET /api/v1/server/support/connect", "DELETE /api/v1/server/support/connect",
+      "GET /api/v1/server/support/peers", "POST /api/v1/server/support/peer-query",
+      "POST /api/v1/server/support/preview", "POST /api/v1/server/support/bundle",
+      "GET /api/v1/server/support/issues", "POST /api/v1/server/support/issues",
+      "GET /api/v1/server/support/issues/{number}", "PUT /api/v1/server/support/issues/{number}",
+      "POST /api/v1/server/support/issues/{number}/comments", "POST /api/v1/server/support/issues/{number}/attachments",
+      "POST /api/v1/server/support/issues/{number}/requests/{requestId}/response", "POST /api/v1/server/support/issues/{number}/responses",
+      "POST /api/v1/server/support/screenshots", "DELETE /api/v1/server/support/screenshots/{id}",
       // Time-series
       "POST /api/v1/ts/{database}/write", "POST /api/v1/ts/{database}/query",
       "GET /api/v1/ts/{database}/latest",
@@ -481,6 +494,8 @@ class OpenApiSpecGenerationIT extends BaseGraphServerTest {
       "GET /api/v1/cluster", "POST /api/v1/cluster/peer", "DELETE /api/v1/cluster/peer/{peerId}",
       "POST /api/v1/cluster/leader", "POST /api/v1/cluster/stepdown", "POST /api/v1/cluster/leave",
       "POST /api/v1/cluster/verify/{database}", "POST /api/v1/cluster/resync/{database}",
+      "POST /api/v1/cluster/accept-copy/{database}", "POST /api/v1/cluster/accept-diverged/{database}",
+      "POST /api/v1/cluster/accept-stale-snapshot",
       "POST /api/v1/cluster/bootstrap-state", "POST /api/v1/cluster/capabilities",
       "POST /api/v1/cluster/security-seed",
       "GET /api/v1/ha/snapshot/{database}", "GET /api/v1/ha/snapshot/{database}/checksums");
@@ -510,14 +525,14 @@ class OpenApiSpecGenerationIT extends BaseGraphServerTest {
   }
 
   @Test
-  void specDocumentsExactlyTheExpectedSeventyTwoOperations() throws Exception {
+  void specDocumentsExactlyTheExpectedOneHundredOperations() throws Exception {
     final OpenAPI openAPI = new OpenAPIV3Parser().readContents(getOpenApiSpec()).getOpenAPI();
     final List<String> declared = declaredOperations(openAPI);
 
     assertThat(EXPECTED_OPERATIONS)
         .as("the inventory itself must hold no duplicate")
         .doesNotHaveDuplicates()
-        .hasSize(72);
+        .hasSize(100);
 
     assertThat(declared)
         .as("operations missing from the specification")
@@ -584,7 +599,7 @@ class OpenApiSpecGenerationIT extends BaseGraphServerTest {
         .as("client generators derive a method name per operationId, so a collision breaks codegen")
         .doesNotHaveDuplicates()
         .doesNotContainNull()
-        .hasSize(72);
+        .hasSize(100);
   }
 
   @Test

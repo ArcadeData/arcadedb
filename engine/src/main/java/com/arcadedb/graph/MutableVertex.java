@@ -23,6 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
 import com.arcadedb.database.Transaction;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
@@ -40,8 +41,18 @@ import java.util.Map;
  * @see ImmutableVertex
  */
 public class MutableVertex extends MutableDocument implements VertexInternal {
-  private RID outEdges;
-  private RID inEdges;
+  private RID     outEdges;
+  private RID     inEdges;
+  // #10929: whether a head was set on THIS instance since it was last queued for update, see adoptEdgeListHeadsOf()
+  private boolean outEdgesAssigned;
+  private boolean inEdgesAssigned;
+  // #12320: the heads a traversal read on this instance (OUT_HEAD_READ, IN_HEAD_READ), see isEdgeListHeadRead()
+  private byte    edgeListHeadsRead;
+  // #12642: built by ImmutableVertex.modify() from content read off the transaction's own image of the page, see markReadFromOwnImage()
+  private boolean readFromOwnImage;
+
+  private static final byte OUT_HEAD_READ = 1;
+  private static final byte IN_HEAD_READ  = 2;
 
   /**
    * Creation constructor.
@@ -66,12 +77,6 @@ public class MutableVertex extends MutableDocument implements VertexInternal {
   @Override
   public MutableVertex save(final String bucketName) {
     return (MutableVertex) super.save(bucketName);
-  }
-
-  @Override
-  public void reload() {
-    super.reload();
-    init();
   }
 
   @Override
@@ -116,29 +121,123 @@ public class MutableVertex extends MutableDocument implements VertexInternal {
     init();
   }
 
+  /**
+   * A reload installs a buffer the parsed prefix never described: the edge pointers and the offset of the properties are
+   * read out of it, the way {@link ImmutableVertex} does, instead of seeking it to the offset of the previous one
+   * (issue #9985). {@link #reload()} reaches this through the inherited one, so it needs no override of its own.
+   */
+  @Override
+  protected void parseRecordPrefix(final Binary content) {
+    parseEdgePointers(content);
+  }
+
   @Override
   public MutableVertex modify() {
     return this;
   }
 
+  /** The head of the outgoing list, read by a traversal: recorded, see {@link #isEdgeListHeadRead(boolean)}. */
   public RID getOutEdgesHeadChunk() {
+    edgeListHeadsRead |= OUT_HEAD_READ;
+    if (readFromOwnImage)
+      ImmutableVertex.recordEdgeListHeadReadFromOwnImage(database, rid, true);
     return outEdges;
   }
 
+  /** The head of the incoming list, read by a traversal: recorded, see {@link #isEdgeListHeadRead(boolean)}. */
   public RID getInEdgesHeadChunk() {
+    edgeListHeadsRead |= IN_HEAD_READ;
+    if (readFromOwnImage)
+      ImmutableVertex.recordEdgeListHeadReadFromOwnImage(database, rid, false);
     return inEdges;
+  }
+
+  /**
+   * Marks this copy as built from content read off the transaction's own image of the vertex's page (issue #12642), as
+   * {@link ImmutableVertex#markReadFromOwnImage()} does for the vertex it was copied from. The instance bit
+   * {@link #isEdgeListHeadRead(boolean)} reaches the commit only when this copy is saved; a head read off a copy that never is
+   * must be recorded on the transaction, whose check of the slot it read decides on it.
+   */
+  void markReadFromOwnImage() {
+    readFromOwnImage = true;
+  }
+
+  @Override
+  public RID peekOutEdgesHeadChunk() {
+    return outEdges;
+  }
+
+  @Override
+  public RID peekInEdgesHeadChunk() {
+    return inEdges;
+  }
+
+  /**
+   * Whether a traversal read the head of the outgoing ({@code out}) or incoming list on this instance (issue #12320). A
+   * transaction reads a vertex it queued for update from the instance it queued, whose heads are the ones it read when it
+   * queued it: when a concurrent transaction moved such a head meanwhile, a walk of that list missed what it put in front, and
+   * the edge-list head merge must refuse the commit rather than keep the committed head under a decision taken on the old one.
+   * The writers of the list read the heads through {@link #peekOutEdgesHeadChunk()} / {@link #peekInEdgesHeadChunk()}, which
+   * record nothing.
+   */
+  public boolean isEdgeListHeadRead(final boolean out) {
+    return (edgeListHeadsRead & (out ? OUT_HEAD_READ : IN_HEAD_READ)) != 0;
+  }
+
+  /**
+   * Whether the head of an edge list was set on this instance since it was last loaded or queued for update: the graph engine's
+   * own edge-list write, the one kind of vertex update that changes no property (issue #11024).
+   */
+  public boolean areEdgeListHeadsAssigned() {
+    return outEdgesAssigned || inEdgesAssigned;
   }
 
   @Override
   public void setOutEdgesHeadChunk(final RID outEdges) {
     dirty = true;
     this.outEdges = outEdges;
+    this.outEdgesAssigned = true;
   }
 
   @Override
   public void setInEdgesHeadChunk(final RID inEdges) {
     dirty = true;
     this.inEdges = inEdges;
+    this.inEdgesAssigned = true;
+  }
+
+  /**
+   * Restores the heads a copy of this vertex was made with (Java deserialization): the same as the copy
+   * {@link ImmutableVertex#modify()} makes, not an edge-list write, so a later save still takes the heads the transaction
+   * holds (see {@link #adoptEdgeListHeadsOf}).
+   */
+  public void restoreEdgeListHeads(final RID outEdges, final RID inEdges) {
+    dirty = true;
+    this.outEdges = outEdges;
+    this.inEdges = inEdges;
+  }
+
+  /**
+   * Called when this instance is queued for update, with the instance of the same vertex the transaction already holds as
+   * written ({@code null} if none). Issue #10929: a copy taken by {@code modify()} before an edge was appended through
+   * another handle carries the heads it was copied with, and the append moved the head on the instance the transaction
+   * holds, never on the copy. Saving the copy is a property write, so it must not write those older heads back: that
+   * unlinked every edge appended since from this vertex, while the edge record and the far endpoint kept it. The heads are
+   * therefore taken from the held instance, except for a direction whose head was set on THIS instance since it was last
+   * queued: that one is a deliberate edge-list write (the graph engine, a batch load, a repair) and is kept.
+   */
+  public void adoptEdgeListHeadsOf(final Record held) {
+    if (held != this && held instanceof VertexInternal holder) {
+      if (!outEdgesAssigned)
+        outEdges = holder.peekOutEdgesHeadChunk();
+      if (!inEdgesAssigned)
+        inEdges = holder.peekInEdgesHeadChunk();
+      // #12320: what a traversal read on the instance this one replaces in the transaction stays read
+      if (holder instanceof MutableVertex mutableHolder)
+        edgeListHeadsRead |= mutableHolder.edgeListHeadsRead;
+    }
+    outEdgesAssigned = false;
+    inEdgesAssigned = false;
   }
 
   @Override
@@ -148,7 +247,7 @@ public class MutableVertex extends MutableDocument implements VertexInternal {
 
   @Override
   public MutableEdge newEdge(final String edgeType, final Identifiable toVertex, final Object... properties) {
-    return database.getGraphEngine().newEdge(this, edgeType, toVertex, properties);
+    return database.getGraphEngine().newEdge(getMostUpdatedVertex(this), edgeType, toVertex, properties);
   }
 
   @Deprecated
@@ -157,13 +256,13 @@ public class MutableVertex extends MutableDocument implements VertexInternal {
     if (!bidirectional && database.getSchema().getType(edgeType) instanceof EdgeType type && type.isBidirectional())
       throw new IllegalArgumentException(GraphEngine.unidirectionalEdgeOnBidirectionalTypeMessage(edgeType));
 
-    return database.getGraphEngine().newEdge(this, edgeType, toVertex, properties);
+    return database.getGraphEngine().newEdge(getMostUpdatedVertex(this), edgeType, toVertex, properties);
   }
 
   @Override
   @Deprecated
   public ImmutableLightEdge newLightEdge(final String edgeType, final Identifiable toVertex) {
-    return database.getGraphEngine().newLightEdge(this, edgeType, toVertex);
+    return database.getGraphEngine().newLightEdge(getMostUpdatedVertex(this), edgeType, toVertex);
   }
 
   @Deprecated
@@ -173,52 +272,52 @@ public class MutableVertex extends MutableDocument implements VertexInternal {
     if (!bidirectional && database.getSchema().getType(edgeType) instanceof EdgeType type && type.isBidirectional())
       throw new IllegalArgumentException(GraphEngine.unidirectionalEdgeOnBidirectionalTypeMessage(edgeType));
 
-    return database.getGraphEngine().newLightEdge(this, edgeType, toVertex);
+    return database.getGraphEngine().newLightEdge(getMostUpdatedVertex(this), edgeType, toVertex);
   }
 
   @Override
   public long countEdges(final DIRECTION direction, final String... edgeTypes) {
-    return database.getGraphEngine().countEdges(this, direction, edgeTypes);
+    return database.getGraphEngine().countEdges(getMostUpdatedVertex(this), direction, edgeTypes);
   }
 
   @Override
   public IterableGraph<Edge> getEdges() {
-    return database.getGraphEngine().getEdges(this);
+    return database.getGraphEngine().getEdges(getMostUpdatedVertex(this));
   }
 
   @Override
   public IterableGraph<Edge> getEdges(final DIRECTION direction, final String... edgeTypes) {
-    return database.getGraphEngine().getEdges(this, direction, edgeTypes);
+    return database.getGraphEngine().getEdges(getMostUpdatedVertex(this), direction, edgeTypes);
   }
 
   @Override
   public IterableGraph<Vertex> getVertices() {
-    return database.getGraphEngine().getVertices(this);
+    return database.getGraphEngine().getVertices(getMostUpdatedVertex(this));
   }
 
   @Override
   public IterableGraph<Vertex> getVertices(final DIRECTION direction, final String... edgeTypes) {
-    return database.getGraphEngine().getVertices(this, direction, edgeTypes);
+    return database.getGraphEngine().getVertices(getMostUpdatedVertex(this), direction, edgeTypes);
   }
 
   @Override
   public Iterable<RID> getConnectedVertexRIDs(final DIRECTION direction, final String... edgeTypes) {
-    return database.getGraphEngine().getConnectedVertexRIDs(this, direction, edgeTypes);
+    return database.getGraphEngine().getConnectedVertexRIDs(getMostUpdatedVertex(this), direction, edgeTypes);
   }
 
   @Override
   public boolean isConnectedTo(final Identifiable toVertex) {
-    return database.getGraphEngine().isVertexConnectedTo(this, toVertex);
+    return database.getGraphEngine().isVertexConnectedTo(getMostUpdatedVertex(this), toVertex);
   }
 
   @Override
   public boolean isConnectedTo(final Identifiable toVertex, final DIRECTION direction) {
-    return database.getGraphEngine().isVertexConnectedTo(this, toVertex, direction);
+    return database.getGraphEngine().isVertexConnectedTo(getMostUpdatedVertex(this), toVertex, direction);
   }
 
   @Override
   public boolean isConnectedTo(final Identifiable toVertex, final DIRECTION direction, final String edgeTypes) {
-    return database.getGraphEngine().isVertexConnectedTo(this, toVertex, direction, edgeTypes);
+    return database.getGraphEngine().isVertexConnectedTo(getMostUpdatedVertex(this), toVertex, direction, edgeTypes);
   }
 
   @Override
@@ -257,17 +356,31 @@ public class MutableVertex extends MutableDocument implements VertexInternal {
     return json;
   }
 
-  private void init() {
-    if (buffer != null) {
-      buffer.position(1);
-      this.outEdges = new RID(buffer.getInt(), buffer.getLong());
-      if (this.outEdges.getBucketId() == -1)
-        this.outEdges = null;
-      this.inEdges = new RID(buffer.getInt(), buffer.getLong());
-      if (this.inEdges.getBucketId() == -1)
-        this.inEdges = null;
+  /** The heads are read from the instance the transaction holds, as {@link ImmutableVertex} does (issue #10929). */
+  private VertexInternal getMostUpdatedVertex(final VertexInternal vertex) {
+    return database.getGraphEngine().getMostUpdatedVertex(vertex);
+  }
 
-      this.propertiesStartingPosition = buffer.position();
-    }
+  private void init() {
+    // READ THE FIELD ONCE, LIKE EVERY OTHER BUFFER DEREFERENCE
+    final Binary content = buffer;
+    if (content != null)
+      parseEdgePointers(content);
+  }
+
+  private void parseEdgePointers(final Binary content) {
+    ImmutableVertex.checkEdgePointersPrefix(content, rid);
+    content.position(1);
+    this.outEdges = new RID(content.getInt(), content.getLong());
+    if (this.outEdges.getBucketId() == -1)
+      this.outEdges = null;
+    this.inEdges = new RID(content.getInt(), content.getLong());
+    if (this.inEdges.getBucketId() == -1)
+      this.inEdges = null;
+
+    this.propertiesStartingPosition = content.position();
+    // WHAT THE BUFFER SAYS REPLACES WHATEVER WAS SET BEFORE
+    this.outEdgesAssigned = false;
+    this.inEdgesAssigned = false;
   }
 }

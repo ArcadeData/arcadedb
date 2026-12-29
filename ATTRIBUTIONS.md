@@ -128,7 +128,7 @@ The following table lists runtime dependencies bundled with ArcadeDB distributio
 
 | Group ID | Artifact ID | Version | License | Homepage |
 |----------|-------------|---------|---------|----------|
-| io.github.jbellis | jvector | 4.0.0-rc.7 | Apache 2.0 | https://github.com/jbellis/jvector |
+| io.github.jbellis | jvector | 4.0.2 | Apache 2.0 | https://github.com/jbellis/jvector |
 | org.apache.commons | commons-math3 | 3.6.1 | Apache 2.0 | https://commons.apache.org/proper/commons-math/ |
 | org.agrona | agrona | 1.20.0 | Apache 2.0 | https://github.com/real-logic/agrona |
 
@@ -146,11 +146,14 @@ The following table lists runtime dependencies bundled with ArcadeDB distributio
 
 **License Note:** UPL = Universal Permissive License 1.0
 
-### Studio Frontend Libraries
+### GraalVM Native Image (Build of the Native Executable Only)
 
-| Package | Version | License | Homepage |
-|---------|---------|---------|----------|
-| marked | 15.x | MIT | https://github.com/markedjs/marked |
+| Group ID | Artifact ID | Version | License | Homepage |
+|----------|-------------|---------|---------|----------|
+| org.graalvm.nativeimage | svm | 25.0.2 | GPL-2.0 WITH Classpath-exception-2.0 | https://www.graalvm.org/ |
+| org.graalvm.compiler | compiler | 25.0.2 | GPL-2.0 WITH Classpath-exception-2.0 | https://www.graalvm.org/ |
+
+The `native` module compiles against these two jars of the image builder (`provided` scope) and does not redistribute them.
 
 ### Compression
 
@@ -169,9 +172,10 @@ The following table lists runtime dependencies bundled with ArcadeDB distributio
 
 | Group ID | Artifact ID | Version | License | Homepage |
 |----------|-------------|---------|---------|----------|
-| org.apache.ratis | ratis-server | 3.2.2 | Apache 2.0 | https://ratis.apache.org/ |
-| org.apache.ratis | ratis-grpc | 3.2.2 | Apache 2.0 | https://ratis.apache.org/ |
-| org.apache.ratis | ratis-metrics-default | 3.2.2 | Apache 2.0 | https://ratis.apache.org/ |
+| org.apache.ratis | ratis-server | 3.3.1 | Apache 2.0 | https://ratis.apache.org/ |
+| org.apache.ratis | ratis-grpc | 3.3.1 | Apache 2.0 | https://ratis.apache.org/ |
+| org.apache.ratis | ratis-metrics-default | 3.3.1 | Apache 2.0 | https://ratis.apache.org/ |
+| org.apache.ratis | ratis-thirdparty-misc | 1.1.1 | Apache 2.0 | https://ratis.apache.org/ |
 
 **Apache Ratis Notice:** Apache Ratis is a Java library that implements the Raft consensus protocol. See the NOTICE file for Ratis's own third-party attributions.
 
@@ -204,7 +208,7 @@ The following table lists runtime dependencies bundled with ArcadeDB distributio
 
 | Group ID | Artifact ID | Version | License | Homepage |
 |----------|-------------|---------|---------|----------|
-| com.google.guava | guava | 33.5.0-android | Apache 2.0 | https://github.com/google/guava |
+| com.google.guava | guava | 33.7.2-android | Apache 2.0 | https://github.com/google/guava |
 | com.google.code.findbugs | jsr305 | 3.0.2 | Apache 2.0 | https://code.google.com/archive/p/jsr-305/ |
 | com.google.errorprone | error_prone_annotations | 2.45.0 | Apache 2.0 | https://errorprone.info/ |
 
@@ -213,8 +217,8 @@ The following table lists runtime dependencies bundled with ArcadeDB distributio
 | Group ID | Artifact ID | Version | License | Homepage |
 |----------|-------------|---------|---------|----------|
 | org.apache.commons | commons-compress | 1.28.0 | Apache 2.0 | https://commons.apache.org/proper/commons-compress/ |
-| org.apache.commons | commons-lang3 | 3.18.0 | Apache 2.0 | https://commons.apache.org/proper/commons-lang/ |
-| commons-codec | commons-codec | 1.19.0 | Apache 2.0 | https://commons.apache.org/proper/commons-codec/ |
+| org.apache.commons | commons-lang3 | 3.22.0 | Apache 2.0 | https://commons.apache.org/proper/commons-lang/ |
+| commons-codec | commons-codec | 1.23.0 | Apache 2.0 | https://commons.apache.org/proper/commons-codec/ |
 | commons-io | commons-io | 2.20.0 | Apache 2.0 | https://commons.apache.org/proper/commons-io/ |
 
 ### Apache HttpComponents
@@ -266,6 +270,54 @@ plugin; not on the core/server compile classpath.
 | org.jetbrains.kotlin | kotlin-stdlib | 2.2.21 | Apache 2.0 | https://kotlinlang.org/ |
 | org.jetbrains | annotations | 13.0 | Apache 2.0 | https://github.com/JetBrains/java-annotations |
 
+### Studio (Web UI) Charting
+
+Studio's charts are drawn with Apache ECharts, bundled in the `arcadedb-studio` jar as `static/dist/js/echarts.min.js`
+(the library's "common" build, which includes ZRender and tslib). It replaced ApexCharts in 26.11.1: ApexCharts is no
+longer open source from 5.1.0 on (issue #10579).
+
+| npm package | Version | License | Homepage |
+|-------------|---------|---------|----------|
+| echarts | 6.1.0 | Apache 2.0 | https://echarts.apache.org/ |
+| zrender (bundled in echarts) | 6.1.0 | BSD 3-Clause | https://github.com/ecomfe/zrender |
+| tslib (bundled in echarts) | 2.3.0 | 0BSD | https://github.com/microsoft/tslib |
+
+ECharts also includes code derived from d3 (Copyright 2010-2016 Mike Bostock, BSD 3-Clause).
+
+### Studio (Web UI) Graph Physics
+
+The live force layout of the graph view (node repulsion, link springs, centre gravity) is driven by d3-force, bundled in the
+`arcadedb-studio` jar as `static/dist/js/d3-*.min.js`.
+
+| npm package | Version | License | Homepage |
+|-------------|---------|---------|----------|
+| d3-force | 3.0.0 | ISC | https://github.com/d3/d3-force |
+| d3-dispatch | 3.0.1 | ISC | https://github.com/d3/d3-dispatch |
+| d3-quadtree | 3.0.1 | ISC | https://github.com/d3/d3-quadtree |
+| d3-timer | 3.0.1 | ISC | https://github.com/d3/d3-timer |
+
+### Studio (Web UI) Icons and Fonts
+
+Shipped in the `arcadedb-studio` jar. Their licences are on the CLAUDE.md allow-list since issue #10626; the
+`studio/test/dependency-licenses.test.js` unit test checks every package Studio ships against that list.
+
+| npm package | Version | License | Pulled in via | Homepage |
+|-------------|---------|---------|---------------|----------|
+| @fortawesome/fontawesome-free | 7.3.1 | Icons CC-BY-4.0, fonts OFL-1.1, code MIT | direct dependency | https://fontawesome.com/ |
+
+**Font Awesome attribution (required by CC-BY-4.0):** Studio's icons are Font Awesome Free by Fonticons, Inc.
+(https://fontawesome.com), licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). The webfonts are
+licensed under the SIL Open Font License 1.1 (https://openfontlicense.org/) and the CSS under MIT. Full terms:
+https://fontawesome.com/license/free. Both are shipped unmodified.
+
+### Benchmark Harness (bench module, shaded into the bench jar)
+
+| Group ID | Artifact ID | Version | License | Homepage |
+|----------|-------------|---------|---------|----------|
+| org.neo4j.driver | neo4j-java-driver (Bolt client of the wire-protocol workloads) | `${neo4j-driver.version}` (root `pom.xml`) | Apache 2.0 | https://github.com/neo4j/neo4j-java-driver |
+| org.postgresql | postgresql (PostgreSQL JDBC driver of the wire-protocol workloads) | 42.7.14 | BSD 2-Clause | https://jdbc.postgresql.org/ |
+| org.neo4j.bolt, io.projectreactor, org.reactivestreams, io.netty, org.checkerframework | neo4j-bolt-connection* , reactor-core (Apache 2.0), reactive-streams (MIT-0), netty 4.2 (Apache 2.0), checker-qual (MIT): transitive jars of neo4j-java-driver, shaded into the bench jar. netty-tcnative-classes is excluded (its advisories have no safe version and the bench does not use OpenSSL) | netty 4.2.21.Final and reactor-core 3.9.0 are pinned in `bench/pom.xml` for CVE-2026-89044, CVE-2026-47857 and CVE-2026-47863; the rest follows neo4j-java-driver | Apache 2.0, MIT-0, MIT | https://github.com/neo4j/neo4j-java-driver |
+
 ### Transitive Dependencies Found by the #5651 License Audit
 
 Not declared directly in any module's `pom.xml`; pulled in transitively and missing from this
@@ -302,12 +354,19 @@ These dependencies are used only for testing and are not included in production 
 | org.testcontainers | testcontainers | 2.0.3 | MIT | https://testcontainers.com/ |
 | org.testcontainers | testcontainers-junit-jupiter | 2.0.3 | MIT | https://testcontainers.com/ |
 | org.testcontainers | testcontainers-toxiproxy | 2.0.3 | MIT | https://testcontainers.com/ |
+| redis.clients | jedis | 8.0.1 | MIT | https://github.com/redis/jedis |
+| org.mongodb | mongo-java-driver | 3.12.14 | Apache 2.0 | https://github.com/mongodb/mongo-java-driver |
 | org.awaitility | awaitility | 4.3.0 | Apache 2.0 | https://github.com/awaitility/awaitility |
 | com.jayway.jsonpath | json-path | 2.10.0 | Apache 2.0 | https://github.com/json-path/JsonPath |
 | com.github.docker-java | docker-java-api | 3.7.0 | Apache 2.0 | https://github.com/docker-java/docker-java |
 | net.bytebuddy | byte-buddy | 1.18.3 | Apache 2.0 | https://bytebuddy.net/ |
+| org.ow2.asm | asm (engine, reads the compiled SQL functions in a narrowing-read scan) | 9.7.1 | BSD 3-Clause | https://asm.ow2.io/ |
+| org.ow2.asm | asm, asm-commons, asm-tree, asm-analysis (census, read the compiled classes of every module, the types they name and the operands of a call) | 9.11.1 | BSD 3-Clause | https://asm.ow2.io/ |
 | org.openjdk.jmh | jmh-core | 1.37 | GPL-2.0 WITH Classpath-exception-2.0 | https://openjdk.java.net/projects/code-tools/jmh/ |
 | org.openjdk.jmh | jmh-generator-annprocess | 1.37 | GPL-2.0 WITH Classpath-exception-2.0 | https://openjdk.java.net/projects/code-tools/jmh/ |
+| com.fasterxml.jackson.core | jackson-databind (engine, JSON library Cucumber 8 needs for the openCypher TCK reports) | 2.22.x | Apache 2.0 | https://github.com/FasterXML/jackson |
+| com.fasterxml.jackson.datatype | jackson-datatype-jdk8 (engine, same purpose) | 2.22.x | Apache 2.0 | https://github.com/FasterXML/jackson-modules-java8 |
+| github.com/jackc | pgx/v5 (e2e-go, Postgres wire protocol driver) | 5.13.0 | MIT | https://github.com/jackc/pgx |
 
 ---
 
@@ -323,6 +382,8 @@ These dependencies are used only during the build process:
 | org.antlr | antlr4-maven-plugin | 4.13.2 | BSD 3-Clause | https://www.antlr.org/ |
 | io.grpc | protoc-gen-grpc-java | 1.79.0 | Apache 2.0 | https://grpc.io/ |
 | com.github.os72 | protoc-jar-maven-plugin | 3.x | Apache 2.0 | https://github.com/os72/protoc-jar-maven-plugin |
+| org.cyclonedx | cyclonedx-maven-plugin | 2.9.3 | Apache 2.0 | https://github.com/CycloneDX/cyclonedx-maven-plugin |
+| org.codehaus.mojo | exec-maven-plugin (studio and package, run the SBOM scripts under -Pdeploy) | 3.6.4 | Apache 2.0 | https://www.mojohaus.org/exec-maven-plugin/ |
 
 ---
 

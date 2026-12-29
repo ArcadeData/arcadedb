@@ -24,6 +24,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -109,18 +110,17 @@ public class FromItem extends SimpleNode {
     } else if (bucketList != null) {
       bucketList.toString(params, builder);
       return;
-    } else if (schema != null) {
+    } else if (schema != null)
+      // no return here and in the two arms below: a subquery carries its modifiers and its alias like an identifier does, and
+      // returning early dropped both, so the rendered statement was another query (issue #11380)
       schema.toString(params, builder);
-      return;
-    } else if (statement != null) {
+    else if (statement != null) {
       builder.append("(");
       statement.toString(params, builder);
       builder.append(")");
-      return;
-    } else if (index != null) {
+    } else if (index != null)
       index.toString(params, builder);
-      return;
-    } else if (inputParam != null) {
+    else if (inputParam != null) {
       inputParam.toString(params, builder);
     } else if (functionCall != null) {
       functionCall.toString(params, builder);
@@ -128,6 +128,9 @@ public class FromItem extends SimpleNode {
       identifier.toString(params, builder);
     } else if (resultSet != null)
       builder.append("resultSet");
+    else if (rids != null)
+      // #12733: the literal empty list FROM [], rendered so the statement text parses again
+      builder.append("[]");
 
     if (modifier != null)
       modifier.toString(params, builder);
@@ -356,9 +359,12 @@ public class FromItem extends SimpleNode {
   }
 
   public void setValue(final Object value) {
-    if (value instanceof Identifiable identifiable)
+    if (value instanceof Identifiable identifiable) {
+      // A target written as a variable starts without a RID list: the record the variable holds is added to a new one (issue #14779)
+      if (rids == null)
+        rids = new ArrayList<>(1);
       rids.add(new Rid(identifiable.getIdentity()));
-    else if (value instanceof ResultSet set) {
+    } else if (value instanceof ResultSet set) {
       resultSet = set;
     } else if (value instanceof Result r) {
       if (r.isElement())

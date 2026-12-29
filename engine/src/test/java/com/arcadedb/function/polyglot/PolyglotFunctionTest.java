@@ -19,6 +19,9 @@
 package com.arcadedb.function.polyglot;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.FunctionExecutionException;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -56,7 +59,7 @@ class PolyglotFunctionTest extends TestHelper {
     assertThat(result).isEqualTo(150);
 
     assertThatThrownBy(() -> database.getSchema().getFunctionLibrary("math")
-      .registerFunction(new JavascriptFunctionDefinition("sum", "return a - b;", "a", "b"))).isInstanceOf(IllegalArgumentException.class);
+      .registerFunction(new JavascriptFunctionDefinition("sum", "return a - b;", "a", "b"))).isInstanceOf(AlreadyExistsException.class);
 
     database.getSchema().getFunctionLibrary("math").unregisterFunction("sum");
     database.getSchema().getFunctionLibrary("math")
@@ -70,7 +73,7 @@ class PolyglotFunctionTest extends TestHelper {
   void notFound()
     throws Exception {
     registerFunctions();
-    assertThatThrownBy(() -> database.getSchema().getFunction("math", "NOT_found").execute(3, 5)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> database.getSchema().getFunction("math", "NOT_found").execute(3, 5)).isInstanceOf(UnknownFunctionException.class);
   }
 
   @Test
@@ -78,7 +81,8 @@ class PolyglotFunctionTest extends TestHelper {
     assertThatThrownBy(() -> {
       database.getSchema().registerFunctionLibrary(//
         new JavascriptFunctionLibraryDefinition(database, "math")//
-          .registerFunction(new JavascriptFunctionDefinition("sum", "return a ++++ b;", "a", "b")));
+          // A body that parses and fails when it runs: one that does not parse is refused where it is defined (issue #14692)
+          .registerFunction(new JavascriptFunctionDefinition("sum", "return a.notAFunction(b);", "a", "b")));
       database.getSchema().getFunction("math", "sum").execute("invalid", 5);
     }).isInstanceOf(FunctionExecutionException.class);
   }
@@ -92,7 +96,8 @@ class PolyglotFunctionTest extends TestHelper {
         new JavascriptFunctionLibraryDefinition(database, "badJs")//
             // missing closing brace: guaranteed JS parse error, not a runtime one
             .registerFunction(new JavascriptFunctionDefinition("broken", "if (a > b) { return a;", "a", "b"))))
-        .isInstanceOf(FunctionExecutionException.class)
+        // a parse error, which a client reads as a mistake of its statement and not as a failure of the server (issue #14692)
+        .isInstanceOf(CommandParsingException.class)
         .hasMessageContaining("broken")
         // Assert the forwarded parser diagnostic itself, not just the wrapper text naming the function - the
         // message would still contain "broken" even if e.getMessage() were dropped from JavascriptFunctionDefinition.

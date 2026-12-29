@@ -18,8 +18,18 @@
  */
 package com.arcadedb.engine.timeseries;
 
+import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.timeseries.simd.TimeSeriesVectorOpsProvider;
+import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.ContinuousAggregate;
+import com.arcadedb.schema.ContinuousAggregateImpl;
+import com.arcadedb.schema.ContinuousAggregateRefresher;
 import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.LocalTimeSeriesType;
+import com.arcadedb.utility.RetryBackoff;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -31,11 +41,12 @@ import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Level;
 
 /**
  * Coordinates N shards for a TimeSeries type. Routes sync writes to shards
@@ -53,16 +64,21 @@ import java.util.concurrent.atomic.AtomicLong;
 public class TimeSeriesEngine implements AutoCloseable {
   // HOW MANY TIMES THE CEILING A FLAT WINDOW MAY SPAN BEFORE THE MAP MODE TAKES OVER: UP TO TWICE, THE ARRAY COSTS ABOUT WHAT THE CEILING ALREADY ALLOWS
   private static final long FLAT_WINDOW_PER_CEILING = 2L;
+  // HOW MANY TIMES A DELETE ASKS FOR THE REPLICATION SESSION BEFORE GIVING UP: THE BACKOFF OF 20 TO 500 MS PER ATTEMPT WAITS A FEW SECONDS AT MOST
+  private static final int  DELETE_SESSION_ATTEMPTS = 12;
+  // HOW LONG A SHARD THREAD WAITS FOR WORK BEFORE IT ENDS: A TYPE NOBODY USES HOLDS NO THREADS (ISSUE #15590)
+  private static final long SHARD_THREAD_IDLE_SECONDS = 60L;
 
   private final DatabaseInternal       database;
-  private final String                 typeName;
+  // The name the type is published under: a rename moves the files first and changes this once it is published (issue #10749)
+  private volatile String              typeName;
   private final List<ColumnDefinition> columns;
   private final TimeSeriesShard[]      shards;
   private final int                    shardCount;
   private final long                   compactionBucketIntervalMs;
   // Value-column kinds, resolved once so the boxed append path does not rebuild them per call.
   private final byte[]                 columnKinds;
-  private final ExecutorService        shardExecutor;
+  private final ThreadPoolExecutor     shardExecutor;
   private final AtomicLong             appendCounter = new AtomicLong();
   // Shared by every shard of this type, or null when no column is dictionary-encoded (issue #5519).
   private       TimeSeriesTagDictionary tagDictionary;
@@ -81,12 +97,27 @@ public class TimeSeriesEngine implements AutoCloseable {
   /**
    * @param mutableFormatVersion the type's stored mutable row format version. Version 0 keeps TAG
    *                             STRING columns inline; version 1 and above dictionary-encode them
-   *                             into a 4-byte id (issue #5519). It comes from the schema so a
-   *                             database written by an older build keeps its layout.
+   *                             into a 4-byte id (issue #5519); version 2 and above give a row a
+   *                             null bitmap (issue #9721). It comes from the schema so a database
+   *                             written by an older build keeps its layout.
    */
   public TimeSeriesEngine(final DatabaseInternal database, final String typeName,
       final List<ColumnDefinition> columns, final int shardCount,
       final long compactionBucketIntervalMs, final int mutableFormatVersion) throws IOException {
+    this(database, typeName, columns, shardCount, compactionBucketIntervalMs, mutableFormatVersion, TimeSeriesSealedStore.NO_OWNER);
+  }
+
+  /**
+   * @param sealedOwner the type's owner id, which the sealed file of every shard records and is checked against (issue #11274), or
+   *                    {@link TimeSeriesSealedStore#NO_OWNER} for a type of a database written before it
+   */
+  public TimeSeriesEngine(final DatabaseInternal database, final String typeName,
+      final List<ColumnDefinition> columns, final int shardCount,
+      final long compactionBucketIntervalMs, final int mutableFormatVersion, final long sealedOwner) throws IOException {
+    // every file of the engine is named after the type
+    LocalTimeSeriesType.checkValidName(typeName);
+    // LOADS THE SIMD OPS (AND STARTS THEIR WARM-UP) WHEN THE TYPE IS OPENED, NOT AT THE FIRST AGGREGATE (#9171)
+    TimeSeriesVectorOpsProvider.getInstance();
     this.database = database;
     this.typeName = typeName;
     this.columns = columns;
@@ -95,17 +126,27 @@ public class TimeSeriesEngine implements AutoCloseable {
     this.compactionBucketIntervalMs = compactionBucketIntervalMs;
     this.shards = new TimeSeriesShard[shardCount];
     final AtomicInteger threadCounter = new AtomicInteger(0);
-    this.shardExecutor = Executors.newFixedThreadPool(shardCount, r -> {
-      final Thread t = new Thread(r, "ArcadeDB-TS-Shard-" + typeName + "-" + threadCounter.getAndIncrement());
+    this.shardExecutor = new ThreadPoolExecutor(shardCount, shardCount, SHARD_THREAD_IDLE_SECONDS, TimeUnit.SECONDS,
+        new LinkedBlockingQueue<>(), r -> {
+      final Thread t = new Thread(() -> {
+        try {
+          r.run();
+        } finally {
+          // The thread ends, for idleness or with the pool: its contexts would stay until the next dead-thread sweep
+          DatabaseContext.INSTANCE.releaseCurrentThreadContextsIfIdle();
+        }
+      }, "ArcadeDB-TS-Shard-" + typeName + "-" + threadCounter.getAndIncrement());
       t.setDaemon(true);
       return t;
     });
+    this.shardExecutor.allowCoreThreadTimeOut(true);
 
     try {
       // One dictionary per type, resolved before the shards so every shard shares the same id space.
       this.tagDictionary = TimeSeriesTagDictionary.openOrCreate(database, typeName, columns, mutableFormatVersion);
       for (int i = 0; i < shardCount; i++)
-        shards[i] = new TimeSeriesShard(database, typeName, i, columns, compactionBucketIntervalMs, tagDictionary);
+        shards[i] = new TimeSeriesShard(database, typeName, i, columns, compactionBucketIntervalMs, tagDictionary, mutableFormatVersion,
+            sealedOwner);
     } catch (final Exception e) {
       shardExecutor.shutdownNow();
       // Release the shards that were successfully created - their sealed stores only, NOT their mutable buckets.
@@ -117,7 +158,7 @@ public class TimeSeriesEngine implements AutoCloseable {
       for (final TimeSeriesShard shard : shards) {
         if (shard != null) {
           try {
-            shard.closeAfterFailedInit();
+            shard.closeOwnedResources();
           } catch (final IOException ignored) {
           }
         }
@@ -149,12 +190,22 @@ public class TimeSeriesEngine implements AutoCloseable {
    * per-shard fan-out, and issue #4957 for the fix that introduced it.
    * <p>
    * <b>Dictionary column constraint:</b> columns using {@code DICTIONARY} compression
-   * (typically TAG columns) must not exceed {@link com.arcadedb.engine.timeseries.codec.DictionaryCodec#MAX_DICTIONARY_SIZE}
+   * (typically TAG columns) must not exceed {@link com.arcadedb.engine.codec.DictionaryCodec#MAX_DICTIONARY_SIZE}
    * distinct values per sealed block. This is validated at compaction time; data that violates
    * the limit will cause compaction to fail. Plan tag cardinality accordingly.
    */
   public void appendSamples(final long[] timestamps, final Object[]... columnValues) throws IOException {
-    appendSamples(new ObjectColumnsRowSource(columnKinds, timestamps, columnValues));
+    appendSamples(new ObjectColumnsRowSource(columnKinds, columns, timestamps, columnValues));
+  }
+
+  /**
+   * {@link #appendSamples(long[], Object[][])} without the refresh of the continuous aggregates over this type, for a caller that
+   * appends many times and refreshes them once itself when it is done: the SQL {@code INSERT}, which refreshes them once per
+   * statement (issue #10632) rather than once per row. Any other caller uses {@link #appendSamples(long[], Object[][])}, or the
+   * aggregates are left stale (issue #10686).
+   */
+  public void appendSamplesWithoutRefresh(final long[] timestamps, final Object[]... columnValues) throws IOException {
+    appendToOneShard(new ObjectColumnsRowSource(columnKinds, columns, timestamps, columnValues));
   }
 
   /**
@@ -164,10 +215,38 @@ public class TimeSeriesEngine implements AutoCloseable {
    * in particular, it commits its own transaction rather than joining an enclosing one (#7410). The source
    * hands over the raw bits the row format stores, so a caller holding primitive samples never
    * allocates an object per value (issue #5474).
+   * <p>
+   * The continuous aggregates over this type are refreshed once the samples are stored (issue #10686), see
+   * {@link #refreshContinuousAggregates()}.
    */
   public void appendSamples(final TimeSeriesRowSource source) throws IOException {
+    appendToOneShard(source);
+    refreshContinuousAggregates();
+  }
+
+  private void appendToOneShard(final TimeSeriesRowSource source) throws IOException {
     final int shardIdx = (int) Math.floorMod(appendCounter.getAndIncrement(), (long) shardCount);
     shards[shardIdx].appendSamples(source);
+  }
+
+  /**
+   * Refreshes the continuous aggregates over this type after an append (issue #10686): once the transaction open on the calling
+   * thread ends, committed or rolled back (the samples stay either way, #10687), or at once with none open, exactly as an SQL
+   * {@code INSERT} does. An append that is not a statement - the line
+   * protocol, the Prometheus remote write and the gRPC ingest (all through {@link TimeSeriesStorableRows#appendTo}), the importers,
+   * the engine API, the async executor - used to refresh nothing, so an aggregate kept the buckets of its creation for good. With
+   * a transaction open the refresh is registered once per aggregate, however many appends the transaction makes, which is what
+   * makes the per-batch call of the async executor cheap: its batch commits once every {@code commitEvery} tasks.
+   * <p>
+   * Free when the database has no continuous aggregate. A failing refresh is logged, never raised: the samples are stored.
+   * <p>
+   * <b>Cost:</b> with no transaction open the refresh runs on the calling thread before the append returns, once per call for every
+   * aggregate over the type: an incremental refresh re-reads the source from the watermark, i.e. the open bucket. A caller appending
+   * one sample per call pays it per sample; batch the samples ({@link #appendBatch(TimeSeriesRowSource)}) or append inside a
+   * transaction, which refreshes once at its end. An autocommit SQL {@code INSERT} pays the same, once per statement.
+   */
+  public void refreshContinuousAggregates() {
+    ContinuousAggregateRefresher.refreshAggregatesOver(database.getWrappedDatabaseInstance(), this);
   }
 
   /**
@@ -177,7 +256,7 @@ public class TimeSeriesEngine implements AutoCloseable {
    * @param capacity expected number of samples; the batch grows on demand if exceeded
    */
   public TimeSeriesBatch newBatch(final int capacity) {
-    return new TimeSeriesBatch(columns, capacity);
+    return new TimeSeriesBatch(columns, capacity, database);
   }
 
   /**
@@ -186,7 +265,7 @@ public class TimeSeriesEngine implements AutoCloseable {
    * {@link #appendSamples(long[], Object[][])}. The arrays are held, not copied.
    */
   public TimeSeriesRowSource newRowSource(final long[] timestamps, final Object[][] columnValues) {
-    return new ObjectColumnsRowSource(columnKinds, timestamps, columnValues);
+    return new ObjectColumnsRowSource(columnKinds, columns, timestamps, columnValues);
   }
 
   /**
@@ -212,7 +291,7 @@ public class TimeSeriesEngine implements AutoCloseable {
    * the Raft log - would no longer be the calling thread's. (The original note gave the reason as the shard
    * pages being published "out of band with the enclosing commit"; per #7410 that happens on both paths,
    * since the shard commit never was the enclosing one. The cross-thread dispatch is what the in-thread
-   * fallback actually removes, and what {@code Issue4957AppendBatchTransactionTest} pins.) In that case the
+   * fallback actually removes, and what {@code TimeSeriesEngineTest} pins.) In that case the
    * per-shard sub-batches are written sequentially on the calling thread, preserving the batched-transaction
    * saving (at most S shard transactions) without the parallelism.
    * <p>
@@ -223,7 +302,7 @@ public class TimeSeriesEngine implements AutoCloseable {
    *                        is the value for column {@code colIdx} of sample {@code sampleIdx}
    */
   public void appendBatch(final long[] allTimestamps, final Object[][] allColumnValues) throws IOException {
-    appendBatch(new ObjectColumnsRowSource(columnKinds, allTimestamps, allColumnValues));
+    appendBatch(new ObjectColumnsRowSource(columnKinds, columns, allTimestamps, allColumnValues));
   }
 
   /**
@@ -232,15 +311,34 @@ public class TimeSeriesEngine implements AutoCloseable {
    * <p>
    * Each shard receives a {@code RangeRowSource} view over the contiguous run routed to it, so the split
    * copies no sample data and allocates no per-sample index (issues #5474, #8574).
+   * <p>
+   * The continuous aggregates over this type are refreshed once for the whole batch, after every shard wrote its part (issue
+   * #10686), see {@link #refreshContinuousAggregates()}. Also when a shard fails: the parts the other shards wrote are stored.
    */
   public void appendBatch(final TimeSeriesRowSource source) throws IOException {
-    final int n = source.size();
-    if (n == 0)
+    if (source.size() == 0)
       return;
+    try {
+      appendBatchToShards(source);
+    } catch (final IOException | RuntimeException e) {
+      // the parts the other shards wrote are stored and owe their refresh; a failure of the refresh itself (it logs the refresh's
+      // own failures, so only a lookup could throw here) must not hide the failure of the append
+      try {
+        refreshContinuousAggregates();
+      } catch (final RuntimeException refreshFailure) {
+        e.addSuppressed(refreshFailure);
+      }
+      throw e;
+    }
+    refreshContinuousAggregates();
+  }
+
+  private void appendBatchToShards(final TimeSeriesRowSource source) throws IOException {
+    final int n = source.size();
 
     // Fast path: a single-sample batch avoids grouping overhead.
     if (n == 1) {
-      appendSamples(source);
+      appendToOneShard(source);
       return;
     }
 
@@ -362,24 +460,35 @@ public class TimeSeriesEngine implements AutoCloseable {
    */
   public List<Object[]> queryAscending(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final int limit, final AggregationMetrics metrics) throws IOException {
+    return queryAscending(fromTs, toTs, columnIndices, tagFilter, limit, metrics, null);
+  }
+
+  /**
+   * Same as above, held to {@code bounds}: the rows stay charged until the bounds are closed, since the caller holds them.
+   *
+   * @param bounds may be {@code null}, see {@link TimeSeriesReadBounds}
+   */
+  public List<Object[]> queryAscending(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final int limit, final AggregationMetrics metrics, final TimeSeriesReadBounds bounds) throws IOException {
+    final TimeSeriesReadBounds.Account account = bounds != null ? bounds.open() : null;
     final int need = limit > 0 ? limit : Integer.MAX_VALUE;
 
     final List<Object[]> merged = new ArrayList<>();
     long upperBound = toTs;
     for (final TimeSeriesShard shard : shards) {
       final List<Object[]> shardRows = shard.scanRangeAscending(fromTs, upperBound, columnIndices, tagFilter, limit,
-          metrics);
+          metrics, account);
       if (shardRows.isEmpty())
         continue;
       merged.addAll(shardRows);
       if (merged.size() >= need) {
-        TimeSeriesSealedStore.trimToAscendingLimit(merged, need);
+        TimeSeriesSealedStore.trimToAscendingLimit(merged, need, account);
         // Inclusive: rows sharing the cut-off timestamp are still eligible, ties are broken by the merge.
         upperBound = Math.min(upperBound, (long) merged.getLast()[0]);
       }
     }
 
-    TimeSeriesSealedStore.trimToAscendingLimit(merged, need);
+    TimeSeriesSealedStore.trimToAscendingLimit(merged, need, account);
     return merged;
   }
 
@@ -387,14 +496,24 @@ public class TimeSeriesEngine implements AutoCloseable {
    * Returns a merge-sorted iterator across all shards, using a min-heap to merge the per-shard iterators by
    * timestamp.
    * <p>
-   * <b>It is not lazy end to end,</b> whatever the merge itself is: {@link TimeSeriesSealedStore#iterateRange}
-   * materialises every matching row of the sealed layer before it returns an iterator over them, because the
-   * directory read lock has to be released before the caller iterates. So the residency of this method is
-   * O(matching rows), the same as {@link #query} without the sort. What it saves against {@code query} is the
-   * second copy and the sort, not the series.
+   * Lazy end to end (issue #9420): each shard's sealed layer is read one block at a time as the merge reaches it,
+   * so the residency is one decoded block per shard plus each shard's mutable bucket, which
+   * {@link TimeSeriesShard#iterateRange} reads up front and which is bounded by the bucket rather than the series.
+   * It used to materialise every matching sealed row before returning, which made an unbounded
+   * {@code SELECT FROM <type>} need heap for the whole range. The read holds no lock between two blocks, so it
+   * shares {@link #forEachRow}'s consistency rules: a block a retention pass removed mid-read is skipped and
+   * counted in {@code vanishedBlocks}, one a downsample replaced raises {@link TimeSeriesWalkCoarsenedException}.
+   * <p>
+   * Because the rows are produced as the iterator advances, failures can surface mid-stream, after rows were
+   * already returned: an I/O error reading a later block - or the first one, read while the merge is being primed -
+   * as a {@link DatabaseOperationException} rather than the {@code IOException} this method
+   * declares, and a downsample as {@link TimeSeriesWalkCoarsenedException}, which every wire protocol already maps
+   * to "retry the read" (issue #8166). A streaming caller must therefore end its stream with an error, never with a
+   * completion, when either escapes.
    * <p>
    * A reader that folds the rows into an answer - a set of label values, a set of label combinations, an
-   * aggregate - wants {@link #forEachRow} instead, which is bounded by one block (issue #7354).
+   * aggregate - still wants {@link #forEachRow}: it needs no merge, so it holds one block in total rather than one
+   * per shard (issue #7354).
    */
   public Iterator<Object[]> iterateQuery(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter) throws IOException {
@@ -411,11 +530,37 @@ public class TimeSeriesEngine implements AutoCloseable {
    */
   public Iterator<Object[]> iterateQuery(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final AggregationMetrics metrics) throws IOException {
+    return iterateQuery(fromTs, toTs, columnIndices, tagFilter, null, metrics);
+  }
+
+  /**
+   * {@link #iterateQuery(long, long, int[], TagFilter, AggregationMetrics)} returning only the rows that also pass
+   * {@code fieldFilter} (issue #9612). The sealed layer skips a block whose statistics prove no sample passes and, in a
+   * block it decodes, tests the primitive columns before it builds a row, so a rejected sample costs no allocation.
+   *
+   * @param columnIndices must be {@code null} (every column) when a field filter is given
+   * @param fieldFilter   range predicates on numeric FIELD columns, may be {@code null}
+   */
+  public Iterator<Object[]> iterateQuery(final long fromTs, final long toTs, final int[] columnIndices,
+      final TagFilter tagFilter, final FieldFilter fieldFilter, final AggregationMetrics metrics) throws IOException {
+    return iterateQuery(fromTs, toTs, columnIndices, tagFilter, fieldFilter, metrics, null);
+  }
+
+  /**
+   * Same as above, held to {@code bounds}: the rows of each mutable bucket and of the sealed blocks in hand are charged until they are
+   * handed over, or until the bounds are closed when the iterator is left half way.
+   *
+   * @param bounds may be {@code null}, see {@link TimeSeriesReadBounds}
+   */
+  public Iterator<Object[]> iterateQuery(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final FieldFilter fieldFilter, final AggregationMetrics metrics, final TimeSeriesReadBounds bounds) throws IOException {
+    if (fieldFilter != null)
+      fieldFilter.validate(columns);
     final PriorityQueue<PeekableIterator> heap = new PriorityQueue<>(
         Math.max(1, shardCount), Comparator.comparingLong(it -> (long) it.peek()[0]));
 
     for (final TimeSeriesShard shard : shards) {
-      final Iterator<Object[]> it = shard.iterateRange(fromTs, toTs, columnIndices, tagFilter, metrics);
+      final Iterator<Object[]> it = shard.iterateRange(fromTs, toTs, columnIndices, tagFilter, fieldFilter, metrics, bounds);
       if (it.hasNext())
         heap.add(new PeekableIterator(it));
     }
@@ -456,8 +601,14 @@ public class TimeSeriesEngine implements AutoCloseable {
    */
   public boolean forEachRow(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
       final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor) throws IOException {
+    return forEachRow(fromTs, toTs, columnIndices, tagFilter, metrics, visitor, null);
+  }
+
+  /** Same as above, held to {@code bounds}, which may be {@code null} (see {@link TimeSeriesReadBounds}). */
+  public boolean forEachRow(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor, final TimeSeriesReadBounds bounds) throws IOException {
     for (final TimeSeriesShard shard : shards)
-      if (!shard.forEachRow(fromTs, toTs, columnIndices, tagFilter, metrics, visitor))
+      if (!shard.forEachRow(fromTs, toTs, columnIndices, tagFilter, metrics, visitor, bounds))
         return false;
     return true;
   }
@@ -485,8 +636,14 @@ public class TimeSeriesEngine implements AutoCloseable {
    */
   public boolean forEachTagCombination(final long fromTs, final long toTs, final int[] columnIndices,
       final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor) throws IOException {
+    return forEachTagCombination(fromTs, toTs, columnIndices, metrics, visitor, null);
+  }
+
+  /** Same as above, held to {@code bounds}, which may be {@code null} (see {@link TimeSeriesReadBounds}). */
+  public boolean forEachTagCombination(final long fromTs, final long toTs, final int[] columnIndices, final AggregationMetrics metrics,
+      final TimeSeriesRowVisitor visitor, final TimeSeriesReadBounds bounds) throws IOException {
     for (final TimeSeriesShard shard : shards)
-      if (!shard.forEachTagCombination(fromTs, toTs, columnIndices, metrics, visitor))
+      if (!shard.forEachTagCombination(fromTs, toTs, columnIndices, metrics, visitor, bounds))
         return false;
     return true;
   }
@@ -538,6 +695,15 @@ public class TimeSeriesEngine implements AutoCloseable {
    */
   public void collectDistinctTagValues(final String tagColumnName, final long fromTs, final long toTs,
       final Set<String> out, final AggregationMetrics metrics) throws IOException {
+    collectDistinctTagValues(tagColumnName, fromTs, toTs, out, metrics, null);
+  }
+
+  /**
+   * Same as above, held to {@code bounds}, which may be {@code null} (see {@link TimeSeriesReadBounds}): the values added to
+   * {@code out} stay charged until they are closed.
+   */
+  public void collectDistinctTagValues(final String tagColumnName, final long fromTs, final long toTs, final Set<String> out,
+      final AggregationMetrics metrics, final TimeSeriesReadBounds bounds) throws IOException {
     int schemaColumnIndex = -1;
     int nonTsColumnIndex = -1;
 
@@ -558,8 +724,9 @@ public class TimeSeriesEngine implements AutoCloseable {
       throw new IllegalArgumentException(
           "TimeSeries type '" + typeName + "' declares no TAG column named '" + tagColumnName + "'");
 
+    final TimeSeriesReadBounds.Account kept = bounds != null ? bounds.open() : null;
     for (final TimeSeriesShard shard : shards)
-      shard.collectDistinctTagValues(schemaColumnIndex, nonTsColumnIndex, fromTs, toTs, out, metrics);
+      shard.collectDistinctTagValues(schemaColumnIndex, nonTsColumnIndex, fromTs, toTs, out, metrics, bounds, kept);
   }
 
   /**
@@ -578,8 +745,14 @@ public class TimeSeriesEngine implements AutoCloseable {
    */
   public boolean hasRowsInRange(final long fromTs, final long toTs, final AggregationMetrics metrics)
       throws IOException {
+    return hasRowsInRange(fromTs, toTs, metrics, null);
+  }
+
+  /** Same as above, held to {@code bounds}, which may be {@code null} (see {@link TimeSeriesReadBounds}). */
+  public boolean hasRowsInRange(final long fromTs, final long toTs, final AggregationMetrics metrics, final TimeSeriesReadBounds bounds)
+      throws IOException {
     for (final TimeSeriesShard shard : shards)
-      if (shard.hasRowsInRange(fromTs, toTs, metrics))
+      if (shard.hasRowsInRange(fromTs, toTs, metrics, bounds))
         return true;
     return false;
   }
@@ -605,24 +778,35 @@ public class TimeSeriesEngine implements AutoCloseable {
    */
   public List<Object[]> queryDescending(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final int limit, final AggregationMetrics metrics) throws IOException {
+    return queryDescending(fromTs, toTs, columnIndices, tagFilter, limit, metrics, null);
+  }
+
+  /**
+   * Same as above, held to {@code bounds}: the rows stay charged until the bounds are closed, since the caller holds them.
+   *
+   * @param bounds may be {@code null}, see {@link TimeSeriesReadBounds}
+   */
+  public List<Object[]> queryDescending(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final int limit, final AggregationMetrics metrics, final TimeSeriesReadBounds bounds) throws IOException {
+    final TimeSeriesReadBounds.Account account = bounds != null ? bounds.open() : null;
     final int need = limit > 0 ? limit : Integer.MAX_VALUE;
 
     final List<Object[]> merged = new ArrayList<>();
     long lowerBound = fromTs;
     for (final TimeSeriesShard shard : shards) {
       final List<Object[]> shardRows = shard.scanRangeDescending(lowerBound, toTs, columnIndices, tagFilter, limit,
-          metrics);
+          metrics, account);
       if (shardRows.isEmpty())
         continue;
       merged.addAll(shardRows);
       if (merged.size() >= need) {
-        TimeSeriesSealedStore.trimToDescendingLimit(merged, need);
+        TimeSeriesSealedStore.trimToDescendingLimit(merged, need, account);
         // Inclusive: rows sharing the cut-off timestamp are still eligible, ties are broken by the merge.
         lowerBound = Math.max(lowerBound, (long) merged.getLast()[0]);
       }
     }
 
-    TimeSeriesSealedStore.trimToDescendingLimit(merged, need);
+    TimeSeriesSealedStore.trimToDescendingLimit(merged, need, account);
     return merged;
   }
 
@@ -667,7 +851,7 @@ public class TimeSeriesEngine implements AutoCloseable {
    * prefetches, so the row that trips the ceiling is followed by one more being located before the loop
    * breaks. It is two rows and not the rest of the bucket, because that prefetch returns at the first in-range
    * row it finds and never evaluates the tag filter, so rows this loop will later reject cannot draw it
-   * further either. {@code Issue7724AggregationBucketCeilingTest} pins the number so a restructuring cannot
+   * further either. {@code TimeSeriesAggregationCeilingTest} pins the number so a restructuring cannot
    * quietly turn it into a scan. That is safe precisely because the scan stops only once the
    * count is already ABOVE the ceiling: the caller's own after-the-fact check therefore fires on it and refuses
    * it, in the same words as before, so no partial answer can escape. The alternative shape - refusing up front
@@ -681,8 +865,416 @@ public class TimeSeriesEngine implements AutoCloseable {
   public MultiColumnAggregationResult aggregateMulti(final long fromTs, final long toTs,
       final List<MultiColumnAggregationRequest> requests, final long bucketIntervalMs,
       final TagFilter tagFilter, final AggregationMetrics metrics, final int bucketCeiling) throws IOException {
+    return aggregateMulti(fromTs, toTs, requests, bucketIntervalMs, 0L, tagFilter, metrics, bucketCeiling);
+  }
+
+  /**
+   * Same as above on a bucket grid that starts at {@code bucketOffsetMs} instead of the Unix epoch (issue #8798), so
+   * weekly buckets can start on a Monday and daily ones at a local midnight. The offset is an origin REDUCED modulo the
+   * interval, as {@link TimeBucketGrid#normalizeOffset} returns it.
+   *
+   * @param bucketOffsetMs {@code 0} for the epoch-aligned grid
+   */
+  public MultiColumnAggregationResult aggregateMulti(final long fromTs, final long toTs,
+      final List<MultiColumnAggregationRequest> requests, final long bucketIntervalMs, final long bucketOffsetMs,
+      final TagFilter tagFilter, final AggregationMetrics metrics, final int bucketCeiling) throws IOException {
+    return aggregateMulti(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs, tagFilter, null, metrics, bucketCeiling);
+  }
+
+  /**
+   * Same as above over only the samples that also pass {@code fieldFilter} (issue #9612): range predicates on numeric
+   * FIELD columns, judged on each sealed block's statistics before anything is read (see
+   * {@link TimeSeriesSealedStore#aggregateMultiBlocks}).
+   * <p>
+   * A non-positive {@code bucketIntervalMs} is ONE bucket over the whole range, which is how an ungrouped aggregate is
+   * answered. Every sealed block fits it, so a block wholly inside the range is answered from its statistics, and the shards
+   * are read in parallel as they are for a bucketed aggregation.
+   *
+   * @param fieldFilter range predicates on numeric FIELD columns, may be {@code null}
+   */
+  public MultiColumnAggregationResult aggregateMulti(final long fromTs, final long toTs,
+      final List<MultiColumnAggregationRequest> requests, final long bucketIntervalMs, final long bucketOffsetMs,
+      final TagFilter tagFilter, final FieldFilter fieldFilter, final AggregationMetrics metrics, final int bucketCeiling)
+      throws IOException {
+    return aggregateMulti(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs, tagFilter, fieldFilter, metrics,
+        new AggregationLimits(bucketCeiling, null));
+  }
+
+  /**
+   * Same as above, held to {@code limits}: what the buckets take, which is their number TIMES the number of requests, stays charged
+   * until the bounds are closed.
+   */
+  public MultiColumnAggregationResult aggregateMulti(final long fromTs, final long toTs,
+      final List<MultiColumnAggregationRequest> requests, final long bucketIntervalMs, final long bucketOffsetMs,
+      final TagFilter tagFilter, final FieldFilter fieldFilter, final AggregationMetrics metrics, final AggregationLimits limits)
+      throws IOException {
+    final int bucketCeiling = limits.bucketCeiling();
+    final TimeSeriesReadBounds bounds = limits.bounds();
+    if (fieldFilter != null)
+      fieldFilter.validate(columns);
     final int reqCount = requests.size();
 
+    final BucketWindow window = bucketWindow(fromTs, toTs, bucketIntervalMs, bucketOffsetMs, bucketCeiling);
+    final long firstBucket = window.firstBucket();
+    final int maxBuckets = window.buckets();
+
+    // Pre-extract column indices and types for mutable bucket iteration
+    final int[] columnIndices = new int[reqCount];
+    final boolean[] isCount = new boolean[reqCount];
+    for (int r = 0; r < reqCount; r++) {
+      columnIndices[r] = requests.get(r).columnIndex();
+      isCount[r] = requests.get(r).type() == AggregationType.COUNT;
+    }
+    // Requests over an integral column are kept exact, as longs (issues #9718, #9720)
+    final boolean[] exact = exactRequests(requests);
+
+    // Process sealed stores in parallel when there are multiple shards with data. Without a bucket interval the answer is one
+    // bucket, which each shard accumulates in a map-mode result of its own (issue #9612). The work goes to this engine's own
+    // shardExecutor, never to the common ForkJoinPool (see QueryEngineManager), so an ungrouped count(*) - now on this path -
+    // cannot starve user code sharing that pool
+    final boolean bucketed = bucketIntervalMs > 0;
+    final long singleBucketTs = singleBucketAnchor(fromTs);
+    if (shardCount > 1 && (maxBuckets > 0 || !bucketed)) {
+      @SuppressWarnings("unchecked")
+      final CompletableFuture<MultiColumnAggregationResult>[] futures = new CompletableFuture[shardCount];
+
+      // Acquire all shard compaction read locks on the calling thread (which has the database
+      // transaction context) before dispatching futures. This prevents compaction from
+      // completing between the sealed reads (in futures) and the mutable reads (on the calling
+      // thread), which would cause data loss: sealed would see the old state and mutable would
+      // be empty after compaction cleared it.
+      // Worker threads only read sealed stores (no transaction required); mutable reads happen
+      // on the calling thread after futures complete.
+      for (int s = 0; s < shardCount; s++)
+        shards[s].getCompactionLock().readLock().lock();
+      try {
+        final AggregationMetrics[] shardMetricsArr = metrics != null ? new AggregationMetrics[shardCount] : null;
+        for (int s = 0; s < shardCount; s++) {
+          final TimeSeriesShard shard = shards[s];
+          final AggregationMetrics shardMetrics = metrics != null ? new AggregationMetrics() : null;
+          if (shardMetricsArr != null)
+            shardMetricsArr[s] = shardMetrics;
+          futures[s] = CompletableFuture.supplyAsync(() -> {
+            try {
+              final MultiColumnAggregationResult shardResult = bucketed
+                  ? new MultiColumnAggregationResult(requests, firstBucket, bucketIntervalMs, maxBuckets, exact)
+                  : new MultiColumnAggregationResult(requests, exact);
+              // Each shard stops at the ceiling on its own. Buckets only ever union across shards, so a shard
+              // that has passed it guarantees the merged total has too (issue #7724).
+              //
+              // The ceiling is given to each shard WHOLE rather than divided by their number, which makes this
+              // path's worst case O(shards x ceiling) instead of O(ceiling): every shard may scan its way to
+              // the ceiling before any of them stops. That is deliberate. Dividing would be unsound, not merely
+              // tighter - the buckets of different shards overlap, so a shard legitimately holding more than
+              // ceiling/N of them is not evidence that the UNION is over the ceiling, and stopping it would
+              // refuse a request whose real answer fits. The bound stays a bound either way, and it is the one
+              // that cannot refuse an answer the caller was entitled to.
+              shardResult.setBucketCeiling(bucketCeiling);
+              if (bounds != null)
+                shardResult.setReadAccount(bounds.open());
+              shard.getSealedStore()
+                  .aggregateMultiBlocks(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs, shardResult, shardMetrics, tagFilter, fieldFilter);
+              return shardResult;
+            } catch (final IOException e) {
+              throw new CompletionException(e);
+            }
+          }, shardExecutor);
+        }
+
+        // Wait for all sealed reads to complete
+        try {
+          CompletableFuture.allOf(futures).join();
+        } catch (final CompletionException e) {
+          throw unwrapShardFailure(e, "Parallel shard aggregation failed");
+        }
+
+        // Merge metrics after all futures have completed (avoids race condition)
+        if (shardMetricsArr != null)
+          for (final AggregationMetrics sm : shardMetricsArr)
+            metrics.mergeFrom(sm);
+
+        final MultiColumnAggregationResult result = futures[0].join();
+        final TimeSeriesReadBounds.Account account = result.getReadAccount();
+        for (int s = 1; s < shardCount; s++) {
+          final MultiColumnAggregationResult shardResult = futures[s].join();
+          futures[s] = null;
+          result.mergeFrom(shardResult);
+          shardResult.releaseReadAccount();
+        }
+
+        // Process mutable buckets on the calling thread (has both transaction context and the
+        // compaction read locks acquired above, so compaction cannot clear mutable data now)
+        final double[] rowValues = new double[reqCount];
+        final long[] rowLongs = new long[reqCount];
+        for (final TimeSeriesShard shard : shards) {
+          if (result.isOverBucketCeiling())
+            break;
+          final Iterator<Object[]> mutableIter = shard.getMutableBucket().iterateRange(fromTs, toTs, null, metrics);
+          while (mutableIter.hasNext()) {
+            if (result.isOverBucketCeiling())
+              break;
+            if (account != null)
+              account.tick(reqCount);
+            final Object[] row = mutableIter.next();
+            if (tagFilter != null && !tagFilter.matches(row))
+              continue;
+            if (fieldFilter != null && !fieldFilter.matches(row))
+              continue;
+            final long ts = (long) row[0];
+            final long bucketTs = bucketed ? TimeBucketGrid.bucketStart(ts, bucketIntervalMs, bucketOffsetMs) : singleBucketTs;
+            for (int r = 0; r < reqCount; r++) {
+              rowValues[r] = mutableSample(row, columnIndices[r], isCount[r]);
+              rowLongs[r] = exact[r] ? exactSample(row, columnIndices[r]) : 0L;
+            }
+            result.accumulateRow(bucketTs, rowValues, rowLongs);
+          }
+        }
+
+        result.finalizeAvg();
+        if (metrics != null)
+          metrics.addOverflowBuckets(result.getOverflowBucketCount());
+        return result;
+      } finally {
+        for (int s = 0; s < shardCount; s++)
+          shards[s].getCompactionLock().readLock().unlock();
+      }
+
+    } else {
+      // Sequential path: single shard or no flat mode
+      final MultiColumnAggregationResult result = maxBuckets > 0
+          ? new MultiColumnAggregationResult(requests, firstBucket, bucketIntervalMs, maxBuckets, exact)
+          : new MultiColumnAggregationResult(requests, exact);
+      result.setBucketCeiling(bucketCeiling);
+      final TimeSeriesReadBounds.Account account = bounds != null ? bounds.open() : null;
+      result.setReadAccount(account);
+
+      final double[] rowValues = new double[reqCount];
+      final long[] rowLongs = new long[reqCount];
+
+      for (final TimeSeriesShard shard : shards) {
+        if (result.isOverBucketCeiling())
+          break;
+        // Hold the compaction read lock for sealed+mutable reads to prevent data loss
+        // if compaction completes between reading the two layers.
+        shard.getCompactionLock().readLock().lock();
+        try {
+          shard.getSealedStore().aggregateMultiBlocks(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs, result, metrics, tagFilter,
+              fieldFilter);
+
+          final Iterator<Object[]> mutableIter = shard.getMutableBucket().iterateRange(fromTs, toTs, null, metrics);
+          while (mutableIter.hasNext()) {
+            if (result.isOverBucketCeiling())
+              break;
+            if (account != null)
+              account.tick(reqCount);
+            final Object[] row = mutableIter.next();
+            if (tagFilter != null && !tagFilter.matches(row))
+              continue;
+            if (fieldFilter != null && !fieldFilter.matches(row))
+              continue;
+            final long ts = (long) row[0];
+            final long bucketTs = bucketed ? TimeBucketGrid.bucketStart(ts, bucketIntervalMs, bucketOffsetMs) : singleBucketTs;
+
+            for (int r = 0; r < reqCount; r++) {
+              rowValues[r] = mutableSample(row, columnIndices[r], isCount[r]);
+              rowLongs[r] = exact[r] ? exactSample(row, columnIndices[r]) : 0L;
+            }
+
+            result.accumulateRow(bucketTs, rowValues, rowLongs);
+          }
+        } finally {
+          shard.getCompactionLock().readLock().unlock();
+        }
+      }
+
+      result.finalizeAvg();
+      if (metrics != null)
+        metrics.addOverflowBuckets(result.getOverflowBucketCount());
+      return result;
+    }
+  }
+
+  /** How many tag columns one grouped aggregation may group by: the sealed layer packs their dictionary indices 16 bits apiece into a long. */
+  public static final int MAX_GROUP_COLUMNS = 4;
+
+  /**
+   * {@link #aggregateMulti} grouped by the values of one or more TAG columns, one group per distinct tag combination
+   * (issue #9489). Each group is bucketed by time exactly as {@code aggregateMulti} would bucket the samples of that
+   * combination alone, in a single pass over the data: a block is decoded once however many series it interleaves.
+   *
+   * @param groupColumns   the grouping columns as NON-timestamp column indices (the numbering {@link TagFilter} uses); each must be
+   *                       a dictionary-coded TAG, at most {@link #MAX_GROUP_COLUMNS} of them
+   * @param bucketIntervalMs the bucket width, {@code <= 0} for one bucket per group over the whole range
+   * @param bucketCeiling  the largest number of result rows the caller will accept, {@code <= 0} for none; as in
+   *                       {@link #aggregateMulti}, the scan stops once the answer is past it. The ceiling is a sum over every group, asked
+   *                       once per block on the sealed side and every 1024 rows on the mutable side, so the answer can overshoot it by
+   *                       about a block per shard before the scan stops
+   */
+  public GroupedAggregationResult aggregateGrouped(final long fromTs, final long toTs, final List<MultiColumnAggregationRequest> requests,
+      final long bucketIntervalMs, final long bucketOffsetMs, final int[] groupColumns, final TagFilter tagFilter,
+      final AggregationMetrics metrics, final int bucketCeiling) throws IOException {
+    return aggregateGrouped(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs, groupColumns, tagFilter, null, metrics, bucketCeiling);
+  }
+
+  /**
+   * Same as above over only the samples that also pass {@code fieldFilter} (issue #9612).
+   *
+   * @param fieldFilter range predicates on numeric FIELD columns, may be {@code null}
+   */
+  public GroupedAggregationResult aggregateGrouped(final long fromTs, final long toTs, final List<MultiColumnAggregationRequest> requests,
+      final long bucketIntervalMs, final long bucketOffsetMs, final int[] groupColumns, final TagFilter tagFilter,
+      final FieldFilter fieldFilter, final AggregationMetrics metrics, final int bucketCeiling) throws IOException {
+    return aggregateGrouped(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs, groupColumns, tagFilter, fieldFilter, metrics,
+        new AggregationLimits(bucketCeiling, null));
+  }
+
+  /** Same as above, held to {@code limits} as {@link #aggregateMulti} is: the groups and the buckets of each stay charged until they are closed. */
+  public GroupedAggregationResult aggregateGrouped(final long fromTs, final long toTs, final List<MultiColumnAggregationRequest> requests,
+      final long bucketIntervalMs, final long bucketOffsetMs, final int[] groupColumns, final TagFilter tagFilter,
+      final FieldFilter fieldFilter, final AggregationMetrics metrics, final AggregationLimits limits) throws IOException {
+    final int bucketCeiling = limits.bucketCeiling();
+    final TimeSeriesReadBounds bounds = limits.bounds();
+    if (fieldFilter != null)
+      fieldFilter.validate(columns);
+    if (groupColumns.length == 0 || groupColumns.length > MAX_GROUP_COLUMNS)
+      throw new IllegalArgumentException("A grouped aggregation groups by 1 to " + MAX_GROUP_COLUMNS + " tag column(s), not " + groupColumns.length);
+
+    final int reqCount = requests.size();
+    final BucketWindow window = bucketIntervalMs > 0 ? bucketWindow(fromTs, toTs, bucketIntervalMs, bucketOffsetMs, bucketCeiling)
+        : new BucketWindow(0, 0);
+    final long firstBucket = window.firstBucket();
+    final int buckets = window.buckets();
+
+    final int[] columnIndices = new int[reqCount];
+    final boolean[] isCount = new boolean[reqCount];
+    for (int r = 0; r < reqCount; r++) {
+      columnIndices[r] = requests.get(r).columnIndex();
+      isCount[r] = requests.get(r).type() == AggregationType.COUNT;
+    }
+
+    final boolean[] exact = exactRequests(requests);
+
+    // Row position of each grouping column: a mutable row is the timestamp followed by every other column in schema order
+    final int[] groupRowIndices = new int[groupColumns.length];
+    for (int g = 0; g < groupColumns.length; g++)
+      groupRowIndices[g] = groupColumns[g] + 1;
+
+    final long singleBucketTs = singleBucketAnchor(fromTs);
+
+    final GroupedAggregationResult result;
+    for (int s = 0; s < shardCount; s++)
+      shards[s].getCompactionLock().readLock().lock();
+    try {
+      if (shardCount > 1) {
+        // Sealed stores are read in parallel, one partial answer per shard; the mutable buckets follow on the calling thread, which holds
+        // every compaction read lock so no compaction can seal the rows they hold in the meantime (see aggregateMulti)
+        @SuppressWarnings("unchecked")
+        final CompletableFuture<GroupedAggregationResult>[] futures = new CompletableFuture[shardCount];
+        final AggregationMetrics[] shardMetrics = metrics != null ? new AggregationMetrics[shardCount] : null;
+        for (int s = 0; s < shardCount; s++) {
+          final TimeSeriesShard shard = shards[s];
+          final AggregationMetrics shardMetric = metrics != null ? new AggregationMetrics() : null;
+          if (shardMetrics != null)
+            shardMetrics[s] = shardMetric;
+          futures[s] = CompletableFuture.supplyAsync(() -> {
+            try {
+              final GroupedAggregationResult shardResult = new GroupedAggregationResult(requests, firstBucket, bucketIntervalMs, buckets, exact);
+              shardResult.setBucketCeiling(bucketCeiling);
+              if (bounds != null)
+                shardResult.setReadAccount(bounds.open());
+              shard.getSealedStore()
+                  .aggregateGroupedBlocks(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs, groupColumns, shardResult, shardMetric, tagFilter,
+                      fieldFilter);
+              return shardResult;
+            } catch (final IOException e) {
+              throw new CompletionException(e);
+            }
+          }, shardExecutor);
+        }
+        try {
+          CompletableFuture.allOf(futures).join();
+        } catch (final CompletionException e) {
+          throw unwrapShardFailure(e, "Parallel shard aggregation failed");
+        }
+        if (shardMetrics != null)
+          for (final AggregationMetrics sm : shardMetrics)
+            metrics.mergeFrom(sm);
+
+        result = futures[0].join();
+        for (int s = 1; s < shardCount; s++)
+          result.mergeFrom(futures[s].join());
+        for (final TimeSeriesShard shard : shards)
+          if (!result.isOverBucketCeiling())
+            accumulateMutableGroups(shard, fromTs, toTs, requests, columnIndices, isCount, exact, bucketIntervalMs, bucketOffsetMs,
+                singleBucketTs, groupRowIndices, tagFilter, fieldFilter, metrics, result);
+      } else {
+        result = new GroupedAggregationResult(requests, firstBucket, bucketIntervalMs, buckets, exact);
+        result.setBucketCeiling(bucketCeiling);
+        if (bounds != null)
+          result.setReadAccount(bounds.open());
+        final TimeSeriesShard shard = shards[0];
+        shard.getSealedStore()
+            .aggregateGroupedBlocks(fromTs, toTs, requests, bucketIntervalMs, bucketOffsetMs, groupColumns, result, metrics, tagFilter, fieldFilter);
+        if (!result.isOverBucketCeiling())
+          accumulateMutableGroups(shard, fromTs, toTs, requests, columnIndices, isCount, exact, bucketIntervalMs, bucketOffsetMs,
+              singleBucketTs, groupRowIndices, tagFilter, fieldFilter, metrics, result);
+      }
+    } finally {
+      for (int s = 0; s < shardCount; s++)
+        shards[s].getCompactionLock().readLock().unlock();
+    }
+
+    result.finalizeAvg();
+    return result;
+  }
+
+  /** Folds the rows still in a shard's mutable bucket into a grouped aggregation. */
+  private void accumulateMutableGroups(final TimeSeriesShard shard, final long fromTs, final long toTs,
+      final List<MultiColumnAggregationRequest> requests, final int[] columnIndices, final boolean[] isCount, final boolean[] exact,
+      final long bucketIntervalMs, final long bucketOffsetMs, final long singleBucketTs, final int[] groupRowIndices, final TagFilter tagFilter,
+      final FieldFilter fieldFilter, final AggregationMetrics metrics, final GroupedAggregationResult result) throws IOException {
+    final int reqCount = requests.size();
+    final double[] rowValues = new double[reqCount];
+    final long[] rowLongs = new long[reqCount];
+    // One array for every row: groupFor only reads it, and copies it when the group is new
+    final String[] values = new String[groupRowIndices.length];
+    final Iterator<Object[]> mutableIter = shard.getMutableBucket().iterateRange(fromTs, toTs, null, metrics);
+    final TimeSeriesReadBounds.Account account = result.getReadAccount();
+    int sinceCeilingCheck = 0;
+    while (mutableIter.hasNext()) {
+      // The ceiling is a sum over every group, so it is asked every so many rows rather than for each one
+      if ((++sinceCeilingCheck & 1023) == 0 && result.isOverBucketCeiling())
+        break;
+      if (account != null)
+        account.tick(reqCount);
+      final Object[] row = mutableIter.next();
+      if (tagFilter != null && !tagFilter.matches(row))
+        continue;
+      if (fieldFilter != null && !fieldFilter.matches(row))
+        continue;
+
+      // The text a sealed block's dictionary holds for the value: null is stored as the empty string
+      for (int g = 0; g < values.length; g++) {
+        final Object tag = row[groupRowIndices[g]];
+        values[g] = tag != null ? tag.toString() : "";
+      }
+
+      for (int r = 0; r < reqCount; r++) {
+        rowValues[r] = mutableSample(row, columnIndices[r], isCount[r]);
+        rowLongs[r] = exact[r] ? exactSample(row, columnIndices[r]) : 0L;
+      }
+      final long ts = (long) row[0];
+      result.groupFor(values).accumulateRow(bucketIntervalMs > 0 ? TimeBucketGrid.bucketStart(ts, bucketIntervalMs, bucketOffsetMs) : singleBucketTs,
+          rowValues, rowLongs);
+    }
+  }
+
+  /**
+   * The bucket window an aggregation sizes its flat arrays by (see {@link BucketWindow}); a window too wide for a flat array makes
+   * the result fall back to map mode.
+   */
+  private BucketWindow bucketWindow(final long fromTs, final long toTs, final long bucketIntervalMs, final long bucketOffsetMs,
+      final int bucketCeiling) throws IOException {
     // Determine actual data range to size flat arrays correctly.
     //
     // This scan runs WITHOUT the per-shard compaction read locks on purpose - they are acquired further
@@ -729,7 +1321,7 @@ public class TimeSeriesEngine implements AutoCloseable {
     final long firstBucket;
     final int maxBuckets;
     if (useFlatMode && actualMin <= actualMax) {
-      firstBucket = Math.floorDiv(actualMin, bucketIntervalMs) * bucketIntervalMs;
+      firstBucket = TimeBucketGrid.bucketStart(actualMin, bucketIntervalMs, bucketOffsetMs);
       final long computedBuckets = Math.floorDiv(actualMax - firstBucket, bucketIntervalMs) + 2;
       // #7476: a window far wider than the ceiling holds only a sparse answer, which the map mode keeps for what it has
       if (computedBuckets > MultiColumnAggregationResult.MAX_FLAT_BUCKETS
@@ -743,149 +1335,53 @@ public class TimeSeriesEngine implements AutoCloseable {
       maxBuckets = 0;
     }
 
-    // Pre-extract column indices and types for mutable bucket iteration
-    final int[] columnIndices = new int[reqCount];
-    final boolean[] isCount = new boolean[reqCount];
-    for (int r = 0; r < reqCount; r++) {
-      columnIndices[r] = requests.get(r).columnIndex();
-      isCount[r] = requests.get(r).type() == AggregationType.COUNT;
+    return new BucketWindow(firstBucket, maxBuckets);
+  }
+
+  /**
+   * @param buckets {@code 0} for an unbucketed query or an empty store, and {@code MAX_FLAT_BUCKETS + 1} for a window too wide for a
+   *                flat array
+   */
+  private record BucketWindow(long firstBucket, int buckets) {
+  }
+
+  /**
+   * Per request, whether it is kept EXACT (issues #9718, #9720): a MIN/MAX/SUM/AVG over a column that stores exact integers -
+   * the integral, boolean and datetime types - whose answer a double would round past 2^53.
+   */
+  boolean[] exactRequests(final List<MultiColumnAggregationRequest> requests) {
+    final boolean[] exact = new boolean[requests.size()];
+    for (int r = 0; r < requests.size(); r++) {
+      final MultiColumnAggregationRequest request = requests.get(r);
+      if (request.type() == AggregationType.COUNT)
+        continue;
+      final ColumnDefinition column = rowColumn(request.columnIndex());
+      exact[r] = column != null && column.storesExactIntegers();
     }
+    return exact;
+  }
 
-    // Process sealed stores in parallel when there are multiple shards with data
-    if (shardCount > 1 && maxBuckets > 0) {
-      @SuppressWarnings("unchecked")
-      final CompletableFuture<MultiColumnAggregationResult>[] futures = new CompletableFuture[shardCount];
-
-      // Acquire all shard compaction read locks on the calling thread (which has the database
-      // transaction context) before dispatching futures. This prevents compaction from
-      // completing between the sealed reads (in futures) and the mutable reads (on the calling
-      // thread), which would cause data loss: sealed would see the old state and mutable would
-      // be empty after compaction cleared it.
-      // Worker threads only read sealed stores (no transaction required); mutable reads happen
-      // on the calling thread after futures complete.
-      for (int s = 0; s < shardCount; s++)
-        shards[s].getCompactionLock().readLock().lock();
-      try {
-        final AggregationMetrics[] shardMetricsArr = metrics != null ? new AggregationMetrics[shardCount] : null;
-        for (int s = 0; s < shardCount; s++) {
-          final TimeSeriesShard shard = shards[s];
-          final AggregationMetrics shardMetrics = metrics != null ? new AggregationMetrics() : null;
-          if (shardMetricsArr != null)
-            shardMetricsArr[s] = shardMetrics;
-          futures[s] = CompletableFuture.supplyAsync(() -> {
-            try {
-              final MultiColumnAggregationResult shardResult =
-                  new MultiColumnAggregationResult(requests, firstBucket, bucketIntervalMs, maxBuckets);
-              // Each shard stops at the ceiling on its own. Buckets only ever union across shards, so a shard
-              // that has passed it guarantees the merged total has too (issue #7724).
-              //
-              // The ceiling is given to each shard WHOLE rather than divided by their number, which makes this
-              // path's worst case O(shards x ceiling) instead of O(ceiling): every shard may scan its way to
-              // the ceiling before any of them stops. That is deliberate. Dividing would be unsound, not merely
-              // tighter - the buckets of different shards overlap, so a shard legitimately holding more than
-              // ceiling/N of them is not evidence that the UNION is over the ceiling, and stopping it would
-              // refuse a request whose real answer fits. The bound stays a bound either way, and it is the one
-              // that cannot refuse an answer the caller was entitled to.
-              shardResult.setBucketCeiling(bucketCeiling);
-              shard.getSealedStore().aggregateMultiBlocks(fromTs, toTs, requests, bucketIntervalMs, shardResult, shardMetrics, tagFilter);
-              return shardResult;
-            } catch (final IOException e) {
-              throw new CompletionException(e);
-            }
-          }, shardExecutor);
-        }
-
-        // Wait for all sealed reads to complete
-        try {
-          CompletableFuture.allOf(futures).join();
-        } catch (final CompletionException e) {
-          throw unwrapShardFailure(e, "Parallel shard aggregation failed");
-        }
-
-        // Merge metrics after all futures have completed (avoids race condition)
-        if (shardMetricsArr != null)
-          for (final AggregationMetrics sm : shardMetricsArr)
-            metrics.mergeFrom(sm);
-
-        final MultiColumnAggregationResult result = futures[0].join();
-        for (int s = 1; s < shardCount; s++)
-          result.mergeFrom(futures[s].join());
-
-        // Process mutable buckets on the calling thread (has both transaction context and the
-        // compaction read locks acquired above, so compaction cannot clear mutable data now)
-        final double[] rowValues = new double[reqCount];
-        for (final TimeSeriesShard shard : shards) {
-          if (result.isOverBucketCeiling())
-            break;
-          final Iterator<Object[]> mutableIter = shard.getMutableBucket().iterateRange(fromTs, toTs, null, metrics);
-          while (mutableIter.hasNext()) {
-            if (result.isOverBucketCeiling())
-              break;
-            final Object[] row = mutableIter.next();
-            if (tagFilter != null && !tagFilter.matches(row))
-              continue;
-            final long ts = (long) row[0];
-            final long bucketTs = Math.floorDiv(ts, bucketIntervalMs) * bucketIntervalMs;
-            for (int r = 0; r < reqCount; r++)
-              rowValues[r] = mutableSample(row, columnIndices[r], isCount[r]);
-            result.accumulateRow(bucketTs, rowValues);
-          }
-        }
-
-        result.finalizeAvg();
-        if (metrics != null)
-          metrics.addOverflowBuckets(result.getOverflowBucketCount());
-        return result;
-      } finally {
-        for (int s = 0; s < shardCount; s++)
-          shards[s].getCompactionLock().readLock().unlock();
-      }
-
-    } else {
-      // Sequential path: single shard or no flat mode
-      final MultiColumnAggregationResult result = maxBuckets > 0
-          ? new MultiColumnAggregationResult(requests, firstBucket, bucketIntervalMs, maxBuckets)
-          : new MultiColumnAggregationResult(requests);
-      result.setBucketCeiling(bucketCeiling);
-
-      final double[] rowValues = new double[reqCount];
-
-      final long singleBucketTs = singleBucketAnchor(fromTs);
-
-      for (final TimeSeriesShard shard : shards) {
-        if (result.isOverBucketCeiling())
-          break;
-        // Hold the compaction read lock for sealed+mutable reads to prevent data loss
-        // if compaction completes between reading the two layers.
-        shard.getCompactionLock().readLock().lock();
-        try {
-          shard.getSealedStore().aggregateMultiBlocks(fromTs, toTs, requests, bucketIntervalMs, result, metrics, tagFilter);
-
-          final Iterator<Object[]> mutableIter = shard.getMutableBucket().iterateRange(fromTs, toTs, null, metrics);
-          while (mutableIter.hasNext()) {
-            if (result.isOverBucketCeiling())
-              break;
-            final Object[] row = mutableIter.next();
-            if (tagFilter != null && !tagFilter.matches(row))
-              continue;
-            final long ts = (long) row[0];
-            final long bucketTs = bucketIntervalMs > 0 ? Math.floorDiv(ts, bucketIntervalMs) * bucketIntervalMs : singleBucketTs;
-
-            for (int r = 0; r < reqCount; r++)
-              rowValues[r] = mutableSample(row, columnIndices[r], isCount[r]);
-
-            result.accumulateRow(bucketTs, rowValues);
-          }
-        } finally {
-          shard.getCompactionLock().readLock().unlock();
-        }
-      }
-
-      result.finalizeAvg();
-      if (metrics != null)
-        metrics.addOverflowBuckets(result.getOverflowBucketCount());
-      return result;
+  /**
+   * The column at position {@code rowIndex} of an engine row - the timestamp at 0, then every other column in schema order - or
+   * {@code null} for a position that names none.
+   */
+  private ColumnDefinition rowColumn(final int rowIndex) {
+    int nonTs = 0;
+    for (final ColumnDefinition column : columns) {
+      if (column.getRole() == ColumnDefinition.ColumnRole.TIMESTAMP)
+        continue;
+      if (++nonTs == rowIndex)
+        return column;
     }
+    return null;
+  }
+
+  /**
+   * The {@code long} one MUTABLE row contributes to an exact request: the sample itself, read only when
+   * {@link #mutableSample} says the row has one (issue #9721).
+   */
+  private static long exactSample(final Object[] row, final int columnIndex) {
+    return columnIndex < row.length && row[columnIndex] != null ? ColumnDefinition.integerValueOf(row[columnIndex]) : 0L;
   }
 
   /**
@@ -922,7 +1418,27 @@ public class TimeSeriesEngine implements AutoCloseable {
   }
 
   /**
-   * Applies retention policy: removes sealed blocks older than the given timestamp.
+   * Merges the small sealed blocks every shard has accumulated into full-size ones (issue #8794). Run it after
+   * {@link #compactAll()}: that is what creates them, one per shard per pass, when the feed is slower than a block
+   * per pass. Lossless, and a no-op on a store with nothing to merge.
+   */
+  public void mergeSmallBlocks() throws IOException {
+    mergeSmallBlocks(1);
+  }
+
+  /**
+   * Same, but a shard is rewritten only when the pass removes at least {@code minBlocksSaved} blocks: a pass copies the
+   * whole sealed file and, under HA, ships it, so the maintenance scheduler lets a handful of small blocks accumulate
+   * instead of rewriting a large store every minute to fold two of them.
+   */
+  public void mergeSmallBlocks(final int minBlocksSaved) throws IOException {
+    for (final TimeSeriesShard shard : shards)
+      shard.mergeSmallBlocks(minBlocksSaved);
+  }
+
+  /**
+   * Applies retention policy: removes every sealed sample older than the given timestamp, dropping the blocks entirely older
+   * and rewriting every block that straddles it from the samples it keeps (issue #12887).
    * Note: this only truncates sealed stores. To ensure mutable bucket data is also
    * covered, call {@link #compactAll()} before this method.
    * <p>
@@ -935,11 +1451,194 @@ public class TimeSeriesEngine implements AutoCloseable {
   }
 
   /**
+   * Applies retention the way the maintenance scheduler does: as {@link #applyRetention(long)}, except that a block straddling the
+   * cutoff is rewritten only when at least half of its samples are older than the cutoff, or its oldest sample is older than the
+   * cutoff by a whole {@code retentionMs} more (see {@link TimeSeriesSealedStore#truncateBefore(long, long)}). A rewrite copies the
+   * whole sealed file, so a pass does not make one for the few samples that expired since the last pass; an expired sample stays at
+   * most one extra retention period.
+   *
+   * @param retentionMs the retention period of the type, positive
+   *
+   * @throws IllegalArgumentException if {@code retentionMs} is not positive: {@code cutoffTimestamp - retentionMs} would then be at
+   *                                  or past the cutoff, and every straddling block would be rewritten on every pass
+   */
+  public void applyRetention(final long cutoffTimestamp, final long retentionMs) throws IOException {
+    if (retentionMs <= 0)
+      throw new IllegalArgumentException("Retention period must be positive, got " + retentionMs);
+    // held at the smallest timestamp rather than wrapped around by a retention longer than the clock goes back
+    final long staleBefore = cutoffTimestamp < Long.MIN_VALUE + retentionMs ? Long.MIN_VALUE : cutoffTimestamp - retentionMs;
+    runSealedMaintenanceReplicated(shard -> shard.getSealedStore().truncateBefore(cutoffTimestamp, staleBefore));
+  }
+
+  /**
+   * Removes every sample with a timestamp in {@code [fromTs, toTs]} whose tags satisfy {@code tagFilter}, from the mutable pages and
+   * the sealed blocks of every shard, and answers how many it removed (issue #10342). The shape time series databases support: a time
+   * range and equalities on tags. A sample is never updated; arbitrary predicates on the value columns are not supported.
+   * <p>
+   * <b>A maintenance operation, not a record write.</b> It does not take part in the caller's transaction, as the append does not
+   * (issue #7410): the samples are gone, durably, when this returns, and a rollback of the transaction the caller has open does not
+   * bring them back. The rewrite of the sealed file runs outside any transaction, like retention and downsampling, and cannot be
+   * undone by one.
+   * <p>
+   * Under HA it runs on the leader and ships, in one replication unit, the mutable pages it rewrote and the sealed bytes of every shard
+   * it changed, as a compaction does. A node that is not the leader refuses at once with a {@link NeedRetryException} that is not
+   * retryable on this node. A session another maintenance pass holds is waited for, a few seconds at most, then refused with a
+   * {@link NeedRetryException}: nothing was deleted by an attempt that did not run. The sealed-file rewrite of every shard is owned
+   * before the session is opened, so a statement that has to wait for a compaction or a downsample of a shard waits with no session
+   * open, which would hold up every commit of an HA leader (issue #13344).
+   * <p>
+   * A shard that fails (a disk, a page conflict that outlasts its retries) stops the statement: the shards before it are done, and the
+   * session ends normally and publishes them (their pages and sealed bytes), so the followers hold what this node holds; the failure is
+   * thrown after that. Deleting what is already gone deletes nothing, so a statement that failed half way can be run again.
+   * <p>
+   * Readers are held off for the rewrite of a shard (the compaction write lock, as retention holds it), and a long read that straddles
+   * it fails with {@link TimeSeriesWalkCoarsenedException} rather than answer from blocks that no longer exist. A delete with a tag
+   * filter decodes every block that overlaps its range, and holds the shard for as long as that takes.
+   *
+   * The continuous aggregates over this type are refreshed when samples were removed (issue #10686), see
+   * {@link #refreshContinuousAggregates()}: once the transaction open on the calling thread commits, or at once with none.
+   *
+   * @param tagFilter the tag conditions, or {@code null} for samples of any tags
+   *
+   * @return how many samples were removed
+   */
+  public long deleteSamples(final long fromTs, final long toTs, final TagFilter tagFilter) throws IOException {
+    if (fromTs > toTs)
+      return 0L;
+
+    final DatabaseInternal db = database.getWrappedDatabaseInstance();
+    // A follower never gets the replication session: a statement that reaches one (a client-managed transaction runs on the follower
+    // it is open on) is refused at once, and a retry on this node is refused again, so the error says it is not worth one
+    if (!db.isLeader())
+      throw new NeedRetryException("Cannot delete the samples of the TIMESERIES type '" + typeName + "' on this node: it is not the "
+          + "leader of the cluster. Nothing was deleted: run the statement on the leader") {
+        @Override
+        public boolean isRetryableOnThisNode() {
+          return false;
+        }
+      };
+
+    final long[] deleted = new long[1];
+    // the shard a delete failed on, with its failure: the shards before it are done and the session publishes them
+    final int[] failedShard = { -1 };
+    final IOException[] ioFailure = new IOException[1];
+    final RuntimeException[] runtimeFailure = new RuntimeException[1];
+    boolean ran = false;
+    try {
+      for (int attempt = 0; attempt < DELETE_SESSION_ATTEMPTS && !ran; attempt++) {
+        if (attempt > 0) {
+          // the leadership can move while waiting: then the wait is over
+          if (!db.isLeader())
+            break;
+          RetryBackoff.sleep(attempt - 1, 20L, 500L);
+        }
+        deleted[0] = 0L;
+        failedShard[0] = -1;
+        ioFailure[0] = null;
+        runtimeFailure[0] = null;
+        // The rewrite of every shard is owned BEFORE the session is opened, and for this attempt only: a session open while the
+        // statement waits for the mutex of a shard a compaction or a downsample holds stalls every commit of an HA leader behind it
+        // (issue #13344), and the mutexes are not kept through the pause between two attempts, which would keep a compaction waiting
+        // for as long as the sessions of other passes are held
+        final int owned = ownRewriteOfEveryShard();
+        try {
+          // One session for all shards, like retention: the pages and the sealed bytes of the whole statement are one replication unit
+          ran = db.runWithCompactionReplication(() -> {
+            for (final TimeSeriesShard shard : shards) {
+              // Not thrown out of the session: the shards before this one have committed their pages into the session's buffer, and a
+              // session that ends in an exception is not published, so under HA the followers would keep samples this node deleted
+              // while the wrapper quarantined this database to resync it. The session ends normally, publishes what is done, and the
+              // failure is thrown below, once the followers hold what the leader holds.
+              try {
+                shard.runSealedRewrite(() -> deleted[0] += shard.deleteSamplesLocked(fromTs, toTs, tagFilter));
+              } catch (final IOException e) {
+                failedShard[0] = shard.getShardIndex();
+                ioFailure[0] = e;
+                break;
+              } catch (final RuntimeException e) {
+                failedShard[0] = shard.getShardIndex();
+                runtimeFailure[0] = e;
+                break;
+              }
+            }
+            // Inside the session, so the schema it publishes carries the record: a follower that becomes the leader refreshes the
+            // aggregates with it. After the shards, so a delete that removed nothing leaves the aggregates alone; a shard that failed
+            // may have removed samples its count does not include
+            if (deleted[0] > 0L || failedShard[0] >= 0)
+              invalidateContinuousAggregates(fromTs, toTs);
+            return true;
+          });
+        } finally {
+          releaseRewriteOfEveryShard(owned);
+        }
+      }
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IOException("Deleting samples of type " + typeName + " interrupted", e);
+    }
+    if (!ran) {
+      // so an operator who sees the statement refused can tell why: the session is held by a maintenance pass, or the leadership moved
+      LogManager.instance().log(this, Level.WARNING,
+          "Gave up deleting samples of the TIMESERIES type '%s': the replication session stayed held by another maintenance pass (a "
+              + "compaction, a retention, a delete) or the leadership moved; nothing was deleted by the attempts that did not run", null,
+          typeName);
+      throw new NeedRetryException("Cannot delete the samples of the TIMESERIES type '" + typeName + "' now: another maintenance pass "
+          + "(a compaction, a retention, a delete) holds the replication session, or the leadership moved. Nothing was deleted: run the "
+          + "statement again");
+    }
+    // published, for every shard the statement got through: the sealed files it rewrote, or that an earlier one failed to ship, are on
+    // the followers. The shard it failed on keeps its marker (its sealed bytes may not have been recorded), the ones after it were not
+    // visited and keep theirs
+    for (final TimeSeriesShard shard : shards)
+      if (failedShard[0] < 0 || shard.getShardIndex() < failedShard[0])
+        shard.sealedDeletePublished();
+    if (ioFailure[0] != null)
+      throw ioFailure[0];
+    if (runtimeFailure[0] != null)
+      throw runtimeFailure[0];
+    // refreshed here and not by the statement, so the engine API and TRUNCATE TYPE refresh them too (issue #10686). A delete that
+    // failed part way threw above and refreshes nothing: the range is recorded all the same, and the next refresh (the next append
+    // triggers one) recomputes it
+    if (deleted[0] > 0L)
+      refreshContinuousAggregates();
+    return deleted[0];
+  }
+
+  /**
+   * Tells the continuous aggregates over this type that samples in {@code [fromTs, toTs]} were removed, so their next refresh
+   * recomputes the buckets of that range (issue #10428), and saves the schema that holds the record. Without it the buckets behind
+   * the watermark of an aggregate kept the samples for good.
+   */
+  private void invalidateContinuousAggregates(final long fromTs, final long toTs) {
+    final LocalSchema schema = (LocalSchema) database.getSchema();
+    boolean invalidated = false;
+    for (final ContinuousAggregate aggregate : schema.getContinuousAggregates())
+      // a range inside the one already recorded changes nothing the schema holds: no write for it
+      // by the engine and not by name: the name this engine reports changes only once a rename is published (#10749), an aggregate
+      // follows the rename as it happens (#10096)
+      if (aggregate instanceof ContinuousAggregateImpl impl
+          && schema.getTypeOrNull(impl.getSourceTypeName()) instanceof LocalTimeSeriesType sourceType && sourceType.getEngine() == this
+          && impl.invalidate(fromTs, toTs))
+        invalidated = true;
+    if (invalidated)
+      schema.saveConfiguration();
+  }
+
+  /**
+   * Removes every sample of every shard (issue #10342): {@link #deleteSamples} over all time and all tags, which reads no sample and
+   * drops the sealed blocks without opening them.
+   */
+  public long truncate() throws IOException {
+    return deleteSamples(Long.MIN_VALUE, Long.MAX_VALUE, null);
+  }
+
+  /**
    * Applies downsampling tiers to sealed data. For each tier (sorted by afterMs ascending),
    * blocks older than (nowMs - tier.afterMs) are reduced to tier.granularityMs resolution
    * by averaging numeric fields per time bucket. Tag columns are preserved as group keys.
-   * The density check provides idempotency: blocks already at or coarser than the target
-   * resolution are left untouched.
+   * A block is rewritten only when that reduces it, that is when two of its samples share a (tag values, bucket), which
+   * is what makes a pass idempotent: a block already at or coarser than the target resolution, or one that never had two
+   * samples in a bucket, is left untouched (issue #11984).
    */
   public void applyDownsampling(final List<DownsamplingTier> tiers, final long nowMs) throws IOException {
     if (tiers == null || tiers.isEmpty())
@@ -967,9 +1666,19 @@ public class TimeSeriesEngine implements AutoCloseable {
 
     for (final DownsamplingTier tier : orderedTiers) {
       final long cutoffTs = nowMs - tier.afterMs();
-      runSealedMaintenanceReplicated(
-          shard -> shard.getSealedStore().downsampleBlocks(cutoffTs, tier.granularityMs(), tsColIdx, tagColIndices,
-              numericColIndices));
+      final long gridOffsetMs = TimeBucketGrid.normalizeOffset(tier.offsetMs(), tier.granularityMs());
+
+      // After a restart no block has been proved irreducible, and proving one reads it. That read is the history of the shard, so it
+      // is done here, before the pass takes the rewrite mutex of the shard, which keeps a compaction waiting. The proof takes the
+      // directory read lock of the store a block at a time, as a walk does, and the pass below then reads only what landed since and
+      // what it is going to fold (issue #11984).
+      for (final TimeSeriesShard shard : shards)
+        shard.getSealedStore().proveBlocksIrreducible(cutoffTs, tier.granularityMs(), gridOffsetMs, tsColIdx, tagColIndices);
+
+      // Not through runSealedMaintenanceReplicated: the shard folds the history and writes the temp file holding neither the
+      // compaction write lock nor a replication session, and takes both only to install the file and ship it (issue #12610)
+      for (final TimeSeriesShard shard : shards)
+        shard.downsample(cutoffTs, tier.granularityMs(), gridOffsetMs, tsColIdx, tagColIndices, numericColIndices);
     }
   }
 
@@ -990,30 +1699,87 @@ public class TimeSeriesEngine implements AutoCloseable {
    */
   private void runSealedMaintenanceReplicated(final SealedMaintenance work) throws IOException {
     final DatabaseInternal db = database.getWrappedDatabaseInstance();
+    // The rewrite of every shard is owned BEFORE the session is opened (issue #13344), the order a compaction, a merge and a
+    // downsample follow: a session open while this waits for the mutex of a shard they hold stalls every commit of an HA leader
+    final int owned = ownRewriteOfEveryShard();
     try {
       db.runWithCompactionReplication(() -> {
         for (final TimeSeriesShard shard : shards) {
           final TimeSeriesSealedStore sealed = shard.getSealedStore();
-          shard.getCompactionLock().writeLock().lock();
-          try {
+          // The shard decides what a rewrite of its sealed file must exclude (issue #9771): compaction does not hold the
+          // compaction lock for the part of its work that owns the temp file, so that lock alone does not keep it off.
+          shard.runSealedRewrite(() -> {
             final int blocksBefore = sealed.getBlockCount();
             final long samplesBefore = sealed.getTotalSampleCount();
             work.apply(shard);
             // Only ship when the file actually changed, so a steady-state no-op cycle (nothing old
-            // enough to trim/downsample) does not re-ship the whole sealed file every maintenance tick.
+            // enough to trim) does not re-ship the whole sealed file every maintenance tick.
             if (sealed.getBlockCount() != blocksBefore || sealed.getTotalSampleCount() != samplesBefore)
-              db.recordTimeSeriesSealedChange(typeName, shard.getShardIndex(), sealed.getSealedFileName(),
-                  sealed.readWholeSealedFile());
-          } finally {
-            shard.getCompactionLock().writeLock().unlock();
-          }
+              TimeSeriesShard.recordSealedChange(db, typeName, shard.getShardIndex(), sealed);
+          });
         }
         return true;
       });
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new IOException("TimeSeries sealed maintenance interrupted for type " + typeName, e);
+    } finally {
+      releaseRewriteOfEveryShard(owned);
     }
+  }
+
+  /**
+   * Takes the ownership of the sealed-file rewrite of every shard, in shard order, and answers how many it took, for
+   * {@link #releaseRewriteOfEveryShard}. For the statements that rewrite all the shards inside one replication session (delete,
+   * truncate, retention): they own the shards first and open the session after, the order {@link TimeSeriesShard#compact()},
+   * {@link TimeSeriesShard#mergeSmallBlocks} and {@link TimeSeriesShard#downsample} follow (issue #13344).
+   * <p>
+   * The shard order is what makes it safe to hold several mutexes: two statements that take them all wait on the first shard the
+   * other holds and never on each other, and a compaction, a merge or a downsample holds the mutex of one shard and waits for no
+   * other mutex, so nobody holds a mutex this thread waits for while waiting for one it holds. A shard whose compaction read lock
+   * this thread holds refuses before any mutex is waited for, so a refused statement owns nothing and deletes nothing. Whatever
+   * waits for a mutex here waits with no session open, which is the point: a session in progress holds up every commit of an HA
+   * leader.
+   */
+  private int ownRewriteOfEveryShard() {
+    // Every shard says whether this thread holds its compaction read lock BEFORE the first mutex is waited for: a thread that holds
+    // the read lock of a later shard and waits for the mutex of an earlier one, which a statement owns while it waits for that read lock
+    // to be given back, would wait for it for ever. It is refused at once instead, with nothing owned and nothing deleted
+    for (final TimeSeriesShard shard : shards)
+      shard.refuseRewriteUnderCompactionReadLock();
+
+    int owned = 0;
+    try {
+      for (final TimeSeriesShard shard : shards) {
+        shard.acquireRewriteOwnership();
+        owned++;
+      }
+    } catch (final RuntimeException | Error e) {
+      releaseRewriteOfEveryShard(owned);
+      throw e;
+    }
+    return owned;
+  }
+
+  /**
+   * Runs {@code work} owning the sealed-file rewrite of every shard ({@link #ownRewriteOfEveryShard}), for a caller that rewrites or
+   * moves the files of every shard under a database lock it takes inside {@code work}: the rename of the type (issue #15037). Owned
+   * before that lock, as every rewrite of the sealed files does, so a compaction that holds a shard's mutex and waits for the database
+   * lock is waited for here, never while the lock is held.
+   */
+  public void runOwningEveryShardRewrite(final Runnable work) {
+    final int owned = ownRewriteOfEveryShard();
+    try {
+      work.run();
+    } finally {
+      releaseRewriteOfEveryShard(owned);
+    }
+  }
+
+  /** Gives back what {@link #ownRewriteOfEveryShard} took, last shard first. */
+  private void releaseRewriteOfEveryShard(final int owned) {
+    for (int s = owned - 1; s >= 0; s--)
+      shards[s].releaseRewriteOwnership();
   }
 
   @FunctionalInterface
@@ -1030,14 +1796,18 @@ public class TimeSeriesEngine implements AutoCloseable {
 
   /**
    * Returns the total number of samples across all shards (sealed + mutable).
-   * O(shardCount * blockCount), all data already in memory.
+   * O(shardCount), header reads only.
+   * <p>
+   * Each shard's two layers are read together under its compaction read lock ({@link TimeSeriesShard#countSamples}), so
+   * a concurrent compaction cannot be caught between publishing its sealed blocks and clearing the mutable bucket, which
+   * counted the rows it moved twice (issue #9716). No window spans the shards: a row never moves from one shard to
+   * another, so the sum of per-shard counts is never above what was inserted, and one wider lock would only make every
+   * shard's compaction wait for the slowest.
    */
   public long countSamples() throws IOException {
     long total = 0;
-    for (final TimeSeriesShard shard : shards) {
-      total += shard.getSealedStore().getTotalSampleCount();
-      total += shard.getMutableBucket().getSampleCount();
-    }
+    for (final TimeSeriesShard shard : shards)
+      total += shard.countSamples();
     return total;
   }
 
@@ -1182,6 +1952,20 @@ public class TimeSeriesEngine implements AutoCloseable {
     return shards[index];
   }
 
+  /**
+   * The oldest timestamp an append in flight on any shard may still commit, {@link Long#MAX_VALUE} when none is: see
+   * {@link TimeSeriesShard#oldestInFlightAppendTs} (issue #10857).
+   */
+  public long oldestInFlightAppendTs() {
+    long oldest = Long.MAX_VALUE;
+    for (final TimeSeriesShard shard : shards) {
+      final long ts = shard.oldestInFlightAppendTs();
+      if (ts < oldest)
+        oldest = ts;
+    }
+    return oldest;
+  }
+
   public List<ColumnDefinition> getColumns() {
     return columns;
   }
@@ -1190,8 +1974,79 @@ public class TimeSeriesEngine implements AutoCloseable {
     return typeName;
   }
 
+  /**
+   * Moves every file of this engine from the names of the type {@code fromTypeName} to those of {@code toTypeName} (issue #10749):
+   * each shard's mutable bucket with its sealed file, and the tag dictionary. A failure moves back what was moved, so the files are
+   * all under one name. The engine stays open and keeps serving reads and appends throughout: each component is moved under its own
+   * file lock, as a bucket of a document type is. The name the engine reports in what it ships is changed by {@link #setTypeName},
+   * once the rename is published.
+   */
+  public void renameFiles(final String fromTypeName, final String toTypeName) throws IOException {
+    LocalTimeSeriesType.checkValidName(toTypeName);
+    int movedShards = 0;
+    try {
+      for (final TimeSeriesShard shard : shards) {
+        shard.renameFiles(toTypeName);
+        ++movedShards;
+      }
+      if (tagDictionary != null)
+        tagDictionary.rename(toTypeName + TimeSeriesTagDictionary.NAME_SUFFIX);
+    } catch (final IOException | RuntimeException e) {
+      for (int i = movedShards - 1; i >= 0; i--)
+        try {
+          shards[i].renameFiles(fromTypeName);
+        } catch (final IOException | RuntimeException rollback) {
+          e.addSuppressed(rollback);
+        }
+      throw e;
+    }
+  }
+
+  /** The name the type is published under, once a rename of it is published (issue #10749). */
+  public void setTypeName(final String typeName) {
+    this.typeName = typeName;
+    for (final TimeSeriesShard shard : shards)
+      shard.setTypeName(typeName);
+  }
+
   @Override
   public void close() throws IOException {
+    shutdownShardExecutor();
+    for (final TimeSeriesShard shard : shards)
+      shard.close();
+    if (tagDictionary != null)
+      tagDictionary.close();
+  }
+
+  /**
+   * Retires an engine that a schema reload has replaced (issue #9886): stops its shard executor and closes each shard's
+   * sealed store, which this instance opened on its own file handle, and leaves every file registered with the schema
+   * OPEN - the shards' mutable buckets and the tag dictionary.
+   * <p>
+   * A reload builds the replacement engine on those very registered files ({@code TimeSeriesShard} and
+   * {@link TimeSeriesTagDictionary#openOrCreate} pick up the component the schema already holds), and
+   * {@code PaginatedComponentFile.close()} is permanent. {@link #close()} here closed them under the live engine, so the
+   * next write to the type failed with "Cannot write page N because the file '..._tags...tstd' is closed"; on an HA
+   * follower, which reloads its schema on every applied schema entry, that quarantined the database and forced a
+   * snapshot resync. The registered files are closed by the file manager when the database closes.
+   */
+  public void closeSuperseded() {
+    shutdownShardExecutor();
+    for (final TimeSeriesShard shard : shards)
+      try {
+        shard.closeOwnedResources();
+      } catch (final IOException e) {
+        LogManager.instance().log(this, Level.WARNING, "Error closing a sealed store of superseded TimeSeries engine '%s': %s", e,
+            typeName, e.getMessage());
+      }
+  }
+
+  /** Test hook: how long an idle shard thread lives, applied to the threads already running too. */
+  void setShardThreadIdleTimeout(final long timeout, final TimeUnit unit) {
+    shardExecutor.setKeepAliveTime(timeout, unit);
+  }
+
+  private void shutdownShardExecutor() {
     shardExecutor.shutdown();
     try {
       if (!shardExecutor.awaitTermination(30, TimeUnit.SECONDS))
@@ -1200,10 +2055,6 @@ public class TimeSeriesEngine implements AutoCloseable {
       shardExecutor.shutdownNow();
       Thread.currentThread().interrupt();
     }
-    for (final TimeSeriesShard shard : shards)
-      shard.close();
-    if (tagDictionary != null)
-      tagDictionary.close();
   }
 
   /**
@@ -1219,14 +2070,7 @@ public class TimeSeriesEngine implements AutoCloseable {
    * Called when the timeseries type is dropped from the schema.
    */
   public void drop() throws IOException {
-    shardExecutor.shutdown();
-    try {
-      if (!shardExecutor.awaitTermination(30, TimeUnit.SECONDS))
-        shardExecutor.shutdownNow();
-    } catch (final InterruptedException e) {
-      shardExecutor.shutdownNow();
-      Thread.currentThread().interrupt();
-    }
+    shutdownShardExecutor();
     for (final TimeSeriesShard shard : shards)
       shard.drop();
 

@@ -18,7 +18,10 @@
  */
 package com.arcadedb.index.sparsevector;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.RID;
+import com.arcadedb.index.vector.GroupAdmissionState;
+import com.arcadedb.query.sql.executor.WorkGuard;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -82,16 +85,12 @@ import java.util.function.Function;
  *       traversal.</li>
  * </ol>
  * <p>
- * <b>Tombstone semantics.</b> A tombstone observed on any one of the cursors visited at the
- * candidate RID skips the whole document - the loop drops the candidate from this query without
- * scoring even the dims that have live postings under the same RID. This is the
- * whole-document-delete contract documented on
- * {@link PaginatedSparseVectorEngine#put(int, com.arcadedb.database.RID, float)} and
- * {@link PaginatedSparseVectorEngine#remove(int, com.arcadedb.database.RID)}: the engine treats
- * a tombstone as "this RID is gone", not "this one dim of this RID is gone". Partial-dim updates
- * are not supported; rewrite the document's full posting set instead. A tombstone that sits on a
- * term the traversal abandoned early is immaterial: the abandon already proved the document cannot
- * enter the result set.
+ * <b>Tombstone semantics.</b> A tombstone on a cursor means that one dim of that RID is gone, never the
+ * whole document (issue #9343): it adds nothing to the score and does not by itself make the RID a candidate,
+ * while the live postings the same RID holds under other dims are still scored. A whole-document delete
+ * ({@code remove(keys, rid)}) tombstones every dim of the document, so none of them scores; an UPDATE that
+ * replaces the dims of a document ({@code remove(oldKeys)} then {@code put(newKeys)} for the same RID) leaves
+ * the old dims tombstoned and the new ones live, and the document answers on the new ones only.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -148,16 +147,29 @@ public final class BmwScorer {
    */
   public static List<RidScore> topK(final int[] queryDims, final float[] queryWeights, final DimCursor[] cursors, final int k,
       final RID startInclusive, final RID endExclusive) throws IOException {
+    return topK(queryDims, queryWeights, cursors, k, startInclusive, endExclusive, WorkGuard.forCommandDeadline(null));
+  }
+
+  /**
+   * {@link #topK(int[], float[], DimCursor[], int, RID, RID)} that stops with the abort of {@code guard} (the command's
+   * deadline, or the termination of its statement) as soon as the scan sees it, instead of running to the end of the postings.
+   * The guard is read on whatever thread scores the range, so it must leave the thread's interrupt flag alone (see
+   * {@link WorkGuard#withoutInterrupt()}).
+   */
+  public static List<RidScore> topK(final int[] queryDims, final float[] queryWeights, final DimCursor[] cursors, final int k,
+      final RID startInclusive, final RID endExclusive, final WorkGuard guard) throws IOException {
     validate(queryDims, queryWeights, cursors);
     if (k <= 0)
       return List.of();
 
+    // Before a cursor is started: starting one decodes its first block
+    guard.check();
     final DimEntry[] terms = openTerms(queryWeights, cursors, startInclusive);
     if (terms.length == 0)
       return List.of();
 
     final TopKCollector collector = new TopKCollector(k);
-    scan(terms, collector, endExclusive);
+    scan(terms, collector, endExclusive, guard);
     return collector.drain();
   }
 
@@ -223,7 +235,8 @@ public final class BmwScorer {
    * @param cursors          opens the per-dim cursors, once per traversal
    * @param limit            max number of distinct groups to return
    * @param groupSize        max records per group
-   * @param groupKeyResolver maps a candidate RID to its group key; {@code null} group keys are
+   * @param groupKeyResolver maps a candidate RID to its group key, or {@link GroupAdmissionState#UNRESOLVED} for a candidate
+   *                         whose record it cannot read, which is skipped (issue #10002); {@code null} group keys are
    *                         allowed (treated as the "null" group), matching the MVP's HashMap
    *                         null-key handling
    * @param allowedRIDs      optional RID whitelist; {@code null} or empty means no restriction
@@ -256,6 +269,17 @@ public final class BmwScorer {
   public static List<RidScore> topKGrouped(final int[] queryDims, final float[] queryWeights, final CursorSource cursors,
       final int limit, final int groupSize, final Function<RID, Object> groupKeyResolver, final Set<RID> allowedRIDs,
       final Set<RID> excludedRIDs) throws IOException {
+    return topKGrouped(queryDims, queryWeights, cursors, limit, groupSize, groupKeyResolver, allowedRIDs, excludedRIDs,
+        WorkGuard.forCommandDeadline(null));
+  }
+
+  /**
+   * {@link #topKGrouped(int[], float[], CursorSource, int, int, Function, Set, Set)} that stops with the abort of
+   * {@code guard} as soon as the scan sees it, see {@link #topK(int[], float[], DimCursor[], int, RID, RID, WorkGuard)}.
+   */
+  public static List<RidScore> topKGrouped(final int[] queryDims, final float[] queryWeights, final CursorSource cursors,
+      final int limit, final int groupSize, final Function<RID, Object> groupKeyResolver, final Set<RID> allowedRIDs,
+      final Set<RID> excludedRIDs, final WorkGuard guard) throws IOException {
     if (groupKeyResolver == null)
       throw new IllegalArgumentException("groupKeyResolver must not be null");
     if (limit <= 0 || groupSize <= 0) {
@@ -264,7 +288,7 @@ public final class BmwScorer {
     }
 
     final GroupedCollector collector = new GroupedCollector(limit, groupSize, groupKeyResolver, allowedRIDs, excludedRIDs);
-    scan(queryDims, queryWeights, cursors, collector);
+    scan(queryDims, queryWeights, cursors, collector, guard);
 
     final HashMap<Object, GroupState> shortGroups = collector.possiblyShortGroups();
     if (!shortGroups.isEmpty()) {
@@ -272,7 +296,7 @@ public final class BmwScorer {
           groupKeyResolver, allowedRIDs, excludedRIDs);
       for (final Map.Entry<Object, GroupState> e : shortGroups.entrySet())
         refill.seed(e.getKey(), e.getValue().heap);
-      scan(queryDims, queryWeights, cursors, refill);
+      scan(queryDims, queryWeights, cursors, refill, guard);
       for (final Map.Entry<Object, RidScoreMinHeap> e : refill.groups.entrySet())
         shortGroups.get(e.getKey()).heap = e.getValue();
     }
@@ -299,6 +323,30 @@ public final class BmwScorer {
   public static List<RidScore> topKForGroups(final int[] queryDims, final float[] queryWeights, final CursorSource cursors,
       final Set<Object> groupKeys, final int groupSize, final float floor, final Function<RID, Object> groupKeyResolver,
       final Set<RID> allowedRIDs, final Set<RID> excludedRIDs) throws IOException {
+    return topKForGroups(queryDims, queryWeights, cursors, new FixedGroups(groupKeys, groupSize, floor), groupKeyResolver,
+        allowedRIDs, excludedRIDs, WorkGuard.forCommandDeadline(null));
+  }
+
+  /**
+   * The groups a fixed-group search fills, see {@link #topKForGroups}.
+   *
+   * @param keys     the groups to fill
+   * @param size     how many members each of them takes
+   * @param floor    the score above which a member matters, {@link Float#NEGATIVE_INFINITY} for none
+   */
+  public record FixedGroups(Set<Object> keys, int size, float floor) {
+  }
+
+  /**
+   * {@link #topKForGroups(int[], float[], CursorSource, Set, int, float, Function, Set, Set)} that stops with the abort of
+   * {@code guard} as soon as the scan sees it, see {@link #topK(int[], float[], DimCursor[], int, RID, RID, WorkGuard)}.
+   */
+  public static List<RidScore> topKForGroups(final int[] queryDims, final float[] queryWeights, final CursorSource cursors,
+      final FixedGroups groups, final Function<RID, Object> groupKeyResolver, final Set<RID> allowedRIDs,
+      final Set<RID> excludedRIDs, final WorkGuard guard) throws IOException {
+    final Set<Object> groupKeys = groups.keys();
+    final int groupSize = groups.size();
+    final float floor = groups.floor();
     if (groupKeyResolver == null)
       throw new IllegalArgumentException("groupKeyResolver must not be null");
     if (Float.isNaN(floor))
@@ -310,21 +358,23 @@ public final class BmwScorer {
 
     final FixedGroupsCollector collector = new FixedGroupsCollector(groupKeys, groupSize, floor, groupKeyResolver,
         allowedRIDs, excludedRIDs);
-    scan(queryDims, queryWeights, cursors, collector);
+    scan(queryDims, queryWeights, cursors, collector, guard);
     return collector.drain();
   }
 
   /** One full traversal: opens the cursors, scans them into {@code collector}, and closes them whatever happens. */
   private static void scan(final int[] queryDims, final float[] queryWeights, final CursorSource source,
-      final Collector collector) throws IOException {
+      final Collector collector, final WorkGuard guard) throws IOException {
     validate(queryDims, queryWeights);
+    // Before the cursors are opened and started: starting one decodes its first block
+    guard.check();
     final DimCursor[] cursors = source.open();
     try {
       if (cursors.length != queryDims.length)
         throw new IllegalArgumentException("queryDims, queryWeights, cursors must have the same length");
       final DimEntry[] terms = openTerms(queryWeights, cursors, null);
       if (terms.length > 0)
-        scan(terms, collector, null);
+        scan(terms, collector, null, guard);
     } finally {
       for (final DimCursor c : cursors)
         if (c != null)
@@ -346,8 +396,24 @@ public final class BmwScorer {
    * dominates everything else once the posting mass has been pruned away. The heap turns that into
    * O(aligned * log terms).
    */
-  private static void scan(final DimEntry[] terms, final Collector collector, final RID endExclusive) throws IOException {
+  private static void scan(final DimEntry[] terms, final Collector collector, final RID endExclusive, final WorkGuard guard)
+      throws IOException {
+    // Before the first posting is read: a scan that starts on a bound already reached never touches the index. Inside the
+    // loops below the guard is read every 1024 steps (WorkGuard.checkPeriodically), a step being one posting or one document.
+    guard.check();
+    final int window = GlobalConfiguration.SPARSE_VECTOR_SCORING_WINDOW.getValueAsInteger();
+    if (window > 0) {
+      scanWindowed(terms, collector, endExclusive, (Math.min(window, MAX_WINDOW) + 63) & ~63, guard);
+      return;
+    }
+    scanDocumentAtATime(terms, collector, endExclusive, guard);
+  }
+
+  private static void scanDocumentAtATime(final DimEntry[] terms, final Collector collector, final RID endExclusive,
+      final WorkGuard guard) throws IOException {
     final int n = terms.length;
+    // Counts the candidates handed to the scorer, for the throttled guard check: one per loop iteration
+    int steps = 0;
     // Keys are packed relative to the smallest bucket id any cursor starts on: cursors only move
     // forward, so no key this traversal will ever see has a smaller one (issue #8553).
     int base = Integer.MAX_VALUE;
@@ -391,9 +457,10 @@ public final class BmwScorer {
         // UNPACKABLE marker, so the collector and the cursors are exactly where a traversal on RIDs
         // would have them: it carries on from here on RID comparisons (issue #8553).
         WIDE_FALLBACKS.incrementAndGet();
-        scanWide(terms, collector, endExclusive);
+        scanWide(terms, collector, endExclusive, guard);
         return;
       }
+      guard.checkPeriodically(++steps);
       final float threshold = collector.threshold();
       if (splitDirty || threshold > lastThreshold) {
         lastThreshold = threshold;
@@ -461,6 +528,254 @@ public final class BmwScorer {
         splitDirty = true;
       }
     }
+  }
+
+  // ---------- window traversal (issue #9200) ----------
+
+  /** Upper cap of {@link GlobalConfiguration#SPARSE_VECTOR_SCORING_WINDOW}: the window array is 4 bytes per position. */
+  private static final int MAX_WINDOW = 1 << 20;
+
+  /** Size of the first window of a traversal; each window after it doubles, up to the configured size. */
+  private static final int INITIAL_WINDOW = 128;
+
+  /**
+   * Window MaxScore: the shape of Lucene's {@code MaxScoreBulkScorer}. The terms are split into essential and
+   * non-essential exactly as in {@link #scanDocumentAtATime}, but instead of keeping the essential cursors ordered by
+   * current RID, the traversal takes the smallest RID any essential cursor sits on as the start of a window of
+   * {@code windowSize} RID positions and, one term at a time, adds every posting of that term inside the window into a
+   * score array. No per-posting heap is kept: the cost of ordering the cursors, which dominated the document-at-a-time
+   * traversal on corpora where the essential set stays large, is gone. Each document that received a score then probes
+   * the non-essential terms from the highest ceiling down and is abandoned as soon as it cannot beat the threshold.
+   * <p>
+   * A tombstone adds nothing to its document's slot and does not mark it as touched (issue #9343). Documents are
+   * drained in ascending RID order, so the collector sees the same sequence as in the document-at-a-time traversal. The threshold is re-read per document and the split per window, never walked
+   * back. Falls to {@link #scanWide} on a RID the packed order cannot hold, like the other traversal.
+   */
+  private static void scanWindowed(final DimEntry[] terms, final Collector collector, final RID endExclusive,
+      final int windowSize, final WorkGuard guard) throws IOException {
+    final int n = terms.length;
+    // Counts the windows, the postings added to them and the documents drained from them, for the throttled guard check
+    int steps = 0;
+    int base = Integer.MAX_VALUE;
+    for (final DimEntry t : terms)
+      base = Math.min(base, t.cursor.currentBucketId());
+    final KeyMirror mirror = new KeyMirror(n, base);
+    final long endKey = endExclusive != null ?
+        SparseSegmentBuilder.packRidCeiling(endExclusive.getBucketId(), endExclusive.getPosition(), base) :
+        Long.MAX_VALUE;
+    final float[] prefix = new float[n + 1];
+    recomputePrefix(terms, prefix);
+    final long[] keys = mirror.keys;
+    for (int i = 0; i < n; i++)
+      mirror.sync(terms, i);
+
+    // Allocated lazily: a query that prunes everything away never pays for the arrays.
+    float[] scores = null;
+    long[] touched = null;
+    float[] blockMax = null;
+    RID[] blockEndOut = null;
+    // Windows start small and double up to windowSize: the threshold only exists once the first top-K documents have
+    // been collected, and an opening window as wide as the whole corpus would score everything before pruning could
+    // start (the same reason the classic traversal fills its heap from the first documents).
+    int currentWindow = Math.min(windowSize, INITIAL_WINDOW);
+    int split = 0;
+    boolean splitDirty = true;
+    float lastThreshold = Float.NEGATIVE_INFINITY;
+
+    while (true) {
+      if (mirror.overflow) {
+        WIDE_FALLBACKS.incrementAndGet();
+        scanWide(terms, collector, endExclusive, guard);
+        return;
+      }
+      guard.checkPeriodically(++steps);
+      final float threshold = collector.threshold();
+      if (splitDirty || threshold > lastThreshold) {
+        lastThreshold = threshold;
+        splitDirty = false;
+        while (split < n && prefix[split + 1] <= threshold)
+          split++;
+        if (split >= n)
+          return;
+      }
+
+      long windowStart = Long.MAX_VALUE;
+      for (int i = split; i < n; i++) {
+        final long key = keys[i];
+        if (key >= 0 && key < windowStart)
+          windowStart = key;
+      }
+      if (windowStart == Long.MAX_VALUE || windowStart >= endKey)
+        return;  // every essential term is exhausted, or the range is done.
+      final long windowEnd = Math.min(endKey,
+          windowStart > Long.MAX_VALUE - currentWindow ? Long.MAX_VALUE : windowStart + currentWindow);
+
+      // Block-Max: when even the best block of every essential term cannot lift a document of this stretch over the
+      // threshold, move the cursors past it without decoding a weight. Only worth asking once a threshold exists.
+      if (threshold > Float.NEGATIVE_INFINITY && prefix[split] <= threshold) {
+        if (blockMax == null) {
+          blockMax = new float[n];
+          blockEndOut = new RID[1];
+        }
+        if (trySkipWindow(terms, mirror, split, windowStart, windowEnd, prefix[split], threshold, blockMax, blockEndOut))
+          continue;
+      }
+
+      // Sized to the window in use and grown with it, so a query that ends after a few small windows never pays for the
+      // full-size array. Every slot is zeroed on drain, so a larger array starts clean.
+      if (scores == null || scores.length < currentWindow) {
+        scores = new float[currentWindow];
+        touched = new long[currentWindow >>> 6];
+      }
+
+      // Add the essential terms' postings of this window, one term at a time.
+      boolean exhaustedAny = false;
+      for (int i = split; i < n; i++) {
+        long key = keys[i];
+        if (key < 0 || key >= windowEnd)
+          continue;
+        final DimEntry t = terms[i];
+        final DimCursor c = t.cursor;
+        final float w = t.queryWeight;
+        while (true) {
+          final int offset = (int) (key - windowStart);
+          final int word = offset >>> 6;
+          final long bit = 1L << offset;
+          // A tombstone says only that THIS dim of this document is gone: it adds nothing and does not make the
+          // document a candidate, so a document whose other dims are live is still scored on them (issue #9343).
+          if (!c.isTombstone()) {
+            if ((touched[word] & bit) == 0L)
+              scores[offset] = w * c.currentWeight();
+            else
+              scores[offset] += w * c.currentWeight();
+            touched[word] |= bit;
+          }
+          // A window holds up to a million positions, so a term can add that many postings between two windows
+          guard.checkPeriodically(++steps);
+          c.advance();
+          mirror.sync(terms, i);
+          key = keys[i];
+          if (key < 0 || key >= windowEnd)
+            break;
+        }
+        if (key < 0)
+          exhaustedAny |= t.clearSigma();
+      }
+
+      // Drain in ascending RID order; every slot is zeroed on the way out so the arrays are reusable.
+      final float nonEssentialCeiling = prefix[split];
+      final int words = (currentWindow + 63) >>> 6;
+      if (currentWindow < windowSize)
+        currentWindow = Math.min(windowSize, currentWindow << 1);
+      for (int word = 0; word < words; word++) {
+        long bits = touched[word];
+        if (bits == 0L)
+          continue;
+        touched[word] = 0L;
+        while (bits != 0L) {
+          final int offset = (word << 6) + Long.numberOfTrailingZeros(bits);
+          bits &= bits - 1;
+          final float essentialScore = scores[offset];
+          scores[offset] = 0.0f;
+          guard.checkPeriodically(++steps);
+          scoreWindowDocument(terms, mirror, split, prefix, nonEssentialCeiling, windowStart + offset, essentialScore,
+              collector);
+        }
+      }
+
+      if (exhaustedAny) {
+        recomputePrefix(terms, prefix);
+        splitDirty = true;
+      }
+    }
+  }
+
+  /**
+   * The Block-Max half of the window traversal. Takes, for every essential term with a posting inside the window, the
+   * maximum of the block its cursor sits in, and shortens the stretch to the earliest block end so that every term's
+   * bound covers all of it. If the ceiling of the non-essential terms plus those maxima cannot beat {@code threshold},
+   * no document of {@code [windowStart, skipEnd)} can: the essential cursors are sought to {@code skipEnd} and the
+   * stretch is never decoded.
+   *
+   * @return true if a stretch was skipped (progress is guaranteed: {@code skipEnd} is past {@code windowStart}).
+   */
+  private static boolean trySkipWindow(final DimEntry[] terms, final KeyMirror mirror, final int split,
+      final long windowStart, final long windowEnd, final float nonEssentialCeiling, final float threshold,
+      final float[] blockMax, final RID[] blockEndOut) throws IOException {
+    final long[] keys = mirror.keys;
+    final int base = mirror.baseBucketId;
+    long skipEnd = windowEnd;
+    for (int i = split; i < terms.length; i++) {
+      final long key = keys[i];
+      if (key < 0 || key >= windowEnd)
+        continue;
+      blockMax[i] = terms[i].cursor.blockBoundsAt(SparseSegmentBuilder.unpackBucketId(key, base),
+          SparseSegmentBuilder.unpackPosition(key), blockEndOut);
+      final RID be = blockEndOut[0];
+      if (be == null)
+        continue;  // no finite block boundary (memtable or loose source): its bound holds for the whole stretch.
+      final long endKey = SparseSegmentBuilder.packRidCeiling(be.getBucketId(), be.getPosition(), base);
+      if (endKey == SparseSegmentBuilder.UNPACKABLE)
+        return false;
+      if (endKey + 1 < skipEnd)
+        skipEnd = endKey + 1;  // the key after the block's last RID
+    }
+
+    float bound = nonEssentialCeiling;
+    for (int i = split; i < terms.length; i++) {
+      final long key = keys[i];
+      if (key < 0 || key >= skipEnd)
+        continue;
+      bound += terms[i].queryWeight * blockMax[i];
+      if (bound > threshold)
+        return false;
+    }
+
+    final int targetBucketId = SparseSegmentBuilder.unpackBucketId(skipEnd, base);
+    final long targetPosition = SparseSegmentBuilder.unpackPosition(skipEnd);
+    for (int i = split; i < terms.length; i++) {
+      final long key = keys[i];
+      if (key < 0 || key >= skipEnd)
+        continue;
+      terms[i].cursor.seekTo(targetBucketId, targetPosition);
+      mirror.sync(terms, i);
+    }
+    return true;
+  }
+
+  /** Probes the non-essential terms for one document of the window and collects it if it still beats the threshold. */
+  private static void scoreWindowDocument(final DimEntry[] terms, final KeyMirror mirror, final int split,
+      final float[] prefix, final float nonEssentialCeiling, final long candidateKey, final float essentialScore,
+      final Collector collector) throws IOException {
+    final float threshold = collector.threshold();
+    if (essentialScore + nonEssentialCeiling <= threshold)
+      return;
+    final int candidateBucketId = SparseSegmentBuilder.unpackBucketId(candidateKey, mirror.baseBucketId);
+    final long candidatePosition = SparseSegmentBuilder.unpackPosition(candidateKey);
+    final RID candidate = new RID(candidateBucketId, candidatePosition);
+    if (!collector.accepts(candidate))
+      return;
+    final long[] keys = mirror.keys;
+    float score = essentialScore;
+    for (int i = split - 1; i >= 0; i--) {
+      if (score + prefix[i + 1] <= threshold)
+        return;
+      long key = keys[i];
+      if (key < 0)
+        continue;
+      if (key < candidateKey) {
+        terms[i].cursor.seekTo(candidateBucketId, candidatePosition);
+        mirror.sync(terms, i);
+        key = keys[i];
+      }
+      if (key != candidateKey)
+        continue;
+      final DimCursor c = terms[i].cursor;
+      if (c.isTombstone())
+        continue;  // this dim of the document is gone, its other dims still count (issue #9343)
+      score += terms[i].queryWeight * c.currentWeight();
+    }
+    collector.collect(candidate, score);
   }
 
   /**
@@ -576,14 +891,15 @@ public final class BmwScorer {
       final int alignedCount, final int split, final float[] prefix, final long candidateKey, final float threshold,
       final Collector collector) throws IOException {
     final long[] keys = mirror.keys;
-    boolean alive = true;
+    // A tombstone removes one dim of one document, not the document (issue #9343): it adds nothing to the score, and
+    // a candidate with no live essential posting is dropped, since its non-essential terms alone cannot beat the threshold.
+    boolean alive = false;
     float score = 0.0f;
     for (int j = 0; j < alignedCount; j++) {
       final DimEntry t = terms[aligned[j]];
-      if (t.cursor.isTombstone()) {
-        alive = false;
-        break;
-      }
+      if (t.cursor.isTombstone())
+        continue;
+      alive = true;
       score += t.queryWeight * t.cursor.currentWeight();
     }
 
@@ -622,10 +938,8 @@ public final class BmwScorer {
         if (key != candidateKey)
           continue;  // this term holds no posting for this document (or just ran out).
         final DimCursor c = terms[i].cursor;
-        if (c.isTombstone()) {
-          alive = false;
-          break;
-        }
+        if (c.isTombstone())
+          continue;  // this dim of the document is gone, its other dims still count (issue #9343)
         score += terms[i].queryWeight * c.currentWeight();
       }
       if (alive)
@@ -831,13 +1145,15 @@ public final class BmwScorer {
    * only runs on RIDs no real bucket produces: a traversal spanning more than a million bucket ids, or a position past
    * {@code 2^42}. It picks up the cursors and the collector exactly where the packed traversal left them.
    */
-  private static void scanWide(final DimEntry[] terms, final Collector collector, final RID endExclusive)
-      throws IOException {
+  private static void scanWide(final DimEntry[] terms, final Collector collector, final RID endExclusive,
+      final WorkGuard guard) throws IOException {
     final int n = terms.length;
     final float[] prefix = new float[n + 1];
     recomputePrefix(terms, prefix);
     int split = 0;
+    int steps = 0;
     while (true) {
+      guard.checkPeriodically(++steps);
       final float threshold = collector.threshold();
       while (split < n && prefix[split + 1] <= threshold)
         split++;
@@ -861,15 +1177,14 @@ public final class BmwScorer {
       if (endExclusive != null && SparseSegmentBuilder.compareRid(minBucketId, minPosition, endExclusive) >= 0)
         return;
 
-      boolean alive = true;
+      boolean alive = false;
       float score = 0.0f;
       for (int i = split; i < n; i++) {
         final DimCursor c = terms[i].cursor;
         if (!c.isExhausted() && c.currentBucketId() == minBucketId && c.currentPosition() == minPosition) {
-          if (c.isTombstone()) {
-            alive = false;
-            break;
-          }
+          if (c.isTombstone())
+            continue;  // one dim of the document is gone, not the document (issue #9343)
+          alive = true;
           score += terms[i].queryWeight * c.currentWeight();
         }
       }
@@ -891,10 +1206,8 @@ public final class BmwScorer {
             c.seekTo(minBucketId, minPosition);
           if (c.isExhausted() || c.currentBucketId() != minBucketId || c.currentPosition() != minPosition)
             continue;
-          if (c.isTombstone()) {
-            alive = false;
-            break;
-          }
+          if (c.isTombstone())
+            continue;
           score += terms[i].queryWeight * c.currentWeight();
         }
         if (alive)
@@ -1117,6 +1430,9 @@ public final class BmwScorer {
     @Override
     public void collect(final RID rid, final float score) {
       final Object groupKey = groupKeyResolver.apply(rid);
+      // A record the resolver could not read right now belongs to no group (issue #10002): it must not take a slot
+      if (groupKey == GroupAdmissionState.UNRESOLVED)
+        return;
       GroupState group = groups.get(groupKey);
       boolean stateChanged;
       if (group != null) {

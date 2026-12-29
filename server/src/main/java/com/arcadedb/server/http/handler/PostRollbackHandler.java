@@ -74,4 +74,16 @@ public class PostRollbackHandler extends DatabaseAbstractHandler {
   protected boolean mustExecuteOnWorkerThread(final HttpServerExchange exchange) {
     return carriesSessionId(exchange);
   }
+
+  /** Ends the session, so it must be answered even when a failed command already rolled the transaction back (issue #9006). */
+  @Override
+  protected boolean endsSession() {
+    return true;
+  }
+
+  /** Manages a session or answers a probe: never held behind the queries in the admission gate (issue #9518). */
+  @Override
+  protected boolean goesThroughAdmissionGate() {
+    return false;
+  }
 }

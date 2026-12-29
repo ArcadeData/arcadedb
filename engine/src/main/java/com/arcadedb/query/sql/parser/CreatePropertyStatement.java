@@ -22,15 +22,19 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.Identifiable;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.database.ExistingRecordsCheck;
+import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.*;
 import java.util.stream.Collectors;
@@ -60,65 +64,148 @@ public class CreatePropertyStatement extends DDLStatement {
     return true;
   }
 
+  /**
+   * Resolves a {@code $variable} type name into a local, never into {@code typeName}: a parsed statement is cached and
+   * shared by every execution of its text, concurrent ones included, so a resolution written into the field (and put
+   * back afterwards) could be read by an overlapping execution as its own type (issue #9741).
+   */
   @Override
   public ResultSet executeDDL(final CommandContext context) {
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    final String typeName = resolveTypeName(context);
     final ResultInternal result = new ResultInternal(context.getDatabase());
     result.setProperty("operation", "create property");
-    result.setProperty("typeName", typeName.getStringValue());
+    result.setProperty("typeName", typeName);
     result.setProperty("propertyName", propertyName.getStringValue());
     if (ofType != null)
       result.setProperty("of", ofType.getStringValue());
-    executeInternal(context, result);
+    executeResolved(context, typeName, result);
     final InternalResultSet rs = new InternalResultSet();
     rs.add(result);
     return rs;
   }
 
-  private void executeInternal(final CommandContext context, final ResultInternal result) {
-    final Database db = context.getDatabase();
-    Identifier prevType= typeName;
-    if (typeName.getStringValue().startsWith("$")) {
-      String variable = (String) context.getVariable(typeName.getStringValue());
-      typeName = new Identifier(variable);
-    }
+  private String resolveTypeName(final CommandContext context) {
+    final String declared = typeName.getStringValue();
+    if (!declared.startsWith("$"))
+      return declared;
+    final Object resolved = context.getVariable(declared);
+    if (resolved == null)
+      throw new CommandSemanticException("Variable '" + declared + "' naming the type of the property is not defined");
+    return resolved.toString();
+  }
 
-    final DocumentType typez = db.getSchema().getType(typeName.getStringValue());
+  private void executeResolved(final CommandContext context, final String typeName, final ResultInternal result) {
+    final Database db = context.getDatabase();
+    final DocumentType typez = db.getSchema().getType(typeName);
     if (typez == null)
-      throw new CommandExecutionException("Type '" + typeName.getStringValue() + "' not found");
+      throw new SchemaException("Type '" + typeName + "' not found");
 
     if (ifNotExists) {
       if (typez.existsPolymorphicProperty(propertyName.getStringValue())) {
         // Same row as the creating path, with created=false telling the two apart (issue #7143).
         result.setProperty("created", false);
-        typeName = prevType;
         return;
       }
     } else if (typez.existsProperty(propertyName.getStringValue()))
-      throw new CommandExecutionException("Property '" + typeName.getStringValue() + "." + propertyName.getStringValue() + "' already exists");
+      throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
+          "Property '" + typeName + "." + propertyName.getStringValue() + "' already exists");
 
     final Type type = Type.valueOf(propertyType.getStringValue().toUpperCase(Locale.ENGLISH));
 
-    // CREATE IT LOCALLY
+    // The CUSTOM values are read before the property exists: a value the statement refuses (one that needs a record, issue #12809)
+    // must not leave the property it was declared on behind, and a user expression never runs under the write lock the frame below holds
+    final Map<String, Object> customValues = evaluateCustomProperties(context);
     final String ofTypeAsString = ofType != null ? ofType.getStringValue() : null;
-    final Property internalProp = typez.createProperty(propertyName.getStringValue(), type, ofTypeAsString);
-    result.setProperty("created", true);
-    for (final CreatePropertyAttributeStatement attr : attributes) {
-      final Object val = attr.setOnProperty(internalProp, context);
-      result.setProperty(attr.settingName.getStringValue(), val);
-    }
+    // An OF naming no type is refused before the frame below opens: the frame publishes the schema when it closes, even after a refusal,
+    // so a statement refused before it changed anything published an unchanged schema, one Raft schema entry for nothing (issue #12958)
+    if (ofTypeAsString != null && isOfATypeTheSchemaDoesNotDefine(db, type, ofTypeAsString))
+      throw new SchemaException("Error on set property " + typeName + "." + propertyName.getStringValue() + " " + type + " type to '"
+          + ofTypeAsString + "' because the type is not defined");
+    // The values of the attributes are computed here too, for the same reason: an expression of an attribute can be a registered function,
+    // which may wait for work that needs the write lock the frame below holds
+    final List<Object> attributeValues = new ArrayList<>(attributes.size());
+    for (final CreatePropertyAttributeStatement attr : attributes)
+      attributeValues.add(attr.evaluate(context));
 
-    if (!customProperties.isEmpty()) {
-      final Map<String, Object> applied = new LinkedHashMap<>();
-      for (final Map.Entry<Identifier, Expression> entry : customProperties.entrySet()) {
-        final String key = entry.getKey().getStringValue();
-        final Object value = entry.getValue().execute((Identifiable) null, context);
-        internalProp.setCustomValue(key, value);
-        applied.put(key, value);
+    // ONE SCHEMA PUBLICATION FOR THE WHOLE STATEMENT, as for CREATE TYPE (issue #10147): the property, each attribute, the check of the
+    // stored records and the CUSTOM values used to be a publication of schema.json of their own, so a process that died between them left
+    // the property created without the attributes the statement asked for (MANDATORY, READONLY, REGEXP, MIN, MAX), and the retry of the
+    // statement was refused because the property exists. Nothing is written until the frame ends, and a refusal inside it is undone
+    // before it ends, so the file holds the schema as it was or the property with everything the statement set
+    context.getDatabase().getSchema().bulkChange(() -> {
+      // CREATE IT LOCALLY
+      final Property internalProp;
+      try {
+        internalProp = typez.createProperty(propertyName.getStringValue(), type, ofTypeAsString);
+      } catch (final AlreadyExistsException e) {
+        // The check above ran outside the schema write lock: a concurrent statement can create the property between it
+        // and the creation, which re-checks under the lock. IF NOT EXISTS answers the same row as when it saw the property
+        // (issue #11040)
+        if (ifNotExists && typez.existsPolymorphicProperty(propertyName.getStringValue())) {
+          result.setProperty("created", false);
+          return;
+        }
+        throw e;
       }
-      result.setProperty("custom", applied);
-    }
+      result.setProperty("created", true);
+      try {
+        for (int i = 0; i < attributes.size(); i++) {
+          final CreatePropertyAttributeStatement attr = attributes.get(i);
+          final Object val = attr.applyToProperty(internalProp, attributeValues.get(i));
+          result.setProperty(attr.settingName.getStringValue(), val);
+        }
 
-    typeName = prevType;
+        // The documentation promises that the creation fails over incompatible stored data (#9112), and the planners trust
+        // MANDATORY + NOTNULL to mean that an index on the property holds every record (#8943)
+        ExistingRecordsCheck.requireDeclaration(db, typez, internalProp);
+
+        // Inside the compensation too: the property refuses a CUSTOM value only once it exists (one nested deeper than a schema file
+        // can hold), and a refusal after the frame's last undo would close the frame normally and publish the property without it
+        // All of them in one copy of the property's map: set one by one, each copies the values before it, under the write lock
+        // (#14831)
+        if (internalProp instanceof LocalProperty local)
+          local.setCustomValues(customValues, null);
+        else
+          for (final Map.Entry<String, Object> entry : customValues.entrySet())
+            internalProp.setCustomValue(entry.getKey(), entry.getValue());
+      } catch (final RuntimeException e) {
+        // LEAVE THE SCHEMA AS IT WAS BEFORE THE STATEMENT
+        try {
+          typez.dropProperty(propertyName.getStringValue());
+        } catch (final RuntimeException dropFailure) {
+          e.addSuppressed(dropFailure);
+        }
+        throw e;
+      }
+
+      if (!customValues.isEmpty())
+        result.setProperty("custom", new LinkedHashMap<>(customValues));
+    });
+  }
+
+  /**
+   * The rule {@code LocalProperty.resolveOfType} applies when the property is created: the OF of a LINK or an EMBEDDED names a type, the
+   * OF of a LIST or a MAP names a scalar type or a type. Any other kind keeps its OF as it is.
+   */
+  private static boolean isOfATypeTheSchemaDoesNotDefine(final Database db, final Type type, final String ofType) {
+    if (type == Type.LIST || type == Type.MAP) {
+      if (Type.getTypeByName(ofType) != null)
+        return false;
+    } else if (type != Type.LINK && type != Type.EMBEDDED)
+      return false;
+    return !db.getSchema().existsType(ofType);
+  }
+
+  /** The {@code CUSTOM} values of the statement, computed, in the order they were declared. */
+  private Map<String, Object> evaluateCustomProperties(final CommandContext context) {
+    if (customProperties.isEmpty())
+      return Map.of();
+    final Map<String, Object> evaluated = new LinkedHashMap<>();
+    for (final Map.Entry<Identifier, Expression> entry : customProperties.entrySet())
+      evaluated.put(entry.getKey().getStringValue(), PropertyAttributeValues.evaluateConstant(entry.getValue(), context));
+    return evaluated;
   }
 
   @Override

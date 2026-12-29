@@ -386,6 +386,49 @@ class MCPTransportConformanceTest extends BaseGraphServerTest {
   }
 
   @Test
+  void batchSizeIsLimited() throws Exception {
+    final Response atTheLimit = post(batchOfZeros(MCPDispatcher.MAX_BATCH_ELEMENTS), null);
+    assertThat(atTheLimit.status).isEqualTo(200);
+    assertThat(new JSONArray(atTheLimit.body).length()).isEqualTo(MCPDispatcher.MAX_BATCH_ELEMENTS);
+
+    final Response over = post(batchOfZeros(MCPDispatcher.MAX_BATCH_ELEMENTS + 1), null);
+    assertThat(over.status).isEqualTo(200);
+    final JSONObject error = new JSONObject(over.body).getJSONObject("error");
+    assertThat(error.getInt("code")).isEqualTo(-32600);
+    assertThat(error.getString("message")).contains("batch too large");
+  }
+
+  @Test
+  void disabledEndpointAnswersABatchOnce() throws Exception {
+    MCPPlugin.of(getServer(0)).getConfiguration().setEnabled(false);
+
+    final Response response = post(batchOfZeros(1_000), null);
+
+    assertThat(response.status).isEqualTo(503);
+    assertThat(new JSONObject(response.body).getJSONObject("error").getString("message")).contains("disabled");
+  }
+
+  @Test
+  void userNotAllowedAnswersABatchOnce() throws Exception {
+    MCPPlugin.of(getServer(0)).getConfiguration().setAllowedUsers(List.of("somebodyElse"));
+
+    final Response response = post("[1,{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}]", null);
+
+    assertThat(response.status).isEqualTo(403);
+    assertThat(new JSONObject(response.body).getJSONObject("error").getString("message")).contains("not authorized");
+  }
+
+  @Test
+  void stdioLimitsTheBatchSize() throws Exception {
+    final JSONObject response = new JSONObject(runStdio(batchOfZeros(MCPDispatcher.MAX_BATCH_ELEMENTS + 1) + "\n").trim());
+    assertThat(response.getJSONObject("error").getString("message")).contains("batch too large");
+  }
+
+  private static String batchOfZeros(final int elements) {
+    return "[" + "0,".repeat(elements - 1) + "0]";
+  }
+
+  @Test
   void malformedArrayBodyIsReportedAsAParseError() throws Exception {
     // A body that starts as an array but does not parse must not be mistaken for an empty request: the MCP
     // endpoint answers the JSON-RPC parse error (-32700) over HTTP 200.
@@ -394,6 +437,18 @@ class MCPTransportConformanceTest extends BaseGraphServerTest {
     assertThat(response.status).isEqualTo(200);
     final JSONObject json = new JSONObject(response.body);
     assertThat(json.getJSONObject("error").getInt("code")).isEqualTo(-32700);
+  }
+
+  @Test
+  void malformedObjectBodyIsReportedAsAParseErrorNotAnHttpError() throws Exception {
+    // The shared request pipeline answers an unparseable body with HTTP 400 for every other route (issue #10395); JSON-RPC has
+    // an error of its own for it, so this endpoint opts out and keeps answering -32700 over HTTP 200.
+    for (final String body : new String[] { "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":", "not json", "123" }) {
+      final Response response = post(body, null);
+
+      assertThat(response.status).as(body).isEqualTo(200);
+      assertThat(new JSONObject(response.body).getJSONObject("error").getInt("code")).as(body).isEqualTo(-32700);
+    }
   }
 
   @Test

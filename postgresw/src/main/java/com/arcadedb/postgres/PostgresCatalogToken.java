@@ -302,8 +302,8 @@ class PostgresCatalogToken {
 
   /**
    * The token a bound parameter value stands for, so that a query carrying {@code $1} can be answered as if
-   * the client had written the value inline. Returns null for a value with no literal form - a NULL, or an
-   * array - which leaves the placeholder in place and the predicate around it unread.
+   * the client had written the value inline. Returns null for a value with no literal form - an array - which
+   * leaves the placeholder in place and the predicate around it unread, and for a NULL, which the catalog writes as the keyword.
    */
   static PostgresCatalogToken literal(final Object value) {
     if (value == null)
@@ -315,5 +315,15 @@ class PostgresCatalogToken {
     if (value instanceof Boolean b)
       return new PostgresCatalogToken(Type.IDENTIFIER, b ? "TRUE" : "FALSE");
     return null;
+  }
+
+  /** An operator token, for a spelling rewritten to its plain form (issue #10228's {@code OPERATOR(pg_catalog.=)}). */
+  static PostgresCatalogToken symbol(final String text) {
+    return new PostgresCatalogToken(Type.SYMBOL, text);
+  }
+
+  /** A keyword token, for an operator whose plain form is a keyword: {@code ~~} is {@code LIKE}. */
+  static PostgresCatalogToken keyword(final String text) {
+    return new PostgresCatalogToken(Type.IDENTIFIER, text);
   }
 }

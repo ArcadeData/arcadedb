@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.ResultSet;
 
@@ -254,7 +255,7 @@ class CypherMissingFunctionsTest {
   @Test
   void collSumNonNumericElement() {
     assertThatThrownBy(() -> database.query("opencypher", "RETURN coll.sum([1, 2, 'x']) AS result").hasNext())
-        .isInstanceOf(CommandSemanticException.class);
+        .isInstanceOf(TypeMismatchException.class);
   }
 
   @Test
@@ -283,7 +284,7 @@ class CypherMissingFunctionsTest {
   @Test
   void collAvgNonNumericElement() {
     assertThatThrownBy(() -> database.query("opencypher", "RETURN coll.avg([1, 2, 'x']) AS result").hasNext())
-        .isInstanceOf(CommandSemanticException.class);
+        .isInstanceOf(TypeMismatchException.class);
   }
 
   @Test
@@ -323,14 +324,14 @@ class CypherMissingFunctionsTest {
   }
 
   @Test
-  void collUnionDedupsByTypeAndValue() {
-    // Dedup is by object equality, so an integer and a float of the same numeric value are NOT collapsed -
-    // e.g. coll.union([1], [1.0]) keeps both. Documented here since it's an easy surprise coming from Neo4j.
+  void collUnionDedupsByCypherEquality() {
+    // Dedup follows Cypher's =, so an integer and a float of the same numeric value collapse: coll.union([1], [1.0])
+    // keeps the first one met (issue #8561).
     final ResultSet rs = database.query("opencypher", "RETURN coll.union([1], [1.0]) AS result");
     assertThat(rs.hasNext()).isTrue();
     @SuppressWarnings("unchecked")
     final List<Object> result = rs.next().getProperty("result");
-    assertThat(result).hasSize(2);
+    assertThat(result).hasSize(1);
   }
 
   @Test
@@ -418,14 +419,14 @@ class CypherMissingFunctionsTest {
   }
 
   @Test
-  void collToSetDedupsByTypeAndValue() {
-    // Same caveat as coll.union/coll.distinct: dedup is by object equality, so an integer and a float of the
-    // same numeric value are NOT collapsed. Pinned here so the whole coll.* namespace stays consistent.
+  void collToSetDedupsByCypherEquality() {
+    // Dedup follows Cypher's =, like DISTINCT and coll.union/coll.distinct: an integer and a float of the same
+    // numeric value collapse, and the first one met is kept (issue #8561).
     final ResultSet rs = database.query("opencypher", "RETURN coll.toSet([1, 1.0]) AS result");
     assertThat(rs.hasNext()).isTrue();
     @SuppressWarnings("unchecked")
     final List<Object> result = rs.next().getProperty("result");
-    assertThat(result).hasSize(2);
+    assertThat(result).hasSize(1);
   }
 
   @Test
@@ -437,10 +438,10 @@ class CypherMissingFunctionsTest {
   @Test
   void collToSetNonListArgument() {
     // A non-list argument is the caller's mistake, so since issue #6403 coll.* raises the same
-    // CommandSemanticException (HTTP 400) the Cypher list builtins do, with their "Type mismatch" wording,
+    // TypeMismatchException (HTTP 400) the Cypher list builtins do, with their "Type mismatch" wording,
     // rather than the CommandExecutionException (HTTP 500) it used to raise with its own wording.
     assertThatThrownBy(() -> database.query("opencypher", "RETURN coll.toSet('not a list') AS result").hasNext())
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("Type mismatch: coll.toSet() expects a LIST<ANY> argument but got STRING");
   }
 
@@ -541,7 +542,7 @@ class CypherMissingFunctionsTest {
   void collPairsMinNonListArgument() {
     // Same reclassification as coll.toSet above (issue #6403).
     assertThatThrownBy(() -> database.query("opencypher", "RETURN coll.pairsMin('not a list') AS result").hasNext())
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("Type mismatch: coll.pairsMin() expects a LIST<ANY> argument but got STRING");
   }
 

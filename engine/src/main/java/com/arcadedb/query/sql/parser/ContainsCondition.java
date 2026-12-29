@@ -20,8 +20,10 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.FilterVerdictCache;
 import com.arcadedb.query.sql.executor.IndexSearchInfo;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.QueryOperatorEquals;
@@ -29,6 +31,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.utility.CollectionUtils;
 
+import java.lang.reflect.Array;
 import java.util.*;
 
 public class ContainsCondition extends BooleanExpression {
@@ -36,12 +39,29 @@ public class ContainsCondition extends BooleanExpression {
   public Expression        left;
   public Expression        right;
   public BooleanExpression condition;
+  /**
+   * Set by the planner on the key condition of a BY ITEM index whose items can be nested lists or maps: a one-item operand is
+   * looked up as its item AND as the nested list it spells, the two elements {@link #execute(Object, Object)} accepts for it
+   * (issue #11730).
+   */
+  public boolean           lookUpWholeOperand;
+  // DERIVED FROM condition ON FIRST USE: WHETHER ITS VERDICT ON A RECORD CAN BE REMEMBERED (FilterVerdictCache, ISSUE #13963).
+  // TRANSIENT SO THE AST INSPECTOR DOES NOT WALK IT AND copy() DOES NOT CARRY IT
+  private transient volatile Boolean conditionCacheable;
 
   public ContainsCondition() {
   }
 
-  public boolean execute(final Object left, Object right) {
-    if (isArray(right) && !(right instanceof byte[]))
+  public boolean execute(final Object left, final Object right) {
+    return execute(left, right, null);
+  }
+
+  /**
+   * {@link #execute(Object, Object)} in {@code database}, which reads a string item compared with a date in its
+   * {@code arcadedb.dateFormat} / {@code arcadedb.dateTimeFormat} (issue #14885).
+   */
+  public boolean execute(final Object left, Object right, final Database database) {
+    if (MultiValue.isSequenceArray(right))
       // Normalize an array right-hand side - the result of a second split(), a parameter bound to a Java array -
       // to a List, so it is answered exactly as the equivalent List right-hand side is. An array satisfies neither
       // `instanceof Collection` nor `instanceof Iterable`, so it used to skip every branch below and be compared as
@@ -60,7 +80,7 @@ public class ContainsCondition extends BooleanExpression {
       // semantics as a Collection below (issue #6984). Deliberately recurses into the Collection branch rather
       // than delegating straight to MultiValue.contains(): the Collection branch also unwraps a single-item
       // Result/Identifiable on the right-hand side, and a direct delegation would silently drop that behavior.
-      return execute(CollectionUtils.arrayToList(left), right);
+      return execute(CollectionUtils.arrayToList(left), right, database);
 
     if (left instanceof Collection) {
       if (right instanceof Collection) {
@@ -71,7 +91,7 @@ public class ContainsCondition extends BooleanExpression {
             if (((Collection<?>) left).contains(propValue))
               return true;
           }
-          if (((Collection<?>) left).contains(item))
+          if (containsValue((Collection<?>) left, item, database))
             return true;
 
           if (item instanceof Result)
@@ -84,7 +104,7 @@ public class ContainsCondition extends BooleanExpression {
         // A multi-item collection on the right is looked for as ONE element of the left-hand collection, which is
         // what `test CONTAINS [1]` means for a row holding `test = [[1]]`. The single-item unwrapping above is the
         // deliberate exception, for the one-row sub-query case.
-        return MultiValue.contains(left, right);
+        return containsValue((Collection<?>) left, right, database);
       }
 
       if (right instanceof Iterable)
@@ -93,12 +113,16 @@ public class ContainsCondition extends BooleanExpression {
       if (right instanceof Iterator<?> iterator) {
         while (iterator.hasNext()) {
           final Object next = iterator.next();
-          if (!((Collection<?>) left).contains(next))
+          if (!containsValue((Collection<?>) left, next, database))
             return false;
         }
       }
+      // A nested list or map is an element of its own kind, as containsValue() reads it for a list operand: `[[3]] CONTAINS 3`
+      // asked whether the element [3] "=" 3, which the scalar-into-list conversion of "=" answers true, while the BY ITEM index
+      // holds no entry 3 for that row (issue #11730). The operand is no collection here, so a nested list is never the element
+      final boolean rightIsMap = right instanceof Map;
       for (final Object o : (Collection<?>) left) {
-        if (equalsInContainsSpace(o, right))
+        if (!(o instanceof List) && (o instanceof Map) == rightIsMap && equalsInContainsSpace(o, right, database))
           return true;
       }
       return false;
@@ -112,7 +136,8 @@ public class ContainsCondition extends BooleanExpression {
 
     if (leftIterator != null) {
       if (!(right instanceof Iterable))
-        right = Set.of(right);
+        // singleton, not Set.of: the operand can be null, and the loop below compares two nulls as equal (#13401)
+        right = Collections.singleton(right);
 
       right = ((Iterable<?>) right).iterator();
 
@@ -143,6 +168,16 @@ public class ContainsCondition extends BooleanExpression {
     return false;
   }
 
+  /** The verdicts of {@code condition} on records, remembered for the execution, or {@code null} when they cannot be. */
+  private FilterVerdictCache verdictCache(final CommandContext context) {
+    Boolean cacheable = conditionCacheable;
+    if (cacheable == null) {
+      cacheable = FilterVerdictCache.isCacheable(condition);
+      conditionCacheable = cacheable;
+    }
+    return cacheable ? FilterVerdictCache.of(context) : null;
+  }
+
   @Override
   public boolean isCacheable() {
     if (left != null && !left.isCacheable()) {
@@ -158,11 +193,37 @@ public class ContainsCondition extends BooleanExpression {
     return value != null && value.getClass().isArray();
   }
 
-  private boolean equalsInContainsSpace(final Object left, final Object right) {
+  /**
+   * True when the collection holds the value. A list or map is looked for as ONE element, compared under the numeric rule of
+   * {@code =} (a stored {@code [1L, 2L]} is the {@code [1, 2]} searched for) after the {@code Collection.contains()} that settles
+   * every identical element (issue #10448).
+   */
+  private static boolean containsValue(final Collection<?> collection, final Object value, final Database database) {
+    if (collection.contains(value))
+      return true;
+    if (!(value instanceof List || value instanceof Map)) {
+      // A scalar is an element by the rule of the scalar `=`, as `tags CONTAINS 1L` already reads it: Java equals() made
+      // `tags CONTAINS [1L]` (a one-item operand, a long[] parameter) miss the stored Integer 1, which the index found (#10757)
+      if (value == null)
+        return false;
+      for (final Object o : collection)
+        if (o != null && !(o instanceof List || o instanceof Map) && QueryOperatorEquals.equalsAgainstConstant(database, o, value, null))
+          return true;
+      return false;
+    }
+    // only an element of the same kind can be that list or map: anything else was never equal to it, and is not asked
+    final boolean list = value instanceof List;
+    for (final Object o : collection)
+      if ((list ? o instanceof List : o instanceof Map) && QueryOperatorEquals.equalsAgainstConstant(database, o, value, null))
+        return true;
+    return false;
+  }
+
+  private static boolean equalsInContainsSpace(final Object left, final Object right, final Database database) {
     if (left == null && right == null)
       return true;
     else
-      return QueryOperatorEquals.equals(left, right);
+      return QueryOperatorEquals.equalsAgainstConstant(database, left, right, null);
   }
 
   @Override
@@ -170,15 +231,16 @@ public class ContainsCondition extends BooleanExpression {
     final Object leftValue = left.execute(currentRecord, context);
     if (right != null) {
       final Object rightValue = right.execute(currentRecord, context);
-      return execute(leftValue, rightValue);
+      return execute(leftValue, rightValue, context.getDatabase());
     } else {
       if (!MultiValue.isMultiValue(leftValue))
         return false;
 
+      final FilterVerdictCache verdicts = verdictCache(context);
       final Iterator<?> iter = MultiValue.getMultiValueIterator(leftValue);
       while (iter.hasNext()) {
         final Object item = iter.next();
-        if (item instanceof Identifiable && isTrue(condition.evaluate((Identifiable) item, context)))
+        if (item instanceof Identifiable identifiable && FilterVerdictCache.matches(condition, identifiable, verdicts, context))
           return true;
         else if (item instanceof Result && isTrue(condition.evaluate((Result) item, context)))
           return true;
@@ -194,15 +256,16 @@ public class ContainsCondition extends BooleanExpression {
     final Object leftValue = left.execute(currentRecord, context);
     if (right != null) {
       final Object rightValue = right.execute(currentRecord, context);
-      return execute(leftValue, rightValue);
+      return execute(leftValue, rightValue, context.getDatabase());
     } else {
       if (!MultiValue.isMultiValue(leftValue))
         return false;
 
+      final FilterVerdictCache verdicts = verdictCache(context);
       final Iterator<?> iter = MultiValue.getMultiValueIterator(leftValue);
       while (iter.hasNext()) {
         final Object item = iter.next();
-        if (item instanceof Identifiable && isTrue(condition.evaluate((Identifiable) item, context)))
+        if (item instanceof Identifiable identifiable && FilterVerdictCache.matches(condition, identifiable, verdicts, context))
           return true;
         else if (item instanceof Result && isTrue(condition.evaluate((Result) item, context)))
           return true;
@@ -233,6 +296,7 @@ public class ContainsCondition extends BooleanExpression {
     result.left = left == null ? null : left.copy();
     result.right = right == null ? null : right.copy();
     result.condition = condition == null ? null : condition.copy();
+    result.lookUpWholeOperand = lookUpWholeOperand;
     return result;
   }
 
@@ -308,9 +372,21 @@ public class ContainsCondition extends BooleanExpression {
     }
 
     if (info.getField().equals(fieldName)) {
-      // CONTAINS operator only works with BY-ITEM indexes, not regular list indexes
-      if (info.isIndexByItem() && right != null)
-        return right.isEarlyCalculated(info.getContext());
+      // CONTAINS operator only works with BY-ITEM indexes, not regular list indexes. The index answers the rows holding ONE item,
+      // and execute() reads only a single value, or a collection or array of exactly one item, as that item: a longer list is ONE
+      // element the collection must hold, which the union of its items' rows answered like CONTAINSANY (issue #10757). The
+      // decision reads the operand's value, so a plan made for one binding is not reused for another
+      if (info.isIndexByItem() && right != null && right.isEarlyCalculated(info.getContext())) {
+        if (!right.isLiteral())
+          info.setPlanDependsOnValue();
+        // A null item is held by a collection holding null, which no index entry stands for: the scan answers it
+        final Object value = right.execute((Result) null, info.getContext());
+        if (value instanceof Collection<?> collection)
+          return collection.size() == 1 && collection.iterator().next() != null;
+        if (MultiValue.isSequenceArray(value))
+          return Array.getLength(value) == 1 && Array.get(value, 0) != null;
+        return value != null && !(value instanceof Map || value instanceof Iterable || value instanceof Iterator);
+      }
     }
 
     return false;

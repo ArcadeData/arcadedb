@@ -20,8 +20,10 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.FilterVerdictCache;
 import com.arcadedb.query.sql.executor.IndexSearchInfo;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.QueryOperatorEquals;
@@ -33,14 +35,26 @@ import java.util.*;
 public class ContainsAnyCondition extends BooleanExpression {
   public Expression left;
   public Expression right;
-  public OrBlock    rightBlock;
+  public BooleanExpression rightBlock;
+  // DERIVED FROM rightBlock ON FIRST USE: WHETHER ITS VERDICT ON A RECORD CAN BE REMEMBERED (FilterVerdictCache, ISSUE #13963).
+  // TRANSIENT SO THE AST INSPECTOR DOES NOT WALK IT AND copy() DOES NOT CARRY IT
+  private transient volatile Boolean rightBlockCacheable;
+
+  /** The left and right operands as last met, and their lookups (issue #11703); see {@link ContainsLookup.Memo}. */
+  private transient volatile ContainsLookup.Memo leftMemo;
+  private transient volatile ContainsLookup.Memo rightMemo;
 
   public ContainsAnyCondition() {
   }
 
-  public boolean execute(Object left, final Object right) {
+  public boolean execute(final Object left, final Object right) {
+    return execute(left, right, null, null, null);
+  }
+
+  private boolean execute(Object left, final Object right, final ContainsLookup leftLookup, final ContainsLookup rightLookup,
+      final Database database) {
     if (left instanceof Collection<?> leftCollection)
-      return containsAny(leftCollection, right);
+      return containsAny(leftCollection, right, leftLookup, rightLookup, database);
 
     if (left instanceof Iterable<?> iterable)
       left = iterable.iterator();
@@ -53,12 +67,12 @@ public class ContainsAnyCondition extends BooleanExpression {
       final List<Object> leftItems = new ArrayList<>();
       while (leftIterator.hasNext())
         leftItems.add(leftIterator.next());
-      return containsAny(leftItems, right);
+      return containsAny(leftItems, right, leftLookup, rightLookup, database);
     }
 
     // A scalar left operand is the one-element collection it stands for, so 'u1' CONTAINSANY ['u1','u2'] answers like
     // 'u1' IN ['u1','u2'] instead of being silently false for every record (issue #8436). A missing value stays false.
-    return left != null && containsAny(Collections.singletonList(left), right);
+    return left != null && containsAny(Collections.singletonList(left), right, null, rightLookup, database);
   }
 
   /**
@@ -71,27 +85,56 @@ public class ContainsAnyCondition extends BooleanExpression {
    *     {@code [1,2,3] CONTAINSANY [2L]} answers the same whatever the concrete type of the left operand, as
    *     {@link ContainsAllCondition} already does.
    */
-  private static boolean containsAny(final Collection<?> leftCollection, Object right) {
+  private static boolean containsAny(final Collection<?> leftCollection, Object right, final ContainsLookup leftLookup,
+      final ContainsLookup rightLookup, final Database database) {
+    // A right operand that is the same on every row (an ACL filter's :principals) is hashed once, and the row's own items are
+    // probed against it, so a row costs its own size instead of its size times the operand's (issue #11703)
+    if (rightLookup != null) {
+      for (final Object o : leftCollection) {
+        final Boolean found = rightLookup.contains(o);
+        if (found == null ? isItemOf(o, right, database) : found)
+          return true;
+      }
+      return false;
+    }
+
     if (right instanceof Iterable<?> iterable)
       right = iterable.iterator();
-    else if (right != null && right.getClass().isArray() && !(right instanceof byte[]))
+    else if (MultiValue.isSequenceArray(right))
       right = MultiValue.getMultiValueIterator(right);
 
     if (right instanceof Iterator<?> iterator) {
       while (iterator.hasNext())
-        if (containsItem(leftCollection, iterator.next()))
+        if (containsItem(leftCollection, iterator.next(), leftLookup, database))
           return true;
       return false;
     }
-    return containsItem(leftCollection, right);
+    return containsItem(leftCollection, right, leftLookup, database);
   }
 
-  private static boolean containsItem(final Collection<?> collection, final Object item) {
+  /** Whether the left item {@code o} equals an item of the right operand, which {@link ContainsLookup#of} accepted. */
+  private static boolean isItemOf(final Object o, final Object right, final Database database) {
+    final Iterator<?> items = MultiValue.getMultiValueIterator(right);
+    while (items.hasNext()) {
+      final Object item = items.next();
+      if (o == null ? item == null : QueryOperatorEquals.equalsAgainstConstant(database, o, item, null))
+        return true;
+    }
+    return false;
+  }
+
+  private static boolean containsItem(final Collection<?> collection, final Object item, final ContainsLookup lookup,
+      final Database database) {
+    final Boolean found = lookup != null ? lookup.contains(item) : null;
+    return found != null ? found : containsItem(collection, item, database);
+  }
+
+  private static boolean containsItem(final Collection<?> collection, final Object item, final Database database) {
     for (final Object o : collection) {
       if (o == null) {
         if (item == null)
           return true;
-      } else if (QueryOperatorEquals.equals(o, item))
+      } else if (QueryOperatorEquals.equalsAgainstConstant(database, o, item, null))
         return true;
     }
     return false;
@@ -99,55 +142,87 @@ public class ContainsAnyCondition extends BooleanExpression {
 
   @Override
   public Boolean evaluate(final Identifiable currentRecord, final CommandContext context) {
-    final Object leftValue = left.execute(currentRecord, context);
     if (right != null) {
-      final Object rightValue = right.execute(currentRecord, context);
-      return execute(leftValue, rightValue);
-    } else {
-      if (!MultiValue.isMultiValue(leftValue))
-        return false;
-
-      final Iterator<?> iter = MultiValue.getMultiValueIterator(leftValue);
-      while (iter.hasNext()) {
-        final Object item = iter.next();
-        if (item instanceof Identifiable identifiable) {
-          if (!isTrue(rightBlock.evaluate(identifiable, context)))
-            return false;
-        } else if (item instanceof Result result) {
-          if (!isTrue(rightBlock.evaluate(result, context)))
-            return false;
-        } else if (!isTrue(rightBlock.evaluate(new ResultInternal(item), context)))
-          return false;
-      }
-      return true;
+      final ContainsLookup.Memo leftConstant = ContainsLookup.Memo.constant(leftMemo, context);
+      final ContainsLookup.Memo rightConstant = ContainsLookup.Memo.constant(rightMemo, context);
+      final Object leftValue = leftConstant != null ? leftConstant.value() : left.execute(currentRecord, context);
+      final Object rightValue = rightConstant != null ? rightConstant.value() : right.execute(currentRecord, context);
+      return execute(leftValue, rightValue, leftLookup(leftConstant, leftValue, context),
+          rightLookup(rightConstant, rightValue, context), context.getDatabase());
     }
+    return evaluateBlock(left.execute(currentRecord, context), context);
   }
 
   @Override
   public Boolean evaluate(final Result currentRecord, final CommandContext context) {
-    final Object leftValue = left.execute(currentRecord, context);
     if (right != null) {
-      final Object rightValue = right.execute(currentRecord, context);
-      return execute(leftValue, rightValue);
-    } else {
-      if (!MultiValue.isMultiValue(leftValue))
-        return false;
-
-      final Iterator<?> iter = MultiValue.getMultiValueIterator(leftValue);
-      while (iter.hasNext()) {
-        final Object item = iter.next();
-        if (item instanceof Identifiable identifiable) {
-          if (!isTrue(rightBlock.evaluate(identifiable, context)))
-            return false;
-        } else if (item instanceof Result result) {
-          if (!isTrue(rightBlock.evaluate(result, context)))
-            return false;
-        } else if (!isTrue(rightBlock.evaluate(new ResultInternal(item), context)))
-          return false;
-      }
-      return true;
+      final ContainsLookup.Memo leftConstant = ContainsLookup.Memo.constant(leftMemo, context);
+      final ContainsLookup.Memo rightConstant = ContainsLookup.Memo.constant(rightMemo, context);
+      final Object leftValue = leftConstant != null ? leftConstant.value() : left.execute(currentRecord, context);
+      final Object rightValue = rightConstant != null ? rightConstant.value() : right.execute(currentRecord, context);
+      return execute(leftValue, rightValue, leftLookup(leftConstant, leftValue, context),
+          rightLookup(rightConstant, rightValue, context), context.getDatabase());
     }
+    return evaluateBlock(left.execute(currentRecord, context), context);
+  }
 
+  private ContainsLookup leftLookup(final ContainsLookup.Memo constant, final Object value, final CommandContext context) {
+    if (constant != null)
+      return constant.lookup();
+    final ContainsLookup.Memo current = leftMemo;
+    final ContainsLookup.Memo next = ContainsLookup.Memo.of(current, left, value, context);
+    if (next != current)
+      leftMemo = next;
+    return next != null ? next.lookupFor(value) : null;
+  }
+
+  private ContainsLookup rightLookup(final ContainsLookup.Memo constant, final Object value, final CommandContext context) {
+    if (constant != null)
+      return constant.lookup();
+    final ContainsLookup.Memo current = rightMemo;
+    final ContainsLookup.Memo next = ContainsLookup.Memo.of(current, right, value, context);
+    if (next != current)
+      rightMemo = next;
+    return next != null ? next.lookupFor(value) : null;
+  }
+
+  private Boolean evaluateBlock(final Object leftValue, final CommandContext context) {
+    if (!MultiValue.isMultiValue(leftValue))
+      return false;
+
+    final FilterVerdictCache verdicts = verdictCache(context);
+    final Iterator<?> iter = MultiValue.getMultiValueIterator(leftValue);
+    while (iter.hasNext()) {
+      if (evaluateItem(iter.next(), verdicts, context))
+        return true;
+    }
+    return false;
+  }
+
+  /**
+   * Evaluates the parenthesised condition against one element of the collection: a record or result as it is, an
+   * embedded map as a row of its fields (so {@code items CONTAINSANY (name IS NOT NULL)} reads {@code name}), any
+   * other value as a value row that {@code @this} answers.
+   */
+  @SuppressWarnings("unchecked")
+  private boolean evaluateItem(final Object item, final FilterVerdictCache verdicts, final CommandContext context) {
+    if (item instanceof Identifiable identifiable)
+      return FilterVerdictCache.matches(rightBlock, identifiable, verdicts, context);
+    if (item instanceof Result result)
+      return isTrue(rightBlock.evaluate(result, context));
+    if (item instanceof Map<?, ?> map)
+      return isTrue(rightBlock.evaluate(new ResultInternal((Map<String, Object>) map), context));
+    return isTrue(rightBlock.evaluate(new ResultInternal(item), context));
+  }
+
+  /** The verdicts of {@code rightBlock} on records, remembered for the execution, or {@code null} when they cannot be. */
+  private FilterVerdictCache verdictCache(final CommandContext context) {
+    Boolean cacheable = rightBlockCacheable;
+    if (cacheable == null) {
+      cacheable = FilterVerdictCache.isCacheable(rightBlock);
+      rightBlockCacheable = cacheable;
+    }
+    return cacheable ? FilterVerdictCache.of(context) : null;
   }
 
   public void toString(final Map<String, Object> params, final StringBuilder builder) {

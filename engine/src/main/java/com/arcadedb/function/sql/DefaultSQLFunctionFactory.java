@@ -20,6 +20,7 @@ package com.arcadedb.function.sql;
 
 // Collections
 
+import com.arcadedb.function.FunctionRegistry;
 import com.arcadedb.function.sql.coll.SQLFunctionDifference;
 import com.arcadedb.function.sql.coll.SQLFunctionFirst;
 import com.arcadedb.function.sql.coll.SQLFunctionIntersect;
@@ -29,6 +30,7 @@ import com.arcadedb.function.sql.coll.SQLFunctionMap;
 import com.arcadedb.function.sql.coll.SQLFunctionSet;
 import com.arcadedb.function.sql.coll.SQLFunctionSymmetricDifference;
 import com.arcadedb.function.sql.coll.SQLFunctionUnionAll;
+import com.arcadedb.function.sql.facet.SQLFunctionFacetSearchValues;
 import com.arcadedb.function.sql.geo.SQLFunctionCircle;
 import com.arcadedb.function.sql.geo.SQLFunctionGeoArea;
 import com.arcadedb.function.sql.geo.SQLFunctionGeoAsGeoJson;
@@ -57,6 +59,7 @@ import com.arcadedb.function.sql.graph.SQLFunctionBellmanFord;
 import com.arcadedb.function.sql.graph.SQLFunctionBoth;
 import com.arcadedb.function.sql.graph.SQLFunctionBothE;
 import com.arcadedb.function.sql.graph.SQLFunctionBothV;
+import com.arcadedb.function.sql.graph.SQLFunctionCCHShortestPath;
 import com.arcadedb.function.sql.graph.SQLFunctionDijkstra;
 import com.arcadedb.function.sql.graph.SQLFunctionDuanSSSP;
 import com.arcadedb.function.sql.graph.SQLFunctionIn;
@@ -89,6 +92,7 @@ import com.arcadedb.function.sql.misc.SQLFunctionBoolOr;
 import com.arcadedb.function.sql.misc.SQLFunctionCoalesce;
 import com.arcadedb.function.sql.misc.SQLFunctionDecode;
 import com.arcadedb.function.sql.misc.SQLFunctionEncode;
+import com.arcadedb.function.sql.misc.SQLFunctionEnsureLabelTypes;
 import com.arcadedb.function.sql.misc.SQLFunctionIf;
 import com.arcadedb.function.sql.misc.SQLFunctionIfEmpty;
 import com.arcadedb.function.sql.misc.SQLFunctionIfNull;
@@ -233,6 +237,7 @@ public final class DefaultSQLFunctionFactory extends SQLFunctionFactoryTemplate 
     register(SQLFunctionBoth.NAME, SQLFunctionBoth.class);
     register(SQLFunctionBothE.NAME, SQLFunctionBothE.class);
     register(SQLFunctionBothV.NAME, SQLFunctionBothV.class);
+    register(SQLFunctionCCHShortestPath.NAME, SQLFunctionCCHShortestPath.class);
     register(SQLFunctionDijkstra.NAME, SQLFunctionDijkstra.class);
     register(SQLFunctionDuanSSSP.NAME, SQLFunctionDuanSSSP.class);
     register(SQLFunctionIn.NAME, SQLFunctionIn.class);
@@ -273,6 +278,7 @@ public final class DefaultSQLFunctionFactory extends SQLFunctionFactoryTemplate 
     register(SQLFunctionIfEmpty.NAME, new SQLFunctionIfEmpty());
     register(SQLFunctionIfNull.NAME, new SQLFunctionIfNull());
     register(SQLFunctionUUID.NAME, SQLFunctionUUID.class);
+    register(SQLFunctionEnsureLabelTypes.NAME, SQLFunctionEnsureLabelTypes.class);
     register(SQLFunctionVersion.NAME, SQLFunctionVersion.class);
 
     // Text
@@ -299,6 +305,8 @@ public final class DefaultSQLFunctionFactory extends SQLFunctionFactoryTemplate 
     register(SQLFunctionRate.NAME, SQLFunctionRate.class);
     register(SQLFunctionTsPercentile.NAME, SQLFunctionTsPercentile.class);
     register(SQLFunctionPromQL.NAME, new SQLFunctionPromQL());
+    // Facets (facet.* namespace)
+    register(SQLFunctionFacetSearchValues.NAME, new SQLFunctionFacetSearchValues());
     // Window functions
     register(SQLFunctionLag.NAME, SQLFunctionLag.class);
     register(SQLFunctionLead.NAME, SQLFunctionLead.class);
@@ -393,12 +401,27 @@ public final class DefaultSQLFunctionFactory extends SQLFunctionFactoryTemplate 
   }
 
   /**
-   * Whether {@code lowercaseName} still resolves to the implementation this factory registered for it at
+   * Whether {@code name} (any case, issue #11051) still resolves to the implementation this factory registered for it at
    * construction. False for a name added later AND for a built-in name an application re-registered with its own
    * implementation, since {@link #register} silently replaces.
    */
-  public boolean isBuiltIn(final String lowercaseName) {
-    final Object builtIn = builtInFunctions.get(lowercaseName);
-    return builtIn != null && builtIn == getFunctions().get(lowercaseName);
+  public boolean isBuiltIn(final String name) {
+    final String key = key(name);
+    final Object builtIn = builtInFunctions.get(key);
+    return builtIn != null && builtIn == getFunctions().get(key);
+  }
+
+  /**
+   * Whether {@code qualifiedName} ({@code namespace.function}, any case) names a function of this factory or a stateless one of
+   * the unified {@link FunctionRegistry}. It needs no database, so the SQL parser asks it while it builds the AST: a dotted call
+   * written without back-ticks is a function call, and not a method call on a property, exactly when this answers true
+   * (issue #9768).
+   * <p>
+   * Both registries are process-wide (every {@code SQLQueryEngine} uses this singleton), and a user-defined function library is
+   * not a namespace here: call it back-ticked, {@code `lib.fn`(...)}. A statement parsed before a function was registered keeps
+   * the reading it was parsed with.
+   */
+  public boolean hasNamespacedFunction(final String qualifiedName) {
+    return hasFunction(qualifiedName) || FunctionRegistry.hasStatelessFunction(qualifiedName);
   }
 }

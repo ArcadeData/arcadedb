@@ -20,11 +20,12 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.Map;
 
@@ -45,6 +46,8 @@ public class DropMaterializedViewStatement extends DDLStatement {
 
   @Override
   public ResultSet executeDDL(final CommandContext context) {
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final Database database = context.getDatabase();
     final String viewName = name.getStringValue();
 
@@ -58,7 +61,7 @@ public class DropMaterializedViewStatement extends DDLStatement {
         result.add(r);
         return result;
       }
-      throw new CommandExecutionException("Materialized view '" + viewName + "' does not exist");
+      throw new SchemaException("Materialized view '" + viewName + "' does not exist");
     }
 
     database.getSchema().dropMaterializedView(viewName);

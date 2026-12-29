@@ -39,18 +39,28 @@ public class SQLFunctionVectorSparseToDense extends SQLFunctionVectorAbstract {
   }
 
   @Override
+  public int getMinArgs() {
+    return 1;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 1;
+  }
+
+  @Override
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
       final CommandContext context) {
-    if (params == null || params.length != 1)
-      throw new CommandSQLParsingException(getSyntax());
+    checkArity(params);
 
     final Object vectorObj = params[0];
 
     if (vectorObj == null)
       return null;
 
-    if (!(vectorObj instanceof SparseVector sparse))
-      throw new CommandSQLParsingException("Expected SparseVector, found: " + vectorObj.getClass().getSimpleName());
+    final SparseVector sparse = SparseVector.of(vectorObj);
+    if (sparse == null)
+      throw new CommandSQLParsingException("Expected a sparse vector, found: " + vectorObj.getClass().getSimpleName());
 
     return sparse.toDense();
   }

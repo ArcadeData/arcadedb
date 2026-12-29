@@ -23,6 +23,7 @@ import com.arcadedb.database.Binary;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.Property;
 import com.arcadedb.serializer.json.JSONObject;
@@ -30,13 +31,25 @@ import com.arcadedb.utility.DateUtils;
 import org.locationtech.spatial4j.shape.Shape;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.time.Period;
+import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
+import java.util.Collection;
 import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.logging.Level;
@@ -71,8 +84,24 @@ public class BinaryTypes {
   public final static byte TYPE_ARRAY_OF_FLOATS   = 26; // @SINCE 23.6.1
   public final static byte TYPE_ARRAY_OF_DOUBLES  = 27; // @SINCE 23.6.1
   public final static byte TYPE_COMPRESSED_GEOMETRY = 28; // @SINCE 26.2.1 - Binary geometry storage (Point, Circle, Rectangle, etc.)
-  public final static byte TYPE_EXTERNAL                 = 29; // @SINCE 26.5.1 - Property value stored uncompressed in a paired external bucket. Followed by [bucketIdVarint][positionVarint].
+  public final static byte TYPE_EXTERNAL                 = 29; // @SINCE 26.5.1 - Property value stored uncompressed in a paired external bucket. Followed by [bucketIdVarint][positionVarint] and, since 27.1.1, by [EXTERNAL_FINGERPRINT_MARKER][8-byte fingerprint of the blob], which older versions skip (#15897).
+  public final static byte EXTERNAL_FINGERPRINT_MARKER   = -1; // @SINCE 27.1.1 - Not a type, and never to be one: after the pointer of an EXTERNAL value comes the type byte of the next property, or the end of the record, unless the fingerprint is there.
   public final static byte TYPE_EXTERNAL_COMPRESSED_FAST = 30; // @SINCE 26.5.1 - Same as TYPE_EXTERNAL but the value bytes in the external blob are LZ4-fast-compressed; the type byte is the dispatcher (no per-blob algo marker needed).
+  public final static byte TYPE_OFFSET_TIME              = 32; // @SINCE 26.10.2 - OffsetTime: nanoOfDay, offsetSeconds (Cypher time())
+  public final static byte TYPE_LOCAL_TIME               = 33; // @SINCE 26.10.2 - LocalTime: nanoOfDay (Cypher localtime())
+  public final static byte TYPE_ZONED_DATETIME           = 34; // @SINCE 26.10.2 - ZonedDateTime: epochSecond, nano, zone (Cypher datetime())
+  public final static byte TYPE_DURATION                 = 35; // @SINCE 26.10.2 - months, days, seconds, nanos (Cypher duration())
+  // @SINCE 26.11.1 - float[] / double[] as the element count (unsigned varint) then the raw little-endian IEEE-754 elements,
+  // 4 / 8 bytes each. TYPE_ARRAY_OF_FLOATS/DOUBLES varint-encode each element's BIT PATTERN, which for any ordinary non-zero
+  // value is a large integer: 5 bytes per float and 9-10 per double, plus one varint decode per element on every read
+  // (issue #10856). Those two are still read, so existing records need no migration; an update rewrites a value in this form.
+  public final static byte TYPE_ARRAY_OF_FLOATS_FIXED    = 36;
+  public final static byte TYPE_ARRAY_OF_DOUBLES_FIXED   = 37;
+  // @SINCE 26.12.1 - LocalDateTime as epochSecond (signed varint), nano (unsigned varint): a value with a nanosecond digit outside
+  // 1677-09-21..2262-04-11, which a TYPE_DATETIME_NANOS count cannot hold, on a property nothing declares (issue #12296). Every
+  // other undeclared LocalDateTime keeps the TYPE_DATETIME* of its precision, so an older build only meets this byte for a value
+  // it could not store at all.
+  public final static byte TYPE_LOCAL_DATETIME           = 38;
   public final static byte TYPE_EXTERNAL_COMPRESSED_MAX  = 31; // @SINCE 26.5.1 - Same as TYPE_EXTERNAL_COMPRESSED_FAST but compressed with LZ4 HC (high compression, ~10pp smaller output, 8-20x slower compress; decompression is identical to FAST since LZ4 HC uses the same format).
 
   // Geometry subtypes for TYPE_COMPRESSED_GEOMETRY
@@ -127,7 +156,128 @@ public class BinaryTypes {
     };
   }
 
+  /**
+   * What a {@link Result} coming from a query is stored as: the record it wraps - {@link #TYPE_RID} when it has an identity,
+   * {@link #TYPE_EMBEDDED} when it is an element nobody has saved - or, for a row that is not a record, its map
+   * ({@link #TYPE_MAP}). It is the single definition of that rule: {@link #getTypeFromValue} picks the label from it and
+   * {@code BinarySerializer.serializeValue} hands the same value to the label's branch, so a branch always receives the
+   * thing it expects and a new label cannot forget to unwrap (issues #10264, #10607).
+   *
+   * @return a {@link Document} for an element, the row's map otherwise
+   */
+  public static Object unwrapResult(final Result result) {
+    return result.isElement() ? result.getElement().get() : result.toMap();
+  }
+
+  /**
+   * The binary type of a LocalDateTime on a property nothing declares: the TYPE_DATETIME* of the value's own precision, or
+   * {@link #TYPE_LOCAL_DATETIME} for a value with a nanosecond digit a nanosecond count cannot hold, which could not be stored at
+   * all before (issue #12296). The bound is conservative by one second at each end, where the exact form is used as well.
+   */
+  private static byte undeclaredLocalDateTimeType(final LocalDateTime time) {
+    final ChronoUnit precision = DateUtils.getPrecision(time.getNano());
+    if (precision == ChronoUnit.NANOS) {
+      final long epochSecond = time.toEpochSecond(ZoneOffset.UTC);
+      if (epochSecond <= Long.MIN_VALUE / 1_000_000_000L || epochSecond >= Long.MAX_VALUE / 1_000_000_000L)
+        return TYPE_LOCAL_DATETIME;
+    }
+    return DateUtils.getBestBinaryTypeForPrecision(precision);
+  }
+
+  /**
+   * Returns the binary type the serializer stores {@code value} as, or -1 when it cannot store it, after logging a warning.
+   */
   public static byte getTypeFromValue(final Object value, final Property propertyType) {
+    final byte type = getTypeFromValueOrUnknown(value, propertyType);
+    if (type == -1)
+      LogManager.instance()
+          .log(BinaryTypes.class, Level.WARNING, "Cannot serialize value '%s' of type %s. The value will be ignored", value,
+              value.getClass());
+    return type;
+  }
+
+  /**
+   * Tells whether the record serializer can store {@code value} as a property, a list element or a map key or value. A value it
+   * cannot store is written as null (list element, map value) or dropped (property, map key), so anything that must agree with
+   * the stored record, an index over a collection for instance (issue #14855), asks this. Logs nothing, and answers a number
+   * without parsing its text.
+   */
+  public static boolean isStorable(final Object value) {
+    // ORDERED BY THE MOST COMMON FIRST. EVERY NUMBER IS STORED (THE GENERIC BRANCH PICKS INT, LONG OR DOUBLE FROM ITS TEXT)
+    if (value == null || value instanceof String || value instanceof Number || value instanceof RID)
+      return true;
+    return getTypeFromValueOrUnknown(value, null) != -1;
+  }
+
+  /**
+   * Returns {@code value} as the record serializer stores it, at any depth: {@code null} for a value it cannot store, and a
+   * collection, an object array or a map whose elements, keys or values it cannot store with them replaced as it replaces them
+   * (a list element or a map value becomes {@code null}, a map entry whose key it cannot store is dropped). An index keys this,
+   * so its key is the one a reload of the record yields (issues #14855, #15391). An embedded document is returned as it is: its
+   * own properties are not part of a key. A collection, array or map that holds nothing to replace is returned as the same
+   * instance, so the ordinary key costs one walk and no allocation; only one that does is copied (as an {@link ArrayList} or a
+   * {@link LinkedHashMap}, the shapes a reload answers).
+   */
+  public static Object asStored(final Object value) {
+    if (value == null || value instanceof String || value instanceof Number || value instanceof RID)
+      return value;
+    if (value instanceof Collection<?> collection)
+      return asStoredList(collection, collection.size(), value);
+    if (value instanceof Object[] array)
+      return asStoredList(Arrays.asList(array), array.length, value);
+    if (value instanceof Map<?, ?> map)
+      return asStoredMap(map);
+    return getTypeFromValueOrUnknown(value, null) != -1 ? value : null;
+  }
+
+  private static Object asStoredList(final Collection<?> elements, final int size, final Object original) {
+    // IDENTITY, NOT EQUALITY: asStored() ANSWERS THE SAME INSTANCE WHEN NOTHING NEEDS REPLACING
+    int changedAt = -1;
+    int index = 0;
+    for (final Object element : elements) {
+      if (asStored(element) != element) {
+        changedAt = index;
+        break;
+      }
+      ++index;
+    }
+    if (changedAt < 0)
+      return original;
+
+    final List<Object> copy = new ArrayList<>(size);
+    index = 0;
+    for (final Object element : elements)
+      copy.add(index++ < changedAt ? element : asStored(element));
+    return copy;
+  }
+
+  private static Object asStoredMap(final Map<?, ?> map) {
+    boolean changed = false;
+    for (final Map.Entry<?, ?> entry : map.entrySet()) {
+      final Object key = entry.getKey();
+      final Object value = entry.getValue();
+      if (!isStorable(key) || asStored(key) != key || asStored(value) != value) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed)
+      return map;
+
+    final Map<Object, Object> copy = new LinkedHashMap<>(map.size());
+    for (final Map.Entry<?, ?> entry : map.entrySet()) {
+      final Object key = entry.getKey();
+      if (isStorable(key))
+        copy.put(asStored(key), asStored(entry.getValue()));
+    }
+    return copy;
+  }
+
+  /**
+   * Same as {@link #getTypeFromValue(Object, Property)} without the warning: -1 for a value the serializer cannot store, for a
+   * caller that logs the case with its own context (a list element, a map key or value) or only needs the answer.
+   */
+  public static byte getTypeFromValueOrUnknown(final Object value, final Property propertyType) {
     final byte type;
 
     // ORDERED BY THE MOST COMMON FIRST
@@ -153,13 +303,23 @@ public class BinaryTypes {
       if (propertyType != null)
         type = propertyType.getType().getBinaryType();
       else
-        type = DateUtils.getBestBinaryTypeForPrecision(DateUtils.getPrecision(time.getNano()));
-    } else if (value instanceof ZonedDateTime time) {
+        type = undeclaredLocalDateTimeType(time);
+    } else if (value instanceof ZonedDateTime) {
+      // THE ZONE IS PART OF THE VALUE (Cypher datetime()): KEEP IT UNLESS THE SCHEMA ASKED FOR AN INSTANT
       if (propertyType != null)
         type = propertyType.getType().getBinaryType();
       else
-        type = DateUtils.getBestBinaryTypeForPrecision(DateUtils.getPrecision(time.getNano()));
-    } else if (value instanceof OffsetDateTime time) {
+        type = TYPE_ZONED_DATETIME;
+    } else if (value instanceof OffsetTime)
+      type = propertyType != null ? propertyType.getType().getBinaryType() : TYPE_OFFSET_TIME;
+    else if (value instanceof LocalTime)
+      type = propertyType != null ? propertyType.getType().getBinaryType() : TYPE_LOCAL_TIME;
+    else if (value instanceof CypherDuration || value instanceof Duration || value instanceof Period)
+      // A java.time.Duration (what SQL date - date answers) or Period is the duration a declared DURATION property converts it to:
+      // it used to fall to the unknown branch below, so the property was left out of the record and a list or map element became
+      // null (issue #13935). BinarySerializer converts it to the CypherDuration it writes
+      type = propertyType != null ? propertyType.getType().getBinaryType() : TYPE_DURATION;
+    else if (value instanceof OffsetDateTime time) {
       if (propertyType != null)
         type = propertyType.getType().getBinaryType();
       else
@@ -194,13 +354,9 @@ public class BinaryTypes {
     else if (value instanceof Document document)
       type = document.getIdentity() != null ? TYPE_RID : TYPE_EMBEDDED;
     else if (value instanceof Result result) {
-      // COMING FROM A QUERY
-      if (result.isElement()) {
-        final Document document = result.getElement().get();
-        type = document.getIdentity() != null ? TYPE_RID : TYPE_EMBEDDED;
-      } else
-        // SERIALIZE THE RESULT AS A MAP
-        type = TYPE_MAP;
+      // COMING FROM A QUERY: THE LABEL IS THE ONE OF WHAT unwrapResult() HANDS TO THE SERIALIZER, SO THE TWO CANNOT DISAGREE
+      final Object unwrapped = unwrapResult(result);
+      type = unwrapped instanceof Document document ? document.getIdentity() != null ? TYPE_RID : TYPE_EMBEDDED : TYPE_MAP;
     } else if (value.getClass().isArray()) {
       // DECIDE THE BINARY TYPE FROM THE ARRAY'S DECLARED COMPONENT TYPE, NOT FROM ITS FIRST ELEMENT: SNIFFING THE
       // FIRST ELEMENT MADE AN EMPTY PRIMITIVE ARRAY (WHOSE "FIRST ELEMENT" IS null) FALL BACK TO TYPE_LIST, SO THE
@@ -241,6 +397,10 @@ public class BinaryTypes {
       type = TYPE_LIST;
     else if (isGeoSpatialShape(value))
       type = TYPE_COMPRESSED_GEOMETRY; // Shapes are serialized as binary geometry
+    else if (value instanceof BigInteger bigInteger && bigInteger.bitLength() > 63)
+      // OUTSIDE THE LONG RANGE (Long.MIN_VALUE ITSELF HAS bitLength() == 63): A DOUBLE WOULD SILENTLY DROP DIGITS, SO IT IS
+      // KEPT EXACT AS A DECIMAL AND READS BACK AS A BigDecimal (ISSUE #9146)
+      type = TYPE_DECIMAL;
     else if (value instanceof Number) {
       // GENERIC NUMBER IMPLEMENTATION. THIS HAPPENS WITH JSON NUMBERS
       byte t;
@@ -258,12 +418,13 @@ public class BinaryTypes {
         }
       }
       type = t;
-    } else {
-      LogManager.instance()
-          .log(BinaryTypes.class, Level.WARNING, "Cannot serialize value '%s' of type %s. The value will be ignored", value,
-              value.getClass());
+    } else if (value instanceof Character || value instanceof Enum<?>)
+      // THE STRING Type.TYPES_BY_USERTYPE MAPS BOTH TO, WRITTEN AS THEIR TEXT (toString(), THE TEXT A DECLARED STRING PROPERTY GETS
+      // FROM Type.convert) AND READ BACK AS A String: THEY USED TO FALL TO THE UNKNOWN BRANCH BELOW, SO THE PROPERTY WAS LEFT OUT OF
+      // THE RECORD AND A LIST OR MAP ELEMENT BECAME null (ISSUES #12021, #12624)
+      type = TYPE_STRING;
+    else
       type = -1; // UNKNOWN TYPE
-    }
 
     return type;
   }
@@ -298,6 +459,7 @@ public class BinaryTypes {
   public static Class<?> getClassFromType(final byte type) {
     return switch (type) {
       case BinaryTypes.TYPE_STRING, BinaryTypes.TYPE_COMPRESSED_STRING -> String.class;
+      case BinaryTypes.TYPE_BOOLEAN -> Boolean.class;
       case BinaryTypes.TYPE_INT -> Integer.class;
       case BinaryTypes.TYPE_SHORT -> Short.class;
       case BinaryTypes.TYPE_LONG -> Long.class;
@@ -310,13 +472,18 @@ public class BinaryTypes {
            BinaryTypes.TYPE_DATETIME_NANOS,
            BinaryTypes.TYPE_DATETIME_SECOND -> GlobalConfiguration.DATE_TIME_IMPLEMENTATION.getValue();
       case BinaryTypes.TYPE_DATE -> GlobalConfiguration.DATE_IMPLEMENTATION.getValue();
+      case BinaryTypes.TYPE_OFFSET_TIME -> OffsetTime.class;
+      case BinaryTypes.TYPE_LOCAL_TIME -> LocalTime.class;
+      case BinaryTypes.TYPE_ZONED_DATETIME -> ZonedDateTime.class;
+      case BinaryTypes.TYPE_DURATION -> CypherDuration.class;
+      case BinaryTypes.TYPE_LOCAL_DATETIME -> LocalDateTime.class;
       case BinaryTypes.TYPE_RID, BinaryTypes.TYPE_UUID -> RID.class;
       case BinaryTypes.TYPE_EMBEDDED -> Document.class;
       case BinaryTypes.TYPE_ARRAY_OF_SHORTS -> short[].class;
       case BinaryTypes.TYPE_ARRAY_OF_INTEGERS -> int[].class;
       case BinaryTypes.TYPE_ARRAY_OF_LONGS -> long[].class;
-      case BinaryTypes.TYPE_ARRAY_OF_FLOATS -> float[].class;
-      case BinaryTypes.TYPE_ARRAY_OF_DOUBLES -> double[].class;
+      case BinaryTypes.TYPE_ARRAY_OF_FLOATS, BinaryTypes.TYPE_ARRAY_OF_FLOATS_FIXED -> float[].class;
+      case BinaryTypes.TYPE_ARRAY_OF_DOUBLES, BinaryTypes.TYPE_ARRAY_OF_DOUBLES_FIXED -> double[].class;
       case BinaryTypes.TYPE_COMPRESSED_GEOMETRY -> Shape.class;
       case BinaryTypes.TYPE_BINARY -> byte[].class;
       // UNKNOWN

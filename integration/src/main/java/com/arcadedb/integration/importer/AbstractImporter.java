@@ -43,11 +43,18 @@ public abstract class AbstractImporter {
   protected ImporterSettings settings                       = new ImporterSettings();
   protected ImporterContext  context                        = new ImporterContext();
   protected DatabaseInternal database;
+  /** The source being read, for the progress report. Not its owner: the scope that opened it closes it (issue #10772). */
   protected Source           source;
   protected Timer            timer;
   protected boolean          databaseCreatedDuringImporting = true;
   protected ConsoleLogger    logger;
   protected FormatImporter   format;
+  /**
+   * The document type {@link #openDatabase()} created for the documents source without its {@code typeIdProperty} and index yet,
+   * or null. They wait for the analysis of the source: a {@code typeIdProperty} the source has no column for is refused, and the
+   * property and its unique index must not stay in the schema of the refused import (issue #14273).
+   */
+  protected String           typeIdPropertyDeferredOn;
 
   public AbstractImporter(final String[] args) {
     settings.parseParameters(args);
@@ -98,11 +105,6 @@ public abstract class AbstractImporter {
     printProgress();
   }
 
-  protected void closeInputFile() {
-    if (source != null)
-      source.close();
-  }
-
   protected void closeDatabase() {
     if (!databaseCreatedDuringImporting)
       return;
@@ -138,8 +140,12 @@ public abstract class AbstractImporter {
 
     database.begin();
 
-    if (settings.documents != null)
-      settings.documentTypeName = getOrCreateDocumentType(settings.documentTypeName).getName();
+    if (settings.documents != null) {
+      final boolean createsType = settings.typeIdProperty != null && !database.getSchema().existsType(settings.documentTypeName);
+      settings.documentTypeName = getOrCreateDocumentType(settings.documentTypeName, false).getName();
+      if (createsType)
+        typeIdPropertyDeferredOn = settings.documentTypeName;
+    }
     if (settings.vertices != null)
       settings.vertexTypeName = getOrCreateVertexType(settings.vertexTypeName).getName();
     if (settings.edges != null)
@@ -162,19 +168,38 @@ public abstract class AbstractImporter {
   }
 
   protected DocumentType getOrCreateDocumentType(final String name) {
+    return getOrCreateDocumentType(name, true);
+  }
+
+  private DocumentType getOrCreateDocumentType(final String name, final boolean withTypeIdProperty) {
     if (!database.getSchema().existsType(name)) {
       LogManager.instance().log(this, Level.INFO, "Creating type '%s' of type DOCUMENT", name);
 
       beginTxIfNeeded();
       final DocumentType type = database.getSchema().buildDocumentType().withName(name).withTotalBuckets(settings.parallel).create();
-      if (settings.typeIdProperty != null) {
-        type.createProperty(settings.typeIdProperty, Type.getTypeByName(settings.typeIdType));
-        database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, settings.typeIdPropertyIsUnique, name, settings.typeIdProperty);
-        LogManager.instance().log(this, Level.INFO, "- Creating indexed property '%s' of type '%s'", settings.typeIdProperty, settings.typeIdType);
-      }
+      if (withTypeIdProperty)
+        createTypeIdProperty(type);
       return type;
     }
     return database.getSchema().getType(name);
+  }
+
+  /** Creates the {@code typeIdProperty} and its index {@link #openDatabase()} deferred, once the source was found to carry it. */
+  protected void createDeferredTypeIdProperty() {
+    if (typeIdPropertyDeferredOn == null)
+      return;
+    final String name = typeIdPropertyDeferredOn;
+    typeIdPropertyDeferredOn = null;
+    beginTxIfNeeded();
+    createTypeIdProperty(database.getSchema().getType(name));
+  }
+
+  private void createTypeIdProperty(final DocumentType type) {
+    if (settings.typeIdProperty == null)
+      return;
+    type.createProperty(settings.typeIdProperty, Type.getTypeByName(settings.typeIdType));
+    database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, settings.typeIdPropertyIsUnique, type.getName(), settings.typeIdProperty);
+    LogManager.instance().log(this, Level.INFO, "- Creating indexed property '%s' of type '%s'", settings.typeIdProperty, settings.typeIdType);
   }
 
   protected VertexType getOrCreateVertexType(final String name) {
@@ -183,11 +208,7 @@ public abstract class AbstractImporter {
 
       beginTxIfNeeded();
       final VertexType type = database.getSchema().buildVertexType().withName(name).withTotalBuckets(settings.parallel).create();
-      if (settings.typeIdProperty != null) {
-        type.createProperty(settings.typeIdProperty, Type.getTypeByName(settings.typeIdType));
-        database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, settings.typeIdPropertyIsUnique, name, settings.typeIdProperty);
-        LogManager.instance().log(this, Level.INFO, "- Creating indexed property '%s' of type '%s'", settings.typeIdProperty, settings.typeIdType);
-      }
+      createTypeIdProperty(type);
       return type;
     }
 
@@ -224,7 +245,11 @@ public abstract class AbstractImporter {
         type = getOrCreateEdgeType(entity.getName());
         break;
       case DOCUMENT:
+        type = getOrCreateDocumentType(entity.getName());
+        break;
       case DATABASE:
+        if (!database.getSchema().existsType(entity.getName()))
+          context.placeholderTypes.add(entity.getName());
         type = getOrCreateDocumentType(entity.getName());
         break;
       default:
@@ -248,9 +273,10 @@ public abstract class AbstractImporter {
           type.createProperty(propName, propValue.getType());
         }
 
-        for (final String sample : propValue.getContents()) {
-          dictionary.getIdByName(sample, true);
-        }
+        // THE SAMPLES ONLY MAKE THE RECORDS SMALLER: THEY ARE LEFT OUT WHEN THE DICTIONARY HAS NO ROOM FOR THEM
+        for (final String sample : propValue.getContents())
+          if (dictionary.hasRoomForRecordName(sample))
+            dictionary.getIdByNameForRecord(sample);
       }
     }
 

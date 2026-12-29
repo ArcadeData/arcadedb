@@ -18,6 +18,7 @@
  */
 package com.arcadedb.function.map;
 
+import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.util.LinkedHashMap;
@@ -27,7 +28,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * map.clean(map, keysToRemove, valuesToRemove) - Remove keys and values from map.
+ * map.clean(map, keysToRemove, valuesToRemove) - Remove the listed keys, the null values and the listed values from a map.
  *
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
  */
@@ -49,22 +50,22 @@ public class MapClean extends AbstractMapFunction {
 
   @Override
   public String getDescription() {
-    return "Return a new map with specified keys removed and entries with specified values removed";
+    return "Return a new map without the specified keys, the null values and the entries with specified values";
   }
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
     final Map<String, Object> map = asMap(args[0]);
 
-    if (!(args[1] instanceof List)) {
+    // A list stored as ARRAY_OF_LONGS / ARRAY_OF_DOUBLES is a primitive array, and is the same LIST to every list function (issue #11582)
+    final List<Object> keysToRemove = CypherFunctionHelper.asListOrNull(args[1]);
+    if (keysToRemove == null) {
       throw new IllegalArgumentException("map.clean() second argument must be a list of keys to remove");
     }
-    if (!(args[2] instanceof List)) {
+    final List<Object> valuesToRemove = CypherFunctionHelper.asListOrNull(args[2]);
+    if (valuesToRemove == null) {
       throw new IllegalArgumentException("map.clean() third argument must be a list of values to remove");
     }
-
-    final List<?> keysToRemove = (List<?>) args[1];
-    final List<?> valuesToRemove = (List<?>) args[2];
 
     if (map == null)
       return new LinkedHashMap<>();
@@ -77,13 +78,22 @@ public class MapClean extends AbstractMapFunction {
     }
 
     final Set<Object> valuesSet = new HashSet<>(valuesToRemove);
+    // The string form of a value can only match a listed String: skip rendering it (one allocation per entry, a full render for
+    // a nested list or map) when no String is listed
+    boolean matchStringForm = false;
+    for (final Object value : valuesSet)
+      if (value instanceof String) {
+        matchStringForm = true;
+        break;
+      }
 
-    // Build result, excluding specified keys and values
+    // As in APOC, an entry goes when its key is listed, its value is null, or its value or its value's string form is listed
     final Map<String, Object> result = new LinkedHashMap<>();
     for (final Map.Entry<String, Object> entry : map.entrySet()) {
-      if (!keysSet.contains(entry.getKey()) && !valuesSet.contains(entry.getValue())) {
-        result.put(entry.getKey(), entry.getValue());
-      }
+      final Object value = entry.getValue();
+      if (!keysSet.contains(entry.getKey()) && value != null && !valuesSet.contains(value) && !(matchStringForm && valuesSet.contains(
+          value.toString())))
+        result.put(entry.getKey(), value);
     }
 
     return result;

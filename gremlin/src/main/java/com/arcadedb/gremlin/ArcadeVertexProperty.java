@@ -79,6 +79,8 @@ public class ArcadeVertexProperty<T> implements VertexProperty<T> {
     graph().tx().readWrite();
 
     final MutableVertex mutableElement = vertex.baseElement.modify();
+    // The key and value come from the traversal, not from the record read: no stale-read refusal (#8610, #8707)
+    mutableElement.clearBasedOnStaleRead();
     mutableElement.remove(key);
     mutableElement.save();
 
@@ -127,7 +129,7 @@ public class ArcadeVertexProperty<T> implements VertexProperty<T> {
   @Override
   public <V> Property<V> property(final String key, final V value) {
     if (this.value instanceof MutableEmbeddedDocument document) {
-      document.set(key, value);
+      document.set(key, ArcadeProperty.storedForm(value));
       return new ArcadeVertexProperty<V>(vertex, key, value);
     } else
       throw new UnsupportedOperationException();

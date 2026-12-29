@@ -96,7 +96,7 @@ class RaftHARandomCrashIT extends BaseRaftHATest {
 
         for (int i = 0; i < getServerCount(); ++i) {
           if (getServer(i).isStarted()) {
-            final Database db = getServer(i).getDatabase(getDatabaseName());
+            final Database db = getServer(i).getDatabaseForOperator(getDatabaseName());
             db.begin();
             try {
               final long count = db.countType(VERTEX1_TYPE_NAME, true);
@@ -123,7 +123,7 @@ class RaftHARandomCrashIT extends BaseRaftHATest {
 
             for (int attempt = 0; attempt < 3; attempt++) {
               try {
-                getServer(serverId).start();
+                startServer(serverId);
                 break;
               } catch (final Throwable e) {
                 LogManager.instance().log(this, Level.INFO, "TEST: Restart attempt %d/3 failed", attempt + 1, e);

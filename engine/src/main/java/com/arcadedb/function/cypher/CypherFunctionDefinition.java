@@ -19,7 +19,10 @@
 package com.arcadedb.function.cypher;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.function.FunctionDefinition;
+import com.arcadedb.function.FunctionMemberWithCreator;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 
@@ -33,7 +36,7 @@ import java.util.Set;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-public class CypherFunctionDefinition implements FunctionDefinition {
+public class CypherFunctionDefinition extends FunctionMemberWithCreator implements FunctionDefinition {
   private final Database database;
   private final String   functionName;
   private final String   implementation;
@@ -69,7 +72,8 @@ public class CypherFunctionDefinition implements FunctionDefinition {
     }
 
     // Execute Cypher query with parameters
-    try (final ResultSet rs = database.query("opencypher", implementation, paramMap)) {
+    final int outerNesting = UserCodeNesting.enter(database, "OpenCypher function", functionName);
+    try (final ResultSet rs = StatementLengthLimit.query(database, "opencypher", implementation, paramMap)) {
       if (rs.hasNext()) {
         final Result result = rs.next();
 
@@ -78,10 +82,12 @@ public class CypherFunctionDefinition implements FunctionDefinition {
         if (propertyNames.size() == 1) {
           return result.getProperty(propertyNames.iterator().next());
         }
-        // Multiple properties → return as map
-        return result.toMap();
+        // Multiple properties → return as map, of the row's columns: toMap() answers the record behind the row (issue #9964)
+        return result.toPropertyMap(false);
       }
       return null;  // No results
+    } finally {
+      UserCodeNesting.exit(outerNesting);
     }
   }
 

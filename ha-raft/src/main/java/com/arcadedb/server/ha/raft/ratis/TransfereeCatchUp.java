@@ -28,10 +28,6 @@ import org.apache.ratis.server.protocol.TermIndex;
 import org.apache.ratis.server.raftlog.RaftLog;
 import org.apache.ratis.util.ProtoUtils;
 
-import java.lang.reflect.InvocationHandler;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
-import java.lang.reflect.Proxy;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 
@@ -43,7 +39,7 @@ import java.util.logging.Level;
  * completes the majority for the leader's last data entry D, {@code LeaderStateImpl.onFollowerSuccessAppendEntries}
  * queues the commit update and then, synchronously, has {@code TransferLeadership} send {@code StartLeaderElection}
  * with {@code lastEntry = D}. The commit that follows appends a commit-index metadata entry D+1
- * ({@code raft.server.log.metadata.enabled}, on by default). If D+1 reaches the other follower before the target's
+ * ({@code raft.server.log.log-metadata.enabled}, on by default). If D+1 reaches the other follower before the target's
  * vote request does, both voters hold a longer log than the candidate, reject it, and the ex-leader has already
  * stepped down on the higher term: nobody campaigns until an election timer fires, 5-10 s with the default
  * {@code arcadedb.ha.electionTimeoutMin/Max}.
@@ -58,11 +54,11 @@ import java.util.logging.Level;
  * committed, or is the log's first entry (whose commit Ratis never records in a metadata entry) goes straight through,
  * and so does anything this gate fails to read.
  * <p>
- * Commit-index metadata stays enabled. Disabling it would remove the entry the race needs, but it would also change
- * what a restarted node applies before it hears from a leader, and {@code BootstrapElection}'s first-formation gate
- * reads that very commit index.
+ * A cluster that turns commit-index metadata off ({@code arcadedb.ha.raftLogMetadata}) has no D+1 and no race. The gate
+ * stays on there: the entry is written by whichever node leads, whose value this node does not know, and waiting for one
+ * that never comes costs at most {@link #APPENDED_AFTER_COMMIT_GRACE_MS} of a transfer.
  * <p>
- * Drop this class, and its use in {@link FixedGrpcFactory#newRaftServerRpc(RaftServer)}, once an Apache Ratis release
+ * Drop this class, and its call in {@link GuardedRaftServer#wrap}, once an Apache Ratis release
  * samples the transfer's {@code lastEntry} after the commit update.
  */
 public final class TransfereeCatchUp {
@@ -97,29 +93,6 @@ public final class TransfereeCatchUp {
   }
 
   private TransfereeCatchUp() {
-  }
-
-  /**
-   * Returns a {@link RaftServer} that behaves exactly like {@code server}, except that
-   * {@link RaftServer#startLeaderElection(StartLeaderElectionRequestProto)} first runs
-   * {@link #beforeStartLeaderElection(RaftServer, StartLeaderElectionRequestProto)}.
-   */
-  public static RaftServer wrap(final RaftServer server) {
-    final InvocationHandler handler = new InvocationHandler() {
-      @Override
-      public Object invoke(final Object proxy, final Method method, final Object[] args) throws Throwable {
-        if (args != null && args.length == 1 && args[0] instanceof StartLeaderElectionRequestProto request
-            && "startLeaderElection".equals(method.getName()))
-          beforeStartLeaderElection(server, request);
-        try {
-          return method.invoke(server, args);
-        } catch (final InvocationTargetException e) {
-          throw e.getCause();
-        }
-      }
-    };
-    return (RaftServer) Proxy.newProxyInstance(RaftServer.class.getClassLoader(), new Class<?>[] { RaftServer.class },
-        handler);
   }
 
   /**

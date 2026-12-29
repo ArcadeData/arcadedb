@@ -33,8 +33,8 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Supplier;
 import java.util.logging.Level;
 
 /**
@@ -56,7 +56,7 @@ class RaftClusterManager {
    * Since issue #7561 this IS the whole cost of a failed change, which it was not before. Two things made the
    * observed cost ~150 s against a 90 s budget:
    * <ul>
-   *   <li>the shared {@link RaftClient} carries {@code RetryLimited(maxAttempts=60, sleepTime=1s)}, so a single
+   *   <li>the shared {@link RaftClient} retries up to 60 times, about one second apart, so a single
    *       {@code setConfiguration} call blocked for about a minute before throwing;</li>
    *   <li>the deadline was consulted only BETWEEN attempts, so an attempt that ended at t&#8776;89 s started
    *       another one that ran to t&#8776;150 s.</li>
@@ -79,9 +79,67 @@ class RaftClusterManager {
   /** How far {@link #isPermanent} follows a failure's cause chain. Deeper than any Ratis failure nests. */
   private static final int MAX_CAUSE_DEPTH = 16;
 
-  /** How long {@link #buildAddArgs} waits for a configuration that cannot be read yet, in {@value #COMMITTED_PEERS_WAIT_MS} ms steps. */
+  /**
+   * How long {@link #readCommittedConfiguration} waits for a configuration that cannot be read yet, in
+   * {@value #COMMITTED_PEERS_WAIT_MS} ms steps.
+   */
   private static final int  COMMITTED_PEERS_WAIT_ATTEMPTS = 50;
   private static final long COMMITTED_PEERS_WAIT_MS       = 100L;
+
+  /** The longest a targeted transfer waits for its target to answer this leader before it is refused (issue #15637). */
+  private static final long TARGET_CONTACT_WAIT_MS = 3_000L;
+
+  /**
+   * The longest a targeted transfer waits for its target to be proven reachable: {@link #TARGET_CONTACT_WAIT_MS}.
+   * Package-private and mutable only so unit tests can exercise the refusal without sleeping through the real wait.
+   */
+  long targetContactWaitMs = TARGET_CONTACT_WAIT_MS;
+
+  /**
+   * The peers of the COMMITTED Raft configuration, and nothing else (issue #10769).
+   * <p>
+   * {@link RaftHAServer#getLivePeers()} substitutes the declared {@code arcadedb.ha.serverList} while the division cannot
+   * be read (before the Raft server starts, throughout an in-place restart, issue #5271). A membership change is a
+   * compare-and-set against the leader's configuration, so a precondition built from the declared list is one the leader
+   * may never match: every attempt is refused and rebuilt identically until the budget runs out. The add path was moved
+   * off that accessor for this reason, the removal path was not, and the two drifted.
+   * <p>
+   * This type is what keeps them from drifting again: only {@link #readCommittedConfiguration} constructs one, every
+   * membership change is a {@link MembershipChange} built from one, and {@link #setConfigurationWithRetry} accepts
+   * nothing else, so the declared list is not in scope wherever a precondition, a membership check or a quorum guard is
+   * computed.
+   */
+  static final class CommittedConfiguration {
+    private final List<RaftPeer> peers;
+
+    private CommittedConfiguration(final Collection<RaftPeer> peers) {
+      this.peers = List.copyOf(peers);
+    }
+
+    List<RaftPeer> peers() {
+      return peers;
+    }
+
+    int size() {
+      return peers.size();
+    }
+
+    boolean contains(final String peerId) {
+      for (final RaftPeer peer : peers)
+        if (peer.getId().toString().equals(peerId))
+          return true;
+      return false;
+    }
+  }
+
+  /**
+   * One membership change, built from the committed configuration of the attempt about to be sent. Returns {@code null}
+   * when the goal is already met, which {@link #setConfigurationWithRetry} treats as success.
+   */
+  @FunctionalInterface
+  interface MembershipChange {
+    SetConfigurationRequest.Arguments build(CommittedConfiguration committed);
+  }
 
   private final RaftHAServer raftHAServer;
   private final long         setConfigurationBudgetMs;
@@ -108,7 +166,7 @@ class RaftClusterManager {
    * the probe, and anything calling these instead would bypass it.
    * <p>
    * They are kept because two tests exercise the membership change through them without standing up a
-   * server ({@code RaftAtomicMembershipTest}, {@code Issue7514UnreachablePeerRefusalTest}). A new
+   * server ({@code RaftAtomicMembershipTest}, {@code PeerDialSafetyTest.UnreachablePeerRefusal}). A new
    * production caller belongs on {@code RaftHAServer.addPeer}, not here.
    */
   void addPeer(final String peerId, final String address) {
@@ -130,7 +188,7 @@ class RaftClusterManager {
    * leader-election {@code priority}, and {@code connect cluster} (issue #7401) is the first caller
    * that can name one: it parses a whole {@code arcadedb.ha.serverList} entry, and both the object
    * form and the four-field positional form declare a priority. Dropping it is not cosmetic -
-   * {@link RaftHAServer#selectStepDownTargets} reads the live {@code getPriority()} of each peer and,
+   * {@link StepDownTargets#selectStepDownTargets} reads the live {@code getPriority()} of each peer and,
    * once any peer has a positive priority, skips the priority-0 ones as non-electable witnesses - so a
    * priority silently reset to the default changes which nodes can take leadership.
    * <p>
@@ -155,8 +213,14 @@ class RaftClusterManager {
    * If the change fails and the peer is not in the current configuration, the declared entry is withdrawn - the
    * previous one put back, or none left - unless something else has replaced it meanwhile. A change that timed out
    * can still commit later; if that happens after the check, the peer is a member resolved by the derived address,
-   * exactly as without a declared one. Without a declared address the derived one is written after the commit, as
-   * before.
+   * exactly as without a declared one.
+   * <p>
+   * Without a declared address nothing is written (issue #9255). This method used to write a {@code raftPort + offset}
+   * guess after the commit, on whichever node served the admission, while every other node derived the peer's Raft host
+   * plus its own HTTP port: two nodes dialled one member on two addresses, and which one was right depended on whether
+   * the cluster's ports were homogeneous or in step (issue #9230). Every node now resolves the new member the same way -
+   * the derived address until the member is heard from, then the address it answers on, learnt from its own capability
+   * requests or relayed by a member that confirmed one (see {@link PeerHttpAddressCandidates}).
    *
    * @param declaredHttpAddress the {@code host:port} declared for the peer's HTTP listener, or {@code null} to derive
    *                            one
@@ -176,7 +240,7 @@ class RaftClusterManager {
     // drops one of two concurrent adds (issue #4795). Not Mode.ADD, which is atomic too but cannot carry the
     // address-uniqueness check that has to run against the state the change is applied to (issue #7802).
     try {
-      setConfigurationWithRetry(() -> buildAddArgs(peerId, newPeer), "add peer " + peerId + " at " + address,
+      setConfigurationWithRetry(committed -> buildAddArgs(committed, peerId, newPeer), "add peer " + peerId + " at " + address,
           "The peer answered a connection but the Raft membership change did not commit: Ratis holds the change"
               + " uncommitted until the new peer has caught up with the leader's log, and the change is a"
               + " compare-and-set that is refused, and retried, whenever another membership change lands first, so a"
@@ -194,33 +258,32 @@ class RaftClusterManager {
       throw e;
     }
 
-    final int colonIdx = address.lastIndexOf(':');
-    if (declaredHttpAddress == null && colonIdx > 0) {
-      final String host = address.substring(0, colonIdx);
-      try {
-        final int raftPort = Integer.parseInt(address.substring(colonIdx + 1));
-        final int httpPortOffset = getHttpPortOffset();
-        raftHAServer.getHttpAddresses().put(newPeer.getId(), host + ":" + (raftPort + httpPortOffset));
-      } catch (final NumberFormatException ignored) {
-      }
-    }
-
     if (name != null && !name.isEmpty())
       raftHAServer.registerPeerDisplayName(newPeer.getId(), name);
 
     LogManager.instance().log(this, Level.INFO, "Peer %s added to Raft cluster at %s", peerId, address);
   }
 
-  /** Whether {@code peerId} is in the configuration this node currently knows; never throws. */
+  /**
+   * Whether {@code peerId} is in the committed configuration; never throws. Not {@link RaftHAServer#getLivePeers()}: the
+   * declared list it substitutes for an unreadable configuration would keep a declared address for a peer whose add did
+   * not commit (issue #10769).
+   * <p>
+   * An unreadable configuration (an in-place restart re-initializing the division) is waited out with the bounded wait
+   * every membership change uses, so the answer comes from a readable configuration rather than from the window: a late
+   * commit landing then still keeps its declared address. Only a configuration that stays unreadable past the wait (or an
+   * interrupt) answers "not a member", the answer that withdraws the address, as #8330 decided for any peer not shown to
+   * be a member; a member left without it is resolved by the derived address until it is heard from (#9255).
+   */
   private boolean isMember(final RaftPeerId peerId) {
     try {
-      for (final RaftPeer peer : raftHAServer.getLivePeers())
-        if (peer.getId().equals(peerId))
-          return true;
-    } catch (final RuntimeException ignored) {
-      // Unreadable configuration: treat as "not a member", the answer that withdraws the address.
+      return readCommittedConfiguration("check the membership of peer " + peerId).contains(peerId.toString());
+    } catch (final RuntimeException unreadable) {
+      LogManager.instance().log(this, Level.FINE,
+          "Membership of peer %s could not be confirmed (%s): treated as not a member, so its declared HTTP address is withdrawn",
+          peerId, unreadable.getMessage());
+      return false;
     }
-    return false;
   }
 
   void removePeer(final String peerId) {
@@ -229,29 +292,57 @@ class RaftClusterManager {
 
   void removePeer(final String peerId, final boolean force) {
     // Validate up-front so an unknown peer or a quorum breach fails immediately rather than after the
-    // 90s retry budget. The retry loop re-validates on each attempt (see buildRemoveArgs).
-    final Collection<RaftPeer> currentPeers = raftHAServer.getLivePeers();
-    boolean found = false;
-    for (final RaftPeer peer : currentPeers)
-      if (peer.getId().toString().equals(peerId)) {
-        found = true;
-        break;
-      }
-    if (!found)
+    // 90s retry budget. The retry loop re-validates on each attempt (see buildRemoveArgs). Both read the COMMITTED
+    // configuration (issue #10769): the declared list would name peers that are not members and count them in the quorum.
+    final String operationDesc = "remove peer " + peerId;
+    final CommittedConfiguration committed = readCommittedConfiguration(operationDesc);
+    if (!committed.contains(peerId))
       throw new ConfigurationException("Peer " + peerId + " not found in cluster");
 
-    ensureQuorumPreserved(peerId, currentPeers.size(), currentPeers.size() - 1, force);
+    ensureQuorumPreserved(peerId, committed.size(), committed.size() - 1, force);
 
     // Ratis 3.2.2 has no atomic REMOVE delta, so use COMPARE_AND_SET: the change commits only if the
     // leader's current configuration still matches the snapshot we computed the new list from. A
     // concurrent membership change invalidates the CAS, and the retry loop re-snapshots and rebuilds,
     // instead of the read-modify-write last-write-wins of a plain setConfiguration (issue #4795).
-    setConfigurationWithRetry(() -> buildRemoveArgs(peerId, force), "remove peer " + peerId,
+    setConfigurationWithRetry(current -> buildRemoveArgs(current, peerId, force), operationDesc,
         "The Raft membership change did not commit. A removal needs a leader and a voting majority of the"
             + " CURRENT configuration, so check that the cluster still has one.");
 
     raftHAServer.getHttpAddresses().remove(RaftPeerId.valueOf(peerId));
+    // On this node's own removal (leaveCluster()) the consistent reads waiting here are refused at once (issue #9606): a
+    // removed node is usually cut off before it applies its removal, so its state machine is not told
+    raftHAServer.notifyMembershipChanged();
     LogManager.instance().log(this, Level.INFO, "Peer %s removed from Raft cluster", peerId);
+  }
+
+  /**
+   * The committed Raft configuration, the one source a membership change is built from (issue #10769), and the one the
+   * preconditions {@link RaftHAServer#addPeer(RaftPeer, String, String)} checks before the change are read from (issue #10937).
+   * <p>
+   * Unreadable for the moment an in-place restart re-initializes the division (issue #5271): waited out briefly, inside
+   * the retry budget's spirit, rather than handed back to the operator for a window that lasts a second or two. Still
+   * unreadable after that, or interrupted while waiting (the interrupt is kept), the operation is refused with that
+   * reason: never substituted with the declared server list, whose compare-and-set precondition the leader may never
+   * match, so every attempt would be refused until the budget ran out and the operator would be told about the leader.
+   *
+   * @throws ConfigurationException when the configuration cannot be read
+   */
+  CommittedConfiguration readCommittedConfiguration(final String operationDesc) {
+    Collection<RaftPeer> committed = raftHAServer.getCommittedPeersOrNull();
+    for (int wait = 0; committed == null && wait < COMMITTED_PEERS_WAIT_ATTEMPTS; wait++) {
+      try {
+        Thread.sleep(COMMITTED_PEERS_WAIT_MS);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        break;
+      }
+      committed = raftHAServer.getCommittedPeersOrNull();
+    }
+    if (committed == null)
+      throw new ConfigurationException("Failed to " + operationDesc + ": this node cannot read the live Raft"
+          + " configuration right now (its Raft server is starting or restarting). Retry in a moment.");
+    return new CommittedConfiguration(committed);
   }
 
   /**
@@ -265,39 +356,21 @@ class RaftClusterManager {
    * predicate: two requests naming one address under two ids were both appended. With a precondition the leader
    * applies the change only if its configuration is still the one the address check below read, so of two racing
    * adds exactly one commits and the other fails, is retried, and is rebuilt against the configuration that now holds
-   * the winner - where {@link RaftHAServer#ensureNoDuplicateAddress} refuses it. The check therefore runs against the
+   * the winner - where {@link PeerAdmission#ensureNoDuplicateAddress} refuses it. The check therefore runs against the
    * state the change is applied to, whichever node served the request, which no lock on the serving node could
    * guarantee. Adds of different peers still both land: the loser of the race is simply rebuilt on top of the winner.
    *
    * @throws DuplicatePeerAddressException when another member already holds the address under a different id
    */
-  private SetConfigurationRequest.Arguments buildAddArgs(final String peerId, final RaftPeer newPeer) {
-    // The COMMITTED configuration, never the declared server list getLivePeers() falls back to while the division cannot
-    // be read: a compare-and-set built from the declared list carries a precondition the leader may never match, so
-    // every attempt would be refused until the budget ran out. Mode.ADD never depended on the caller's view.
-    Collection<RaftPeer> committed = raftHAServer.getCommittedPeersOrNull();
-    // Unreadable for the moment an in-place restart re-initializes the division (issue #5271): waited out briefly, inside
-    // the retry budget's spirit, rather than handed back to the operator for a window that lasts a second or two.
-    for (int wait = 0; committed == null && wait < COMMITTED_PEERS_WAIT_ATTEMPTS; wait++) {
-      try {
-        Thread.sleep(COMMITTED_PEERS_WAIT_MS);
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-        break;
-      }
-      committed = raftHAServer.getCommittedPeersOrNull();
-    }
-    if (committed == null)
-      throw new ConfigurationException("Failed to add peer " + peerId + ": this node cannot read the live Raft"
-          + " configuration right now (its Raft server is starting or restarting). Retry in a moment.");
+  private static SetConfigurationRequest.Arguments buildAddArgs(final CommittedConfiguration committed, final String peerId,
+      final RaftPeer newPeer) {
     // Voting peers only, so the new configuration carries no listeners; the cluster has none, and a future one would
     // have to be carried across here or this add would silently drop it (Mode.ADD never touched them).
-    final List<RaftPeer> currentPeers = new ArrayList<>(committed);
-    for (final RaftPeer peer : currentPeers)
-      if (peer.getId().toString().equals(peerId))
-        return null; // already a member
+    if (committed.contains(peerId))
+      return null; // already a member
+    final List<RaftPeer> currentPeers = committed.peers();
 
-    RaftHAServer.ensureNoDuplicateAddress(currentPeers, newPeer);
+    PeerAdmission.ensureNoDuplicateAddress(currentPeers, newPeer);
 
     final List<RaftPeer> newPeers = new ArrayList<>(currentPeers.size() + 1);
     newPeers.addAll(currentPeers);
@@ -316,8 +389,9 @@ class RaftClusterManager {
    * {@code null} when the peer is already absent (a concurrent removal won the race), which the
    * retry loop treats as success - the removal goal is already met.
    */
-  private SetConfigurationRequest.Arguments buildRemoveArgs(final String peerId, final boolean force) {
-    final List<RaftPeer> currentPeers = new ArrayList<>(raftHAServer.getLivePeers());
+  private static SetConfigurationRequest.Arguments buildRemoveArgs(final CommittedConfiguration committed,
+      final String peerId, final boolean force) {
+    final List<RaftPeer> currentPeers = committed.peers();
     final List<RaftPeer> newPeers = new ArrayList<>(currentPeers.size());
     for (final RaftPeer peer : currentPeers)
       if (!peer.getId().toString().equals(peerId))
@@ -362,7 +436,7 @@ class RaftClusterManager {
   }
 
   /**
-   * Hands leadership to another peer of the cluster's choosing. The peers {@link RaftHAServer#selectStepDownTargets}
+   * Hands leadership to another peer of the cluster's choosing. The peers {@link StepDownTargets#selectStepDownTargets}
    * ranks, among those {@link RaftHAServer#handoffReachablePeers()} proves reachable, are tried in order with the
    * targeted transfer, all within one {@code timeoutMs} budget and each with at most a slice of it
    * ({@link #candidateTransferBudgetMs}); only when none is eligible, or all of them fail, does it fall back to
@@ -400,7 +474,7 @@ class RaftClusterManager {
       LogManager.instance().log(this, Level.INFO,
           "Leadership transfer requested but this node (%s) is not the leader; nothing to transfer", selfId);
       // Returns false rather than throwing, unlike the targeted overload: this is a published contract (#4809,
-      // and Issue4809NoTargetTransferLeadershipIT pins it) that embedded callers read as a boolean. The HTTP
+      // and HaLeadershipTransferIT pins it) that embedded callers read as a boolean. The HTTP
       // endpoint gets its "wrong node" 409 from a guard in PostTransferLeaderHandler instead, so the two
       // branches of that endpoint still answer alike without changing what this method promises Java callers.
       //
@@ -414,7 +488,7 @@ class RaftClusterManager {
     // once, so leadership settles on it within milliseconds and every follower learns the new leader from its first
     // heartbeat. The candidates and their order are the ones stepDown() uses.
     final long deadline = System.currentTimeMillis() + timeoutMs;
-    final List<RaftPeer> candidates = RaftHAServer.selectStepDownTargets(raftHAServer.getLivePeers(), selfId,
+    final List<RaftPeer> candidates = StepDownTargets.selectStepDownTargets(raftHAServer.getLivePeers(), selfId,
         raftHAServer.getClusterMonitor(), raftHAServer.handoffReachablePeers());
     for (final RaftPeer candidate : candidates) {
       final long remaining = deadline - System.currentTimeMillis();
@@ -460,6 +534,40 @@ class RaftClusterManager {
     if (remaining <= 0)
       return false;
     return stepDownWithoutTarget(remaining);
+  }
+
+  /**
+   * Waits until a peer is eligible to receive the leadership, at most {@code graceMs} (issue #15802). For the hand-off of a
+   * leader that is shutting down, which has one chance: just after its election no follower has acknowledged an append yet,
+   * so {@link StepDownTargets#selectStepDownTargets} answers an empty list that fills within a round trip.
+   * <p>
+   * It waits only while a follower has yet to answer this leader ({@link StepDownTargets#isAnyFollowerYetToAnswer}). When
+   * they all did and none is eligible (gone silent, lagging, stalled), it answers at once, so a leader whose followers left
+   * before it does not stop slower.
+   *
+   * @return true when a peer is eligible; false when none was within the grace, this node stopped being the leader, or the
+   *         thread was interrupted
+   */
+  boolean awaitStepDownTarget(final long graceMs) {
+    final RaftPeerId selfId = raftHAServer.getLocalPeerId();
+    final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(graceMs);
+    while (raftHAServer.isLeader()) {
+      // Read BEFORE the selection: a follower that answers between the two reads is then seen by the selection, or by the
+      // next round, never missed by both.
+      final boolean yetToAnswer = StepDownTargets.isAnyFollowerYetToAnswer(raftHAServer.getFollowerStates());
+      if (!StepDownTargets.selectStepDownTargets(raftHAServer.getLivePeers(), selfId, raftHAServer.getClusterMonitor(),
+          raftHAServer.handoffReachablePeers()).isEmpty())
+        return true;
+      if (!yetToAnswer || System.nanoTime() - deadline >= 0)
+        return false;
+      try {
+        Thread.sleep(LEADER_CONFIRM_POLL_MS);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return false;
+      }
+    }
+    return false;
   }
 
   /** How many slices of the caller's budget one candidate of {@link #transferLeadership(long)} gets (issue #8556). */
@@ -540,7 +648,9 @@ class RaftClusterManager {
       if (!reply.isSuccess())
         // Often because notifyLeaderChanged closed our client while the RPC was still in flight: confirm below
         // rather than trusting either the reply or a transient "we are no longer leader" state (issue #4809).
-        LogManager.instance().log(this, Level.INFO, "No-target leadership transfer replied: %s", reply.getException());
+        // The reply's exception IS the format argument: passed as a Throwable it would pick the overload that logs it as the
+        // stack trace and print null in its place (#11288)
+        LogManager.instance().log(this, Level.INFO, "No-target leadership transfer replied: %s", String.valueOf(reply.getException()));
     } catch (final Exception e) {
       // When leadership moves, notifyLeaderChanged calls refreshRaftClient() which closes the old client, so the
       // in-flight RPC fails with "is closed". Confirm an actual, settled handoff instead (issue #4809).
@@ -624,6 +734,12 @@ class RaftClusterManager {
    * A failed call is settled, not sampled (issue #8487): the method waits, within {@code timeoutMs} (never less than
    * {@link #leaderConfirmGraceMs}), for a concrete leader and returns normally only when that leader is the target.
    *
+   * <p>
+   * The target is NOT screened here: this is what the candidate loop of {@link #transferLeadership(long, boolean)}
+   * sends to the peers {@link StepDownTargets#selectStepDownTargets} has just screened. A target that somebody else
+   * named goes through {@link #transferLeadershipToNamedPeer(String, long)}, which is what
+   * {@link RaftHAServer#transferLeadership(String, long)} calls.
+   *
    * @throws NotTheLeaderRefusalException          when this node is not the leader, naming the leader (when known) so
    *                                               the caller can retry against the right node
    * @throws LeadershipTransferInProgressException when Ratis refused it because another transfer, to a different
@@ -648,6 +764,71 @@ class RaftClusterManager {
     } finally {
       targetedTransfersInFlight.decrementAndGet();
     }
+  }
+
+  /**
+   * {@link #transferLeadership(String, long)} for a target the caller named rather than this class picked: an
+   * operator's {@code POST /api/v1/cluster/leader} with a {@code peerId}, the Java API, and the callers that pick a
+   * peer themselves and then name it: {@link RaftHAServer#stepDown()}, the wedged-follower escalation of
+   * {@link PeerChannelRecovery} and the bootstrap election. A target this leader has no proof it reaches is refused
+   * before anything is sent (issue #15637).
+   * <p>
+   * {@code /cluster/leave}, the shutdown hand-off and a leader replacing a database do NOT come through here: they use
+   * the no-target {@link #transferLeadership(long, boolean)}, whose candidate loop screens its peers itself.
+   * <p>
+   * Every automatic hand-off already applied that screen to the peers it picks
+   * ({@link StepDownTargets#handoffReachablePeerIds}); the peer an operator names never got it. Ratis keeps a transfer to
+   * a peer that does not answer pending for the whole timeout, refusing every write on every database meanwhile, and a
+   * target that is told to start its election but cannot win it deposes this leader and leaves the cluster to its
+   * election timers. The time spent waiting for the target comes out of {@code timeoutMs}.
+   *
+   * @throws LeadershipTransferTargetUnreachableException when the target has not answered this leader recently, or
+   *                                                      has acknowledged nothing since this node became the leader;
+   *                                                      this node is still the leader and nothing was sent
+   */
+  void transferLeadershipToNamedPeer(final String targetPeerId, final long timeoutMs) {
+    if (!raftHAServer.isLeader())
+      throw new NotTheLeaderRefusalException("Refusing to transfer leadership to " + targetPeerId,
+          raftHAServer.getLeaderId());
+    transferLeadership(targetPeerId, Math.max(timeoutMs - awaitTargetContact(targetPeerId, timeoutMs), 1));
+  }
+
+  /**
+   * Returns once {@code targetPeerId} is a follower this leader has proof it reaches
+   * ({@link RaftHAServer#followerContactPeers()}: it acknowledged an append since this node became the leader, and
+   * answered within the hand-off contact window), and throws when it is not within
+   * {@link #targetContactWaitMs}, capped by the caller's budget (issue #15637).
+   * <p>
+   * The wait is for the follower that is about to qualify: one whose channel was just rebuilt, or that has not
+   * acknowledged its first append after this node's election, does so within a heartbeat. Nothing is pending in Ratis
+   * while it lasts, so unlike a transfer to that peer it refuses no write. The contact alone is asked, not the lag or
+   * the service-gap screens of {@link RaftHAServer#handoffReachablePeers()}: Ratis itself holds the election back until
+   * the target has the leader's last entry, and a caller that names a peer may know why it wants that one (the
+   * bootstrap election picks its source for the data it holds).
+   *
+   * @return the milliseconds spent waiting, to be taken off the transfer's budget
+   */
+  private long awaitTargetContact(final String targetPeerId, final long timeoutMs) {
+    // A transfer to this node itself is not a hand-off; what Ratis answers to it is unchanged.
+    if (targetPeerId.equals(String.valueOf(raftHAServer.getLocalPeerId())))
+      return 0;
+    final long startedAt = System.currentTimeMillis();
+    final long deadline = startedAt + Math.min(Math.max(timeoutMs, 0), targetContactWaitMs);
+    while (!raftHAServer.followerContactPeers().contains(targetPeerId)) {
+      if (!raftHAServer.isLeader())
+        throw new NotTheLeaderRefusalException("Refusing to transfer leadership to " + targetPeerId,
+            raftHAServer.getLeaderId());
+      if (System.currentTimeMillis() >= deadline)
+        throw new LeadershipTransferTargetUnreachableException(targetPeerId);
+      try {
+        Thread.sleep(LEADER_CONFIRM_POLL_MS);
+      } catch (final InterruptedException ie) {
+        // Not a verdict on the target: the wait was cut short, and the message says so.
+        Thread.currentThread().interrupt();
+        throw LeadershipTransferTargetUnreachableException.interrupted(targetPeerId, ie);
+      }
+    }
+    return System.currentTimeMillis() - startedAt;
   }
 
   private void sendTargetedTransfer(final String targetPeerId, final long timeoutMs) {
@@ -799,14 +980,16 @@ class RaftClusterManager {
 
     final RaftPeerId localPeerId = raftHAServer.getLocalPeerId();
 
-    final Collection<RaftPeer> currentPeers = raftHAServer.getLivePeers();
-    if (currentPeers.size() <= 1) {
+    // The committed configuration, not the declared list (issue #10769): a declared list longer than the membership would
+    // skip the single-node check and loosen the quorum guard, and the removal it leads to could never commit anyway.
+    final CommittedConfiguration committed = readCommittedConfiguration("leave the cluster");
+    if (committed.size() <= 1) {
       HALog.log(this, HALog.BASIC, "Single-node cluster, skipping leave");
       return;
     }
 
     // Fail fast before transferring leadership if leaving would breach quorum, unless forced.
-    ensureQuorumPreserved(localPeerId.toString(), currentPeers.size(), currentPeers.size() - 1, force);
+    ensureQuorumPreserved(localPeerId.toString(), committed.size(), committed.size() - 1, force);
 
     if (raftHAServer.isLeader()) {
       // The same ranked, screened candidates every other hand-off uses (RaftHAServer.selectStepDownTargets), not the
@@ -837,24 +1020,28 @@ class RaftClusterManager {
 
   /**
    * Issues a {@code setConfiguration} call, retrying within {@link #setConfigurationBudgetMs}
-   * ({@link GlobalConfiguration#HA_MEMBERSHIP_CHANGE_TIMEOUT}, 90 s by default) and re-evaluating
-   * {@code argsSupplier} on every attempt.
+   * ({@link GlobalConfiguration#HA_MEMBERSHIP_CHANGE_TIMEOUT}, 90 s by default) and rebuilding {@code change} on every
+   * attempt from the committed configuration read for that attempt.
    * <p>
    * Rebuilding the arguments each attempt is what makes {@code COMPARE_AND_SET} removals safe: a retry
    * after a CAS mismatch (a concurrent membership change) re-snapshots the current configuration so the
    * next attempt's precondition is fresh. It also survives the window on a fresh cluster where a newly
    * elected leader has not yet committed an entry from its own term and therefore transiently rejects
-   * configuration changes. A {@code null} from the supplier means the goal is already met and the call
+   * configuration changes. A {@code null} from the change means the goal is already met and the call
    * returns successfully.
+   * <p>
+   * The configuration each attempt is built from is read here, by {@link #readCommittedConfiguration}, and handed to
+   * {@code change} (issue #10769): a change cannot be built from anything else, so no caller can send a precondition
+   * taken from the declared server list. When the configuration stays unreadable the call is refused with that reason
+   * instead of spending the budget on attempts the leader cannot accept.
    * <p>
    * The budget bounds the WHOLE call and not merely the gaps between attempts (issue #7561): see
    * {@link #canAttemptAgain} for the arm that stops the overshoot and {@link #isPermanent} for the failure
    * that is not waited out at all.
    */
-  private void setConfigurationWithRetry(final Supplier<SetConfigurationRequest.Arguments> argsSupplier,
-      final String operationDesc, final String hint) {
+  private void setConfigurationWithRetry(final MembershipChange change, final String operationDesc, final String hint) {
     // A client of this operation's own, so one setConfiguration call is bounded by MEMBERSHIP_RETRY_POLICY -
-    // three attempts, so at worst three RPC timeouts - instead of by the shared client's RetryLimited(60, 1s),
+    // three attempts, so at worst three RPC timeouts - instead of by the shared client's sixty,
     // which is what made the deadline below unobservable for a whole minute at a time (issue #7561). Null on a
     // harness that never started a Raft server, and then the shared client is the only one there is.
     //
@@ -877,7 +1064,7 @@ class RaftClusterManager {
         throw new ConfigurationException("Failed to " + operationDesc
             + ": this node has no Raft client, so its Raft server has not started yet. Retry once the node has"
             + " joined the cluster.");
-      setConfigurationWithRetry(client, argsSupplier, operationDesc, hint);
+      setConfigurationWithRetry(client, change, operationDesc, hint);
     } finally {
       if (dedicated != null)
         try {
@@ -889,8 +1076,8 @@ class RaftClusterManager {
     }
   }
 
-  private void setConfigurationWithRetry(final RaftClient client,
-      final Supplier<SetConfigurationRequest.Arguments> argsSupplier, final String operationDesc, final String hint) {
+  private void setConfigurationWithRetry(final RaftClient client, final MembershipChange change,
+      final String operationDesc, final String hint) {
     final long startedAt = System.currentTimeMillis();
     final long deadline = startedAt + setConfigurationBudgetMs;
     long sleepMs = 200;
@@ -904,7 +1091,7 @@ class RaftClusterManager {
         // Rebuild the arguments on every attempt so COMPARE_AND_SET retries re-snapshot the current
         // configuration after a concurrent change (issue #4795). A null result means the goal is
         // already met (e.g. the peer was removed by a concurrent change).
-        final SetConfigurationRequest.Arguments args = argsSupplier.get();
+        final SetConfigurationRequest.Arguments args = change.build(readCommittedConfiguration(operationDesc));
         if (args == null)
           return;
 
@@ -1035,22 +1222,5 @@ class RaftClusterManager {
       return "no error detail";
     final String failureMessage = failure.getMessage();
     return failureMessage != null && !failureMessage.isBlank() ? failureMessage : failure.toString();
-  }
-
-  private int getHttpPortOffset() {
-    final Map<RaftPeerId, String> httpAddresses = raftHAServer.getHttpAddresses();
-    for (final RaftPeer peer : raftHAServer.getRaftGroup().getPeers()) {
-      final String httpAddr = httpAddresses.get(peer.getId());
-      if (httpAddr != null) {
-        try {
-          final int httpPort = Integer.parseInt(httpAddr.substring(httpAddr.lastIndexOf(':') + 1));
-          final int raftPort = Integer.parseInt(
-              peer.getAddress().substring(peer.getAddress().lastIndexOf(':') + 1));
-          return httpPort - raftPort;
-        } catch (final NumberFormatException ignored) {
-        }
-      }
-    }
-    return 46;
   }
 }

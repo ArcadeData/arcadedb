@@ -20,6 +20,8 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
@@ -27,6 +29,7 @@ import com.arcadedb.server.SecurityConvergenceStatus;
 import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.ha.raft.ArcadeStateMachine.LocalResyncState;
 import com.arcadedb.server.monitor.HAReplicationStatsProvider.FollowerSample;
+import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -218,16 +221,37 @@ public class ClusterAlerts {
 
   /**
    * Scan overload that also takes this follower's own stall behind its leader (issue #8342), or {@code null} when
-   * it is not stalled: see {@link RaftHAServer#trackFollowerStall()}. This is the production entry point;
-   * {@link GetClusterHandler} calls it directly, with the same sample it renders into the status document.
+   * it is not stalled: see {@link RaftHAServer#trackFollowerStall()}.
    */
   public static JSONArray scan(final ArcadeDBServer server, final ArcadeStateMachine stateMachine,
       final List<FollowerSample> followerSamples, final Set<String> visibleDatabases,
       final ClusterMembership membership, final String localPeerId,
       final LocalResyncState localResyncState, final NodeStatus nodeStatus, final boolean stuckAtStaleTerm,
       final FollowerStallTracker.Stall stalledBehindLeader) {
+    return scan(server, stateMachine, followerSamples, visibleDatabases, membership, localPeerId, localResyncState,
+        nodeStatus, stuckAtStaleTerm, stalledBehindLeader, false, null, null);
+  }
+
+  /**
+   * Scan overload that also takes this node's replication-path state since an in-place Ratis restart: whether the
+   * path is still unproven ({@link RaftHAServer#isReplicationPathUnprovenSinceRestart()}, issue #9013), and a leader
+   * failing to reach it, {@code null} when none is ({@link RaftHAServer#trackLeaderReachSinceRestart()}, issue #8953),
+   * and the principal the alerts are answered to. This is the production entry point; {@link GetClusterHandler} calls
+   * it directly, with the same samples it renders into the status document.
+   * <p>
+   * {@code caller} scopes the type names the single-bucket check reports to the types the caller may read in each
+   * database, the rule every route that describes the schema to a principal follows ({@link SecurityHelper#readableTypes}):
+   * {@code visibleDatabases} scopes the databases and cannot say which of their types a per-type grant hides. Pass
+   * {@code null} for the unrestricted operator view, as for {@code visibleDatabases}.
+   */
+  public static JSONArray scan(final ArcadeDBServer server, final ArcadeStateMachine stateMachine,
+      final List<FollowerSample> followerSamples, final Set<String> visibleDatabases,
+      final ClusterMembership membership, final String localPeerId,
+      final LocalResyncState localResyncState, final NodeStatus nodeStatus, final boolean stuckAtStaleTerm,
+      final FollowerStallTracker.Stall stalledBehindLeader, final boolean replicationPathUnproven,
+      final LeaderReachSinceRestartTracker.Unreachable leaderUnreachable, final ServerSecurityUser caller) {
     final JSONArray alerts = new JSONArray();
-    checkSingleBucketTypes(server, alerts, visibleDatabases);
+    checkSingleBucketTypes(server, alerts, visibleDatabases, caller);
     if (stateMachine != null) {
       // First, because they are the only conditions here from which this node does not recover by waiting: the
       // state machine has stopped applying, or the log writer has been refusing every append since it failed. An
@@ -254,6 +278,10 @@ public class ClusterAlerts {
       if (raftHA != null && raftHA.getUnverifiedClosedCopyCheck() != null)
         addUnverifiedClosedCopyRefusedAlert(raftHA.getUnverifiedClosedCopyCheck().getRefusals(), visibleDatabases,
             nodeStatus.detailedDiagnostics(), alerts);
+      // A database every voter holds quarantined (issue #9553): no node serves a copy a resync could restore it from, so
+      // every node's local-resync alert below waits on something that cannot happen. Said once, with the way out.
+      if (raftHA != null)
+        addNoHealthyCopyAlert(raftHA.getDatabasesQuarantinedOnEveryVoter(), visibleDatabases, alerts);
       // The local node's own resync state (issue #7136). Everything above describes the cluster or the
       // databases; this is the only check that answers "is THIS node serving traffic", which is exactly what
       // an operator is asking when they poll the node readiness has taken out of the Service.
@@ -264,8 +292,12 @@ public class ClusterAlerts {
     // RaftHAServer.isReadyForTraffic), so unlike local-resync-in-progress this alert does not imply
     // /api/v1/ready is 503 - it is the one condition on this endpoint that degrades the cluster's fault
     // tolerance while every other signal here, readiness included, still looks healthy (issue #8289).
-    addStuckAtStaleTermAlert(stuckAtStaleTerm, alerts);
-    addStalledBehindLeaderAlert(stalledBehindLeader, stuckAtStaleTerm, alerts);
+    addStuckAtStaleTermAlert(stuckAtStaleTerm, replicationPathUnproven, alerts);
+    // Most specific cause first, one alert per condition: a node stuck at a stale term is not reached by its leader's
+    // current-term entries and is stalled too, and a node its leader does not reach since an in-place restart is
+    // stalled too. Each of the later two stands down for the ones before it.
+    addLeaderUnreachableSinceRestartAlert(leaderUnreachable, stuckAtStaleTerm, alerts);
+    addStalledBehindLeaderAlert(stalledBehindLeader, stuckAtStaleTerm || leaderUnreachable != null, alerts);
     addCrashLoopEscalatedAlert(nodeStatus.crashLoopEscalated(), alerts);
     addLaggingFollowerAlert(followerSamples, alerts);
     if (membership != null) {
@@ -283,10 +315,30 @@ public class ClusterAlerts {
    * while stuck and does not count toward quorum, so the cluster runs one more lost node away from a total
    * write outage - silently, because every other field on this endpoint (raftState, the peer list, this node's
    * own {@code localReplicationLag}) still reads healthy.
+   * <p>
+   * {@code replicationPathUnproven} (issue #9013) tells the two cases this alert covers apart: with it the node was
+   * restarted in place and has taken no entry since, so the health monitor holds the reformat back (issue #8901) and
+   * the node needs a restart by hand; without it the reformat heals the node on its own. Both are written to
+   * {@code details} and the recommendation names the one that applies, so a dashboard or a runbook can branch on a
+   * field instead of on prose.
    */
-  static void addStuckAtStaleTermAlert(final boolean stuckAtStaleTerm, final JSONArray alerts) {
+  static void addStuckAtStaleTermAlert(final boolean stuckAtStaleTerm, final boolean replicationPathUnproven,
+      final JSONArray alerts) {
     if (!stuckAtStaleTerm)
       return;
+
+    final String recommendation = replicationPathUnproven ?
+        "Restart this node by hand. Its Raft layer was restarted in place and has taken no replicated entry since, "
+            + "under the same term (details.replicationPathUnproven): the leader's appends are not reaching it, which "
+            + "a reformat of its Raft storage cannot fix, so arcadedb.ha.divergedFollowerRecovery holds the reformat "
+            + "back for as long as this lasts and logs a WARNING every 5 minutes (issue #8901). A reformat that did not "
+            + "help is held the same way." :
+        "If arcadedb.ha.divergedFollowerRecovery is enabled (the default), this self-heals: once the condition has "
+            + "persisted for arcadedb.ha.divergedFollowerRecoveryDurationMs (default 20s, with no applied-index "
+            + "progress) the node reformats its local Raft storage and rejoins via a fresh snapshot install. It gives "
+            + "up after arcadedb.ha.divergedFollowerMaxReformats attempts (logged at SEVERE); if that happened, if "
+            + "recovery is disabled, or if this recurs, restart this node by hand. If details.replicationPathUnproven "
+            + "turns true, the reformat is held instead and the node needs a restart by hand (issue #8901).";
 
     alerts.put(new JSONObject()
         .put("id", "follower-stuck-at-stale-term")
@@ -296,16 +348,57 @@ public class ClusterAlerts {
             + "entries: it has applied everything it could locally commit, so this document's localCommitIndex and "
             + "localAppliedIndex agree and only localStuckAtStaleTerm reports it, but this node makes no further progress and "
             + "does not count toward the Raft quorum. If the cluster loses one more node while this persists, "
-            + "writes stop entirely even though a leader exists and every reachable node knows it. The usual cause "
-            + "is a follower that finished a snapshot install but has not yet resumed appending the leader's "
-            + "post-install entries.")
-        .put("recommendation", "If arcadedb.ha.divergedFollowerRecovery is enabled (the default), this "
-            + "self-heals: once the condition has persisted for arcadedb.ha.divergedFollowerRecoveryDurationMs "
-            + "(default 20s, with no applied-index progress) the node reformats its local Raft storage and rejoins "
-            + "via a fresh snapshot install. "
-            + "It gives up after arcadedb.ha.divergedFollowerMaxReformats attempts (logged at SEVERE); if that "
-            + "happened, if recovery is disabled, or if this recurs, restart this node by hand.")
-        .put("details", new JSONObject().put("stuckAtStaleTerm", true)));
+            + "writes stop entirely even though a leader exists and every reachable node knows it. A known cause, a "
+            + "follower that finished a snapshot install but never resumed appending the leader's post-install "
+            + "entries, was fixed in 26.10.1; if this alert appears on a later version, keep this node's log for a "
+            + "bug report.")
+        .put("recommendation", recommendation)
+        .put("details", new JSONObject().put("stuckAtStaleTerm", true)
+            .put("replicationPathUnproven", replicationPathUnproven)));
+  }
+
+  /**
+   * Pure alert builder (package-private for unit testing): appends the leader-unreachable-since-restart alert iff a
+   * leader has been failing to reach this follower since its Raft layer was restarted in place, for longer than a
+   * healthy path takes to reach it (issue #8953), or nothing when {@code unreachable} is {@code null}.
+   * <p>
+   * {@code critical} when a leader is known and reports entries this node does not hold: that is direct evidence its
+   * appends are not arriving, so this node does not count toward the Raft quorum while {@code raftState} reads RUNNING.
+   * Only {@code warning} when no leader has made itself known, because that is also what every node of a cluster
+   * without a quorum sees: there the alert may be a symptom of the cluster rather than of this node's path, and a
+   * critical alert raised on every node of every quorum loss would be noise (review on PR #9451).
+   * {@code details.leaderKnown} carries the distinction for a consumer that branches on fields.
+   * <p>
+   * Suppressed while {@code stuckAtStaleTerm} holds, whose alert already names the in-place restart and the remedy
+   * through its own {@code details.replicationPathUnproven}.
+   */
+  static void addLeaderUnreachableSinceRestartAlert(final LeaderReachSinceRestartTracker.Unreachable unreachable,
+      final boolean stuckAtStaleTerm, final JSONArray alerts) {
+    if (unreachable == null || stuckAtStaleTerm)
+      return;
+
+    final boolean leaderKnown = unreachable.leaderKnown();
+    alerts.put(new JSONObject()
+        .put("id", "follower-leader-unreachable-since-restart")
+        .put("severity", leaderKnown ? SEVERITY_CRITICAL : SEVERITY_WARNING)
+        .put("title", "No leader is reaching this node since its Raft layer was restarted in place")
+        .put("message", "This node's Raft layer was restarted in place " + unreachable.unreachableForMs() / 1000
+            + "s or more ago and has taken no replicated entry since, while "
+            + (leaderKnown ? "the leader reports entries this node does not hold" :
+            "no leader has made itself known to it")
+            + ". raftState reads RUNNING, because the new instance is running, but the leader's appends are not "
+            + "reaching it - typically they are still bound to the instance the restart replaced. While this lasts the "
+            + "node does not count toward the Raft quorum, and if the cluster loses one more node, writes stop.")
+        .put("recommendation", (leaderKnown ? "" :
+            "First check whether any node of the cluster has a leader: if none has, this alert is a symptom of the "
+                + "lost quorum, which is the thing to restore. ")
+            + "The leader resets its replication channel to a follower it cannot reach once that follower has stayed "
+            + "unreachable for arcadedb.ha.peerChannelResetDuration, retries a few times, and with "
+            + "arcadedb.ha.peerChannelResetEscalation enabled then hands leadership to a healthy peer so a fresh "
+            + "appender is built. If this alert outlasts that, restart this node by hand.")
+        .put("details", new JSONObject().put("leaderUnreachableSinceRestart", true)
+            .put("leaderKnown", leaderKnown)
+            .put("unreachableForMs", unreachable.unreachableForMs())));
   }
 
   /**
@@ -319,12 +412,13 @@ public class ClusterAlerts {
    * {@code localReplicationLag} of 0, because Ratis clamps a follower's commit index to the entries it holds (that lag
    * is measured against the leader's commit index too since issue #8321).
    * <p>
-   * Suppressed while {@code stuckAtStaleTerm} holds: a node stuck at a stale term is stalled too, and that alert
-   * already names the cause and the recovery. Two critical alerts for one condition would read as two incidents.
+   * Suppressed while {@code causeReported} holds: a node stuck at a stale term is stalled too, and so is a node its
+   * leader does not reach since an in-place restart (issue #8953), and those alerts already name the cause and the
+   * recovery. Two critical alerts for one condition would read as two incidents.
    */
-  static void addStalledBehindLeaderAlert(final FollowerStallTracker.Stall stall, final boolean stuckAtStaleTerm,
+  static void addStalledBehindLeaderAlert(final FollowerStallTracker.Stall stall, final boolean causeReported,
       final JSONArray alerts) {
-    if (stall == null || stuckAtStaleTerm)
+    if (stall == null || causeReported)
       return;
 
     alerts.put(new JSONObject()
@@ -599,7 +693,11 @@ public class ClusterAlerts {
         .put("recommendation", "Watch this node's localResync in this same document until it clears. If it does "
             + "not, check the logs for the resync error and force a fresh download of the named database(s) "
             + "(POST /api/v1/cluster/resync/{database}); a node that is itself the leader cannot resync from "
-            + "itself and needs leadership transferred first (POST /api/v1/cluster/leader).")
+            + "itself and needs leadership transferred first (POST /api/v1/cluster/leader). A node that is the only "
+            + "voter of its cluster has no peer to resync from: there, and only if the copy is known to be acceptable "
+            + "as it is, lift the quarantine with POST " + PostAcceptDivergedHandler.ROUTE + "{database} (root only), "
+            + "which records who did it in the server log; a node-wide snapshotAppliedFloor is lifted there the same "
+            + "way, with POST " + PostAcceptStaleSnapshotHandler.ROUTE + " (root only, issue #9498).")
         .put("details", new JSONObject()
             .put("snapshotDownloadQueued", state.snapshotDownloadQueued())
             .put("snapshotDownloadInProgress", state.snapshotDownloadInProgress())
@@ -607,6 +705,46 @@ public class ClusterAlerts {
             .put("divergenceCauses", causesObject(state, visibleDatabases))
             .put("snapshotAppliedFloor", state.snapshotAppliedFloor())
             .put("databaseAppliedFloors", visibleFloors(state.databaseAppliedFloors(), visibleDatabases))));
+  }
+
+  /**
+   * Pure alert builder (package-private for unit testing): appends the no-healthy-copy alert iff this node and every
+   * other voter of the Raft configuration hold at least one visible database quarantined (issue #9553).
+   * <p>
+   * {@code critical}: a quarantine is lifted only by a resync from the leader, and a node refuses to serve a quarantined
+   * database as a snapshot (issue #8468), so with every copy quarantined no resync can succeed and nothing clears by
+   * itself. Before this alert each node reported only its own {@code local-resync-in-progress}, whose recommendation is
+   * to wait or to force a resync - both of which wait forever here - and the hand-off of a quarantined leader moved
+   * leadership from one quarantined node to the next.
+   * <p>
+   * Database-scoped: a caller authorized on none of the databases has nothing to read, so the alert fires on the visible
+   * names only. The set it is built from comes from each peer's own capability answer, and a peer that did not answer,
+   * or runs a build that does not report its quarantines, keeps a database out of it.
+   */
+  static void addNoHealthyCopyAlert(final List<String> quarantinedOnEveryVoter, final Set<String> visibleDatabases,
+      final JSONArray alerts) {
+    final List<String> names = visible(quarantinedOnEveryVoter, visibleDatabases);
+    if (names == null || names.isEmpty())
+      return;
+
+    alerts.put(new JSONObject()
+        .put("id", "no-healthy-copy-on-any-voter")
+        .put("severity", SEVERITY_CRITICAL)
+        .put("title", "Every voter holds the same database(s) quarantined: no copy is left to resync from")
+        .put("message", "Every voter of the Raft configuration reports database(s) " + names + " quarantined. A "
+            + "quarantine is lifted only by a resync from the leader, and no node serves a quarantined database as a "
+            + "snapshot, so no resync can succeed and this does not clear by itself: each node stays out of the ready "
+            + "set, its Raft log is not checkpointed, and handing leadership to another node only moves the problem. "
+            + "Followers stop retrying a resync from a leader that holds the same database quarantined.")
+        .put("recommendation", "Pick the copy to keep - typically the node that applied the most entries for the "
+            + "database, checked with CHECK DATABASE - and lift its quarantine there with POST "
+            + PostAcceptDivergedHandler.ROUTE + "{database} (root only, logged): the entries its quarantine skipped are "
+            + "NOT replayed. Accept on ONE node only: once it has, every other node asks the voters before lifting and "
+            + "refuses, but two accepts sent at the same moment can both pass. Then make that node the leader if it is not already (POST "
+            + "/api/v1/cluster/leader on the current leader, with {\"peerId\": \"<its peer id>\"}): the other nodes "
+            + "resync from it on their next health tick. If no copy can be trusted, restore the database from a "
+            + "backup instead.")
+        .put("details", new JSONObject().put("databases", namesArray(names))));
   }
 
   /**
@@ -971,7 +1109,7 @@ public class ClusterAlerts {
               + "or a token revoked while it was away may still be good here.")
           .put("recommendation", (status.armed()
               ? "Re-run 'connect cluster' or re-POST /api/v1/cluster/peer for this node to reissue the seed, "
-              : "Restart this node or re-POST it to /api/v1/cluster/peer on any member to ask the leader again, ")
+              : "Restart this node or re-POST it to /api/v1/cluster/peer on any other member to ask the leader again, ")
               + "or reissue the change. Raise arcadedb.ha.securityConvergenceReadinessTimeout to hold readiness longer.");
     else
       alert.put("severity", SEVERITY_WARNING)
@@ -980,8 +1118,8 @@ public class ClusterAlerts {
               + "until it does, or until arcadedb.ha.securityConvergenceReadinessTimeout expires and the node reports "
               + "READY while enforcing its own copies.")
           .put("recommendation", "Nothing to do while it converges. If it does not, the leader has not seeded this node: "
-              + (status.armed() ? "re-POST it to /api/v1/cluster/peer on any member." :
-              "restart it, or re-POST it to /api/v1/cluster/peer on any member, to ask the leader again."));
+              + (status.armed() ? "re-POST it to /api/v1/cluster/peer on any other member." :
+              "restart it, or re-POST it to /api/v1/cluster/peer on any other member, to ask the leader again."));
     alert.put("details", new JSONObject()
         .put("unconvergedDocuments", namesArray(status.unconvergedDocuments()))
         .put("armed", status.armed())
@@ -1039,10 +1177,12 @@ public class ClusterAlerts {
         .put("severity", SEVERITY_CRITICAL)
         .put("title", "Database(s) kept a local copy the cluster never adopted")
         .put("message", "At first cluster formation this node held " + diverged.size() + " database(s) fresher than "
-            + "the cluster's chosen bootstrap baseline, so they were kept instead of being reinstalled from the "
-            + "leader. Their file ids were assigned by an independent history and are out of step with every other "
-            + "peer: a later replicated schema change that reuses one of them fails and forces a full resync of the "
-            + "database. The copies are otherwise intact - nothing has been lost.")
+            + "the cluster's chosen bootstrap baseline, or that it could not compare with it because a committed page "
+            + "was not in its file yet (issue #15924), so they were kept instead of being reinstalled from the "
+            + "leader. Unless a later check finds them equal to the leader's, their file ids were assigned by an "
+            + "independent history and are out of step with every other peer: a later replicated schema change that "
+            + "reuses one of them fails and forces a full resync of the database. The copies are otherwise intact - "
+            + "nothing has been lost.")
         .put("recommendation", "Decide which copy the cluster should keep. To preserve this node's data, stop the "
             + "cluster, copy its database directory to every peer and restart. To discard it and adopt the leader's "
             + "copy, run POST /api/v1/cluster/resync/{database} on this node.")
@@ -1104,16 +1244,18 @@ public class ClusterAlerts {
             + "verify, and did not reopen them: another server may hold a newer copy, and reopening this one would make "
             + "it the copy every follower installs from. No node serves these databases until this is resolved.")
         .put("recommendation", "Transfer leadership to the server holding the newer copy (POST /api/v1/cluster/leader) "
-            + "and open the database there. Only if this copy is known to be the right one, remove the '"
-            + ArcadeDBServer.UNVERIFIED_CLOSED_COPY_FILE + "' file from its directory on this node to accept it as it is. "
-            + "A refusal because a copy 'cannot be ordered' means one of the servers has no recorded applied index for "
-            + "the database (for instance one not written to since an upgrade): no copy is known to be newer, and "
-            + "removing the file is then the way to reopen it.")
+            + "and open the database there. Only if this copy is known to be the right one, accept it as it is with "
+            + "POST " + PostAcceptCopyHandler.ROUTE + "{database} on this leader (root only), which records who accepted "
+            + "it in the server log. The same applies when a server that can never answer again is still in the "
+            + "configuration, unless it is removed from it (DELETE /api/v1/cluster/peer/{peerId}). A refusal because a "
+            + "copy 'cannot be ordered' means one of the servers has no recorded applied index for the database (for "
+            + "instance one not written to since an upgrade): no copy is known to be newer, and accepting it is then "
+            + "the way to reopen it.")
         .put("details", details));
   }
 
   static void checkSingleBucketTypes(final ArcadeDBServer server, final JSONArray alerts,
-      final Set<String> visibleDatabases) {
+      final Set<String> visibleDatabases, final ServerSecurityUser caller) {
     final JSONObject byDatabase = new JSONObject();
     int totalTypes = 0;
 
@@ -1123,7 +1265,8 @@ public class ClusterAlerts {
       try {
         // allowLoad=false: never re-open a database just to compute a status poll.
         final ServerDatabase db = server.getDatabase(dbName, false, false);
-        final List<String> singleBucketTypes = findSingleBucketTypes(db);
+        // THE HANDLE IS THE SERVER'S OWN, BOUND TO NO REQUEST: THE CALLER'S PERMISSIONS ON THIS DATABASE ARE RESOLVED HERE
+        final List<String> singleBucketTypes = findSingleBucketTypes(db, caller == null ? null : caller.getDatabaseUser(db));
         if (!singleBucketTypes.isEmpty()) {
           totalTypes += singleBucketTypes.size();
           final JSONArray reported = new JSONArray();
@@ -1158,10 +1301,13 @@ public class ClusterAlerts {
    * Returns the names of the type(s) in the database that are backed by a single bucket, sorted for
    * deterministic output. A single-bucket type cannot spread writes regardless of the configured
    * selection strategy (round-robin and thread both reduce to bucket 0 when there is only one).
+   * <p>
+   * Only the types {@code reader} may read are considered, so the alert never names a type to a principal a per-type
+   * grant hides it from; {@code null} considers every type.
    */
-  static List<String> findSingleBucketTypes(final Database db) {
+  static List<String> findSingleBucketTypes(final Database db, final SecurityDatabaseUser reader) {
     final List<String> result = new ArrayList<>();
-    for (final DocumentType type : db.getSchema().getTypes()) {
+    for (final DocumentType type : SecurityHelper.readableTypes(db, reader)) {
       if (type.getBuckets(false).size() <= 1)
         result.add(type.getName());
     }

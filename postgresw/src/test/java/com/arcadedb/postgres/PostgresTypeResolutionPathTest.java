@@ -19,6 +19,7 @@
 package com.arcadedb.postgres;
 
 import com.arcadedb.database.RID;
+import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
@@ -26,6 +27,9 @@ import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetTime;
+import java.time.ZonedDateTime;
 import java.util.Date;
 import java.util.EnumMap;
 import java.util.EnumSet;
@@ -77,6 +81,11 @@ class PostgresTypeResolutionPathTest {
     SAMPLE_VALUES.put(Type.ARRAY_OF_LONGS, new long[] { 1L, 2L });
     SAMPLE_VALUES.put(Type.ARRAY_OF_FLOATS, new float[] { 1.5f, 2.5f });
     SAMPLE_VALUES.put(Type.ARRAY_OF_DOUBLES, new double[] { 1.5d, 2.5d });
+    // The Cypher temporal types (issue #8572) have no PostgreSQL counterpart this protocol maps: both paths carry them as text
+    SAMPLE_VALUES.put(Type.OFFSET_TIME, OffsetTime.now());
+    SAMPLE_VALUES.put(Type.LOCAL_TIME, LocalTime.now());
+    SAMPLE_VALUES.put(Type.ZONED_DATETIME, ZonedDateTime.now());
+    SAMPLE_VALUES.put(Type.DURATION, CypherDuration.parse("P1D"));
   }
 
   @Test
@@ -99,6 +108,27 @@ class PostgresTypeResolutionPathTest {
               + "on whether the result set is empty", arcadeType, fromValue, fromSchema)
           .isEqualTo(fromValue);
     }
+  }
+
+  @Test
+  void listSchemaPathAgreesWithValuePathForEveryElementType() {
+    // "LIST OF <type>" is typed from the declaration when the list is empty and from its element otherwise, so the two
+    // must agree for every element type the schema can declare, or the OID depends on the rows a query matched (#10927).
+    for (final Type elementType : Type.values()) {
+      final PostgresType fromSchema = PostgresType.getTypeFromArcade(Type.LIST, elementType.name());
+      final PostgresType fromValue = PostgresType.getTypeForValue(List.of(SAMPLE_VALUES.get(elementType)));
+
+      assertThat(fromSchema)
+          .as("LIST OF %s resolves to %s from a populated list but to %s from the schema", elementType, fromValue, fromSchema)
+          .isEqualTo(fromValue);
+    }
+  }
+
+  @Test
+  void listOfBinaryIsAByteaArray() {
+    // the scalar BINARY is bytea, so a list of them is bytea[], whose elements travel as bytes rather than as JSON numbers (#10927)
+    assertThat(PostgresType.getTypeFromArcade(Type.LIST, "BINARY")).isEqualTo(PostgresType.ARRAY_BYTEA);
+    assertThat(PostgresType.getTypeForValue(List.of(new byte[] { 1, 2, 3 }))).isEqualTo(PostgresType.ARRAY_BYTEA);
   }
 
   @Test

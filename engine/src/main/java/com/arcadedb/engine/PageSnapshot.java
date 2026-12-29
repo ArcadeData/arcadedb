@@ -134,6 +134,8 @@ public class PageSnapshot implements AutoCloseable {
 
   /** Pages read in one bulk call. 16 x 64 KB = 1 MB, the same unit the parallel backup compressor works on. */
   private static final int READ_RUN_PAGES = 16;
+  /** Upper bound of the bytes of one run of more than one page: 16 pages of 256 KB, the largest default page size. */
+  private static final int READ_RUN_BYTES = 4 * 1024 * 1024;
 
   private final DatabaseInternal database;
   private final PageManager      pageManager;
@@ -143,6 +145,15 @@ public class PageSnapshot implements AutoCloseable {
   private final List<SnapshotConfigFile> configurationFiles;
   private final PageShadow       shadow;
   private final long             openedOn = System.currentTimeMillis();
+  /**
+   * #10657: who opened the window, for the report a close prints when it has waited too long for it. The thread name
+   * is always kept (one reference); the stack only when {@code arcadedb.pageSnapshotTrackOpeners} is on, because a
+   * leaked window is otherwise anonymous: no thread is doing anything with it, so no thread dump names it.
+   */
+  private final String           openerThread = Thread.currentThread().getName();
+  private final Throwable        openerStack  = GlobalConfiguration.PAGE_SNAPSHOT_TRACK_OPENERS.getValueAsBoolean() ?
+      new Throwable("snapshot window opened here") :
+      null;
 
   /**
    * Capture operations currently touching the shadow. {@link #close()} unpublishes the window first and then waits
@@ -202,6 +213,9 @@ public class PageSnapshot implements AutoCloseable {
    * transaction up to this id is materialised in the pages this snapshot serves - which is what closes the recency
    * gap the suspend-and-freeze path had (section 1.3 of the design document): there, only the in-flight flush batch
    * was awaited, so a restored backup could be a few hundred transactions behind.
+   *
+   * @return the id, or -1 when the window had to open over pages still waiting to be written (issue #16014): the files are consistent,
+   *     but which transaction they stop at is not known
    */
   public long getLastTxId() {
     return lastTxId;
@@ -321,6 +335,23 @@ public class PageSnapshot implements AutoCloseable {
   // ---------------------------------------------------------------------------------------------- ENGINE INTERNALS
 
   /**
+   * #10657: appends who opened this window, how long ago and in which state, then the opening stack when it was
+   * recorded, every line terminated by {@code eol}.
+   */
+  void describeOpener(final StringBuilder buffer, final String eol) {
+    buffer.append("database '").append(database.getName()).append("', opened ")
+        .append(System.currentTimeMillis() - openedOn).append(" ms ago by thread '").append(openerThread)
+        .append("', status ").append(status).append(eol);
+    if (openerStack == null) {
+      buffer.append("    (opening stack not recorded: set ").append(GlobalConfiguration.PAGE_SNAPSHOT_TRACK_OPENERS.getKey())
+          .append("=true to record it)").append(eol);
+      return;
+    }
+    for (final StackTraceElement frame : openerStack.getStackTrace())
+      buffer.append("    at ").append(frame).append(eol);
+  }
+
+  /**
    * A page carries whichever {@code Database} instance created it, which on a server is not necessarily the same
    * object the consumer opened the window with (wrappers, proxies). {@code LocalDatabase.equals} keys on the
    * database path, which is the identity that matters here - and the same comparison the flush thread already uses
@@ -407,6 +438,14 @@ public class PageSnapshot implements AutoCloseable {
   // ---------------------------------------------------------------------------------------------- READER
 
   /**
+   * Pages of one run for a file of {@code pageCount} pages of {@code pageSize} bytes: at most {@link #READ_RUN_PAGES} and, unless
+   * a single page is larger than that, at most {@link #READ_RUN_BYTES}. Zero for an empty file.
+   */
+  static int readRunPages(final int pageSize, final int pageCount) {
+    return Math.min(pageCount, Math.max(1, Math.min(READ_RUN_PAGES, READ_RUN_BYTES / pageSize)));
+  }
+
+  /**
    * Reads the t0 content of one file as a stream. Pages are pulled a run at a time: the shadow is probed for every
    * page of the run, the pages that are not in it are read from the data file in ONE call, then the shadow is
    * re-probed for those same pages. A page that appears in the second probe was written underneath the bulk read, so
@@ -415,6 +454,7 @@ public class PageSnapshot implements AutoCloseable {
    */
   private final class SnapshotFileInputStream extends InputStream {
     private final SnapshotFile snapshotFile;
+    private final int          maxRunPages;
     private final byte[]       buffer;
     private final ByteBuffer   byteBuffer;
 
@@ -424,7 +464,8 @@ public class PageSnapshot implements AutoCloseable {
 
     private SnapshotFileInputStream(final SnapshotFile snapshotFile) {
       this.snapshotFile = snapshotFile;
-      this.buffer = new byte[READ_RUN_PAGES * snapshotFile.pageSize()];
+      this.maxRunPages = readRunPages(snapshotFile.pageSize(), snapshotFile.pageCount());
+      this.buffer = new byte[maxRunPages * snapshotFile.pageSize()];
       this.byteBuffer = ByteBuffer.wrap(buffer);
     }
 
@@ -459,7 +500,7 @@ public class PageSnapshot implements AutoCloseable {
         return false;
 
       final int pageSize = snapshotFile.pageSize();
-      final int runPages = Math.min(READ_RUN_PAGES, snapshotFile.pageCount() - nextPage);
+      final int runPages = Math.min(maxRunPages, snapshotFile.pageCount() - nextPage);
       final int fileId = snapshotFile.fileId();
 
       // 1. PRE-PROBE: PAGES ALREADY SHADOWED ARE SERVED FROM THE SHADOW, AND THE BULK READ ONLY HAS TO SPAN THE

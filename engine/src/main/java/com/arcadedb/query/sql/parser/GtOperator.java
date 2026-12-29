@@ -21,53 +21,35 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.schema.Type;
-import com.arcadedb.serializer.BinaryComparator;
 
 public class GtOperator extends SimpleNode implements BinaryCompareOperator {
   public GtOperator() {
   }
 
   @Override
-  public boolean execute(final DatabaseInternal database, Object left, Object right) {
-    if (left == null || right == null)
-      return false;
-
-    if (!left.getClass().equals(right.getClass())) {
-      if (left instanceof Number number && right instanceof Number number1) {
-        final Number[] couple = Type.castComparableNumber(number, number1);
-        left = couple[0];
-        right = couple[1];
-      } else
-        // Comparing across incompatible types has no defined ordering: report "not greater" rather than let the
-        // raw parse/conversion failure (e.g. NumberFormatException on a non-numeric String) escape (#5900).
-        right = Type.convertOrNull(database, right, left.getClass());
-    }
-
-    if (right == null)
-      return false;
-
-    if (!(left instanceof Comparable))
-      return false;
-
-    // No Identifiable-vs-non-Identifiable short circuit here (issue #6188): a RID's own compareTo() already
-    // knows how to compare against its string spelling (e.g. a bound parameter holding "#1:2" instead of a
-    // real RID), and BinaryComparator.compareTo() falls through to that Comparable#compareTo(). Rejecting the
-    // pair up front - as this operator alone among Lt/Ge/Le used to - silently turned "@rid > :p" into "always
-    // false" whenever the parameter carried a RID's string form rather than a RID/Identifiable instance.
-    try {
-      return BinaryComparator.compareTo(left, right) > 0;
-    } catch (final IllegalArgumentException | IndexOutOfBoundsException e) {
-      // right reached here as a bare String because Type.convertOrNull() above only recognizes an exact
-      // RID.class target and silently leaves a DatabaseRID-typed left uncoerced (#6188 review follow-up).
-      // RID#compareTo(Object) then tries to parse it as "#bucket:position" itself, and a string that isn't
-      // RID-shaped throws - IllegalArgumentException/NumberFormatException for a missing "#" or non-numeric
-      // parts, IndexOutOfBoundsException for a missing ":" separator. Same "no defined ordering" contract as
-      // the conversion-failure case just above (#5900): report "not greater" instead of letting whichever
-      // parse failure the malformed input happens to trigger escape mid-scan.
-      return false;
-    }
+  public boolean execute(final DatabaseInternal database, final Object left, final Object right) {
+    return execute(database, left, right, null);
   }
+
+  @Override
+  public boolean execute(final DatabaseInternal database, final Object left, final Object right,
+      final ConstantOperandConversion rightConversion) {
+    return compare(database, left, right, rightConversion, false);
+  }
+
+  @Override
+  public boolean executeAgainstConstant(final DatabaseInternal database, final Object left, final Object right,
+      final ConstantOperandConversion rightConversion) {
+    return compare(database, left, right, rightConversion, true);
+  }
+
+  private static boolean compare(final DatabaseInternal database, final Object left, final Object right,
+      final ConstantOperandConversion rightConversion, final boolean againstConstant) {
+    // one rule for the four ordering operators, so that a < b and b > a agree whichever side each value stands on (issue #14487)
+    final int order = OperandComparison.compare(database, left, right, rightConversion, againstConstant);
+    return order != OperandComparison.INCOMPARABLE && order > 0;
+  }
+
 
   @Override
   public String toString() {
@@ -77,6 +59,11 @@ public class GtOperator extends SimpleNode implements BinaryCompareOperator {
   @Override
   public GtOperator copy() {
     return this;
+  }
+
+  @Override
+  public LtOperator mirrored() {
+    return new LtOperator();
   }
 
   @Override
@@ -97,6 +84,11 @@ public class GtOperator extends SimpleNode implements BinaryCompareOperator {
   @Override
   public boolean isInclude() {
     return false;
+  }
+
+  @Override
+  public boolean isUnknownOnNull() {
+    return true;
   }
 
   @Override

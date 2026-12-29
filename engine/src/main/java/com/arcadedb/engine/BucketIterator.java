@@ -18,8 +18,10 @@
  */
 package com.arcadedb.engine;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseRID;
 import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -27,18 +29,27 @@ import com.arcadedb.exception.BrokenChunkChainException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SerializationException;
+import com.arcadedb.graph.ImmutableVertex;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.logging.Level;
 
 import static com.arcadedb.database.Binary.INT_SERIALIZED_SIZE;
 
-public class BucketIterator implements Iterator<Record> {
+public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
   private final static int              PREFETCH_SIZE = 1_024;
+  // #9404: AN ITERATOR MAY READ AHEAD AT MOST THIS FRACTION OF WHAT IS LEFT OF THE QUERY HEAP BUDGET, SO A BUDGET CLOSE TO FULL
+  // SHRINKS THE BATCH DOWN TO ONE RECORD INSTEAD OF HOLDING MEMORY NO QUERY ACCOUNTS FOR
+  private final static int              BUDGET_SHARE  = 64;
+  // #9404: THE SAME FOR THE JVM-WIDE POOL OF READ-AHEAD BYTES (ScanReadAheadBudget): THE BATCHES SHRINK AS THE POOL FILLS
+  private final static int              POOL_SHARE    = 32;
   private final        DatabaseInternal database;
   // THE INSTANCE A RECORD LOOKED UP BY RID BELONGS TO (e.g. THE SERVER/HA WRAPPER), SO A SCANNED RECORD MODIFIES AND
   // SAVES THROUGH THE SAME ONE
@@ -46,20 +57,52 @@ public class BucketIterator implements Iterator<Record> {
   // RESOLVED ONCE PER ITERATOR, NOT PER RECORD: A BUCKET MOVED TO ANOTHER TYPE (OR ITS TYPE DROPPED) WHILE A SCAN IS OPEN
   // IS SEEN BY THE NEXT ITERATOR ONLY. THIS ONE KEEPS THE TYPE IT STARTED WITH FOR EVERY BATCH, HOWEVER LONG IT STAYS OPEN
   private final        DocumentType     type;
+  // #9404: THE BYTES A BATCH MAY KEEP IN THE HEAP, FROM arcadedb.queryBatchMaxBytes, READ ONCE PER ITERATOR
+  private final        long             maxBatchBytes;
   private final        LocalBucket      bucket;
   final                Record[]         nextBatch     = new Record[PREFETCH_SIZE];
   private              int              prefetchIndex = 0;
-  final                long             limit;
   private final        boolean          forwardDirection;
   int      nextPageNumber;
+  // READ ONLY AT ABSOLUTE POSITIONS, ACROSS CALLS TOO: THE PAGE CACHE'S SHARED VIEW SERVES IT, NO VIEW PER PAGE (#10820)
   BasePage currentPage = null;
-  short    recordCountInCurrentPage;
+  // #11590: the transaction's own image of the page in hand, on which the reads of that page are recorded: the page itself when the
+  // transaction held it written when it was taken, the image it wrote later when the page was kept from a batch before
+  // (see trackReadsOfKeptPage), null when the transaction holds no image of it. Bound to the transaction it was resolved in, by its
+  // begin sequence (the context is reused): an iterator kept across a commit resolves the image of the next transaction
+  private MutablePage currentPageImage;
+  private long        currentPageImageTransaction = -1;
+  // #15892: the committed page the slots without a record of the page in hand are read from, when that page is the transaction's own image
+  // and hides what others committed there since; null otherwise, see LocalBucket.committedPageHiddenByImage
+  private BasePage currentCommittedPage;
+  int      recordCountInCurrentPage;
   int      totalPages;
   int      currentRecordInPage;
-  long     browsed     = 0;
   private int  writeIndex     = 0;
   // RECORDS RESOLVED BY THE CURRENT fetchNext(), REPORTED TO THE readRecord STATISTIC ONCE PER BATCH
   private long recordsRead    = 0;
+  // #9404: THE BYTES THE CURRENT BATCH COPIED OUT OF THE PAGES: A MULTI-PAGE OR PLACEHOLDER RECORD IS ASSEMBLED INTO A BUFFER OF ITS
+  // OWN. THEY MAY END THE BATCH AT ANY RECORD
+  private long copiedBytes    = 0;
+  // #15811: THE BYTES THE RECORDS ON THEIR OWN PAGE KEEP. SUCH A RECORD IS A VIEW OF THE PAGE IMAGE, WHICH STAYS IN THE HEAP WITH IT
+  // ONCE THE PAGE CACHE LETS IT GO: THE WHOLE IMAGE, ONCE FOR ALL THE RECORDS OF THE BATCH ON IT. THEY END THE BATCH ONLY BETWEEN TWO
+  // PAGES: THE OTHER RECORDS OF A PAGE ALREADY HELD COST NOTHING MORE
+  private long   pageBytes    = 0;
+  // THE ARRAY LAST COUNTED IN pageBytes. THE PAGES ARE READ ONE AFTER THE OTHER, SO ONE IS ENOUGH TO COUNT EACH OF THEM ONCE
+  private byte[] countedArray = null;
+  // WHETHER pageBytes ENDED THE CURRENT BATCH, WITH MORE PAGES TO READ
+  private boolean endedAtPage = false;
+  // #9404: THE FIRST BATCH IS READ ON THE FIRST READ, NOT AT CREATION: A TYPE SCAN CREATES ONE ITERATOR PER BUCKET UP FRONT BUT READS THEM
+  // ONE AFTER THE OTHER. THE PAGES THE ITERATOR COVERS ARE STILL FIXED AT CREATION
+  private boolean started = false;
+  // #9404: WHAT THE BATCH READ AHEAD HOLDS OF THE JVM-WIDE POOL, CREATED WHEN IT FIRST HOLDS ANYTHING; GIVEN BACK WHEN THE BATCH HAS
+  // BEEN HANDED OVER, AND BY THE GARBAGE COLLECTOR IF THE ITERATOR IS ABANDONED
+  private ScanReadAheadBudget.Reservation readAhead;
+  // WHETHER THE LIMIT OF THE CURRENT BATCH IS A SHARE OF THE BUDGET OR THE POOL AND NOT THE SETTING
+  private boolean limitedByBudget = false;
+  // THE BATCHES READ WITH THE READ-AHEAD REDUCED BY MEMORY PRESSURE, WHICH A PROFILE REPORTS; WRITTEN BY THE SCANNING THREAD, READ ONCE
+  // THE SCAN IS OVER
+  private long shrunkBatches  = 0;
   private long skippedRecords = 0;
   // POSITIONS MODE (#8333): THE SORTED POSITIONS [positionIndex, positionsEnd) TO READ, INSTEAD OF EVERY SLOT OF THE PAGES
   private final long[] positions;
@@ -105,11 +148,7 @@ public class BucketIterator implements Iterator<Record> {
     this.positions = positions;
     this.positionIndex = positionsFrom;
     this.positionsEnd = positionsTo;
-    this.totalPages = bucket.pageCount.get();
-
-    final Integer txPageCounter = database.getTransaction().getPageCounter(bucket.fileId);
-    if (txPageCounter != null && txPageCounter > totalPages)
-      this.totalPages = txPageCounter;
+    this.totalPages = bucket.getReadablePageCount();
 
     if (toPage > -1 && toPage < this.totalPages) {
       if (!forwardDirection)
@@ -117,7 +156,7 @@ public class BucketIterator implements Iterator<Record> {
       this.totalPages = toPage;
     }
 
-    limit = database.getResultSetLimit();
+    maxBatchBytes = database.getConfiguration().getValueAsLong(GlobalConfiguration.QUERY_BATCH_MAX_BYTES);
 
     if (forwardDirection) {
       currentRecordInPage = 0;
@@ -126,18 +165,25 @@ public class BucketIterator implements Iterator<Record> {
       nextPageNumber = this.totalPages - 1;
       currentRecordInPage = Integer.MAX_VALUE;
     }
-
-    fetchNext();
   }
 
   public void setPosition(final RID position) throws IOException {
+    started = true;
+    releaseReadAhead();
+    // WHATEVER BATCH WAS READ BEFORE IS DROPPED: THE POSITIONED RECORD IS A BATCH OF ONE, AND THE SCAN GOES ON FROM THE SLOT AFTER IT
+    // WHEN IT IS CONSUMED
+    Arrays.fill(nextBatch, 0, Math.max(writeIndex, 1), null);
     prefetchIndex = 0;
     nextBatch[prefetchIndex] = position.getRecord();
+    writeIndex = 1;
     nextPageNumber = (int) (position.getPosition() / bucket.getMaxRecordsInPage());
     currentRecordInPage = (int) (position.getPosition() % bucket.getMaxRecordsInPage()) + 1;
-    currentPage = database.getTransaction().getPage(new PageId(database, position.getBucketId(), nextPageNumber),
+    currentPage = database.getTransaction().getPageForAbsoluteReads(new PageId(database, position.getBucketId(), nextPageNumber),
         bucket.pageSize);
-    recordCountInCurrentPage = currentPage.readShort(LocalBucket.PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+    // #11590: the scan goes on through this page: what it finds there, and what it does not, may come from the transaction's own
+    // stale image of it, which its commit has to know
+    bindCurrentPageImage(database.getTransaction().getBeginSequence());
+    database.getTransaction().trackScanOfPage(currentPageImage);
   }
 
   /**
@@ -175,34 +221,44 @@ public class BucketIterator implements Iterator<Record> {
   /**
    * Builds the record over its content and runs the after-read events on it.
    *
-   * @param pageVersion version of the page the content was read from when it was read whole from the record's own page,
-   *                    -1 otherwise
+   * @param pageVersion  version of the page the content was read from when it was read whole from the record's own page,
+   *                     -1 otherwise
+   * @param fromOwnImage whether the slot of the record was read from the transaction's own image of its page
    *
    * @return the record, or {@code null} if an after-read event filtered it away
    */
-  private Record newRecord(final RID rid, final Binary content, final long pageVersion) {
+  private Record newRecord(final RID rid, final Binary content, final long pageVersion, final boolean fromOwnImage) {
     final Record record = database.getRecordFactory().newImmutableRecord(recordDatabase, type, rid, content, null);
     if (record instanceof ImmutableDocument document) {
       if (pageVersion > -1)
         document.setContentPageVersion(pageVersion);
       document.setReadInTransaction(readInTransaction);
     }
+    // #12320: a vertex read from the transaction's own image of its page carries the heads of that image
+    if (fromOwnImage && record instanceof ImmutableVertex vertex)
+      vertex.markReadFromOwnImage();
     return database.invokeAfterReadEvents(record);
   }
 
   @Override
   public boolean hasNext() {
-    if (limit > -1 && browsed >= limit)
-      return false;
+    start();
     return prefetchIndex < writeIndex && nextBatch[prefetchIndex] != null;
+  }
+
+  private void start() {
+    if (!started) {
+      started = true;
+      fetchNext();
+    }
   }
 
   @Override
   public Record next() {
+    start();
     if (prefetchIndex >= writeIndex || nextBatch[prefetchIndex] == null)
       throw new IllegalStateException();
 
-    ++browsed;
     final Record record = nextBatch[prefetchIndex];
     nextBatch[prefetchIndex] = null; // EARLY CLEANSE FOR GC
     prefetchIndex++;
@@ -216,11 +272,18 @@ public class BucketIterator implements Iterator<Record> {
    */
   private void readSlot() {
     try {
-      final int recordPositionInPage;
-      final long[] recordSize;
+      // #15892: THE PAGE THE SLOT IS READ FROM: THE COMMITTED ONE FOR A RECORD THE TRANSACTION'S OWN IMAGE OF THE PAGE HIDES
+      BasePage slotPage = currentPage;
+      int recordPositionInPage;
+      final long recordSize;
+      final int recordHeaderSize;
       try {
-        recordPositionInPage = (int) currentPage.readUnsignedInt(
-            LocalBucket.PAGE_RECORD_TABLE_OFFSET + currentRecordInPage * INT_SERIALIZED_SIZE);
+        if (currentCommittedPage != null && bucket.isSlotUnused(currentPage, currentRecordInPage)) {
+          slotPage = currentCommittedPage;
+          recordPositionInPage = bucket.hiddenRecordPosition(currentCommittedPage, currentRecordInPage);
+        } else
+          recordPositionInPage = (int) currentPage.readUnsignedInt(
+              LocalBucket.PAGE_RECORD_TABLE_OFFSET + currentRecordInPage * INT_SERIALIZED_SIZE);
         if (recordPositionInPage == 0)
           // DELETED RECORD (>= 24.1.1; it was "cleaned corrupted record" before), not corruption - a plain
           // delete zeroes the slot. Skip it silently like RecordNotFoundException below, not counted by
@@ -228,8 +291,10 @@ public class BucketIterator implements Iterator<Record> {
           // check (e.g. deleteRecordInternal's recordPositionInPage < 1 throws RecordNotFoundException).
           return;
 
-        recordSize = currentPage.readNumberAndSize(recordPositionInPage);
-      } catch (final RuntimeException e) {
+        // ALLOCATION-FREE: ONE long[2] PER SCANNED SLOT WAS 7.7% OF A FILTERED SCAN'S BYTES (#10656)
+        recordSize = slotPage.readNumber(recordPositionInPage);
+        recordHeaderSize = slotPage.readNumberSize(recordPositionInPage);
+      } catch (final RuntimeException | IOException e) {
         // CORRUPTED SLOT-TABLE ENTRY OR RECORD HEADER: these two calls only ever touch raw page bytes (no
         // application/listener code runs here), so an out-of-bounds read (IndexOutOfBoundsException /
         // IllegalArgumentException / BufferUnderflowException depending on which Binary accessor caught it
@@ -240,12 +305,15 @@ public class BucketIterator implements Iterator<Record> {
         return;
       }
 
-      final boolean inPage = recordSize[0] > 0;
-      if (!inPage && recordSize[0] != LocalBucket.FIRST_CHUNK && recordSize[0] != LocalBucket.RECORD_PLACEHOLDER_POINTER)
+      final boolean hiddenByOwnImage = slotPage != currentPage;
+      final boolean inPage = recordSize > 0;
+      if (!inPage && recordSize != LocalBucket.FIRST_CHUNK && recordSize != LocalBucket.RECORD_PLACEHOLDER_POINTER)
         // DELETED, OR THE CONTENT/CHUNK OF ANOTHER RECORD: NOT A RECORD OF ITS OWN
         return;
 
-      final RID rid = new RID(bucket.fileId,
+      // BOUND TO THE DATABASE THE RECORD WILL BELONG TO, SO BaseRecord.upgradeRID KEEPS IT INSTEAD OF COPYING A BARE RID
+      // INTO A SECOND OBJECT FOR EVERY ROW OF A SCAN (#10655). IT EQUALS AND HASHES AS THE BARE RID DOES
+      final RID rid = new DatabaseRID(recordDatabase, bucket.fileId,
           ((long) nextPageNumber) * bucket.getMaxRecordsInPage() + currentRecordInPage);
       // COUNTED HERE, BEFORE ANY EVENT CAN FILTER IT, AS lookupByRID() COUNTS EVERY LOOKUP ON ENTRY
       ++recordsRead;
@@ -264,15 +332,24 @@ public class BucketIterator implements Iterator<Record> {
       final Binary content;
       final long pageVersion;
       if (inPage) {
-        if (!bucket.fireBeforeReadEvents(rid))
+        content = slotPage.getImmutableView(recordPositionInPage + recordHeaderSize, (int) recordSize);
+        if (!bucket.fireBeforeReadEvents(rid, content))
           return;
-        content = currentPage.getImmutableView((int) (recordPositionInPage + recordSize[1]), (int) recordSize[0]);
-        // modify() CAN SKIP ITS RELOAD WHILE THIS PAGE VERSION IS STILL THE CURRENT ONE
-        pageVersion = currentPage.getVersion();
+        // modify() CAN SKIP ITS RELOAD WHILE THIS PAGE VERSION IS STILL THE CURRENT ONE. A RECORD THE TRANSACTION'S OWN IMAGE HIDES IS NOT
+        // ON THE PAGE modify() PINS
+        pageVersion = hiddenByOwnImage ? -1 : slotPage.getVersion();
       } else {
         final Binary loaded;
         try {
-          if (recordSize[0] == LocalBucket.FIRST_CHUNK)
+          if (hiddenByOwnImage) {
+            // EVERY PAGE OF IT FROM THE COMMITTED STATE, AS lookupByRID() READS IT
+            final boolean eventsByContent = bucket.firesBeforeReadEventsByContent();
+            if (!eventsByContent && !bucket.fireBeforeReadEvents(rid))
+              return;
+            loaded = bucket.getRecordFromCommittedPage(rid);
+            if (eventsByContent && loaded != null && !bucket.fireBeforeReadEvents(rid, loaded))
+              return;
+          } else if (recordSize == LocalBucket.FIRST_CHUNK)
             // MULTI-PAGE RECORD: THE LOADER FIRES THE BEFORE-READ EVENTS AND WALKS THE CHUNK CHAIN
             loaded = bucket.getRecordInternal(rid, false);
           else {
@@ -281,15 +358,18 @@ public class BucketIterator implements Iterator<Record> {
             // field is page corruption, not an application bug.
             final long placeholderTargetPosition;
             try {
-              placeholderTargetPosition = currentPage.readLong((int) (recordPositionInPage + recordSize[1]));
+              placeholderTargetPosition = currentPage.readLong(recordPositionInPage + recordHeaderSize);
             } catch (final RuntimeException e) {
               logSkippedRecord(e);
               return;
             }
-            if (!bucket.fireBeforeReadEvents(rid))
+            final boolean eventsByContent = bucket.firesBeforeReadEventsByContent();
+            if (!eventsByContent && !bucket.fireBeforeReadEvents(rid))
               return;
-            // THE EVENTS JUST RAN FOR THE RECORD ITSELF: NOT AGAIN FOR THE INTERNAL POSITION OF ITS CONTENT
+            // THE EVENTS RUN FOR THE RECORD ITSELF: NOT AGAIN FOR THE INTERNAL POSITION OF ITS CONTENT
             loaded = bucket.getRecordInternal(new RID(bucket.fileId, placeholderTargetPosition), true, false);
+            if (eventsByContent && loaded != null && !bucket.fireBeforeReadEvents(rid, loaded))
+              return;
           }
         } catch (final BrokenChunkChainException e) {
           // THE LOADER ITSELF SAYS SO (#6258): a chain the read could not parse, confirmed broken against the
@@ -316,9 +396,18 @@ public class BucketIterator implements Iterator<Record> {
         pageVersion = -1;
       }
 
-      final Record record = newRecord(rid, content, pageVersion);
-      if (record != null)
+      final Record record = newRecord(rid, content, pageVersion, currentPageImage != null && !hiddenByOwnImage);
+      if (record != null) {
         nextBatch[writeIndex++] = record;
+        // A RECORD THE TRANSACTION ALREADY HOLDS IS ANSWERED FROM IT ABOVE AND COUNTS FOR NOTHING
+        if (!inPage)
+          copiedBytes += content.size();
+        else if (content.getContent() != countedArray) {
+          // THE FIRST RECORD OF THE BATCH ON THIS PAGE, OR A RECORD OF A PAGE THE TRANSACTION WROTE, WHICH IS A COPY OF ITS OWN
+          countedArray = content.getContent();
+          pageBytes += countedArray.length;
+        }
+      }
     } catch (final RecordNotFoundException e) {
       // BENIGN RACE: the record existed a moment ago when its slot was read from currentPage above, but
       // was concurrently deleted before getRecordInternal() executed. Skip it silently, the
@@ -338,46 +427,165 @@ public class BucketIterator implements Iterator<Record> {
   /**
    * Positions mode: reads the record at the next position, loading its page unless it is the one in hand.
    *
-   * @return false once every position has been read
+   * @return false when the batch is over: every position has been read, or the next one is on another page and the batch holds enough
    */
-  private boolean readNextPosition() throws IOException {
+  private boolean readNextPosition(final long batchLimit) throws IOException {
     if (positionIndex >= positionsEnd)
       return false;
 
-    final long position = positions[positionIndex++];
+    final long position = positions[positionIndex];
     final int pageNumber = (int) (position / bucket.getMaxRecordsInPage());
     if (currentPage == null || pageNumber != nextPageNumber) {
       currentPage = null;
-      if (position < 0 || pageNumber >= totalPages)
+      if (position < 0 || pageNumber >= totalPages) {
         // GONE: THE BUCKET NEVER HAD THIS PAGE, OR NOT ANY MORE
+        ++positionIndex;
         return true;
+      }
+      if (endsBeforeNextPage(batchLimit))
+        return false;
       nextPageNumber = pageNumber;
-      currentPage = database.getTransaction().getPage(new PageId(database, bucket.file.getFileId(), pageNumber), bucket.pageSize);
-      recordCountInCurrentPage = currentPage.readShort(LocalBucket.PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+      currentPage = database.getTransaction().getPageForAbsoluteReads(new PageId(database, bucket.file.getFileId(), pageNumber), bucket.pageSize);
+      bindCurrentPageImage(readInTransaction);
     }
 
+    ++positionIndex;
     currentRecordInPage = (int) (position % bucket.getMaxRecordsInPage());
+    // #11590: a record looked for in the transaction's own image of the page, found or not, see LocalBucket.getRecordInternal. Not one read
+    // from the committed page (#15892)
+    if (currentPageImage != null && !isHiddenByOwnImage(currentRecordInPage))
+      database.getTransaction().trackReadFromPage(currentPageImage, currentRecordInPage);
     if (currentRecordInPage < recordCountInCurrentPage)
       readSlot();
     return true;
+  }
+
+  /**
+   * Whether the batch ends here, with another page to read: what it holds, page images included, reached its limit (#15811). Asked
+   * between two pages only, so a batch of small records never holds less than the rest of a page, however little memory is left: one
+   * record at a time would pay a batch for each of them and give no memory back.
+   */
+  private boolean endsBeforeNextPage(final long batchLimit) {
+    endedAtPage = pageBytes > 0 && copiedBytes + pageBytes >= batchLimit;
+    return endedAtPage;
+  }
+
+  /**
+   * The bytes a batch may keep in the heap before it ends: {@link GlobalConfiguration#QUERY_BATCH_MAX_BYTES}, or less when the queries
+   * running have taken most of the query heap budget, or the scans most of the read-ahead pool. A batch always holds at least one
+   * record, and a record on its own page brings the ones after it on that page along, so the floor is a scan that copies one record,
+   * or reads one page, at a time. The budget share is sampled once per batch and is a heuristic, not a reservation: every scan
+   * running takes its share of what is left, so the read-ahead of many scans together is bounded by the budget only roughly.
+   */
+  private long batchByteLimit() {
+    if (maxBatchBytes <= 0)
+      return Long.MAX_VALUE;
+    final long budgetShare = Math.min(QueryHeapBudget.getAvailableBytes() / BUDGET_SHARE,
+        ScanReadAheadBudget.getAvailableBytes() / POOL_SHARE);
+    if (budgetShare >= maxBatchBytes)
+      return maxBatchBytes;
+    limitedByBudget = true;
+    return budgetShare;
+  }
+
+  @Override
+  public long getBudgetShrunkBatches() {
+    return shrunkBatches;
+  }
+
+  @Override
+  public void releaseReadAhead() {
+    if (readAhead != null)
+      readAhead.release();
+  }
+
+  private void holdReadAhead(final long bytes) {
+    if (readAhead == null)
+      readAhead = ScanReadAheadBudget.newReservation(this);
+    readAhead.reserve(bytes);
+  }
+
+  /**
+   * #11590: a batch that goes on with the page kept from the batch before reads it at the version it was taken, while the
+   * transaction may have written that page in between (its first write took its own image of it): those reads then miss what
+   * others committed there as that image does, and a commit-time merge of the page has to know them. They are recorded on the
+   * image, the page read stays the same, so the rows the scan returns do not change. One lookup per batch, and only for a page
+   * the transaction did not hold written when the scan took it.
+   */
+  private void trackReadsOfKeptPage() {
+    if (currentPage == null || currentPageImage != null && currentPageImageTransaction == readInTransaction)
+      return;
+    currentPageImage = database.getTransaction().getOwnImageForTracking(currentPage.getPageId());
+    currentPageImageTransaction = readInTransaction;
+    if (currentPageImage == null)
+      return;
+    if (currentPage.getVersion() < currentPageImage.getVersion())
+      // another transaction committed to the page after the scan took it and before this one wrote it: the scan goes on reading
+      // what that commit replaced, while the image holds it and so passes every check at commit
+      currentPageImage.markReadAtAnOlderVersion();
+    if (positions == null)
+      // a scan of the page: positions mode records each slot it reads instead
+      database.getTransaction().trackScanOfKeptPage(currentPageImage);
+  }
+
+  /**
+   * The page just taken is the transaction's own image when it is a written one (#11590), and then the committed page may have records
+   * that image hides (#15892). Resolved once per page, and before the reads of the page are recorded, see
+   * {@code TransactionContext.trackScanOfPage}.
+   */
+  private void bindCurrentPageImage(final long transaction) throws IOException {
+    currentPageImage = currentPage instanceof MutablePage image ? image : null;
+    currentPageImageTransaction = transaction;
+    currentCommittedPage = bucket.committedPageHiddenByImage(currentPage);
+    recordCountInCurrentPage = bucket.getSlotCountToScan(currentPage, currentCommittedPage);
+  }
+
+  /** Whether the slot holds a record the page in hand, the transaction's own image, does not have and the committed page does (#15892). */
+  private boolean isHiddenByOwnImage(final int slot) {
+    try {
+      return currentCommittedPage != null && bucket.isSlotUnused(currentPage, slot)
+          && bucket.hiddenRecordPosition(currentCommittedPage, slot) != 0;
+    } catch (final RuntimeException | IOException e) {
+      // A CORRUPTED SLOT: readSlot() REPORTS IT
+      return false;
+    }
   }
 
   private void fetchNext() {
     if (prefetchIndex < writeIndex)
       return;
 
+    // AN ITERATOR CAN BE KEPT OPEN FOR LONG BETWEEN TWO READS: THE GRANT IS ASKED AGAIN FOR EVERY BATCH, NOT ONLY WHEN IT IS CREATED.
+    // ONE LOOKUP OF THE BOUND USER PER BATCH OF UP TO PREFETCH_SIZE RECORDS
+    database.checkPermissionsOnFile(bucket.fileId, SecurityDatabaseUser.ACCESS.READ_RECORD);
+
+    // THE BATCH BEFORE IS HANDED OVER: ITS BYTES GO BACK TO THE POOL, SO THAT THIS BATCH SEES WHAT IS REALLY LEFT
+    releaseReadAhead();
+
     // One lookup per batch: every record of the batch is read now, in this transaction
     readInTransaction = database.getTransaction().getBeginSequence();
 
     recordsRead = 0;
+    copiedBytes = 0L;
+    pageBytes = 0L;
+    // A PAGE KEPT FROM THE BATCH BEFORE IS HELD BY THIS ONE TOO, AND COUNTS AGAIN
+    countedArray = null;
+    endedAtPage = false;
+    limitedByBudget = false;
+    // READ ONCE FOR THE WHOLE BATCH, BEFORE ANY RECORD IS: THE METHOD OF THE SAME NAME ONLY COMPUTES IT
+    final long batchLimit = batchByteLimit();
     try {
       database.executeInReadLock(() -> {
         prefetchIndex = 0;
         nextBatch[prefetchIndex] = null;
+        trackReadsOfKeptPage();
 
-        for (writeIndex = 0; writeIndex < nextBatch.length; ) {
+        // A BATCH OF LARGE RECORDS ENDS BY BYTES, NOT BY COUNT: 1,024 RECORDS OF 100KB WOULD BE 100MB PER BUCKET, PER SCAN (#9404)
+        // copiedBytes == 0 KEEPS A BATCH OF RECORDS ON THEIR OWN PAGE GOING TO THE END OF THE PAGE, EVEN WHEN THE LIMIT IS 0: THE PAGES THEY
+        // KEEP ARE WEIGHED BEFORE THE NEXT ONE IS TAKEN (#15811)
+        for (writeIndex = 0; writeIndex < nextBatch.length && (copiedBytes == 0 || copiedBytes < batchLimit); ) {
           if (positions != null) {
-            if (!readNextPosition())
+            if (!readNextPosition(batchLimit))
               return null;
             continue;
           }
@@ -392,10 +600,14 @@ public class BucketIterator implements Iterator<Record> {
               if (nextPageNumber < 0)
                 return null;
             }
+            if (endsBeforeNextPage(batchLimit))
+              return null;
 
             currentPage = database.getTransaction()
-                .getPage(new PageId(database, bucket.file.getFileId(), nextPageNumber), bucket.pageSize);
-            recordCountInCurrentPage = currentPage.readShort(LocalBucket.PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+                .getPageForAbsoluteReads(new PageId(database, bucket.file.getFileId(), nextPageNumber), bucket.pageSize);
+            // #11590: see setPosition
+            bindCurrentPageImage(readInTransaction);
+            database.getTransaction().trackScanOfPage(currentPageImage);
 
             if (!forwardDirection && currentRecordInPage == Integer.MAX_VALUE)
               currentRecordInPage = recordCountInCurrentPage - 1;
@@ -414,7 +626,7 @@ public class BucketIterator implements Iterator<Record> {
                 currentRecordInPage--;
             }
 
-          } else if (forwardDirection && currentRecordInPage == recordCountInCurrentPage) {
+          } else if (forwardDirection && currentRecordInPage >= recordCountInCurrentPage) {
             currentRecordInPage = 0;
             currentPage = null;
             nextPageNumber++;
@@ -434,6 +646,16 @@ public class BucketIterator implements Iterator<Record> {
     } finally {
       if (recordsRead > 0)
         database.countRecordsRead(recordsRead);
+      countedArray = null;
+      // WHAT THE BATCH KEEPS IN THE HEAP IS HELD IN THE POOL UNTIL THE BATCH IS HANDED OVER
+      if (copiedBytes + pageBytes > 0 && ScanReadAheadBudget.isEnabled())
+        holdReadAhead(copiedBytes + pageBytes);
+      // A BATCH IS REDUCED WHEN THE BUDGET, NOT THE SETTING, ENDED IT: WHAT IT HOLDS REACHED THE SHARE (AN EMPTY BUCKET, OR RECORDS THAT
+      // END WITH THEIR PAGE OR FILL THE BATCH BY COUNT, ARE NOT SLOWED BY IT)
+      if (limitedByBudget && (endedAtPage || copiedBytes > 0 && copiedBytes >= batchLimit)) {
+        ++shrunkBatches;
+        QueryHeapBudget.scanBatchShrunk();
+      }
     }
   }
 }

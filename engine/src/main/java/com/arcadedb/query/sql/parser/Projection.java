@@ -99,7 +99,8 @@ public class Projection extends SimpleNode {
     if (distinct)
       builder.append("DISTINCT ");
 
-    // print * before
+    // print * before. A per-record materialized view relies on it: its derived query appends `@rid AS _sourceRID` and is
+    // rendered and parsed again, so the link comes after * and overwrites a same-named field (MaterializedViewRegressionTest.PerRecordSourceRidReserved)
     for (final ProjectionItem item : items) {
       if (item.isAll()) {
         if (!first)
@@ -123,6 +124,28 @@ public class Projection extends SimpleNode {
   }
 
   public Result calculateSingle(final CommandContext context, final Result record) {
+    return calculateSingle(context, record, null);
+  }
+
+  /**
+   * Whether {@link #calculateSingle} answers the record it is given as it is: a projection of {@code @this} alone.
+   */
+  public boolean returnsRecordAsIs() {
+    return items.size() == 1 &&
+        items.getFirst().getExpression() != null &&
+        Property.THIS_PROPERTY.equals(items.getFirst().getExpression().toString()) &&
+        items.getFirst().nestedProjection == null;
+  }
+
+  /**
+   * The row this projection makes of {@code record}.
+   *
+   * @param itemValues when not null, what {@link ProjectionItem#execute(Result, CommandContext)} answered on
+   *                   {@code record} for every item that is neither {@code *} nor excluded, by the index of the item: the
+   *                   aggregation of a GROUP BY evaluates the items itself, and makes the row only when an expression
+   *                   needs it (issue #9496)
+   */
+  public Result calculateSingle(final CommandContext context, final Result record, final Object[] itemValues) {
     initExcludes();
     // ONE READ OF EACH, held for the whole row. Both fields are volatile (see initExcludes), and re-reading them
     // per use would both cost a volatile read per property and let one row see two different - though
@@ -133,14 +156,13 @@ public class Projection extends SimpleNode {
     if (isExpand())
       throw new IllegalStateException("This is an expand projection, it cannot be calculated as a single result" + this);
 
-    if (items.size() == 1 &&
-        items.getFirst().getExpression() != null &&
-        Property.THIS_PROPERTY.equals(items.getFirst().getExpression().toString()) &&
-        items.getFirst().nestedProjection == null)
+    if (returnsRecordAsIs())
       return record;
 
     final ResultInternal result = new ResultInternal(context.getDatabase());
-    for (final ProjectionItem item : items) {
+    // In order, so a later item overwrites a same-named column an earlier * copied (MaterializedViewRegressionTest.PerRecordSourceRidReserved)
+    for (int i = 0; i < items.size(); i++) {
+      final ProjectionItem item = items.get(i);
       if (item.exclude)
         continue;
 
@@ -150,8 +172,20 @@ public class Projection extends SimpleNode {
         // which of them this statement excluded, since `!alias` is implemented by never writing the value rather
         // than by a tombstone (issue #7895 review): `SELECT *, !@rid` had its @rid put straight back. Written only
         // here, and only when there is something to say: this is the one branch that leaves an element behind.
-        if (!excludedAliases.isEmpty())
-          result.setProjectionExcludes(excludedAliases);
+        // An input row that is itself a `SELECT *, !name` row hands over the same full record as its element, so its
+        // exclusions travel with it (issue #11628): `SELECT *, 1 AS one FROM (SELECT *, !secret FROM P)` must not let
+        // hasProperty("secret") answer from the record. No allocation unless both levels exclude something.
+        final Set<String> inherited = record instanceof ResultInternal ri ? ri.getProjectionExcludes() : null;
+        if (inherited == null || inherited.isEmpty()) {
+          if (!excludedAliases.isEmpty())
+            result.setProjectionExcludes(excludedAliases);
+        } else if (excludedAliases.isEmpty())
+          result.setProjectionExcludes(inherited);
+        else {
+          final Set<String> union = new HashSet<>(inherited);
+          union.addAll(excludedAliases);
+          result.setProjectionExcludes(union);
+        }
 
         // `hidden` is a schema annotation only, and has been since #2378 removed database-level support for it:
         // ALTER PROPERTY still records the flag and SHOW/schema introspection still report it, but no read path
@@ -160,34 +194,45 @@ public class Projection extends SimpleNode {
         // element's names back over the top of it, until #5613 removed that union and left the filter exposed.
         // Do not reinstate it here: hiding a property from a projection but not from the record that backs it is
         // not a security boundary, it only makes the two spellings of "give me everything" return different rows.
-        for (final String alias : record.getPropertyNames()) {
+        // One pass over the record behind the row, not one per property (issue #12558): asking the row for each name in
+        // turn reads a row backed by a stored record once per property, since ImmutableDocument.get(name) walks the record
+        // header from its first byte until it meets the name - so a row of P properties cost P walks of the same record,
+        // and the time per row grew with P squared. The row's properties are read once here, an excluded one not at all.
+        for (final Map.Entry<String, Object> property : ResultInternal.propertiesOf(record, excludedAliases).entrySet()) {
+          final String alias = property.getKey();
           if (excludedAliases.contains(alias))
             continue;
-          Object value = item.convert(record.getProperty(alias));
+          Object value = item.convert(property.getValue());
           if (item.nestedProjection != null) {
             value = item.nestedProjection.apply(item.expression, value, context);
           }
           result.setProperty(alias, value);
         }
 
+        // An attribute the input row excluded is not seeded back from its element either: if the input row wrote it
+        // itself, the loop above already copied it from the row's content.
         record.getElement().ifPresent(doc -> {
-          if (!excludedAliases.contains(RID_PROPERTY) && doc.getIdentity() != null) {
+          if (!excludedAliases.contains(RID_PROPERTY) && (inherited == null || !inherited.contains(RID_PROPERTY))
+              && doc.getIdentity() != null) {
             result.setProperty(RID_PROPERTY, doc.getIdentity());
           }
-          if (!excludedAliases.contains(Property.TYPE_PROPERTY)) {
+          if (!excludedAliases.contains(Property.TYPE_PROPERTY) && (inherited == null || !inherited.contains(Property.TYPE_PROPERTY))) {
             result.setProperty(Property.TYPE_PROPERTY, doc.getType().getName());
           }
 
         });
       } else {
-        result.setProperty(item.getProjectionAliasAsString(), item.execute(record, context));
+        result.setProperty(item.getProjectionAliasAsString(), itemValues != null ? itemValues[i] : item.execute(record, context));
       }
     }
 
     // Two reference writes, so a column-list projection's non-element row can still say which column each value
     // came from (issue #7638). Skipped entirely when there is nothing to say - an untyped source, or a projection
     // with no plain column reference in it.
-    if (!projectedColumns.isEmpty()) {
+    final ResultInternal inner = record instanceof ResultInternal ri && ri.getProjectionSourceColumns() != null ? ri : null;
+    if (inner != null) {
+      result.setProjectionSource(inner.getProjectionSourceType(), composeSourceColumns(inner, projectedColumns, excludedAliases));
+    } else if (!projectedColumns.isEmpty()) {
       final Document sourceElement = record.isElement() ? record.toElement() : null;
       if (sourceElement != null && sourceElement.getType() != null)
         result.setProjectionSource(sourceElement.getType(), projectedColumns);
@@ -198,6 +243,29 @@ public class Projection extends SimpleNode {
         result.setMetadata(key, record.getMetadata(key));
     }
     return result;
+  }
+
+  /**
+   * The provenance of this row's columns when the input row has its own (issue #13129): a column's entry is the input row's entry for
+   * its source column, null marker included, so a computed or renamed column keeps what the input row said about it. A column copied
+   * by {@code *} keeps the input row's entry; the explicit columns override. Runs only for an input row that carries a provenance.
+   */
+  private Map<String, String> composeSourceColumns(final ResultInternal inner, final Map<String, String> columns,
+      final Set<String> excludedAliases) {
+    final Map<String, String> innerColumns = inner.getProjectionSourceColumns();
+    final Map<String, String> composed = new HashMap<>();
+    for (final ProjectionItem item : items)
+      if (item.isAll()) {
+        for (final Map.Entry<String, String> entry : innerColumns.entrySet())
+          if (!excludedAliases.contains(entry.getKey()))
+            composed.put(entry.getKey(), entry.getValue());
+        break;
+      }
+    for (final Map.Entry<String, String> column : columns.entrySet()) {
+      final String source = column.getValue();
+      composed.put(column.getKey(), source != null && innerColumns.containsKey(source) ? innerColumns.get(source) : source);
+    }
+    return composed;
   }
 
   /**

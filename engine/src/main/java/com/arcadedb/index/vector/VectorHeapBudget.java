@@ -19,11 +19,12 @@
 package com.arcadedb.index.vector;
 
 import com.arcadedb.log.LogManager;
+import com.arcadedb.utility.HeapUsage;
 
+import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryPoolMXBean;
-import java.lang.management.MemoryType;
-import java.lang.management.MemoryUsage;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 
@@ -94,29 +95,57 @@ final class VectorHeapBudget {
    * caller that gets {@code -1} must fall back to the whole heap rather than assume zero pressure.
    */
   static long liveHeapBytes() {
-    long live = -1L;
-    for (final MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans()) {
-      if (pool == null || pool.getType() != MemoryType.HEAP)
-        continue;
-      final MemoryUsage collectionUsage;
-      try {
-        collectionUsage = pool.getCollectionUsage();
-      } catch (final RuntimeException e) {
-        // An implementation that refuses the query is indistinguishable from one that does not publish it.
-        continue;
-      }
-      if (collectionUsage == null)
-        continue;
-      if (live < 0)
-        live = 0L;
-      live += Math.max(0L, collectionUsage.getUsed());
-    }
+    final long live = HeapUsage.liveHeapBytes();
     if (live < 0 && COLLECTION_USAGE_UNAVAILABLE_REPORTED.compareAndSet(false, true))
       LogManager.instance().log(VectorHeapBudget.class, Level.FINE,
           "No heap pool on this JVM publishes a collection usage, so vector index heap budgets fall back to the "
               + "total heap. That is the pre-issue-#6503 behaviour and is safe, but a rebuild holding the old "
               + "graph resident will not ask for a smaller cache on account of it");
     return live;
+  }
+
+  /**
+   * Wall-clock time the most recent collection of the TENURED pools finished, or {@code -1} when one has not run or
+   * the JVM does not publish it (issue #7260). Compared with the moment a graph was published, it says whether the
+   * post-collection reading of {@link #liveHeapBytes()} can have counted that graph: a large graph lives in the old
+   * generation, whose reading a young collection does not refresh (with G1 only a concurrent, mixed or full cycle
+   * does), so only a collector that is not a young one counts (see {@link #isTenuredCollector}). Conservative by construction: an unknown answers
+   * {@code -1}, which withholds the credit, and the cost of that is one more deferral rather than an OOM.
+   */
+  static long lastCollectionEndMillis() {
+    long last = -1L;
+    try {
+      final long jvmStart = ManagementFactory.getRuntimeMXBean().getStartTime();
+      for (final GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+        // Fully qualified because the com.sun.management variant shares its simple name with the standard
+        // java.lang.management interface imported above.
+        if (!isTenuredCollector(gc.getName()) || !(gc instanceof final com.sun.management.GarbageCollectorMXBean sunGc))
+          continue;
+        final com.sun.management.GcInfo info = sunGc.getLastGcInfo();
+        if (info != null)
+          last = Math.max(last, jvmStart + info.getEndTime());
+      }
+    } catch (final RuntimeException | LinkageError e) {
+      return -1L; // indistinguishable from a JVM that does not publish it
+    }
+    return last;
+  }
+
+  /**
+   * Whether a collector's cycles refresh the old-generation reading. A WHITELIST on the collector's name, so a
+   * collector this has never heard of withholds the credit rather than granting it: G1 Old Generation and G1
+   * Concurrent GC, the mark-sweep collectors of Parallel and Serial, and the full cycles of ZGC and Shenandoah.
+   * G1's young collector is deliberately absent although it lists the old pool among its own (it manages every
+   * region): a young collection never refreshes that pool's post-collection usage.
+   */
+  static boolean isTenuredCollector(final String collectorName) {
+    if (collectorName == null)
+      return false;
+    final String name = collectorName.toLowerCase(Locale.ROOT);
+    if (name.contains("young") || name.contains("minor"))
+      return false;
+    return name.contains("old") || name.contains("marksweep") || name.contains("concurrent")
+        || name.contains("major") || name.contains("cycles");
   }
 
   /**
@@ -176,6 +205,46 @@ final class VectorHeapBudget {
   }
 
   /**
+   * The largest build cache a from-scratch build of {@code nodes} vectors can run with and still fit {@code percent} of the
+   * available heap once every reclaimable byte is handed over, i.e. the cache for which
+   * {@link #estimateRebuildHeapBytes}{@code (nodes, dimensions, cache, false)} is one {@link #reclaimNeededFor} admits
+   * (issue #11497).
+   * <p>
+   * The build cache is the one term of the estimate a build can do without: a vector it does not hold is read back from
+   * the pages it is stored in, which costs the build time, while the graph being built has to be held whole. So when the
+   * full estimate does not fit, the question worth asking before refusing the build is whether the graph does, with the
+   * cache cut down to what is left beside it.
+   *
+   * @param nodes            number of vectors the build will walk
+   * @param dimensions       vector width
+   * @param percent          share of available heap the build may occupy, clamped as in {@link #reclaimNeededFor}
+   * @param availableHeap    {@link #availableHeapBytes()}, or a pinned figure in a test
+   * @param reclaimableBytes evictable bytes the {@code availableHeap} reading counts as live - the page read cache
+   *
+   * @return the cache capacity in vectors, {@link Long#MAX_VALUE} when the gate is disabled ({@code percent <= 0}) or
+   * there is nothing to build, or {@code -1} when the graph alone does not fit
+   */
+  static long largestBuildCacheThatFits(final long nodes, final int dimensions, final int percent,
+      final long availableHeap, final long reclaimableBytes) {
+    if (percent <= 0 || nodes <= 0)
+      return Long.MAX_VALUE;
+
+    final long available = Math.max(0L, availableHeap);
+    final long reclaimable = Math.max(0L, reclaimableBytes);
+    // Saturated: two readings near Long.MAX_VALUE cannot be produced by a real heap, but a wrapped sum would read as no
+    // room at all and refuse every build
+    final long total = available > Long.MAX_VALUE - reclaimable ? Long.MAX_VALUE : available + reclaimable;
+    // Rounded down, exactly as budgetBytes() rounds, so the estimate of the cache answered here is never one that
+    // reclaimNeededFor() then judges a byte short
+    final long budget = total / 100 * Math.min(percent, 90);
+
+    final long graphBytes = estimateRebuildHeapBytes(nodes, dimensions, 0L, false);
+    if (graphBytes > budget)
+      return -1L;
+    return (budget - graphBytes) / bytesPerCachedVector(dimensions);
+  }
+
+  /**
    * The share of {@link #availableHeapBytes()} a caller is allowed to claim.
    *
    * @param percent share to claim, clamped into {@code [0, 90]}: a build is never allowed to plan on the whole
@@ -184,9 +253,14 @@ final class VectorHeapBudget {
    * @return the budget in bytes, never negative
    */
   static long budgetBytes(final int percent) {
+    return budgetBytes(percent, availableHeapBytes());
+  }
+
+  /** {@link #budgetBytes(int)} against a supplied available-heap figure. */
+  static long budgetBytes(final int percent, final long availableHeap) {
     if (percent <= 0)
       return 0L;
-    return availableHeapBytes() / 100 * Math.min(percent, 90);
+    return availableHeap / 100 * Math.min(percent, 90);
   }
 
   /**
@@ -291,11 +365,27 @@ final class VectorHeapBudget {
   static long estimateOnlineRebuildHeapBytes(final long nodes, final int dimensions, final long buildCacheCapacity,
       final long residentGraphBytes, final long residentGraphNodes, final boolean residentGraphOnHeap,
       final float neighborOverflowFactor) {
+    return estimateOnlineRebuildHeapBytes(nodes, dimensions, buildCacheCapacity, residentGraphBytes,
+        residentGraphNodes, residentGraphOnHeap, neighborOverflowFactor, residentGraphBytes);
+  }
+
+  /**
+   * Same estimate with the cost of what stays resident given separately from the measurement the new graph's
+   * per-node cost is learned from (issue #7260). They are the same graph unless the on-heap graph is about to be
+   * swapped for its persisted on-disk twin: the per-node cost still comes from the on-heap measurement, because
+   * that is the shape being built, but only the twin's far smaller {@code ramBytesUsed()} stays on the heap while
+   * the build runs.
+   *
+   * @param keptResidentBytes what the graph that stays resident during the build costs on the heap
+   */
+  static long estimateOnlineRebuildHeapBytes(final long nodes, final int dimensions, final long buildCacheCapacity,
+      final long residentGraphBytes, final long residentGraphNodes, final boolean residentGraphOnHeap,
+      final float neighborOverflowFactor, final long keptResidentBytes) {
     long estimate = nodes > 0 ?
         nodes * (buildBytesPerNode(residentGraphBytes, residentGraphNodes, residentGraphOnHeap,
             neighborOverflowFactor) + ORDINAL_MAP_BYTES_PER_NODE) : 0L;
     estimate += Math.max(0L, buildCacheCapacity) * bytesPerCachedVector(dimensions);
-    estimate += Math.max(0L, residentGraphBytes);
+    estimate += Math.max(0L, keptResidentBytes);
     return estimate;
   }
 

@@ -1,28 +1,28 @@
 <div class="tab-pane fade show active" id="tab-query" role="tabpanel">
   <div class="d-flex align-items-center flex-shrink-0" style="padding: 10px 12px 6px;" id="queryPanel">
     <div class="d-flex align-items-center gap-2">
-      <i class="fa fa-terminal" style="font-size: 1.2rem; color: #00aeee;"></i>
+      <i class="fa fa-terminal" style="font-size: 1.2rem; color: var(--color-brand-text);"></i>
       <label>Connected as&nbsp;</label><label id="queryUser"></label>@
       <div id="queryDbSelectContainer" class="searchable-db-select"></div>
     </div>
   </div>
 
-  <div class="d-flex" style="flex: 1; min-height: 0;">
+  <div class="d-flex" id="queryLayout" style="flex: 1; min-height: 0;">
     <!-- Icon Sidebar -->
     <div id="queryIconSidebar">
-      <button class="icon-sidebar-btn active" data-panel="overview" onclick="switchSidebarPanel('overview')" title="Database Overview">
+      <button class="icon-sidebar-btn active" data-panel="overview" data-on-click="switchSidebarPanel" data-args='["overview"]' title="Database Overview">
         <i class="fa fa-database"></i>
       </button>
-      <button class="icon-sidebar-btn" data-panel="history" onclick="switchSidebarPanel('history')" title="History">
+      <button class="icon-sidebar-btn" data-panel="history" data-on-click="switchSidebarPanel" data-args='["history"]' title="History">
         <i class="fa fa-clock"></i>
       </button>
-      <button class="icon-sidebar-btn" data-panel="saved" onclick="switchSidebarPanel('saved')" title="Saved Queries">
+      <button class="icon-sidebar-btn" data-panel="saved" data-on-click="switchSidebarPanel" data-args='["saved"]' title="Saved Queries">
         <i class="fa fa-bookmark"></i>
       </button>
-      <button class="icon-sidebar-btn" data-panel="reference" onclick="switchSidebarPanel('reference')" title="Reference">
+      <button class="icon-sidebar-btn" data-panel="reference" data-on-click="switchSidebarPanel" data-args='["reference"]' title="Reference">
         <i class="fa fa-book"></i>
       </button>
-      <button class="icon-sidebar-btn" data-panel="settings" onclick="switchSidebarPanel('settings')" title="Settings">
+      <button class="icon-sidebar-btn" data-panel="settings" data-on-click="switchSidebarPanel" data-args='["settings"]' title="Settings">
         <i class="fa fa-gear"></i>
       </button>
     </div>
@@ -31,14 +31,21 @@
     <div id="querySidebar">
       <div class="sidebar-header">
         <span class="sidebar-title" id="sidebarPanelTitle">Database Info</span>
-        <button class="btn btn-sm btn-light sidebar-refresh-btn" id="sidebarRefreshBtn" onclick="refreshQuerySidebar()" title="Refresh">
+        <button class="btn btn-sm btn-light sidebar-refresh-btn" id="sidebarRefreshBtn" data-on-click="refreshQuerySidebar" title="Refresh">
           <i class="fa fa-sync"></i>
         </button>
       </div>
       <div id="querySidebarContent">
         <!-- Overview Panel -->
         <div class="sidebar-panel active" id="sidebarPanelOverview">
-          <div class="sidebar-empty">Loading...</div>
+          <div class="sidebar-filter">
+            <input type="search" id="queryTypeFilter" class="sidebar-filter-input" placeholder="Filter types..." aria-label="Filter types by name"
+                   autocomplete="off" spellcheck="false" data-on-input="filterTypeSidebar" data-args='["queryOverviewTypes"]'>
+            <div class="sidebar-filter-status" id="queryTypeFilterStatus" aria-live="polite"></div>
+          </div>
+          <div id="queryOverviewTypes">
+            <div class="sidebar-empty">Loading...</div>
+          </div>
         </div>
         <!-- History Panel -->
         <div class="sidebar-panel" id="sidebarPanelHistory"></div>
@@ -56,7 +63,7 @@
 
       <div class="row mb-2" id="queryControlsRow">
         <div class="col-4">
-          <select id="inputLanguage" class="form-select" style="color: var(--color-brand)">
+          <select id="inputLanguage" class="form-select" style="color: var(--color-brand-text)">
             <option value="sql" selected>SQL</option>
             <option value="sqlScript">SQL Script</option>
             <option value="opencypher">Open Cypher (New Native Engine)</option>
@@ -64,6 +71,12 @@
             <option value="graphql">GraphQL</option>
             <option value="mongo">MongoDB</option>
             <option value="redis">Redis</option>
+            <option value="promql">PromQL (Time Series)</option>
+            <optgroup label="Index search">
+              <option value="vector">Vector search</option>
+              <option value="hybrid">Hybrid search</option>
+              <option value="fulltext">Full-text search</option>
+            </optgroup>
           </select>
         </div>
         <div class="col-8">
@@ -86,6 +99,25 @@
                 </select>
               </label>
             </div>
+            <div id="promqlControls" style="display: none;">
+              <label>Range
+                <select id="promqlRange">
+                  <option value="300000">Last 5 min</option>
+                  <option value="3600000" selected>Last 1 hour</option>
+                  <option value="86400000">Last 24 hours</option>
+                  <option value="604800000">Last 7 days</option>
+                </select>
+              </label>
+              <label>Step
+                <select id="promqlStep">
+                  <option value="1000">1 sec</option>
+                  <option value="10000">10 sec</option>
+                  <option value="60000" selected>1 min</option>
+                  <option value="300000">5 min</option>
+                  <option value="3600000">1 hour</option>
+                </select>
+              </label>
+            </div>
             <div class="result-stats">
               <label>Returned <span id="result-num" class="result-stat-value"></span>&nbsp;records in <span id="result-elapsed" class="result-stat-value"></span>&nbsp;ms</label>
             </div>
@@ -96,18 +128,116 @@
       <div class="row">
         <div class="col-12" id="queryEditorWrapper">
           <div class="query-editor-container">
-            <div class="query-editor-area">
+            <div class="query-editor-area" id="queryEditorTextArea">
               <textarea id="inputCommand" name="inputCommand"></textarea>
+              <span id="queryEditorKeyboardHint" class="visually-hidden">Tab indents. Press Escape, then Tab or Shift+Tab, to move focus out of the editor.</span>
+            </div>
+            <!-- Index search form (Vector, Hybrid, Full-text languages): mirrored into the editor as JSON -->
+            <div class="query-editor-area p-2" id="searchFormArea" style="display: none;">
+    <!-- Search form -->
+        <div class="row g-2 vec-only-vector">
+          <div class="col-md-4">
+            <label class="form-label form-label-sm mb-1" for="vecIndexName">Vector index</label>
+            <select id="vecIndexName" class="form-select form-select-sm" ></select>
+            <div id="vecIndexHint" class="form-text" style="font-size: 0.75rem;"></div>
+          </div>
+          <div class="col-md-2">
+            <label class="form-label form-label-sm mb-1" for="vecK">k</label>
+            <input id="vecK" type="number" class="form-control form-control-sm" />
+          </div>
+          <div class="col-md-2 vec-only-dense" style="display: none;">
+            <label class="form-label form-label-sm mb-1" for="vecEfSearch">efSearch</label>
+            <input id="vecEfSearch" type="number" class="form-control form-control-sm" placeholder="index default" />
+          </div>
+          <div class="col-md-4">
+            <label class="form-label form-label-sm mb-1" for="vecFilter">Filter (SQL WHERE predicate)</label>
+            <input id="vecFilter" type="text" class="form-control form-control-sm" placeholder="e.g. category = 'news'" />
+          </div>
+          <div class="col-12">
+            <label class="form-label form-label-sm mb-1" for="vecQueryVector">Query vector</label>
+            <textarea id="vecQueryVector" class="form-control form-control-sm" rows="2" style="font-family: monospace; font-size: 0.82rem;"
+              placeholder="[0.12, -0.5, 0.33, ...] or 0.12, -0.5, 0.33"></textarea>
+          </div>
+          <div class="col-12 vec-only-sparse" style="display: none;">
+            <label class="form-label form-label-sm mb-1" for="vecQueryIndices">Query indices (optional: sparse dimension ids matching the weights above)</label>
+            <input id="vecQueryIndices" type="text" class="form-control form-control-sm" style="font-family: monospace; font-size: 0.82rem;" placeholder="e.g. 3, 17, 42" />
+          </div>
+          <div class="col-md-2">
+            <label class="form-label form-label-sm mb-1 vec-only-hybrid" for="vecVectorWeight" style="display: none;">Vector weight</label>
+            <input id="vecVectorWeight" type="number" step="any" min="0" class="form-control form-control-sm vec-only-hybrid" style="display: none;" placeholder="server default" />
+          </div>
+        </div>
+
+        <!-- Hybrid-only legs -->
+        <div class="row g-2 mt-1 vec-only-hybrid" style="display: none;">
+          <div class="col-md-4">
+            <label class="form-label form-label-sm mb-1" for="vecFulltextIndexName">Full-text leg index</label>
+            <select id="vecFulltextIndexName" class="form-select form-select-sm"></select>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label form-label-sm mb-1" for="vecFulltextQuery">Full-text leg query</label>
+            <input id="vecFulltextQuery" type="text" class="form-control form-control-sm" placeholder="Lucene syntax, e.g. +java -python" />
+          </div>
+          <div class="col-md-2">
+            <label class="form-label form-label-sm mb-1" for="vecFulltextWeight">Full-text weight</label>
+            <input id="vecFulltextWeight" type="number" step="any" min="0" class="form-control form-control-sm" placeholder="server default" />
+          </div>
+          <div class="col-md-2">
+            <label class="form-label form-label-sm mb-1" for="vecFusionStrategy">Fusion</label>
+            <select id="vecFusionStrategy" class="form-select form-select-sm"><option value="">(server default)</option></select>
+          </div>
+          <div class="col-md-2 d-flex align-items-end">
+            <div class="form-check mb-1">
+              <input class="form-check-input" type="checkbox" id="vecExpand" />
+              <label class="form-check-label" for="vecExpand" style="font-size: 0.85rem;">Graph expansion</label>
+            </div>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label form-label-sm mb-1" for="vecEdgeTypes">Edge types (comma separated, empty = all)</label>
+            <input id="vecEdgeTypes" type="text" class="form-control form-control-sm" />
+          </div>
+          <div class="col-md-2">
+            <label class="form-label form-label-sm mb-1" for="vecDirection">Direction</label>
+            <select id="vecDirection" class="form-select form-select-sm"><option value="">(server default)</option></select>
+          </div>
+          <div class="col-md-2">
+            <label class="form-label form-label-sm mb-1" for="vecMaxDepth">Max depth</label>
+            <input id="vecMaxDepth" type="number" class="form-control form-control-sm" />
+          </div>
+          <div class="col-md-2">
+            <label class="form-label form-label-sm mb-1" for="vecExpandWeight">Expansion weight</label>
+            <input id="vecExpandWeight" type="number" step="any" min="0" class="form-control form-control-sm" placeholder="server default" />
+          </div>
+        </div>
+
+        <!-- Full-text endpoint -->
+        <div class="row g-2 vec-only-fulltext" style="display: none;">
+          <div class="col-md-4">
+            <label class="form-label form-label-sm mb-1" for="vecFtIndexName">Full-text index</label>
+            <select id="vecFtIndexName" class="form-select form-select-sm"></select>
+          </div>
+          <div class="col-md-6">
+            <label class="form-label form-label-sm mb-1" for="vecQueryText">Query</label>
+            <input id="vecQueryText" type="text" class="form-control form-control-sm" placeholder="Lucene syntax, e.g. +java -python" />
+          </div>
+          <div class="col-md-2">
+            <label class="form-label form-label-sm mb-1" for="vecLimit">Limit</label>
+            <input id="vecLimit" type="number" class="form-control form-control-sm" />
+          </div>
+        </div>
+
+        <div id="vecError" class="text-danger mt-1" style="font-size: 0.82rem; display: none;"></div>
+        <div id="vecNoIndexes" class="text-muted mt-1" style="font-size: 0.8rem; display: none;">This database has no LSM_VECTOR, LSM_SPARSE_VECTOR or FULL_TEXT index.</div>
             </div>
             <div class="query-editor-actions">
-              <button class="editor-action-btn editor-clear-btn" onclick="clearQuery()" title="Clear query">
+              <button class="editor-action-btn editor-clear-btn" data-on-click="clearQuery" title="Clear query">
                 <i class="fa fa-eraser"></i>
               </button>
-              <button class="editor-action-btn editor-save-btn" onclick="saveCurrentQuery()" title="Save query">
+              <button class="editor-action-btn editor-save-btn" data-on-click="saveCurrentQuery" title="Save query">
                 <i class="fa fa-bookmark"></i>
               </button>
               <div class="editor-action-divider"></div>
-              <button class="editor-action-btn editor-run-btn" data-testid="execute-query-button" onclick="resetHistoryNavigation(); executeCommand()" title="Run (Ctrl+Enter)">
+              <button class="editor-action-btn editor-run-btn" data-testid="execute-query-button" data-on-click="runQueryFromEditor" title="Run (Ctrl+Enter)">
                 <i class="fa fa-play"></i>
                 <img id="executeSpinner" class="ui-loading" src="images/color-spin-small.svg" style="display: none" />
               </button>
@@ -117,6 +247,13 @@
             <div id="commandProgressLabel" style="font-size: 12px;"></div>
             <div class="progress" style="height: 6px;">
               <div id="commandProgressBar" class="progress-bar progress-bar-striped progress-bar-animated" role="progressbar" style="width: 0%"></div>
+            </div>
+          </div>
+          <div id="queryError" class="query-error" role="alert" style="display: none;">
+            <i class="fa fa-circle-exclamation query-error-icon"></i>
+            <div>
+              <div id="queryErrorTitle" class="query-error-title"></div>
+              <div id="queryErrorMessage" class="query-error-message"></div>
             </div>
           </div>
         </div>
@@ -131,6 +268,11 @@
             <li class="nav-item">
               <a data-toggle="tab" href="#tab-graph" class="nav-link" id="tab-graph-sel">
                 <center><i class="fa fa-project-diagram"></i> <span class="mini-text">Graph</span></center>
+              </a>
+            </li>
+            <li class="nav-item">
+              <a data-toggle="tab" href="#tab-chart" class="nav-link" id="tab-chart-sel">
+                <center><i class="fa fa-chart-line"></i> <span class="mini-text">Chart</span></center>
               </a>
             </li>
             <li class="nav-item">
@@ -174,16 +316,31 @@
                     <div class="collapse navbar-collapse" id="navbarSupportedContent">
                       <div class="d-flex my-2 my-lg-0">
                         <input id="inputGraphSearch" class="form-control me-sm-2" type="search" placeholder="Search" aria-label="Search" autocomplete="off" />
-                        <button class="btn btn-secondary" onclick="searchInGraph()" href="#"><i class="fa fa-search"></i></button>
+                        <button class="btn btn-secondary" data-on-click="searchInGraph" href="#"><i class="fa fa-search"></i></button>
                       </div>
                       <ul class="navbar-nav me-auto">
                         <li class="nav-item"></li>
                       </ul>
                       <ul class="navbar-nav">
                         <li class="nav-item">
-                          <a class="nav-link btn btn-secondary" href="#" onclick="renderGraph()"><i class="fa fa-sync"></i> Redraw</a>
+                          <a class="nav-link btn btn-secondary" href="#" data-on-click="renderGraph"><i class="fa fa-sync"></i> Redraw</a>
                         </li>
-                        <li class="nav-item dropdown">
+                        <li class="nav-item">
+                          <a
+                            id="togglePhysicsBtn"
+                            class="nav-link btn btn-secondary active"
+                            href="#"
+                            data-on-click="togglePhysics"
+                            aria-pressed="true"
+                            title="Live physics: nodes repel, edges pull, gravity keeps the graph centred. Drag pins a node; double-click unpins it"
+                          >
+                            <i class="fa fa-atom"></i> Physics
+                          </a>
+                        </li>
+                        <li class="nav-item">
+                          <a class="nav-link btn btn-secondary" href="#" data-on-click="physicsUnpinAll" title="Release every pinned node (a dragged node is pinned where it was dropped)"><i class="fa fa-thumbtack"></i> Unpin</a>
+                        </li>
+                        <li class="nav-item dropdown toolbar-group-start">
                           <a
                             class="nav-link dropdown-toggle btn btn-secondary"
                             href="#"
@@ -197,26 +354,26 @@
                           </a>
                           <ul class="dropdown-menu" aria-labelledby="navbarDropdown" style="width: 300px">
                             <li class="dropdown-item">
-                              <a class="nav-link" href="#" onclick="selectNeighbors(1)" disabled>Direct Neighbors</a>
+                              <a class="nav-link" href="#" data-on-click="selectNeighbors" data-args='[1]' disabled>Direct Neighbors</a>
                             </li>
                             <li class="dropdown-item">
-                              <a class="nav-link" href="#" onclick="selectOrphanVertices()" disabled>Orphan Vertices</a>
+                              <a class="nav-link" href="#" data-on-click="selectOrphanVertices" disabled>Orphan Vertices</a>
                             </li>
                             <li class="dropdown-item">
-                              <a class="nav-link" href="#" onclick="invertVertexSelection()" disabled>Invert Node Selection</a>
+                              <a class="nav-link" href="#" data-on-click="invertVertexSelection" disabled>Invert Node Selection</a>
                             </li>
                             <li class="dropdown-item">
-                              <a class="nav-link" href="#" onclick="shortestPath()" disabled>Shortest Path</a>
+                              <a class="nav-link" href="#" data-on-click="shortestPath" disabled>Shortest Path</a>
                             </li>
                           </ul>
                         </li>
                         <li class="nav-item">
-                          <a class="nav-link btn btn-secondary" href="#" onclick="cutSelection()"><i class="fa fa-cut"></i> Cut</a>
+                          <a class="nav-link btn btn-secondary" href="#" data-on-click="cutSelection"><i class="fa fa-cut"></i> Cut</a>
                         </li>
                         <li class="nav-item">
-                          <a class="nav-link btn btn-secondary" href="#" onclick="cropSelection()"><i class="fa fa-crop"></i> Crop</a>
+                          <a class="nav-link btn btn-secondary" href="#" data-on-click="cropSelection"><i class="fa fa-crop"></i> Crop</a>
                         </li>
-                        <li class="nav-item dropdown">
+                        <li class="nav-item dropdown toolbar-group-start">
                           <a
                             class="nav-link dropdown-toggle btn btn-secondary"
                             href="#"
@@ -230,7 +387,7 @@
                           </a>
                           <ul class="dropdown-menu" aria-labelledby="navbarDropdown" style="width: 300px">
                             <li class="dropdown-item">
-                              <a class="nav-link" href="#" onclick="importGraph('json')">JSON</a>
+                              <a class="nav-link" href="#" data-on-click="importGraph" data-args='["json"]'>JSON</a>
                             </li>
 
                             <li class="dropdown-item">
@@ -238,7 +395,7 @@
                             </li>
 
                             <li class="dropdown-item">
-                              <a class="nav-link" href="#" onclick="importSettings()">Settings</a>
+                              <a class="nav-link" href="#" data-on-click="importSettings">Settings</a>
                             </li>
                           </ul>
                         </li>
@@ -256,23 +413,23 @@
                           </a>
                           <ul class="dropdown-menu" aria-labelledby="navbarDropdown" style="width: 300px">
                             <li class="dropdown-item">
-                              <a class="nav-link" href="#" onclick="exportGraph('json')">JSON</a>
+                              <a class="nav-link" href="#" data-on-click="exportGraph" data-args='["json"]'>JSON</a>
                             </li>
 
                             <li class="dropdown-item">
-                              <a class="nav-link" href="#" onclick="exportGraph('graphml')">GraphML</a>
+                              <a class="nav-link" href="#" data-on-click="exportGraph" data-args='["graphml"]'>GraphML</a>
                             </li>
 
                             <li class="dropdown-item">
-                              <a class="nav-link" href="#" onclick="exportGraph('png')">PNG image</a>
+                              <a class="nav-link" href="#" data-on-click="exportGraph" data-args='["png"]'>PNG image</a>
                             </li>
 
                             <li class="dropdown-item">
-                              <a class="nav-link" href="#" onclick="exportGraph('jpeg')">JPEG image</a>
+                              <a class="nav-link" href="#" data-on-click="exportGraph" data-args='["jpeg"]'>JPEG image</a>
                             </li>
 
                             <li class="dropdown-item">
-                              <a class="nav-link" href="#" onclick="exportSettings()">Settings</a>
+                              <a class="nav-link" href="#" data-on-click="exportSettings">Settings</a>
                             </li>
                           </ul>
                         </li>
@@ -281,7 +438,7 @@
                             id="toggleGraphFullscreenBtn"
                             type="button"
                             class="btn btn-secondary fullscreen-toggle-btn"
-                            onclick="toggleWorkareaFullscreen()"
+                            data-on-click="toggleWorkareaFullscreen"
                             title="Maximize"
                           >
                             <i class="fa fa-expand"></i>
@@ -322,6 +479,30 @@
               </div>
             </div>
 
+            <div class="tab-pane fade" id="tab-chart" role="tabpanel">
+              <div class="d-flex flex-wrap gap-3 align-items-end py-2">
+                <div>
+                  <label class="form-label form-label-sm mb-1" for="chartX">X axis</label>
+                  <select id="chartX" class="form-select form-select-sm" style="min-width: 140px;"></select>
+                </div>
+                <div>
+                  <label class="form-label form-label-sm mb-1" for="chartSplit">Split by</label>
+                  <select id="chartSplit" class="form-select form-select-sm" style="min-width: 140px;"></select>
+                </div>
+                <div>
+                  <label class="form-label form-label-sm mb-1">Measures</label>
+                  <div id="chartYs"></div>
+                </div>
+                <div class="btn-group btn-group-sm ms-auto" id="chartTypeBtns" role="group" aria-label="Chart type">
+                  <button type="button" class="btn btn-outline-secondary active" data-chart-type="line" data-on-click="chartSetType" data-args='["line"]'>Line</button>
+                  <button type="button" class="btn btn-outline-secondary" data-chart-type="area" data-on-click="chartSetType" data-args='["area"]'>Area</button>
+                  <button type="button" class="btn btn-outline-secondary" data-chart-type="bar" data-on-click="chartSetType" data-args='["bar"]'>Bar</button>
+                </div>
+              </div>
+              <div id="queryChartEmpty" class="text-muted text-center py-5">Run a query to chart its result.</div>
+              <div id="queryChart" style="min-height: 380px;"></div>
+            </div>
+
             <div class="tab-pane fade" id="tab-json" role="tabpanel">
               <ul class="navbar-nav">
                 <li class="nav-item">
@@ -360,220 +541,4 @@
   </div>
 </div>
 
-<script>
-  // Initialize Bootstrap 5 tooltips
-  document.querySelectorAll('[data-toggle="tooltip"]').forEach(function(el) {
-    new bootstrap.Tooltip(el);
-  });
-
-  var editor = null;
-  var historyNavIndex = -1;
-  var historyNavBuffer = "";
-
-  function getFilteredHistory() {
-    let queryHistory = getQueryHistory();
-    let database = escapeHtml(getCurrentDatabase());
-    let filtered = [];
-    for (let i = 0; i < queryHistory.length; i++) {
-      let q = queryHistory[i];
-      if (q != null && q.d == database && q.l != null && q.c != null)
-        filtered.push(q);
-    }
-    return filtered;
-  }
-
-  function historyPrevious() {
-    let filtered = getFilteredHistory();
-    if (filtered.length == 0) return;
-
-    // Save current input when starting navigation
-    if (historyNavIndex == -1)
-      historyNavBuffer = editor.getValue();
-    if (historyNavIndex < filtered.length - 1) {
-      historyNavIndex++;
-      let q = filtered[historyNavIndex];
-      setEditorLanguage(q.l);
-      editor.setValue(q.c);
-      editor.setCursor(editor.lineCount(), 0);
-    }
-  }
-
-  function historyNext() {
-    if (historyNavIndex == -1) return;
-    let filtered = getFilteredHistory();
-    if (historyNavIndex > 0) {
-      historyNavIndex--;
-      let q = filtered[historyNavIndex];
-      setEditorLanguage(q.l);
-      editor.setValue(q.c);
-      editor.setCursor(editor.lineCount(), 0);
-    } else {
-      historyNavIndex = -1;
-      editor.setValue(historyNavBuffer);
-      editor.setCursor(editor.lineCount(), 0);
-    }
-  }
-
-  function resetHistoryNavigation() {
-    historyNavIndex = -1;
-    historyNavBuffer = "";
-  }
-
-  function clearQuery() {
-    if (editor == null) return;
-    if (editor.getValue() === "") {
-      editor.focus();
-      return;
-    }
-    editor.setValue("");
-    editor.setCursor(0, 0);
-    resetHistoryNavigation();
-    editor.focus();
-  }
-
-  function initQuery() {
-    document.querySelectorAll('[data-toggle="tooltip"]').forEach(function(el) {
-      new bootstrap.Tooltip(el);
-    });
-
-    $('a[data-toggle="tab"]').on("shown.bs.tab", function (e) {
-      let activeTab = $("#tabs-command .active").attr("id");
-      if (activeTab == "tab-table-sel") renderTable();
-      else if (activeTab == "tab-graph-sel" && globalCy == null) renderGraph();
-
-      if ($(e.target).closest("#tabs-command").length > 0 && activeTab != null)
-        globalStorageSave("query.tab", activeTab);
-    });
-
-    $("#inputLanguage").change(function () {
-      editor.setOption("mode", getEditorMode());
-    });
-
-    $(".dropdown-menu").on("click.bs.dropdown", function (e) {
-      e.stopPropagation();
-      e.preventDefault();
-    });
-
-    $("#jsonToClipboard").off("click").on("click", async function(e) {
-      e.preventDefault();
-      const text = $("#resultJson").val() || $("#resultJson").text();
-      try {
-        await navigator.clipboard.writeText(text);
-        globalNotify("Content", "successfully copied in the clipboard", "success");
-      } catch (err) {
-        globalNotify("Error", "Failed to copy to clipboard", "danger");
-      }
-    });
-
-    renderCodeEditor();
-    loadFunctionReference();
-    initSidebarPanels();
-    populateQuerySidebar();
-
-    let savedQueryTab = globalStorageLoad("query.tab", null);
-    if (savedQueryTab != null && savedQueryTab != "tab-table-sel" && $("#" + savedQueryTab).length > 0)
-      $("#" + savedQueryTab).tab("show");
-
-    executeCommand();
-
-    var dbPar = getURLParameter("db");
-    if (dbPar != null && dbPar != "null") setCurrentDatabase(dbPar);
-
-    var limitPar = getURLParameter("limit");
-    if (limitPar != null && limitPar != "null") {
-      if (limitPar != "20" && limitPar != "100" && limitPar != "500" && limitPar != "-1") {
-        var sanitizedLimitPar = escapeHtml(limitPar);
-        $("#inputLimit").append("<option value='" + sanitizedLimitPar + "' selected='selected'>" + sanitizedLimitPar + "</option>");
-      }
-      $("#inputLimit").val(escapeHtml(limitPar));
-    }
-
-    $(document).on("databaseChanged", function (e, dbName) {
-      if (dbName) {
-        globalStorageSave("database.current", dbName);
-        resetHistoryNavigation();
-        displaySchema();
-        displayDatabaseSettings();
-        // Refresh active sidebar panel on database change
-        refreshActiveSidebarPanel();
-        // Reload timeseries types if on that tab
-        if (typeof tsLoadTypes === "function")
-          tsLoadTypes();
-      }
-    });
-  }
-
-  function renderCodeEditor() {
-    // Dispose any previous CodeMirror instance before creating a new one. initQuery()
-    // (and therefore renderCodeEditor()) runs on every login, so without this a fresh
-    // CodeMirror wrapper div would be stacked on top of the old one at each re-login
-    // (see issue #4893). toTextArea() removes the wrapper and restores the original
-    // hidden <textarea id="inputCommand"> so fromTextArea() below can run cleanly again.
-    if (editor != null) {
-      editor.toTextArea();
-      editor = null;
-    }
-
-    editor = CodeMirror.fromTextArea(document.getElementById("inputCommand"), {
-      mode: getEditorMode(),
-      lineWrapping: true,
-      indentWithTabs: false,
-      smartIndent: true,
-      lineNumbers: true,
-      matchBrackets: true,
-      autofocus: true,
-      viewportMargin: Infinity,
-      theme: "neo",
-    });
-
-    editor.addKeyMap({
-      "Ctrl-Enter": function (cm) {
-        resetHistoryNavigation();
-        executeCommand();
-      },
-      "Cmd-Enter": function (cm) {
-        resetHistoryNavigation();
-        executeCommand();
-      },
-      "Ctrl-Up": function (cm) { historyPrevious(); },
-      "Ctrl-Down": function (cm) { historyNext(); },
-      "Cmd-Up": function (cm) { historyPrevious(); },
-      "Cmd-Down": function (cm) { historyNext(); },
-      "Alt-/": function (cm) {
-        CodeMirror.showHint(cm, arcadedbHint, { completeSingle: false });
-      },
-      "Ctrl-Space": function (cm) {
-        CodeMirror.showHint(cm, arcadedbHint, { completeSingle: false });
-      }
-    });
-
-    editor.on("inputRead", function (cm, event) {
-      if (event.origin !== "+input")
-        return;
-      var cur = cm.getCursor();
-      var line = cm.getLine(cur.line);
-      var end = cur.ch;
-      var start = end;
-      while (start > 0 && /[\w._]/.test(line.charAt(start - 1)))
-        start--;
-      if (end - start >= 2)
-        CodeMirror.showHint(cm, arcadedbHint, { completeSingle: false });
-    });
-
-    setTimeout(function () { editor.refresh(); }, 1);
-  }
-
-  function getEditorMode() {
-    let language = $("#inputLanguage").val();
-    let mime = null;
-    if (language == "sql") mime = "arcadedb-sql";
-    else if (language == "sqlScript") mime = "arcadedb-sql";
-    else if (language == "cypher") mime = "application/x-cypher-query";
-    else if (language == "opencypher") mime = "application/x-cypher-query";
-    else if (language == "gremlin") mime = "sql";
-    else if (language == "mongodb") mime = "application/json";
-    else if (language == "graphql") mime = "application/json";
-    else if (language == "redis") mime = "text/plain";
-    return mime;
-  }
-</script>
+<script src="js/studio-query.js"></script>

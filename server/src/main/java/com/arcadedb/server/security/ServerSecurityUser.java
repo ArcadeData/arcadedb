@@ -20,6 +20,7 @@ package com.arcadedb.server.security;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.security.SecurityUser;
 import com.arcadedb.serializer.json.JSONArray;
@@ -28,6 +29,7 @@ import com.arcadedb.server.ArcadeDBServer;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Level;
 
 public class ServerSecurityUser implements SecurityUser {
   /** Name of the server administrator, the one user whose authority spans the whole server. */
@@ -79,6 +81,25 @@ public class ServerSecurityUser implements SecurityUser {
     return this;
   }
 
+  /**
+   * True when {@link #addDatabase} with the same arguments would change nothing: the user already holds {@code databaseName}
+   * under every one of {@code groups}. Lets a caller that means "make sure the user has this" skip the write.
+   */
+  public boolean holdsDatabaseWithGroups(final String databaseName, final String[] groups) {
+    if (!userConfiguration.has("databases"))
+      return false;
+
+    final JSONObject userDatabases = userConfiguration.getJSONObject("databases");
+    if (!userDatabases.has(databaseName))
+      return false;
+
+    final List<Object> held = getGroupsAsList(userDatabases, databaseName);
+    for (final String group : groups)
+      if (!held.contains(group))
+        return false;
+    return true;
+  }
+
   public ServerSecurityDatabaseUser getDatabaseUser(final Database database) {
     final String databaseName = database.getName();
 
@@ -98,6 +119,9 @@ public class ServerSecurityUser implements SecurityUser {
       // USER HAS NO ACCESS TO THE DATABASE: deny-all sentinel so record/database operations are rejected even if the
       // caller bypasses the handler-level canAccessToDatabase gate.
       dbu = new ServerSecurityDatabaseUser(databaseName, name, new String[0], true);
+
+    // ALSO SET ON THE SENTINEL, HARMLESS: onDatabase() ASKS THE ACCESS TO THE OTHER DATABASE AGAIN
+    dbu.setPrincipal(this);
 
     final ServerSecurityDatabaseUser prev = databaseCache.putIfAbsent(databaseName, dbu);
     if (prev != null)
@@ -214,9 +238,9 @@ public class ServerSecurityUser implements SecurityUser {
   private ServerSecurityDatabaseUser registerDatabaseUser(final ArcadeDBServer server, final Database database,
       final String databasePattern) {
     final JSONObject userDatabases = userConfiguration.getJSONObject("databases");
-    final List<Object> groupList = getGroupsAsList(userDatabases, databasePattern);
     ServerSecurityDatabaseUser dbu = new ServerSecurityDatabaseUser(database.getName(), name,
-        groupList.toArray(new String[groupList.size()]));
+        groupNames(getGroupsAsList(userDatabases, databasePattern), databasePattern));
+    dbu.setPrincipal(this);
 
     // INVARIANT: the user must carry its permissions BEFORE it becomes reachable through databaseCache.
     // Publishing first and configuring afterwards lets a concurrent session pick up the cached instance
@@ -235,6 +259,27 @@ public class ServerSecurityUser implements SecurityUser {
       dbu = prev;
 
     return dbu;
+  }
+
+  /**
+   * The names in a user's group list for a database. An item that is not a name is no group and is left out (issue #14594):
+   * the routes that store a user refuse such a list, but it also comes from a hand-edited {@code server-users.jsonl}, from a
+   * release that did not check it and from replication, and copying it into an array of names failed every request of the
+   * user on that database with an {@link ArrayStoreException}. The item is read as the name of a group that is not defined is:
+   * it adds nothing to what the other groups of the list, or the default group, give the user.
+   */
+  private String[] groupNames(final List<Object> groupList, final String databasePattern) {
+    final String[] names = new String[groupList.size()];
+    int count = 0;
+    for (final Object group : groupList) {
+      if (group instanceof final String groupName)
+        names[count++] = groupName;
+      else
+        LogManager.instance().log(this, Level.WARNING,
+            "Ignoring the item '%s' in the groups of user '%s' on database '%s': it is not a group name", group, name,
+            databasePattern);
+    }
+    return count == names.length ? names : Arrays.copyOf(names, count);
   }
 
   /**

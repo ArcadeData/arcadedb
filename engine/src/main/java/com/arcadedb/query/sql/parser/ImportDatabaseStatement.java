@@ -24,38 +24,70 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.LocalOnlyScope;
 import com.arcadedb.engine.MaintenanceCoordinator;
 import com.arcadedb.engine.MaintenanceCoordinator.Operation;
 import com.arcadedb.engine.MaintenanceCoordinator.Reservation;
 import com.arcadedb.engine.OperationProgress;
 import com.arcadedb.engine.OperationProgressRegistry;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.query.OperationType;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
-import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityDatabaseUser.DATABASE_ACCESS;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.UrlRedaction;
 
+import java.io.FileNotFoundException;
 import java.lang.reflect.InvocationTargetException;
+import java.nio.file.NoSuchFileException;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 public class ImportDatabaseStatement extends SimpleExecStatement {
 
   public          Url                         url;
   protected       Expression                  key;
   protected       Expression                  value;
-  public final    Map<Expression, Expression> settings = new HashMap<>();
+  public final    Map<Expression, Expression> settings = new LinkedHashMap<>();
 
   public ImportDatabaseStatement() {
   }
 
+  /**
+   * The importer commits every {@code commitEvery} records when it owns the transaction, and leaves a transaction its caller
+   * opened alone, uncommitted, by design (#6561). The second must be what the caller asked for, not a wrapper opened for it:
+   * inside the auto-commit transaction of {@code POST /api/v1/command} a whole import was held in memory until it ended, and a
+   * large one ran the server out of heap (issue #11728).
+   */
+  @Override
+  public boolean managesItsOwnTransactions() {
+    return true;
+  }
+
+  /**
+   * An import writes records and recreates the schema of the source it reads (types, properties, indexes, and for a JSONL export its
+   * settings, triggers, views, function libraries and extensions), so it is a schema change besides a write: a caller that gates the
+   * two apart (the MCP configuration) must see both.
+   */
+  @Override
+  protected Set<OperationType> getOperationTypesItself() {
+    return Set.of(OperationType.SCHEMA, OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE);
+  }
+
   @Override
   public ResultSet executeSimple(final CommandContext context) {
+    LocalOnlyScope.check("IMPORT DATABASE");
     // IMPORT DATABASE can create schema, overwrite data and read local files / remote URLs (SSRF/LFI surface), so it is
     // restricted to administrative users. In embedded mode (no security configured) this check is a no-op.
-    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
+    checkWholeDatabaseStatementAllowed(context, "IMPORT DATABASE", DATABASE_ACCESS.UPDATE_SECURITY);
 
     final ResultInternal result = new ResultInternal(context.getDatabase());
     result.setProperty("operation", "import database");
@@ -108,12 +140,17 @@ public class ImportDatabaseStatement extends SimpleExecStatement {
         final boolean blockLocalNetworks = context.getConfiguration().getValue(GlobalConfiguration.SERVER_SECURITY_IMPORT_BLOCK_LOCAL_NETWORKS);
         clazz.getMethod("setAllowLocalUrls", boolean.class).invoke(importer, !blockLocalNetworks);
 
+        // The directories local sources may be read from, resolved the same way: from the configuration this command runs with,
+        // which for a command a server runs is the server's own. Not settable from the 'WITH ...' settings below either.
+        clazz.getMethod("setAllowedLocalPaths", String.class).invoke(importer,
+            context.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS));
+
         // TRANSFORM SETTINGS
         final Map<String, String> settingsToString = new HashMap<>();
         for (final Map.Entry<Expression, Expression> entry : settings.entrySet()) {
           final Object valueResult = entry.getValue().execute((Identifiable) null, context);
-          final String valueStr = valueResult != null ? valueResult.toString() : entry.getValue().toString();
-          settingsToString.put(entry.getKey().toString(), valueStr);
+          final String valueStr = settingValueToString(valueResult, entry.getValue());
+          settingsToString.put(settingName(entry.getKey()), valueStr);
         }
 
         clazz.getMethod("setSettings", Map.class).invoke(importer, settingsToString);
@@ -140,8 +177,17 @@ public class ImportDatabaseStatement extends SimpleExecStatement {
         if (cause instanceof IllegalArgumentException) {
           final String message = cause.getMessage();
           failureReason = message != null ? message : cause.getClass().getName();
-        } else
+        } else {
+          // A source that does not exist - a local path nothing is at, a remote URL answering 404 - is the caller's to correct,
+          // not a server fault (issue #11803): refused as a bad argument, naming what could not be found
+          final Throwable missing = missingSource(cause);
+          if (missing != null) {
+            final String source = url != null ? "'" + UrlRedaction.redact(url.getUrlString()) + "' " : "";
+            throw new IllegalArgumentException("Error on importing database: the source " + source + "was not found ("
+                + UrlRedaction.redact(missing.getMessage()) + ")", cause);
+          }
           throw new CommandExecutionException("Error on importing database", cause);
+        }
       } finally {
         OperationProgressRegistry.instance().unregister(progress);
       }
@@ -156,6 +202,30 @@ public class ImportDatabaseStatement extends SimpleExecStatement {
     final InternalResultSet rs = new InternalResultSet();
     rs.add(result);
     return rs;
+  }
+
+  /**
+   * The text of a setting value, as the importer reads it. A JSON literal ({@code WITH mapping = {...}}) evaluates to a
+   * {@link Map} or a {@link Collection}, whose {@code toString()} is not JSON ({@code {F=[{@type=a b}]}}): the importer's lenient
+   * parser read that back only while no key or value held a space, '/', ',', ':', '=', '#', ';' or a bracket, so the mapping of
+   * the documentation ({@code "id": "<../ManagerID>"}) was refused as malformed JSON (issue #14240). Both are written as the
+   * JSON they were; any other value keeps its {@code toString()}, and a value that evaluates to {@code null} the text of its
+   * expression.
+   */
+  static String settingValueToString(final Object value, final Expression expression) {
+    if (value instanceof Map<?, ?> map)
+      return new JSONObject(map).toString();
+    if (value instanceof Collection<?> collection)
+      return new JSONArray(collection).toString();
+    return value != null ? value.toString() : expression.toString();
+  }
+
+  /** The frame of the chain that says a source does not exist, or {@code null}. */
+  private static Throwable missingSource(final Throwable error) {
+    for (Throwable t = error; t != null; t = t.getCause())
+      if (t instanceof FileNotFoundException || t instanceof NoSuchFileException)
+        return t;
+    return null;
   }
 
   @Override

@@ -28,6 +28,7 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.FullTextQueryParseException;
 import com.arcadedb.index.fulltext.FullTextSearch;
+import com.arcadedb.serializer.JsonEncodingBudget;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -80,6 +81,26 @@ public final class FullTextQuery {
     final int limit = args.getInt("limit", DEFAULT_LIMIT);
     if (limit < 1 || limit > MAX_LIMIT)
       throw new IllegalArgumentException("'limit' must be between 1 and " + MAX_LIMIT + ", got " + limit);
+
+    // The members that address the index are read when the search runs, after the database resolved: a member of another JSON
+    // shape raised a JSONException there, which no protocol surface answers as the caller's mistake (issue #11622). Whether they
+    // name an index is the schema's to say, in search()
+    requireText(args, "indexName");
+    requireText(args, "typeName");
+    final Object properties = args.opt("properties");
+    if (properties != null) {
+      if (!(properties instanceof JSONArray names))
+        throw new IllegalArgumentException("'properties' must be an array of property names");
+      for (int i = 0; i < names.length(); i++)
+        if (!(names.get(i) instanceof String))
+          throw new IllegalArgumentException("'properties' must contain only property names");
+    }
+  }
+
+  private static void requireText(final JSONObject args, final String name) {
+    final Object value = args.opt(name);
+    if (value != null && !(value instanceof String))
+      throw new IllegalArgumentException("'" + name + "' must be a string");
   }
 
   /**
@@ -92,19 +113,29 @@ public final class FullTextQuery {
    * @throws IllegalArgumentException when any argument is missing, malformed or outside its bound
    */
   public static JSONObject search(final Database database, final JSONObject args) {
+    return search(database, args, null);
+  }
+
+  /**
+   * {@link #search(Database, JSONObject)}, the properties of its hits counted against {@code budget} while they are serialized: the
+   * search stops when they do not fit the heap it charges.
+   */
+  public static JSONObject search(final Database database, final JSONObject args, final JsonEncodingBudget budget) {
     validateArguments(args);
     final String queryText = args.getString("queryText");
     final int limit = args.getInt("limit", DEFAULT_LIMIT);
 
-    final TypeIndex typeIndex = resolveIndex(database, args);
-    final String indexName = typeIndex.getName();
+    final List<TypeIndex> typeIndexes = resolveIndexes(database, args);
+    final TypeIndex typeIndex = typeIndexes.getFirst();
+    // the name the caller addressed: that of the logical index when it named one (issue #11137)
+    final String indexName = typeIndexes.size() == 1 ? typeIndex.getName() : args.getString("indexName", typeIndex.getName());
 
     // The limit is pushed down per bucket: each bucket keeps only its own top-'limit' matches by score (a bounded
     // min-heap on the BM25 path, a sort-and-truncate on CLASSIC), so this merges at most (bucket count * limit)
     // entries instead of every match in the index.
     final Map<RID, Float> hits;
     try {
-      hits = FullTextSearch.search(typeIndex, queryText, limit);
+      hits = FullTextSearch.search(typeIndexes, queryText, limit);
     } catch (final FullTextQueryParseException e) {
       // Lucene syntax the parser rejects is the caller's mistake and must be answered as one - HTTP 400, gRPC
       // INVALID_ARGUMENT - rather than as an internal error with a stack trace in the server log (issue #7393).
@@ -148,7 +179,7 @@ public final class FullTextQuery {
       results.put(new JSONObject()
           .put("rid", hit.getKey().toString())
           .put("score", hit.getValue())
-          .put("properties", serializer.serializeDocument(document)));
+          .put("properties", serializer.serializeDocument(document, budget)));
     }
 
     return new JSONObject()
@@ -163,11 +194,11 @@ public final class FullTextQuery {
    * when both addressing forms are supplied. Resolution happens exactly once here; the returned TypeIndex is passed
    * directly to {@link FullTextSearch#search(TypeIndex, String, int)} rather than re-resolved by name.
    */
-  private static TypeIndex resolveIndex(final Database database, final JSONObject args) {
+  private static List<TypeIndex> resolveIndexes(final Database database, final JSONObject args) {
     final String indexName = args.getString("indexName", null);
 
     if (indexName != null && !indexName.isBlank())
-      return validateFullTextIndex(database, indexName);
+      return validateFullTextIndexes(database, indexName);
 
     final String typeName = args.getString("typeName", null);
     if (typeName == null || typeName.isBlank())
@@ -186,7 +217,7 @@ public final class FullTextQuery {
       // The schema derives an index name as typeName + Arrays.toString(propertyNames) with every space stripped from the
       // result, so strip spaces here too. Otherwise a property name containing a space would derive a name that can never
       // match the one the schema registered.
-      return validateFullTextIndex(database, derived.toString().replace(" ", ""));
+      return List.of(validateFullTextIndex(database, derived.toString().replace(" ", "")));
     }
 
     // 'typeName' alone is usable only when the type carries exactly one full-text index. An index declared on a
@@ -207,7 +238,7 @@ public final class FullTextQuery {
       throw new IllegalArgumentException("Type '" + typeName + "' has several full-text indexes: " + candidates
           + ". Pass 'indexName', or narrow with 'properties'.");
 
-    return validateFullTextIndex(database, candidates.get(0));
+    return List.of(validateFullTextIndex(database, candidates.get(0)));
   }
 
   /**
@@ -219,10 +250,28 @@ public final class FullTextQuery {
    */
   private static TypeIndex validateFullTextIndex(final Database database, final String indexName) {
     try {
-      return FullTextSearch.resolveFullTextIndex(database, indexName);
+      return FullTextSearch.resolveReadableFullTextIndex(database, indexName);
     } catch (final SchemaException e) {
+      // still a schema refusal, with the indexes the caller can pick from (issue #11633)
+      // no cause: a SchemaException carrying one is answered as a server fault (HTTP 500), and this one is the same refusal, re-worded
+      throw new SchemaException("Full-text index '" + indexName + "' does not exist. " + describeAvailable(database));
+    } catch (final CommandExecutionException e) {
       throw new IllegalArgumentException(
-          "Full-text index '" + indexName + "' does not exist. " + describeAvailable(database), e);
+          "Index '" + indexName + "' is not a full-text index. " + describeAvailable(database), e);
+    }
+  }
+
+  /**
+   * Like {@link #validateFullTextIndex} for a name that may also be that of a full-text index over several types (issue #11137),
+   * which designates the per-type indexes it spans.
+   */
+  private static List<TypeIndex> validateFullTextIndexes(final Database database, final String indexName) {
+    try {
+      return FullTextSearch.resolveReadableFullTextIndexes(database, indexName);
+    } catch (final SchemaException e) {
+      // still a schema refusal, with the indexes the caller can pick from (issue #11633)
+      // no cause: a SchemaException carrying one is answered as a server fault (HTTP 500), and this one is the same refusal, re-worded
+      throw new SchemaException("Full-text index '" + indexName + "' does not exist. " + describeAvailable(database));
     } catch (final CommandExecutionException e) {
       throw new IllegalArgumentException(
           "Index '" + indexName + "' is not a full-text index. " + describeAvailable(database), e);

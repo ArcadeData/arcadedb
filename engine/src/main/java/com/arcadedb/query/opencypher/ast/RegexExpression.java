@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.utility.TimeBoundRegex;
@@ -39,7 +40,11 @@ public class RegexExpression implements BooleanExpression {
   // that same cached query text throw a spurious TimeoutException on any pattern, catastrophic or not.
   private final Expression expression;
   private final Expression pattern;
-  private Pattern compiledPattern;
+  // The last pattern compiled, reused while the pattern text stays the same. Read ONCE into a local per evaluation: the AST is
+  // shared by every concurrent execution of the cached statement, and with a parameter as the pattern - a $param, or a literal
+  // the statement cache extracted into one (issue #8307) - two executions can compile different patterns, so checking the
+  // field and then reading it again could match against the other execution's pattern.
+  private volatile Pattern compiledPattern;
 
   public RegexExpression(final Expression expression, final Expression pattern) {
     this.expression = expression;
@@ -63,16 +68,23 @@ public class RegexExpression implements BooleanExpression {
     if (patternObj == null)
       return null;
 
-    final String patternStr = patternObj.toString();
+    // A value or a pattern that is not a string is not matched as its text: the match is unknown (null), as STARTS WITH, ENDS WITH
+    // and CONTAINS answer it (StringMatchExpression), so a regex does not select the rows of a number or boolean column that Neo4j
+    // does not (issue #13838)
+    if (!(value instanceof String valueStr) || !(patternObj instanceof String patternStr))
+      return null;
 
     // Compile pattern if not already compiled or if pattern changed
-    if (compiledPattern == null || !compiledPattern.pattern().equals(patternStr)) {
+    Pattern compiled = compiledPattern;
+    if (compiled == null || !compiled.pattern().equals(patternStr)) {
       try {
-        compiledPattern = Pattern.compile(patternStr);
+        compiled = Pattern.compile(patternStr);
       } catch (final PatternSyntaxException e) {
-        // Invalid regex pattern
-        return false;
+        // A pattern that does not compile is the caller's error, refused as Neo4j refuses it: answering false filtered every
+        // row out silently (issue #11975). A $parameter pattern can only be checked here, where it is compiled
+        throw new CommandSemanticException("Invalid Regex: " + e.getMessage(), e);
       }
+      compiledPattern = compiled;
     }
 
     // Match against value. context.getRegexDeadline() resolves context.getDatabase()'s per-database
@@ -80,8 +92,7 @@ public class RegexExpression implements BooleanExpression {
     // RegexExpression is, in practice, only ever constructed by the openCypher parser and evaluated with one
     // already bound). See MatchesCondition.matches() for why context.getConfiguration() would silently ignore a
     // per-database override here.
-    final String valueStr = value.toString();
-    return TimeBoundRegex.matchesUntil(compiledPattern, valueStr, context.getRegexDeadline());
+    return TimeBoundRegex.matchesUntil(compiled, valueStr, context.getRegexDeadline());
   }
 
   @Override

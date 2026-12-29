@@ -31,10 +31,17 @@ import java.net.http.HttpResponse;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class PrometheusMetricsPluginNotAuthenticatedTest extends BaseGraphServerTest {
+  private static final String REQUIRE_AUTHENTICATION = GlobalConfiguration.SERVER_METRICS_PROMETHEUS_REQUIRE_AUTHENTICATION.getKey();
+
+  private String previousRequireAuthentication;
+
   @Override
   public void setTestConfiguration() {
     super.setTestConfiguration();
-    System.setProperty("arcadedb.serverMetrics.prometheus.requireAuthentication", "false");
+    // Restored in endTest(): ContextConfiguration falls back to this system property, so leaving it set changes
+    // what every later test in the same JVM reads for the setting (issue #8736).
+    previousRequireAuthentication = System.getProperty(REQUIRE_AUTHENTICATION);
+    System.setProperty(REQUIRE_AUTHENTICATION, "false");
     GlobalConfiguration.SERVER_PLUGINS.setValue("PrometheusMetricsPlugin");
   }
 
@@ -42,7 +49,14 @@ class PrometheusMetricsPluginNotAuthenticatedTest extends BaseGraphServerTest {
   @Override
   public void endTest() {
     GlobalConfiguration.SERVER_PLUGINS.setValue("");
-    super.endTest();
+    try {
+      super.endTest();
+    } finally {
+      if (previousRequireAuthentication != null)
+        System.setProperty(REQUIRE_AUTHENTICATION, previousRequireAuthentication);
+      else
+        System.clearProperty(REQUIRE_AUTHENTICATION);
+    }
   }
 
   @Test
@@ -59,5 +73,24 @@ class PrometheusMetricsPluginNotAuthenticatedTest extends BaseGraphServerTest {
     assertThat(response.statusCode()).isEqualTo(200);
     assertThat(response.headers().firstValue("Content-Type").get()).isEqualTo("text/plain");
     assertThat(response.body()).contains("system_cpu_usage");
+  }
+
+  /**
+   * Issue #10384: the shipped server answers {@code HEAD /prometheus} as it answers GET - the status and the headers, no body -
+   * where it used to answer 405 with {@code Allow: GET}, failing the {@code wget --spider} style healthcheck the core routes were
+   * fixed to pass (issue #8133).
+   */
+  @Test
+  void prometheusEndpointAnswersHead() throws Exception {
+    try (final HttpClient client = HttpClient.newBuilder().build()) {
+      final HttpResponse<String> response = client.send(HttpRequest.newBuilder()
+          .uri(URI.create(getServerHttpUrl("/prometheus")))
+          .method("HEAD", HttpRequest.BodyPublishers.noBody())
+          .build(), HttpResponse.BodyHandlers.ofString());
+
+      assertThat(response.statusCode()).isEqualTo(200);
+      assertThat(response.headers().firstValue("Content-Type")).hasValue("text/plain");
+      assertThat(response.body()).isEmpty();
+    }
   }
 }

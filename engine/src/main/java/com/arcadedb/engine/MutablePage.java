@@ -25,6 +25,8 @@ import com.arcadedb.database.TrackableBinary;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.BitSet;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Mutable page that accepts updates. It keeps track of the modified bytes.
@@ -91,19 +93,116 @@ public class MutablePage extends BasePage implements TrackableContent {
   // which nothing may write to it again, so the read cache can share its array instead of copying the whole page.
   // Written before the hand-off (a concurrent map/queue insertion) and read only after it, which orders the two.
   private              boolean published                  = false;
+  // #13441: set when a synchronous commit wrote a NEWER image of the same page straight to its file while this copy was still in
+  // the asynchronous flush pipeline. The flush thread can still be holding this copy (polled but not yet published as in
+  // flight), so it checks the flag under the page's I/O lock and skips the write: written after the synchronous image, it
+  // would revert the page on disk. Volatile because it is written by the committer and read by the flush thread.
+  private volatile     boolean supersededOnDisk           = false;
+  // #16081: set when a synchronous write put THIS image on its file while it was still in the asynchronous flush pipeline (a
+  // compaction queues a data page when it fills, then writes the same instance again with its series). The flush thread, which
+  // can hold it in the batch it is writing, skips it: written again it would leave the file modified after its fsync. Set and
+  // read under the page's I/O lock, and cleared by the next publication, since a compaction may still write to the page. An
+  // instance written synchronously twice while the flush thread still holds it can be written once more: a redundant write only.
+  private volatile     boolean writtenSynchronously       = false;
+  // #15919: set on the indexed copy of a page when a copy of it, this one or an older one, could be neither written nor registered
+  // as a failed flush: until this one reaches the file, the file misses a committed image whose transaction is otherwise on disk.
+  // A flag, since recording it anywhere else could fail for the same reason, a starved heap.
+  private volatile     boolean missingFromFile            = false;
+  // #9483: whether EVERY write this transaction made to the page was a hole-free one (see beginPackedWrite), so the
+  // commit may skip the proof that the page has no hole. Same single-owner contract as the fields above. The sticky
+  // flag is the dangerous direction, which is why it is opt-IN: a write is presumed to be able to leave a hole until its
+  // writer says otherwise, and a forgotten declaration costs the proof it was always paying, never a skipped one.
+  private              boolean packedWriteInProgress      = false;
+  private              boolean unpackedWrite              = false;
+  // Summary of the record table of the page (see rememberSlotScan): the slot count, the highest record offset, and how far the
+  // search for a slot to reuse got (every slot below it is live, or a hole this transaction deleted and may not reuse). Valid
+  // until a write touches [0, slotScanEnd) of the page.
+  private              int     slotScanEnd              = -1;
+  private              int     slotScanRecords          = 0;
+  private              int     slotScanLastPosition     = 0;
+  private              int     slotScanFirstFree        = 0;
   // AtomicReference so the WAL ack can be taken EXACTLY ONCE (#4928 review): the success path, the
   // file-dropped flush branch and the dropped-file batch purge can race on the same page (the flush loop
   // does not remove pages from the batch list), and a double notifyPageFlushed would steal another page's
   // pending ack - letting the close-time ack gate delete a WAL that still holds unflushed committed data.
-  private final        java.util.concurrent.atomic.AtomicReference<WALFile> walFile = new java.util.concurrent.atomic.AtomicReference<>();
+  // Holds the WALFile, or WAL_ACK_TAKEN once the ack was taken: a group commit writes its WAL record after the page was
+  // published (#10509), and a page released before that must not be attached to the file the record lands in
+  private final        AtomicReference<Object> walFile = new AtomicReference<>();
+  private static final Object  WAL_ACK_TAKEN              = new Object();
+  // The group-commit ticket of the WAL write that describes this page, 0 when that write was flushed before the page was
+  // published (arcadedb.txWalGroupCommit): the page is not written to its data file before the WAL is durable up to it. Set
+  // before the page is published, and the publication hands it to the flush thread through the flush queue, which is
+  // the happens-before edge the flush thread's read relies on
+  private              long    walSyncTicket              = 0;
+  // #10346: set while a statement of the caller's transaction journals what it writes to this page, to take it back if the statement
+  // fails. Every write passes through updateModifiedRange(), which is where the bytes are logged, before they change
+  private              PageUndoLog undoLog;
+  // #10346: the statement that created this page in its transaction or started to journal it, -1 when none did. Lets the transaction
+  // tell a page that came with the statement (dropped to take it back) from one it must journal (restored)
+  private              long    undoEpoch                  = -1L;
+  // #11394: counts every write that reached this page object and every restore of its bytes, and never goes back. Together with the
+  // transaction's own counter it says whether anything under the transaction changed since a derived structure was built from it
+  private              long    writeStamp;
+  // #11590: the record slots the transaction owning this image READ from it, and whether it read the page as a whole (a scan,
+  // which also relies on the slots it did not find). The image was taken at the transaction's first write to the page and misses
+  // what other transactions committed there since, so a commit-time merge that replays this transaction's writes onto the newer
+  // page is sound only when every slot read here still holds the same record there, or is one the merge replays. Never cleared:
+  // a read taken back with its statement costs at most a retry. The bit set is allocated at the first read of a single slot.
+  private              BitSet  slotsRead;
+  private              boolean wholePageRead;
+  // #15892: whether a read of the whole page relied on the slots the image has NO record in as well. A scan does not: it reads those from
+  // the committed page (see LocalBucket.committedPageHiddenByImage), so what they hold at commit is no stale read of this image
+  private              boolean unusedSlotsRead;
+  // #13572: whether one of those reads was made when the image was ALREADY stale, another transaction having committed to the page
+  // after this transaction's first write to it. A read made while the image was still the committed page plus this transaction's own
+  // writes is a valid READ_COMMITTED read: a commit landing after it is an ordinary phantom and must not refuse the merge
+  private              boolean staleReadRecorded;
+  // #11590: the owning transaction read, through a page a scan kept from an earlier batch, an older version of the page than the one
+  // this image was taken from: those reads missed a commit this image already holds, so no comparison with the committed page at
+  // commit can vouch for them, and the commit is refused
+  private              boolean readAtAnOlderVersion;
+
+  /**
+   * The bookkeeping of a page that is not part of its bytes, saved by a {@link PageUndoLog} and given back with them.
+   */
+  static final class State {
+    private final int[]   modifiedRanges = new int[(MAX_MODIFIED_RANGES + 1) * 2];
+    private       int     modifiedRangeCount;
+    private       int     contentSize;
+    private       int     declaredCoverage;
+    private       int     uncoveredMechanisms;
+    private       int     freeSpaceClaim;
+    private       boolean freeSpaceClaimIsExact;
+    private       boolean packedWriteInProgress;
+    private       boolean unpackedWrite;
+    private       int     slotScanEnd;
+    private       int     slotScanRecords;
+    private       int     slotScanLastPosition;
+    private       int     slotScanFirstFree;
+  }
 
   static {
     ZERO_BYTES_ARRAY = new byte[GlobalConfiguration.BUCKET_DEFAULT_PAGE_SIZE.getValueAsInteger()];
   }
 
   public MutablePage(final PageId pageId, final int size) {
-    this(pageId, size, new byte[size], 0, 0);
-    updateModifiedRange(0, size - 1);
+    this(pageId, size, 0);
+  }
+
+  /**
+   * A zero-filled page written over an image of version {@code version} that is still in the file, for a writer that reuses a
+   * page number it gave up (issue #14462: an LSM compaction round rolled back, whose pages the next round writes again). A
+   * page made at version 0 there is refused by the version check as a concurrent modification.
+   */
+  public MutablePage(final PageId pageId, final int size, final int version) {
+    this(pageId, size, new byte[size], version, 0);
+    // A zero-filled page holds no record, so it has no hole: formatting it is not a write that could leave one.
+    final boolean previous = beginPackedWrite();
+    try {
+      updateModifiedRange(0, size - 1);
+    } finally {
+      endPackedWrite(previous);
+    }
   }
 
   public MutablePage(final PageId pageId, final int size, final byte[] array, final int version, final int contentSize) {
@@ -124,6 +223,78 @@ public class MutablePage extends BasePage implements TrackableContent {
   @Override
   public MutablePage modify() {
     return this;
+  }
+
+  /**
+   * A new page with a copy of this one's bytes, version and content size, and none of its modification bookkeeping: what
+   * {@link ImmutablePage#modify()} builds from an immutable page (#12225).
+   */
+  public MutablePage copy() {
+    final byte[] array = content.getByteBuffer().array();
+    return new MutablePage(pageId, size, Arrays.copyOf(array, array.length), version, content.size());
+  }
+
+  /** Saves the bookkeeping this page keeps about its own modifications into {@code target}, for {@link PageUndoLog}. */
+  void captureState(final State target) {
+    System.arraycopy(modifiedRanges, 0, target.modifiedRanges, 0, modifiedRanges.length);
+    target.modifiedRangeCount = modifiedRangeCount;
+    target.contentSize = content.size();
+    target.declaredCoverage = declaredCoverage;
+    target.uncoveredMechanisms = uncoveredMechanisms;
+    target.freeSpaceClaim = freeSpaceClaim;
+    target.freeSpaceClaimIsExact = freeSpaceClaimIsExact;
+    target.packedWriteInProgress = packedWriteInProgress;
+    target.unpackedWrite = unpackedWrite;
+    target.slotScanEnd = slotScanEnd;
+    target.slotScanRecords = slotScanRecords;
+    target.slotScanLastPosition = slotScanLastPosition;
+    target.slotScanFirstFree = slotScanFirstFree;
+  }
+
+  /** Gives the page back the bookkeeping {@link #captureState} saved. The bytes are the log's to restore. */
+  void restoreState(final State source) {
+    // the bytes went back to an earlier image: that is a change for whoever derived something from the page
+    ++writeStamp;
+    System.arraycopy(source.modifiedRanges, 0, modifiedRanges, 0, modifiedRanges.length);
+    modifiedRangeCount = source.modifiedRangeCount;
+    content.size(source.contentSize);
+    declaredCoverage = source.declaredCoverage;
+    uncoveredMechanisms = source.uncoveredMechanisms;
+    freeSpaceClaim = source.freeSpaceClaim;
+    freeSpaceClaimIsExact = source.freeSpaceClaimIsExact;
+    packedWriteInProgress = source.packedWriteInProgress;
+    unpackedWrite = source.unpackedWrite;
+    slotScanEnd = source.slotScanEnd;
+    slotScanRecords = source.slotScanRecords;
+    slotScanLastPosition = source.slotScanLastPosition;
+    slotScanFirstFree = source.slotScanFirstFree;
+  }
+
+  void setUndoLog(final PageUndoLog undoLog) {
+    this.undoLog = undoLog;
+  }
+
+  /**
+   * The log this page journals its writes into, or null when no statement does (#10346). Internal: the statement savepoint of the
+   * transaction context is the only caller.
+   */
+  public PageUndoLog getUndoLog() {
+    return undoLog;
+  }
+
+  /** How many writes and restores this page object had, never decreasing (#11394). Internal: {@link TransactionContext#changeStamp}. */
+  public long getWriteStamp() {
+    return writeStamp;
+  }
+
+  /** The statement that created this page or started to journal it, -1 when none did (#10346). Internal, like {@link #getUndoLog()}. */
+  public long getUndoEpoch() {
+    return undoEpoch;
+  }
+
+  /** Internal, like {@link #getUndoLog()}. */
+  public void setUndoEpoch(final long undoEpoch) {
+    this.undoEpoch = undoEpoch;
   }
 
   /**
@@ -173,6 +344,56 @@ public class MutablePage extends BasePage implements TrackableContent {
     return freeSpaceClaimIsExact;
   }
 
+  /**
+   * Remembers that the record table of this page holds {@code recordCount} slots, that the highest record offset among
+   * the live ones is {@code lastRecordPosition} (-1 for none), and that the first slot a new record may take is
+   * {@code firstFreeSlot}: every slot below it is live, or a hole this transaction deleted, which it may not reuse. A
+   * bucket insert walks the whole record table to find a free slot and the end of the content, which costs time
+   * proportional to the slots on the page for EVERY insert; a page this transaction keeps inserting into can answer from
+   * this summary instead, picking the search for a hole up where the last insert left it (#10612), so the slots of a page
+   * are read once per transaction however many records it takes. The summary is dropped by the next write to the page
+   * header or to the record-table slots below {@code recordCount}: every mutation of a page passes
+   * {@link #updateModifiedRange}, the same invariant the hole-free shortcut of #9483 stands on. Writes to record content
+   * do not touch it, and need not: it holds offsets only, and the caller re-reads the size of the last record on every
+   * use.
+   *
+   * @param firstFreeSlot the first slot a new record may take, {@code recordCount} when it has to be appended
+   * @param tableEnd      content-relative offset one past the last record-table slot the summary covers
+   */
+  void rememberSlotScan(final int recordCount, final int lastRecordPosition, final int firstFreeSlot, final int tableEnd) {
+    this.slotScanRecords = recordCount;
+    this.slotScanLastPosition = lastRecordPosition;
+    this.slotScanFirstFree = firstFreeSlot;
+    this.slotScanEnd = PAGE_HEADER_SIZE + tableEnd;
+  }
+
+  /**
+   * @return true when {@link #rememberSlotScan} still describes the page and the page holds exactly {@code recordCount} slots
+   */
+  boolean hasSlotScan(final int recordCount) {
+    return slotScanEnd >= 0 && slotScanRecords == recordCount;
+  }
+
+  /**
+   * @return the highest record offset of the page as {@link #rememberSlotScan} stored it; only meaningful while
+   * {@link #hasSlotScan} is true for the page's current record count
+   */
+  int getSlotScanLastPosition() {
+    return slotScanLastPosition;
+  }
+
+  int getSlotScanFirstFreeSlot() {
+    return slotScanFirstFree;
+  }
+
+  /**
+   * The search for a slot to reuse went on to {@code firstFreeSlot} without any write: the slots it passed are live, or holes
+   * this transaction deleted. Not a mutation of the page, so the summary stays valid.
+   */
+  void advanceSlotScan(final int firstFreeSlot) {
+    this.slotScanFirstFree = firstFreeSlot;
+  }
+
   public TrackableBinary getTrackable() {
     final ByteBuffer buffer = content.getByteBuffer();
     buffer.position(PAGE_HEADER_SIZE);
@@ -184,6 +405,7 @@ public class MutablePage extends BasePage implements TrackableContent {
   }
 
   public void clearContent() {
+    slotScanEnd = -1;
     content.clear();
   }
 
@@ -213,6 +435,39 @@ public class MutablePage extends BasePage implements TrackableContent {
   /** Whether {@link #markPublished()} has been called, i.e. whether this image can be shared without a copy. */
   public boolean isPublished() {
     return published;
+  }
+
+  /** #13441: a newer image of this page was written to the file synchronously, so this pending copy must never be. */
+  void markSupersededOnDisk() {
+    this.supersededOnDisk = true;
+  }
+
+  boolean isSupersededOnDisk() {
+    return supersededOnDisk;
+  }
+
+  /** #16081: this very image was written to the file synchronously while it was pending, so the pending write has nothing to add. */
+  void markWrittenSynchronously() {
+    this.writtenSynchronously = true;
+  }
+
+  boolean isWrittenSynchronously() {
+    return writtenSynchronously;
+  }
+
+  /** #16081: the page is published again, possibly changed since it was written: its next write must reach the file. */
+  void clearWrittenSynchronously() {
+    if (writtenSynchronously)
+      writtenSynchronously = false;
+  }
+
+  /** #15919: the file misses a committed image of this page, and may never get it. */
+  void markMissingFromFile() {
+    this.missingFromFile = true;
+  }
+
+  boolean isMissingFromFile() {
+    return missingFromFile;
   }
 
   public void updateMetadata() {
@@ -347,6 +602,15 @@ public class MutablePage extends BasePage implements TrackableContent {
   }
 
   /**
+   * Ships the whole page with the commit: its WAL entry becomes one segment covering the entire content region, a full
+   * image that WAL recovery applies whatever version the page has on disk (issue #11238). For a page whose earlier
+   * versions were committed without the WAL and may never have reached the disk.
+   */
+  public void markFullyModified() {
+    updateModifiedRange(PAGE_HEADER_SIZE, getPhysicalSize() - 1);
+  }
+
+  /**
    * Declares that every byte the caller is about to write on this page can be re-derived at commit time by the given
    * commit-time replay mechanism(s) - a bit set of {@link #COVERAGE_EDGE_APPEND_MERGE} and
    * {@link #COVERAGE_SLOT_MERGE} - and returns the previous declaration so it can be restored by
@@ -390,6 +654,40 @@ public class MutablePage extends BasePage implements TrackableContent {
   }
 
   /**
+   * Declares the writes that follow, until {@link #endPackedWrite(boolean)}, as ones that cannot leave a hole in a
+   * bucket page that had none: a record appended at the end of the page's content, one overwritten in place by a
+   * value of the same footprint, one grown inside the page by shifting what follows it (#9483). A page whose every
+   * write was declared so (see {@link #hasOnlyPackedWrites()}) skips the commit-time compression, so a declared write
+   * also promises it reported the exact free tail it left to the free-space statistics: nothing re-measures the page.
+   * That is why a shrink or a delete stays undeclared even when it leaves no hole (the last record of a page), and
+   * why any write outside a declaration - a delete, a shrinking update, a record that moved or spilled - permanently
+   * withdraws the page from that shortcut. Under assertions the commit holds the page to both promises.
+   *
+   * Package-private: only the bucket's own write paths can know whether a write keeps a page packed.
+   *
+   * @return the previous declaration, to be handed to {@link #endPackedWrite(boolean)} from a {@code finally} block. A
+   * caller that declares only under a condition calls this as {@code condition && page.beginPackedWrite()} and
+   * restores under the same condition, so the {@code false} it holds when it did not declare is never handed back.
+   */
+  boolean beginPackedWrite() {
+    final boolean previous = packedWriteInProgress;
+    packedWriteInProgress = true;
+    return previous;
+  }
+
+  void endPackedWrite(final boolean previous) {
+    packedWriteInProgress = previous;
+  }
+
+  /**
+   * Whether every write this transaction made to the page was declared hole-free with {@link #beginPackedWrite()}.
+   * A page nothing wrote to is trivially such a page.
+   */
+  boolean hasOnlyPackedWrites() {
+    return !unpackedWrite;
+  }
+
+  /**
    * Tells whether EVERY modification this transaction made to this page was declared (see
    * {@link #beginCoveredWrite(int)}) as re-derivable by {@code mechanism}, so a commit-time conflict on the page can
    * be resolved by replaying that mechanism's tracked writes instead of failing the transaction.
@@ -398,15 +696,99 @@ public class MutablePage extends BasePage implements TrackableContent {
     return (uncoveredMechanisms & mechanism) == 0;
   }
 
+  /** Records that the owning transaction read record slot {@code slot} from this image (#11590). */
+  public void markSlotRead(final int slot) {
+    if (slotsRead == null)
+      slotsRead = new BitSet();
+    slotsRead.set(slot);
+  }
+
+  /** Records that the owning transaction read this image as a whole, the slots it has no record in included (#11590). */
+  public void markWholePageRead() {
+    wholePageRead = true;
+    unusedSlotsRead = true;
+  }
+
+  /**
+   * Records that the owning transaction read every record of this image, and read the slots it has no record in from the committed page,
+   * as a scan of the page does (#15892).
+   */
+  public void markAllRecordsRead() {
+    wholePageRead = true;
+  }
+
+  /** Whether the owning transaction read this image as a whole (#11590). */
+  public boolean isWholePageRead() {
+    return wholePageRead;
+  }
+
+  /** Whether a read of the whole page also relied on the slots this image has no record in (#15892). */
+  public boolean isUnusedSlotsRead() {
+    return unusedSlotsRead;
+  }
+
+  /**
+   * Records that the owning transaction read this image after another transaction had committed to the page it was taken from
+   * (#13572): only such a read can rest on what the image misses.
+   */
+  public void markStaleReadRecorded() {
+    staleReadRecorded = true;
+  }
+
+  /** Whether the owning transaction read this image after another transaction had committed to its page (#13572). */
+  public boolean isStaleReadRecorded() {
+    return staleReadRecorded;
+  }
+
+  /** Records that the owning transaction read this page, kept by a scan, at an older version than this image's (#11590). */
+  public void markReadAtAnOlderVersion() {
+    readAtAnOlderVersion = true;
+  }
+
+  /** Whether the owning transaction read this page at an older version than this image's (#11590). */
+  public boolean isReadAtAnOlderVersion() {
+    return readAtAnOlderVersion;
+  }
+
+  /** Whether the owning transaction read record slot {@code slot} from this image (#11590). */
+  public boolean isSlotRead(final int slot) {
+    return slotsRead != null && slotsRead.get(slot);
+  }
+
+  /** The first slot at or after {@code fromSlot} the owning transaction read from this image, -1 when none (#11590). */
+  public int nextSlotRead(final int fromSlot) {
+    return slotsRead == null ? -1 : slotsRead.nextSetBit(fromSlot);
+  }
+
   @Override
   public void updateModifiedRange(final int start, final int end) {
     checkNotPublished();
-    if (start < 0 || end >= getPhysicalSize())
+    if (start < 0 || end >= getPhysicalSize() || end < start - 1)
       throw new IllegalArgumentException(
-          "Update range (" + start + "-" + end + ") out of bound (0-" + (getPhysicalSize() - 1) + ")");
+          "Invalid update range (" + start + "-" + end + ") of page " + pageId + ": it must lie in (0-" + (getPhysicalSize()
+              - 1) + ") and must not be shorter than empty");
 
+    // #11316: a zero-length write (end == start - 1, what both callers compute for a length of 0) dirties no byte, so
+    // it records nothing. Stored, the inverted interval survived to commit, where the WAL refused it as a corrupt page
+    // and aborted the transaction, naming the page instead of the write. Every stored interval is thus non-empty.
+    if (end < start)
+      return;
+
+    // #11394: before the bytes change, as the journal below, so a reader of the stamp never misses a write
+    ++writeStamp;
+
+    // #10346: every write passes here BEFORE it changes the bytes, so a statement that has to be taken back finds them as they were
+    if (undoLog != null)
+      undoLog.beforeWrite(start, end);
+
+    if (start < slotScanEnd)
+      slotScanEnd = -1;
     // Whatever the current writer did NOT declare can no longer re-derive this page (issue #5596).
     uncoveredMechanisms |= COVERAGE_ALL_MERGES & ~declaredCoverage;
+    // Every mutation of a page MUST pass through here (the WAL ships only what is tracked), which is the invariant the
+    // hole-free shortcut of #9483 stands on: a write path that bypassed this method would be taken for hole-free.
+    if (!packedWriteInProgress)
+      unpackedWrite = true;
 
     if (modifiedRangeCount == 0) {
       modifiedRanges[0] = start;
@@ -475,11 +857,19 @@ public class MutablePage extends BasePage implements TrackableContent {
   }
 
   public WALFile getWALFile() {
-    return walFile.get();
+    return walFile.get() instanceof WALFile file ? file : null;
   }
 
   public void setWALFile(final WALFile WALFile) {
     this.walFile.set(WALFile);
+  }
+
+  /**
+   * Attaches the WAL file the page's record was written to, unless the page already has one or its ack was already taken:
+   * answers whether it did, which is whether the page now owes the file an ack.
+   */
+  public boolean attachWALFile(final WALFile file) {
+    return walFile.compareAndSet(null, file);
   }
 
   /**
@@ -488,7 +878,16 @@ public class MutablePage extends BasePage implements TrackableContent {
    * here first. Returns {@code null} for every caller but the first.
    */
   public WALFile takeWALFile() {
-    return walFile.getAndSet(null);
+    return walFile.getAndSet(WAL_ACK_TAKEN) instanceof WALFile file ? file : null;
+  }
+
+  /** See {@link TransactionManager#awaitWALDurable(long)}: 0 when the WAL write that describes this page was already flushed. */
+  public long getWALSyncTicket() {
+    return walSyncTicket;
+  }
+
+  public void setWALSyncTicket(final long walSyncTicket) {
+    this.walSyncTicket = walSyncTicket;
   }
 
   public void move(int startPosition, int destPosition, final int length) {

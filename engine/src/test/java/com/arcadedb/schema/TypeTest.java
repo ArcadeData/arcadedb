@@ -47,12 +47,14 @@ class TypeTest extends TestHelper {
     assertThat(Type.getById((byte) 0)).isEqualTo(Type.BOOLEAN);
     assertThat(Type.getById((byte) 7)).isEqualTo(Type.STRING);
     assertThat(Type.getById((byte) 23)).isEqualTo(Type.ARRAY_OF_DOUBLES);
+    assertThat(Type.getById((byte) 24)).isEqualTo(Type.OFFSET_TIME);
+    assertThat(Type.getById((byte) 27)).isEqualTo(Type.DURATION);
   }
 
   @Test
   void getByIdOutOfRange() {
     assertThat(Type.getById((byte) -1)).isNull();
-    assertThat(Type.getById((byte) 24)).isNull();
+    assertThat(Type.getById((byte) 28)).isNull();
     assertThat(Type.getById((byte) 100)).isNull();
   }
 
@@ -507,11 +509,29 @@ class TypeTest extends TestHelper {
     assertThatThrownBy(() -> Type.convert(database, new float[] { 3_000_000_000.0f }, short[].class))
         .isInstanceOf(IllegalArgumentException.class);
 
-    // double[]/float[] -> long[]: NaN only (LONG is the widest integral type, no narrower range to check)
+    // double[]/float[] -> long[]: NaN, and a magnitude past the 64-bit range, which the cast saturates to Long.MAX_VALUE
     assertThatThrownBy(() -> Type.convert(database, new double[] { Double.NaN }, long[].class))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> Type.convert(database, new float[] { Float.NaN }, long[].class))
         .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> Type.convert(database, new double[] { 1e30 }, long[].class))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> Type.convert(database, new float[] { -1e30f }, long[].class))
+        .isInstanceOf(IllegalArgumentException.class);
+    // the extremes of the range are still converted
+    assertThat((long[]) Type.convert(database, new double[] { -0x1p63, 0x1p62 }, long[].class))
+        .containsExactly(Long.MIN_VALUE, 1L << 62);
+
+    // Collection -> long[]: a big number past the 64-bit range used to be clamped to Long.MAX_VALUE, so every such element
+    // was stored as the same number (issue #10756)
+    assertThatThrownBy(() -> Type.convert(database, List.of(new BigDecimal("18446744073709551617")), long[].class))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> Type.convert(database, List.of(new BigInteger("-18446744073709551617")), long[].class))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> Type.convert(database, List.of(1e30), long[].class))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThat((long[]) Type.convert(database, List.of(new BigDecimal(Long.MAX_VALUE), BigInteger.valueOf(Long.MIN_VALUE), 7),
+        long[].class)).containsExactly(Long.MAX_VALUE, Long.MIN_VALUE, 7L);
 
     // long[] -> int[]/short[]: out of range wraps via plain bit truncation, not saturation
     assertThatThrownBy(() -> Type.convert(database, new long[] { 3_000_000_000L }, int[].class))
@@ -1278,7 +1298,9 @@ class TypeTest extends TestHelper {
     assertThat(result[0]).isInstanceOf(BigDecimal.class);
 
     result = Type.castComparableNumber((short) 1, (byte) 2);
-    assertThat(result[0]).isInstanceOf(Byte.class);
+    // the byte widens to the short, as the short widens to the wider types above (issue #12681)
+    assertThat(result[0]).isInstanceOf(Short.class);
+    assertThat(result[1]).isInstanceOf(Short.class);
 
     // issue #7669: Short had no right-hand BigInteger arm
     result = Type.castComparableNumber((short) 1, new BigInteger("2"));
@@ -1575,6 +1597,77 @@ class TypeTest extends TestHelper {
     assertThat(result[1]).isEqualTo(2L);
   }
 
+  /**
+   * castComparableNumberIsIdentity() lets a fold skip the cast (#13009), so it must answer true only for a pair the cast hands
+   * back untouched: the very same instances, not equal ones.
+   */
+  @Test
+  void castComparableNumberIsIdentityOnlyWhenTheCastChangesNothing() {
+    final Number[][] sameClassPairs = { { (byte) 1, (byte) 2 }, { (short) 1, (short) 2 }, { 1, 2 }, { 1L, 2L }, { 1.5f, 2.5f },
+        { 1.5d, 2.5d }, { new BigInteger("12345678901234567890"), new BigInteger("2") }, { Float.NaN, Float.POSITIVE_INFINITY },
+        { Double.NEGATIVE_INFINITY, Double.NaN } };
+    for (final Number[] pair : sameClassPairs) {
+      assertThat(Type.castComparableNumberIsIdentity(pair[0], pair[1])).as("%s pair", pair[0].getClass().getSimpleName()).isTrue();
+      final Number[] cast = Type.castComparableNumber(pair[0], pair[1]);
+      assertThat(cast[0]).as("%s pair, left", pair[0].getClass().getSimpleName()).isSameAs(pair[0]);
+      assertThat(cast[1]).as("%s pair, right", pair[0].getClass().getSimpleName()).isSameAs(pair[1]);
+    }
+
+    // A PAIR OF DECIMALS IS STRIPPED OF ITS TRAILING ZEROS: NOT AN IDENTITY
+    final BigDecimal left = new BigDecimal("1.50");
+    final BigDecimal right = new BigDecimal("2.0");
+    assertThat(Type.castComparableNumberIsIdentity(left, right)).isFalse();
+    final Number[] cast = Type.castComparableNumber(left, right);
+    assertThat(cast[0]).isNotSameAs(left).isEqualTo(new BigDecimal("1.5"));
+    assertThat(cast[1]).isNotSameAs(right).isEqualTo(new BigDecimal("2"));
+
+    // MIXED CLASSES ARE CAST
+    assertThat(Type.castComparableNumberIsIdentity(1, 2L)).isFalse();
+    assertThat(Type.castComparableNumberIsIdentity(1.5f, 2.5d)).isFalse();
+    assertThat(Type.castComparableNumberIsIdentity(1, new BigDecimal("2"))).isFalse();
+    assertThat(Type.castComparableNumberIsIdentity(new BigInteger("2"), 2L)).isFalse();
+  }
+
+  /**
+   * castOrderableNumber() is castComparableNumber() without the #7613 strip: min(), max() and the STATS facet answer one of the
+   * two operands, so neither may come back with a scale the value never had (#14932).
+   */
+  @Test
+  void castOrderableNumberKeepsTheScaleOfEveryOperand() {
+    // A PAIR OF DECIMALS IS HANDED BACK UNTOUCHED
+    final BigDecimal left = new BigDecimal("1.50");
+    final BigDecimal right = new BigDecimal("2.0");
+    Number[] pair = Type.castOrderableNumber(left, right);
+    assertThat(pair[0]).isSameAs(left);
+    assertThat(pair[1]).isSameAs(right);
+
+    // AN INTEGER WIDENED TO DECIMAL KEEPS THE SCALE OF ITS CONVERSION: 200, NOT 2E+2
+    pair = Type.castOrderableNumber(left, 200);
+    assertThat(pair[0]).isSameAs(left);
+    assertThat(pair[1]).hasToString("200");
+    pair = Type.castOrderableNumber(200L, left);
+    assertThat(pair[0]).hasToString("200");
+    assertThat(pair[1]).isSameAs(left);
+    pair = Type.castOrderableNumber(new BigInteger("200"), 7L);
+    assertThat(pair[0]).hasToString("200");
+    assertThat(pair[1]).hasToString("7");
+
+    // A DOUBLE WIDENED TO DECIMAL READS AS THE DOUBLE DOES
+    pair = Type.castOrderableNumber(200.0d, left);
+    assertThat(pair[0]).hasToString("200.0");
+    assertThat(pair[1]).isSameAs(left);
+
+    // THE COMMON CLASS IS THE ONE castComparableNumber() PICKS
+    pair = Type.castOrderableNumber(3, 2.5d);
+    assertThat(pair[0]).isEqualTo(3.0d);
+    assertThat(pair[1]).isEqualTo(2.5d);
+
+    // castComparableNumber() STILL STRIPS THE SAME PAIR FOR AN EQUALITY (#7613)
+    pair = Type.castComparableNumber(left, 200);
+    assertThat(pair[0]).isEqualTo(new BigDecimal("1.5"));
+    assertThat(pair[1]).isEqualTo(new BigDecimal("2E+2"));
+  }
+
   // ───── asString (deprecated) ─────
 
   @Test
@@ -1643,5 +1736,20 @@ class TypeTest extends TestHelper {
     final Object result = Type.convert(null, instant, LocalDate.class);
     assertThat(result).isInstanceOf(LocalDate.class);
     assertThat((LocalDate) result).isEqualTo(expected);
+  }
+
+  // ───── Byte arithmetic (issue #9281) ─────
+
+  @Test
+  void incrementDecrementByte() {
+    assertThat(Type.increment((byte) 100, (byte) 50)).isEqualTo(150);
+    assertThat(Type.increment((byte) 100, 1L)).isEqualTo(101L);
+    assertThat(Type.increment(5, (byte) 3)).isEqualTo(8);
+    assertThat(Type.increment(5.5d, (byte) 3)).isEqualTo(8.5d);
+    assertThat(Type.decrement((byte) 100, (byte) 50)).isEqualTo(50);
+    assertThat(Type.decrement((byte) -100, (byte) 100)).isEqualTo(-200);
+    assertThat(Type.decrement(10L, (byte) 3)).isEqualTo(7L);
+    assertThat(Type.increment((byte) 3, 1.5f)).isEqualTo(4.5f);
+    assertThat(Type.increment((byte) 3, new BigDecimal("1.5"))).isEqualTo(new BigDecimal("4.5"));
   }
 }

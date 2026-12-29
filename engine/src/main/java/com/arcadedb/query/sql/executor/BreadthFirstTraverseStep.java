@@ -20,6 +20,8 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
+import com.arcadedb.graph.EdgeIdentitySet;
 import com.arcadedb.query.sql.parser.PInteger;
 import com.arcadedb.query.sql.parser.TraverseProjectionItem;
 import com.arcadedb.query.sql.parser.WhereClause;
@@ -33,6 +35,12 @@ import static com.arcadedb.schema.Property.RID_PROPERTY;
  */
 public class BreadthFirstTraverseStep extends AbstractTraverseStep {
 
+  // The entry points come from the previous step in blocks, one walk per block. A depth-sensitive walk (see AbstractTraverseStep.depthSensitive) keeps the
+  // smallest depth it reached each record at and walks a record again, and only walks it, when a later block reaches it nearer (issue #15109); a record is
+  // emitted once, as ever, which is what this set is for. Within one block a breadth-first walk reaches each record at its smallest depth first, so it never
+  // holds a stale copy. Any other walk expanded everything a record reaches the first time, keeps the visited set alone and allocates neither structure.
+  private final EdgeIdentitySet emitted;
+
   public BreadthFirstTraverseStep(final List<TraverseProjectionItem> projections, final WhereClause whileClause, final PInteger maxDepth,
       final CommandContext context) {
     this(projections, whileClause, null, maxDepth, context);
@@ -41,6 +49,7 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
   public BreadthFirstTraverseStep(final List<TraverseProjectionItem> projections, final WhereClause whileClause, final WhereClause postFilter,
       final PInteger maxDepth, final CommandContext context) {
     super(projections, whileClause, postFilter, maxDepth, context);
+    this.emitted = depthSensitive ? new EdgeIdentitySet() : null;
   }
 
   @Override
@@ -53,71 +62,51 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
       }
       ((ResultInternal) item).setMetadata("$depth", 0);
 
-      final List stack = new ArrayList();
-      item.getIdentity().ifPresent(x -> stack.add(x));
+      TraverseHops stack = TraverseHops.emptyStack();
+      if (item.getIdentity().isPresent())
+        stack = stack.with(item.getIdentity().get());
       ((ResultInternal) item).setMetadata("$stack", stack);
 
-      final List<Identifiable> path = new ArrayList<>();
+      TraverseHops path = TraverseHops.emptyPath();
       if (item.getIdentity().isPresent()) {
-        path.add(item.getIdentity().get());
+        path = path.with(item.getIdentity().get());
       } else if (item.getProperty(RID_PROPERTY) != null) {
-        path.add(item.getProperty(RID_PROPERTY));
+        path = path.with(item.getProperty(RID_PROPERTY));
       }
       ((ResultInternal) item).setMetadata("$path", path);
 
-      if (item.isElement() && !traversed.contains(item.getElement().get().getIdentity())) {
+      if (item.isElement() && startsAWalk(item.getElement().get().getIdentity())) {
         tryAddEntryPointAtTheEnd(item, context);
-        traversed.add(item.getElement().get().getIdentity());
+        markTraversed(item.getElement().get().getIdentity());
       } else if (item.getProperty(RID_PROPERTY) instanceof Identifiable) {
         tryAddEntryPointAtTheEnd(item, context);
-        traversed.add(((Identifiable) item.getProperty(RID_PROPERTY)).getIdentity());
+        markTraversed(((Identifiable) item.getProperty(RID_PROPERTY)).getIdentity());
       }
     }
-  }
-
-  private Result toTraverseResult(final Result item) {
-    TraverseResult res = null;
-    if (item instanceof TraverseResult result) {
-      res = result;
-    } else if (item.isElement()) {
-      res = new TraverseResult(item.getElement().get());
-      res.depth = 0;
-    } else if (item.getPropertyNames().size() == 1) {
-      final Object val = item.getProperty(item.getPropertyNames().iterator().next());
-      if (val instanceof Document document) {
-        res = new TraverseResult(document);
-        res.depth = 0;
-        res.setMetadata("$depth", 0);
-      }
-    } else {
-      res = new TraverseResult();
-      for (final String key : item.getPropertyNames())
-        res.setProperty(key, item.getProperty(key));
-
-      for (final String md : item.getMetadataKeys())
-        res.setMetadata(md, item.getMetadata(md));
-    }
-
-    return res;
   }
 
   @Override
   protected void fetchNextResults(final CommandContext context, final int nRecords) {
     if (!this.entryPoints.isEmpty()) {
       final TraverseResult item = (TraverseResult) this.entryPoints.removeFirst();
-      if (postFilter == null || postFilter.matchesFilters(item, context))
+      // A row emitted stays charged until it is handed downstream; one filtered out leaves the frontier here. A record walked again because a later block reached it
+      // nearer was emitted the first time (see emitted)
+      final RID rid = emitted != null ? item.getIdentity().orElse(null) : null;
+      if ((rid == null || emitted.add(rid)) && (postFilter == null || postFilter.matchesFilters(item, context)))
         this.results.add(item);
-      for (final TraverseProjectionItem proj : projections) {
-        final Object nextStep = proj.execute(item, context);
-        final Integer depth = item.depth != null ? item.depth : (Integer) item.getMetadata("$depth");
-        if (this.maxDepth == null || this.maxDepth.getValue().intValue() > depth) {
-          addNextEntryPoints(nextStep, depth + 1, (List) item.getMetadata("$path"), (List) item.getMetadata("$stack"), context);
+      else
+        releaseFrontier(item);
+      // Test the depth first: the projection (an out() loads the vertex and its edge segment) must not run on vertices that can no longer expand
+      final Integer depth = item.depth != null ? item.depth : (Integer) item.getMetadata("$depth");
+      if (this.maxDepth == null || this.maxDepth.getValue().intValue() > depth)
+        for (final TraverseProjectionItem proj : projections) {
+          final Object nextStep = proj.execute(item, context);
+          addNextEntryPoints(nextStep, depth + 1, (TraverseHops) item.getMetadata("$path"), (TraverseHops) item.getMetadata("$stack"), context);
         }
-      }
     }
   }
 
-  private void addNextEntryPoints(final Object nextStep, final int depth, final List<Identifiable> path, final List<Identifiable> stack,
+  private void addNextEntryPoints(final Object nextStep, final int depth, final TraverseHops path, final TraverseHops stack,
       final CommandContext context) {
     if (nextStep instanceof Identifiable identifiable) {
       addNextEntryPoint(identifiable, depth, path, stack, context);
@@ -126,99 +115,87 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
     } else if (nextStep instanceof Map map) {
       addNextEntryPoints(map.values().iterator(), depth, path, stack, context);
     } else if (nextStep instanceof Result result) {
-      addNextEntryPoint(result, depth, path, stack, context);
+      addNextEntryPoint(result, depth, path, context);
     }
   }
 
-  private void addNextEntryPoints(final Iterator nextStep, final int depth, final List<Identifiable> path, final List<Identifiable> stack,
+  private void addNextEntryPoints(final Iterator nextStep, final int depth, final TraverseHops path, final TraverseHops stack,
       final CommandContext context) {
     while (nextStep.hasNext()) {
       addNextEntryPoints(nextStep.next(), depth, path, stack, context);
     }
   }
 
-  private void addNextEntryPoint(final Identifiable nextStep, final int depth, final List<Identifiable> path, final List<Identifiable> stack,
+  private void addNextEntryPoint(final Identifiable nextStep, final int depth, final TraverseHops path, final TraverseHops stack,
       final CommandContext context) {
-    if (this.traversed.contains(nextStep.getIdentity())) {
+    if (!startsAHop(nextStep.getIdentity(), depth))
       return;
-    }
     final TraverseResult res = new TraverseResult((Document) nextStep.getRecord());
     res.depth = depth;
     res.setMetadata("$depth", depth);
 
-    final List<Identifiable> newPath = new ArrayList<>(path);
-    newPath.add(res.getIdentity().get());
-    res.setMetadata("$path", newPath);
-
-    final List newStack = new ArrayList();
-    newStack.add(res.getIdentity().get());
-    newStack.addAll(stack);
-    //    for (int i = 0; i < newPath.size(); i++) {
-    //      newStack.offerLast(newPath.get(i));
-    //    }
-    res.setMetadata("$stack", newStack);
+    res.setMetadata("$path", path.with(res.getIdentity().get()));
+    res.setMetadata("$stack", stack.with(res.getIdentity().get()));
 
     tryAddEntryPoint(res, context);
   }
 
-  private void addNextEntryPoint(final Result nextStep, final int depth, final List<Identifiable> path, final List<Identifiable> stack,
+  private void addNextEntryPoint(final Result nextStep, final int depth, final TraverseHops path,
       final CommandContext context) {
     if (!nextStep.isElement())
       return;
 
-    if (this.traversed.contains(nextStep.getElement().get().getIdentity()))
+    if (!startsAHop(nextStep.getElement().get().getIdentity(), depth))
       return;
 
     if (nextStep instanceof TraverseResult result) {
       result.depth = depth;
       result.setMetadata("$depth", depth);
-      final List<Identifiable> newPath = new ArrayList<>(path);
-      nextStep.getIdentity().ifPresent(x -> newPath.add(x.getIdentity()));
+      final TraverseHops newPath = nextStep.getIdentity().isPresent() ? path.with(nextStep.getIdentity().get().getIdentity()) : path;
       result.setMetadata("$path", newPath);
-
-      final List reverseStack = new ArrayList(newPath);
-      Collections.reverse(reverseStack);
-      final List newStack = new ArrayList(reverseStack);
-      result.setMetadata("$stack", newStack);
+      result.setMetadata("$stack", newPath.reversed());
 
       tryAddEntryPoint(nextStep, context);
     } else {
       final TraverseResult res = new TraverseResult(nextStep.getElement().get());
       res.depth = depth;
       res.setMetadata("$depth", depth);
-      final List<Identifiable> newPath = new ArrayList<>(path);
-      nextStep.getIdentity().ifPresent(x -> newPath.add(x.getIdentity()));
+      final TraverseHops newPath = nextStep.getIdentity().isPresent() ? path.with(nextStep.getIdentity().get().getIdentity()) : path;
       res.setMetadata("$path", newPath);
-
-      final List reverseStack = new ArrayList(newPath);
-      Collections.reverse(reverseStack);
-      final List newStack = new ArrayList(reverseStack);
-      res.setMetadata("$stack", newStack);
+      res.setMetadata("$stack", newPath.reversed());
       tryAddEntryPoint(res, context);
     }
+  }
+
+  /** A depth-sensitive walk keeps, for each record visited, an entry of the best-depth map and one of {@link #emitted} besides the visited set. */
+  @Override
+  protected int visitedEntryBytes() {
+    return depthSensitive ? DEPTH_TRACKED_ENTRY_BYTES : VISITED_ENTRY_BYTES;
   }
 
   private void tryAddEntryPoint(final Result res, final CommandContext context) {
     if (whileClause == null || whileClause.matchesFilters(res, context)) {
       this.entryPoints.addLast(res);
+      chargeFrontier(res);
     }
 
     if (res.isElement()) {
-      traversed.add(res.getElement().get().getIdentity());
+      markTraversed(res.getElement().get().getIdentity());
     } else if (res.getProperty(RID_PROPERTY) instanceof Identifiable) {
-      traversed.add(((Identifiable) res.getProperty(RID_PROPERTY)).getIdentity());
+      markTraversed(((Identifiable) res.getProperty(RID_PROPERTY)).getIdentity());
     }
   }
 
   private void tryAddEntryPointAtTheEnd(final Result res, final CommandContext context) {
     if (whileClause == null || whileClause.matchesFilters(res, context)) {
       this.entryPoints.add(res);
+      chargeFrontier(res);
     }
 
     if (res.isElement()) {
-      traversed.add(res.getElement().get().getIdentity());
+      markTraversed(res.getElement().get().getIdentity());
     } else if (res.getProperty(RID_PROPERTY) instanceof Identifiable) {
-      traversed.add(((Identifiable) res.getProperty(RID_PROPERTY)).getIdentity());
+      markTraversed(((Identifiable) res.getProperty(RID_PROPERTY)).getIdentity());
     }
   }
 

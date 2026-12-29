@@ -25,6 +25,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.TransactionIndexContext;
 import com.arcadedb.engine.BasePage;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexCursorEntry;
@@ -92,10 +93,15 @@ public class LSMTreeIndexCursor implements IndexCursor {
   private       Object[]                               lastReturnedKeys;
   /** #6944: the 3 containers below are per-key-group scratch space, hoisted here and {@code clear()}ed at the
    *  start of every group instead of being reallocated - the cursor is single-threaded and each group's
-   *  contents are fully consumed before the next group starts, so nothing outlives a reuse. */
+   *  contents are fully consumed before the next group starts, so nothing outlives a reuse.
+   *  #9461: a HashMap never shrinks its table, and clear(), iteration and toArray() cost O(capacity), so the two hash
+   *  containers are replaced instead of cleared once a group has grown them past SCRATCH_REUSE_MAX_RIDS. Otherwise one
+   *  hot key holding N RIDs makes every later group of the scan cost O(N) too. */
+  private static final int                             SCRATCH_REUSE_MAX_RIDS = 1_024;
   private final List<Integer>                          minorKeyIndexes    = new ArrayList<>();
-  private final HashMap<RID, Boolean>                   ridState           = new HashMap<>();
-  private final HashSet<RID>                            mergedRIDs         = new HashSet<>();
+  private       HashMap<RID, Boolean>                   ridState           = new HashMap<>();
+  private       HashSet<RID>                            mergedRIDs         = new HashSet<>();
+  private       boolean                                scratchOversized   = false;
 
   public LSMTreeIndexCursor(final LSMTreeIndexMutable index, final boolean ascendingOrder) throws IOException {
     this(index, ascendingOrder, null, true, null, true);
@@ -175,7 +181,7 @@ public class LSMTreeIndexCursor implements IndexCursor {
       if (serializedFromKeys != null) {
         // SEEK FOR THE FROM RANGE
         final BasePage currentPage = database.getTransaction()
-            .getPage(new PageId(database, index.getFileId(), pageId), index.getPageSize());
+            .getPageForAbsoluteReads(new PageId(database, index.getFileId(), pageId), index.getPageSize());
         final Binary currentPageBuffer = new Binary(currentPage.slice());
         final int count = index.getCount(currentPage);
 
@@ -184,7 +190,12 @@ public class LSMTreeIndexCursor implements IndexCursor {
               currentPageBuffer, serializedFromKeys, ascendingOrder ? 2 : 3);
 
           if (!lookupResult.outside) {
-            pageCursors[cursorIdx] = index.newPageIterator(pageId, lookupResult.keyIndex, ascendingOrder);
+            final Runnable afterSeek = index.getAfterRangeSeekForTest();
+            if (afterSeek != null)
+              afterSeek.run();
+            // the walk starts where the seek landed, so it reads the same image of the page: a fresh read can hold an entry a
+            // commit added since, and the position would then point at another key (issue #13925)
+            pageCursors[cursorIdx] = index.newPageIterator(currentPage, lookupResult.keyIndex, ascendingOrder);
             cursorKeys[cursorIdx] = pageCursors[cursorIdx].getKeys();
 
             // #5932: cursorKeys[] comes from a full page-entry deserialization (PageIterator.getKeys()), so it is
@@ -211,8 +222,8 @@ public class LSMTreeIndexCursor implements IndexCursor {
           pageCursors[cursorIdx] = index.newPageIterator(pageId, -1, true);
         } else {
           final BasePage currentPage = database.getTransaction()
-              .getPage(new PageId(database, index.getFileId(), pageId), index.getPageSize());
-          pageCursors[cursorIdx] = index.newPageIterator(pageId, index.getCount(currentPage), false);
+              .getPageForAbsoluteReads(new PageId(database, index.getFileId(), pageId), index.getPageSize());
+          pageCursors[cursorIdx] = index.newPageIterator(currentPage, index.getCount(currentPage), false);
         }
 
         if (pageCursors[cursorIdx].hasNext()) {
@@ -432,6 +443,19 @@ public class LSMTreeIndexCursor implements IndexCursor {
    * count-based heuristic here misfires on delete-heavy workloads and fails healthy queries.
    */
   private void fetchNext() {
+    try {
+      mergeToNextValue();
+    } catch (final IllegalArgumentException | ConcurrentModificationException e) {
+      // The pages are loaded lazily, so a scan can outlive the files it was created on: on an HA replica a replicated
+      // compaction retires them as soon as the generation that no longer reads them is published (issue #12358). A page of a
+      // file met in the middle of its drop is a ConcurrentModificationException rather than an IllegalArgumentException
+      // (issues #12139, #13728)
+      final LSMTreeIndex mainIndex = index.getMainIndex();
+      throw LSMTreeIndex.replacedOrSelf(index, mainIndex != null ? mainIndex.getName() : index.getName(), e);
+    }
+  }
+
+  private void mergeToNextValue() {
     while (true) {
       if (currentValues != null && currentValueIndex < currentValues.length) {
         final RID value = currentValues[currentValueIndex++];
@@ -533,7 +557,15 @@ public class LSMTreeIndexCursor implements IndexCursor {
       // [newest, ..., oldest], so iterate it in reverse) and within each page in insertion
       // order. We track per-RID validity and only mark the whole key as deleted when we
       // encounter a REMOVED_ENTRY_RID tombstone; a later insert at the same key resurrects it.
-      ridState.clear();
+      if (scratchOversized) {
+        ridState = new HashMap<>();
+        mergedRIDs = new HashSet<>();
+        scratchOversized = false;
+      } else {
+        ridState.clear();
+        mergedRIDs.clear();
+      }
+      int groupRIDs = 0;
 
       for (int i = minorKeyIndexes.size() - 1; i >= 0; --i) {
         final int minorKeyIndex = minorKeyIndexes.get(i);
@@ -541,6 +573,7 @@ public class LSMTreeIndexCursor implements IndexCursor {
         currentKeys = currentCursor.getKeys();
 
         final RID[] pageValues = currentCursor.getValue();
+        groupRIDs += pageValues.length;
         for (final RID rid : pageValues) {
           if (rid.getBucketId() == -1 && rid.getPosition() == -1) {
             // KEY-WIDE TOMBSTONE: invalidate every RID seen so far for this key. Any insert
@@ -558,7 +591,6 @@ public class LSMTreeIndexCursor implements IndexCursor {
 
       // Collect the surviving RIDs for this key. #5055: disk RIDs and overlay RIDs are UNIONed - a committed
       // record and an uncommitted one sharing the same non-unique key must both appear during in-tx iteration.
-      mergedRIDs.clear();
 
       // ADVANCE EACH PAGE CURSOR PAST THIS KEY and, if any page contributed, add its per-RID-filtered set.
       if (!minorKeyIndexes.isEmpty()) {
@@ -619,6 +651,7 @@ public class LSMTreeIndexCursor implements IndexCursor {
         ++deadEntriesSkipped;
 
       currentValues = mergedRIDs.isEmpty() ? null : mergedRIDs.toArray(new RID[0]);
+      scratchOversized = groupRIDs > SCRATCH_REUSE_MAX_RIDS || mergedRIDs.size() > SCRATCH_REUSE_MAX_RIDS;
 
       // A batch left pending (its key sorts after this round's) must survive to the round that consumes it.
       if (txCursorKeys == null)
@@ -678,8 +711,13 @@ public class LSMTreeIndexCursor implements IndexCursor {
     if (index.getDatabase().getTransaction().getStatus() == TransactionContext.STATUS.BEGUN) {
       Set<IndexCursorEntry> txChanges = null;
 
+      // #8817: the transaction lane is keyed by the LOGICAL name of the owning LSMTreeIndex, which is what
+      // LSMTreeIndex.get() and addIndexKeyLock() use. The mutable file's own name is NOT that name once a compaction
+      // has swapped in a new mutable file, so looking the lane up by it found nothing and the range cursor
+      // dropped every pending ADD/REMOVE of the transaction.
+      final LSMTreeIndex mainIndex = index.getMainIndex();
       final TreeMap<TransactionIndexContext.ComparableKey, Map<TransactionIndexContext.IndexKey, TransactionIndexContext.IndexKey>> indexChanges = index.getDatabase()
-          .getTransaction().getIndexChanges().getIndexKeys(index.getName());
+          .getTransaction().getIndexChanges().getIndexKeys(mainIndex != null ? mainIndex.getName() : index.getName());
       if (indexChanges != null) {
         Map.Entry<TransactionIndexContext.ComparableKey, Map<TransactionIndexContext.IndexKey, TransactionIndexContext.IndexKey>> entry;
         // #4947: biased navigation keys, never plain ComparableKeys. A PARTIAL key compares equal to every
@@ -710,7 +748,6 @@ public class LSMTreeIndexCursor implements IndexCursor {
         // WHOLE in-tx overlay look exhausted beyond it, even though older/newer pending keys past it were still
         // live - e.g. a composite-index prefix scan whose ORDER BY DESC starts from the just-deleted top of the
         // group came back empty instead of falling through to the next surviving row (#6592 follow-up).
-        final boolean unique = index.isUnique();
         while (entry != null) {
           final Object[] tmpKeys = entry.getKey().values;
 
@@ -740,9 +777,9 @@ public class LSMTreeIndexCursor implements IndexCursor {
                 continue;
 
               // #6970: which disk RIDs this entry hides (REMOVE / key-wide REMOVE / REPLACE.oldRid) is decided in
-              // ONE place, shared with LSMTreeIndex.get() and HashIndex.get(). On a unique index every REMOVE is
-              // key-wide: the key holds at most one RID.
-              txRemovals = PendingIndexRemovals.accumulate(txRemovals, value, unique);
+              // ONE place, shared with LSMTreeIndex.get() and HashIndex.get(). A REMOVE hides the RIDs the commit
+              // will remove, on a unique index too (#10265).
+              txRemovals = PendingIndexRemovals.accumulate(txRemovals, value);
 
               if (value.operation == TransactionIndexContext.IndexKey.IndexKeyOperation.REMOVE) {
                 // a key whose only pending changes are REMOVEs still contributes: it suppresses disk RIDs downstream
@@ -762,7 +799,10 @@ public class LSMTreeIndexCursor implements IndexCursor {
             // FOUND A CANDIDATE (LIVE ADDS, PENDING REMOVES, OR BOTH). All entries of this batch share the single
             // overlay key just navigated to; cache it so fetchNext() can peek the batch key without consuming an
             // entry (#5055), and so a REMOVE-only batch is still visible to it at all (#6927).
-            txCursorKeys = tmpKeys;
+            // A copy: getKeys() hands this array to the caller, and the original keys the pending changes of the transaction. Made
+            // here, once for each pending key, not in getKeys(), which would have to track where its keys came from. The entries of
+            // txCursor keep the original: only their RIDs are read.
+            txCursorKeys = tmpKeys.clone();
             break;
           }
 

@@ -19,6 +19,7 @@
 package com.arcadedb.graph;
 
 import com.arcadedb.database.RID;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.function.IntConsumer;
 
@@ -108,9 +109,33 @@ public interface GraphTraversalProvider {
   boolean isReady();
 
   /**
+   * Whether this provider is, right now, restoring itself from persisted state on behalf of the first query that
+   * touched it. {@link #isReady()} answers false for that very call, so a caller that would rather wait for an
+   * accelerated first query than fall back (see {@link GraphTraversalProviderRegistry#awaitRestoring}) uses this to
+   * tell a restore in flight from a provider that is simply stale or still being rebuilt after a commit.
+   * Defaults to false: a provider that is always built eagerly never restores.
+   */
+  default boolean isRestoring() {
+    return false;
+  }
+
+  /**
    * Returns the name of this provider.
    */
   String getName();
+
+  /**
+   * Whether {@code user} may read every record this provider holds: the vertices and edges of every type it covers, in every
+   * bucket. A provider answers a query on behalf of the user who runs it without loading a record, so it skips the per-bucket
+   * read check the record path makes; it is offered only to a user who would pass that check for all of it, and any other user is
+   * answered from the records ({@link GraphTraversalProviderRegistry}). A {@code null} user (embedded use, an internal caller) may
+   * read everything.
+   * <p>
+   * The default allows only a {@code null} user: a provider that cannot tell what it holds is never served to a bound user.
+   */
+  default boolean isReadableBy(final SecurityDatabaseUser user) {
+    return user == null;
+  }
 
   /**
    * Returns true if this provider covers the given vertex type.
@@ -135,16 +160,106 @@ public interface GraphTraversalProvider {
   RID getRID(int nodeId);
 
   /**
+   * Returns the bucket id of the record behind a dense node ID, or -1 if not mapped. Unlike {@code getRID(nodeId)
+   * .getBucketId()} it builds no RID, which matters in a loop over every neighbour of a traversal (issue #9738).
+   */
+  default int getBucketId(final int nodeId) {
+    final RID rid = getRID(nodeId);
+    return rid != null ? rid.getBucketId() : -1;
+  }
+
+  /**
+   * The numbering the dense node IDs belong to: the same object, by identity, for as long as every ID handed out keeps
+   * naming the same record. A rebuild that numbers the nodes afresh answers a different one; IDs appended for new
+   * vertices keep it. A walk that spans time - a result streamed in rounds - compares it before handing out what it read,
+   * so it never mixes IDs of two numberings, which would answer the wrong records without failing (issue #9738).
+   */
+  default Object getNodeIdSpace() {
+    return this;
+  }
+
+  /**
+   * This provider fixed at the graph it serves now, for a caller that asks it several questions whose answers have to
+   * belong together: which IDs are live, then the RID of each, then their neighbours. Asked one at a time, each question
+   * is answered by whatever the provider serves at that moment, and a rebuild in between numbers the nodes afresh, so the
+   * later answers read the earlier IDs as other records - the RID of one past the new end comes back null - without
+   * failing (issue #10350).
+   * <p>
+   * A provider pinned this way answers every question from the same graph however long the caller takes, the changes
+   * committed since included or not, all together. The default is the provider itself, for one whose answers never change
+   * numbering underneath a caller.
+   */
+  default GraphTraversalProvider pinned() {
+    return this;
+  }
+
+  /**
    * Returns neighbor dense node IDs for a given node, direction, and edge types.
    * This is the primary acceleration method — O(1) array access vs O(n) linked list traversal.
    */
   int[] getNeighborIds(int nodeId, Vertex.DIRECTION direction, String... edgeTypes);
 
   /**
+   * The concrete edge types a request for {@code edgeTypes} reads, one SLICE each: a type answers for its sub-types, so a
+   * provider that keeps one slice per concrete type answers {@code K} with {@code KC EXTENDS K} from both. Every type of
+   * the result is answered by the {@code ...OfSlice} methods with exactly its own edges (issue #10213). The default is the
+   * request itself, for a provider that does not answer a type with its sub-types' edges.
+   *
+   * @return the requested types, each followed by the sub-types it brings, without duplicates. Callers must not modify it
+   */
+  default String[] resolveEdgeTypes(final String... edgeTypes) {
+    return edgeTypes;
+  }
+
+  /**
+   * A number that moves whenever a type changes, which is when {@link #resolveEdgeTypes} may answer another selection for the same
+   * names (issue #12032). What a holder of something built from one resolution checks before it keeps it: a resolution that was
+   * the same before and after a build says nothing of a type attached and detached again in between, the number does. The default
+   * is a constant, for a provider whose resolution is the request itself.
+   */
+  default long getTypesGeneration() {
+    return 0L;
+  }
+
+  /**
+   * {@link #getNeighborIds} along ONE concrete edge type, sub-types left out: the slice a relationship is read from, which
+   * is what names it when two hops of a pattern must not bind the same one (issue #10213).
+   *
+   * @param direction {@link Vertex.DIRECTION#OUT} or {@link Vertex.DIRECTION#IN}
+   * @param edgeType  a type {@link #resolveEdgeTypes} answers with
+   */
+  default int[] getNeighborIdsOfSlice(final int nodeId, final Vertex.DIRECTION direction, final String edgeType) {
+    return getNeighborIds(nodeId, direction, edgeType);
+  }
+
+  /** {@link #countEdgesBetween} along ONE concrete edge type, sub-types left out: see {@link #getNeighborIdsOfSlice}. */
+  default long countEdgesBetweenInSlice(final int nodeA, final int nodeB, final Vertex.DIRECTION direction,
+      final String edgeType) {
+    return countEdgesBetween(nodeA, nodeB, direction, edgeType);
+  }
+
+  /** {@link #getNeighborView} of ONE concrete edge type, sub-types left out: see {@link #getNeighborIdsOfSlice}. */
+  default NeighborView getNeighborViewOfSlice(final Vertex.DIRECTION direction, final String edgeType) {
+    return getNeighborView(direction, edgeType);
+  }
+
+  /**
    * Returns the edge count for a node, direction, and edge types.
    * Avoids materializing the neighbor array when only the count is needed.
    */
   long countEdges(int nodeId, Vertex.DIRECTION direction, String... edgeTypes);
+
+  /**
+   * The number of edges of the given types in the whole provider, sub-types included and every edge type with none given,
+   * when the provider can tell it without visiting the nodes; -1 when it cannot, and the caller sums {@link #countEdges}
+   * over the nodes instead. An edge is counted once, at its source. The count is of the edges this provider holds: a provider
+   * built over some of the vertex types leaves out the edges that reach the others, so it is the database's count, the
+   * answer to {@code MATCH ()-[:T]->() RETURN count(*)}, only for a provider whose node domain is every vertex
+   * ({@code coversVertexType(null)}), which is what the Cypher edge count requires before asking (issue #9600).
+   */
+  default long countAllEdges(final String... edgeTypes) {
+    return -1;
+  }
 
   /**
    * Checks if nodeA is connected to nodeB via the given direction and edge types.
@@ -449,7 +564,59 @@ public interface GraphTraversalProvider {
   }
 
   /**
-   * Bulk degree computation: fills {@code degrees[nodeId]} with the edge count for each node.
+   * How many adjacency entries {@link #getNeighborView} would have to write to answer, that no earlier call has already written
+   * for the snapshot this provider reads: {@code 0} when the view is the provider's own arrays or was built before, and the size
+   * of the whole adjacency otherwise. A view is packed for every node whatever the read that asks for it, so a read that visits
+   * a handful of nodes pays for the whole graph (issue #10471); {@link #getNeighborViewForVisits} compares the two.
+   * <p>
+   * The default is {@code 0}: a provider that has nothing to build, or whose views are not worth costing, is always asked.
+   */
+  default long getNeighborViewBuildCost(final Vertex.DIRECTION direction, final String... edgeTypes) {
+    return 0L;
+  }
+
+  /** {@link #getNeighborViewBuildCost} of ONE concrete edge type, sub-types left out: see {@link #getNeighborViewOfSlice}. */
+  default long getNeighborViewOfSliceBuildCost(final Vertex.DIRECTION direction, final String edgeType) {
+    return getNeighborViewBuildCost(direction, edgeType);
+  }
+
+  /**
+   * The mean number of adjacency entries a node has in {@code direction} over {@code edgeTypes}, or {@code -1} when the provider
+   * does not know. What a read multiplies by the nodes it starts from to estimate the entries it will visit. A mean says nothing of
+   * a hub: a read that starts from few nodes counts their entries itself ({@link #countEdges}) for its first hop, and only the
+   * hops after it are estimated by the mean.
+   */
+  default double getMeanDegree(final Vertex.DIRECTION direction, final String... edgeTypes) {
+    return -1.0;
+  }
+
+  /**
+   * {@link #getNeighborView} for a read that will visit about {@code expectedVisits} adjacency entries: the view, unless building
+   * it costs more than the read itself ({@link #getNeighborViewBuildCost}), in which case {@code null} and the caller reads per
+   * node, as it does when the provider has no view at all. A view that is ready is always returned, whatever the read: it costs
+   * nothing.
+   * <p>
+   * A snapshot that changes with every commit gives a view no second reader, so a point lookup that asked for the view of the
+   * whole graph would build it for itself alone, once per commit. This default compares one read with the build; a provider whose
+   * snapshots are shared by many reads (a Graph Analytical View) adds the reads up instead, so that the view is built once they
+   * have paid for it between them.
+   */
+  default NeighborView getNeighborViewForVisits(final long expectedVisits, final Vertex.DIRECTION direction,
+      final String... edgeTypes) {
+    return getNeighborViewBuildCost(direction, edgeTypes) > expectedVisits ? null : getNeighborView(direction, edgeTypes);
+  }
+
+  /** {@link #getNeighborViewForVisits} of ONE concrete edge type, sub-types left out: see {@link #getNeighborViewOfSlice}. */
+  default NeighborView getNeighborViewOfSliceForVisits(final long expectedVisits, final Vertex.DIRECTION direction,
+      final String edgeType) {
+    return getNeighborViewOfSliceBuildCost(direction, edgeType) > expectedVisits ? null : getNeighborViewOfSlice(direction, edgeType);
+  }
+
+  /**
+   * Bulk degree computation: fills {@code degrees[nodeId]} with the number of edges of {@code edgeTypes} (sub-types included,
+   * every edge type when none is given) each node has in {@code direction}. An edge is counted once, whichever of the types asked
+   * it matches, as {@link #countEdges} counts it: asked for a type and its sub-type, the sub-type's edges are not counted twice
+   * (issue #12075).
    * <p>
    * Default implementation calls {@link #countEdges} per node. CSR-backed providers override
    * this to compute degrees directly from offset arrays in a single pass, avoiding per-node
@@ -458,8 +625,8 @@ public interface GraphTraversalProvider {
    * For star-join queries (Q4/Q7), this reduces 5M × 150ns/call = 750ms to a single
    * array scan at ~5M × 2ns = 10ms per edge type.
    */
-  default void getDegrees(final int[] degrees, final Vertex.DIRECTION direction, final String edgeType) {
+  default void getDegrees(final int[] degrees, final Vertex.DIRECTION direction, final String... edgeTypes) {
     for (int v = 0; v < degrees.length; v++)
-      degrees[v] = (int) countEdges(v, direction, edgeType);
+      degrees[v] = (int) countEdges(v, direction, edgeTypes);
   }
 }

@@ -19,10 +19,19 @@
 package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.database.Document;
+import com.arcadedb.database.RID;
+import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.function.geo.CypherPointFunction;
+import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
+import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
+import com.arcadedb.query.opencypher.temporal.TemporalUtil;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.utility.NumberUtils;
 
 import java.util.Collection;
 import java.util.Map;
@@ -33,7 +42,7 @@ import java.util.Map;
  *
  * Supports negative indices (Python-style): list[-1] returns the last element.
  */
-public class ListIndexExpression implements Expression {
+public class ListIndexExpression implements PropertyReadExpression {
   private final Expression listExpression;
   private final Expression indexExpression;
 
@@ -66,37 +75,57 @@ public class ListIndexExpression implements Expression {
 
     // Map/Document property access via bracket notation: map['key']
     if (indexValue instanceof String) {
+      DeletedEntityMarker.checkNotDeleted(listValue);
       final String key = (String) indexValue;
       if (listValue instanceof Map)
-        return ((Map<?, ?>) listValue).get(key);
+        // a point answers its field names in any letter case, as p.X does (issue #15385)
+        return CypherPointFunction.readField((Map<?, ?>) listValue, key);
       if (listValue instanceof Document)
         return ((Document) listValue).get(key);
       if (listValue instanceof Result)
         return ((Result) listValue).getProperty(key);
+      // path['nodes'] on a procedure's path, which used to be a map (issue #9913)
+      if (listValue instanceof TraversalPath path)
+        return path.getMember(key);
+      // a persisted node-valued property is a LINK: read through it as a.link.v does, rather than answer null (#9701)
+      if (listValue instanceof RID rid)
+        return PropertyAccessExpression.readLinkedProperty(rid, key);
+      // temporal['year'] reads the field the way temporal.year does, and a name that is not a field is a type error (#13811). A native
+      // temporal, a java.time Duration or Period included (a parameter, a value read off a map), is wrapped first (issue #13878)
+      if (listValue instanceof CypherTemporalValue temporal)
+        return temporal.getTemporalPropertyOrThrow(key);
+      if (TemporalUtil.isTemporalValue(listValue) && TemporalUtil.fromCoreJavaType(listValue) instanceof CypherTemporalValue temporal)
+        return temporal.getTemporalPropertyOrThrow(key);
+      // a number, a string or a boolean has no properties: the caller's error, as the dot form of the access says (issue #13878)
+      if (listValue instanceof Number || listValue instanceof CharSequence || listValue instanceof Boolean)
+        throw new TypeMismatchException(
+            "TypeError: Cannot access property '" + key + "' on a " + CypherFunctionHelper.cypherTypeName(listValue) + " value");
       // List with string index is a type error in Cypher
       if (isListLike)
-        throw new IllegalArgumentException("List index must be a number, got: String");
+        throw new TypeMismatchException("TypeError: List index must be a number, got: STRING");
       return null;
     }
 
-    // Convert index to integer — validate type for list indexing
+    // Convert index to integer, validating the type for list indexing. Clamped, not narrowed: a list holds at most
+    // Integer.MAX_VALUE elements, so a clamped index is out of range exactly when the long one is, while intValue() kept the
+    // low 32 bits and wrapped [1,2,3][4294967296] round to the first element (issue #11626)
     final int index;
     if (indexValue instanceof Long || indexValue instanceof Integer)
-      index = ((Number) indexValue).intValue();
+      index = NumberUtils.saturateToInt((Number) indexValue);
     else if (indexValue instanceof Double || indexValue instanceof Float) {
       // Float indices are a type error for lists in Cypher
       if (isListLike)
-        throw new IllegalArgumentException("TypeError: list index must be an integer, got Float");
-      index = ((Number) indexValue).intValue();
+        throw new TypeMismatchException("TypeError: list index must be an integer, got FLOAT");
+      index = NumberUtils.saturateToInt((Number) indexValue);
     } else if (indexValue instanceof Boolean) {
       if (isListLike)
-        throw new IllegalArgumentException("TypeError: list index must be an integer, got Boolean");
+        throw new TypeMismatchException("TypeError: list index must be an integer, got BOOLEAN");
       return null;
     } else if (indexValue instanceof Number)
-      index = ((Number) indexValue).intValue();
+      index = NumberUtils.saturateToInt((Number) indexValue);
     else {
       if (isListLike)
-        throw new IllegalArgumentException("TypeError: list index must be an integer, got " + indexValue.getClass().getSimpleName());
+        throw new TypeMismatchException("TypeError: list index must be an integer, got " + CypherFunctionHelper.cypherTypeName(indexValue));
       return null;
     }
 
@@ -111,9 +140,22 @@ public class ListIndexExpression implements Expression {
       return MultiValue.getValue(listValue, actualIndex);
     }
 
-    // In Cypher, numeric indexing is only valid for lists, not for strings or other types
-    throw new IllegalArgumentException(
-        "TypeError: InvalidArgumentType - Cannot index into type: " + listValue.getClass().getSimpleName());
+    // In Cypher, numeric indexing is only valid for lists, not for strings or other types. A byte[] is named as such, the
+    // way the slice error names it, not as the LIST<ANY> it is not (issue #12780)
+    throw new TypeMismatchException("TypeError: InvalidArgumentType - Cannot index into type: "
+        + (listValue instanceof byte[] ? "byte[]" : CypherFunctionHelper.cypherTypeName(listValue)));
+  }
+
+  /** {@code n['v']} and {@code properties(n)['v']} read the property {@code v} of the record {@code n}. */
+  @Override
+  public PropertyRead propertyRead(final Result row, final CommandContext context) {
+    if (context == null)
+      return null;
+    final Object key = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(indexExpression, row, context);
+    if (!(key instanceof String name))
+      return null;
+    final Document record = PropertyReadExpression.recordOf(listExpression, row, context);
+    return record != null ? new PropertyRead(record, name) : null;
   }
 
   @Override

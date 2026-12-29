@@ -20,13 +20,17 @@ package com.arcadedb.query.sql.method.conversion;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 
+import java.util.Collection;
 import java.util.Map;
 
 /**
@@ -59,6 +63,14 @@ public class SQLMethodAsJSON extends AbstractSQLMethod {
     if (me == null)
       return null;
 
+    // The conversion copies a part once for every place that holds it
+    if (me instanceof Map || me instanceof Collection || me instanceof Object[])
+      ExpressionHeapLimit.checkText(context, getName() + "()", ExpressionHeapLimit.textLength(context, me));
+
+    return toJson(me, currentRecord, context);
+  }
+
+  private Object toJson(final Object me, final Identifiable currentRecord, final CommandContext context) {
     if (me instanceof Result result)
       return result.toJSON();
     else if (me instanceof Document document)
@@ -68,17 +80,33 @@ public class SQLMethodAsJSON extends AbstractSQLMethod {
     else if (me instanceof String string) {
       if (string.isEmpty())
         return new JSONObject();
-      if (string.charAt(0) == '[')
-        return new JSONArray(string);
-      else
-        return new JSONObject(string);
+      try {
+        if (string.charAt(0) == '[')
+          return new JSONArray(string);
+        else
+          return new JSONObject(string);
+      } catch (final JSONException e) {
+        // a text that is no JSON is the caller's receiver: VALIDATION on every protocol, where only HTTP answered it as the
+        // caller's mistake and every other wire as a server fault (issue #12020)
+        throw new InvalidArgumentException(getName() + "(): " + e.getMessage(), e);
+      }
     } else if (MultiValue.isMultiValue(me)) {
       final JSONArray json = new JSONArray();
       for (final Object o : MultiValue.getMultiValueIterable(me, false))
-        json.put(execute(o, currentRecord, context, params));
+        // An element this method has no conversion for (a number, a boolean, a link, a date...) is written the way the value of
+        // a map entry is: answering null for it turned [1,2] into [null,null] and dropped the links of a list (issue #12835)
+        json.put(hasConversion(o) ? toJson(o, currentRecord, context) : o);
       return json;
     }
 
     return null;
+  }
+
+  /**
+   * Whether {@link #execute} converts the value itself, so the branches stay the single list of what it handles.
+   */
+  private static boolean hasConversion(final Object value) {
+    return value instanceof Result || value instanceof Document || value instanceof Map || value instanceof String
+        || MultiValue.isMultiValue(value);
   }
 }

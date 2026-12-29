@@ -33,6 +33,7 @@ public class GetSchemaTool {
   public static JSONObject getDefinition() {
     return new JSONObject()
         .put("name", "get_schema")
+        .put("annotations", MCPToolUtils.annotations("Get database schema", true, false, true, false))
         .put("description",
             "Get the full schema of a database including types (vertex, edge, document), their properties, indexes, and inheritance hierarchy.")
         .put("inputSchema", new JSONObject()
@@ -46,7 +47,7 @@ public class GetSchemaTool {
 
   public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
       final MCPConfiguration config) {
-    final String databaseName = args.getString("database");
+    final String databaseName = MCPToolUtils.requireString(args, "database");
 
     final MCPToolUtils.DatabaseAccess access = MCPToolUtils.resolveDatabase(
         server, user, databaseName, config, MCPToolUtils.RequiredAccess.READ);

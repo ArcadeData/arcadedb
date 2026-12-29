@@ -19,6 +19,7 @@
 
 package com.arcadedb.containers.ha.chaos;
 
+import com.arcadedb.test.support.ContainersTestTemplate;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -86,6 +87,23 @@ class ChaosConfigTest {
         .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("chaos.hold");
     assertThatThrownBy(() -> ChaosConfig.fromProperties(props("chaos.writers", "0")))
         .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("chaos.writers");
+    assertThatThrownBy(() -> ChaosConfig.fromProperties(props("chaos.facetWriters", "-1")))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("chaos.facetWriters");
+  }
+
+  @Test
+  void facetWritersDefaultToTwoAndReplay() {
+    final ChaosConfig config = ChaosConfig.fromProperties(props());
+    assertThat(config.facetWriters()).isEqualTo(2);
+    assertThat(config.replayCommand()).contains(" -Dchaos.writers=4 -Dchaos.facetWriters=2");
+    assertThat(ChaosConfig.fromProperties(props("chaos.facetWriters", "5")).replayCommand()).contains(" -Dchaos.facetWriters=5");
+  }
+
+  @Test
+  void facetWritersZeroDisablesFacets() {
+    final ChaosConfig config = ChaosConfig.fromProperties(props("chaos.facetWriters", "0"));
+    assertThat(config.facetWriters()).isZero();
+    assertThat(config.replayCommand()).contains(" -Dchaos.facetWriters=0");
   }
 
   @Test
@@ -120,6 +138,10 @@ class ChaosConfigTest {
     final ChaosConfig config = ChaosConfig.fromProperties(props("chaos.seed", "42", "chaos.faults", "kill:3,pause"));
     assertThat(config.replayCommand())
         .contains("-Dit.test=HaChaosIT")
+        .contains(" -am ")
+        .contains("-Dfailsafe.failIfNoSpecifiedTests=false")
+        .contains("-Dsurefire.failIfNoSpecifiedTests=false")
+        .contains("-Darcadedb.test.image=" + ContainersTestTemplate.IMAGE)
         .contains("-Dfailsafe.excludedGroups=")
         .contains("-Dchaos.seed=42")
         .contains("-Dchaos.faults=kill:3,pause:1")
@@ -130,11 +152,27 @@ class ChaosConfigTest {
   @Test
   void logConfigMustNameAnExistingFile() {
     assertThat(ChaosConfig.fromProperties(props()).logConfig()).isEmpty();
-    final String file = "src/test/resources/chaos/ratis-debug-log.properties";
+    final String file = System.getProperty("basedir", ".") + "/src/test/resources/chaos/ratis-debug-log.properties";
     final ChaosConfig config = ChaosConfig.fromProperties(props("chaos.logConfig", " " + file + " "));
     assertThat(config.logConfig()).isEqualTo(file);
     assertThat(config.replayCommand()).contains("'-Dchaos.logConfig=" + file + "'");
     assertThatThrownBy(() -> ChaosConfig.fromProperties(props("chaos.logConfig", "no/such/file.properties")))
         .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("chaos.logConfig");
+  }
+
+  @Test
+  void catchUpDefaultsAndReplayCommand() {
+    final ChaosConfig config = ChaosConfig.fromProperties(props("chaos.seed", "1"));
+    assertThat(config.catchUpLag()).isEqualTo(1_000);
+    assertThat(config.catchUpTimeout()).isEqualTo(Duration.ofMinutes(2));
+    assertThat(config.replayCommand()).contains("-Dchaos.catchUpLag=1000").contains("-Dchaos.catchUpTimeout=PT2M");
+  }
+
+  @Test
+  void catchUpSettingsAreValidated() {
+    assertThatThrownBy(() -> ChaosConfig.fromProperties(props("chaos.catchUpLag", "-1")))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("chaos.catchUpLag");
+    assertThatThrownBy(() -> ChaosConfig.fromProperties(props("chaos.catchUpTimeout", "PT0S")))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("chaos.catchUpTimeout");
   }
 }

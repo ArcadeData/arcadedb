@@ -18,29 +18,27 @@
  */
 package com.arcadedb.function.sql.text;
 
-import com.arcadedb.database.Database;
-import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
-import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.SchemaException;
+import com.arcadedb.function.FunctionArity;
 import com.arcadedb.index.Index;
-import com.arcadedb.index.IndexCursorEntry;
-import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.FullTextSearch;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexableSQLFunction;
+import com.arcadedb.query.sql.executor.IndexedFunctionPushdown;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.sql.parser.BinaryCompareOperator;
 import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.query.sql.parser.FromClause;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
+import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Schema;
 
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 
 /**
  * SQL function to search a full-text index.
@@ -57,6 +55,10 @@ public class SQLFunctionSearchIndex extends SQLFunctionAbstract implements Index
   public static final String NAME  = "fulltext.searchIndex";
   public static final String ALIAS = "search_index";
 
+  // The key of the opaque statement cache that holds the searches built so far (see SearchMemo); the other keys of the function all
+  // carry a ':' and a name after their prefix, so no index name can make one equal to it
+  private static final String SEARCHES_KEY = "search_index_searches";
+
   public SQLFunctionSearchIndex() {
     super(NAME);
   }
@@ -67,62 +69,27 @@ public class SQLFunctionSearchIndex extends SQLFunctionAbstract implements Index
   }
 
   @Override
+  public int getMinArgs() {
+    return 2;
+  }
+
+  /** A third argument used to be ignored without a word: it is refused instead (issue #11069). */
+  @Override
+  public int getMaxArgs() {
+    return 2;
+  }
+
+  @Override
   public Object execute(final Object iThis, final Identifiable iCurrentRecord, final Object iCurrentResult,
       final Object[] iParams, final CommandContext iContext) {
 
     if (iParams.length < 2)
-      throw new CommandExecutionException("SEARCH_INDEX() requires 2 parameters: indexName and query");
+      throw FunctionArity.mismatch(NAME, FunctionArity.describe(2, 2), iParams.length);
 
     if (iParams[0] == null || iParams[1] == null)
-      throw new CommandExecutionException("SEARCH_INDEX() parameters cannot be null");
+      throw new InvalidArgumentException("SEARCH_INDEX() parameters cannot be null");
 
-    final String indexName = iParams[0].toString();
-    final String queryString = iParams[1].toString();
-
-    // Cache key for this specific search. The query string is opaque data, so the cache lives in the command context's opaque
-    // cache (getCachedValue/setCachedValue) rather than the variable namespace: getVariable would interpret a '.' in the key as
-    // a nested $var.field path and reject query strings with two or more dots (issue #4734).
-    final String cacheKey = "search_index:" + indexName + ":" + queryString;
-
-    // Try to get cached results (Map of RID -> score). Scores are floats so BM25 relevance is preserved; CLASSIC coordination
-    // scores widen to float losslessly.
-    @SuppressWarnings("unchecked")
-    Map<RID, Float> allResults = (Map<RID, Float>) iContext.getCachedValue(cacheKey);
-
-    if (allResults == null) {
-      // First execution - perform the actual search
-      allResults = performSearch(indexName, queryString, iContext.getDatabase());
-
-      // Cache the results
-      iContext.setCachedValue(cacheKey, allResults);
-    }
-
-    // Check if current record matches
-    if (iCurrentRecord != null) {
-      final RID rid = iCurrentRecord.getIdentity();
-      final boolean matches = allResults.containsKey(rid);
-
-      if (matches) {
-        // Store the score for this record in the context variable $score so $score projection works in SELECT. getOrDefault keeps
-        // $score non-null even if the entry vanished between containsKey and get (cannot happen on the single-threaded SQL path
-        // today, but makes the intent explicit).
-        iContext.setVariable("$score", allResults.getOrDefault(rid, 0f));
-      } else {
-        // Clear the score for non-matching records
-        iContext.setVariable("$score", 0f);
-      }
-
-      return matches;
-    }
-
-    // Return cursor with all results (used when called without a current record)
-    final List<IndexCursorEntry> entries = new ArrayList<>();
-    for (final Map.Entry<RID, Float> entry : allResults.entrySet()) {
-      entries.add(new IndexCursorEntry(new Object[] { queryString }, entry.getKey(), entry.getValue().floatValue()));
-    }
-    entries.sort((a, b) -> Float.compare(b.floatScore, a.floatScore));
-
-    return new TempIndexCursor(entries);
+    return search(iParams[0].toString(), iParams[1].toString(), iContext).evaluate(iCurrentRecord, iContext);
   }
 
   // ---- IndexableSQLFunction implementation ----
@@ -137,7 +104,12 @@ public class SQLFunctionSearchIndex extends SQLFunctionAbstract implements Index
   @Override
   public boolean allowsIndexedExecution(final FromClause target, final BinaryCompareOperator operator, final Object right,
       final CommandContext context, final Expression[] oExpressions) {
-    if (oExpressions == null || oExpressions.length < 2)
+    // Only `= true` asks for the matches (see IndexableSQLFunction.selectsMatches)
+    if (oExpressions == null || oExpressions.length < 2 || !IndexableSQLFunction.selectsMatches(operator, right))
+      return false;
+
+    // A name or a query read from the record is the one of each record, not the one the missing record resolves to (issue #13423)
+    if (IndexableSQLFunction.readsTheRecord(oExpressions[0], context) || IndexableSQLFunction.readsTheRecord(oExpressions[1], context))
       return false;
 
     // Verify the named index exists and is a full-text type index
@@ -146,6 +118,17 @@ public class SQLFunctionSearchIndex extends SQLFunctionAbstract implements Index
       return false;
 
     final Schema schema = context.getDatabase().getSchema();
+    // a logical index over several types (issue #11014) is searched through its members; a name that is an index is not a logical
+    // one, so the walk of the types is paid only by a name that is not
+    final boolean exists = schema.existsIndex(indexName);
+    if (!exists && MultiTypeIndexes.find(schema, indexName) != null)
+      return true;
+
+    // A name built from the record (`@type + '[name]'`) resolves, with no record, to a name that is no index: the call is
+    // evaluated per record, where the name is the real one, instead of being refused here for a name nobody wrote (issue #12795)
+    if (!exists && !oExpressions[0].isEarlyCalculated(context))
+      return false;
+
     final Index index = schema.getIndexByName(indexName);
     return index instanceof TypeIndex;
   }
@@ -166,41 +149,48 @@ public class SQLFunctionSearchIndex extends SQLFunctionAbstract implements Index
   @Override
   public Iterable<Record> searchFromTarget(final FromClause target, final BinaryCompareOperator operator,
       final Object rightValue, final CommandContext context, final Expression[] oExpressions) {
+    return searchFromTarget(target, operator, rightValue, context, oExpressions, IndexedFunctionPushdown.NONE);
+  }
+
+  @Override
+  public Iterable<Record> searchFromTarget(final FromClause target, final BinaryCompareOperator operator,
+      final Object rightValue, final CommandContext context, final Expression[] oExpressions, final int limit) {
+    return searchFromTarget(target, operator, rightValue, context, oExpressions, IndexedFunctionPushdown.ofLimit(limit));
+  }
+
+  /**
+   * Answers the matching records lazily, best first or in RID order, deciding the {@code @rid} conditions of the block on
+   * the matches before any record is loaded (issues #9895 and #9909): see {@link FullTextFunctionSearch#search}.
+   */
+  @Override
+  public Iterable<Record> searchFromTarget(final FromClause target, final BinaryCompareOperator operator,
+      final Object rightValue, final CommandContext context, final Expression[] oExpressions,
+      final IndexedFunctionPushdown pushdown) {
     if (oExpressions == null || oExpressions.length < 2)
       return List.of();
+    checkArity(oExpressions);
 
     final String indexName = resolveStringParam(oExpressions[0], context);
     final String queryString = resolveStringParam(oExpressions[1], context);
     if (indexName == null || queryString == null)
       return List.of();
 
-    // Perform the search and cache results (opaque cache key, see execute() for the rationale - issue #4734)
-    final String cacheKey = "search_index:" + indexName + ":" + queryString;
-    @SuppressWarnings("unchecked")
-    Map<RID, Float> allResults = (Map<RID, Float>) context.getCachedValue(cacheKey);
+    return search(indexName, queryString, context).search(target, context, pushdown);
+  }
 
-    if (allResults == null) {
-      allResults = performSearch(indexName, queryString, context.getDatabase());
-      context.setCachedValue(cacheKey, allResults);
-    }
+  @Override
+  public boolean supportsRIDOrder() {
+    return true;
+  }
 
-    // Sort RIDs by score descending for optimal ORDER BY $score performance
-    final List<Map.Entry<RID, Float>> sorted = new ArrayList<>(allResults.entrySet());
-    sorted.sort((a, b) -> Float.compare(b.getValue(), a.getValue()));
+  @Override
+  public boolean answersByScore() {
+    return true;
+  }
 
-    // Fetch records by RID
-    final DatabaseInternal db = (DatabaseInternal) context.getDatabase();
-    final List<Record> records = new ArrayList<>(sorted.size());
-    for (final Map.Entry<RID, Float> entry : sorted) {
-      try {
-        final Record record = db.lookupByRID(entry.getKey(), true);
-        if (record != null)
-          records.add(record);
-      } catch (final RecordNotFoundException e) {
-        // Record was deleted since the index was last updated, skip it
-      }
-    }
-    return records;
+  @Override
+  public boolean continuesPastLimit() {
+    return true;
   }
 
   @Override
@@ -213,11 +203,15 @@ public class SQLFunctionSearchIndex extends SQLFunctionAbstract implements Index
     if (indexName == null || queryString == null)
       return null;
 
+    final List<TypeIndex> logical = MultiTypeIndexes.resolve(context.getDatabase().getSchema(), indexName);
+    if (logical != null && !logical.isEmpty())
+      return search(indexName, queryString, context).explainScoring(context);
+
     final Index index = context.getDatabase().getSchema().getIndexByName(indexName);
     if (!(index instanceof final TypeIndex typeIndex))
       return null;
 
-    return FullTextSearch.explainScoring(typeIndex, queryString);
+    return FullTextSearch.explainScoring(typeIndex, queryString, null, WorkGuard.forCommandDeadline(context));
   }
 
   @Override
@@ -228,19 +222,98 @@ public class SQLFunctionSearchIndex extends SQLFunctionAbstract implements Index
   // ---- Private helpers ----
 
   /**
-   * Performs the full-text search across all bucket indexes and returns a map of RID to score.
+   * The search of the named full-text index, or of the per-type indexes of the logical index of that name (issue #11014), which
+   * are validated here.
+   *
+   * @throws SchemaException          if no index carries that name
+   * @throws CommandExecutionException              if the index exists but is not a full-text type index
    */
-  private Map<RID, Float> performSearch(final String indexName, final String queryString, final Database database) {
-    return FullTextSearch.search(database, indexName, queryString);
+  private static FullTextFunctionSearch search(final String indexName, final String queryString, final CommandContext context) {
+    // The function runs once per row and arm: a search is a function of the index name and the query alone, and holds no state of
+    // its own (what a statement computes is cached in the context, under keys the search builds), so the statement keeps the ones it
+    // has built rather than building the object and its keys again on every row
+    final SearchMemo memo = (SearchMemo) context.getCachedValue(SEARCHES_KEY);
+    if (memo != null) {
+      final FullTextFunctionSearch known = memo.find(indexName, queryString);
+      if (known != null)
+        return known;
+    }
+
+    // Resolved once per statement: the function runs once per row, and the name of a logical index is found by walking the types
+    final String membersKey = "search_index_members:" + indexName;
+    @SuppressWarnings("unchecked")
+    List<TypeIndex> indexes = (List<TypeIndex>) context.getCachedValue(membersKey);
+    if (indexes == null) {
+      indexes = FullTextSearch.resolveFullTextIndexes(context.getDatabase(), indexName);
+      context.setCachedValue(membersKey, indexes);
+    }
+    final FullTextFunctionSearch search = new FullTextFunctionSearch(indexes, indexName, queryString, null);
+    final SearchMemo extended = SearchMemo.with(memo, indexName, queryString, search);
+    if (extended != memo)
+      context.setCachedValue(SEARCHES_KEY, extended);
+    return search;
   }
 
   /**
-   * Resolves a function expression parameter to a string value.
+   * The searches a statement has built, by index name and query. Immutable, so that a context that reads it through its parent never
+   * shares a write with it: a statement that adds a search stores a larger copy in its own context. Holds at most
+   * {@link #CAPACITY} searches (a condition has a handful of arms); a search past that is built again on each row, as without the memo.
    */
-  private static String resolveStringParam(final Expression expr, final CommandContext context) {
-    if (expr == null)
+  private static final class SearchMemo {
+    private static final int CAPACITY = 8;
+
+    private final String[]                 names;
+    private final String[]                 queries;
+    private final FullTextFunctionSearch[] searches;
+
+    private SearchMemo(final String[] names, final String[] queries, final FullTextFunctionSearch[] searches) {
+      this.names = names;
+      this.queries = queries;
+      this.searches = searches;
+    }
+
+    /** {@code memo}, which may be null, with one more search; {@code memo} itself when it is full. */
+    static SearchMemo with(final SearchMemo memo, final String name, final String query, final FullTextFunctionSearch search) {
+      final int size = memo == null ? 0 : memo.searches.length;
+      if (size == CAPACITY)
+        return memo;
+      final String[] names = new String[size + 1];
+      final String[] queries = new String[size + 1];
+      final FullTextFunctionSearch[] searches = new FullTextFunctionSearch[size + 1];
+      if (size > 0) {
+        System.arraycopy(memo.names, 0, names, 0, size);
+        System.arraycopy(memo.queries, 0, queries, 0, size);
+        System.arraycopy(memo.searches, 0, searches, 0, size);
+      }
+      names[size] = name;
+      queries[size] = query;
+      searches[size] = search;
+      return new SearchMemo(names, queries, searches);
+    }
+
+    FullTextFunctionSearch find(final String name, final String query) {
+      for (int i = 0; i < searches.length; i++)
+        if (names[i].equals(name) && queries[i].equals(query))
+          return searches[i];
       return null;
-    final Object value = expr.execute((Identifiable) null, context);
+    }
+  }
+
+  /**
+   * Resolves a function expression parameter to a string value with no current record, or null when it has no value there.
+   */
+  static String resolveStringParam(final Expression expr, final CommandContext context) {
+    final Object value = resolveParam(expr, context);
     return value != null ? value.toString() : null;
+  }
+
+  /**
+   * Resolves a function expression parameter with no current record, for the indexed fetch and for the planner that decides on
+   * it. What reads the record ({@code @type}, a property) is null there. No expression is turned away up front: a value known
+   * only when the statement runs and that is not read from the record, such as {@code $parent.$current.term} in a sub-query,
+   * resolves here and is answered by the index.
+   */
+  static Object resolveParam(final Expression expr, final CommandContext context) {
+    return expr != null ? expr.execute((Identifiable) null, context) : null;
   }
 }

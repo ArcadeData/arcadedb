@@ -26,6 +26,7 @@ import com.arcadedb.engine.timeseries.promql.PromQLResult;
 import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.function.sql.SQLFunctionConfigurableAbstract;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -72,7 +73,8 @@ public class SQLFunctionPromQL extends SQLFunctionConfigurableAbstract {
         final FunctionOptions opts = new FunctionOptions(NAME, rawMap, OPTIONS);
         evalTimeMs = opts.getLong("evalTimeMs", System.currentTimeMillis());
       } else {
-        evalTimeMs = params[1] instanceof Number n ? n.longValue() : Long.parseLong(params[1].toString());
+        // issue #10850: a whole number of milliseconds, as the option map's getLong("evalTimeMs") already reads it
+        evalTimeMs = params[1] instanceof Number n ? requireWholeLongArgument(NAME, n, "evalTimeMs") : Long.parseLong(params[1].toString());
       }
     } else {
       evalTimeMs = System.currentTimeMillis();
@@ -84,6 +86,8 @@ public class SQLFunctionPromQL extends SQLFunctionConfigurableAbstract {
     // budget from GlobalConfiguration in isolation instead of the command's single deadline every other per-row
     // SQL function shares - see PromQLEvaluator.setRegexDeadline().
     evaluator.setRegexDeadline(context.getRegexDeadline());
+    // what the evaluation holds in memory is charged to this query, like the buffers of the statement it runs in
+    evaluator.setCommandContext(context, TimeSeriesQueryBounds.forCommand(context));
     final PromQLResult result = evaluator.evaluateInstant(new PromQLParser(expr).parse(), evalTimeMs);
     return toList(result);
   }

@@ -22,12 +22,14 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graphql.parser.Definition;
 import com.arcadedb.graphql.parser.Document;
 import com.arcadedb.graphql.parser.GraphQLParser;
 import com.arcadedb.graphql.parser.OperationDefinition;
 import com.arcadedb.graphql.parser.ParseException;
-import com.arcadedb.graphql.parser.TokenMgrException;
+import com.arcadedb.graphql.parser.TypeSystemDefinition;
 import com.arcadedb.graphql.schema.GraphQLSchema;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
@@ -35,6 +37,7 @@ import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.FileUtils;
 
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -63,7 +66,7 @@ public class GraphQLQueryEngine implements QueryEngine {
 
       @Override
       public boolean isDDL() {
-        return false;
+        return ops.contains(OperationType.SCHEMA);
       }
 
       @Override
@@ -85,10 +88,20 @@ public class GraphQLQueryEngine implements QueryEngine {
   private static Classification classify(final String query) {
     try {
       final Document doc = GraphQLParser.parse(query);
+      final Set<OperationType> ops = EnumSet.noneOf(OperationType.class);
       for (final Definition def : doc.getDefinitions())
-        if (def instanceof OperationDefinition op && !op.isQuery())
-          return new Classification(Set.of(OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE), null);
-    } catch (final ParseException | TokenMgrException e) {
+        if (def instanceof OperationDefinition op && !op.isQuery()) {
+          ops.add(OperationType.CREATE);
+          ops.add(OperationType.UPDATE);
+          ops.add(OperationType.DELETE);
+        } else if (def instanceof TypeSystemDefinition)
+          // A type definition replaces the database's shared GraphQL schema: it is a schema change, not a read
+          ops.add(OperationType.SCHEMA);
+      if (!ops.isEmpty())
+        return new Classification(ops, null);
+    } catch (final ParseException | RuntimeException e) {
+      // RuntimeException covers TokenMgrException and anything else the parse can raise: a NumberFormatException out of an
+      // integer literal escaped this classification before #11451, so analyze() threw where a syntax error classifies.
       // Cannot classify: assume the worst so an idempotency gate denies rather than admits. Execution
       // still re-parses and reports the real syntax error; this only changes the answer given to a
       // caller asking "is this read-only?" before execution runs. TokenMgrException (unchecked) is the
@@ -130,8 +143,9 @@ public class GraphQLQueryEngine implements QueryEngine {
       // The parameters are the GraphQL variable values of the operation: see issue #6834, before they were dropped
       // and every `$variable` silently resolved to null.
       return graphQLSchema.execute(query, parameters);
-    } catch (final CommandParsingException | CommandExecutionException e) {
-      // An execution failure raised by the delegated statement is not a syntax problem with the GraphQL document.
+    } catch (final CommandParsingException | CommandExecutionException | TimeoutException | QueryTerminatedException e) {
+      // An execution failure raised by the delegated statement, and the stop of a query that exceeded its timeout or was
+      // terminated, is not a syntax problem with the GraphQL document.
       // Narrower than ArcadeDBException on purpose - see the note in GraphQLSchema.executeQuery. Issue #5628.
       throw e;
     } catch (final Exception e) {
@@ -145,8 +159,13 @@ public class GraphQLQueryEngine implements QueryEngine {
       throw new IllegalArgumentException("Command parameters must be as pairs `<key>, <value>`");
 
     final Map<String, Object> map = new HashMap<>(parameters.length / 2);
-    for (int i = 0; i < parameters.length; i += 2)
-      map.put((String) parameters[i], parameters[i + 1]);
+    for (int i = 0; i < parameters.length; i += 2) {
+      // A variable name is a String: anything else is a mistake of the caller, which the HTTP API answers as 400 (#14297)
+      if (!(parameters[i] instanceof String name))
+        throw new IllegalArgumentException("Command parameters must be as pairs `<key>, <value>` where the key is a String name: the key at position "
+            + i + " is " + (parameters[i] == null ? "null" : "a " + parameters[i].getClass().getSimpleName()));
+      map.put(name, parameters[i + 1]);
+    }
     return command(query, null, map);
   }
 }

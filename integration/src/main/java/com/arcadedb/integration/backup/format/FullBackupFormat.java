@@ -22,14 +22,21 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.NodeLocalFiles;
 import com.arcadedb.engine.PageSnapshot;
+import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.engine.timeseries.ListedSealedStore;
 import com.arcadedb.engine.timeseries.TimeSeriesCompactionPause;
 import com.arcadedb.engine.timeseries.TimeSeriesSealedStore;
 import com.arcadedb.exception.PageSnapshotException;
+import com.arcadedb.index.columnar.ColumnarStore;
+import com.arcadedb.index.vector.LSMVectorIndexGraphSideFiles;
 import com.arcadedb.integration.backup.BackupException;
 import com.arcadedb.integration.backup.BackupSettings;
 import com.arcadedb.integration.backup.IoThrottler;
 import com.arcadedb.integration.importer.ConsoleLogger;
+import com.arcadedb.integration.misc.ParallelDeflater;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.utility.FileUtils;
 
@@ -41,6 +48,7 @@ import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
@@ -49,13 +57,23 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.security.DigestOutputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.security.spec.KeySpec;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Set;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.logging.Level;
 
 public class FullBackupFormat extends AbstractBackupFormat {
   /**
@@ -67,12 +85,48 @@ public class FullBackupFormat extends AbstractBackupFormat {
   private static final long COMPACTION_PAUSE_TIMEOUT_MS = 60_000L;
 
   /**
+   * Test seam, {@code null} in production: called with each listed sealed store just before the backup reads it, so a
+   * test can replace the file between the t0 listing and the read (issue #8738).
+   */
+  static volatile Consumer<File> beforeSealedStoreReadForTesting;
+
+  /**
+   * Test seam, {@code null} in production: called once the window is open and before the first vector graph's side
+   * files are opened, so a test can run a graph persist between the window's t0 and the copy (issue #9917).
+   */
+  static volatile Runnable beforeVectorGraphSideFilesOpenForTesting;
+
+  /**
+   * Test seams, {@code null} in production: called right before and right after {@code schema.json} is taken (the window opened, or
+   * the file read on the frozen-files path), so a test can publish a drop on either side of it (issue #14339).
+   */
+  static volatile Runnable beforeSchemaCapturedForTesting;
+  static volatile Runnable afterSchemaCapturedForTesting;
+
+  /**
    * Whether this attempt has written a non-empty {@code schema.json} entry, set by the two methods that append
    * entries ({@link #compressEntry} and {@link #compressFile}) and checked once by {@link #writeArchive} before
    * the central directory is written. See {@link #checkArchiveCarriesTheSchema()} for why the archive is asked
    * rather than the filesystem, and {@link #writeArchive} for why it is reset per attempt.
    */
   private boolean schemaArchived;
+
+  /**
+   * The suffix of the name a backup writes its archive under until the archive is complete (issue #11736). A process that dies
+   * during a backup (kill -9, an OOM kill, a container stop that times out) runs no cleanup, and an archive it left under the
+   * final name was listed by {@code list backups} and selected by retention, whose tiered policy keeps the OLDEST archive of a
+   * bucket: when the cut backup was the first of its hour, the partial archive became that hour's restore point and the
+   * complete archives of the hour were deleted. No reader of a backup directory matches this suffix: they all look for
+   * {@code *-backup-*.zip}.
+   */
+  public static final String PARTIAL_SUFFIX = ".partial";
+
+  /**
+   * The suffix a backup adds to the name of its archive to name the file that holds the SHA-256 of the archive, in the format of
+   * {@code sha256sum}: 64 lowercase hex characters, two spaces, the name of the archive and a newline (issue #15629), so
+   * {@code sha256sum -c} in the directory of the archive verifies it. An archive written by an older version has none.
+   */
+  public static final String DIGEST_SUFFIX = ".sha256";
 
   private interface BackupCallback {
     void backup(BackupArchiveWriter archive) throws Exception;
@@ -96,6 +150,7 @@ public class FullBackupFormat extends AbstractBackupFormat {
       fileName = settings.directory + File.separator + fileName;
 
     final File backupFile = new File(fileName);
+    final File partialFile = new File(backupFile.getPath() + PARTIAL_SUFFIX);
 
     if (backupFile.getParentFile() != null) {
       // createDirectories, not mkdirs: it is idempotent and does not report "already there" as a failure, so a
@@ -114,16 +169,167 @@ public class FullBackupFormat extends AbstractBackupFormat {
     final int compressionThreads = resolveThreads();
     final int maxMBPerSecond = resolveSetting(settings.maxMBPerSecond, GlobalConfiguration.BACKUP_MAX_MB_PER_SECOND);
 
-    // LAST THING BEFORE THE WRITE, SO THAT A BACKUP REJECTED BY ONE OF THE CHECKS ABOVE LEAVES NO EMPTY ARCHIVE FOR
-    // RETENTION TO COUNT AND FOR AN OPERATOR TO MISTAKE FOR A BACKUP
-    claimBackupFile(backupFile);
+    // LAST THING BEFORE THE WRITE, SO THAT A BACKUP REJECTED BY ONE OF THE CHECKS ABOVE LEAVES NO EMPTY FILE BEHIND
+    claimBackupFile(backupFile, partialFile);
 
+    // ONE CLEANUP ARM FOR EVERY WAY OUT THAT IS NOT A COMPLETED ARCHIVE, Error INCLUDED (ISSUE #11060): THE TWO PER-BRANCH
+    // DELETES THIS REPLACES CAUGHT Exception ONLY, SO AN OutOfMemoryError - THE REALISTIC FAILURE ON A LARGE ARCHIVE - LEFT
+    // THE PARTIALLY WRITTEN FILE ON DISK. THE FILE DELETED IS THE PARTIAL ONE, NEVER THE ARCHIVE AT THE FINAL NAME: WITH -o
+    // THAT IS THE PREVIOUS BACKUP, WHICH A FAILED ONE NOW LEAVES AS IT WAS
+    try {
+      final String digest = writeBackup(partialFile, backupFile, compressionLevel, compressionThreads, maxMBPerSecond);
+      publishBackupFile(partialFile, backupFile, digest);
+    } catch (final Throwable t) {
+      deletePartialArchive(partialFile, t);
+      throw t;
+    }
+  }
+
+  /**
+   * Gives the complete archive its final name (issue #11736). Its bytes are synced first, so the name never stands for an
+   * archive a machine crash can still cut, and the directory after the rename, so the name itself survives one. Without
+   * {@code -o} the move refuses a name that another backup took since the claim (issue #6753), and this backup fails; with
+   * {@code -o} it replaces the previous archive in one rename.
+   * <p>
+   * A crash at any point may leave an archive with no digest, never one with the digest of another archive (issue #15629). Without
+   * {@code -o} nothing holds the name yet, so the digest file is written first. With {@code -o} the name holds the previous archive
+   * until the rename, so the previous digest is removed before it and the new one is written after it.
+   * <p>
+   * The digest is auxiliary: an archive whose digest cannot be written is published without one. Only a digest file that cannot be
+   * removed before the archive takes the name fails the backup, because it could be the one of another archive. What is there but is
+   * not a digest is not touched, see {@link #isOtherContent}, and the archive is published without one.
+   * <p>
+   * Two processes that overwrite the same archive with {@code -o} at the same time are not coordinated: the digest of the one can end
+   * up beside the archive of the other. The verification of that archive then fails, it never passes for the wrong one.
+   */
+  private void publishBackupFile(final File partialFile, final File backupFile, final String digest) throws IOException {
+    FileUtils.syncFile(partialFile);
+
+    final Path directory = backupFile.toPath().toAbsolutePath().getParent();
+    final File digestFile = new File(backupFile.getPath() + DIGEST_SUFFIX);
+    final boolean withDigest = !isOtherContent(digestFile);
+    if (!withDigest)
+      LogManager.instance().log(this, Level.WARNING,
+          "The file '%s' is not a digest, it could be a backup of an older version, and is kept: the backup file '%s' has no digest", digestFile,
+          backupFile);
+
+    if (settings.overwriteFile) {
+      if (withDigest && removeDigestFile(digestFile))
+        FileUtils.forceDirectory(directory);
+      FileUtils.publishAtomically(partialFile.toPath(), backupFile.toPath().toAbsolutePath(), true);
+      try {
+        if (withDigest && writeDigestFile(digestFile, digest, backupFile))
+          FileUtils.forceDirectory(directory);
+      } catch (final BackupException e) {
+        // THE ARCHIVE HAS ALREADY REPLACED THE PREVIOUS ONE, SO THE BACKUP DID NOT FAIL. THE PREVIOUS DIGEST IS GONE, SO WHAT IS LEFT
+        // IS THIS ARCHIVE'S OWN, WHOLE OR CUT, AND NO READER TAKES A CUT ONE FOR A DIGEST
+        LogManager.instance().log(this, Level.WARNING, e.getMessage(), e);
+      }
+    } else {
+      // ASKED AGAIN BEFORE THE DIGEST FILE IS TOUCHED: AN ARCHIVE PUBLISHED SINCE THE CLAIM KEEPS ITS OWN
+      if (backupFile.exists())
+        throw new BackupException("The backup file '%s' already exist and '-o' setting is false".formatted(backupFile));
+      if (withDigest) {
+        removeDigestFile(digestFile);
+        writeDigestFile(digestFile, digest, backupFile);
+      }
+      boolean published = false;
+      try {
+        Files.move(partialFile.toPath(), backupFile.toPath());
+        published = true;
+      } catch (final FileAlreadyExistsException e) {
+        throw new BackupException("The backup file '%s' already exist and '-o' setting is false".formatted(backupFile));
+      } finally {
+        if (!published && withDigest)
+          removeDigestOfAFailedMove(digestFile);
+      }
+      FileUtils.forceDirectory(directory);
+    }
+  }
+
+  /** Logs a refusal instead of throwing it: it runs while the failure of the move is on its way to the caller. */
+  private void removeDigestOfAFailedMove(final File digestFile) {
+    try {
+      removeDigestFile(digestFile);
+    } catch (final BackupException e) {
+      LogManager.instance().log(this, Level.WARNING, e.getMessage(), e);
+    }
+  }
+
+  /**
+   * Whether there is a file at {@code digestFile} that is not a digest. Before issue #15629 a backup could be given a name that ends in
+   * {@link #DIGEST_SUFFIX}, so the file can be an archive, which must not be deleted. A digest cut by a crash is still hex as far as it
+   * goes, while an archive starts with "PK" or, encrypted, with random bytes. A file that cannot be read is not known to be a digest.
+   */
+  private static boolean isOtherContent(final File digestFile) {
+    if (!digestFile.isFile())
+      return false;
+    try (final InputStream in = Files.newInputStream(digestFile.toPath())) {
+      for (final byte b : in.readNBytes(64))
+        if (!HexFormat.isHexDigit(b))
+          return true;
+      return false;
+    } catch (final NoSuchFileException e) {
+      return false;
+    } catch (final IOException e) {
+      return true;
+    }
+  }
+
+  /**
+   * Writes the digest file, or leaves none and logs why.
+   *
+   * @return whether the digest file was written
+   *
+   * @throws BackupException when it could not be written, and what is at its path cannot be removed either
+   */
+  private boolean writeDigestFile(final File digestFile, final String digest, final File backupFile) {
+    try {
+      Files.writeString(digestFile.toPath(), digest + "  " + backupFile.getName() + "\n");
+      FileUtils.syncFile(digestFile);
+      return true;
+    } catch (final IOException | RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING, "The digest file '%s' cannot be written: the backup file '%s' has none", e,
+          digestFile, backupFile);
+      removeDigestFile(digestFile);
+      return false;
+    }
+  }
+
+  /** @return whether there was a digest file to remove */
+  private static boolean removeDigestFile(final File digestFile) {
+    try {
+      return Files.deleteIfExists(digestFile.toPath());
+    } catch (final IOException e) {
+      throw new BackupException(
+          "The digest file '%s' cannot be removed: delete it, or it could be taken for the digest of another backup".formatted(digestFile), e);
+    }
+  }
+
+  private static MessageDigest newDigest() {
+    try {
+      return MessageDigest.getInstance("SHA-256");
+    } catch (final NoSuchAlgorithmException e) {
+      // EVERY JAVA PLATFORM IS REQUIRED TO PROVIDE IT
+      throw new IllegalStateException("SHA-256 is not available", e);
+    }
+  }
+
+  /**
+   * @param output     the file the archive is written to, which takes the name {@code backupFile} only once it is complete
+   * @param backupFile the name the archive is published under, the one the log line tells the operator about
+   *
+   * @return the SHA-256 of the archive, in hex
+   */
+  private String writeBackup(final File output, final File backupFile, final int compressionLevel, final int compressionThreads,
+      final int maxMBPerSecond) throws Exception {
     logger.logLine(0, "Executing full backup of database to '%s' (compression level %d, %s%s)...", backupFile,
         compressionLevel, compressionThreads > 0 ? compressionThreads + " threads" : "single threaded",
         maxMBPerSecond > 0 ? ", throttled at " + maxMBPerSecond + "MB/s" : "");
 
     final long beginTime = System.currentTimeMillis();
     final AtomicLong databaseOrigSize = new AtomicLong();
+    String digest;
 
     // #6075: READ THE PAGE FILES THROUGH A POINT-IN-TIME SNAPSHOT INSTEAD OF FREEZING THEM. THE OLD PATH SUSPENDED
     // PAGE FLUSHING FOR THE WHOLE BACKUP, SO DIRTY PAGES PILED UP IN RAM UNTIL FLUSH_SUSPEND_MAX_DEFERRED_RAM AND
@@ -136,17 +342,21 @@ public class FullBackupFormat extends AbstractBackupFormat {
       // SWALLOWS. WITHOUT CARRYING THE FAILURE OUT BY HAND, A BACKUP THAT DIED HALFWAY WOULD STILL GET ITS CENTRAL
       // DIRECTORY WRITTEN AND BE REPORTED AS SUCCESSFUL - A TRUNCATED ARCHIVE THAT LOOKS VALID IS THE WORST POSSIBLE
       // FAILURE MODE FOR A BACKUP
-      final AtomicReference<Exception> failure = new AtomicReference<>();
+      final AtomicReference<Throwable> failure = new AtomicReference<>();
       final boolean snapshotAttempt = useSnapshot;
 
       try (final TimeSeriesCompactionPause pause = pauseCompaction()) {
-        writeArchive(backupFile, compressionLevel, compressionThreads, maxMBPerSecond, failure, archive -> {
+        digest = writeArchive(output, compressionLevel, compressionThreads, maxMBPerSecond, failure, archive -> {
           if (snapshotAttempt)
-            // #6114: NO DATABASE READ LOCK. The lock this path used to hold for its WHOLE duration existed only to
-            // keep the two configuration files consistent with the page files, by excluding the DDL that rewrites
-            // them - so a backup blocked CREATE TYPE / DROP TYPE / CREATE INDEX for as long as it ran. The window
+            // #6114: NO DATABASE READ LOCK OVER THE TRANSFER. The lock this path used to hold for its WHOLE duration
+            // existed only to keep the two configuration files consistent with the page files, by excluding the DDL that
+            // rewrites them - so a backup blocked CREATE TYPE / DROP TYPE / CREATE INDEX for as long as it ran. The window
             // now carries those files itself, captured at t0 together with the page list (see
-            // PageSnapshot.getConfigurationFiles), so there is nothing left for the lock to protect
+            // PageSnapshot.getConfigurationFiles), so the lock has nothing left to protect while the archive is written.
+            // The CAPTURE is the exception: opening the window and listing the TimeSeries sealed stores happen in one
+            // read-locked frame, because the window cannot carry those stores and a DROP TYPE between the two would
+            // archive a schema.json naming segments that are not in the archive (#7705, after #7671). See
+            // backupFromSnapshot for why, and for how little time the lock is held
             databaseOrigSize.set(backupFromSnapshot(archive, pause));
           else
             // THE FALLBACK STILL TAKES IT. Here the page image is the LIVE on-disk one, held still by the flush
@@ -157,7 +367,9 @@ public class FullBackupFormat extends AbstractBackupFormat {
               database.getPageManager().suspendFlushAndExecute(database, () -> {
                 try {
                   databaseOrigSize.set(backupFromFrozenFiles(archive));
-                } catch (final Exception e) {
+                } catch (final Throwable e) {
+                  // Throwable, NOT Exception: executeIgnoringExceptions SWALLOWS AN Error TOO, AND AN Error LEFT UNRECORDED
+                  // HERE LET writeArchive TERMINATE THE TRUNCATED ARCHIVE AND REPORT IT AS A SUCCESSFUL BACKUP (ISSUE #11060)
                   failure.set(e);
                   throw e;
                 }
@@ -170,37 +382,33 @@ public class FullBackupFormat extends AbstractBackupFormat {
         // SAFETY NETS ONLY TEACH THE NEXT READER THAT THE THROW ABOVE MIGHT NOT HAPPEN
         break;
       } catch (final PageSnapshotException e) {
-        if (!snapshotAttempt || e.getReason() == PageSnapshotException.Reason.CLOSING) {
-          // A PARTIAL ARCHIVE MUST NOT SURVIVE: LEAVING ONE BEHIND INVITES A RESTORE FROM IT.
+        if (!snapshotAttempt || e.getReason() == PageSnapshotException.Reason.CLOSING)
           // #7458: A WINDOW REFUSED BECAUSE THE DATABASE IS CLOSED, OR BECAUSE A CLOSE IS WAITING FOR THE WINDOWS
           // ALREADY OPEN, IS NOT THE TRANSIENT SHADOW PROBLEM THE RETRY BELOW EXISTS FOR - THE DATABASE IS GOING
-          // AWAY, AND A FROZEN-FILES RETRY WOULD ONLY RACE ITS TEARDOWN. FAIL NOW, AND SAY WHY
-          backupFile.delete();
+          // AWAY, AND A FROZEN-FILES RETRY WOULD ONLY RACE ITS TEARDOWN. FAIL NOW, AND SAY WHY. THE PARTIAL ARCHIVE IS
+          // DELETED BY backupDatabase, ON THE WAY OUT
           throw e;
-        }
         // ON THE WAY TO A RETRY THE PARTIAL ARCHIVE IS KEPT, NOT DELETED: DELETING IT WOULD HAND THE PATH BACK TO
         // ANYBODY ELSE RACING FOR IT (SEE claimBackupFile), AND THE RETRY OPENS THE SAME FILE WITH TRUNCATE, SO THE
-        // PARTIAL CONTENT IS GONE THE MOMENT THE SECOND ATTEMPT STARTS WRITING. A RETRY THAT FAILS IN TURN LANDS IN
-        // ONE OF THE TWO BRANCHES THAT DO DELETE, SO A PARTIAL ARCHIVE STILL NEVER SURVIVES THE CALL
+        // PARTIAL CONTENT IS GONE THE MOMENT THE SECOND ATTEMPT STARTS WRITING. A RETRY THAT FAILS IN TURN LEAVES THIS
+        // METHOD, AND backupDatabase DELETES THE FILE FOR EVERY THROWABLE THAT DOES, SO A PARTIAL ARCHIVE NEVER SURVIVES THE CALL
         //
         // THE WINDOW COULD NOT HOLD THE POINT IN TIME (THE SHADOW BREACHED ITS CAP, OR A PRE-IMAGE COULD NOT BE READ).
         // A STREAMED ARCHIVE CANNOT BE REPAIRED IN PLACE, SO THE WHOLE BACKUP RESTARTS ON THE PATH THAT ALWAYS
         // COMPLETES - AT THE COST OF THROTTLING WRITERS, WHICH IS STILL BETTER THAN NOT HAVING A BACKUP
         logger.logLine(0, "Point-in-time snapshot unusable (%s): retrying with page flushing suspended...", e.getMessage());
         useSnapshot = false;
-      } catch (final Exception e) {
-        backupFile.delete();
-        throw e;
       }
     }
 
     final long elapsedInSecs = (System.currentTimeMillis() - beginTime) / 1000;
     final long origSize = databaseOrigSize.get();
-    final long databaseCompressedSize = backupFile.length();
+    final long databaseCompressedSize = output.length();
 
     logger.logLine(0, "Full backup completed in %d seconds %s -> %s (%,d%% compressed)", elapsedInSecs,
         FileUtils.getSizeAsString(origSize), FileUtils.getSizeAsString(databaseCompressedSize),
         origSize > 0 ? (origSize - databaseCompressedSize) * 100 / origSize : 0);
+    return digest;
   }
 
   /**
@@ -240,13 +448,25 @@ public class FullBackupFormat extends AbstractBackupFormat {
     // window that never reaches the try-with-resources below is never closed by it, so a listing that throws
     // closes it here and suppresses a close failure rather than replacing the exception that says what went wrong.
     final SnapshotImage image = database.executeInReadLock(() -> {
+      // BEFORE THE WINDOW, NOT WITH IT (issue #9917): the side files of a vector graph can only vouch for the pages at
+      // t0 if they are proved unchanged ACROSS t0, so the first observation has to precede it. Inside the frame so the
+      // graphs listed are the ones the window is about to list, with no DROP INDEX in between. It adds two or three
+      // file-attribute reads per vector graph to the time the lock is held, and opens nothing
+      final Map<Integer, LSMVectorIndexGraphSideFiles> vectorGraphSideFiles = LSMVectorIndexGraphSideFiles.capture(database);
+      // ON BOTH SIDES OF THE WINDOW (issue #14339): a save can publish a drop just before or just after it takes schema.json, and only
+      // the checksum of the schema it took tells which side the publication is on, see LocalSchema.droppedFilesNotNamedBy
+      final LocalSchema schema = database.getSchema().getEmbedded();
+      final Map<Path, List<String>> dropsBefore = schema.getPublishedDrops();
+      runHook(beforeSchemaCapturedForTesting);
       final PageSnapshot window = database.getPageManager().openSnapshot(database);
       try {
-        return new SnapshotImage(window, listSealedStoresOrFail());
-      } catch (final RuntimeException e) {
+        runHook(afterSchemaCapturedForTesting);
+        final Set<Path> leftOut = LocalSchema.droppedFilesNotNamedBy(schemaJsonOf(window), dropsBefore, schema.getPublishedDrops());
+        return new SnapshotImage(window, listSealedStoresOrFail(leftOut), vectorGraphSideFiles, leftOut);
+      } catch (final RuntimeException | Error e) {
         try {
           window.close();
-        } catch (final RuntimeException closeFailure) {
+        } catch (final RuntimeException | Error closeFailure) {
           e.addSuppressed(closeFailure);
         }
         throw e;
@@ -265,8 +485,32 @@ public class FullBackupFormat extends AbstractBackupFormat {
       // SEALED FILE AT THIS POINT
       pause.close();
 
+      final Runnable sideFilesHook = beforeVectorGraphSideFilesOpenForTesting;
+      if (sideFilesHook != null)
+        sideFilesHook.run();
+
       for (final PageSnapshot.SnapshotFile file : snapshot.getFiles())
-        origSize += compressEntry(archive, file.fileName(), file.lastModified(), snapshot.newInputStream(file.fileId()));
+        if (isArchivedPageFile(file.fileName()) && !isLeftOut(file.fileName(), image.leftOut())) {
+          final InputStream input;
+          if (!isArchivedEmpty(file.fileName()))
+            input = snapshot.newInputStream(file.fileId());
+          else {
+            final long sideFilesSize = compressVectorGraphSideFiles(archive, image.vectorGraphSideFiles().get(file.fileId()));
+            if (sideFilesSize >= 0) {
+              // THE SIDE FILES VOUCH FOR THE PAGES AT t0, AND ARE ALREADY IN THE ARCHIVE: THE GRAPH GOES IN WITH ITS
+              // PAGES, AND THE RESTORED DATABASE REUSES IT INSTEAD OF REBUILDING IT (issue #9917)
+              origSize += sideFilesSize;
+              input = snapshot.newInputStream(file.fileId());
+            } else {
+              // AN EMPTY ENTRY NEVER OPENS THE WINDOW'S STREAM, DELIBERATELY: ITS PAGES ARE NOT PART OF THE ARCHIVE, SO
+              // THERE IS NOTHING OF THEM TO READ, AND THE checkValid() BELOW STILL COVERS EVERY PAGE THAT WAS READ
+              input = InputStream.nullInputStream();
+              logger.logLine(2, "- Vector graph '%s' archived empty: nothing vouches for its pages at the snapshot's point in "
+                  + "time (a graph persist ran across it, or none has completed), so the restored database rebuilds it", file.fileName());
+            }
+          }
+          origSize += compressEntry(archive, file.fileName(), file.lastModified(), input);
+        }
 
       // ANY PAGE READ ABOVE COULD HAVE BEEN THE ONE THAT BREACHED THE SHADOW CAP, AND A STREAM THAT ALREADY FAILED
       // WOULD HAVE THROWN - BUT RE-CHECKING HERE ALSO CATCHES A WINDOW INVALIDATED AFTER ITS LAST BYTE WAS READ,
@@ -284,8 +528,17 @@ public class FullBackupFormat extends AbstractBackupFormat {
   private long backupFromFrozenFiles(final BackupArchiveWriter archive) throws IOException {
     long origSize = 0L;
     origSize += compressFile(archive, ((LocalDatabase) database.getEmbedded()).getConfigurationFile());
-    final File schemaFile = ((LocalSchema) database.getSchema()).getConfigurationFile();
-    origSize += compressFile(archive, schemaFile);
+    final LocalSchema schema = database.getSchema().getEmbedded();
+    final File schemaFile = schema.getConfigurationFile();
+    // Read once, and archived as read: the sealed stores left out are the ones THESE bytes do not name, as on the snapshot path (issue
+    // #14339)
+    final Map<Path, List<String>> dropsBefore = schema.getPublishedDrops();
+    runHook(beforeSchemaCapturedForTesting);
+    final byte[] schemaJson = schemaFile.exists() ? Files.readAllBytes(schemaFile.toPath()) : null;
+    runHook(afterSchemaCapturedForTesting);
+    final Set<Path> leftOut = LocalSchema.droppedFilesNotNamedBy(schemaJson, dropsBefore, schema.getPublishedDrops());
+    if (schemaJson != null)
+      origSize += compressEntry(archive, schemaFile.getName(), schemaFile.lastModified(), new ByteArrayInputStream(schemaJson));
     // schema.prev.json, the copy LocalSchema.readConfiguration() falls back to when schema.json is missing,
     // zero-length or unparseable, and the second arm of DatabaseFactory.exists(). Archived so a restored database
     // keeps the corruption fallback the database it was copied from had, instead of having none until its first
@@ -301,15 +554,105 @@ public class FullBackupFormat extends AbstractBackupFormat {
     // observation" guarantee the window path gets from its own frame (issue #7705). There is no t0 here: the page
     // image is the on-disk one the flush suspension is freezing, so the listing is coherent with it for as long as
     // both are held, and both are.
-    origSize += compressSealedStores(archive, listSealedStoresOrFail());
+    origSize += compressSealedStores(archive, listSealedStoresOrFail(leftOut));
 
     final Collection<ComponentFile> files = database.getFileManager().getFiles();
 
     for (final ComponentFile file : new ArrayList<>(files))
-      if (file != null)
-        origSize += compressFile(archive, file.getOSFile());
+      if (file != null && isArchivedPageFile(file.getFileName()) && !isLeftOut(file.getFileName(), leftOut)) {
+        // ALWAYS EMPTY HERE, NEVER WITH ITS SIDE FILES (issue #9917). The proof the snapshot path relies on needs a t0
+        // to observe the side files across, and this path has none it can see: the on-disk image is the one frozen
+        // when the OUTERMOST flush suspension of this database began, and a backup that joined a suspension another
+        // reader already held skipped the drain and cannot tell when that was. A persist that committed after that
+        // moment is certified by a manifest that is on disk while its pages are not, so a manifest found unchanged
+        // across THIS backup proves nothing about them
+        if (isArchivedEmpty(file.getFileName())) {
+          // THE SAME SKIP compressFile APPLIES TO A FILE THAT IS NOT THERE, SO THE TWO KINDS OF ENTRY CANNOT DISAGREE
+          // ABOUT WHICH REGISTERED FILES THE ARCHIVE NAMES
+          final File osFile = file.getOSFile();
+          if (osFile.exists())
+            origSize += compressEntry(archive, osFile.getName(), osFile.lastModified(), InputStream.nullInputStream());
+        } else
+          origSize += compressFile(archive, file.getOSFile());
+      }
 
     return origSize;
+  }
+
+  /**
+   * Whether a page file belongs in the archive. An index-compaction temporary ({@code *.temp_<ext>}) does not (issue
+   * #8848): while a compaction runs it is a fully registered component, so it is in both the page snapshot window and
+   * {@code FileManager.getFiles()}, but it is half-built output the archived {@code schema.json} never references -
+   * {@code removeTempSuffix()} runs before the schema switches over. Archived, a restore extracted it into the
+   * database directory, where the open-time scan does not register it. Same predicate the HA snapshot ship (#8019)
+   * and the checksum endpoints (#7955) use; it tests the extension, so a type named {@code temp_readings} is kept.
+   * <p>
+   * Nor anything under the columnar projection root (plan 3, Task 22): the projection is derived state a restored database
+   * rebuilds at its first open. It is not a registered file today; the guard keeps a later change from archiving it.
+   */
+  public static boolean isArchivedPageFile(final String fileName) {
+    return !PaginatedComponent.isTemporaryFileName(fileName) && !ColumnarStore.isProjectionEntry(fileName);
+  }
+
+  /**
+   * Whether an archived page file goes in as an EMPTY entry rather than with its pages: an LSM vector index's
+   * {@code .vecgraph} component (issue #9888, the backup counterpart of #9758). The graph is derived state each
+   * database builds for itself from the vectors the index pages carry, and it is vouched for by plain side files - the
+   * {@code .vecgraphfp} manifest, the {@code .vecordmap} ordinal map and the {@code .vecpq} product quantization - that
+   * neither the page snapshot window nor {@code FileManager.getFiles()} lists. Archived with its pages, the graph was
+   * restored with no manifest beside it, which the index reads as "persisted by a version older than #6106" and reuses
+   * on the node count alone: an unverified reuse, of pages that may even have been captured in the middle of a chunked
+   * graph persist - or wasted bytes, when the index is PRODUCT-quantized and the missing {@code .vecpq} forces a
+   * rebuild anyway.
+   * <p>
+   * Archived EMPTY rather than skipped, which is the state of a freshly created index: the restored database keeps the
+   * component registered under the same file id, and its first search builds a graph of its own - with a manifest.
+   * <p>
+   * <b>Unless the side files can come along (issue #9917).</b> On the snapshot path a graph whose side files are proved
+   * unchanged across the window's t0 goes in WITH its pages, preceded by those side files, so the restored database
+   * verifies and reuses it instead of rebuilding it - see {@link LSMVectorIndexGraphSideFiles} and
+   * {@code compressVectorGraphSideFiles}. This predicate therefore names the files that are archived empty unless that
+   * proof holds. The frozen-files path never attempts it and always archives them empty: see
+   * {@code backupFromFrozenFiles}.
+   * <p>
+   * Matched by the final extension, so a bucket of a type merely named {@code vecgraph} is still archived in full.
+   */
+  public static boolean isArchivedEmpty(final String fileName) {
+    return NodeLocalFiles.isVectorGraphComponentFileName(fileName);
+  }
+
+  /**
+   * Archives the side files of one vector graph when they can vouch for the graph's pages at the window's t0 (issue
+   * #9917): the {@code .vecgraphfp} manifest, the {@code .vecordmap} ordinal map and, for a PRODUCT-quantized index, the
+   * {@code .vecpq} product quantization. See {@link LSMVectorIndexGraphSideFiles} for the protocol and why it proves
+   * the pairing; in short, they were observed before t0 and are opened only while still the same files after it.
+   * <p>
+   * Every file is opened and verified BEFORE the first one is written, so the archive never carries part of a set: an
+   * entry, once written, cannot be taken back out of a streamed archive.
+   *
+   * @param sideFiles what {@link LSMVectorIndexGraphSideFiles#capture} observed for this graph, or {@code null} when it
+   *                  could not vouch for it then
+   *
+   * @return the uncompressed bytes archived, or {@code -1} when nothing was archived and the graph goes in empty
+   */
+  private long compressVectorGraphSideFiles(final BackupArchiveWriter archive, final LSMVectorIndexGraphSideFiles sideFiles)
+      throws IOException {
+    if (sideFiles == null)
+      return -1L;
+
+    try (final LSMVectorIndexGraphSideFiles.Opened opened = sideFiles.openIfUnchanged()) {
+      if (opened == null)
+        // A PERSIST STARTED SINCE THE CAPTURE, SO THE PAGES AT t0 MAY BE PART-WRITTEN OR NOT THE ONES THESE FILES
+        // DESCRIBE (OR A SIDE FILE COULD NOT BE OPENED): THE #9888 FALLBACK, A GRAPH THE RESTORED DATABASE BUILDS FOR
+        // ITSELF. A FAILURE WHILE WRITING THE ENTRIES BELOW IS DIFFERENT: THE ARCHIVE IS ALREADY PART-WRITTEN, SO IT
+        // FAILS THE BACKUP LIKE ANY OTHER I/O ERROR
+        return -1L;
+
+      long origSize = 0L;
+      for (final LSMVectorIndexGraphSideFiles.Entry entry : opened.entries())
+        origSize += compressEntry(archive, entry.fileName(), entry.lastModifiedMillis(), entry.input());
+      return origSize;
+    }
   }
 
   /**
@@ -325,15 +668,37 @@ public class FullBackupFormat extends AbstractBackupFormat {
    * {@code sealedFiles} is the set CAPTURED WITH the page image rather than one listed here, and a name in it that
    * cannot be read fails the backup - see the catch below for both, and {@link #backupFromSnapshot} for the frame
    * that captures them (issue #7705).
+   * <p>
+   * So does a name whose path, by the time it is read, names a DIFFERENT file than the one listed (issue #8738): a
+   * TIMESERIES type dropped and recreated under the same name after t0 leaves the path naming the new store, which
+   * reads cleanly and would be archived beside a t0 {@code schema.json} and page image it does not belong to. Each
+   * store is checked against the identity it had when listed once the archive writer has read it to the end; see
+   * {@link ListedSealedStore}.
    */
-  private long compressSealedStores(final BackupArchiveWriter archive, final List<File> sealedFiles)
+  private long compressSealedStores(final BackupArchiveWriter archive, final List<ListedSealedStore> sealedFiles)
       throws IOException {
     long origSize = 0L;
-    for (final File sealedFile : sealedFiles)
+    for (final ListedSealedStore sealedFile : sealedFiles)
       try {
+        final Consumer<File> hook = beforeSealedStoreReadForTesting;
+        if (hook != null)
+          hook.accept(sealedFile.file());
+        // FAIL FAST on a store already replaced, before reading and compressing a whole file the archive cannot keep.
+        // Not a substitute for the post-read check below: the writer opens the path itself, after this
+        sealedFile.verifyUnchanged(-1L);
         // NO exists() PRE-CHECK: the open inside compressFile IS the check, so there is no window between asking
         // and reading in which the file can still go away silently.
-        origSize += compressFile(archive, sealedFile, false);
+        final long size = compressFile(archive, sealedFile.file(), false);
+        // AFTER THE READ, NOT BEFORE IT: the writer opens the path itself, so only a check once it has read the bytes
+        // can tell whether the path still named the listed file - a replacement before the open leaves it naming the
+        // new one now, and one during the read changes the size or the times (#8738). BOTH writers read their input
+        // to the end before addFile returns; the parallel one's workers only compress
+        sealedFile.verifyUnchanged(size);
+        origSize += size;
+      } catch (final ListedSealedStore.ChangedException e) {
+        throw new BackupException("TimeSeries sealed store '" + sealedFile.name()
+            + "' changed after being listed for this backup, so the archive would pair it with a schema and page "
+            + "image it does not belong to (" + e.getMessage() + ")", e);
       } catch (final FileNotFoundException e) {
         // THE LISTING AND THE READ ARE NOT ONE OPERATION, AND A STORE THAT WENT AWAY BETWEEN THEM NOW FAILS THE
         // BACKUP (issue #7705). Neither a compaction nor retention nor downsampling can replace the file here -
@@ -359,11 +724,24 @@ public class FullBackupFormat extends AbstractBackupFormat {
         // process holds open on Windows all arrive here. Any OTHER IOException is a real I/O failure, and it
         // already fails the backup by propagating out of this method - just without the sentence below saying
         // which store it was (code review on PR #7746).
-        throw new BackupException("TimeSeries sealed store '" + sealedFile.getName()
+        throw new BackupException("TimeSeries sealed store '" + sealedFile.name()
             + "' could not be read after being listed for this backup: the archive would declare its type without "
             + "its data (" + e.getMessage() + ")", e);
       }
     return origSize;
+  }
+
+  private static void runHook(final Runnable hook) {
+    if (hook != null)
+      hook.run();
+  }
+
+  /** The {@code schema.json} the window took, {@code null} when it took none. */
+  private static byte[] schemaJsonOf(final PageSnapshot window) {
+    for (final PageSnapshot.SnapshotConfigFile config : window.getConfigurationFiles())
+      if (LocalSchema.SCHEMA_FILE_NAME.equals(config.fileName()))
+        return config.content();
+    return null;
   }
 
   /**
@@ -376,13 +754,14 @@ public class FullBackupFormat extends AbstractBackupFormat {
    * declaring a TIMESERIES type with no sealed-store entry beside it, and report success. Refusing costs one
    * re-run; answering "none" costs a restore that cannot open the type.
    */
-  private List<File> listSealedStoresOrFail() {
-    final File[] sealedFiles = TimeSeriesSealedStore.listSealedFilesOrNull(new File(database.getDatabasePath()));
+  private List<ListedSealedStore> listSealedStoresOrFail(final Set<Path> leftOut) {
+    // #14339: not the sealed file of a dropped type that is still on disk and that the archived schema does not name
+    final List<ListedSealedStore> sealedFiles = ListedSealedStore.listOrNull(new File(database.getDatabasePath()), leftOut);
     if (sealedFiles == null)
       throw new BackupException("Cannot list the directory of database '" + database.getName()
           + "' to archive its TimeSeries sealed stores: a backup taken on the assumption that there are none would "
           + "declare every TIMESERIES type without its data");
-    return List.of(sealedFiles);
+    return sealedFiles;
   }
 
   /**
@@ -392,8 +771,22 @@ public class FullBackupFormat extends AbstractBackupFormat {
    * listed at any later moment can disagree with it - see {@link #backupFromSnapshot} for what listing them
    * together buys and what it does not. {@code sealedFiles} is immutable and never {@code null}; it is empty for a
    * database with no TimeSeries type.
+   * <p>
+   * {@code vectorGraphSideFiles} is the third part of the same observation, taken just BEFORE the window rather than with
+   * it (issue #9917): the vector graphs whose side files could vouch for their pages, keyed by the graph's file id.
+   * <p>
+   * {@code leftOut} are the files of dropped types that {@code schema.json} no longer names, see {@link #isLeftOut}.
    */
-  private record SnapshotImage(PageSnapshot snapshot, List<File> sealedFiles) {
+  private record SnapshotImage(PageSnapshot snapshot, List<ListedSealedStore> sealedFiles,
+                               Map<Integer, LSMVectorIndexGraphSideFiles> vectorGraphSideFiles, Set<Path> leftOut) {
+  }
+
+  /**
+   * Whether a page file is the one of a dropped type that the archived schema no longer names (issue #15871). A READ_ONLY open cannot
+   * finish the deletion a crash interrupted, so it registers such a file as any other.
+   */
+  private boolean isLeftOut(final String fileName, final Set<Path> leftOut) {
+    return !leftOut.isEmpty() && leftOut.contains(Path.of(database.getDatabasePath(), fileName).toAbsolutePath().normalize());
   }
 
   /**
@@ -421,8 +814,20 @@ public class FullBackupFormat extends AbstractBackupFormat {
     return TimeSeriesCompactionPause.acquire(database, COMPACTION_PAUSE_TIMEOUT_MS);
   }
 
+  /**
+   * Runs the check the caller of this backup handed over, which ends it by throwing. Asked between two archive entries here, and
+   * by the {@link IoThrottler} for every chunk read inside one, so a backup stops at its next chunk whatever its rate cap or
+   * archive writer is.
+   */
+  private void checkNotAborted() {
+    if (settings.abortCheck != null)
+      settings.abortCheck.run();
+  }
+
   private long compressEntry(final BackupArchiveWriter archive, final String name, final long lastModified,
       final InputStream input) throws IOException {
+    checkNotAborted();
+
     final String entryName = archiveEntryName(name);
     if (!entryName.equals(name))
       // A DIRECTORY-BEARING NAME HERE IS ALREADY A BUG UPSTREAM (issue #7586) - LOGGED RATHER THAN SILENTLY
@@ -474,6 +879,8 @@ public class FullBackupFormat extends AbstractBackupFormat {
    */
   private long compressFile(final BackupArchiveWriter archive, final File inputFile, final boolean skippable)
       throws IOException {
+    checkNotAborted();
+
     logger.log(2, "- File '%s'...", inputFile.getName());
     if (!skippable || inputFile.exists()) {
       final BackupArchiveWriter.EntryStats stats = archive.addFile(inputFile);
@@ -539,35 +946,52 @@ public class FullBackupFormat extends AbstractBackupFormat {
     return explicitValue != null ? explicitValue : database.getConfiguration().getValueAsInteger(fallback);
   }
 
-  private int resolveThreads() {
+  int resolveThreads() {
     final int configured = resolveSetting(settings.compressionThreads, GlobalConfiguration.BACKUP_COMPRESSION_THREADS);
     if (configured >= 0)
-      return configured;
+      return ParallelDeflater.boundThreads(configured);
     return autoCompressionThreads(Runtime.getRuntime().availableProcessors());
   }
 
   /**
-   * The automatic thread count: half the available processors, capped at 8, never below 1. A backup runs alongside the
-   * live workload it is already throttling through the flush suspension, so claiming every core would buy the backup's
-   * own speed with the writers' CPU. The cap matters because scaling is close to linear - without it a 64-core machine
-   * would put 32 threads on a job that saturates the disk long before that.
+   * The automatic thread count, {@link ParallelDeflater#autoThreads}: half the available processors, capped at 8, never
+   * below 1. A backup runs alongside the live workload it is already throttling through the flush suspension, so claiming
+   * every core would buy the backup's own speed with the writers' CPU. The export sizes its pool the same way (#11539).
    * <p>
    * Package-private and taking the core count as an argument so the boundaries can be pinned by a test rather than
    * depending on whatever the machine running the suite happens to have.
    */
   static int autoCompressionThreads(final int availableProcessors) {
-    return Math.max(1, Math.min(availableProcessors / 2, 8));
+    return ParallelDeflater.autoThreads(availableProcessors);
   }
 
-  private void writeArchive(final File backupFile, final int compressionLevel, final int compressionThreads,
-      final int maxMBPerSecond, final AtomicReference<Exception> failure, final BackupCallback callback) throws Exception {
+  /**
+   * Removes the archive a failed backup leaves behind, and says so when it cannot (issue #11060): a refused delete used to be
+   * silent, which left a partial archive on disk with nothing telling the operator not to restore from it. Recorded on the
+   * failure in flight rather than thrown, so the root cause stays the exception the caller sees.
+   */
+  private void deletePartialArchive(final File backupFile, final Throwable failure) {
+    try {
+      Files.deleteIfExists(backupFile.toPath());
+    } catch (final IOException | RuntimeException e) {
+      final BackupException notDeleted = new BackupException(
+          "The partial backup file '%s' left by the failed backup could not be deleted: remove it, it must not be restored from".formatted(
+              backupFile), e);
+      failure.addSuppressed(notDeleted);
+      LogManager.instance().log(this, Level.SEVERE, notDeleted.getMessage(), e);
+    }
+  }
+
+  /** @return the SHA-256 of the archive this attempt wrote, in hex */
+  private String writeArchive(final File backupFile, final int compressionLevel, final int compressionThreads,
+      final int maxMBPerSecond, final AtomicReference<Throwable> failure, final BackupCallback callback) throws Exception {
     // PER ATTEMPT, NOT PER BACKUP. A snapshot attempt that archived schema.json and then lost its window retries
     // on the frozen-files path (see the PageSnapshotException branch in backupDatabase), and that second attempt
     // writes a brand new archive from scratch - so what the abandoned one contained says nothing about it
     schemaArchived = false;
 
-    encryptFile(backupFile, out -> {
-      final IoThrottler throttler = new IoThrottler(maxMBPerSecond);
+    return encryptFile(backupFile, out -> {
+      final IoThrottler throttler = new IoThrottler(maxMBPerSecond, settings.abortCheck);
       final BackupArchiveWriter archive = compressionThreads > 0 ?
           new ParallelZipArchiveWriter(out, compressionLevel, compressionThreads, throttler) :
           new ZipStreamArchiveWriter(out, compressionLevel, throttler);
@@ -584,10 +1008,13 @@ public class FullBackupFormat extends AbstractBackupFormat {
       boolean terminated = false;
       try {
         callback.backup(archive);
-        if (failure.get() != null)
-          // SURFACE IT HERE RATHER THAN ONLY AFTER writeArchive RETURNS, SO THE STREAM-CLOSING BELOW KNOWS THE BACKUP
-          // FAILED AND CANNOT LET ITS OWN close() FAILURE TAKE THE ROOT CAUSE'S PLACE
-          throw failure.get();
+        // SURFACE IT HERE RATHER THAN ONLY AFTER writeArchive RETURNS, SO THE STREAM-CLOSING BELOW KNOWS THE BACKUP
+        // FAILED AND CANNOT LET ITS OWN close() FAILURE TAKE THE ROOT CAUSE'S PLACE
+        final Throwable failed = failure.get();
+        if (failed instanceof Error error)
+          throw error;
+        if (failed != null)
+          throw (Exception) failed;
 
         // AFTER THE FAILURE CHECK ABOVE, NOT BEFORE: A BACKUP THAT DIED HALFWAY IS ALSO MISSING ENTRIES, AND ITS
         // ROOT CAUSE IS THE ONE WORTH REPORTING. ONLY A RUN THAT OTHERWISE SUCCEEDED GETS TOLD ITS ARCHIVE WOULD
@@ -605,26 +1032,35 @@ public class FullBackupFormat extends AbstractBackupFormat {
   }
 
   /**
-   * Takes ownership of the target path before a single byte is written, by creating the file itself rather than by
-   * asking whether it exists. The check-then-create it replaces was a TOCTOU: two backups of the same database landing
-   * on the same name - the scheduler's periodic tick and an operator's "backup now", two nodes writing to a shared
-   * directory - both saw a free path, both opened their own stream on it, and interleaved their output into one
-   * unreadable archive that each of them reported as a success (issue #6753). Whoever loses the create now fails
-   * before it can touch the winner's file, including its delete-on-failure cleanup.
+   * Takes ownership of the path the archive is written to before a single byte is written, by creating the file itself
+   * rather than by asking whether it exists. The check-then-create it replaces was a TOCTOU: two backups of the same
+   * database landing on the same name - the scheduler's periodic tick and an operator's "backup now", two nodes writing to a
+   * shared directory - both saw a free path, both opened their own stream on it, and interleaved their output into one
+   * unreadable archive that each of them reported as a success (issue #6753). Whoever loses the create now fails before it
+   * can touch the winner's file, including its delete-on-failure cleanup.
    * <p>
-   * With {@code -o} the caller has asked for the existing file to be replaced, so there is nothing to claim and the
-   * write below truncates whatever is there.
+   * The path claimed is the partial one the archive is written under (issue #11736). An archive already published under the
+   * final name refuses the backup here, and one published there by another backup after this check refuses it at
+   * {@link #publishBackupFile}, so the loser still never replaces the winner's archive.
+   * <p>
+   * With {@code -o} the caller has asked for the existing file to be replaced, so there is nothing to claim and the write
+   * below truncates whatever is at the partial path, including one a cut backup left behind.
    */
-  private void claimBackupFile(final File backupFile) {
+  private void claimBackupFile(final File backupFile, final File partialFile) {
     if (settings.overwriteFile)
       return;
 
-    try {
-      Files.createFile(backupFile.toPath());
-    } catch (final FileAlreadyExistsException e) {
-      // THE RESOLVED PATH, NOT settings.file: THE POINT OF THIS MESSAGE IS TO TELL AN OPERATOR WHICH ARCHIVE IS IN
-      // THE WAY, AND THE NAME THE CALLER TYPED IS RELATIVE TO A DIRECTORY THEY DID NOT NECESSARILY CHOOSE
+    // THE RESOLVED PATH, NOT settings.file: THE POINT OF THESE MESSAGES IS TO TELL AN OPERATOR WHICH FILE IS IN THE WAY,
+    // AND THE NAME THE CALLER TYPED IS RELATIVE TO A DIRECTORY THEY DID NOT NECESSARILY CHOOSE
+    if (backupFile.exists())
       throw new BackupException("The backup file '%s' already exist and '-o' setting is false".formatted(backupFile));
+
+    try {
+      Files.createFile(partialFile.toPath());
+    } catch (final FileAlreadyExistsException e) {
+      throw new BackupException(
+          "The backup file '%s' is being written by another backup, or '%s' was left by a backup that was cut: delete it to retry".formatted(
+              backupFile, partialFile));
     } catch (final IOException e) {
       throw new BackupException("The backup file '%s' cannot be created".formatted(backupFile), e);
     }
@@ -634,8 +1070,16 @@ public class FullBackupFormat extends AbstractBackupFormat {
     void write(OutputStream out) throws Exception;
   }
 
-  private void encryptFile(final File backupFile, final StreamCallback callback) throws Exception {
-    try (final FileOutputStream fos = new FileOutputStream(backupFile)) {
+  /**
+   * Opens {@code backupFile}, hands the callback the stream to write the archive to, and returns the SHA-256 of the bytes that
+   * reached the file, in hex. The digest is taken below the cipher, so it covers the salt and the IV too, and while the file is
+   * written: reading it again would leave the partial archive unwritten for as long as that takes, and the sweep of stale partial
+   * archives of another server on a shared directory takes such a file for what a crash left (issue #15629). Every call truncates the
+   * file and starts a new digest, so an attempt that was abandoned counts for nothing. The archive is only ever appended to.
+   */
+  private String encryptFile(final File backupFile, final StreamCallback callback) throws Exception {
+    final MessageDigest digest = newDigest();
+    try (final OutputStream fos = new DigestOutputStream(new FileOutputStream(backupFile), digest)) {
       final OutputStream archiveStream;
       if (settings.encryptionKey != null) {
         // Generate a random salt (e.g., 16 bytes)
@@ -685,5 +1129,6 @@ public class FullBackupFormat extends AbstractBackupFormat {
         throw e;
       }
     }
+    return HexFormat.of().formatHex(digest.digest());
   }
 }

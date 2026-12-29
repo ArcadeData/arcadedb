@@ -21,21 +21,53 @@ package com.arcadedb.serializer;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.query.opencypher.temporal.CypherDate;
+import com.arcadedb.query.opencypher.temporal.CypherDateTime;
+import com.arcadedb.query.opencypher.temporal.CypherDuration;
+import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.DateUtils;
+import com.arcadedb.utility.FileUtils;
 
+import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.time.chrono.ChronoLocalDate;
 import java.time.chrono.ChronoLocalDateTime;
 import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
+import java.util.Calendar;
+import java.util.Collection;
+import java.util.Date;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.RandomAccess;
+import java.util.Set;
+import java.util.function.BiPredicate;
 
 import static com.arcadedb.utility.CollectionUtils.arrayToList;
 
 public class BinaryComparator {
+  /** What {@link #compareInstants} answers when either operand has no exact instant. */
+  private static final int      NOT_INSTANTS    = Integer.MIN_VALUE;
+  /** {@link #epochSecond} of a value that is no point in time: no instant has it. */
+  private static final long     NO_EPOCH_SECOND = Long.MIN_VALUE;
+  /**
+   * {@code java.sql.Timestamp}, which holds nanoseconds its {@code Date.getTime()} drops, or null on a runtime image without the
+   * java.sql module: looked up rather than named, so this class links without it.
+   */
+  private static final Class<?> SQL_TIMESTAMP   = optionalClass("java.sql.Timestamp");
+
   public int compare(final Object value1, final byte type1, final Object value2, final byte type2) {
     if (value1 == null) {
       if (value2 == null)
@@ -152,7 +184,7 @@ public class BinaryComparator {
         return -1;
       }
 
-      return Double.compare(v1, v2);
+      return compareDoubles(v1, v2);
     }
 
     case BinaryTypes.TYPE_BOOLEAN: {
@@ -163,8 +195,6 @@ public class BinaryComparator {
       case BinaryTypes.TYPE_SHORT:
       case BinaryTypes.TYPE_BYTE:
       case BinaryTypes.TYPE_LONG:
-      case BinaryTypes.TYPE_DATETIME:
-      case BinaryTypes.TYPE_DATE:
       case BinaryTypes.TYPE_DECIMAL:
       case BinaryTypes.TYPE_FLOAT:
       case BinaryTypes.TYPE_DOUBLE:
@@ -178,6 +208,15 @@ public class BinaryComparator {
       case BinaryTypes.TYPE_STRING:
         return Integer.compare(v1, Boolean.parseBoolean((String) value2) ? 1 : 0);
 
+      case BinaryTypes.TYPE_DATE:
+      case BinaryTypes.TYPE_DATETIME:
+      case BinaryTypes.TYPE_DATETIME_SECOND:
+      case BinaryTypes.TYPE_DATETIME_MICROS:
+      case BinaryTypes.TYPE_DATETIME_NANOS:
+        // A boolean is not a point in time: refused here exactly as the temporal arm below refuses it, so both
+        // directions agree (issue #7754).
+        throw unsupportedPair(type1, type2);
+
       default:
         return -1;
       }
@@ -187,16 +226,65 @@ public class BinaryComparator {
     case BinaryTypes.TYPE_DATETIME_SECOND:
     case BinaryTypes.TYPE_DATETIME_MICROS:
     case BinaryTypes.TYPE_DATETIME_NANOS: {
-      // KNOWN GAP, issue #7754: a BOOLEAN value2 reaches here and dateTimeToTimestampInferringStringPrecision has
-      // no case for it, so the null it answers NPEs on unboxing - while the reverse direction, BOOLEAN as type1,
-      // maps it to 1/0 and answers. Deliberately not patched in passing: whether that comparison should mean
-      // anything at all is the actual question, and whichever way it is settled BOTH directions have to implement
-      // it, or the comparator stops being antisymmetric (the failure mode of #5900, #5947 and #6997).
+      // A BOOLEAN operand has no timestamp meaning and dateTimeToTimestampInferringStringPrecision has no case for
+      // it (it answered null, which NPE'd on unboxing). The BOOLEAN arm above refuses the reverse pair the same way,
+      // so both directions agree (issue #7754).
+      if (type2 == BinaryTypes.TYPE_BOOLEAN || value2 instanceof Boolean)
+        throw unsupportedPair(type1, type2);
+      // Two points in time compare by their exact instant. The epoch count below saturates outside the range its unit holds
+      // (1677-2262 in nanoseconds), so two instants past it on one side compared equal: a DATE past the millisecond range
+      // (issue #11625), and a DATETIME before 1677 against a lookup key with a nanosecond digit (issue #15004). A string keeps
+      // the conversion: it never raises the unit, and is read at the precision of the other operand
+      final int exact = compareInstants(value1, value2);
+      if (exact != NOT_INSTANTS)
+        return exact;
       final ChronoUnit higherPrecision = DateUtils.getHigherPrecision(value1, value2);
-      final long v1 = DateUtils.dateTimeToTimestampInferringStringPrecision(value1, higherPrecision);
-      final long v2 = DateUtils.dateTimeToTimestampInferringStringPrecision(value2, higherPrecision);
+      final Long v1 = DateUtils.dateTimeToTimestampInferringStringPrecision(value1, higherPrecision);
+      final Long v2 = DateUtils.dateTimeToTimestampInferringStringPrecision(value2, higherPrecision);
+      // A value the conversion has no case for answers null: refuse the pair instead of NPE-ing on the unboxing (issue #8921)
+      if (v1 == null || v2 == null)
+        throw unsupportedPair(type1, type2);
       return Long.compare(v1, v2);
     }
+
+    case BinaryTypes.TYPE_OFFSET_TIME:
+      if (type2 == BinaryTypes.TYPE_OFFSET_TIME)
+        // By the instant of the day, then by the offset (west to east): the openCypher order, which answers 0 exactly when
+        // OffsetTime.equals() does. Stopping at the instant made one index key of two values the row filter tells apart, so
+        // creating an index changed what a query returned (issue #9648)
+        return ((OffsetTime) value1).compareTo((OffsetTime) value2);
+      throw unsupportedPair(type1, type2);
+
+    case BinaryTypes.TYPE_LOCAL_TIME:
+      if (type2 == BinaryTypes.TYPE_LOCAL_TIME)
+        return Long.compare(((LocalTime) value1).toNanoOfDay(), ((LocalTime) value2).toNanoOfDay());
+      throw unsupportedPair(type1, type2);
+
+    case BinaryTypes.TYPE_ZONED_DATETIME:
+      if (type2 == BinaryTypes.TYPE_ZONED_DATETIME)
+        return compareZoned(zonedOf(value1), zonedOf(value2));
+      throw unsupportedPair(type1, type2);
+
+    case BinaryTypes.TYPE_LOCAL_DATETIME:
+      // only held by a property nothing declares, whose index keys are STRING: an index never orders it against another kind
+      if (type2 == BinaryTypes.TYPE_LOCAL_DATETIME)
+        return ((LocalDateTime) value1).compareTo((LocalDateTime) value2);
+      throw unsupportedPair(type1, type2);
+
+    case BinaryTypes.TYPE_DURATION:
+      if (type2 == BinaryTypes.TYPE_DURATION) {
+        final CypherDuration d1 = (CypherDuration) value1;
+        final CypherDuration d2 = (CypherDuration) value2;
+        int result = Long.compare(d1.getMonths(), d2.getMonths());
+        if (result == 0)
+          result = Long.compare(d1.getDays(), d2.getDays());
+        if (result == 0)
+          result = Long.compare(d1.getSeconds(), d2.getSeconds());
+        if (result == 0)
+          result = Integer.compare(d1.getNanosAdjustment(), d2.getNanosAdjustment());
+        return result;
+      }
+      throw unsupportedPair(type1, type2);
 
     case BinaryTypes.TYPE_BINARY: {
       switch (type2) {
@@ -245,8 +333,13 @@ public class BinaryComparator {
       case BinaryTypes.TYPE_DECIMAL:
         return ((BigDecimal) value1).compareTo((BigDecimal) value2);
       case BinaryTypes.TYPE_FLOAT:
+        // an infinity or NaN has no decimal form: ordered in double, the decimal clamped to the double range (issue #12694)
+        if (!Type.isFinite((Float) value2))
+          return compareDoubles(Type.finiteDoubleValue((BigDecimal) value1), ((Float) value2).doubleValue());
         return ((BigDecimal) value1).compareTo(Type.floatToBigDecimal((Float) value2));
       case BinaryTypes.TYPE_DOUBLE:
+        if (!Type.isFinite((Double) value2))
+          return compareDoubles(Type.finiteDoubleValue((BigDecimal) value1), (Double) value2);
         return ((BigDecimal) value1).compareTo(BigDecimal.valueOf((Double) value2));
       case BinaryTypes.TYPE_STRING:
         return ((BigDecimal) value1).compareTo(new BigDecimal((String) value2));
@@ -269,10 +362,25 @@ public class BinaryComparator {
         final List v1 = value1.getClass().isArray() ? arrayToList(value1) : (List) value1;
         final List v2 = value2.getClass().isArray() ? arrayToList(value2) : (List) value2;
 
-        return CollectionUtils.compare(v1, v2);
+        // the total order of index keys: a lookup list with an element no stored element can be ordered against matches nothing
+        // instead of throwing (issue #13425)
+        return CollectionUtils.compareIndexKeys(v1, v2);
       }
+      if (isArrayOfType(type2))
+        return compareSequences(value1, value2);
       break;
     }
+
+    case BinaryTypes.TYPE_ARRAY_OF_SHORTS:
+    case BinaryTypes.TYPE_ARRAY_OF_INTEGERS:
+    case BinaryTypes.TYPE_ARRAY_OF_LONGS:
+    case BinaryTypes.TYPE_ARRAY_OF_FLOATS:
+    case BinaryTypes.TYPE_ARRAY_OF_DOUBLES:
+      // Element by element, a shorter array that is a prefix of a longer one first, as compareTo() orders them: an
+      // LSM_TREE index on such a property compares its keys here, and had no order for them (issue #11596)
+      if (isArrayOfType(type2) || type2 == BinaryTypes.TYPE_LIST)
+        return compareSequences(value1, value2);
+      break;
 
     case BinaryTypes.TYPE_MAP: {
       switch (type2) {
@@ -284,7 +392,121 @@ public class BinaryComparator {
 
     }
 
-    throw new IllegalArgumentException("Comparison between type " + type1 + " and " + type2 + " not supported");
+    throw unsupportedPair(type1, type2);
+  }
+
+  /**
+   * The openCypher order of two zoned datetimes: by instant, then by offset (west to east), then by zone name - the order
+   * {@code CypherDateTime} applies (issue #8300). It answers 0 exactly when {@code ZonedDateTime.equals()} does, which is
+   * what evaluates a predicate when no index is used: the same instant in two zones is two values to Neo4j, to the row
+   * filter and now to the index too, rather than one key the filter then tells apart (issue #9648).
+   */
+  private static int compareZoned(final ZonedDateTime value1, final ZonedDateTime value2) {
+    final int cmp = value1.toInstant().compareTo(value2.toInstant());
+    if (cmp != 0)
+      return cmp;
+    final int offsetCmp = Integer.compare(value1.getOffset().getTotalSeconds(), value2.getOffset().getTotalSeconds());
+    return offsetCmp != 0 ? offsetCmp : value1.getZone().getId().compareTo(value2.getZone().getId());
+  }
+
+  /** An {@code OffsetDateTime} is serialized as the zoned datetime whose zone is its offset, so it compares as that. */
+  private static ZonedDateTime zonedOf(final Object value) {
+    return value instanceof OffsetDateTime offset ? offset.toZonedDateTime() : (ZonedDateTime) value;
+  }
+
+  /**
+   * Two points in time by their epoch second, then by their nanosecond, which the full range of every java.time value has:
+   * {@link #NOT_INSTANTS} when either operand is not one, left to the timestamp conversion. Nothing is allocated, but for a
+   * {@code java.sql.Timestamp}.
+   */
+  private static int compareInstants(final Object a, final Object b) {
+    final long secondA = epochSecond(a);
+    if (secondA == NO_EPOCH_SECOND)
+      return NOT_INSTANTS;
+    final long secondB = epochSecond(b);
+    if (secondB == NO_EPOCH_SECOND)
+      return NOT_INSTANTS;
+    final int result = Long.compare(secondA, secondB);
+    return result != 0 ? result : Integer.compare(nanoOfSecond(a), nanoOfSecond(b));
+  }
+
+  /**
+   * A date-time text as the date-time it names, exactly as the timestamp conversion parses it, and a bare epoch count as the instant
+   * it names at the precision its digit count tells, exactly too: converted to nanoseconds, a count of seconds past 2262-04-11
+   * saturated and compared equal to every date-time past it (issue #15004). Any other value as it is. Throws what the timestamp
+   * conversion throws for a text it cannot read.
+   */
+  private static Object pointInTime(final Object value) {
+    if (!(value instanceof String string))
+      return value;
+    return FileUtils.isLong(string) ? DateUtils.epochCountAsInstant(Long.parseLong(string)) : DateUtils.parseDateTime(null, string);
+  }
+
+  private static Class<?> optionalClass(final String name) {
+    try {
+      return Class.forName(name);
+    } catch (final ClassNotFoundException | LinkageError e) {
+      return null;
+    }
+  }
+
+  /**
+   * The epoch second of a DATE (its UTC midnight) or of a date-time, an openCypher one included, {@link #NO_EPOCH_SECOND} for any
+   * other value.
+   */
+  private static long epochSecond(final Object value) {
+    if (value instanceof LocalDateTime dateTime)
+      return dateTime.toEpochSecond(ZoneOffset.UTC);
+    if (value instanceof Instant instant)
+      return instant.getEpochSecond();
+    if (value instanceof LocalDate date)
+      return date.toEpochDay() * 86_400L;
+    if (value instanceof ZonedDateTime zoned)
+      return zoned.toEpochSecond();
+    if (value instanceof OffsetDateTime offset)
+      return offset.toEpochSecond();
+    // the milliseconds, as the timestamp conversion reads a Date (a java.sql.Date has no toInstant()). A java.sql.Timestamp has
+    // the same second there: its getTime() carries the milliseconds of its nanoseconds, never a whole second of them
+    if (value instanceof Date date)
+      return Math.floorDiv(date.getTime(), 1_000L);
+    if (value instanceof Calendar calendar)
+      return Math.floorDiv(calendar.getTimeInMillis(), 1_000L);
+    // last, so the engine's own classes pay nothing for them: the openCypher temporals that name a moment (issue #10441)
+    if (value instanceof CypherDateTime dateTime)
+      return dateTime.getValue().toEpochSecond();
+    if (value instanceof CypherLocalDateTime dateTime)
+      return dateTime.getValue().toEpochSecond(ZoneOffset.UTC);
+    if (value instanceof CypherDate date)
+      return date.getValue().toEpochDay() * 86_400L;
+    return NO_EPOCH_SECOND;
+  }
+
+  /** The nanosecond of the second of a value {@link #epochSecond} answers for. */
+  private static int nanoOfSecond(final Object value) {
+    if (value instanceof LocalDateTime dateTime)
+      return dateTime.getNano();
+    if (value instanceof Instant instant)
+      return instant.getNano();
+    if (value instanceof ZonedDateTime zoned)
+      return zoned.getNano();
+    if (value instanceof OffsetDateTime offset)
+      return offset.getNano();
+    if (value instanceof Date date)
+      // a java.sql.Timestamp keeps the nanoseconds getTime() drops, which a comparison against a DATE read before (issue #11625)
+      return SQL_TIMESTAMP != null && SQL_TIMESTAMP.isInstance(date) ?
+          date.toInstant().getNano() :
+          (int) Math.floorMod(date.getTime(), 1_000L) * 1_000_000;
+    if (value instanceof Calendar calendar)
+      return (int) Math.floorMod(calendar.getTimeInMillis(), 1_000L) * 1_000_000;
+    if (value instanceof CypherDateTime dateTime)
+      return dateTime.getValue().getNano();
+    if (value instanceof CypherLocalDateTime dateTime)
+      return dateTime.getValue().getNano();
+    return 0;
+  }
+
+  private static IllegalArgumentException unsupportedPair(final byte type1, final byte type2) {
+    return new IllegalArgumentException("Comparison between type " + type1 + " and " + type2 + " not supported");
   }
 
   /**
@@ -436,7 +658,7 @@ public class BinaryComparator {
       return BigDecimal.valueOf(value1).compareTo((BigDecimal) value2);
 
     if (Type.isExactAsDouble(value1) || !Type.isFinite(value2))
-      return Double.compare(value1, toDouble(value2, type2));
+      return compareDoubles(value1, toDouble(value2, type2));
 
     return BigDecimal.valueOf(value1).compareTo(Type.floatingToBigDecimal(value2));
   }
@@ -463,11 +685,11 @@ public class BinaryComparator {
     case "Infinity":
     case "+Infinity":
     case "-Infinity":
-      return Double.compare(value1.doubleValue(), Double.parseDouble(string));
+      return compareDoubles(value1.doubleValue(), Double.parseDouble(string));
     }
 
     if (string.indexOf('.') >= 0 || string.indexOf('e') >= 0 || string.indexOf('E') >= 0)
-      return Double.compare(value1.doubleValue(), Double.parseDouble(string));
+      return compareDoubles(value1.doubleValue(), Double.parseDouble(string));
 
     try {
       return Long.compare(value1.longValue(), Long.parseLong(string));
@@ -505,6 +727,24 @@ public class BinaryComparator {
     return Integer.compare(buffer1[mismatch] & 0xFF, buffer2.getByte(buffer2.position() - 1) & 0xFF);
   }
 
+  /**
+   * The exact twin of {@link #equals(Object, Object)} for key matching inside hash chains, where the FLOAT/DOUBLE
+   * looseness of {@link Type#numbersEqual} would let a Double key overwrite a Float one (issue #8882).
+   */
+  public static boolean equalsExact(final Object a, final Object b) {
+    if (a instanceof BigDecimal && b instanceof BigDecimal)
+      // scale-sensitive on purpose: BigDecimal.hashCode() is, and these keys pick their slot by hash
+      return a.equals(b);
+    if ((a instanceof List && b instanceof List) || (a instanceof Map && b instanceof Map))
+      // the elements of a list or map key follow Object.equals() too, not the numeric rule equals() applies to them (issue #10448)
+      return a.equals(b);
+    if (!(a != null && b != null && !a.getClass().equals(b.getClass()) && a instanceof Number number && b instanceof Number number1))
+      return equals(a, b);
+    final Number[] pair = Type.castComparableNumber(number, number1);
+    return pair[0].equals(pair[1]);
+  }
+
+  /** Numbers of different classes follow {@link Type#numbersEqual}: not transitive, so never a hash or grouping key. */
   public static boolean equals(final Object a, final Object b) {
     if (a == b)
       return true;
@@ -518,10 +758,121 @@ public class BinaryComparator {
       return equalsBinary(binary, binary1);
     else if (!a.getClass().equals(b.getClass()) &&//
         a instanceof Number number && b instanceof Number number1) {
-      final Number[] pair = Type.castComparableNumber(number, number1);
-      return pair[0].equals(pair[1]);
-    }
+      return Type.numbersEqual(number, number1);
+    } else if (a instanceof BigDecimal decimal && b instanceof BigDecimal decimal1)
+      // compareTo, not equals(): 19.9 and 19.90 are one value, as the index, GROUP BY and the range answer
+      return decimal.compareTo(decimal1) == 0;
+    else if (a instanceof Double d && b instanceof Double d1)
+      // Double.equals() separates -0.0 from 0.0, which IEEE 754, openCypher and the index all treat as one value (issue #8920)
+      return d.equals(d1) || (d == 0.0d && d1 == 0.0d);
+    else if (a instanceof Float f && b instanceof Float f1)
+      return f.equals(f1) || (f == 0.0f && f1 == 0.0f);
+    else if (a instanceof Date date && b instanceof Date date1 && !a.getClass().equals(b.getClass()))
+      // one instant, from whichever side: java.sql.Timestamp.equals(Date) is false for a Date that is no Timestamp where
+      // Date.equals(Timestamp) is true, so a Timestamp parameter on the left of "=" missed the very value it matched on the right
+      // (issue #10595). Two values of one class keep their own equals(), which compares a Timestamp's nanoseconds too. The class is
+      // not named: java.sql is not a module every runtime image of the engine carries
+      return date.getTime() == date1.getTime();
+    else if (a instanceof OffsetDateTime && b instanceof ZonedDateTime || a instanceof ZonedDateTime && b instanceof OffsetDateTime)
+      // the zoned datetime an OffsetDateTime is stored and indexed as, so the filter answers what the index does (issue #9648)
+      return zonedOf(a).equals(zonedOf(b));
+    else if (a instanceof List<?> list && b instanceof List<?> list1)
+      return listsEqual(list, list1, BinaryComparator::equals);
+    else if (a instanceof Set<?> set && b instanceof Set<?> set1)
+      // the element rule of a list holds for a set too: a set of Long and the same set of Integer are one value (issue #10736)
+      return setsEqual(set, set1, BinaryComparator::equals);
+    else if (a instanceof Map<?, ?> map && b instanceof Map<?, ?> map1)
+      return mapsEqual(map, map1, BinaryComparator::equals);
     return a.equals(b);
+  }
+
+  /**
+   * Two lists are equal when they have the same size and their elements are equal pairwise in order, each pair under
+   * {@code elementEquals}. {@link #equals(Object, Object)} passes itself: a list of {@code Long} and the same list of
+   * {@code Integer} are one value, as the scalars are (issue #10448). SQL {@code =} passes its own scalar rule, so that two values
+   * it reports equal are equal as elements too - the same instant as a {@code Date} and as a {@code LocalDateTime} (issue
+   * #10595) - instead of this class keeping a second equality that has to be kept in step with it. Any two collections are compared
+   * this way, in the order they iterate: SQL {@code =} compares a set against a list so (issue #10736).
+   *
+   * @param elementEquals the rule for a pair of elements, either of which can be {@code null}
+   */
+  public static boolean listsEqual(final Collection<?> a, final Collection<?> b, final BiPredicate<Object, Object> elementEquals) {
+    if (a.size() != b.size())
+      return false;
+    final Iterator<?> it = a.iterator();
+    final Iterator<?> it1 = b.iterator();
+    while (it.hasNext() && it1.hasNext())
+      if (!elementEquals.test(it.next(), it1.next()))
+        return false;
+    return !it.hasNext() && !it1.hasNext();
+  }
+
+  /**
+   * Two sets are equal when they have the same size and every element of one pairs off with a distinct element of the other under
+   * {@code elementEquals}, whatever the order they iterate in (issue #10736). Sets that are equal by their own {@code equals()} are
+   * answered without pairing: an element is equal to itself under every element rule. A sorted set asked for an element its
+   * comparator cannot take throws instead of answering, and is then paired off like any other.
+   * <p>
+   * The pairing is quadratic in the size of the sets, and is reached only when {@code equals()} says no, typically for sets whose
+   * elements differ by class only (a set of {@code Long} against one of {@code Integer}). Each element takes the first unpaired one
+   * equal to it, which is exact for an element rule that is an equivalence, as both rules passed here are.
+   *
+   * @param elementEquals the rule for a pair of elements, either of which can be {@code null}
+   */
+  public static boolean setsEqual(final Set<?> a, final Set<?> b, final BiPredicate<Object, Object> elementEquals) {
+    if (a.size() != b.size())
+      return false;
+    try {
+      if (a.equals(b))
+        return true;
+    } catch (final RuntimeException e) {
+      // a comparator that refuses the other set's elements: no answer, pair them off below. Not only a ClassCastException: a RID
+      // compared with a String parses it and raises an IllegalArgumentException
+    }
+    final Object[] others = b.toArray();
+    final boolean[] paired = new boolean[others.length];
+    for (final Object element : a) {
+      boolean found = false;
+      for (int i = 0; i < others.length; i++)
+        if (!paired[i] && elementEquals.test(element, others[i])) {
+          paired[i] = true;
+          found = true;
+          break;
+        }
+      if (!found)
+        return false;
+    }
+    return true;
+  }
+
+  /**
+   * Two maps are equal when they hold the same keys and the values of each key are equal under {@code elementEquals}, so a value
+   * of {@code Long} 1 and one of {@code Integer} 1 are one value (issue #10448) - and, under SQL {@code =}, so are the two
+   * representations of one instant (issue #10595). The keys are matched by the map itself, that is by
+   * {@code equals()}/{@code hashCode()}: a map keyed by {@code Long} 1 is not one keyed by {@code Integer} 1, as a document's MAP
+   * property is keyed by String. A key mapped to {@code null} is a key, as in {@link Map#equals}.
+   *
+   * @param elementEquals the rule for a pair of values, either of which can be {@code null}
+   */
+  public static boolean mapsEqual(final Map<?, ?> a, final Map<?, ?> b, final BiPredicate<Object, Object> elementEquals) {
+    if (a.size() != b.size())
+      return false;
+    for (final Map.Entry<?, ?> entry : a.entrySet()) {
+      final Object other;
+      try {
+        final Object key = entry.getKey();
+        other = b.get(key);
+        if (other == null && !b.containsKey(key))
+          return false;
+      } catch (final ClassCastException | NullPointerException e) {
+        // a sorted or null-hostile map asked for a key of a class it cannot hold: not one of its keys. Only the lookup is guarded, so
+        // a failure of the comparison of the values below is not taken for a missing key
+        return false;
+      }
+      if (!elementEquals.test(entry.getValue(), other))
+        return false;
+    }
+    return true;
   }
 
   public static boolean equalsString(final String buffer1, final String buffer2) {
@@ -564,6 +915,9 @@ public class BinaryComparator {
   }
 
   public static boolean equalsBytes(final byte[] buffer1, final byte[] buffer2, final int length) {
+    if (length == 0)
+      // NOTHING TO COMPARE, SO EQUAL, WHICHEVER COMPARATOR IMPLEMENTATION IS SELECTED (ISSUE #7890)
+      return true;
     return UnsignedBytesComparator.BEST_COMPARATOR.equals(buffer1, buffer2, length);
   }
 
@@ -588,13 +942,49 @@ public class BinaryComparator {
       // List) directly for exactly this pair, so this class' own fallthrough must agree instead of casting an
       // ArrayList to Comparable - which it is not - and throwing (issue #7879).
       return CollectionUtils.compare(list, list1);
+    else if (isSequenceArray(a) ? isSequenceArray(b) || b instanceof List : isSequenceArray(b) && a instanceof List)
+      // An ARRAY_OF_* value is a sequence, ordered with the lists element by element, as openCypher orders it (issue #10380): the
+      // array has no compareTo, so two of them fell to a cast that threw, and ORDER BY to the text of their identity (issue #10697)
+      return compareSequences(a, b);
     else if (a instanceof ChronoLocalDate aDate && b instanceof ChronoLocalDate bDate)
       return aDate.compareTo(bDate);
     else if (a instanceof ChronoLocalDateTime<?> aDate && b instanceof ChronoLocalDateTime<?> bDate)
       return aDate.compareTo(bDate);
-    else if (DateUtils.isDate(a) || DateUtils.isDate(b))
-      return DateUtils.dateTimeToTimestampInferringStringPrecision(a, ChronoUnit.NANOS)
-          .compareTo(DateUtils.dateTimeToTimestampInferringStringPrecision(b, ChronoUnit.NANOS));
+    else if (a instanceof ZonedDateTime && (b instanceof ZonedDateTime || b instanceof OffsetDateTime)
+        || a instanceof OffsetDateTime && b instanceof ZonedDateTime)
+      // the ZONED_DATETIME order, not the timestamp below: the same instant in two zones is two values (issue #9648). Two
+      // OffsetDateTime values keep the timestamp: undeclared, that class is stored as a DATETIME, which is an instant. So
+      // across the three classes this is not one total order (two OffsetDateTime of one instant are equal here, and each
+      // differs from a ZonedDateTime in a third zone): a property holds one of the two kinds, never both
+      return compareZoned(zonedOf(a), zonedOf(b));
+    else if (a instanceof OffsetTime aTime && b instanceof OffsetTime bTime)
+      return aTime.compareTo(bTime);
+    else if (DateUtils.isDate(a) || DateUtils.isDate(b)) {
+      // The untyped twin of the refusal in the typed compare(): a Boolean has no timestamp meaning, and the helper
+      // below answers null for it, which NPE'd on unboxing (issue #7754). The operators already catch this
+      // IllegalArgumentException and report "not comparable".
+      if (a instanceof Boolean || b instanceof Boolean)
+        throw new IllegalArgumentException(
+            "Comparison between " + a.getClass().getName() + " and " + b.getClass().getName() + " not supported");
+      // the untyped twin of the exact-instant arm of the typed compare(): the NANOS conversion below saturates outside 1677-2262,
+      // so two different instants there would compare equal (issues #11625, #15004). A string is the instant it names, a bare
+      // epoch count included, which is what an index range bound of a DATETIME key is converted to (numericStringAsDateTime)
+      final int exact = compareInstants(pointInTime(a), pointInTime(b));
+      if (exact != NOT_INSTANTS)
+        return exact;
+      final Long timestampA = DateUtils.dateTimeToTimestampInferringStringPrecision(a, ChronoUnit.NANOS);
+      final Long timestampB = DateUtils.dateTimeToTimestampInferringStringPrecision(b, ChronoUnit.NANOS);
+      // The same refusal for every other operand the helper has no timestamp for (a list, a map): it answers null for them too, which
+      // NPE'd on the unboxing of the comparison of a date against one (issue #10541)
+      if (timestampA == null || timestampB == null)
+        throw new IllegalArgumentException(
+            "Comparison between " + a.getClass().getName() + " and " + b.getClass().getName() + " not supported");
+      return timestampA.compareTo(timestampB);
+    } else if (a instanceof Double da && b instanceof Double db)
+      // Double.compareTo orders -0.0 below 0.0 (issue #8920)
+      return compareDoubles(da, db);
+    else if (a instanceof Float fa && b instanceof Float fb)
+      return Float.compare(fa + 0.0f, fb + 0.0f);
     else if (a.getClass() == b.getClass())
       // Deliberately unguarded, unlike the class-mismatch branches below: two instances of the SAME class that
       // does not implement Comparable is exactly the case LtOperatorTest/GeOperatorTest/LeOperatorTest pin as
@@ -607,7 +997,7 @@ public class BinaryComparator {
       // A schemaless property mixes boxed widths routinely - any value read back from JSON, or written by a
       // client that does not pin the width - so two different Number subclasses have to widen and compare rather
       // than fall through to the cast below, which throws ClassCastException for any two classes (issue #7879).
-      return compareNumbers(numberA, numberB);
+      return compareMixedNumbers(numberA, numberB);
     else if (a instanceof Comparable) {
       // Some types compare across a class mismatch on purpose - RID#compareTo(Object) parses a String operand
       // as "#bucket:position" and Gt/Lt/Ge/LeOperator rely on exactly that (issue #6188), throwing their own
@@ -646,6 +1036,65 @@ public class BinaryComparator {
     return a.getClass().getName().compareTo(b.getClass().getName());
   }
 
+  private static boolean isArrayOfType(final byte type) {
+    return type == BinaryTypes.TYPE_ARRAY_OF_SHORTS || type == BinaryTypes.TYPE_ARRAY_OF_INTEGERS
+        || type == BinaryTypes.TYPE_ARRAY_OF_LONGS || type == BinaryTypes.TYPE_ARRAY_OF_FLOATS
+        || type == BinaryTypes.TYPE_ARRAY_OF_DOUBLES;
+  }
+
+  /** Any Java array but a {@code byte[]}, which is the BINARY scalar. */
+  private static boolean isSequenceArray(final Object value) {
+    return value.getClass().isArray() && !(value instanceof byte[]);
+  }
+
+  /**
+   * Orders two sequences, an array that is no {@code byte[]} or a list, element by element as {@link CollectionUtils#compare(List, List)}
+   * orders two lists, a shorter sequence that is a prefix of a longer one sorting first. Two arrays of one integral type are compared
+   * without boxing their elements.
+   */
+  private static int compareSequences(final Object a, final Object b) {
+    if (a instanceof int[] ints && b instanceof int[] ints1)
+      return Arrays.compare(ints, ints1);
+    if (a instanceof long[] longs && b instanceof long[] longs1)
+      return Arrays.compare(longs, longs1);
+    if (a instanceof short[] shorts && b instanceof short[] shorts1)
+      return Arrays.compare(shorts, shorts1);
+
+    // a list without constant-time access (a LinkedList) is read once into an array rather than walked by index
+    final Object seqA = a instanceof List<?> list && !(list instanceof RandomAccess) ? list.toArray() : a;
+    final Object seqB = b instanceof List<?> list && !(list instanceof RandomAccess) ? list.toArray() : b;
+    final int sizeA = seqA instanceof List<?> list ? list.size() : Array.getLength(seqA);
+    final int sizeB = seqB instanceof List<?> list ? list.size() : Array.getLength(seqB);
+    final int length = Math.min(sizeA, sizeB);
+    for (int i = 0; i < length; i++) {
+      final Object elementA = seqA instanceof List<?> list ? list.get(i) : Array.get(seqA, i);
+      final Object elementB = seqB instanceof List<?> list ? list.get(i) : Array.get(seqB, i);
+      final int cmp = compareTo(elementA, elementB);
+      if (cmp != 0)
+        return cmp;
+    }
+    return Integer.compare(sizeA, sizeB);
+  }
+
+  /**
+   * Orders two numbers by their value, the order {@link #compareTo(Object, Object)} gives them, without walking its arms for
+   * every other kind first: a caller that already knows both operands are numbers (an aggregation, a sort comparator) pays one
+   * class test per pair of the common classes. Two operands of one class compare in that class, negative zero equal to zero
+   * ({@link #compareDoubles}); two of different classes widen as {@link #compareMixedNumbers} widens them, so an integer past
+   * 2^53 is never read as the double it rounds to. NaN sorts above every other number.
+   */
+  public static int compareNumbers(final Number a, final Number b) {
+    if (a instanceof Long longA && b instanceof Long longB)
+      return Long.compare(longA, longB);
+    if (a instanceof Double doubleA && b instanceof Double doubleB)
+      return compareDoubles(doubleA, doubleB);
+    if (a instanceof Integer intA && b instanceof Integer intB)
+      return Integer.compare(intA, intB);
+    if (a instanceof Float floatA && b instanceof Float floatB)
+      return Float.compare(floatA + 0.0f, floatB + 0.0f);
+    return compareMixedNumbers(a, b);
+  }
+
   /**
    * Widens two {@link Number}s of different classes to a common precision and orders them - the value-side
    * counterpart of the numeric widening {@link #compare(Object, byte, Object, byte)} already applies to typed
@@ -658,7 +1107,7 @@ public class BinaryComparator {
    * shortest decimal each reads as - unless either is NaN or infinite, where only {@code double} has an ordering
    * at all.
    */
-  private static int compareNumbers(final Number a, final Number b) {
+  private static int compareMixedNumbers(final Number a, final Number b) {
     final boolean integralA = isIntegral(a);
     final boolean integralB = isIntegral(b);
 
@@ -679,7 +1128,9 @@ public class BinaryComparator {
       return -compareIntegralAgainstFloatingNumber(b.longValue(), a);
 
     if (!Type.isFinite(a) || !Type.isFinite(b))
-      return Double.compare(a.doubleValue(), b.doubleValue());
+      // a decimal past the double range still orders below an infinity: clamped, not read as the infinity it overflows to (#12694)
+      return compareDoubles(a instanceof BigDecimal decimalA ? Type.finiteDoubleValue(decimalA) : a.doubleValue(),
+          b instanceof BigDecimal decimalB ? Type.finiteDoubleValue(decimalB) : b.doubleValue());
     return Type.floatingToBigDecimal(a).compareTo(Type.floatingToBigDecimal(b));
   }
 
@@ -687,7 +1138,7 @@ public class BinaryComparator {
     if (b instanceof BigDecimal bigDecimal)
       return new BigDecimal(a).compareTo(bigDecimal);
     if (!Type.isFinite(b))
-      return Double.compare(Type.finiteDoubleValue(a), b.doubleValue());
+      return compareDoubles(Type.finiteDoubleValue(a), b.doubleValue());
     return new BigDecimal(a).compareTo(Type.floatingToBigDecimal(b));
   }
 
@@ -696,9 +1147,9 @@ public class BinaryComparator {
       return BigDecimal.valueOf(a).compareTo(bigDecimal);
     if (Type.isExactAsDouble(a) || !Type.isFinite(b))
       // a Float reads as its shortest decimal (Type.widenFloat), as the typed path's toDouble() and every other arm of
-      // compareNumbers read it: its exact binary expansion can put an integer on the other side of the float and make
+      // compareMixedNumbers read it: its exact binary expansion can put an integer on the other side of the float and make
       // the order intransitive (issue #8252)
-      return Double.compare(a, b instanceof Float float1 ? Type.widenFloat(float1) : b.doubleValue());
+      return compareDoubles(a, b instanceof Float float1 ? Type.widenFloat(float1) : b.doubleValue());
     return BigDecimal.valueOf(a).compareTo(Type.floatingToBigDecimal(b));
   }
 
@@ -766,6 +1217,15 @@ public class BinaryComparator {
     return i > 0 && Character.isHighSurrogate(s.charAt(i - 1));
   }
 
+  /**
+   * {@link Double#compare} with negative zero equal to zero, as IEEE 754 and openCypher have it (issue #8920): the total order
+   * {@code Double.compare} implements puts -0.0 below 0.0, so a stored -0.0 would be equal to 0.0 and less than it at once.
+   * Adding 0.0 maps -0.0 onto 0.0 and changes no other value, NaN included, which keeps {@code Double.compare}'s total order.
+   */
+  public static int compareDoubles(final double a, final double b) {
+    return Double.compare(a + 0.0, b + 0.0);
+  }
+
   public static int compareBytes(final byte[] buffer1, final byte[] buffer2) {
     return UnsignedBytesComparator.BEST_COMPARATOR.compare(buffer1, buffer2);
   }
@@ -780,7 +1240,7 @@ public class BinaryComparator {
    * of key identity - two spellings of one key land in different places, so a lookup for one cannot find the other
    * and a unique constraint does not see the collision.
    * <p>
-   * {@link BigDecimal} is that type, and the only one today. Serialization writes the SCALE followed by the
+   * {@link BigDecimal} is that type, and negative zero the other (issue #8920). Serialization writes the SCALE followed by the
    * unscaled bytes, while the comparator goes through {@code BigDecimal.compareTo}, which ignores scale: {@code 5}
    * and {@code 5.00} are one key to the comparator and two byte strings to the serializer (issues #7613, #7767).
    * {@code stripTrailingZeros} maps every {@code compareTo}-equal BigDecimal onto one representation, which is the
@@ -795,8 +1255,30 @@ public class BinaryComparator {
    * @return the canonical representation, or {@code value} itself when it needs no rewriting
    */
   public static Object canonicalizeForByteEquality(final Object value) {
-    final BigDecimal rewritten = rewriteForByteEquality(value);
+    final Object rewritten = rewriteForByteEquality(value);
     return rewritten != null ? rewritten : value;
+  }
+
+  /**
+   * The key with every floating-point zero turned into negative zero, or null when it has none. A series compacted before
+   * negative zero was canonicalised (issue #8920) hashed such a key under its negative spelling in the bloom filter, so a
+   * lookup probes that spelling too.
+   */
+  public static Object[] withNegativeZeros(final Object[] keys) {
+    Object[] negated = null;
+    for (int i = 0; i < keys.length; i++) {
+      final Object zero;
+      if (keys[i] instanceof Double d && d == 0.0d)
+        zero = -0.0d;
+      else if (keys[i] instanceof Float f && f == 0.0f)
+        zero = -0.0f;
+      else
+        continue;
+      if (negated == null)
+        negated = keys.clone();
+      negated[i] = zero;
+    }
+    return negated;
   }
 
   /**
@@ -811,7 +1293,7 @@ public class BinaryComparator {
     boolean copied = false;
 
     for (int i = 0; i < keys.length; i++) {
-      final BigDecimal rewritten = rewriteForByteEquality(keys[i]);
+      final Object rewritten = rewriteForByteEquality(keys[i]);
       if (rewritten == null)
         continue;
 
@@ -830,14 +1312,23 @@ public class BinaryComparator {
    * comparator compares it". Saying it with {@code null} rather than by handing the value back unchanged is what
    * lets the array form tell "nothing to do" from "rewritten" without comparing object references.
    */
-  private static BigDecimal rewriteForByteEquality(final Object value) {
+  private static Object rewriteForByteEquality(final Object value) {
     if (value instanceof BigDecimal decimal) {
       final BigDecimal stripped = decimal.stripTrailingZeros();
       // Equal scales mean equal unscaled values too (same number, same scale), so the bytes already match and the
       // original instance is kept rather than a copy of it.
       if (stripped.scale() != decimal.scale())
         return stripped;
+    } else if (value instanceof Double d) {
+      // -0.0 and 0.0 are one key to the comparator and two bit patterns to the serializer (issue #8920)
+      if (d == 0.0d && Double.doubleToRawLongBits(d) != 0L)
+        return 0.0d;
+    } else if (value instanceof Float f) {
+      if (f == 0.0f && Float.floatToRawIntBits(f) != 0)
+        return 0.0f;
     }
+    // A ZonedDateTime and an OffsetTime need no rewriting: the comparator tells two zones of one instant apart, as their
+    // serialized bytes do (issue #9648)
     return null;
   }
 }

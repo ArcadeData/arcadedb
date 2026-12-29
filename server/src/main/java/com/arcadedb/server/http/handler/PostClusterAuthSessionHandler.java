@@ -19,6 +19,8 @@
 package com.arcadedb.server.http.handler;
 
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.HAServerPlugin;
+import com.arcadedb.server.PeerRequest;
 import com.arcadedb.server.http.HttpAuthSession;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -37,7 +39,7 @@ import io.undertow.server.HttpServerExchange;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class PostClusterAuthSessionHandler extends AbstractServerHttpHandler {
-  static final String CLUSTER_TOKEN_HEADER = "X-ArcadeDB-Cluster-Token";
+  static final String CLUSTER_TOKEN_HEADER = PeerRequest.CLUSTER_TOKEN_HEADER;
 
   public PostClusterAuthSessionHandler(final HttpServer httpServer) {
     super(httpServer);
@@ -67,7 +69,9 @@ public class PostClusterAuthSessionHandler extends AbstractServerHttpHandler {
     switch (action) {
     case "validate" -> {
       final HttpAuthSession session = httpServer.getAuthSessionManager().getSessionByToken(token);
-      if (session == null || session.isRemote())
+      // A server outside the cluster does not know its current users, so it answers for no session either
+      final HAServerPlugin ha = httpServer.getServer().getHA();
+      if (session == null || session.isRemote() || (ha != null && ha.getForwardRefusal() != null))
         return new ExecutionResponse(404,
             new JSONObject().put("error", "Invalid or expired authentication token").toString());
       return new ExecutionResponse(200, new JSONObject()

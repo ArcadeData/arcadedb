@@ -19,9 +19,10 @@
 package com.arcadedb.query.sql.method.misc;
 
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -53,23 +54,30 @@ public class SQLMethodHash extends AbstractSQLMethod {
     if (value == null)
       return null;
 
-    final String algorithm = params.length > 0 ? params[0].toString() : HASH_ALGORITHM;
+    final String algorithm = params.length > 0 && params[0] != null ? params[0].toString() : HASH_ALGORITHM;
     try {
-      return createHash(value.toString(), algorithm);
+      // A BINARY value is digested as the bytes it holds: decoding them first would map every invalid UTF-8 sequence to U+FFFD,
+      // so different binaries would share a digest. For bytes that are valid UTF-8 the digest is that of b.asString(). Any other
+      // value is digested as its text, an array as asString() reads it, never its JVM identity, which changed the digest with
+      // every statement (issue #14950).
+      if (value instanceof byte[] bytes)
+        return createHash(bytes, algorithm);
+      return createHash(SQLMethodAsString.toText(value), algorithm);
 
     } catch (final NoSuchAlgorithmException e) {
-      throw new CommandExecutionException("hash(): algorithm '" + algorithm + "' is not supported", e);
+      // an algorithm the JVM does not provide is the caller's argument, not a server fault (issue #12020)
+      throw new InvalidArgumentException("hash(): algorithm '" + InvalidArgumentException.quote(algorithm) + "' is not supported", e);
     }
   }
 
-  public static String createHash(final String iInput, String algorithm)
+  public static String createHash(final String iInput, final String algorithm)
       throws NoSuchAlgorithmException {
-    if (algorithm == null)
-      algorithm = HASH_ALGORITHM;
+    return createHash(iInput.getBytes(StandardCharsets.UTF_8), algorithm);
+  }
 
-    final MessageDigest msgDigest = MessageDigest.getInstance(algorithm);
-
-    return byteArrayToHexStr(msgDigest.digest(iInput.getBytes(StandardCharsets.UTF_8)));
+  public static String createHash(final byte[] input, final String algorithm) throws NoSuchAlgorithmException {
+    final MessageDigest msgDigest = MessageDigest.getInstance(algorithm != null ? algorithm : HASH_ALGORITHM);
+    return byteArrayToHexStr(msgDigest.digest(input));
   }
 
   public static String byteArrayToHexStr(final byte[] data) {

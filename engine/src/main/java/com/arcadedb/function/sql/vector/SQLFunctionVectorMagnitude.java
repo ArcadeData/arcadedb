@@ -19,7 +19,6 @@
 package com.arcadedb.function.sql.vector;
 
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.query.sql.executor.CommandContext;
 
@@ -28,7 +27,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
  * This is the L2 norm: sqrt(sum of squared components).
  * <p>
  * Also available as {@code vector.l2Norm} / {@code vectorL2Norm}, symmetric with
- * {@code vector.l1Norm} and {@code vector.lInfNorm}.
+ * {@code vector.l1Norm} and {@code vector.lInfNorm}: the three answer NULL for a NULL vector and 0 for an empty one.
  * <p>
  * Delegates to {@link VectorUtils#magnitude(float[])}.
  *
@@ -41,15 +40,25 @@ public class SQLFunctionVectorMagnitude extends SQLFunctionVectorAbstract {
     super(NAME, "vector.l2Norm");
   }
 
+  @Override
+  public int getMinArgs() {
+    return 1;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 1;
+  }
+
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
       final CommandContext context) {
-    if (params == null || params.length != 1)
-      throw new CommandSQLParsingException(getSyntax());
+    checkArity(params);
 
     final Object vector = params[0];
 
+    // A NULL vector answers NULL, as vector.l1Norm and vector.lInfNorm do (issue #11052)
     if (vector == null)
-      throw new CommandSQLParsingException("Vector cannot be null");
+      return null;
 
     final float[] v = toFloatArray(vector);
 

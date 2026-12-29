@@ -65,7 +65,31 @@ public class JsonGraphSerializer extends JsonSerializer {
     return serializeGraphElement(document, new JSONObject());
   }
 
+  /** {@link #serializeGraphElement(Document)}, counted against {@code budget} while it is built, which may stop it. */
+  public JSONObject serializeGraphElement(final Document document, final JsonEncodingBudget budget) {
+    if (budget != null)
+      budget.beginRow();
+    final JSONObject json = writeGraphElement(document, sharedJson != null ? sharedJson : new JSONObject(), budget);
+    if (budget != null)
+      budget.end();
+    return json;
+  }
+
   public JSONObject serializeGraphElement(final Document document, final JSONObject object) {
+    return writeGraphElement(document, object, null);
+  }
+
+  private JSONObject writeGraphElement(final Document document, final JSONObject object, final JsonEncodingBudget budget) {
+    beginWriting(document);
+    try {
+      return serializeGraphElementContent(document, object, budget);
+    } finally {
+      endWriting();
+    }
+  }
+
+  private JSONObject serializeGraphElementContent(final Document document, final JSONObject object,
+      final JsonEncodingBudget budget) {
     final JSONObject properties;
 
     if (object.has("p")) {
@@ -81,21 +105,46 @@ public class JsonGraphSerializer extends JsonSerializer {
     final RID rid = document.getIdentity();
     if (rid != null)
       object.put("r", rid.toString());
-    object.put("t", document.getTypeName());
+    final String typeName = document.getTypeName();
+    if (typeName != null)
+      object.put("t", typeName);
+
+    if (budget != null) {
+      // the element and its properties object
+      budget.value(document);
+      budget.value(properties);
+      budget.openRecord();
+    }
 
     final DocumentType type = precisionAwareTemporals ? document.getType() : null;
 
     for (final Map.Entry<String, Object> prop : document.toMap(includeMetadata).entrySet()) {
       Object value = prop.getValue();
+      if (budget != null) {
+        budget.member(prop.getKey());
+        if (value instanceof Collection<?>)
+          budget.value(value);
+        else if (!(value instanceof Document))
+          // a map is expanded by the JSON object below, which takes no budget
+          countNested(value, false, budget);
+      }
 
       if (value != null) {
         if (value instanceof Document document1)
-          value = serializeGraphElement(document1, new JSONObject());
+          // a record holding itself is written as its RID inside its own element (issue #11850)
+          value = isBeingWritten(document1) ? referenceTo(document1) : writeGraphElement(document1, new JSONObject(), budget);
         else if (value instanceof Collection collection) {
           final List<Object> list = new ArrayList<>();
           for (Object o : collection) {
             if (o instanceof Document document1)
-              o = serializeGraphElement(document1, new JSONObject());
+              o = isBeingWritten(document1) ? referenceTo(document1) : writeGraphElement(document1, new JSONObject(), budget);
+            else {
+              if (budget != null)
+                // a nested list or map is expanded by the JSON object below, which takes no budget
+                countNested(o, false, budget);
+              // same as the scalar case below: a non-finite item would otherwise be rewritten to 0 by JSONArray.put(Number)
+              o = NonFiniteNumbers.encode(o);
+            }
             list.add(o);
           }
           value = list;
@@ -103,18 +152,25 @@ public class JsonGraphSerializer extends JsonSerializer {
           // JSON supports none of NaN / +Infinity / -Infinity: they travel as the marker strings of
           // NonFiniteNumbers, which is also what every reader of this output substitutes back.
           value = NonFiniteNumbers.encode(value);
-        else if (type != null && isEncodableTemporal(value) && type.existsProperty(prop.getKey()))
-          value = encodeTemporalForWriteBack(value, type.getProperty(prop.getKey()).getType());
+        else if (type != null && isEncodableTemporal(value)) {
+          // the declaration may sit on a supertype (issue #10865)
+          final Type declared = JsonSerializer.declaredType(type, prop.getKey());
+          if (declared != null)
+            value = encodeTemporalForWriteBack(value, declared);
+        }
       }
       properties.put(prop.getKey(), value);
     }
 
-    setMetadata(document, object);
+    setMetadata(document, object, budget);
+
+    if (budget != null)
+      budget.closeRecord();
 
     return object;
   }
 
-  private void setMetadata(final Document document, final JSONObject object) {
+  private void setMetadata(final Document document, final JSONObject object, final JsonEncodingBudget budget) {
     if (document instanceof Vertex vertex1) {
       final Vertex vertex = vertex1;
 
@@ -124,12 +180,12 @@ public class JsonGraphSerializer extends JsonSerializer {
       if (expandVertexEdges) {
         final JSONArray outEdges = new JSONArray();
         for (final Edge e : vertex.getEdges(Vertex.DIRECTION.OUT))
-          outEdges.put(e.getIdentity().toString());
+          outEdges.put(countedText(e.getIdentity().toString(), budget));
         object.put("o", outEdges);
 
         final JSONArray inEdges = new JSONArray();
         for (final Edge e : vertex.getEdges(Vertex.DIRECTION.IN))
-          inEdges.put(e.getIdentity().toString());
+          inEdges.put(countedText(e.getIdentity().toString(), budget));
         object.put("i", inEdges);
       } else {
         object.put("i", vertex.countEdges(Vertex.DIRECTION.IN));

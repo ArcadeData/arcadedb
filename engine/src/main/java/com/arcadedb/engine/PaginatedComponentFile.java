@@ -34,8 +34,11 @@ import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.spi.AbstractInterruptibleChannel;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.logging.Level;
 import java.util.zip.CRC32;
@@ -62,7 +65,8 @@ public class PaginatedComponentFile extends ComponentFile {
    * <p>
    * It is EXACT rather than an estimate, and the argument is short: a paginated component file is extended by
    * exactly one operation, {@link #write(MutablePage)}, which always writes one whole page at
-   * {@code pageNumber * pageSize}; nothing truncates it, and nothing else writes to the channel. Seeded from the
+   * {@code pageNumber * pageSize}, preceded by whole pages of zeros when that page lies past the end of the file
+   * ({@link #extendLock}, #14427); nothing truncates it, and nothing else writes to the channel. Seeded from the
    * real length at {@link #open}, advanced past every successful write, and re-seeded whenever the channel is
    * reopened or renamed, it therefore says exactly what {@code channel.size() / pageSize} says. The monotonic
    * {@code max} is not an approximation either: the value it maxes against is the file's own length, which only
@@ -76,6 +80,12 @@ public class PaginatedComponentFile extends ComponentFile {
    * new-page test on every read-cache miss, which is as hot as the engine gets.
    */
   private volatile int totalPages;
+
+  /**
+   * Reopen-and-retry rounds of a channel operation whose channel was closed under it (an interrupt landing again during
+   * the retry). Shared by every read, write, force and size call of this class (#8944, #9306).
+   */
+  private static final int REOPEN_ATTEMPTS = 5;
 
   /**
    * Updates {@link #totalPages} atomically WITHOUT an {@code AtomicInteger}: {@link #open} runs from the superclass
@@ -124,10 +134,78 @@ public class PaginatedComponentFile extends ComponentFile {
   private static final AtomicIntegerFieldUpdater<PaginatedComponentFile> SYNC_STATE_UPDATER =
       AtomicIntegerFieldUpdater.newUpdater(PaginatedComponentFile.class, "syncState");
 
+  /**
+   * Held across the claim of {@link #syncState} and the fsync that follows it (issue #11932). A sync claims the pending
+   * state before it forces, so a concurrent caller would otherwise find the file clean and report it durable while the
+   * first fsync is still in flight and may still fail; with this lock it waits for that outcome instead, and after a
+   * failed fsync finds the state given back and forces the file itself. Per file, so a caller that owes the durability
+   * of ONE file ({@link FileManager#syncFile(int)}) waits only for a sync of that file, never for a
+   * {@link FileManager#syncFiles()} pass over every other file the database wrote. A ReentrantLock and not a monitor
+   * because it is held across an fsync: a virtual thread blocked on a monitor pins its carrier thread.
+   */
+  private final ReentrantLock forceLock = new ReentrantLock();
+
+  /**
+   * Held by every {@link #write(MutablePage)} of a page at or past the end of the file, across the zeros it writes in
+   * front of the page and the page itself (issue #14427). Page numbers are handed out in one order and written in
+   * another (a transaction that rolled back never writes the page it reserved, the flush writes pages out of order), so a
+   * page can land past the end of the file. Written alone, it would leave the pages between the end and itself as a
+   * never-written, sparse region, which some storage (a network file system seen in production) reads back wrong, the
+   * real pages next to it included. So the gap is written with zeros first, which is exactly what a never-written page
+   * reads as everywhere else: nothing reads differently, the file just has no hole.
+   * <p>
+   * Why this cannot overwrite a page: a write below {@link #totalPages} never takes this lock, and a page at or past it
+   * is written only under it, with {@link #totalPages} raised past the page before the lock is released. So the gap,
+   * which starts at {@link #totalPages} read under the lock, holds no page anybody wrote. Taken BEFORE the channel read
+   * lock: {@link #reopenAndRetry} trades that read lock for the write lock, which a thread holding the read lock while
+   * waiting here would block forever. A ReentrantLock and not a monitor, like {@link #forceLock}: it is held across I/O.
+   */
+  private final ReentrantLock extendLock = new ReentrantLock();
+
+  /**
+   * The zeros a gap is written with, {@link #ZEROS_CHUNK} bytes at a time; read-only, shared through duplicates. On the
+   * heap, not direct: in a GraalVM native image a direct buffer is native memory that nothing frees when the isolate is
+   * torn down, so a static one leaked in every process embedding the engine as a native library (issue #15325).
+   */
+  private static final int        ZEROS_CHUNK = 64 * 1024;
+  private static final ByteBuffer ZEROS       = ByteBuffer.allocate(ZEROS_CHUNK).asReadOnlyBuffer();
+
+  /**
+   * Metadata forces of this file against the directory forces that covered them, as generations (issue #11932).
+   * {@link FileManager#syncFiles()} forces the directories once, after every file, so a file a pass has forced with its
+   * metadata may still owe its directory entry when another caller finds the file clean: whoever forces the directory
+   * reads the generation first ({@link #directorySyncOwed()}) and acknowledges exactly that one
+   * ({@link #directorySynced(long)}), so a later metadata force - a rename meanwhile - stays owed. Bumped under
+   * {@link #forceLock}, so a caller that acquired it after the force sees the bump.
+   */
+  private volatile long metadataForces;
+  private volatile long directoryForces;
+
+  private static final AtomicLongFieldUpdater<PaginatedComponentFile> DIRECTORY_FORCES_UPDATER =
+      AtomicLongFieldUpdater.newUpdater(PaginatedComponentFile.class, "directoryForces");
+
+  /** One channel operation {@link #reopenAndRetry} can repeat from its start. */
+  @FunctionalInterface
+  private interface ChannelOperation {
+    void run() throws IOException;
+  }
+
+  /**
+   * Stands in for the channel's interruptor: an interrupt landing on a thread doing I/O is absorbed and the channel stays
+   * open for every other thread. That is the expected outcome of every cancellation (a closed parallel scan interrupts its
+   * producers, #10747), so it is logged at FINE: nothing failed.
+   */
   public static class InterruptibleInvocationHandler implements InvocationHandler {
     @Override
     public Object invoke(final Object proxy, final Method method, final Object[] args) throws Throwable {
-      LogManager.instance().log(this, Level.SEVERE, "Attempt to close channel");
+      // THE PROXY ALSO DISPATCHES THE Object METHODS: hashCode() ANSWERING null WOULD THROW A NullPointerException
+      if (method.getDeclaringClass() == Object.class)
+        return switch (method.getName()) {
+          case "equals" -> proxy == args[0];
+          case "hashCode" -> System.identityHashCode(proxy);
+          default -> "InterruptibleInvocationHandler";
+        };
+      LogManager.instance().log(this, Level.FINE, "Interrupt absorbed: the channel stays open");
       return null;
     }
   }
@@ -188,14 +266,102 @@ public class PaginatedComponentFile extends ComponentFile {
   }
 
   /**
+   * The single recovery policy for a channel found closed under a channel operation (#9306). Another thread's interrupt
+   * closes the channel for every thread using it (ClosedByInterruptException), and this thread's OWN interrupt can land
+   * during the retry itself, closing the freshly reopened channel again. So the channel is reopened and
+   * {@code channelOperation} repeated from its start, a bounded number of times, instead of surfacing a transient closed
+   * channel that the caller would take for a failing disk (#8944). Only a reopen that is REFUSED - the file was closed
+   * on purpose, or no longer exists - is a real failure, reported as the {@link FileNotFoundException}
+   * {@link #reopenChannelUnderWriteLock()} throws.
+   * <p>
+   * Called only from the {@code catch (ClosedChannelException)} of the fast path, so the lambda the caller passes is
+   * allocated on the recovery path alone. Must be called with the channel read lock held.
+   */
+  private void reopenAndRetry(final String operation, final ChannelOperation channelOperation) throws IOException {
+    assert channelLock.getReadHoldCount() > 0 : "reopenAndRetry must be called with the channel read lock held";
+    // ClosedByInterruptException leaves the interrupted flag set; clear it so the reopened channel
+    // is not immediately closed again, then restore it so callers are notified.
+    boolean wasInterrupted = false;
+    try {
+      for (int attempt = 1; ; attempt++) {
+        logReopen(operation);
+        wasInterrupted |= Thread.interrupted();
+        try {
+          // RELEASES THE CALLER'S READ LOCK, REOPENS UNDER THE WRITE LOCK, AND REACQUIRES THE READ LOCK BEFORE RETURNING
+          reopenChannelUnderWriteLock();
+          channelOperation.run();
+          return;
+        } catch (final ClosedChannelException e) {
+          if (attempt >= REOPEN_ATTEMPTS)
+            throw e;
+        }
+      }
+    } finally {
+      if (wasInterrupted)
+        Thread.currentThread().interrupt();
+    }
+  }
+
+  /**
+   * Reads from {@code pos} until {@code buf} has no bytes remaining.
+   *
+   * @return false on EOF, so each caller reports it with its own message
+   */
+  private boolean readFully(final ByteBuffer buf, long pos) throws IOException {
+    while (buf.hasRemaining()) {
+      final int r = channel.read(buf, pos);
+      if (r < 0)
+        return false;
+      pos += r;
+    }
+    return true;
+  }
+
+  private void writeFully(final ByteBuffer buf, long pos) throws IOException {
+    while (buf.hasRemaining())
+      pos += channel.write(buf, pos);
+  }
+
+  /**
+   * Writes zeros from the end of the last whole page of the file up to {@code pageNumber}, so a page written past the end
+   * leaves no never-written region in front of it (issue #14427). A torn tail shorter than a page is overwritten too, as
+   * the page appended there would have done. Called with {@link #extendLock} and the channel read lock held.
+   */
+  private void writeZerosUpTo(final int pageNumber) throws IOException {
+    long pos = pageSize * (long) totalPages;
+    final long end = pageSize * (long) pageNumber;
+    while (pos < end) {
+      final ByteBuffer zeros = ZEROS.duplicate();
+      zeros.limit((int) Math.min(ZEROS_CHUNK, end - pos));
+      writeFully(zeros, pos);
+      pos += zeros.limit();
+    }
+  }
+
+  /** {@code channel.size()} with the same reopen as every other channel operation. Read lock held. */
+  private long channelSize() throws IOException {
+    if (channel == null)
+      throw new IllegalArgumentException("Cannot read the size of file '" + getFileName() + "' because it is closed");
+
+    try {
+      return channel.size();
+    } catch (final ClosedChannelException e) {
+      final long[] size = new long[1];
+      reopenAndRetry("size", () -> size[0] = channel.size());
+      return size[0];
+    }
+  }
+
+  /**
    * Forces the file to disk unconditionally, with its metadata when {@code metaData} is true or when the file still
    * owes a metadata sync (see {@link #syncState}). The parent directory is NOT forced: a created or renamed file's
    * directory entry is made durable by {@link FileManager#syncFiles()}, which forces the directories as well.
    * <p>
    * It claims the pending state like {@link #forceIfModified()}, but outside the lock {@code syncFiles()} serializes its
-   * callers with, so it must not run concurrently with a {@code syncFiles()} whose result is relied on, or the sync may
-   * find the file clean while this force is still in flight. Package-private for that reason: only tests call it, and a
-   * production caller must go through {@link FileManager#syncFiles()}.
+   * callers with and outside {@link #forceLock} (issue #11932) that serializes the callers of one file, so it must not
+   * run concurrently with a {@code syncFiles()} or a {@link FileManager#syncFile(int)} whose result is relied on, or the
+   * sync may find the file clean while this force is still in flight. Package-private for that reason: only tests call
+   * it, and a production caller must go through {@link FileManager#syncFiles()} or {@link FileManager#syncFile(int)}.
    */
   void force(final boolean metaData) throws IOException {
     force(SYNC_STATE_UPDATER.getAndSet(this, SYNC_CLEAN), metaData);
@@ -205,7 +371,11 @@ public class PaginatedComponentFile extends ComponentFile {
    * Forces the file to disk only when it was written, created or renamed since its last successful fsync (issue
    * #8626). Page writes alone need only the data forced ({@code fdatasync}): the file length they may have extended is
    * part of the metadata required to read the data back, which a data-only sync persists too, while the timestamps it
-   * skips are not needed by anything. A created or renamed file is forced with its metadata.
+   * skips are not needed by anything. A created or renamed file is forced with its metadata, and then owes the force of
+   * its directory entry ({@link #directorySyncOwed()}) until its caller has done it.
+   * <p>
+   * Callers of the same file are serialized across the claim and the fsync ({@link #forceLock}): a call that arrives
+   * while another one's fsync is in flight returns only after it, and forces the file again when it failed.
    *
    * @return what was forced: {@link #SYNC_CLEAN} when no fsync ran - the file owed nothing, or its channel is closed and
    * it keeps what it owed - otherwise {@link #SYNC_DATA} or {@link #SYNC_METADATA}
@@ -213,10 +383,33 @@ public class PaginatedComponentFile extends ComponentFile {
    * @throws IOException when the fsync failed; the file then still owes it, so the next call retries
    */
   public int forceIfModified() throws IOException {
-    final int claimed = SYNC_STATE_UPDATER.getAndSet(this, SYNC_CLEAN);
-    if (claimed == SYNC_CLEAN)
-      return SYNC_CLEAN;
-    return force(claimed, false) ? claimed : SYNC_CLEAN;
+    forceLock.lock();
+    try {
+      final int claimed = SYNC_STATE_UPDATER.getAndSet(this, SYNC_CLEAN);
+      if (claimed == SYNC_CLEAN || !force(claimed, false))
+        return SYNC_CLEAN;
+      if (claimed == SYNC_METADATA)
+        // Only ever written under forceLock, so a plain increment of the volatile is enough
+        metadataForces = metadataForces + 1;
+      return claimed;
+    } finally {
+      forceLock.unlock();
+    }
+  }
+
+  /**
+   * The metadata-force generation a directory force has to cover, or {@code 0} when the directory entry of the file is
+   * already durable (issue #11932). Read after {@link #forceIfModified()} returned, it covers the forces that call waited
+   * for. Read it BEFORE forcing the directory, and pass it to {@link #directorySynced(long)} afterwards.
+   */
+  long directorySyncOwed() {
+    final long forced = metadataForces;
+    return forced > directoryForces ? forced : 0L;
+  }
+
+  /** Records a directory force that covered the metadata forces up to {@code generation}, from {@link #directorySyncOwed()}. */
+  void directorySynced(final long generation) {
+    DIRECTORY_FORCES_UPDATER.accumulateAndGet(this, generation, Math::max);
   }
 
   /** Whether the file was written, created or renamed since its last successful fsync (issue #8626). */
@@ -252,19 +445,9 @@ public class PaginatedComponentFile extends ComponentFile {
 
       final boolean withMetaData = metaData || claimed == SYNC_METADATA;
       try {
-        channel.force(withMetaData);
+        FileUtils.force(channel, withMetaData);
       } catch (final ClosedChannelException e) {
-        logReopen("force");
-        // ClosedByInterruptException leaves the interrupted flag set; clear it so the reopened channel
-        // is not immediately closed again, then restore it so callers are notified.
-        final boolean wasInterrupted = Thread.interrupted();
-        try {
-          reopenChannelUnderWriteLock();
-          channel.force(withMetaData);
-        } finally {
-          if (wasInterrupted)
-            Thread.currentThread().interrupt();
-        }
+        reopenAndRetry("force", () -> FileUtils.force(channel, withMetaData));
       }
       forced = true;
       return true;
@@ -279,8 +462,20 @@ public class PaginatedComponentFile extends ComponentFile {
   public void close() {
     channelLock.writeLock().lock();
     try {
-      LogManager.instance().log(this, Level.FINE, "Closing file %s (id=%d)...", null, filePath, fileId);
+      closeChannel();
+    } finally {
+      this.open = false;
+      channelLock.writeLock().unlock();
+    }
+  }
 
+  /**
+   * Releases the channel and the OS handle, and leaves {@link #open} alone. Called with the write lock held, by
+   * {@link #close()} and by {@link #rename(String)}, whose file stays logically open throughout.
+   */
+  private void closeChannel() {
+    LogManager.instance().log(this, Level.FINE, "Closing file %s (id=%d)...", null, filePath, fileId);
+    try {
       if (channel != null) {
         channel.close();
         channel = null;
@@ -290,12 +485,8 @@ public class PaginatedComponentFile extends ComponentFile {
         file.close();
         file = null;
       }
-
     } catch (final IOException e) {
       LogManager.instance().log(this, Level.SEVERE, "Error on closing file %s (id=%d)", e, filePath, fileId);
-    } finally {
-      this.open = false;
-      channelLock.writeLock().unlock();
     }
   }
 
@@ -306,11 +497,16 @@ public class PaginatedComponentFile extends ComponentFile {
    * To change only the component name and keep the {@code .fileId.pageSize.vVersion.ext} tail, call
    * {@link #renameComponent(String)}: this method cannot infer where the component name ends, and every heuristic
    * for doing so is wrong for a name that itself contains the delimiter being searched for.
+   * <p>
+   * A failure leaves the file open under its former name, moved back there when it had moved already (issue #15871).
    */
   public void rename(final String newFileName) throws IOException {
     channelLock.writeLock().lock();
     try {
-      close();
+      // NOT close(): THAT CLEARS `open`, WHICH THE PAGE FLUSH AND THE SNAPSHOT READ WITHOUT THIS LOCK. A PAGE FLUSHED WHILE THE
+      // NAME CHANGES WOULD THEN BE REPORTED AS WRITTEN TO A CLOSED FILE AND LOST, AND A SNAPSHOT WOULD LEAVE THE FILE OUT. KEPT
+      // OPEN, BOTH REACH THE CHANNEL LOCK AND WAIT HERE FOR THE NEW CHANNEL (ISSUE #12234)
+      closeChannel();
       LogManager.instance().log(this, Level.FINE, "Renaming file %s (id=%d) to %s...", null, filePath, fileId, newFileName);
 
       final File newFile;
@@ -318,14 +514,30 @@ public class PaginatedComponentFile extends ComponentFile {
         newFile = new File(newFileName);
       else
         newFile = new File(osFile.getParentFile(), newFileName);
+      // open() takes the path it is given over the former one before it can fail
+      final String formerFilePath = filePath;
+      final Path formerPath = osFile.getAbsoluteFile().toPath();
+      final Path newPath = newFile.getAbsoluteFile().toPath();
+      boolean moved = false;
       try {
-        Files.move(osFile.getAbsoluteFile().toPath(), newFile.getAbsoluteFile().toPath(), StandardCopyOption.ATOMIC_MOVE);
+        Files.move(formerPath, newPath, StandardCopyOption.ATOMIC_MOVE);
+        moved = true;
         // THE NEW NAME IS A METADATA CHANGE THE NEXT SYNC HAS TO PERSIST (ISSUE #8626)
         raiseSyncState(SYNC_METADATA);
         open(newFile.getAbsolutePath(), mode);
-      } catch (Exception e) {
-        open(filePath, mode);
-        throw new IOException("Error renaming file " + filePath + " to " + newFile.getAbsolutePath(), e);
+      } catch (final Exception e) {
+        try {
+          if (moved) {
+            closeChannel();
+            Files.move(newPath, formerPath, StandardCopyOption.ATOMIC_MOVE);
+          }
+          open(formerFilePath, mode);
+        } catch (final IOException | RuntimeException reopen) {
+          // THE FILE OPENS UNDER NEITHER NAME, OR COULD NOT GO BACK: IT IS CLOSED NOW, AND SAYS SO
+          this.open = false;
+          e.addSuppressed(reopen);
+        }
+        throw new IOException("Error renaming file " + formerFilePath + " to " + newFile.getAbsolutePath(), e);
       }
     } finally {
       channelLock.writeLock().unlock();
@@ -343,14 +555,19 @@ public class PaginatedComponentFile extends ComponentFile {
     if (newComponentName.indexOf(File.separatorChar) > -1 || newComponentName.indexOf('/') > -1)
       throw new IOException("Component name '" + newComponentName + "' cannot contain a path separator");
 
-    rename(newComponentName + "." + fileId + "." + pageSize + ".v" + version + "." + fileExtension);
+    rename(fileNameOfComponent(newComponentName));
+  }
+
+  /** The name this file carries, or would carry, under the component name {@code componentName}: the name with the tail of this file. */
+  public String fileNameOfComponent(final String componentName) {
+    return componentName + "." + fileId + "." + pageSize + ".v" + version + "." + fileExtension;
   }
 
   @Override
   public long getSize() throws IOException {
     channelLock.readLock().lock();
     try {
-      return channel.size();
+      return channelSize();
     } finally {
       channelLock.readLock().unlock();
     }
@@ -372,7 +589,7 @@ public class PaginatedComponentFile extends ComponentFile {
   public long getTotalPagesFromChannel() throws IOException {
     channelLock.readLock().lock();
     try {
-      return channel.size() / pageSize;
+      return channelSize() / pageSize;
     } finally {
       channelLock.readLock().unlock();
     }
@@ -383,24 +600,23 @@ public class PaginatedComponentFile extends ComponentFile {
     try {
       final CRC32 crc = new CRC32();
 
-      final ByteBuffer buffer = ByteBuffer.allocate(getPageSize());
-
-      final long totalPages = channel.size() / pageSize;
+      final long totalPages = channelSize() / pageSize;
+      // An empty file needs no page buffer
+      final ByteBuffer buffer = ByteBuffer.allocate(totalPages > 0 ? getPageSize() : 0);
       for (int i = 0; i < totalPages; i++) {
+        final long pos = pageSize * (long) i;
+        boolean complete;
         buffer.clear();
-        long pos = pageSize * (long) i;
-        while (buffer.hasRemaining()) {
-          final int r = channel.read(buffer, pos);
-          if (r < 0)
-            throw new IOException("Unexpected EOF calculating checksum at page " + i + " of file '" + getFileName() + "'");
-          pos += r;
+        try {
+          complete = readFully(buffer, pos);
+        } catch (final ClosedChannelException e) {
+          complete = readAfterReopen(buffer, 0, pos);
         }
+        if (!complete)
+          throw new IOException("Unexpected EOF calculating checksum at page " + i + " of file '" + getFileName() + "'");
 
-        buffer.rewind();
-        for (int j = 0; j < pageSize; j++) {
-          final int read = buffer.get(j);
-          crc.update(read);
-        }
+        // The whole page in one call: CRC32 is an intrinsic over an array, where one call per byte is not
+        crc.update(buffer.array(), 0, pageSize);
       }
 
       return crc.getValue();
@@ -418,6 +634,20 @@ public class PaginatedComponentFile extends ComponentFile {
     if (pageNumber < 0)
       throw new IllegalArgumentException("Invalid page number to write: " + pageNumber);
 
+    // A PAGE INSIDE THE FILE IS WRITTEN AS IT ALWAYS WAS. ONE AT OR PAST ITS END EXTENDS IT, UNDER THE LOCK THAT KEEPS THE
+    // ZEROS WRITTEN IN FRONT OF IT OFF EVERY PAGE ANOTHER THREAD WRITES (ISSUE #14427)
+    if (pageNumber < totalPages)
+      return writePage(page, pageNumber, false);
+
+    extendLock.lock();
+    try {
+      return writePage(page, pageNumber, true);
+    } finally {
+      extendLock.unlock();
+    }
+  }
+
+  private int writePage(final MutablePage page, final int pageNumber, final boolean extending) throws IOException {
     channelLock.readLock().lock();
     try {
       if (channel == null)
@@ -428,25 +658,19 @@ public class PaginatedComponentFile extends ComponentFile {
 
       // NO NEED TO SYNCHRONIZE THE BUFFER BECAUSE MUTABLE PAGES ARE NOT SHARED
       buffer.clear();
+      final long pos = page.getPhysicalSize() * (long) pageNumber;
       try {
-        long pos = page.getPhysicalSize() * (long) pageNumber;
-        while (buffer.hasRemaining())
-          pos += channel.write(buffer, pos);
+        if (extending)
+          writeZerosUpTo(pageNumber);
+        writeFully(buffer, pos);
       } catch (final ClosedChannelException e) {
-        logReopen("write");
-        // ClosedByInterruptException leaves the interrupted flag set; clear it so the reopened channel
-        // is not immediately closed again, then restore it so callers are notified.
-        final boolean wasInterrupted = Thread.interrupted();
-        try {
-          reopenChannelUnderWriteLock();
+        reopenAndRetry("write", () -> {
+          // THE GAP IS MEASURED AGAIN: THE REOPEN RE-SEEDED THE PAGE COUNT FROM THE FILE, WHICH MAY ALREADY HOLD PART OF IT
+          if (extending)
+            writeZerosUpTo(pageNumber);
           buffer.clear();
-          long pos = page.getPhysicalSize() * (long) pageNumber;
-          while (buffer.hasRemaining())
-            pos += channel.write(buffer, pos);
-        } finally {
-          if (wasInterrupted)
-            Thread.currentThread().interrupt();
-        }
+          writeFully(buffer, pos);
+        });
       }
 
       // AFTER THE WRITE RETURNED, NOT BEFORE: the counter then never claims a page the file does not hold yet, which
@@ -503,37 +727,36 @@ public class PaginatedComponentFile extends ComponentFile {
       final ByteBuffer buffer = page.getByteBuffer();
       buffer.clear();
 
+      final long pos = page.getPhysicalSize() * (long) pageNumber;
+      boolean read;
       try {
-        long pos = page.getPhysicalSize() * (long) pageNumber;
-        while (buffer.hasRemaining()) {
-          final int r = channel.read(buffer, pos);
-          if (r < 0)
-            throw new IOException("Unexpected EOF reading page " + pageNumber + " from file '" + getFileName() + "'");
-          pos += r;
-        }
+        read = readFully(buffer, pos);
       } catch (final ClosedChannelException e) {
-        logReopen("read");
-        // ClosedByInterruptException leaves the interrupted flag set; clear it so the reopened channel
-        // is not immediately closed again, then restore it so callers are notified.
-        final boolean wasInterrupted = Thread.interrupted();
-        try {
-          reopenChannelUnderWriteLock();
-          buffer.clear();
-          long pos = page.getPhysicalSize() * (long) pageNumber;
-          while (buffer.hasRemaining()) {
-            final int r = channel.read(buffer, pos);
-            if (r < 0)
-              throw new IOException("Unexpected EOF reading page " + pageNumber + " from file '" + getFileName() + "'");
-            pos += r;
-          }
-        } finally {
-          if (wasInterrupted)
-            Thread.currentThread().interrupt();
-        }
+        read = readAfterReopen(buffer, 0, pos);
       }
+      if (!read)
+        throw new IOException("Unexpected EOF reading page " + pageNumber + " from file '" + getFileName() + "'");
     } finally {
       channelLock.readLock().unlock();
     }
+  }
+
+  /**
+   * Re-reads {@code buf} after its channel was found closed (#8944, #9306), through {@link #reopenAndRetry}. Every
+   * attempt restarts at {@code start}, the buffer position the caller's read began at: 0 for a cleared page buffer, the
+   * caller's own offset for {@link #readPages}, which does not clear. The limit is left as the caller set it. Must be
+   * called with the channel read lock held.
+   *
+   * @return false on EOF
+   */
+  private boolean readAfterReopen(final ByteBuffer buf, final int start, final long pos) throws IOException {
+    // A ONE-ELEMENT HOLDER, ALLOCATED ON THE RECOVERY PATH ONLY: THE FAST PATH NEVER GETS HERE
+    final boolean[] read = new boolean[1];
+    reopenAndRetry("read", () -> {
+      buf.position(start);
+      read[0] = readFully(buf, pos);
+    });
+    return read[0];
   }
 
   /**
@@ -562,14 +785,20 @@ public class PaginatedComponentFile extends ComponentFile {
         throw new IllegalArgumentException(
             "Cannot read pages from " + fromPageNumber + " because the file '" + getFileName() + "' is closed");
 
-      long pos = pageSize * (long) fromPageNumber;
-      while (buf.hasRemaining()) {
-        final int r = channel.read(buf, pos);
-        if (r < 0)
-          throw new IOException(
-              "Unexpected EOF reading " + pages + " pages from page " + fromPageNumber + " of file '" + getFileName() + "'");
-        pos += r;
+      final long pos = pageSize * (long) fromPageNumber;
+      final int start = buf.position();
+      boolean read;
+      try {
+        read = readFully(buf, pos);
+      } catch (final ClosedChannelException e) {
+        // #9306: THE POINT-IN-TIME SNAPSHOT'S PRE-IMAGE CAPTURE AND ITS INPUT STREAM BOTH READ THROUGH HERE, AND NEITHER
+        // CAN RETRY FOR ITSELF - A CLOSED CHANNEL USED TO INVALIDATE EVERY OPEN WINDOW, OR KILL THE TRANSFER MID-ARCHIVE.
+        // THE RETRY RESTARTS AT THE CALLER'S POSITION: THE BUFFER IS NOT CLEARED HERE (SEE THE JAVADOC)
+        read = readAfterReopen(buf, start, pos);
       }
+      if (!read)
+        throw new IOException(
+            "Unexpected EOF reading " + pages + " pages from page " + fromPageNumber + " of file '" + getFileName() + "'");
     } finally {
       channelLock.readLock().unlock();
       buf.limit(limit);
@@ -579,14 +808,19 @@ public class PaginatedComponentFile extends ComponentFile {
   public void readPage(final int pageNum, final ByteBuffer buf) throws IOException {
     channelLock.readLock().lock();
     try {
+      if (channel == null)
+        throw new IllegalArgumentException("Cannot read page " + pageNum + " because the file '" + getFileName() + "' is closed");
+
       buf.clear();
-      long pos = pageSize * (long) pageNum;
-      while (buf.hasRemaining()) {
-        final int r = channel.read(buf, pos);
-        if (r < 0)
-          throw new IOException("Unexpected EOF reading page " + pageNum + " from file '" + getFileName() + "'");
-        pos += r;
+      final long pos = pageSize * (long) pageNum;
+      boolean read;
+      try {
+        read = readFully(buf, pos);
+      } catch (final ClosedChannelException e) {
+        read = readAfterReopen(buf, 0, pos);
       }
+      if (!read)
+        throw new IOException("Unexpected EOF reading page " + pageNum + " from file '" + getFileName() + "'");
     } finally {
       channelLock.readLock().unlock();
     }
@@ -646,7 +880,13 @@ public class PaginatedComponentFile extends ComponentFile {
     this.open = true;
   }
 
-  private void doNotCloseOnInterrupt(final FileChannel fc) {
+  /**
+   * Keeps an interrupt landing on a thread doing I/O on {@code fc} from closing the channel for every thread using it.
+   * Needs {@code --add-opens java.base/java.nio.channels.spi}; without it the channel stays interruptible and its users
+   * fall back to reopening it. Shared with the snapshot shadow's spill file (#9444) and the time series sealed store
+   * (#10372). Public only so the engine's own sub-packages can reach it: it is internal, not an API.
+   */
+  public static void doNotCloseOnInterrupt(final FileChannel fc) {
     try {
       final Field field = AbstractInterruptibleChannel.class.getDeclaredField("interruptor");
       final Class<?> interruptibleClass = field.getType();
@@ -656,7 +896,8 @@ public class PaginatedComponentFile extends ComponentFile {
     } catch (final Exception e) {
       if (!warningPrinted) {
         warningPrinted = true;
-        LogManager.instance().log(this, Level.FINE, "Unable to disable channel close on interrupt: %s", e.getMessage());
+        LogManager.instance().log(PaginatedComponentFile.class, Level.FINE, "Unable to disable channel close on interrupt: %s",
+            e.getMessage());
       }
     }
   }

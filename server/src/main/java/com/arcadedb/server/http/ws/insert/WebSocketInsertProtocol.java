@@ -20,15 +20,29 @@ package com.arcadedb.server.http.ws.insert;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.ProtocolContext;
+import com.arcadedb.exception.CauseChain;
+import com.arcadedb.exception.DatabaseNotAvailableException;
+import com.arcadedb.exception.DatabaseNotFoundException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ErrorConcealment;
+import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.http.ws.WebSocketEventBus;
 import com.arcadedb.server.http.ws.WebSocketFrameSender;
+import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
+import io.undertow.websockets.core.CloseMessage;
 import io.undertow.websockets.core.WebSocketChannel;
+import io.undertow.websockets.core.WebSockets;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
@@ -77,6 +91,10 @@ import java.util.logging.Level;
  * Server to client: {@code started}, {@code batchAck}, {@code committed}, and an {@code error} the server is free
  * to push unsolicited - which is what the idle sweep does when it rolls back a session the client walked away
  * from.
+ * <p>
+ * A write refused because this node is not the cluster leader names the leader in a {@code leaderAddress} field: on an
+ * {@code errors} entry of a {@code batchAck}, whose {@code code} is then {@code NOT_LEADER}, and on the {@code error}
+ * frame of a refused {@code commit}, whose {@code error} is then {@code "Not the leader"} (issue #9868).
  *
  * <h2>Ordering and threads</h2>
  * Undertow delivers the frames of one connection serially, on an I/O thread that must not be blocked with
@@ -98,6 +116,8 @@ public class WebSocketInsertProtocol {
    * that catches up can carry on. Bounding the SIZE of one frame is issue #7405.
    */
   private static final int    MAX_PENDING_FRAMES = 64;
+  /** The {@link ProtocolContext} tag of every frame this protocol executes. */
+  private static final String PROTOCOL           = "ws";
   /** Channel attribute holding this connection's serial frame queue. */
   private static final String FRAME_QUEUE    = "arcadedb.ws.insert.frameQueue";
   /** Channel attribute recording that the connection-close hook is already registered. */
@@ -111,11 +131,13 @@ public class WebSocketInsertProtocol {
 
   private final WebSocketInsertSessionManager sessionManager;
   private final ContextConfiguration          configuration;
+  private final WebSocketEventBus             eventBus;
 
   public WebSocketInsertProtocol(final WebSocketInsertSessionManager sessionManager,
-      final ContextConfiguration configuration) {
+      final ContextConfiguration configuration, final WebSocketEventBus eventBus) {
     this.sessionManager = sessionManager;
     this.configuration = configuration;
+    this.eventBus = eventBus;
     sessionManager.setExpiryListener((session, reason) -> {
       final WebSocketChannel channel = session.getChannel();
       if (channel != null && channel.isOpen())
@@ -136,7 +158,14 @@ public class WebSocketInsertProtocol {
    * and must stay free to read the next frame.
    */
   public void dispatch(final WebSocketChannel channel, final String action, final JSONObject message) {
-    final ServerSecurityUser user = (ServerSecurityUser) channel.getAttribute(WebSocketEventBus.USER);
+    dispatch(channel, action, message, null);
+  }
+
+  /**
+   * As {@link #dispatch(WebSocketChannel, String, JSONObject)}, for a frame that holds a heap reservation, which is given back
+   * once the frame is applied or refused.
+   */
+  public void dispatch(final WebSocketChannel channel, final String action, final JSONObject message, final QueryHeapTracker heap) {
     final UUID channelId = (UUID) channel.getAttribute(WebSocketEventBus.CHANNEL_ID);
 
     registerCloseHook(channel, channelId);
@@ -148,7 +177,16 @@ public class WebSocketInsertProtocol {
     if (start)
       pendingStarts(channel).incrementAndGet();
 
-    if (!frameQueue(channel).submit(() -> execute(channel, channelId, user, action, message))) {
+    final Runnable apply = heap == null ? () -> execute(channel, channelId, action, message) : () -> {
+      try {
+        execute(channel, channelId, action, message);
+      } finally {
+        heap.close();
+      }
+    };
+    if (!frameQueue(channel).submit(apply)) {
+      if (heap != null)
+        heap.close();
       // Refused for a full queue: the frame will never reach a worker, so its grant is released here instead.
       if (start)
         pendingStarts(channel).decrementAndGet();
@@ -209,8 +247,36 @@ public class WebSocketInsertProtocol {
     }
   }
 
-  private void execute(final WebSocketChannel channel, final UUID channelId, final ServerSecurityUser user,
-      final String action, final JSONObject message) {
+  /**
+   * Runs one frame tagged with this transport (issue #11779). The tag is set here, around EVERY frame, rather than at the
+   * call sites that open database work: the {@code start} frame begins a {@code per_stream} session's transaction and the
+   * {@code commit}/{@code rollback} frame ends it, and an untagged thread reads {@link ProtocolContext#INTERNAL} - the value
+   * the HA directory-replacement and quarantine gate exempts as the engine's own work. The tag the worker carried is
+   * restored afterwards, since the worker is pooled.
+   */
+  private void execute(final WebSocketChannel channel, final UUID channelId, final String action,
+      final JSONObject message) {
+    final String callerProtocol = ProtocolContext.get();
+    ProtocolContext.set(PROTOCOL);
+    try {
+      executeFrame(channel, channelId, action, message);
+    } finally {
+      ProtocolContext.set(callerProtocol);
+    }
+  }
+
+  private void executeFrame(final WebSocketChannel channel, final UUID channelId, final String action,
+      final JSONObject message) {
+    // The principal is re-resolved for EVERY frame, never trusted from the handshake (issue #9311): a user dropped, given a
+    // new password or stripped of the database since then must not keep writing for the life of the connection.
+    final ServerSecurityUser user;
+    try {
+      user = eventBus.revalidatedUser(channel);
+    } catch (final ServerSecurityException e) {
+      revoke(channel, channelId, action, message, e);
+      return;
+    }
+
     try {
       switch (action) {
       case "start" -> {
@@ -243,6 +309,7 @@ public class WebSocketInsertProtocol {
       case "chunk" -> {
         final WebSocketInsertSession session = sessionManager.resolve(user, channelId,
             message.getString("sessionId", null));
+        requireDatabaseAccess(session, user);
         final JSONArray records = message.getJSONArray("records", null);
         if (records == null)
           throw new IllegalArgumentException("Property 'records' is required and must be an array");
@@ -265,11 +332,14 @@ public class WebSocketInsertProtocol {
                   + " allowed by '" + GlobalConfiguration.SERVER_WS_MAX_INSERT_CHUNK_ROWS.getKey()
                   + "'. Split it into smaller chunks");
 
-        send(channel, session.applyChunk(chunkSeq, records));
+        send(channel, sessionManager.applyChunk(session, chunkSeq, records));
       }
       case "commit", "rollback" -> {
         final WebSocketInsertSession session = sessionManager.resolve(user, channelId,
             message.getString("sessionId", null));
+        // A rollback is always allowed: it is how a client lets go of what it holds
+        if ("commit".equals(action))
+          requireDatabaseAccess(session, user);
         send(channel, sessionManager.finish(session, "commit".equals(action)));
       }
       // Unreachable through dispatch(), which only ever passes an action handles() claimed. It is here for the
@@ -279,17 +349,98 @@ public class WebSocketInsertProtocol {
       }
     } catch (final SecurityException e) {
       send(channel, error("Security error", e.getMessage(), message.getString("sessionId", null), e));
-    } catch (final JSONException | IllegalArgumentException | IllegalStateException | DuplicatedKeyException e) {
+    } catch (final DatabaseNotAvailableException e) {
+      // A database the server does not have, or cannot serve now: no server fault, and the SUBSCRIBE frame of the same
+      // connection answers it as a "Database error" (issue #14120). Without this arm it reached the catch-all below and
+      // the client was told the server broke. Only this type and not the DatabaseOperationException it extends: that one
+      // is also storage corruption, closed files and a wrapped lock failure, which ARE server faults, and it can wrap a
+      // retryable or not-the-leader refusal the catch-all has to classify.
+      send(channel, error("Database error", notAvailableDetail(e), message.getString("sessionId", null), e));
+    } catch (final DuplicatedKeyException e) {
+      // The per_stream commit refusing a key the client sent twice (issue #7404): the client's data, not the server's
+      // fault. Its message carries the key VALUES, stored data, so production mode conceals it (issue #8749)
+      send(channel, error("Insert session error",
+          ErrorConcealment.clientMessage(ArcadeDBServer.isProductionMode(configuration), this, "/ws insert", e.getMessage(), e),
+          message.getString("sessionId", null), e));
+    } catch (final JSONException | IllegalArgumentException | IllegalStateException e) {
       // JSONException joins them because a frame whose 'options' carries a value of the wrong JSON TYPE is the
       // same class of mistake as one carrying a value of the wrong content, and answering the first with
       // "Internal error" and the second with "Insert session error" told a client the server had broken when it
-      // had not. DuplicatedKeyException is the per_stream commit refusing a key the client sent twice (issue
-      // #7404): the client's data, not the server's fault.
+      // had not. Text this protocol wrote about the request, which the client needs to fix it: kept in every mode
       send(channel, error("Insert session error", e.getMessage(), message.getString("sessionId", null), e));
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.FINE, "Error on /ws insert session action '%s'", e, action);
-      send(channel, error("Internal error", e.getMessage(), message.getString("sessionId", null), e));
+      // A per_stream commit refused because this node is not the leader is no server fault: the client is to send the
+      // load to the leader the refusal names, in 'leaderAddress' (issue #9868)
+      final boolean notTheLeader = ServerIsNotTheLeaderException.redirectIn(e) != null;
+      // Any other retryable refusal is no server fault either: a session's begin or commit refused by the HA gate while this
+      // server replaces or quarantines its copy of the database (issue #11779, now that both run tagged "ws"). Its message is
+      // the engine's own account of the state, with no stored data in it, so it is kept in every mode like the HTTP 503's
+      // ...unless the transaction committed cluster-wide before the failure: a retry would replay a load that is already in,
+      // so the answer says not to, with the label HTTP gives the same outcome (a ConcurrentModificationException of the local
+      // publication is nested in it, and must not turn it into "Retry later")
+      final TransactionCommittedRemotelyException committed = CauseChain.find(e, TransactionCommittedRemotelyException.class);
+      final NeedRetryException retryable = notTheLeader || committed != null ? null : CauseChain.find(e, NeedRetryException.class);
+      final String label;
+      if (notTheLeader)
+        label = "Not the leader";
+      else if (committed != null)
+        label = AbstractServerHttpHandler.committedLabel(committed);
+      else
+        label = retryable != null ? "Retry later" : "Internal error";
+      final JSONObject answer = error(label,
+          retryable != null ?
+              retryable.getMessage() :
+              ErrorConcealment.clientMessage(ArcadeDBServer.isProductionMode(configuration), this, "/ws insert", e.getMessage(), e),
+          message.getString("sessionId", null), e);
+      WebSocketInsertSession.putLeaderAddress(answer, e);
+      send(channel, answer);
     }
+  }
+
+  /**
+   * The detail of a "Database error" answer. Production mode conceals the engine's text as on every other surface, and the
+   * client is told the state in its place, with the words the HTTP surface uses as the label of its 404 and 503: they name
+   * the state and nothing of the server, and without them a name that is no database and a database an operator closed
+   * would read the same.
+   */
+  private String notAvailableDetail(final DatabaseNotAvailableException e) {
+    final boolean conceal = ArcadeDBServer.isProductionMode(configuration);
+    final String detail = ErrorConcealment.clientMessage(conceal, this, "/ws insert", e.getMessage(), e);
+    if (!conceal)
+      return detail;
+    return e instanceof DatabaseNotFoundException ? "Database not found" : e.getReason().label();
+  }
+
+  /**
+   * The grant on the session's database is checked against the LIVE principal on every frame that writes or commits, not
+   * only at {@code start}. A revoked grant discards what the session holds, so nothing it applied can be committed later.
+   */
+  private void requireDatabaseAccess(final WebSocketInsertSession session, final ServerSecurityUser user) {
+    if (user.canAccessToDatabase(session.databaseName))
+      return;
+    try {
+      sessionManager.finish(session, false);
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING, "Cannot roll back /ws insert session %s after its grant was revoked", e,
+          session.id);
+    }
+    throw new SecurityException("User does not have access to database '" + session.databaseName + "'.");
+  }
+
+  /**
+   * The channel's principal is gone or its credentials changed: roll back what the connection holds, refuse every later
+   * {@code start}, say why and close the connection.
+   */
+  private void revoke(final WebSocketChannel channel, final UUID channelId, final String action, final JSONObject message,
+      final ServerSecurityException e) {
+    // The budget grant a start was given on the I/O thread is released even though the start is refused (issue #7909)
+    if ("start".equals(action))
+      pendingStarts(channel).decrementAndGet();
+
+    sessionManager.closeChannelSessions(channel, channelId);
+    send(channel, error("Security error", e.getMessage(), message.getString("sessionId", null), e));
+    WebSockets.sendClose(new CloseMessage(CloseMessage.MSG_VIOLATES_POLICY, "Principal is no longer valid"), channel, null);
   }
 
   private static JSONObject error(final String error, final String detail, final String sessionId, final Throwable e) {

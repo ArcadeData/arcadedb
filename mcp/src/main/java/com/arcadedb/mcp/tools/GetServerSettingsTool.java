@@ -21,9 +21,11 @@ package com.arcadedb.mcp.tools;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.mcp.MCPConfiguration;
+import com.arcadedb.mcp.MCPRefusalException;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.Set;
@@ -36,6 +38,7 @@ public class GetServerSettingsTool {
   public static JSONObject getDefinition() {
     return new JSONObject()
         .put("name", "get_server_settings")
+        .put("annotations", MCPToolUtils.annotations("Get server settings", true, false, true, false))
         .put("description",
             """
             Retrieve ArcadeDB server configuration settings. \
@@ -50,7 +53,7 @@ public class GetServerSettingsTool {
   public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
       final MCPConfiguration config) {
     if (!config.isAllowReads())
-      throw new SecurityException("Read operations are not allowed by MCP configuration");
+      throw new MCPRefusalException("Read operations are not allowed by MCP configuration");
 
     final ContextConfiguration srvCfg = server.getConfiguration();
     final Set<String> contextKeys = srvCfg.getContextKeys();
@@ -70,7 +73,7 @@ public class GetServerSettingsTool {
       // The EFFECTIVE value, resolved through this server's overlay rather than the process-wide enum: the
       // sibling of the GetServerHandler fix for issue #7784. An LLM asked to diagnose the configuration was
       // handed the enum's numbers while the server ran on the overlay's.
-      setting.put("value", cfg.publishableValue(srvCfg.getValue(cfg)));
+      setting.put("value", ServerControlPlane.publishableSettingValue(cfg, srvCfg.getValue(cfg), user));
       setting.put("description", cfg.getDescription());
       setting.put("overridden", contextKeys.contains(cfg.getKey()));
       setting.put("default", cfg.publishableValue(cfg.getDefValue()));

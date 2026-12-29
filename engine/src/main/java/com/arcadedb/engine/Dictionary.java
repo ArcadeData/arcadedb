@@ -18,6 +18,7 @@
  */
 package com.arcadedb.engine;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
@@ -26,6 +27,7 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.utility.CollectionUtils;
+import com.arcadedb.utility.FileUtils;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -40,10 +42,15 @@ import java.util.logging.Level;
 /**
  * Maps names to small integer ids, which is what records carry instead of the name itself.
  * <br>
- * Only identifiers are ever ADDED here: type names and property names, the callers that pass {@code create=true} to
- * {@link #getIdByName}. A string VALUE is only ever looked up with {@code create=false}, and is stored as a reference when it
- * happens to match an entry already present (see {@code BinarySerializer.serializeProperties}). User data therefore never
- * enters the dictionary, and the per-name size limit below only ever applies to identifiers.
+ * The names ADDED here are type names and property names: the declared ones, through {@link #getIdByName} with
+ * {@code create=true}, and those a record is the first to use, declared or not, through {@link #getIdByNameForRecord}. A string
+ * VALUE of a record is only ever looked up with {@code create=false}, and is stored as a reference when it happens to match an
+ * entry already present (see {@code BinarySerializer.serializeProperties}). The importer also adds the short values it sampled.
+ * <br>
+ * <b>What records add is limited</b> by {@link GlobalConfiguration#DICTIONARY_MAX_RAM}: every name stays in the heap while the
+ * database is open and none is ever removed, so a new name that comes from a record is refused once the dictionary holds that
+ * much. Declaring a type or a property is not limited, and neither is {@link #reload()}, so a dictionary already past the limit
+ * (written under a larger one, or by a node with a larger heap) still opens and still applies what another node wrote.
  * <br>
  * PAGE = [itemCount(int:4)][name(string)]* , where a name is a 1-3 byte varint length followed by its UTF-8 bytes. Every page
  * has the same shape, page 0 included, so a dictionary written before multi-page support (which is exactly one such page) loads
@@ -80,15 +87,39 @@ public class Dictionary extends PaginatedComponent {
   /**
    * v0 is single page, v1 rolls over. The reader handles both, the version only marks what wrote the file.
    * <br>
-   * It is stamped at creation and never changed, so a v0 database that later rolls over keeps saying v0. That is deliberate:
-   * this number lives in the FILE NAME, so bumping it at runtime means renaming a live component file, which
-   * {@link PaginatedComponent#rename} can only do behind a full flush barrier and which would race replication shipping pages
-   * by file id. It would also buy nothing, because a build old enough to be at risk does not validate this field at all - it
-   * would open a v1 file just as happily. The signal that a database has rolled over is the INFO logged when page 1 is created.
+   * It is stamped at creation, so a v0 database that later rolls over keeps saying v0: the rollover is not worth a rename, and
+   * the signal that a database has rolled over is the INFO logged when page 1 is created.
    */
   private static final int    CURRENT_VERSION        = 1;
   // THIS IS LEGACY BECAUSE THE NUMBER OF ITEMS WAS STORED IN THE HEADER. NOW THE DICTIONARY IS POPULATED FROM THE ACTUAL CONTENT IN THE PAGES
   private static final int    DICTIONARY_HEADER_SIZE = Binary.INT_SERIALIZED_SIZE;
+  /**
+   * What holding one name in RAM costs besides its characters, rounded up: the {@code String} and its array headers, the map
+   * node, the boxed id and the two table slots. See {@link #ramOf(String)}.
+   */
+  private static final int    NAME_RAM_OVERHEAD      = 128;
+  /**
+   * Byte for byte the same file as version 1. The label marks a database that may hold float or double arrays in the fixed-width
+   * form (binary types 36 and 37, issue #10856), which no build before 26.11.1 decodes: such a build read them as null and
+   * dropped them on the record's next update (issue #12234). Every build from 26.8.1 on refuses, at open, a dictionary labelled
+   * above 1, so a database that writes the form is created with this label, and an existing one is relabelled by
+   * {@link #fenceFixedWidthFloatArrays()} when it opens read-write: an older build then refuses the database instead of losing
+   * data. That refusal includes 26.11.x, which decodes the form but checks the same label. Builds before 26.8.1 do not check the
+   * label at all.
+   * <br>
+   * Unlike a rollover, this label can change on a live file, when the setting is turned on at runtime. The file keeps its id, its
+   * component name and its content, so the rename needs no flush barrier: it runs under the file's channel write lock, which
+   * every page read and write of the file takes too, and the file reports itself open throughout
+   * ({@link PaginatedComponentFile#rename}), so a page the flush thread writes in the meantime waits for the new channel instead
+   * of being dropped as written to a closed file.
+   */
+  public static final  int    FIXED_WIDTH_FLOAT_ARRAYS_VERSION = 2;
+  /**
+   * The highest label this build opens. Kept apart from {@link #FIXED_WIDTH_FLOAT_ARRAYS_VERSION} on purpose: that one names what
+   * label 2 means and never changes, this one is the refusal threshold and moves with the next label a format change adds.
+   */
+  private static final int    LATEST_READABLE_VERSION          = FIXED_WIDTH_FLOAT_ARRAYS_VERSION;
+  private static final String DICT_SUFFIX            = "." + DICT_EXT;
 
   /**
    * The names and the name-&gt;id map are replaced together by {@link #reload()}, which runs on threads that do not hold this
@@ -105,11 +136,22 @@ public class Dictionary extends PaginatedComponent {
    * array before the volatile write is safe both ways round: a reader holding the older snapshot has the smaller size and never
    * looks at that slot, and a reader that sees the new snapshot sees the slot through the volatile write's happens-before edge.
    * Growth doubles the array, so appends stay amortised O(1) while reads stay a volatile read plus an array index.
+   * <br>
+   * {@code ram} is the sum of {@link #ramOf(String)} over the live names. It travels with the snapshot so that it always
+   * describes the names next to it.
    */
-  private record Entries(String[] names, int size, ConcurrentMap<String, Integer> ids) {
+  private record Entries(String[] names, int size, ConcurrentMap<String, Integer> ids, long ram) {
   }
 
-  private volatile Entries entries = new Entries(new String[64], 0, new ConcurrentHashMap<>(1024));
+  private volatile Entries entries = new Entries(new String[64], 0, new ConcurrentHashMap<>(1024), 0L);
+  /** Serializes {@link #fenceFixedWidthFloatArrays()}, so concurrent first writers rename the file once. */
+  private final    Object  fenceLock = new Object();
+
+  /**
+   * Set when the load found no committed page and wrote a fresh empty one (issue #11258). A power loss that kept the file name
+   * but not its content leaves exactly this, and the fresh page hides it: every name is gone and nothing says so.
+   */
+  private volatile boolean headerPageRecreated;
 
   public static class PaginatedComponentFactoryHandler implements ComponentFactory.PaginatedComponentFactoryHandler {
     @Override
@@ -126,7 +168,11 @@ public class Dictionary extends PaginatedComponent {
   public Dictionary(final DatabaseInternal database, final String name, final String filePath, final ComponentFile.MODE mode,
       final int pageSize)
       throws IOException {
-    super(database, name, filePath, DICT_EXT, mode, pageSize, CURRENT_VERSION);
+    // A DATABASE THAT WRITES THE FIXED-WIDTH FLOAT ARRAYS IS BORN WITH THEIR LABEL, WITH NO RENAME AT ITS FIRST OPEN (ISSUE #12234)
+    super(database, name, filePath, DICT_EXT, mode, pageSize,
+        database.getConfiguration().getValueAsBoolean(GlobalConfiguration.SERIALIZER_FIXED_WIDTH_FLOAT_ARRAYS) ?
+            FIXED_WIDTH_FLOAT_ARRAYS_VERSION :
+            CURRENT_VERSION);
     // NO COMMITTED PAGE, SO PAGE 0 HAS TO BE CREATED. ASKED OF pageCount RATHER THAN OF THE FILE'S SIZE FOR THE REASONS SET OUT
     // AT reload() (ISSUE #6351), WHICH IS WHERE THAT ARGUMENT LIVES. ON THE BRAND NEW FILE THIS CONSTRUCTOR IS FOR, THE TWO GIVE
     // THE SAME ANSWER.
@@ -144,11 +190,11 @@ public class Dictionary extends PaginatedComponent {
       final ComponentFile.MODE mode, final int pageSize,
       final int version) throws IOException {
     super(database, name, filePath, id, mode, pageSize, version);
-    if (version > CURRENT_VERSION)
+    if (version > LATEST_READABLE_VERSION)
       // A NEWER LAYOUT WOULD BE READ AS IF IT WERE THIS ONE, SILENTLY. REFUSE INSTEAD OF GUESSING
       throw new DatabaseMetadataException(
           "Dictionary '" + filePath + "' was written with format version " + version + ", which this version of ArcadeDB cannot "
-              + "read (latest known is " + CURRENT_VERSION + ")");
+              + "read (latest known is " + LATEST_READABLE_VERSION + ")");
     reload();
 
     if (pageCount.get() > 1)
@@ -161,56 +207,214 @@ public class Dictionary extends PaginatedComponent {
           pageCount.get());
   }
 
+  /** Whether the file is labelled {@link #FIXED_WIDTH_FLOAT_ARRAYS_VERSION} or above, so no build before this label opens it. */
+  public boolean isFixedWidthFloatArraysFenced() {
+    return file.getVersion() >= FIXED_WIDTH_FLOAT_ARRAYS_VERSION;
+  }
+
+  /**
+   * Relabels the file {@link #FIXED_WIDTH_FLOAT_ARRAYS_VERSION} if it is not already, and forces the directory entry to disk, so
+   * the label is durable before the database writes a fixed-width float or double array (issue #12234). Idempotent.
+   *
+   * @throws IOException when the rename fails; the file then keeps its previous label and name
+   */
+  public void fenceFixedWidthFloatArrays() throws IOException {
+    synchronized (fenceLock) {
+      if (isFixedWidthFloatArraysFenced())
+        return;
+      final String previous = file.getFilePath();
+      file.rename(file.getComponentName() + "." + file.getFileId() + "." + file.getPageSize() + ".v" + FIXED_WIDTH_FLOAT_ARRAYS_VERSION
+          + "." + file.getFileExtension());
+      FileUtils.forceDirectory(file.getOSFile().getAbsoluteFile().getParentFile().toPath());
+      LogManager.instance().log(this, Level.INFO,
+          "Database '%s' stores float and double arrays in the fixed-width form: its dictionary '%s' is relabelled format version "
+              + "%d, so a build before this one refuses to open the database instead of reading those arrays as null (issue #12234). "
+              + "To keep a rollback possible set arcadedb.serializer.fixedWidthFloatArrays=false before the database is first opened "
+              + "by this build", null, database.getName(), previous, FIXED_WIDTH_FLOAT_ARRAYS_VERSION);
+    }
+  }
+
+  /**
+   * The name under which nodes compare a database file. The fixed-width float array label ({@link #FIXED_WIDTH_FLOAT_ARRAYS_VERSION})
+   * is given per node, by {@link #fenceFixedWidthFloatArrays()}, to a file whose bytes do not change, so two nodes can hold the
+   * same dictionary under two labels: a node of a build that does not relabel beside one that does, during a rolling upgrade, or
+   * a node whose relabel failed (issue #12234). A dictionary labelled 2 or above therefore compares under label 1, the one
+   * every build since 26.8.1 creates it with and a build that knows nothing of this still reports; every other file compares as
+   * it is. (A dictionary created before 26.8.1 is labelled 0 until it is relabelled, and compares as a different file against a
+   * peer still holding it under 0: the bytes cannot say which label they had.)
+   */
+  public static String comparableFileName(final String fileName) {
+    final int labelPos = labelPosition(fileName);
+    if (labelPos < 0)
+      return fileName;
+    final int extensionPos = fileName.length() - DICT_SUFFIX.length();
+    // v0 AND v1 ARE WHAT THEY SAY: ONLY A LABEL THIS RELABEL CAN HAVE WRITTEN IS FOLDED BACK
+    if (extensionPos - labelPos == 3 && fileName.charAt(labelPos + 2) < '0' + FIXED_WIDTH_FLOAT_ARRAYS_VERSION)
+      return fileName;
+    return fileName.substring(0, labelPos) + ".v" + CURRENT_VERSION + DICT_SUFFIX;
+  }
+
+  /**
+   * A dictionary's file name without its format label, every other name as it is: what identifies the file across a relabel,
+   * whatever label it had before. For matching one node's own files with each other, never for a name sent to a peer, which
+   * goes through {@link #comparableFileName(String)}.
+   */
+  public static String unlabelledFileName(final String fileName) {
+    final int labelPos = labelPosition(fileName);
+    return labelPos < 0 ? fileName : fileName.substring(0, labelPos) + DICT_SUFFIX;
+  }
+
+  /**
+   * Where the {@code .v<N>} label of a dictionary file name starts, -1 for a name that is not a labelled dictionary. Without a
+   * regex: this runs for every file of every checksum.
+   */
+  private static int labelPosition(final String fileName) {
+    if (fileName == null || !fileName.endsWith(DICT_SUFFIX))
+      return -1;
+    // <name>.<id>.<pageSize>.v<N>.dict
+    final int extensionPos = fileName.length() - DICT_SUFFIX.length();
+    final int labelPos = fileName.lastIndexOf('.', extensionPos - 1);
+    if (labelPos < 0 || labelPos + 2 >= extensionPos || fileName.charAt(labelPos + 1) != 'v')
+      return -1;
+    for (int i = labelPos + 2; i < extensionPos; i++) {
+      final char c = fileName.charAt(i);
+      if (c < '0' || c > '9')
+        return -1;
+    }
+    return labelPos;
+  }
+
+  /**
+   * The id of a type or property name. With {@code create} a name not registered yet is added, whatever the dictionary already
+   * holds: it is for the names a schema declares. A name that comes from the content of a record goes through
+   * {@link #getIdByNameForRecord(String)} instead.
+   *
+   * @return the id, or -1 when the name is not registered and {@code create} is false
+   */
   public int getIdByName(final String name, final boolean create) {
+    return getIdByName(name, create, false);
+  }
+
+  /**
+   * The id of a property name used by a record that is being written, registered when the dictionary does not have it yet.
+   *
+   * @throws SchemaException when the name is new and the dictionary already holds what
+   *                         {@link GlobalConfiguration#DICTIONARY_MAX_RAM} allows
+   */
+  public int getIdByNameForRecord(final String name) {
+    return getIdByName(name, true, true);
+  }
+
+  /**
+   * Whether {@link #getIdByNameForRecord(String)} would accept the name now: it is registered already, or there is room for it.
+   */
+  public boolean hasRoomForRecordName(final String name) {
+    final Entries current = entries;
+    return current.ids().containsKey(name) || fits(current, name, maxRamInMB());
+  }
+
+  private int getIdByName(final String name, final boolean create, final boolean limited) {
     if (name == null)
       throw new IllegalArgumentException("Dictionary item name was null");
 
     Integer pos = entries.ids().get(name);
-    if (pos == null && create) {
-      // SYNCHRONIZE THIS BLOCK TO AVOID RACE CONDITIONS WITH RETRIES
-      synchronized (this) {
-        Entries current = entries;
-        pos = current.ids().get(name);
-        if (pos == null) {
-
-          final AtomicInteger newPos = new AtomicInteger();
-
-          database.transaction(() -> {
-            newPos.set(entries.size());
-            addItemToPage(name);
-          }, false);
-
-          // THE COMMIT ABOVE CAN HAVE SWAPPED THE SNAPSHOT (RELOAD ON ROLLBACK/RETRY): RE-READ IT
-          current = entries;
-
-          // THE NAMES ARE PUBLISHED BEFORE THE MAP, AND THE ORDER MATTERS. THE TWO CANNOT BE UPDATED ATOMICALLY TOGETHER, SO ONE
-          // OF THEM LEADS BY AN INSTANT AND A CONCURRENT READER CAN LAND IN BETWEEN. LEADING WITH THE MAP MEANS THAT READER
-          // RESOLVES THE NAME TO AN ID THAT getNameById() DOES NOT YET ACCEPT, WHICH THROWS. LEADING WITH THE NAMES MEANS IT
-          // FINDS THE NAME NOT PRESENT YET AND -1 COMES BACK, WHICH EVERY create=false CALLER ALREADY HANDLES (BinarySerializer
-          // JUST SKIPS THE COMPRESSION) AND WHICH A create=true CALLER RESOLVES BY BLOCKING ON THIS MONITOR. NOBODY CAN HOLD THE
-          // NEW ID BEFORE THE MAP PUBLISHES IT, BECAUSE IT ONLY REACHES A RECORD AFTER THIS RETURNS. A MISS COSTS NOTHING, A
-          // THROW COSTS A REQUEST, SO THE MISS IS THE ONE TO PREFER
-          if (!current.ids().containsKey(name)) {
-            final int appended = appendName(current, name);
-            if (appended != newPos.get() + 1) {
-              try {
-                reload();
-              } catch (final IOException e) {
-                // IGNORE IT
-              }
-              throw new SchemaException("Error on updating dictionary for key '" + name + "'");
-            }
-            current.ids().putIfAbsent(name, newPos.get());
-          }
-          pos = current.ids().get(name);
-        }
-      }
-    }
+    if (pos == null && create)
+      // THE DATABASE LOCK FIRST, THEN THIS MONITOR (ISSUE #11549). REGISTERING A NAME COMMITS A TRANSACTION, AND THE COMMIT TAKES
+      // THE DATABASE READ LOCK; A DDL REGISTERS ITS NAMES (LocalProperty's CONSTRUCTOR) WHILE IT HOLDS THE WRITE LOCK. TAKING THE
+      // MONITOR FIRST AND THE LOCK INSIDE THE COMMIT WAS THE OPPOSITE ORDER, SO AN ASYNC WORKER SERIALIZING A RECORD WITH A NEW
+      // PROPERTY NAME AND A CREATE PROPERTY DEADLOCKED, AND NO TIMEOUT COULD END IT: A THREAD BLOCKED ON A MONITOR IGNORES THE
+      // INTERRUPT. A WRITER TAKES THE READ LOCK AS A DOWNGRADE AND A READER RE-ENTERS ITS OWN, SO THE COMMIT INSIDE IS UNCHANGED.
+      // ONLY A NAME NOT SEEN BEFORE PAYS IT: THE LOOKUP ABOVE TAKES NO LOCK
+      pos = database.executeInReadLock(() -> registerName(name, limited));
 
     if (pos == null)
       return -1;
 
     return pos;
+  }
+
+  /**
+   * Appends a name the lock-free lookup did not find, under this component's monitor. Callers hold the database read (or write)
+   * lock, always taken before the monitor: see {@link #getIdByName(String, boolean)}.
+   *
+   * @param limited whether the name is refused when the dictionary has no room for it, see {@link #getIdByNameForRecord(String)}
+   */
+  private Integer registerName(final String name, final boolean limited) {
+    // SYNCHRONIZE THIS BLOCK TO AVOID RACE CONDITIONS WITH RETRIES
+    synchronized (this) {
+      Entries current = entries;
+      Integer pos = current.ids().get(name);
+      if (pos == null) {
+        if (limited)
+          checkRoomFor(current, name);
+
+        final AtomicInteger newPos = new AtomicInteger();
+
+        database.transaction(() -> {
+          newPos.set(entries.size());
+          addItemToPage(name);
+        }, false);
+
+        // THE COMMIT ABOVE CAN HAVE SWAPPED THE SNAPSHOT (RELOAD ON ROLLBACK/RETRY): RE-READ IT
+        current = entries;
+
+        // THE NAMES ARE PUBLISHED BEFORE THE MAP, AND THE ORDER MATTERS. THE TWO CANNOT BE UPDATED ATOMICALLY TOGETHER, SO ONE
+        // OF THEM LEADS BY AN INSTANT AND A CONCURRENT READER CAN LAND IN BETWEEN. LEADING WITH THE MAP MEANS THAT READER
+        // RESOLVES THE NAME TO AN ID THAT getNameById() DOES NOT YET ACCEPT, WHICH THROWS. LEADING WITH THE NAMES MEANS IT
+        // FINDS THE NAME NOT PRESENT YET AND -1 COMES BACK, WHICH EVERY create=false CALLER ALREADY HANDLES (BinarySerializer
+        // JUST SKIPS THE COMPRESSION) AND WHICH A create=true CALLER RESOLVES BY BLOCKING ON THIS MONITOR. NOBODY CAN HOLD THE
+        // NEW ID BEFORE THE MAP PUBLISHES IT, BECAUSE IT ONLY REACHES A RECORD AFTER THIS RETURNS. A MISS COSTS NOTHING, A
+        // THROW COSTS A REQUEST, SO THE MISS IS THE ONE TO PREFER
+        if (!current.ids().containsKey(name)) {
+          final int appended = appendName(current, name);
+          if (appended != newPos.get() + 1) {
+            try {
+              reload();
+            } catch (final IOException e) {
+              // IGNORE IT
+            }
+            throw new SchemaException("Error on updating dictionary for key '" + name + "'");
+          }
+          current.ids().putIfAbsent(name, newPos.get());
+        }
+        pos = current.ids().get(name);
+      }
+      return pos;
+    }
+  }
+
+  /**
+   * Refuses a new name that would take the dictionary past {@link GlobalConfiguration#DICTIONARY_MAX_RAM}. Callers hold this
+   * component's monitor, so the total cannot move between this check and the append.
+   */
+  private void checkRoomFor(final Entries current, final String name) {
+    final long maxMB = maxRamInMB();
+    if (!fits(current, name, maxMB))
+      throw new SchemaException(
+          "Cannot add the property name '" + abbreviate(name) + "' to the schema dictionary of database '" + database.getName()
+              + "': the " + current.size() + " names it holds leave no room for it in " + maxMB
+              + "MB. Use fewer distinct property names, or raise the setting " + GlobalConfiguration.DICTIONARY_MAX_RAM.getKey());
+  }
+
+  private long maxRamInMB() {
+    return database.getConfiguration().getValueAsLong(GlobalConfiguration.DICTIONARY_MAX_RAM);
+  }
+
+  private static boolean fits(final Entries current, final String name, final long maxMB) {
+    // COMPARED IN MB, ROUNDED UP, SO A HUGE SETTING CANNOT OVERFLOW
+    return maxMB <= 0 || (current.ram() + ramOf(name) + 1024 * 1024 - 1) / (1024 * 1024) <= maxMB;
+  }
+
+  /**
+   * What one name counts for against {@link GlobalConfiguration#DICTIONARY_MAX_RAM}. Two bytes per character is what a
+   * {@code String} takes as soon as one of its characters is outside Latin-1, so this is a ceiling and not a measurement.
+   */
+  private static long ramOf(final String name) {
+    return NAME_RAM_OVERHEAD + 2L * name.length();
+  }
+
+  private static String abbreviate(final String name) {
+    return name.length() > 64 ? name.substring(0, 64) + "..." : name;
   }
 
   /**
@@ -227,7 +431,7 @@ public class Dictionary extends PaginatedComponent {
       names = Arrays.copyOf(names, names.length * 2);
 
     names[size] = name;
-    entries = new Entries(names, size + 1, current.ids());
+    entries = new Entries(names, size + 1, current.ids(), current.ram() + ramOf(name));
     return size + 1;
   }
 
@@ -319,7 +523,8 @@ public class Dictionary extends PaginatedComponent {
         renamed[oldIndex] = newName;
 
       dictionaryMap.remove(oldName);
-      entries = new Entries(renamed, total, dictionaryMap);
+      entries = new Entries(renamed, total, dictionaryMap,
+          current.ram() + oldIndexes.size() * (ramOf(newName) - ramOf(oldName)));
 
       // REWRITE THE WHOLE DICTIONARY FROM PAGE 0 IN THE SAME ORDER, SO NO ID MOVES. THE TOTAL SIZE CAN SHRINK OR GROW, SO PAGES
       // ARE ADDED AS NEEDED AND THE ONES THE NEW CONTENT NO LONGER REACHES ARE EMPTIED: reload() WALKS EVERY COMMITTED PAGE, AND
@@ -458,7 +663,7 @@ public class Dictionary extends PaginatedComponent {
     final int usable = pageSize - BasePage.PAGE_HEADER_SIZE - DICTIONARY_HEADER_SIZE;
     if (required > usable)
       throw new DatabaseMetadataException(
-          "Dictionary item '" + (name.length() > 64 ? name.substring(0, 64) + "..." : name) + "' needs " + required
+          "Dictionary item '" + abbreviate(name) + "' needs " + required
               + " bytes and cannot fit in a dictionary page of " + pageSize + " bytes (usable " + usable
               + "): a name is never split across pages");
   }
@@ -481,8 +686,9 @@ public class Dictionary extends PaginatedComponent {
     // A PAGE THE COUNT CLAIMS IS STILL REACHABLE IN THAT WINDOW: PageManager.loadPage LOOKS IN THE FLUSH QUEUE BEFORE IT LOOKS
     // AT THE FILE, AND BY THE TIME A PAGE LEAVES THE QUEUE THE FILE COVERS IT.
     //
-    // ON THE LOAD PATH THE TWO SOURCES AGREE BY CONSTRUCTION - PaginatedComponent's CONSTRUCTOR DERIVES pageCount FROM THE FILE
-    // SIZE - SO THE CASE THIS GUARD WAS WRITTEN FOR IS UNCHANGED: NO HEADER PAGE ON DISK. CREATING IT COMMITS A TRANSACTION, AND
+    // ON THE LOAD PATH THE TWO SOURCES AGREE UP TO A GAP - PaginatedComponent's CONSTRUCTOR COUNTS THE FILE'S PAGES AND THE COMMITTED
+    // PAGES THE FLUSH QUEUE STILL HOLDS PAST ITS END (ISSUE #12101), SO A HEADER PAGE STILL QUEUED IS COUNTED - SO THE CASE THIS
+    // GUARD WAS WRITTEN FOR IS NO HEADER PAGE ANYWHERE, NEITHER ON DISK NOR IN THE QUEUE. CREATING IT COMMITS A TRANSACTION, AND
     // THE COMMIT RESOLVES THIS FILE ID AGAINST THE SCHEMA - WHICH HAS NOT REGISTERED THIS COMPONENT YET WHEN THE LOAD PATH
     // BUILDS IT, SO COMMITTING HERE FAILS WITH "File with id '0' was not found" AND THE DATABASE CANNOT BE OPENED AT ALL. THE
     // CREATION IS DEFERRED TO createHeaderPageIfMissing(), WHICH LocalSchema CALLS ONCE THE COMPONENT IS REGISTERED. THE IN-RAM
@@ -557,10 +763,13 @@ public class Dictionary extends PaginatedComponent {
       // SPARE CAPACITY SO THE FIRST APPEND AFTER A RELOAD DOES NOT IMMEDIATELY HAVE TO GROW THE ARRAY. reload() RUNS ON THE
       // ROLLBACK AND REPLICATION PATHS, SO APPENDS RIGHT AFTER ONE ARE THE NORMAL CASE RATHER THAN THE EXCEPTION
       final String[] names = new String[Math.max(64, size + (size >> 2))];
-      for (int i = 0; i < size; ++i)
+      long ram = 0L;
+      for (int i = 0; i < size; ++i) {
         names[i] = loaded.get(i);
+        ram += ramOf(names[i]);
+      }
 
-      this.entries = new Entries(names, size, newDictionaryMap);
+      this.entries = new Entries(names, size, newDictionaryMap, ram);
     }
   }
 
@@ -589,9 +798,44 @@ public class Dictionary extends PaginatedComponent {
     if (pageCount.get() > 0)
       return;
 
+    headerPageRecreated = true;
     database.transaction(() -> {
       final MutablePage header = database.getTransaction().addPage(new PageId(database, file.getFileId(), 0), pageSize);
       updateCounters(header);
     });
+  }
+
+  /**
+   * Whether the load found this dictionary without any committed page and had to write a new one (issue #11258). On a database
+   * that already declares types, that means the names were lost, not that the database is new.
+   */
+  public boolean wasHeaderPageRecreated() {
+    return headerPageRecreated;
+  }
+
+  /**
+   * Carries the {@link #wasHeaderPageRecreated()} fact of the instance a schema reload replaces (issue #11518). The reload
+   * builds a new instance over the same file, which counts the header page the open wrote as committed and so would forget
+   * that the names were lost: an HA node that rechecks its copy after the reload would read it as healthy.
+   */
+  public void inheritHeaderPageRecreated(final Dictionary previous) {
+    if (previous != null && previous != this && previous.getFileId() == getFileId() && previous.headerPageRecreated)
+      headerPageRecreated = true;
+  }
+
+  /**
+   * Called once the WAL replay of a crashed database's open has applied every transaction (issue #12111). The load ahead of the
+   * replay writes the header page of a dictionary with no committed page, which is the image of the dictionary's creation
+   * (version 1, no name), and reports the header page recreated. A replay that then took page 0 past that version applied the
+   * page's chain from it, the creation or a version restored on that image: the names were in the WAL, not lost, and the fact
+   * {@link #wasHeaderPageRecreated()} reports no longer holds.
+   */
+  public void onWalReplayCompleted() throws IOException {
+    if (!headerPageRecreated)
+      return;
+    final ImmutablePage header = database.getPageManager()
+        .getImmutablePage(new PageId(database, file.getFileId(), 0), pageSize, false, false);
+    if (header != null && header.getVersion() > 1)
+      headerPageRecreated = false;
   }
 }

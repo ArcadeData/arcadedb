@@ -19,7 +19,6 @@
 package com.arcadedb.function.sql.math;
 
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
 
@@ -41,12 +40,28 @@ public class SQLFunctionRandomInt extends SQLFunctionAbstract {
     super(NAME);
   }
 
+  @Override
+  public int getMinArgs() {
+    return 1;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 1;
+  }
+
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
       final CommandContext context) {
-    if (params == null || params.length < 1)
-      throw new CommandSQLParsingException("Expected maximum value in function");
+    checkArity(params);
 
-    int bound = params[0] instanceof Number n ? n.intValue() : Integer.parseInt(params[0].toString());
+    if (params[0] == null)
+      return null;
+
+    // intValue() READ 2.5 AS 2, AND 0.9 AND 3000000000 AS NON-POSITIVE INTS REPORTED AS "bound must be positive"; A TEXT
+    // THAT DID NOT PARSE ESCAPED AS A RAW NumberFormatException (issue #10699)
+    final int bound = requireWholeIntArgument(params[0], "maximum");
+    if (bound <= 0)
+      throw new IllegalArgumentException(NAME + "() <maximum> must be positive, but received " + bound);
 
     return RANDOM.nextInt(bound);
   }

@@ -20,6 +20,7 @@ package com.arcadedb.function.sql.math;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.function.sql.SQLAggregatedFunction;
 import com.arcadedb.schema.Type;
 
@@ -47,11 +48,12 @@ public class SQLFunctionMax extends SQLAggregatedFunction {
     // consider both collection of parameters and collection in each parameter
     Object max = null;
     for (Object item : params) {
-      if (item instanceof Collection<?> collection) {
-        for (Object subitem : collection) {
+      // an ARRAY_OF_* value is a collection here as a LIST is, the set of its elements; a byte[] is the BINARY scalar (issue #10697)
+      if (item instanceof Collection<?> || MultiValue.isSequenceArray(item)) {
+        for (Object subitem : MultiValue.getMultiValueIterable(item)) {
           if (subitem instanceof Number subNumber && max instanceof Number maxNumber &&//
               !subitem.getClass().equals(max.getClass())) {
-            final Number[] converted = Type.castComparableNumber(subNumber, maxNumber);
+            final Number[] converted = Type.castOrderableNumber(subNumber, maxNumber);
             subitem = converted[0];
             max = converted[1];
           }
@@ -61,7 +63,7 @@ public class SQLFunctionMax extends SQLAggregatedFunction {
       } else {
         if (item instanceof Number number && max instanceof Number number1 &&//
             !item.getClass().equals(max.getClass())) {
-          final Number[] converted = Type.castComparableNumber(number, number1);
+          final Number[] converted = Type.castOrderableNumber(number, number1);
           item = converted[0];
           max = converted[1];
         }
@@ -81,10 +83,13 @@ public class SQLFunctionMax extends SQLAggregatedFunction {
     return max;
   }
 
+  /**
+   * One argument aggregates across rows, several compare the arguments of one row, whatever the argument mentions: a textual
+   * {@code $current} test made {@code max($current.k)} answer one row per record (#14871). A LET or a WHERE is no aggregation:
+   * {@code FunctionCall.execute} feeds the call its one per-row value, so it still answers that value per record.
+   */
   public boolean aggregateResults() {
-    // LET definitions (contain $current) does not require results aggregation
-    return configuredParameters != null && ((configuredParameters.length == 1) && !configuredParameters[0].toString()
-        .contains("$current"));
+    return configuredParameters != null && configuredParameters.length == 1;
   }
 
   /** Folds one row's max into the cross-row one. */
@@ -93,8 +98,8 @@ public class SQLFunctionMax extends SQLAggregatedFunction {
       // FIRST TIME
       context = max;
     else {
-      if (context instanceof Number number && max instanceof Number number1) {
-        final Number[] casted = Type.castComparableNumber(number, number1);
+      if (context instanceof Number number && max instanceof Number number1 && number.getClass() != number1.getClass()) {
+        final Number[] casted = Type.castOrderableNumber(number, number1);
         context = casted[0];
         max = casted[1];
       }
@@ -123,5 +128,11 @@ public class SQLFunctionMax extends SQLAggregatedFunction {
   @Override
   public Object getResult() {
     return context;
+  }
+
+  /** Pure over its rows and arguments (issue #6190): a statement that holds the call keeps its execution plan. */
+  @Override
+  public boolean isDeterministic() {
+    return true;
   }
 }

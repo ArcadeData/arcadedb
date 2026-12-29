@@ -21,7 +21,9 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
 import com.arcadedb.utility.TimeBoundRegex;
 
@@ -169,6 +171,66 @@ public interface CommandContext {
     return parent != null ? parent.getIncomingEdgeLookup() : null;
   }
 
+  /**
+   * The graph views the statement this command belongs to has pinned (issue #10415): the scope the statement opened, handed out
+   * by every context derived from it, so every operator of the statement reads one snapshot of each view. Null when no statement
+   * opened one, and never created here: a scope created at the root of a script would outlive the statement that asked.
+   */
+  default GraphViewPins getGraphViewPins() {
+    final CommandContext parent = getParent();
+    return parent != null ? parent.getGraphViewPins() : null;
+  }
+
+  /**
+   * The registry entry of the statement this command belongs to, whose termination the command's
+   * {@link WorkGuard}s obey (issue #9680): the parent's, and at the root the one published on the thread that runs the
+   * statement. Null when nothing registered the statement, as for every embedded call.
+   */
+  default RunningQuery getRunningQuery() {
+    final CommandContext parent = getParent();
+    return parent != null ? parent.getRunningQuery() : RunningQuery.current();
+  }
+
+  /**
+   * The transaction levels the caller had open when the SQL script this command belongs to started (issue #14961): the script's own
+   * {@code BEGIN}s are the levels above it, and a {@code COMMIT} or {@code ROLLBACK} reached with none of them open has no
+   * {@code BEGIN} of its own. {@code -1} outside a script, where such a statement ends whatever transaction is open.
+   */
+  default int getScriptCallerTransactionLevels() {
+    final CommandContext parent = getParent();
+    return parent != null ? parent.getScriptCallerTransactionLevels() : -1;
+  }
+
+  /**
+   * Whether this command runs under a row of an enclosing statement: a context above holds, as {@code current}, the row the
+   * enclosing scan is on, which a correlated subquery or a per-row LET reads as {@code $parent.$current}. Such a command must
+   * scan on the thread that holds the row (issue #10609): a record is not shared between threads, so workers of its own would
+   * read the row of the enclosing thread concurrently. The same for the root of a MATCH node fetched for every partial row it
+   * reads as {@code $matched} (issue #13415). False for a statement of its own, and for a FROM-subquery or a LET of the whole
+   * statement, which run before any row.
+   */
+  default boolean isUnderEnclosingRow() {
+    return false;
+  }
+
+  /**
+   * Whether this context, or one above it, holds the row {@link #isUnderEnclosingRow()} looks for: what a context asks the one above
+   * it. Asked from context to context instead of walked with {@link #getParent()}, which does not always answer the context itself:
+   * a remembered subquery hands out a view of it, behind which the row was not seen, and which takes a walk through it for a read of
+   * the outer query (issue #15917).
+   */
+  default boolean holdsEnclosingRow() {
+    return isUnderEnclosingRow();
+  }
+
+  /**
+   * Whether the statement that runs in this context belongs to a query, which only reads: the scripts it calls run in a
+   * {@link com.arcadedb.database.ReadOnlyScope}. A context nested in one that is read-only is read-only too.
+   */
+  default boolean isReadOnly() {
+    return false;
+  }
+
   CommandContext setParent(CommandContext parentContext);
 
   CommandContext setChild(CommandContext context);
@@ -204,10 +266,6 @@ public interface CommandContext {
 
   /** Context variable name set to {@code true} when CSR (Graph Analytical View) acceleration was used during execution. */
   String CSR_ACCELERATED_VAR = "_csrAccelerated";
-
-  /** Context variable set by algorithm procedures to the total number of results they will yield.
-   *  Used by CallStep to optimize count-only queries by skipping per-row Result object creation. */
-  String RESULT_COUNT_HINT_VAR = "_resultCountHint";
 
   /** Partition-pruned bucket file ids ({@link com.arcadedb.utility.IntHashSet}) for the FROM type named in {@link #PARTITION_PRUNED_TYPE_NAME_VAR}. Single-valued: only one partitioned FROM type per query (issue #4087). */
   String PARTITION_PRUNED_BUCKET_FILE_IDS_VAR = "_partitionPrunedBucketFileIds";

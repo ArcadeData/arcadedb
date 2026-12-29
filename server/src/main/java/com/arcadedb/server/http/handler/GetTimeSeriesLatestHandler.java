@@ -26,6 +26,7 @@ import com.arcadedb.engine.timeseries.TagFilter;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway.TypeResolution;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.http.HttpServer;
@@ -104,7 +105,7 @@ public class GetTimeSeriesLatestHandler extends DatabaseAbstractHandler {
     // newest sample of some other series as if it were the one asked for.
     final TagFilter tagFilter;
     try {
-      tagFilter = buildTagFilter(exchange, columns);
+      tagFilter = buildTagFilter(database, exchange, columns);
     } catch (final IllegalArgumentException e) {
       return TimeSeriesHandlerUtils.badRequest(e);
     }
@@ -116,8 +117,8 @@ public class GetTimeSeriesLatestHandler extends DatabaseAbstractHandler {
     // null - and therefore free - whenever metrics are off.
     final AggregationMetrics readMetrics = TimeSeriesReadMetrics.start();
     final Object[] lastRow;
-    try {
-      lastRow = TimeSeriesGateway.latest(engine, tagFilter, readMetrics);
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(database)) {
+      lastRow = TimeSeriesGateway.latest(engine, tagFilter, readMetrics, bounds);
     } finally {
       TimeSeriesReadMetrics.publish(readMetrics, database.getName(), typeName, TimeSeriesReadMetrics.SURFACE_TS_LATEST);
     }
@@ -155,7 +156,9 @@ public class GetTimeSeriesLatestHandler extends DatabaseAbstractHandler {
    * first entry and so dropped every occurrence past the first (issue #7321). The conjunction itself is
    * the same helper POST /ts/{database}/query uses for its 'tags' object.
    */
-  private TagFilter buildTagFilter(final HttpServerExchange exchange, final List<ColumnDefinition> columns) {
-    return TimeSeriesHandlerUtils.buildTagFilterFromQueryParams(exchange.getQueryParameters().get("tag"), columns);
+  private TagFilter buildTagFilter(final Database database, final HttpServerExchange exchange,
+      final List<ColumnDefinition> columns) {
+    return TimeSeriesHandlerUtils.buildTagFilterFromQueryParams(database, exchange.getQueryParameters().get("tag"),
+        columns);
   }
 }

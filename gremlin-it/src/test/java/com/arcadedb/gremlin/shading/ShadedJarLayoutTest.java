@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import java.io.File;
 import java.io.InputStream;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -34,6 +35,8 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -145,6 +148,63 @@ class ShadedJarLayoutTest {
     assertThat(shadedJar.getEntry("META-INF/services/org.codehaus.groovy.runtime.ExtensionModule")).isNull();
   }
 
+  /**
+   * Libraries the TinkerPop/Groovy dependency tree drags in that no class of the runtime reaches (checked with
+   * {@code jdeps -verbose:class} over every bundled jar plus ArcadeDB's own Gremlin classes): Ivy only backs
+   * Groovy's Grape ({@code @Grab}, a runtime dependency downloader), groovysh and its templates/xml modules are an
+   * interactive shell, javapoet and hppc are referenced by nothing, and netty-all carries every Netty transport and
+   * codec (HTTP/3, QUIC, MQTT, Redis, SMTP, ...) with their native libraries while Gremlin Server and the driver use
+   * only HTTP/WebSocket over NIO or epoll. Each one is excluded in gremlin/pom.xml; a TinkerPop upgrade that brings
+   * one back fails here instead of silently regrowing the jar.
+   */
+  @Test
+  void librariesNothingReachesAreNotBundled() {
+    final List<String> forbidden = List.of(
+        "com/arcadedb/gremlin/shaded/org/apache/ivy/",
+        "groovy/grape/GrapeIvy",
+        "com/arcadedb/gremlin/shaded/com/squareup/javapoet/",
+        "com/arcadedb/gremlin/shaded/com/carrotsearch/",
+        "org/apache/groovy/groovysh/",
+        "groovy/text/",
+        "groovy/xml/",
+        "org/apache/groovy/xml/",
+        "com/arcadedb/gremlin/shaded/io/netty/handler/codec/http3/",
+        "com/arcadedb/gremlin/shaded/io/netty/handler/codec/quic/",
+        "com/arcadedb/gremlin/shaded/io/netty/handler/codec/mqtt/",
+        "com/arcadedb/gremlin/shaded/io/netty/handler/codec/redis/",
+        "com/arcadedb/gremlin/shaded/io/netty/handler/codec/smtp/",
+        "com/arcadedb/gremlin/shaded/io/netty/handler/codec/stomp/",
+        "com/arcadedb/gremlin/shaded/io/netty/handler/codec/memcache/",
+        "com/arcadedb/gremlin/shaded/io/netty/handler/codec/dns/",
+        "com/arcadedb/gremlin/shaded/io/netty/channel/kqueue/",
+        "com/arcadedb/gremlin/shaded/io/netty/channel/uring/",
+        "com/arcadedb/gremlin/shaded/io/netty/channel/sctp/",
+        "com/arcadedb/gremlin/shaded/io/netty/channel/udt/",
+        "com/arcadedb/gremlin/shaded/io/netty/channel/rxtx/");
+
+    final Set<String> found = new TreeSet<>();
+    for (final JarEntry entry : (Iterable<JarEntry>) shadedJar.stream()::iterator) {
+      final String name = entry.getName();
+      for (final String prefix : forbidden)
+        if (name.startsWith(prefix))
+          found.add(prefix);
+      if (name.startsWith("META-INF/native/") && (name.contains("quic") || name.contains("io_uring") || name.contains("kqueue")))
+        found.add(name);
+    }
+    assertThat(found).as("libraries no class of the Gremlin runtime reaches must not be bundled").isEmpty();
+
+    // Controls: the scan reaches the Netty that Gremlin Server and the driver DO use.
+    assertThat(shadedJar.getEntry(
+        "com/arcadedb/gremlin/shaded/io/netty/handler/codec/http/websocketx/WebSocketServerProtocolHandler.class"))
+        .as("the scan must reach the bundled, relocated Netty WebSocket codec").isNotNull();
+    assertThat(shadedJar.getEntry("com/arcadedb/gremlin/shaded/io/netty/handler/codec/compression/ZlibCodecFactory.class"))
+        .as("the WebSocket permessage-deflate extension needs the bundled Netty compression codec").isNotNull();
+    assertThat(shadedJar.getEntry("com/arcadedb/gremlin/shaded/io/netty/channel/epoll/Epoll.class"))
+        .as("Gremlin Server's epoll event loop needs the bundled Netty epoll transport").isNotNull();
+    assertThat(shadedJar.getEntry("groovy/grape/Grape.class"))
+        .as("the scan must reach Groovy core, which keeps the Grape facade without the Ivy backend").isNotNull();
+  }
+
   @Test
   void noSwingUserInterfaceIsBundled() {
     // groovy-console/groovy-swing reach a headless server only as dead weight, and groovy-swing
@@ -156,6 +216,49 @@ class ShadedJarLayoutTest {
         swing.add(name);
     }
     assertThat(swing).isEmpty();
+  }
+
+  /**
+   * The {@code com.github} relocation once covered the whole namespace while only Caffeine
+   * ({@code com.github.benmanes}) is bundled. Netty's optional zstd codec then referenced
+   * {@code com.arcadedb.gremlin.shaded.com.github.luben.zstd.*}, a class that exists nowhere: a
+   * consumer who adds zstd-jni still gets a NoClassDefFoundError, and any reflection over the
+   * relocated Netty classes (e.g. JUnit discovery) dies on it. A relocated {@code com.github}
+   * reference must name a class that ships in this jar.
+   */
+  @Test
+  void everyRelocatedComGithubReferenceIsBundled() throws Exception {
+    final String prefix = "com/arcadedb/gremlin/shaded/com/github/";
+    final Pattern reference = Pattern.compile(Pattern.quote(prefix) + "[A-Za-z0-9_/$]+");
+    final Map<String, String> dangling = new TreeMap<>();
+    int scanned = 0;
+
+    for (final JarEntry entry : (Iterable<JarEntry>) shadedJar.stream()::iterator) {
+      final String name = entry.getName();
+      if (entry.isDirectory() || !name.endsWith(".class"))
+        continue;
+
+      final String bytes;
+      try (final InputStream in = shadedJar.getInputStream(entry)) {
+        // Class names in the constant pool are modified UTF-8, identical to ISO-8859-1 for ASCII.
+        bytes = new String(in.readAllBytes(), StandardCharsets.ISO_8859_1);
+      }
+      final Matcher matcher = reference.matcher(bytes);
+      while (matcher.find()) {
+        final String referenced = matcher.group();
+        if (!referenced.endsWith("/") && shadedJar.getEntry(referenced + ".class") == null)
+          dangling.putIfAbsent(referenced, name);
+      }
+      ++scanned;
+    }
+
+    assertThat(scanned).as("the scan must reach the classes of the shaded uber-jar").isGreaterThan(1000);
+    assertThat(shadedJar.getEntry(prefix + "benmanes/caffeine/cache/Caffeine.class"))
+        .as("the scan must reach the bundled, relocated Caffeine").isNotNull();
+    assertThat(dangling)
+        .as("relocated com.github references to classes that are not bundled (referenced class -> referencing entry): "
+            + "narrow the com.github relocation in gremlin/pom.xml to the packages that actually ship")
+        .isEmpty();
   }
 
   /**

@@ -32,6 +32,11 @@ import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr.StringLiteral;
 import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr.UnaryExpr;
 import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr.VectorSelector;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -68,7 +73,7 @@ public class PromQLParser {
     try {
     PromQLExpr left = parseAndUnless();
     while (lexer.matchKeyword("or")) {
-      left = new BinaryExpr(left, BinaryOp.OR, parseAndUnless());
+      left = new BinaryExpr(left, rejectBool(BinaryOp.OR), parseAndUnless());
     }
     return left;
     } finally {
@@ -80,9 +85,9 @@ public class PromQLParser {
     PromQLExpr left = parseComparison();
     while (true) {
       if (lexer.matchKeyword("and"))
-        left = new BinaryExpr(left, BinaryOp.AND, parseComparison());
+        left = new BinaryExpr(left, rejectBool(BinaryOp.AND), parseComparison());
       else if (lexer.matchKeyword("unless"))
-        left = new BinaryExpr(left, BinaryOp.UNLESS, parseComparison());
+        left = new BinaryExpr(left, rejectBool(BinaryOp.UNLESS), parseComparison());
       else
         break;
     }
@@ -107,18 +112,34 @@ public class PromQLParser {
         op = BinaryOp.GT;
       else
         break;
-      left = new BinaryExpr(left, op, parseAddSub());
+      // `bool` turns the filter into a 0/1 answer (issue #9644). It must be consumed here, before the right operand:
+      // read as an operand it parses as a metric selector named "bool" and the error lands on the token after it
+      final boolean returnBool = lexer.matchKeyword("bool");
+      left = new BinaryExpr(left, op, parseAddSub(), returnBool);
     }
     return left;
+  }
+
+  /**
+   * Refuses the {@code bool} modifier after an operator that is not a comparison, with the error Prometheus gives,
+   * instead of letting {@code bool} parse as a metric name and failing on the token after it (issue #9644). Called as
+   * the operator argument of {@code new BinaryExpr(left, rejectBool(op), parseX())}: Java evaluates arguments left to
+   * right, so the check runs before the right operand is parsed.
+   */
+  private BinaryOp rejectBool(final BinaryOp op) {
+    final int boolPos = lexer.matchKeywordAt("bool");
+    if (boolPos >= 0)
+      throw new IllegalArgumentException(BinaryExpr.boolOnNonComparisonMessage(op) + " at position " + boolPos);
+    return op;
   }
 
   private PromQLExpr parseAddSub() {
     PromQLExpr left = parseMulDiv();
     while (true) {
       if (lexer.match("+"))
-        left = new BinaryExpr(left, BinaryOp.ADD, parseMulDiv());
+        left = new BinaryExpr(left, rejectBool(BinaryOp.ADD), parseMulDiv());
       else if (lexer.matchMinus())
-        left = new BinaryExpr(left, BinaryOp.SUB, parseMulDiv());
+        left = new BinaryExpr(left, rejectBool(BinaryOp.SUB), parseMulDiv());
       else
         break;
     }
@@ -126,27 +147,32 @@ public class PromQLParser {
   }
 
   private PromQLExpr parseMulDiv() {
-    PromQLExpr left = parsePow();
+    PromQLExpr left = parseUnary();
     while (true) {
       if (lexer.match("*"))
-        left = new BinaryExpr(left, BinaryOp.MUL, parsePow());
+        left = new BinaryExpr(left, rejectBool(BinaryOp.MUL), parseUnary());
       else if (lexer.match("/"))
-        left = new BinaryExpr(left, BinaryOp.DIV, parsePow());
+        left = new BinaryExpr(left, rejectBool(BinaryOp.DIV), parseUnary());
       else if (lexer.match("%"))
-        left = new BinaryExpr(left, BinaryOp.MOD, parsePow());
+        left = new BinaryExpr(left, rejectBool(BinaryOp.MOD), parseUnary());
       else
         break;
     }
     return left;
   }
 
+  /**
+   * Prometheus gives a unary operator the precedence of {@code *}, below {@code ^} (issue #8929): {@code -2^2} is
+   * {@code -(2^2)}. So the chain is {@code parseMulDiv -> parseUnary -> parsePow -> parsePrimary}, and the right
+   * operand of {@code ^} re-enters at {@code parseUnary} so that {@code 2^-2} still parses.
+   */
   private PromQLExpr parsePow() {
-    PromQLExpr left = parseUnary();
+    PromQLExpr left = parsePrimary();
     if (lexer.match("^")) {
       if (++parseDepth > MAX_PARSE_DEPTH)
         throw new IllegalArgumentException("PromQL expression exceeds maximum nesting depth of " + MAX_PARSE_DEPTH);
       try {
-        left = new BinaryExpr(left, BinaryOp.POW, parsePow()); // right-associative
+        left = new BinaryExpr(left, rejectBool(BinaryOp.POW), parseUnary()); // right-associative
       } finally {
         parseDepth--;
       }
@@ -173,7 +199,7 @@ public class PromQLParser {
         parseDepth--;
       }
     }
-    return parsePrimary();
+    return parsePow();
   }
 
   private PromQLExpr parsePrimary() {
@@ -187,7 +213,7 @@ public class PromQLParser {
     }
 
     // String literal
-    if (lexer.peekChar() == '"' || lexer.peekChar() == '\'')
+    if (lexer.peekChar() == '"' || lexer.peekChar() == '\'' || lexer.peekChar() == '`')
       return new StringLiteral(lexer.readString());
 
     // Number literal
@@ -200,6 +226,12 @@ public class PromQLParser {
       throw new IllegalArgumentException("Expected expression at position " + lexer.pos);
 
     final String lower = ident.toLowerCase(Locale.ROOT);
+
+    // Numbers in any case, as in Prometheus, never a metric or function name (issue #16263)
+    if ("inf".equals(lower))
+      return new NumberLiteral(Double.POSITIVE_INFINITY);
+    if ("nan".equals(lower))
+      return new NumberLiteral(Double.NaN);
 
     // Aggregation operator
     if (AGG_OPS.contains(lower))
@@ -467,6 +499,13 @@ public class PromQLParser {
       return true;
     }
 
+    /** Like {@link #matchKeyword} but returns the position the keyword started at, or {@code -1} when it does not match. */
+    int matchKeywordAt(final String keyword) {
+      skipWhitespace();
+      final int start = pos;
+      return matchKeyword(keyword) ? start : -1;
+    }
+
     void expect(final String s) {
       skipWhitespace();
       if (!input.startsWith(s, pos))
@@ -488,20 +527,6 @@ public class PromQLParser {
     double readNumber() {
       skipWhitespace();
       final int start = pos;
-      // Handle NaN and Inf
-      if (input.startsWith("NaN", pos)) {
-        pos += 3;
-        return Double.NaN;
-      }
-      if (input.startsWith("Inf", pos) || input.startsWith("+Inf", pos)) {
-        pos += input.charAt(pos) == '+' ? 4 : 3;
-        return Double.POSITIVE_INFINITY;
-      }
-      if (input.startsWith("-Inf", pos)) {
-        pos += 4;
-        return Double.NEGATIVE_INFINITY;
-      }
-
       while (pos < input.length() && (Character.isDigit(input.charAt(pos)) || input.charAt(pos) == '.'
           || input.charAt(pos) == 'e' || input.charAt(pos) == 'E'
           || ((input.charAt(pos) == '+' || input.charAt(pos) == '-') && pos > start
@@ -513,31 +538,124 @@ public class PromQLParser {
       return Double.parseDouble(input.substring(start, pos));
     }
 
+    /**
+     * Reads a string literal the way PromQL does (issue #12680). Inside backticks nothing is escaped, a newline included. In single
+     * or double quotes a backslash starts a Go escape: {@code \a \b \f \n \r \t \v \\}, the string's own quote, octal {@code \nnn},
+     * hexadecimal {@code \xnn} and the Unicode forms of four and eight hexadecimal digits. Any other escape is an error, as is an
+     * unterminated string, a line break inside quotes and a run of escaped bytes that is not valid UTF-8.
+     */
     String readString() {
       skipWhitespace();
-      final char quote = input.charAt(pos);
+      // peekChar() answers 0 at the end of the input, which is no quote: a matcher cut off after its operator ("m1{a=") is a
+      // parse error, not a read past the end that the HTTP endpoints answered with 500
+      final char quote = peekChar();
       if (quote != '"' && quote != '\'' && quote != '`')
         throw new IllegalArgumentException("Expected string at position " + pos);
       pos++;
+      if (quote == '`') {
+        final int end = input.indexOf('`', pos);
+        if (end < 0)
+          throw new IllegalArgumentException("Unterminated string");
+        final String raw = input.substring(pos, end);
+        pos = end + 1;
+        return raw;
+      }
+
       final StringBuilder sb = new StringBuilder();
+      // the bytes of \xnn and \nnn escapes: a run of them is UTF-8 text, as in Go, so \xc3\xa9 is one character. Created by the
+      // first such escape: most strings have none
+      ByteArrayOutputStream bytes = null;
       while (pos < input.length() && input.charAt(pos) != quote) {
-        if (input.charAt(pos) == '\\' && pos + 1 < input.length()) {
-          pos++;
-          sb.append(switch (input.charAt(pos)) {
-            case 'n' -> '\n';
-            case 't' -> '\t';
-            case '\\' -> '\\';
-            default -> input.charAt(pos);
-          });
-        } else {
-          sb.append(input.charAt(pos));
+        final char c = input.charAt(pos++);
+        if (c == '\n')
+          // only a backtick string spans lines: Prometheus answers "unterminated quoted string" here
+          throw new IllegalArgumentException("Unterminated quoted string: line break at position " + (pos - 1));
+        if (c != '\\') {
+          flushBytes(sb, bytes, pos - 1);
+          sb.append(c);
+          continue;
         }
-        pos++;
+        if (pos >= input.length())
+          throw new IllegalArgumentException("Unterminated string");
+        final int escapeStart = pos - 1;
+        final char escape = input.charAt(pos++);
+        switch (escape) {
+        case 'x' -> {
+          if (bytes == null)
+            bytes = new ByteArrayOutputStream(8);
+          bytes.write(readEscapeNumber(2, 16, escapeStart));
+        }
+        case '0', '1', '2', '3', '4', '5', '6', '7' -> {
+          pos--;
+          final int value = readEscapeNumber(3, 8, escapeStart);
+          if (value > 255)
+            throw new IllegalArgumentException("Octal escape value " + value + " > 255 at position " + escapeStart);
+          if (bytes == null)
+            bytes = new ByteArrayOutputStream(8);
+          bytes.write(value);
+        }
+        default -> {
+          flushBytes(sb, bytes, escapeStart);
+          switch (escape) {
+          case 'a' -> sb.append((char) 7);
+          case 'b' -> sb.append('\b');
+          case 'f' -> sb.append('\f');
+          case 'n' -> sb.append('\n');
+          case 'r' -> sb.append('\r');
+          case 't' -> sb.append('\t');
+          case 'v' -> sb.append((char) 11);
+          case '\\' -> sb.append('\\');
+          case 'u', 'U' -> {
+            final int codePoint = readEscapeNumber(escape == 'u' ? 4 : 8, 16, escapeStart);
+            if (!Character.isValidCodePoint(codePoint) || (codePoint >= 0xD800 && codePoint < 0xE000))
+              throw new IllegalArgumentException("Escape sequence is an invalid Unicode code point at position " + escapeStart);
+            sb.appendCodePoint(codePoint);
+          }
+          default -> {
+            if (escape != quote)
+              throw new IllegalArgumentException("Unknown escape sequence '\\" + escape + "' at position " + escapeStart);
+            sb.append(escape);
+          }
+          }
+        }
+        }
       }
       if (pos >= input.length())
         throw new IllegalArgumentException("Unterminated string");
+      flushBytes(sb, bytes, pos);
       pos++; // closing quote
       return sb.toString();
+    }
+
+    /**
+     * Appends the pending run of escaped bytes, which ends at {@code runEnd}, as the UTF-8 text it spells. A run that is not
+     * valid UTF-8 is refused: Go keeps such bytes as they are, a Java string cannot, and replacing them with U+FFFD would make
+     * the matcher compare against a value the query never wrote.
+     */
+    private static void flushBytes(final StringBuilder sb, final ByteArrayOutputStream bytes, final int runEnd) {
+      if (bytes == null || bytes.size() == 0)
+        return;
+      try {
+        sb.append(StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes.toByteArray())));
+      } catch (final CharacterCodingException e) {
+        throw new IllegalArgumentException("The escaped bytes ending at position " + runEnd + " are not valid UTF-8");
+      }
+      bytes.reset();
+    }
+
+    /** Reads exactly {@code digits} digits of {@code radix} at the current position, as the number of a string escape. */
+    private int readEscapeNumber(final int digits, final int radix, final int escapeStart) {
+      long value = 0;
+      for (int i = 0; i < digits; i++) {
+        final char d = pos < input.length() ? input.charAt(pos) : '\0';
+        final int digit = d >= '0' && d <= '9' ? d - '0' : d >= 'a' && d <= 'f' ? d - 'a' + 10 : d >= 'A' && d <= 'F' ? d - 'A' + 10 : -1;
+        if (digit < 0 || digit >= radix)
+          throw new IllegalArgumentException("Illegal character in the escape sequence at position " + escapeStart);
+        value = value * radix + digit;
+        pos++;
+      }
+      return (int) Math.min(value, Integer.MAX_VALUE);
     }
 
     MatchOp readMatchOp() {

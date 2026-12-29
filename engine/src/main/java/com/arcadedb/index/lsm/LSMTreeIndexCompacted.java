@@ -23,7 +23,7 @@ import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TrackableBinary;
-import com.arcadedb.database.TransactionIndexContext;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.Component;
 import com.arcadedb.engine.ComponentFile;
@@ -34,7 +34,7 @@ import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.Type;
-import com.arcadedb.utility.RidHashSet;
+import com.arcadedb.serializer.BinaryComparator;
 
 import java.io.IOException;
 import java.lang.ref.WeakReference;
@@ -116,6 +116,32 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
   private volatile boolean bloomFilterEnabled = true;
 
   /**
+   * Entries (one per key, per data page a key's values span) of the PUBLISHED series, or -1 while unknown: what a full
+   * compaction has to read on top of the incremental round it replaces (#10919). Kept up to date by the compactions
+   * that write this file and counted from the page headers the first time it is asked for otherwise (a file loaded
+   * from disk, or filled by the bulk loader). Only the compaction of the owning index writes it, and only after the
+   * series it accounts for are published, so a failed round never reaches it. It only times the full compaction: a
+   * count that drifted could make one start early or late, never lose an entry.
+   */
+  private volatile long entryCount = -1;
+
+  /**
+   * The page count a failed compaction round was rolled back from ({@link #rollbackPageCountTo}), 0 when none was. The pages
+   * below it and from the rolled-back count on are in the file at the version that round wrote, and the next round writes them
+   * again: a new image of one of them takes that version over, or the write is refused as a concurrent modification, and so
+   * is every later round (issue #14462). Only the compaction of the owning index writes it.
+   */
+  private volatile int rolledBackPagesHorizon = 0;
+
+  /**
+   * The page count a failed round could not roll back to, -1 when none is owed (issue #14339): its wait for the flush gave up, so a
+   * page of that round can still reach the file and raise the count again, and the next round would start past it and publish it.
+   * Settled by the next round once those writes are on disk ({@link #settleOwedRollback}). Only the compaction of the owning index
+   * writes it.
+   */
+  private volatile int owedRollbackTo = -1;
+
+  /**
    * Scratch buffer for the bloom key hash, one per THREAD and shared by every index - deliberately static.
    * <p>
    * A per-instance ThreadLocal would leave one Binary pinned in every worker thread's map for every compacted index
@@ -141,10 +167,9 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
    */
   public LSMTreeIndexCompacted(final LSMTreeIndex mainIndex, final DatabaseInternal database, final String name,
       final boolean unique, final String filePath,
-      final Type[] keyTypes, final byte[] storageKeyTypes, final int pageSize) throws IOException {
+      final Type[] keyTypes, final byte[] storageKeyTypes, final int pageSize, final NULL_STRATEGY nullStrategy) throws IOException {
     super(mainIndex, database, name, unique, filePath, unique ? UNIQUE_INDEX_EXT : NOTUNIQUE_INDEX_EXT, keyTypes, storageKeyTypes,
-        pageSize,
-        LSMTreeIndexMutable.CURRENT_VERSION);
+        pageSize, LSMTreeIndexMutable.CURRENT_VERSION, nullStrategy);
   }
 
   /**
@@ -156,6 +181,10 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
     super(mainIndex, database, name, unique, filePath, id, mode, pageSize, version);
   }
 
+  /**
+   * The live entries of the key in the compacted series. A key no page holds answers with the immutable
+   * {@link Collections#emptySet()} (issue #13243): callers must not modify the returned set.
+   */
   public Set<IndexCursorEntry> get(final Object[] keys, final int limit) {
     checkForNulls(keys);
 
@@ -164,12 +193,12 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
       return Collections.emptySet();
 
     try {
-      final Set<IndexCursorEntry> set = new HashSet<>();
+      final EntryCollector sink = resultSetSink(keys, convertedKeys, limit);
 
       // SEARCH IN COMPACTED INDEX
-      searchInCompactedIndex(keys, convertedKeys, limit, set, new HashSet<>(), new RidHashSet());
+      searchInCompactedIndex(convertedKeys, sink);
 
-      return set;
+      return sink.entries();
 
     } catch (final IOException e) {
       throw new DatabaseOperationException("Cannot lookup key '" + Arrays.toString(keys) + "' in index '" + componentName + "'", e);
@@ -379,9 +408,8 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
       final int firstKeyPos = findFirstEntryOfSameKey(currentPageBuffer, convertedKeys, startIndexArray, mid);
       final int lastKeyPos = findLastEntryOfSameKey(count, currentPageBuffer, convertedKeys, startIndexArray, mid);
 
-      final int[] positionsArray = new int[lastKeyPos - firstKeyPos + 1];
-      for (int i = firstKeyPos; i <= lastKeyPos; ++i)
-        positionsArray[i - firstKeyPos] = currentPageBuffer.getInt(startIndexArray + (i * INT_SERIALIZED_SIZE)) + keySerializedSize;
+      final int[] positionsArray = valuePositionsOfRun(currentPageBuffer, startIndexArray, convertedKeys.length, firstKeyPos, lastKeyPos, mid,
+          keySerializedSize);
 
       return new LookupResult(true, false, lastKeyPos, positionsArray);
     }
@@ -400,7 +428,17 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
     // NEW FILE, CREATE HEADER PAGE
     final int txPageCounter = getTotalPages();
 
-    final MutablePage currentPage = new MutablePage(new PageId(database, getFileId(), txPageCounter), pageSize);
+    final PageId pageId = new PageId(database, getFileId(), txPageCounter);
+    final MutablePage currentPage;
+    if (txPageCounter < rolledBackPagesHorizon)
+      // a page a rolled-back round wrote: written again over the version that round left, or it is refused (issue #14462)
+      try {
+        currentPage = new MutablePage(pageId, pageSize, database.getPageManager().getMostRecentVersionOfPage(pageId, pageSize));
+      } catch (final IOException e) {
+        throw new IndexException("Error on reusing page " + pageId + " of compacted index '" + getName() + "'", e);
+      }
+    else
+      currentPage = new MutablePage(pageId, pageSize);
 
     int pos = 0;
     pos += currentPage.writeInt(pos, currentPage.getMaxContentSize());
@@ -426,15 +464,36 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
   public List<LSMTreeIndexUnderlyingCompactedSeriesCursor> newIterators(final boolean ascendingOrder, final Object[] fromKeys,
       final Object[] toKeys)
       throws IOException {
-    final BasePage mainPage = database.getTransaction().getPage(new PageId(database, file.getFileId(), 0), pageSize);
+    return seriesIterators(ascendingOrder, fromKeys, false);
+  }
+
+  /**
+   * The cursors of every series of the file, ascending, for a full compaction: a page of the file that reads as blank fails the
+   * walk instead of being skipped as an empty page, because the compaction rewrites what the cursors return and drops the series,
+   * so the entries of that page would be lost for good (issue #14428). The pages that decide which pages are walked are checked
+   * too: the header (a blank one reads as "no series", and the compaction would drop them all) and the last page of each series
+   * (a blank one reads as "no page of a series" and is skipped, with the series it closes). The root page of a series is not read
+   * by this walk, and the compaction writes a new one, so a blank root fails nothing here.
+   */
+  List<LSMTreeIndexUnderlyingCompactedSeriesCursor> newIteratorsForCompaction() throws IOException {
+    return seriesIterators(true, null, true);
+  }
+
+  private List<LSMTreeIndexUnderlyingCompactedSeriesCursor> seriesIterators(final boolean ascendingOrder, final Object[] fromKeys,
+      final boolean requireWrittenPages) throws IOException {
+    final BasePage mainPage = getHeaderPage();
+    if (requireWrittenPages)
+      LSMTreeIndexCompactor.requireWrittenPage(this, mainPage);
     final int mainPageCount = getCompactedPageNumberOfSeries(mainPage);
 
     final int totalPages = getTotalPages();
 
     if (mainPageCount == 0) {
-      // NO PAGES. THIS SHOULD NEVER HAPPEN
-      LogManager.instance()
-          .log(this, Level.WARNING, "Compacted index '%s' main page 0 has totalPages=%d", null, getName(), totalPages);
+      // NO SERIES. A REBUILD IN PLACE OF AN INDEX WHOSE BUCKET HOLDS NO RECORD (InPlaceIndexRebuild) ATTACHES A COMPACTED FILE OF
+      // ONLY ITS MAIN PAGE, WHICH IS EMPTY BY DESIGN. ANYTHING LARGER SHOULD NEVER HAPPEN
+      if (totalPages > 1)
+        LogManager.instance()
+            .log(this, Level.WARNING, "Compacted index '%s' main page 0 has totalPages=%d", null, getName(), totalPages);
       return Collections.emptyList();
     }
 
@@ -456,6 +515,8 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
 
     for (int rootPageNumber = effectivePageCount - 1; rootPageNumber > 0; ) {
       final BasePage lastPage = database.getTransaction().getPage(new PageId(database, file.getFileId(), rootPageNumber), pageSize);
+      if (requireWrittenPages)
+        LSMTreeIndexCompactor.requireWrittenPage(this, lastPage);
 
       final int rootPageCount = getCompactedPageNumberOfSeries(lastPage);
 
@@ -508,7 +569,7 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
             fromPurpose);
         if (!resultInRootPage.outside)
           iterator = searchInCurrentPage(ascendingOrder, fromKeys, rootPageNumber, rootPageCount, rootPage, lastPageNumber,
-              resultInRootPage, fromPurpose);
+              resultInRootPage, fromPurpose, requireWrittenPages);
         else if (ascendingOrder == (resultInRootPage.keyIndex == 0))
           // fromKeys is OUTSIDE this series' key range and the series sits on the scanned side of fromKeys, so the whole
           // series belongs to the result: emit a full-series cursor. keyIndex==0 means fromKeys is below the series
@@ -517,10 +578,10 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
           // LSMTreeIndexCursor's toKeys termination. Without this, a series lying wholly inside [fromKeys, toKeys] -
           // containing neither endpoint - produced no cursor and every interior series was silently dropped (#5214).
           iterator = new LSMTreeIndexUnderlyingCompactedSeriesCursor(this, startingPageNumber, lastPageNumber, storageKeyTypes,
-              ascendingOrder, -1);
+              ascendingOrder, -1, requireWrittenPages);
       } else
         iterator = new LSMTreeIndexUnderlyingCompactedSeriesCursor(this, startingPageNumber, lastPageNumber, storageKeyTypes,
-            ascendingOrder, -1);
+            ascendingOrder, -1, requireWrittenPages);
 
       if (iterator != null)
         iterators.add(iterator);
@@ -542,8 +603,8 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
    */
   private LSMTreeIndexUnderlyingCompactedSeriesCursor searchInCurrentPage(boolean ascendingOrder, Object[] convertedFromKeys,
       int rootPageNumber,
-      int rootPageCount, BasePage rootPage, int lastPageNumber, LookupResult resultInRootPage, final int rootPurpose)
-      throws IOException {
+      int rootPageCount, BasePage rootPage, int lastPageNumber, LookupResult resultInRootPage, final int rootPurpose,
+      final boolean requireWrittenPages) throws IOException {
     LSMTreeIndexUnderlyingCompactedSeriesCursor iterator = null;
     if (!resultInRootPage.outside) {
       // IT'S IN THE PAGE RANGE
@@ -564,11 +625,14 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
         if (pageInSeries >= rootPageCount)
           pageInSeries = rootPageCount - 1;
       } else if (resultInRootPage.found) {
-        if (ascendingOrder && !unique) {
+        if (ascendingOrder && !(unique && convertedFromKeys.length == binaryKeyTypes.length)) {
           // Start at the first matching leaf plus its possible shared predecessor. Legacy files can contain a key that began
           // on its predecessor and then overflowed; the bounded writer can also place a complete leading RID chunk there
-          // before later chunks move to matching leaves. A non-matching predecessor advances to the next page below. Unique
-          // indexes are exempt: a unique key holds one value and cannot span leaves.
+          // before later chunks move to matching leaves. A non-matching predecessor advances to the next page below. A unique
+          // index is exempt only for a FULL key: that key holds one value and cannot span leaves. A PARTIAL key (a prefix of
+          // a composite key) matches a run of distinct keys, which starts on the predecessor leaf whenever the leaf boundary
+          // falls inside the run: the root holds each leaf's MINIMUM key, so the first root entry matching the prefix names
+          // the first leaf that STARTS inside the run, not the leaf the run starts on (#8806).
           final int firstMatchingRootEntry = resultInRootPage.valueBeginPositions != null
               ? resultInRootPage.keyIndex - resultInRootPage.valueBeginPositions.length + 1
               : resultInRootPage.keyIndex;
@@ -633,24 +697,27 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
       }
 
       iterator = new LSMTreeIndexUnderlyingCompactedSeriesCursor(this, startingPageNumber, lastPageNumber, storageKeyTypes,
-          ascendingOrder, posInPage);
+          ascendingOrder, posInPage, requireWrittenPages);
     }
     return iterator;
   }
 
-  protected void searchInCompactedIndex(final Object[] originalKeys, final Object[] convertedKeys, final int limit,
-      final Set<IndexCursorEntry> set,
-      final Set<TransactionIndexContext.ComparableKey> removedKeys, final RidHashSet deletedRIDs) throws IOException {
+  protected void searchInCompactedIndex(final Object[] convertedKeys, final KeyLookupSink sink) throws IOException {
+    // ONE LOOKUP OF THE TRANSACTION OF THE THREAD, NOT ONE PER PAGE
+    final TransactionContext transaction = database.getTransaction();
+
     // JUMP TO ROOT PAGES BEFORE LOADING THE PAGE WITH THE KEY/VALUES
-    final BasePage mainPage = database.getTransaction().getPage(new PageId(database, file.getFileId(), 0), pageSize);
+    final BasePage mainPage = getHeaderPage();
     final int mainPageCount = getCompactedPageNumberOfSeries(mainPage);
 
     final int totalPages = getTotalPages();
 
     if (mainPageCount == 0) {
-      // NO PAGES. THIS SHOULD NEVER HAPPEN
-      LogManager.instance()
-          .log(this, Level.WARNING, "Compacted index '%s' main page 0 has totalPages=%d", null, getName(), totalPages);
+      // NO SERIES. A REBUILD IN PLACE OF AN INDEX WHOSE BUCKET HOLDS NO RECORD (InPlaceIndexRebuild) ATTACHES A COMPACTED FILE OF
+      // ONLY ITS MAIN PAGE, WHICH IS EMPTY BY DESIGN. ANYTHING LARGER SHOULD NEVER HAPPEN
+      if (totalPages > 1)
+        LogManager.instance()
+            .log(this, Level.WARNING, "Compacted index '%s' main page 0 has totalPages=%d", null, getName(), totalPages);
       return;
     }
 
@@ -675,6 +742,10 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
     // fails to serialize - searches every series exactly as before #5517.
     final LSMTreeIndexBloomFilter filters = bloomFilter;
     long keyHash = 0L;
+    // A series compacted before -0.0 was canonicalised hashed it as -0.0: its filter is probed under that spelling too, or
+    // the entry would be missed until the index is rebuilt (issue #8920)
+    long legacyZeroHash = 0L;
+    boolean useLegacyZeroHash = false;
     boolean useFilters = false;
     if (filters != null && bloomFilterEnabled && isBloomHashable(convertedKeys)) {
       try {
@@ -682,6 +753,11 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
         if (serialized != null) {
           keyHash = LSMTreeIndexBloomFilter.hashKey(serialized);
           useFilters = true;
+          final Object[] negatedZeros = BinaryComparator.withNegativeZeros(convertedKeys);
+          if (negatedZeros != null) {
+            legacyZeroHash = LSMTreeIndexBloomFilter.hashKey(serializeKeyAsWrittenForHashing(BLOOM_KEY_BUFFER.get(), negatedZeros));
+            useLegacyZeroHash = true;
+          }
         }
       } catch (final Exception e) {
         LogManager.instance().log(this, Level.FINE,
@@ -691,7 +767,7 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
     }
 
     for (int pageNumber = effectivePageCount - 1; pageNumber > 0; ) {
-      final BasePage lastPage = database.getTransaction().getPage(new PageId(database, file.getFileId(), pageNumber), pageSize);
+      final BasePage lastPage = transaction.getPageForAbsoluteReads(new PageId(database, file.getFileId(), pageNumber), pageSize);
 
       final int rootPageCount = getCompactedPageNumberOfSeries(lastPage);
 
@@ -704,7 +780,9 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
       pageNumber -= rootPageCount;
 
       if (useFilters) {
-        if (!filters.mightContain(pageNumber, rootPageCount, seriesFingerprint(lastPage), keyHash)) {
+        final int fingerprint = seriesFingerprint(lastPage);
+        if (!filters.mightContain(pageNumber, rootPageCount, fingerprint, keyHash)
+            && !(useLegacyZeroHash && filters.mightContain(pageNumber, rootPageCount, fingerprint, legacyZeroHash))) {
           // THE SERIES PROVABLY DOES NOT HOLD THE KEY: SKIP ITS ROOT AND DATA PAGES ENTIRELY
           bloomSkippedSeries.increment();
           --pageNumber;
@@ -714,7 +792,7 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
       }
 
       final PageId pageId = new PageId(database, file.getFileId(), pageNumber);
-      final BasePage rootPage = database.getTransaction().getPage(pageId, pageSize);
+      final BasePage rootPage = transaction.getPageForAbsoluteReads(pageId, pageSize);
 
       if (pageId.getPageNumber() > 0) {
         final int rootPageId = getCompactedPageNumberOfSeries(rootPage);
@@ -760,23 +838,21 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
             if (pageNum < 1)
               continue;
 
-            final BasePage currentPage = database.getTransaction()
-                .getPage(new PageId(database, file.getFileId(), pageNum), pageSize);
+            final BasePage currentPage = transaction
+                .getPageForAbsoluteReads(new PageId(database, file.getFileId(), pageNum), pageSize);
             final Binary currentPageBuffer = new Binary(currentPage.slice());
             final int count = getCount(currentPage);
 
-            if (!lookupInPageAndAddInResultset(currentPage, currentPageBuffer, count, originalKeys, convertedKeys, limit, set,
-                removedKeys, deletedRIDs))
+            if (!sink.onPage(currentPage, currentPageBuffer, count))
               return;
           }
         } else {
           final int pageNum = rootPage.getPageId().getPageNumber() + 1 + pageInSeries;
-          final BasePage currentPage = database.getTransaction().getPage(new PageId(database, file.getFileId(), pageNum), pageSize);
+          final BasePage currentPage = transaction.getPageForAbsoluteReads(new PageId(database, file.getFileId(), pageNum), pageSize);
           final Binary currentPageBuffer = new Binary(currentPage.slice());
           final int count = getCount(currentPage);
 
-          if (!lookupInPageAndAddInResultset(currentPage, currentPageBuffer, count, originalKeys, convertedKeys, limit, set,
-              removedKeys, deletedRIDs))
+          if (!sink.onPage(currentPage, currentPageBuffer, count))
             return;
         }
 
@@ -785,19 +861,31 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
         // is reachable only through the immediately preceding leaf. The result set removes any overlap.
         if (firstMatchingRootEntry > 0) {
           final int precedingPageNum = rootPage.getPageId().getPageNumber() + firstMatchingRootEntry;
-          final BasePage precedingPage = database.getTransaction()
-              .getPage(new PageId(database, file.getFileId(), precedingPageNum), pageSize);
+          final BasePage precedingPage = transaction
+              .getPageForAbsoluteReads(new PageId(database, file.getFileId(), precedingPageNum), pageSize);
           final Binary precedingPageBuffer = new Binary(precedingPage.slice());
           final int precedingCount = getCount(precedingPage);
 
-          if (!lookupInPageAndAddInResultset(precedingPage, precedingPageBuffer, precedingCount, originalKeys, convertedKeys,
-              limit, set, removedKeys, deletedRIDs))
+          if (!sink.onPage(precedingPage, precedingPageBuffer, precedingCount))
             return;
         }
       }
 
       --pageNumber;
     }
+  }
+
+  /**
+   * The header page of the file, which says how many pages hold published series. It is the only page of the file that changes
+   * once written: an incremental compaction round appends its series after the published ones and then rewrites the header to
+   * name them, together with the swap that puts in the new, empty mutable file. A {@code REPEATABLE_READ} transaction must not
+   * pin it (issue #13050): the header it read first names the series of an earlier round only, and the mutable file it reads
+   * afterwards no longer holds the entries that round moved into the new series, so a key committed before the transaction began
+   * would answer no entry, and a duplicate of it would pass the uniqueness check. The series themselves never change, so they
+   * stay pinned like any other page.
+   */
+  private BasePage getHeaderPage() throws IOException {
+    return database.getTransaction().getPageForAbsoluteReadsNeverPinned(new PageId(database, file.getFileId(), 0), pageSize);
   }
 
   private int getCompactedPageNumberOfSeries(final BasePage currentPage) {
@@ -1071,6 +1159,48 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
   }
 
   /**
+   * Number of entries held by the data pages of the published series, counted from the page headers the first time it
+   * is asked for when no compaction has kept it up to date.
+   */
+  long getEntryCount() {
+    long count = entryCount;
+    if (count > -1)
+      return count;
+
+    final int totalPages = getTotalPages();
+    count = 0;
+    if (totalPages > 0) {
+      try {
+        final BasePage mainPage = database.getPageManager()
+            .getImmutablePage(new PageId(database, file.getFileId(), 0), pageSize, false, true);
+        final int effectivePageCount = Math.min(getCompactedPageNumberOfSeries(mainPage), totalPages);
+        // page 0 is the root of the first series; past it a root page carries 0 where a data page carries its position
+        for (int pageNumber = 1; pageNumber < effectivePageCount; ++pageNumber) {
+          final BasePage page = database.getPageManager()
+              .getImmutablePage(new PageId(database, file.getFileId(), pageNumber), pageSize, false, true);
+          if (getCompactedPageNumberOfSeries(page) > 0)
+            count += getCount(page);
+        }
+      } catch (final IOException e) {
+        throw new IndexException("Error on counting the entries of compacted index '" + getName() + "'", e);
+      }
+    }
+    entryCount = count;
+    return count;
+  }
+
+  /** Sets the entry count of a file whose whole content the caller has just written. */
+  void setEntryCount(final long entryCount) {
+    this.entryCount = entryCount;
+  }
+
+  /** Adds the entries of a series just published, unless the count is still unknown (it is then counted in full). */
+  void addEntries(final long entries) {
+    if (entryCount > -1)
+      entryCount += entries;
+  }
+
+  /**
    * Number of compacted series currently published (page 0's counter), walking the same root-page chain the
    * readers walk. Grows by at least one per incremental compaction round - more when the round is RAM-bound -
    * and collapses back to one after a full compaction.
@@ -1136,13 +1266,53 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
    * successful round no longer publishes them (they are overwritten by that round's own pages instead).
    */
   void rollbackPageCountTo(final int pages) {
+    rolledBackPagesHorizon = Math.max(rolledBackPagesHorizon, pageCount.get());
     pageCount.set(pages);
   }
 
+  /**
+   * Records that a failed round could not roll the page count back to {@code pages} yet (issue #14339): the count stays as it is, and
+   * nothing appends to the file until {@link #settleOwedRollback} has run. The pages the round wrote are its rolled-back horizon from
+   * now on, as with {@link #rollbackPageCountTo}.
+   */
+  void oweRollbackTo(final int pages) {
+    rolledBackPagesHorizon = Math.max(rolledBackPagesHorizon, pageCount.get());
+    owedRollbackTo = pages;
+  }
+
+  /** The page count a failed round still owes the file a rollback to, -1 when none. */
+  int getOwedRollback() {
+    return owedRollbackTo;
+  }
+
+  /** Makes the owed rollback, once no write of the round that owes it can reach the file any more. */
+  void settleOwedRollback() {
+    final int pages = owedRollbackTo;
+    if (pages < 0)
+      return;
+    rollbackPageCountTo(pages);
+    owedRollbackTo = -1;
+  }
+
   protected MutablePage setCompactedTotalPages() throws IOException {
+    return setCompactedTotalPages(getTotalPages());
+  }
+
+  /**
+   * The header page naming {@code totalPages} as the published pages. Besides the swap that publishes a round, used to put back
+   * what the header named before a swap that could not be made durable (issue #14462), so the pages of that round stay
+   * unpublished and are overwritten by the next one (#4946).
+   */
+  protected MutablePage setCompactedTotalPages(final int totalPages) throws IOException {
     final MutablePage mainPage = database.getPageManager()
         .getMutablePage(new PageId(database, file.getFileId(), 0), pageSize, false, true);
-    mainPage.writeInt(INT_SERIALIZED_SIZE + INT_SERIALIZED_SIZE + BYTE_SERIALIZED_SIZE, getTotalPages());
+    mainPage.writeInt(INT_SERIALIZED_SIZE + INT_SERIALIZED_SIZE + BYTE_SERIALIZED_SIZE, totalPages);
     return mainPage;
+  }
+
+  /** The pages the header page publishes now, read before a swap rewrites it so a failed swap can put it back (issue #14462). */
+  protected int getPublishedTotalPages() throws IOException {
+    return getCompactedPageNumberOfSeries(
+        database.getPageManager().getImmutablePage(new PageId(database, file.getFileId(), 0), pageSize, false, true));
   }
 }

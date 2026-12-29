@@ -22,8 +22,10 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.AggregationContext;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.IndexedFunctionPushdown;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.Property;
 
@@ -88,9 +90,9 @@ public class LevelZeroIdentifier extends SimpleNode {
   }
 
   public Iterable<Record> executeIndexedFunction(final FromClause target, final CommandContext context, final BinaryCompareOperator operator,
-      final Object right) {
+      final Object right, final IndexedFunctionPushdown pushdown) {
     if (functionCall != null) {
-      return functionCall.executeIndexedFunction(target, context, operator, right);
+      return functionCall.executeIndexedFunction(target, context, operator, right, pushdown);
     }
     return null;
   }
@@ -164,9 +166,11 @@ public class LevelZeroIdentifier extends SimpleNode {
   }
 
   public Expression getExpandContent() {
-    if (functionCall.getParams().size() != 1) {
-      throw new CommandExecutionException("Invalid expand expression: " + functionCall.toString());
-    }
+    if (functionCall.getParams().size() != 1)
+      // the statement's error, answered like any other refusal of its text (issue #11850)
+      throw new CommandSemanticException(
+          "Invalid expand expression: " + functionCall + ". expand() takes exactly one argument, it was given "
+              + functionCall.getParams().size());
     return functionCall.getParams().getFirst();
   }
 
@@ -189,6 +193,15 @@ public class LevelZeroIdentifier extends SimpleNode {
       return false;
 
     return collection != null && collection.isEarlyCalculated(context);
+  }
+
+  /**
+   * @see Expression#isIndexKeyResolvable(CommandContext) for what an index key is and what it is not.
+   * <p>
+   * A level zero function call or a collection is never read from the parent, so the answer is the record-free one.
+   */
+  public boolean isIndexKeyResolvable(final CommandContext context) {
+    return isEarlyCalculated(context);
   }
 
   /**

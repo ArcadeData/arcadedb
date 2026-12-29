@@ -24,12 +24,14 @@ import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.graph.LightEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.gremlin.io.ArcadeIoRegistry;
 import com.arcadedb.gremlin.service.ArcadeServiceRegistry;
 import com.arcadedb.gremlin.service.VectorNeighborsFactory;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.HostUtil;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.remote.RemoteDatabase;
 import com.arcadedb.schema.DocumentType;
@@ -45,8 +47,6 @@ import org.apache.tinkerpop.gremlin.jsr223.Customizer;
 import org.apache.tinkerpop.gremlin.jsr223.DefaultGremlinScriptEngineManager;
 import org.apache.tinkerpop.gremlin.jsr223.GremlinLangScriptEngine;
 import org.apache.tinkerpop.gremlin.jsr223.ImportGremlinPlugin;
-import org.apache.tinkerpop.gremlin.jsr223.VariableResolverCustomizer;
-import org.apache.tinkerpop.gremlin.language.grammar.VariableResolver;
 import org.apache.tinkerpop.gremlin.process.computer.GraphComputer;
 import org.apache.tinkerpop.gremlin.process.traversal.AnonymousTraversalSource;
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategies;
@@ -66,6 +66,7 @@ import org.codehaus.groovy.control.customizers.SecureASTCustomizer;
 import java.io.Closeable;
 import java.io.File;
 import java.util.*;
+import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 
 /**
@@ -87,27 +88,38 @@ public class ArcadeGraph implements Graph, Closeable {
   //private final   ArcadeVariableFeatures graphVariables = new ArcadeVariableFeatures();
   private final        ArcadeGraphTransaction      transaction;
   protected final      BasicDatabase               database;
+  // SET ON THE FIRST ELEMENT REMOVED THROUGH THIS GRAPH, NEVER RESET (ISSUE #10196): SEE hasRemovedElements()
+  private volatile     boolean                     elementsRemoved;
   private final        boolean                     sharedDatabase;
   protected final      BaseConfiguration           configuration  = new BaseConfiguration();
   private final static Iterator<Vertex>            EMPTY_VERTICES = Collections.emptyIterator();
   private final static Iterator<Edge>              EMPTY_EDGES    = Collections.emptyIterator();
   protected            Features                    features       = new ArcadeGraphFeatures();
+  // NULL BUT FOR THE GRAPH AN IMPORT WRITES THROUGH: SEE openForImport()
+  private final        UnaryOperator<Object>       importedValue;
   private              GremlinLangScriptEngine     gremlinJavaEngine;
-  private              GremlinLangScriptEngine     gremlinJavaAnalysisEngine;
   private              GremlinGroovyScriptEngine   gremlinGroovyEngine;
   private              ServiceRegistry             serviceRegistry;
   private volatile     GraphTraversalSource        traversal;
+  private volatile     GraphTraversalSource        statementTraversal;
   private volatile     Cluster                     cluster;
   private volatile     boolean                     closed;
   private              ImportGremlinPlugin.Builder importPlugin;
 
   static {
-    // ArcadeTraversalStrategies, NOT A PLAIN CLONE: IT KEEPS THE io() PERMISSION STRATEGY OUT OF THE CALLER'S REACH
-    // (withoutStrategies() IS A SOURCE INSTRUCTION ANY REQUEST CAN CARRY)
+    // ArcadeTraversalStrategies, NOT A PLAIN CLONE: IT KEEPS THE io() PERMISSION STRATEGY, THE ROW CAP OF THE USER'S
+    // resultSetLimit, THE TIME LIMIT OF THE REGULAR EXPRESSIONS AND THE TERMINATE/TIME LIMIT CHECK OF THE LOOPS (WITH THE LIMIT ON
+    // THEIR UNROLLING) AND THE LIMITS ON WHAT THE STEPS HOLD ON THE HEAP OUT OF THE CALLER'S REACH (withoutStrategies() IS A SOURCE
+    // INSTRUCTION ANY REQUEST CAN CARRY)
     TraversalStrategies.GlobalCache.registerStrategies(ArcadeGraph.class,
         new ArcadeTraversalStrategies(TraversalStrategies.GlobalCache.getStrategies(Graph.class))//
             .addStrategies(//
                 ArcadeIoRegistrationStrategy.instance(),//
+                ArcadeResultSetLimitStrategy.instance(),//
+                ArcadeRegexStrategy.instance(),//
+                ArcadeLoopGuardStrategy.instance(),//
+                ArcadeRepeatUnrollLimitStrategy.instance(),//
+                ArcadeHeapLimitStrategy.instance(),//
                 new ArcadeTraversalStrategy())//
     );
   }
@@ -127,6 +139,7 @@ public class ArcadeGraph implements Graph, Closeable {
 
     this.database = db;
     this.sharedDatabase = false;
+    this.importedValue = null;
 
     this.transaction = new ArcadeGraphTransaction(this);
     init();
@@ -137,8 +150,19 @@ public class ArcadeGraph implements Graph, Closeable {
   }
 
   protected ArcadeGraph(final BasicDatabase database, final boolean sharedDatabase) {
+    this(database, sharedDatabase, new ArcadeGraphFeatures());
+  }
+
+  protected ArcadeGraph(final BasicDatabase database, final boolean sharedDatabase, final Features features) {
+    this(database, sharedDatabase, features, null);
+  }
+
+  private ArcadeGraph(final BasicDatabase database, final boolean sharedDatabase, final Features features,
+      final UnaryOperator<Object> importedValue) {
     this.database = database;
     this.sharedDatabase = sharedDatabase;
+    this.features = features;
+    this.importedValue = importedValue;
     this.transaction = new ArcadeGraphTransaction(this);
     init();
   }
@@ -164,6 +188,39 @@ public class ArcadeGraph implements Graph, Closeable {
 
   public static ArcadeGraph open(final BasicDatabase database) {
     return new ArcadeGraph(database);
+  }
+
+  /**
+   * Opens a graph that writes into the transaction the database's caller already holds and leaves it for the caller to
+   * resolve (issue #9783). Its {@code features().graph().supportsTransactions()} answers {@code false}, which is what
+   * TinkerPop's bulk readers ({@code GraphMLReader}, {@code GraphSONReader}) read before every {@code graph.tx().commit()}
+   * they issue - per batch and at the end. A plain graph JOINS an active transaction (see
+   * {@link ArcadeGraphTransaction#isOpen()}), so those commits would publish the caller's own pending work and leave them no
+   * transaction to commit or roll back. The database's lifecycle is the caller's too: closing the graph does not close it.
+   */
+  public static ArcadeGraph openInCallerTransaction(final BasicDatabase database) {
+    return new ArcadeGraph(database, true, new ArcadeGraphFeatures(false));
+  }
+
+  /**
+   * Opens the graph one of TinkerPop's bulk readers writes an import through: {@link #open(BasicDatabase)}, or
+   * {@link #openInCallerTransaction} when {@code inCallerTransaction} is set, that stores every property value the reader sets as
+   * {@code importedValue} answers it (issue #15684). The reader hands a vertex or an edge the values it decoded from the file and
+   * leaves no other place to turn one into what the export wrote it from, such as the embedded documents of a list. No other graph
+   * has such a function, so a value set by a traversal is stored as it is given.
+   *
+   * @param importedValue the value to store for a value read from the file, or null to store it as it is
+   */
+  public static ArcadeGraph openForImport(final BasicDatabase database, final boolean inCallerTransaction,
+      final UnaryOperator<Object> importedValue) {
+    // AS open() AND openInCallerTransaction() BUILD THEIRS: A GRAPH IN ITS CALLER'S TRANSACTION DECLARES NO TRANSACTION SUPPORT AND
+    // LEAVES THE DATABASE TO ITS CALLER ON close()
+    return new ArcadeGraph(database, inCallerTransaction, new ArcadeGraphFeatures(!inCallerTransaction), importedValue);
+  }
+
+  /** The value a vertex or an edge of this graph stores for the property value {@code value} it was given. */
+  Object storedValue(final Object value) {
+    return importedValue == null ? value : importedValue.apply(value);
   }
 
   /**
@@ -212,12 +269,43 @@ public class ArcadeGraph implements Graph, Closeable {
   }
 
   /**
+   * The traversal source a statement of the query engine is evaluated with: {@link #traversal()} of a local database, with the
+   * strategy that keeps an {@code io().read()} from committing the transaction the statement runs in (issue #13162, see
+   * {@link ArcadeIoRegistrationStrategy#forStatement()}). Cached as {@link #traversal()} is: building it sorts the strategies.
+   */
+  GraphTraversalSource statementTraversal() {
+    GraphTraversalSource result = statementTraversal;
+    if (result == null) {
+      synchronized (this) {
+        if (closed)
+          throw new IllegalStateException("Graph is closed");
+
+        result = statementTraversal;
+        if (result == null)
+          statementTraversal = result = new GraphTraversalSource(this,
+              traversal().getStrategies().clone().addStrategies(ArcadeIoRegistrationStrategy.forStatement()));
+      }
+    }
+    return result;
+  }
+
+  /**
    * Resolves the traversal source, going through the TinkerPop driver when the remote cluster topology is known and
-   * falling back to the embedded implementation otherwise. Always called under the lock held by {@link #traversal()}.
+   * falling back to the embedded implementation otherwise. A {@link RemoteDatabase} opened by https always uses the
+   * embedded implementation, which works over the database's own https connection: there the writes of a traversal are
+   * part of the graph's transaction and {@code tx().commit()} makes them durable. Always called under the lock held by
+   * {@link #traversal()}.
    */
   private GraphTraversalSource buildTraversal() {
     if (!(database instanceof RemoteDatabase remoteDatabase))
       return Graph.super.traversal();
+
+    // THE DRIVER'S CONNECTION IS NOT AN https ONE: A DATABASE OPENED BY https SENDS EVERYTHING THROUGH ITS OWN CONNECTION
+    if (remoteDatabase.isHttps()) {
+      LogManager.instance().log(this, Level.INFO,
+          "Database '%s' is opened by https: traversals use the HTTP API and not the Gremlin Server", null, database.getName());
+      return Graph.super.traversal();
+    }
 
     // OUTSIDE THE try: A MISCONFIGURED PORT IS THE CALLER'S ERROR, NOT "GREMLIN NOT AVAILABLE ON THE SERVER"
     final int gremlinPort = resolveRemoteGremlinPort(remoteDatabase);
@@ -299,21 +387,14 @@ public class ArcadeGraph implements Graph, Closeable {
       throw Vertex.Exceptions.userSuppliedIdsNotSupported();
     this.tx().readWrite();
 
-    String typeName = ElementHelper.getLabelValue(keyValues).orElse(Vertex.DEFAULT_LABEL);
+    final String label = ElementHelper.getLabelValue(keyValues).orElse(Vertex.DEFAULT_LABEL);
+    // A 'bucket:' LABEL NAMING A BUCKET THAT DOES NOT EXIST, OR THAT NO TYPE OWNS, IS REFUSED BY NAME (#10763)
+    final String bucketName = ArcadeLabels.bucketName(label);
+    final String typeName = ArcadeLabels.typeNameForWrite(database.getSchema(), label);
 
-    final String bucketName;
-    if (typeName.startsWith("bucket:")) {
-      bucketName = typeName.substring("bucket:".length());
-      final DocumentType type = database.getSchema().getTypeByBucketName(bucketName);
-      if (type == null)
-        typeName = null;
-      else
-        typeName = type.getName();
-    } else
-      bucketName = null;
-
+    // getOrCreate: two traversals adding the first vertex of a label concurrently both end with the type (issue #10145)
     if (!this.database.getSchema().existsType(typeName))
-      this.database.getSchema().createVertexType(typeName);
+      this.database.getSchema().getOrCreateVertexType(typeName);
     else if (!(this.database.getSchema().getType(typeName) instanceof VertexType))
       throw new IllegalArgumentException("Type '" + typeName + "' is not a vertex");
 
@@ -419,8 +500,10 @@ public class ArcadeGraph implements Graph, Closeable {
         if (t instanceof EdgeType)
           buckets.addAll(t.getBuckets(true));
 
-      if (buckets.isEmpty())
-        return EMPTY_EDGES;
+      if (buckets.isEmpty()) {
+        final CloseableIterator<Edge> lightweight = lightweightEdges();
+        return lightweight != null ? lightweight : EMPTY_EDGES;
+      }
 
       // BUILD THE QUERY
       final StringBuilder query = new StringBuilder("select from bucket:[");
@@ -438,7 +521,7 @@ public class ArcadeGraph implements Graph, Closeable {
           .filter(a -> a.getIdentity().isEmpty() || database.existsRecord(a.getIdentity().get()))
           .map(result -> (Edge) new ArcadeEdge(this, (com.arcadedb.graph.Edge) result.toElement()))
           .iterator();
-      return closingIterator(base, resultSet);
+      return concat(closingIterator(base, resultSet), lightweightEdges());
 
     }
 
@@ -581,6 +664,8 @@ public class ArcadeGraph implements Graph, Closeable {
       }
       traversal = null;
     }
+    // BOUND TO NO CONNECTION: NOTHING TO CLOSE
+    statementTraversal = null;
 
     closeCluster();
   }
@@ -614,8 +699,72 @@ public class ArcadeGraph implements Graph, Closeable {
     return configuration;
   }
 
+  /** Whether an element was ever removed through this graph: until then no element read asks the transaction (issue #10196). */
+  boolean hasRemovedElements() {
+    return elementsRemoved;
+  }
+
   protected void deleteElement(final ArcadeElement element) {
-    database.deleteRecord(element.getBaseElement().getRecord());
+    elementsRemoved = true;
+    // A LIGHTWEIGHT EDGE HAS NO RECORD TO DELETE: IT IS REMOVED FROM THE TWO VERTICES THAT LIST IT (#9142)
+    if (element.getBaseElement() instanceof LightEdge edge)
+      edge.delete();
+    else {
+      // REMOVING AN ELEMENT THAT IS ALREADY GONE IS A NO-OP, AS IT IS IN TINKERGRAPH: A TRAVERSAL REACHES THE SAME ELEMENT MORE THAN ONCE
+      // (out() from two vertices that share a neighbour, parallel edges, a self-loop, bothE() meeting every edge from both ends) AND
+      // drop() REMOVES IT EACH TIME. A VERTEX DELETE ALSO TAKES ITS EDGES WITH IT, SO AN EDGE CAN BE GONE WITHOUT ITS OWN remove() (#9145)
+      // A REMOTE DATABASE HAS NO LOCAL TRANSACTION TO ASK: THE SERVER APPLIES THE SAME RULE
+      final RID rid = element.getBaseElement().getIdentity();
+      if (rid != null && database instanceof DatabaseInternal internal && internal.getTransaction().isDeletedInTransaction(rid))
+        return;
+      database.deleteRecord(element.getBaseElement().getRecord());
+    }
+  }
+
+  /** The LIGHTWEIGHT edges of the database, which no bucket holds (#9142). The scans open as the iterator is read. */
+  private CloseableIterator<Edge> lightweightEdges() {
+    if (!LightweightEdges.exist(database))
+      return null;
+
+    final CloseableIterator<com.arcadedb.graph.Edge> edges = LightweightEdges.all(database);
+    return new CloseableIterator<>() {
+      @Override
+      public boolean hasNext() {
+        return edges.hasNext();
+      }
+
+      @Override
+      public Edge next() {
+        return new ArcadeEdge(ArcadeGraph.this, edges.next());
+      }
+
+      @Override
+      public void close() {
+        edges.close();
+      }
+    };
+  }
+
+  private static <T> Iterator<T> concat(final CloseableIterator<T> first, final CloseableIterator<T> second) {
+    if (second == null)
+      return first;
+    return new CloseableIterator<>() {
+      @Override
+      public boolean hasNext() {
+        return first.hasNext() || second.hasNext();
+      }
+
+      @Override
+      public T next() {
+        return first.hasNext() ? first.next() : second.next();
+      }
+
+      @Override
+      public void close() {
+        first.close();
+        second.close();
+      }
+    };
   }
 
   public BasicDatabase getDatabase() {
@@ -642,6 +791,22 @@ public class ArcadeGraph implements Graph, Closeable {
     return StringFactory.graphString(this, database.getName());
   }
 
+  /** How many neighbours an adjacency step walks between two checks of the statement's termination. */
+  static final int TERMINATION_CHECK_INTERVAL = 4096;
+
+  /**
+   * Fails the traversal if the statement it runs for was terminated (issue #9689). The traversal's scans already check
+   * through the SQL steps that feed {@code g.V()} and {@code g.E()}; this is for the work they do not see, the adjacency
+   * steps ({@code out()}, {@code bothE()}, ...) and the iteration of the result, which a deep or repeated traversal
+   * spends all its time in. Cooperative, like every other check: {@code Thread.interrupt()} would close the database
+   * files of a thread caught doing I/O.
+   */
+  static void checkNotTerminated() {
+    final RunningQuery runningQuery = RunningQuery.current();
+    if (runningQuery != null)
+      runningQuery.checkNotTerminated("the gremlin traversal");
+  }
+
   public static com.arcadedb.graph.Vertex.DIRECTION mapDirection(final Direction direction) {
     return switch (direction) {
       case OUT -> com.arcadedb.graph.Vertex.DIRECTION.OUT;
@@ -652,30 +817,6 @@ public class ArcadeGraph implements Graph, Closeable {
 
   public GremlinLangScriptEngine getGremlinJavaEngine() {
     return gremlinJavaEngine;
-  }
-
-  /**
-   * Returns a Java Gremlin engine used only for idempotency analysis ({@link com.arcadedb.query.QueryEngine#analyze}).
-   * Unlike the execution engine, it tolerates unbound parameters (e.g. {@code has('id', p0)} with no bindings) by
-   * resolving every variable to {@code null} via TinkerPop's {@link VariableResolver.NullVariableResolver}. The
-   * traversal shape is preserved, which is all that is needed to classify a query as read/write. See issue #5187:
-   * on an HA follower {@code RaftReplicatedDatabase.command()} analyzes the statement without the parameter bindings,
-   * so a strict resolver would throw {@code VariableResolverException} before the command could run or be forwarded.
-   */
-  public GremlinLangScriptEngine getGremlinJavaAnalysisEngine() {
-    if (gremlinJavaAnalysisEngine == null) {
-      synchronized (this) {
-        if (gremlinJavaAnalysisEngine == null) {
-          final Customizer[] importCustomizers = importPlugin.create().getCustomizers().orElse(new Customizer[0]);
-          final Customizer[] customizers = Arrays.copyOf(importCustomizers, importCustomizers.length + 1);
-          customizers[importCustomizers.length] = new VariableResolverCustomizer(
-              params -> VariableResolver.NullVariableResolver.instance());
-          gremlinJavaAnalysisEngine = new GremlinLangScriptEngine(customizers);
-          gremlinJavaAnalysisEngine.getFactory().setCustomizerManager(new DefaultGremlinScriptEngineManager());
-        }
-      }
-    }
-    return gremlinJavaAnalysisEngine;
   }
 
   public boolean isGremlinGroovyEngineUsed() {

@@ -22,21 +22,23 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
-import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.*;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.DateUtils;
+import com.arcadedb.utility.DurationArithmetic;
+import com.arcadedb.utility.NumberUtils;
 
-import com.arcadedb.query.sql.executor.ResultSet;
-
+import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.MathContext;
 import java.math.RoundingMode;
-import java.time.Duration;
-import java.time.temporal.ChronoUnit;
+import java.time.temporal.TemporalAmount;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -44,6 +46,17 @@ public class MathExpression extends SimpleNode {
   private static final Object               NULL_VALUE       = new Object();
   public            List<MathExpression> childExpressions = new ArrayList<MathExpression>();
   public final      List<Operator>       operators        = new ArrayList<>();
+
+  /**
+   * Whether a NULL on the other side of {@code +} or {@code -} makes the result NULL: SQL three-valued arithmetic for the scalar
+   * operands (a number, a date/time, a duration, or NULL itself), so {@code i - 4 < 6} is unknown for a NULL {@code i} as
+   * {@code i * 1 < 6} already was (#10186). A string, a list or a map keeps treating the NULL as absent, which is what
+   * concatenating into them needs. The list is deliberately the arithmetic types: any other value (a boolean, a binary, a
+   * record) is not added to anything by {@code +}, it is concatenated, so it keeps the concatenation behavior.
+   */
+  static boolean nullAbsorbing(final Object other) {
+    return other == null || other instanceof Number || other instanceof TemporalAmount || DateUtils.isDate(other);
+  }
 
   /**
    * Extracts a scalar value from a ResultSet for use in arithmetic operations.
@@ -61,7 +74,7 @@ public class MathExpression extends SimpleNode {
    * @param value the value to potentially extract from
    * @return the extracted scalar value, or the original value if extraction is not applicable
    */
-  private static Object extractScalarFromResultSet(Object value) {
+  static Object extractScalarFromResultSet(Object value) {
     if (value instanceof ResultSet resultSet && resultSet instanceof InternalResultSet internalResultSet) {
       // Check if we can extract a single scalar value
       if (internalResultSet.countEntries() == 1) {
@@ -161,6 +174,10 @@ public class MathExpression extends SimpleNode {
         if (left == null || right == null) {
           return null;
         }
+        // a duration scaled by a number (issue #12295)
+        final Object duration = DurationArithmetic.multiply(left, right);
+        if (duration != DurationArithmetic.NOT_APPLICABLE)
+          return duration;
         return super.apply(left, right);
       }
     }, SLASH(10) {
@@ -231,6 +248,7 @@ public class MathExpression extends SimpleNode {
       @Override
       public Number apply(final BigDecimal left, final BigDecimal right) {
         checkDivisorNotZero(this, right.signum() == 0);
+        checkScalesCanBeAligned(this, left, right);
 
         BigDecimal quotient;
         try {
@@ -258,6 +276,10 @@ public class MathExpression extends SimpleNode {
         if (left == null || right == null) {
           return null;
         }
+        // a duration divided by a number, or by another duration (issue #12295)
+        final Object duration = DurationArithmetic.divide(left, right);
+        if (duration != DurationArithmetic.NOT_APPLICABLE)
+          return duration;
         return super.apply(left, right);
       }
 
@@ -287,6 +309,7 @@ public class MathExpression extends SimpleNode {
       @Override
       public Number apply(final BigDecimal left, final BigDecimal right) {
         checkDivisorNotZero(this, right.signum() == 0);
+        checkScalesCanBeAligned(this, left, right);
         return left.remainder(right);
       }
 
@@ -294,6 +317,9 @@ public class MathExpression extends SimpleNode {
       public Object apply(final Object left, final Object right) {
         if (left == null || right == null)
           return null;
+        final Object duration = DurationArithmetic.remainder(left, right);
+        if (duration != DurationArithmetic.NOT_APPLICABLE)
+          return duration;
         return super.apply(left, right);
       }
 
@@ -325,30 +351,38 @@ public class MathExpression extends SimpleNode {
 
       @Override
       public Number apply(final BigDecimal left, final BigDecimal right) {
+        checkScalesCanBeAligned(this, left, right);
         return left.add(right);
       }
 
       @Override
       public Object apply(final Object left, final Object right) {
-        if (left == null && right == null)
-          return null;
-        else if (left == null)
-          return right;
-        else if (right == null)
-          return left;
-        else if (left instanceof Number && right instanceof Number)
+        if (left == null || right == null) {
+          // Arithmetic with a NULL is NULL, as `*`, `/` and `%` answer; concatenating a string, a list or a map keeps treating
+          // a NULL as absent (#10186)
+          final Object other = left == null ? right : left;
+          return nullAbsorbing(other) ? null : other;
+        } else if (left instanceof Number && right instanceof Number)
           return super.apply(left, right);
-        else if (DateUtils.isDate(left) || DateUtils.isDate(right)) {
-          final ChronoUnit highestPrecision = DateUtils.getHigherPrecision(left, right);
-          final Long leftAsLong = DateUtils.dateTimeToTimestamp(left, highestPrecision);
-          final Long rightAsLong = DateUtils.dateTimeToTimestamp(right, highestPrecision);
 
-          final Number r = apply(leftAsLong, rightAsLong);
-          return Duration.of(r.longValue(), highestPrecision);
-        } else if (left instanceof Collection<?> leftColl) {
-          final Collection<Object> coll = copyOf(leftColl);
+        // A duration plus a number of seconds or another duration, a datetime plus a duration or a number of milliseconds. The
+        // datetime used to be summed with the other operand as epoch counts into a duration from 1970, and a duration fell through
+        // to the string concatenation below (issue #12295)
+        if (DurationArithmetic.involves(left, right)) {
+          final Object result = DurationArithmetic.plus(left, right);
+          if (result != DurationArithmetic.NOT_APPLICABLE)
+            return result;
+        }
+
+        // A list stored as ARRAY_OF_LONGS / ARRAY_OF_DOUBLES (a numeric list nested in an HTTP parameter) is a primitive array: it
+        // is the list it holds, on either side, not a value to concatenate as text or add as one element (issue #12896)
+        if (left instanceof Collection<?> || MultiValue.isSequenceArray(left)) {
+          final Collection<Object> coll = left instanceof Collection<?> leftColl ? copyOf(leftColl) :
+              new ArrayList<>(MultiValue.getMultiValueAsList(left));
           if (right instanceof Collection<?> coll2)
             coll.addAll(coll2);
+          else if (MultiValue.isSequenceArray(right))
+            coll.addAll(MultiValue.getMultiValueAsList(right));
           else
             coll.add(right);
           return coll;
@@ -374,7 +408,8 @@ public class MathExpression extends SimpleNode {
           }
           return mapLeft;
         }
-        return String.valueOf(left) + right;
+        // A BINARY or ARRAY_OF_* operand is its text as asString() reads it, never the JVM identity "[B@..." (issue #14950)
+        return SQLMethodAsString.toText(left) + SQLMethodAsString.toText(right);
       }
     },
 
@@ -406,41 +441,42 @@ public class MathExpression extends SimpleNode {
 
       @Override
       public Number apply(final BigDecimal left, final BigDecimal right) {
+        checkScalesCanBeAligned(this, left, right);
         return left.subtract(right);
       }
 
       @Override
       public Object apply(final Object left, final Object right) {
+        // Arithmetic with a NULL is NULL, unary minus included (`-x` is `0 - x`), as `*`, `/` and `%` answer; `list - null` and
+        // `map - null` keep the collection (#10186, #8303)
+        if ((left == null || right == null) && nullAbsorbing(left == null ? right : left))
+          return null;
+
         Object result = null;
-        if (left == null && right == null) {
-          result = null;
-        } else if (left instanceof Number && right == null) {
-          result = left;
-        } else if (right instanceof Number number && left == null) {
-          result = apply(0, this, number);
-        } else if (left instanceof Number number && right instanceof Number number1) {
+        if (left instanceof Number number && right instanceof Number number1) {
           result = apply(number, this, number1);
-        } else if (DateUtils.isDate(left) || DateUtils.isDate(right)) {
-          if (left == null || right == null) {
-            // mirrors the Number branch above: `date - null` keeps the date (as `date + null` and `number - null`
-            // already do), and `null - date` has no meaningful negative of a date to fall back to, so it stays null
-            result = left;
-          } else {
-            final ChronoUnit highestPrecision = DateUtils.getHigherPrecision(left, right);
-            final Long leftAsLong = DateUtils.dateTimeToTimestamp(left, highestPrecision);
-            final Long rightAsLong = DateUtils.dateTimeToTimestamp(right, highestPrecision);
-            final Number r = apply(leftAsLong, rightAsLong);
-            result = Duration.of(r.longValue(), highestPrecision);
-          }
-        } else if (left instanceof Collection<?> leftColl) {
-          final Collection<Object> coll = copyOf(leftColl);
-          coll.remove(right);
+        } else if (DurationArithmetic.involves(left, right)) {
+          // two datetimes: their exact difference (issue #10206); a duration minus a number of seconds or another duration, a
+          // datetime minus a duration or a number of milliseconds (issue #12295)
+          result = DurationArithmetic.minus(left, right);
+          if (result == DurationArithmetic.NOT_APPLICABLE)
+            result = null;
+        } else if (left instanceof Collection<?> || MultiValue.isSequenceArray(left)) {
+          // the first item equal under the membership key of remove() and set(): [1L, 2L] - 1 takes the 1 an openCypher list holds
+          // (issue #11774). An ARRAY_OF_LONGS / ARRAY_OF_DOUBLES value is the list it holds (issue #12896)
+          final Collection<Object> coll = left instanceof Collection<?> leftColl ? copyOf(leftColl) :
+              new ArrayList<>(MultiValue.getMultiValueAsList(left));
+          for (final Iterator<Object> it = coll.iterator(); it.hasNext(); )
+            if (MultiValue.sameItem(right, it.next())) {
+              it.remove();
+              break;
+            }
           return coll;
         } else if (left instanceof Map<?, ?> leftMap) {
           final Map<Object, Object> mapLeft = copyOf(leftMap);
 
           // a null right operand (a null literal or a missing field) falls through every arm and answers the map
-          // unchanged, as `map + null`, `date - null`, `number - null` and `list - null` do (#8303)
+          // unchanged, as `map + null` and `list - null` do (#8303)
           if (right instanceof Map<?, ?> mapRight) {
             for (final Map.Entry<?, ?> entry : mapRight.entrySet()) {
               final Object key = entry.getKey();
@@ -632,16 +668,7 @@ public class MathExpression extends SimpleNode {
 
       @Override
       public Object apply(final Object left, final Object right) {
-        if (left == null && right == null) {
-          return null;
-        }
-        if (left instanceof Number number && right == null) {
-          return apply(number, this, 0);
-        }
-        if (right instanceof Number number && left == null) {
-          return apply(0, this, number);
-        }
-
+        // a NULL operand is NULL, as for `&` and the shifts, not a 0 (#10186)
         if (left instanceof Number number && right instanceof Number number1) {
           return apply(number, this, number1);
         }
@@ -678,10 +705,10 @@ public class MathExpression extends SimpleNode {
       }
 
       public Object apply(final Object left, final Object right) {
-        if (left == null && right == null) {
+        // a NULL operand is NULL, as for `&` and the shifts, not a 0 (#10186)
+        if (left == null || right == null)
           return null;
-        }
-        return super.apply(left == null ? 0 : left, right == null ? 0 : right);
+        return super.apply(left, right);
       }
 
     },
@@ -802,9 +829,12 @@ public class MathExpression extends SimpleNode {
         else if (b instanceof Double)
           // The decimal form, not .doubleValue(), which would carry the single precision error along (issue #7609).
           return operation.apply(Type.widenFloat(float1), b.doubleValue());
-        else if (b instanceof BigDecimal decimal)
-          return operation.apply(Type.floatToBigDecimal(float1), decimal);
-        else if (b instanceof BigInteger bigInteger) {
+        else if (b instanceof BigDecimal decimal) {
+          // NaN and the infinities have no BigDecimal form: they meet the decimal in double (issue #8872)
+          if (Float.isFinite(float1))
+            return operation.apply(Type.floatToBigDecimal(float1), decimal);
+          return operation.apply(Type.widenFloat(float1), decimal.doubleValue());
+        } else if (b instanceof BigInteger bigInteger) {
           // floatToBigDecimal() throws NumberFormatException on NaN/Infinity, which BigDecimal cannot represent,
           // so a non-finite float meets the BigInteger in double instead - the same guard Type's own Float/
           // BigInteger arm carries (#7669).
@@ -818,9 +848,12 @@ public class MathExpression extends SimpleNode {
           return operation.apply(a.doubleValue(), Type.widenFloat(float2));
         else if (b instanceof Byte || b instanceof Short || b instanceof Integer || b instanceof Long || b instanceof Double)
           return operation.apply(a.doubleValue(), b.doubleValue());
-        else if (b instanceof BigDecimal decimal)
-          return operation.apply(BigDecimal.valueOf(double1), decimal);
-        else if (b instanceof BigInteger bigInteger) {
+        else if (b instanceof BigDecimal decimal) {
+          // NaN and the infinities have no BigDecimal form: they meet the decimal in double (issue #8872)
+          if (Double.isFinite(double1))
+            return operation.apply(BigDecimal.valueOf(double1), decimal);
+          return operation.apply(double1, decimal.doubleValue());
+        } else if (b instanceof BigInteger bigInteger) {
           // Same non-finite guard as the Float arm above: BigDecimal.valueOf(double) throws on NaN/Infinity.
           if (Double.isFinite(double1))
             return operation.apply(BigDecimal.valueOf(double1), new BigDecimal(bigInteger));
@@ -836,11 +869,15 @@ public class MathExpression extends SimpleNode {
           return operation.apply(bigDecimal, new BigDecimal(short1));
         else if (b instanceof Byte byte1)
           return operation.apply(bigDecimal, new BigDecimal(byte1.intValue()));
-        else if (b instanceof Float float1)
-          return operation.apply(bigDecimal, Type.floatToBigDecimal(float1));
-        else if (b instanceof Double double1)
-          return operation.apply(bigDecimal, BigDecimal.valueOf(double1));
-        else if (b instanceof BigDecimal decimal)
+        else if (b instanceof Float float1) {
+          if (Float.isFinite(float1))
+            return operation.apply(bigDecimal, Type.floatToBigDecimal(float1));
+          return operation.apply(bigDecimal.doubleValue(), Type.widenFloat(float1));
+        } else if (b instanceof Double double1) {
+          if (Double.isFinite(double1))
+            return operation.apply(bigDecimal, BigDecimal.valueOf(double1));
+          return operation.apply(bigDecimal.doubleValue(), double1);
+        } else if (b instanceof BigDecimal decimal)
           return operation.apply(bigDecimal, decimal);
         else if (b instanceof BigInteger bigInteger)
           return operation.apply(bigDecimal, new BigDecimal(bigInteger));
@@ -888,6 +925,20 @@ public class MathExpression extends SimpleNode {
     }
 
     /**
+     * {@code +}, {@code -}, {@code %} and {@code /} of two decimals bring them to a common scale, so the work of the operator
+     * grows with the gap between the two scales. Decimals read from text, a JSON number or a gRPC message are held to a bound on
+     * their own scale ({@link NumberUtils#MAX_DECIMAL_SCALE}); this holds the operands that reach the operator another way (a
+     * stored value, a binary parameter, the result of a product) to the matching bound on the gap, whatever their origin.
+     * {@code *} adds the scales and is not asked.
+     */
+    private static void checkScalesCanBeAligned(final Operator op, final BigDecimal left, final BigDecimal right) {
+      if (!NumberUtils.hasAlignableScales(left, right))
+        throw new ArithmeticErrorException(
+            "Decimal operands out of range for " + (op == REM ? "%" : op == SLASH ? "/" : op == PLUS ? "+" : "-") + ": the scales "
+                + left.scale() + " and " + right.scale() + " are more than " + NumberUtils.MAX_DECIMAL_SCALE_SPREAD + " apart");
+    }
+
+    /**
      * 64-bit {@code +}, {@code -}, {@code *} and {@code /} that fail on overflow instead of wrapping around with
      * two's-complement semantics (issue #5647), mirroring what the Cypher engine has done since #5164.
      * <p>
@@ -917,6 +968,37 @@ public class MathExpression extends SimpleNode {
     public int getPriority() {
       return priority;
     }
+
+    /**
+     * {@link #apply(Object, Object)} for a running query: the text, list or map {@code +} builds is held to the query's limits.
+     */
+    public Object applyWithin(final CommandContext context, final Object left, final Object right) {
+      if (this == PLUS && left != null && right != null && !(left instanceof Number && right instanceof Number))
+        checkResultSize(context, left, right);
+      return apply(left, right);
+    }
+
+    private static void checkResultSize(final CommandContext context, final Object left, final Object right) {
+      if (left instanceof String leftText && right instanceof String rightText) {
+        ExpressionHeapLimit.checkText(context, "string concatenation", (long) leftText.length() + rightText.length());
+        return;
+      }
+      if (left instanceof Collection<?> || MultiValue.isSequenceArray(left))
+        ExpressionHeapLimit.checkElements(context, "list concatenation", sizeOf(left) + sizeOf(right));
+      else if (left instanceof Map<?, ?> map)
+        ExpressionHeapLimit.checkElements(context, "map concatenation", map.size() + sizeOf(right));
+      else
+        ExpressionHeapLimit.checkText(context, "string concatenation",
+            ExpressionHeapLimit.textLength(context, left) + ExpressionHeapLimit.textLength(context, right));
+    }
+
+    private static long sizeOf(final Object value) {
+      if (value instanceof Collection<?> collection)
+        return collection.size();
+      if (value instanceof Map<?, ?> map)
+        return map.size();
+      return value.getClass().isArray() ? Array.getLength(value) : 1L;
+    }
   }
 
   public MathExpression() {
@@ -942,7 +1024,7 @@ public class MathExpression extends SimpleNode {
       if (operators.getFirst() == Operator.NULL_COALESCING && leftValue != null)
         return leftValue;
       final Object rightValue = extractScalarFromResultSet(childExpressions.get(1).execute(currentRecord, context));
-      return operators.getFirst().apply(leftValue, rightValue);
+      return operators.getFirst().applyWithin(context, leftValue, rightValue);
     }
 
     return calculateWithOpPriority(currentRecord, context);
@@ -963,7 +1045,7 @@ public class MathExpression extends SimpleNode {
       if (operators.getFirst() == Operator.NULL_COALESCING && leftValue != null)
         return leftValue;
       final Object rightValue = extractScalarFromResultSet(childExpressions.get(1).execute(currentRecord, context));
-      return operators.getFirst().apply(leftValue, rightValue);
+      return operators.getFirst().applyWithin(context, leftValue, rightValue);
     }
 
     return calculateWithOpPriority(currentRecord, context);
@@ -988,7 +1070,7 @@ public class MathExpression extends SimpleNode {
         right = right == NULL_VALUE ? null : right;
         Object left = valuesStack.poll();
         left = left == NULL_VALUE ? null : left;
-        final Object calculatedValue = operatorsStack.poll().apply(left, right);
+        final Object calculatedValue = operatorsStack.poll().applyWithin(context, left, right);
         valuesStack.push(calculatedValue == null ? NULL_VALUE : calculatedValue);
       }
       operatorsStack.push(nextOperator);
@@ -996,7 +1078,7 @@ public class MathExpression extends SimpleNode {
       valuesStack.push(rightValue == null ? NULL_VALUE : rightValue);
     }
 
-    return iterateOnPriorities(valuesStack, operatorsStack);
+    return iterateOnPriorities(valuesStack, operatorsStack, context);
   }
 
   private Object calculateWithOpPriority(final Identifiable currentRecord, final CommandContext context) {
@@ -1018,7 +1100,7 @@ public class MathExpression extends SimpleNode {
         right = right == NULL_VALUE ? null : right;
         Object left = valuesStack.poll();
         left = left == NULL_VALUE ? null : left;
-        final Object calculatedValue = operatorsStack.poll().apply(left, right);
+        final Object calculatedValue = operatorsStack.poll().applyWithin(context, left, right);
         valuesStack.push(calculatedValue == null ? NULL_VALUE : calculatedValue);
       }
       operatorsStack.push(nextOperator);
@@ -1026,16 +1108,18 @@ public class MathExpression extends SimpleNode {
       valuesStack.push(rightValue == null ? NULL_VALUE : rightValue);
     }
 
-    return iterateOnPriorities(valuesStack, operatorsStack);
+    return iterateOnPriorities(valuesStack, operatorsStack, context);
   }
 
-  private Object iterateOnPriorities(Deque values, Deque<Operator> operators) {
+  private Object iterateOnPriorities(Deque values, Deque<Operator> operators, final CommandContext context) {
     while (true) {
       if (values.isEmpty()) {
         return null;
       }
       if (values.size() == 1) {
-        return values.getFirst();
+        // the stack holds NULL_VALUE for a null, which must not leak out as the result of `a + b * c` with a null operand
+        final Object result = values.getFirst();
+        return result == NULL_VALUE ? null : result;
       }
 
       final Deque valuesStack = new ArrayDeque<>();
@@ -1052,7 +1136,7 @@ public class MathExpression extends SimpleNode {
           right = right == NULL_VALUE ? null : right;
           Object left = valuesStack.poll();
           left = left == NULL_VALUE ? null : left;
-          final Object calculatedValue = operatorsStack.poll().apply(left, right);
+          final Object calculatedValue = operatorsStack.poll().applyWithin(context, left, right);
           valuesStack.push(calculatedValue == null ? NULL_VALUE : calculatedValue);
         }
         operatorsStack.push(nextOperator);
@@ -1063,7 +1147,7 @@ public class MathExpression extends SimpleNode {
         right = right == NULL_VALUE ? null : right;
         Object left = valuesStack.poll();
         left = left == NULL_VALUE ? null : left;
-        final Object val = operatorsStack.poll().apply(left, right);
+        final Object val = operatorsStack.poll().applyWithin(context, left, right);
         valuesStack.push(val == null ? NULL_VALUE : val);
       }
 
@@ -1162,11 +1246,11 @@ public class MathExpression extends SimpleNode {
 
   public Iterable<Record> executeIndexedFunction(final FromClause target, final CommandContext context,
       final BinaryCompareOperator operator,
-      final Object right) {
+      final Object right, final IndexedFunctionPushdown pushdown) {
     if (this.childExpressions.size() != 1) {
       return null;
     }
-    return this.childExpressions.getFirst().executeIndexedFunction(target, context, operator, right);
+    return this.childExpressions.getFirst().executeIndexedFunction(target, context, operator, right, pushdown);
   }
 
   public Object getIndexedFunctionScoringExplain(final FromClause target, final CommandContext context,
@@ -1237,11 +1321,21 @@ public class MathExpression extends SimpleNode {
     return false;
   }
 
+  /**
+   * @see Expression#isPlainMemberRead()
+   */
+  public boolean isPlainMemberRead() {
+    if (this.childExpressions != null && childExpressions.size() == 1)
+      return childExpressions.getFirst().isPlainMemberRead();
+
+    return false;
+  }
+
   public boolean isExpand() {
     for (final MathExpression expr : this.childExpressions) {
       if (expr.isExpand()) {
         if (this.childExpressions.size() > 1) {
-          throw new CommandExecutionException("Cannot calculate expand() with other expressions");
+          throw new CommandSemanticException("Cannot calculate expand() with other expressions");
         }
         return true;
       }
@@ -1255,6 +1349,17 @@ public class MathExpression extends SimpleNode {
   public boolean isEarlyCalculated(final CommandContext context) {
     for (final MathExpression exp : childExpressions) {
       if (!exp.isEarlyCalculated(context))
+        return false;
+    }
+    return true;
+  }
+
+  /**
+   * @see Expression#isIndexKeyResolvable(CommandContext) for what an index key is and what it is not.
+   */
+  public boolean isIndexKeyResolvable(final CommandContext context) {
+    for (final MathExpression exp : childExpressions) {
+      if (!exp.isIndexKeyResolvable(context))
         return false;
     }
     return true;
@@ -1311,10 +1416,12 @@ public class MathExpression extends SimpleNode {
 
         final SimpleNode splitResult = expr.splitForAggregation(aggregateProj, context);
         if (splitResult instanceof MathExpression res) {
-          if (res.isEarlyCalculated(context) || res.isAggregate(context)) {
+          // an operand that was split read an aggregate and now reads its alias, even when the alias is read through a
+          // CASE or a condition that does not count as early calculated: CASE WHEN count(*) = 2 THEN 1 ELSE 0 END + 1 (#14846)
+          if (res != expr || res.isEarlyCalculated(context) || res.isAggregate(context)) {
             result.childExpressions.add(res);
           } else {
-            throw new CommandExecutionException("Cannot mix aggregate and single record attribute values in the same projection");
+            throw new CommandSemanticException("Cannot mix aggregate and single record attribute values in the same projection");
           }
         } else if (splitResult instanceof Expression expression) {
           result.childExpressions.add(expression.mathExpression);//this comes from a splitted aggregate function
@@ -1330,13 +1437,17 @@ public class MathExpression extends SimpleNode {
     throw new UnsupportedOperationException("multiple math expressions do not allow plain aggregation");
   }
 
+  /**
+   * Creates the empty instance {@link #copy()} fills in. A subclass that inherits {@code copy()} overrides it to keep the
+   * runtime type of the copy. It replaces a reflective lookup of the no-arg constructor, which fails in the GraalVM native
+   * image, where no parser constructor is registered for reflection (#9495).
+   */
+  protected MathExpression newInstance() {
+    return new MathExpression();
+  }
+
   public MathExpression copy() {
-    MathExpression result = null;
-    try {
-      result = getClass().getConstructor().newInstance();
-    } catch (final Exception e) {
-      throw new ArcadeDBException(e);
-    }
+    final MathExpression result = newInstance();
     result.childExpressions = childExpressions.stream().map(x -> x.copy()).collect(Collectors.toList());
     result.operators.addAll(operators);
     return result;
@@ -1371,10 +1482,19 @@ public class MathExpression extends SimpleNode {
 
   public void applyRemove(final ResultInternal result, final CommandContext context) {
     if (childExpressions.size() != 1)
-      throw new CommandExecutionException("cannot apply REMOVE " + this);
+      throw new CommandSemanticException("cannot apply REMOVE " + this);
 
     childExpressions.getFirst().applyRemove(result, context);
   }
+
+  /**
+   * Stores {@code value} where this expression reads from. Answers false, and stores nothing, when it is not the plain read of a
+   * place that can be written (issue #12896, see {@link BaseExpression#writeBack}).
+   */
+  public boolean writeBack(final ResultInternal result, final Object value, final CommandContext context) {
+    return childExpressions.size() == 1 && operators.isEmpty() && childExpressions.getFirst().writeBack(result, value, context);
+  }
+
   @Override
   public Map<String, Object> toJSON() {
     final Map<String, Object> json = super.toJSON();

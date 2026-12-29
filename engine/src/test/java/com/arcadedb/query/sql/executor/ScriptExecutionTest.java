@@ -220,7 +220,7 @@ class ScriptExecutionTest extends TestHelper {
 
     // AVOID RETRY, EXPECTING TO MISS SOME UPDATES
     database.transaction(() ->
-      database.newDocument(typeName).set("id", 0).save());
+      database.newDocument(typeName).set("id", 0, "attempt", 0).save()); // attempt + 1 IS NULL ON A MISSING attempt (#10186)
 
     final int TOTAL = 1000;
     String script = """
@@ -276,7 +276,7 @@ class ScriptExecutionTest extends TestHelper {
 
     // AVOID RETRY, EXPECTING TO MISS SOME UPDATES
     database.transaction(() ->
-      database.newDocument(typeName).set("id", 0).save());
+      database.newDocument(typeName).set("id", 0, "attempt", 0).save()); // attempt + 1 IS NULL ON A MISSING attempt (#10186)
 
     String script = """
         LET $retries = 0;
@@ -482,7 +482,8 @@ class ScriptExecutionTest extends TestHelper {
 
       ResultSet rs = database.command("sqlscript", script);
       Result item = rs.next();
-      assertThat((Integer) item.getProperty("result")).isEqualTo(8);
+      // sqrt() of an integral value is a Double since issue #11047
+      assertThat(item.<Number>getProperty("result").doubleValue()).isEqualTo(8.0);
 
       rs.close();
     });
@@ -564,5 +565,39 @@ class ScriptExecutionTest extends TestHelper {
 
   private SQLFunction defineThrowCME() {
     return new SQLFunctionThrowCME();
+  }
+
+  // ---- #9454: FOREACH over a null source ----
+  // FOREACH over a source that evaluates to null (e.g. a variable that is not set) threw a bare NullPointerException.
+  // It must iterate zero times instead.
+
+  /** Regression test for issue #9454. */
+  @Test
+  void foreachOverUnsetVariableIteratesNothing() {
+    database.getSchema().createDocumentType("Dst");
+
+    database.command("sqlscript", """
+        foreach ($p IN $notSet) {
+          insert into Dst set id = 1;
+        }
+        """);
+
+    assertThat(database.countType("Dst", true)).isZero();
+  }
+
+  /** Regression test for issue #9454. */
+  @Test
+  void foreachOverNonNullSourceStillIterates() {
+    database.getSchema().createDocumentType("Dst");
+
+    database.command("sqlscript", """
+        begin;
+        foreach ($p IN [1, 2, 3]) {
+          insert into Dst set id = $p;
+        }
+        commit;
+        """);
+
+    assertThat(database.countType("Dst", true)).isEqualTo(3);
   }
 }

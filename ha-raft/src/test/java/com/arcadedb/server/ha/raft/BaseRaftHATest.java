@@ -23,9 +23,11 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.BaseGraphServerTest;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.ServerPlugin;
+import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.utility.FileUtils;
 
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
@@ -40,14 +42,21 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.logging.Level;
+
+import static org.awaitility.Awaitility.await;
 
 /**
  * Base class for Raft HA integration tests.
@@ -60,7 +69,7 @@ public abstract class BaseRaftHATest extends BaseGraphServerTest {
   // (issues #6267 and #6343).
   //
   // The 120s was a reaction to two CI runs (31578870619, 31587763511) in which
-  // Issue5410AbandonedTicketReleaseIT stalled for the ENTIRE poll budget - once at 30s, once at 60s -
+  // AbandonedTicketReleaseIT stalled for the ENTIRE poll budget - once at 30s, once at 60s -
   // immediately after RaftMigrationCompactionRaceIT (a 72k-record, 24-compaction-round, 12-writer-thread IT)
   // ran in the same shared, reused JVM fork (failsafe reuseForks=true/forkCount=1 for the whole module). The
   // stalls were real, not a log-flush artifact, and never reproduced in isolation. The suspected cause was
@@ -84,7 +93,7 @@ public abstract class BaseRaftHATest extends BaseGraphServerTest {
   // 2026-08-18 and 2026-08-26 - every one of them after #6267's merge, 238 tests each, all 123 IT classes in
   // every run - and again NOT ONE wait reached the report threshold, now 5s rather than 10s. Sampled every
   // fifth run of the 200 the API still had logs for, so the sample spans the whole window rather than one
-  // quiet stretch of it. The corroboration is sharper than last time: Issue5410AbandonedTicketReleaseIT, the
+  // quiet stretch of it. The corroboration is sharper than last time: AbandonedTicketReleaseIT, the
   // class whose stalls bought the original 120s, now takes 13.2-17.0s WALL CLOCK for the ENTIRE class over
   // those 40 runs - cluster startup, three-node replication and teardown included - so the wait that once
   // consumed 60s of budget cannot now be consuming even a fifth of 15s.
@@ -102,7 +111,7 @@ public abstract class BaseRaftHATest extends BaseGraphServerTest {
   //
   // Both of those measurements are indirect - they say no wait CROSSED a threshold. A later experiment for
   // issue #6343 measured the wait itself, by running the lane with the report threshold at 1ms so every wait
-  // printed its duration: Issue5410AbandonedTicketReleaseIT's awaitValue satisfied in 252 ms and then 1 ms
+  // printed its duration: AbandonedTicketReleaseIT's awaitValue satisfied in 252 ms and then 1 ms
   // (run 33074663154). The budget here is sixty times the wait it exists for, which is the number that should
   // be reassuring rather than the absence of report lines.
   //
@@ -337,6 +346,22 @@ public abstract class BaseRaftHATest extends BaseGraphServerTest {
       FileUtils.deleteRecursively(new File(rootPath, "raft-storage-" + peerIdForIndex(i)));
   }
 
+  /**
+   * The teardown stops every server back to back, so the leader is typically stopped milliseconds after a follower,
+   * which still counts as reachable and is picked as the target of the shutdown hand-off (issue #12240): the transfer
+   * to a node that is gone costs its whole slice of the budget (2.5 s by default) per test. A test that stops a server
+   * itself, before the teardown, still gets the hand-off; only the teardown turns it off.
+   */
+  @Override
+  protected void stopServers() {
+    final ArcadeDBServer[] servers = getServers();
+    if (servers != null)
+      for (final ArcadeDBServer server : servers)
+        if (server != null)
+          server.getConfiguration().setValue(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN, false);
+    super.stopServers();
+  }
+
   @Override
   protected String getServerAddresses() {
     // For Raft HA, the server list uses host:raftPort:httpPort so that follower nodes can
@@ -378,10 +403,43 @@ public abstract class BaseRaftHATest extends BaseGraphServerTest {
         continue;
       final Map<RaftPeerId, String> httpAddresses = plugin.getRaftHAServer().getHttpAddresses();
       for (int j = 0; j < getServerCount(); j++) {
+        // A peer that is down keeps the address it had: a stopped server reports no port to replace it with
+        final ArcadeDBServer peer = getServer(j);
+        if (peer == null || !peer.isStarted() || peer.getHttpServer() == null || peer.getHttpServer().getPort() <= 0)
+          continue;
         final RaftPeerId peerId = RaftPeerId.valueOf(peerIdForIndex(j));
-        httpAddresses.put(peerId, "localhost:" + getServer(j).getHttpServer().getPort());
+        httpAddresses.put(peerId, "localhost:" + peer.getHttpServer().getPort());
       }
     }
+  }
+
+  /**
+   * Starts a stopped server again and then patches every node's HTTP-address map with the ports the servers bound.
+   * Every restart in a subclass goes through here, never through a bare {@code getServer(i).start()}:
+   * {@code HardcodedTestServerPortsTest} flags one.
+   * <p>
+   * The restarted node builds a fresh {@link RaftHAServer} from the {@code 2480 + i} hints of
+   * {@link #getServerAddresses()}, so the patch {@link #startServers()} applied is gone on that node. With 2480 held by
+   * another process (a local ArcadeDB, an IDE's server, another worktree's build) every hint names the neighbouring
+   * node, and the restarted node's peer HTTP calls reach the wrong peer: a leader-initiated snapshot install asks a
+   * neighbour for the leader's state, is refused as answered by the wrong peer, and never completes (issues #8643,
+   * #9243). The patch runs once {@code start()} returns, so a peer call fired while it was still running can hit a stale
+   * hint once; the callers that matter retry.
+   */
+  @Override
+  protected void startServer(final int serverIndex) {
+    super.startServer(serverIndex);
+    patchPeerHttpAddressesWithBoundPorts();
+  }
+
+  /**
+   * Starts a stopped server again WITHOUT patching any node's HTTP-address map, so every node keeps what it has and the
+   * restarted node keeps what its {@code HA_SERVER_LIST} declared. Only for a test whose subject is that map, such as
+   * one asserting how a node copes with a peer address that a membership change removed (issue #8689). Everything else
+   * uses {@link #startServer(int)}.
+   */
+  protected void startServerKeepingDeclaredPeerHttpAddresses(final int serverIndex) {
+    super.startServer(serverIndex);
   }
 
   @Override
@@ -458,6 +516,10 @@ public abstract class BaseRaftHATest extends BaseGraphServerTest {
     long target = leaderAppliedIndex.getAsLong();
     while (target < 0) {
       if (System.currentTimeMillis() >= deadline || !sleepQuietly(100)) {
+        // one last read decides: a host stalled past the deadline may have published meanwhile
+        target = leaderAppliedIndex.getAsLong();
+        if (target >= 0)
+          break;
         logSlowWait(requester, what + " (no leader published an applied index)", System.currentTimeMillis() - startMs,
             false, budgetMs);
         return false;
@@ -468,6 +530,10 @@ public abstract class BaseRaftHATest extends BaseGraphServerTest {
     long applied = appliedIndex.getAsLong();
     while (applied < target) {
       if (System.currentTimeMillis() >= deadline || !sleepQuietly(100)) {
+        // one last read decides: a host stalled past the deadline may have caught up meanwhile (plan 4 final review)
+        applied = appliedIndex.getAsLong();
+        if (applied >= target)
+          break;
         logSlowWait(requester, what + " to leader index " + target + " (still at index " + applied + ")",
             System.currentTimeMillis() - startMs, false, budgetMs);
         return false;
@@ -701,6 +767,94 @@ public abstract class BaseRaftHATest extends BaseGraphServerTest {
     return null;
   }
 
+  /** The index of the server {@code config} belongs to, read from its name ({@code "ArcadeDB_1"} is 1). */
+  protected static int serverIndexOf(final ContextConfiguration config) {
+    final String serverName = config.getValueAsString(GlobalConfiguration.SERVER_NAME);
+    try {
+      return Integer.parseInt(serverName.substring(serverName.lastIndexOf('_') + 1));
+    } catch (final NumberFormatException e) {
+      throw new IllegalStateException("Server name '" + serverName + "' does not end with '_<index>', as the fixture names its servers", e);
+    }
+  }
+
+  /** {@link #findLeaderIndex()}, failing the test when no leader is elected. */
+  protected int requireLeaderIndex() {
+    final int leader = findLeaderIndex();
+    if (leader < 0)
+      throw new AssertionError("a Raft leader must be elected");
+    return leader;
+  }
+
+  /** The lowest-indexed server that is not {@code leader}. */
+  protected int firstFollowerOf(final int leader) {
+    for (int i = 0; i < getServerCount(); i++)
+      if (i != leader)
+        return i;
+    throw new IllegalStateException("no follower in a " + getServerCount() + "-node cluster");
+  }
+
+  /**
+   * Makes follower {@code serverIndex} refuse every write it would forward to the leader, as a same-host cluster that
+   * declares no HTTP ports does: with nothing declared, every peer's HTTP address derives to this node's own endpoint,
+   * and {@code RaftReplicatedDatabase} refuses the forward with a
+   * {@link com.arcadedb.network.binary.ServerIsNotTheLeaderException} naming the leader rather than POSTing the write
+   * back to itself (issue #6191). It is the refusal an ordinary client write meets on a follower, which is what a test
+   * outside this package needs to drive one through a wire protocol (issue #9870).
+   * <p>
+   * The capability monitor is paused for the window, since it would learn the real addresses back (issue #9255). Run
+   * the returned action, in a {@code finally}, to restore both.
+   *
+   * @throws IllegalStateException when the leader address the node now resolves is not its own, so the forward would
+   *                               not be refused and a test relying on it would pass or fail for another reason
+   */
+  protected Runnable refuseForwardedWritesOn(final int serverIndex) {
+    final RaftHAServer raft = getRaftPlugin(serverIndex).getRaftHAServer();
+    // The live map, a ConcurrentHashMap: clearing and refilling it while forwarding threads resolve addresses is safe
+    final Map<RaftPeerId, String> httpAddresses = raft.getHttpAddresses();
+    final Map<RaftPeerId, String> declared = new HashMap<>(httpAddresses);
+    raft.stopCapabilityMonitor();
+    httpAddresses.clear();
+    final Runnable restore = () -> {
+      httpAddresses.putAll(declared);
+      raft.startCapabilityMonitor();
+    };
+    if (raft.isLeader() || !raft.isOwnHttpAddress(raft.getLeaderHttpAddress())) {
+      restore.run();
+      throw new IllegalStateException("Server " + serverIndex + " does not resolve the leader to its own HTTP address (leader="
+          + raft.getLeaderName() + ", resolved=" + raft.getLeaderHttpAddress() + "): its forwards would not be refused");
+    }
+    return restore;
+  }
+
+  /**
+   * Quarantines {@code databaseName} on a server as an apply error would, for a test outside this package that needs a
+   * quarantine standing (issue #9449, the gRPC override). The state machine's writer is package-private.
+   */
+  protected void quarantineDatabase(final int serverIndex, final String databaseName) {
+    getRaftPlugin(serverIndex).getRaftHAServer().getStateMachine()
+        .markStateDiverged(databaseName, DivergenceCause.APPLY_ERROR);
+  }
+
+  /** Whether {@code databaseName} is quarantined on a server; see {@link #quarantineDatabase(int, String)}. */
+  protected boolean isDatabaseQuarantined(final int serverIndex, final String databaseName) {
+    return getRaftPlugin(serverIndex).getRaftHAServer().getStateMachine().isDatabaseDiverged(databaseName);
+  }
+
+  /**
+   * Publishes the node-wide stale-snapshot read floor of issue #6111 on a server, as {@code reinitialize()} does when the
+   * snapshot marker runs ahead of the persisted applied index, for a test outside this package that needs one standing
+   * (issue #9498, the gRPC override). Only {@code reinitialize()} raises it in production, and a live server cannot be
+   * made to restart onto a stale marker from a test, so it goes through the state machine's test hook.
+   */
+  protected void raiseStaleSnapshotFloor(final int serverIndex, final long floor) {
+    getRaftPlugin(serverIndex).getRaftHAServer().getStateMachine().publishStaleSnapshotFloor(floor);
+  }
+
+  /** The node-wide stale-snapshot read floor of a server, {@code -1} when none stands; see {@link #raiseStaleSnapshotFloor}. */
+  protected long getStaleSnapshotFloor(final int serverIndex) {
+    return getRaftPlugin(serverIndex).getRaftHAServer().getStateMachine().getStaleSnapshotAppliedFloor();
+  }
+
   /**
    * Ensures the replicas about to be compared have caught up, then compares them. The base {@code endTest()}
    * calls the comparison directly, without a Raft-aware wait.
@@ -826,7 +980,7 @@ public abstract class BaseRaftHATest extends BaseGraphServerTest {
     }
 
     LogManager.instance().log(this, Level.INFO, "TEST: Starting server %d again", serverIndex);
-    getServer(serverIndex).start();
+    startServer(serverIndex);
 
     // Wait for the restarted peer to catch up to the current leader's last applied index. The line says which
     // happened: "caught up" after a wait that gave up was the same lie issue #7518 removed from the wait itself.
@@ -843,8 +997,8 @@ public abstract class BaseRaftHATest extends BaseGraphServerTest {
    * resolved (or held) before the resync ran (issue #5977).
    * <p>
    * Three independent HA ITs hit this once each: two reinvented this exact resolve-and-retry shape ad hoc
-   * ({@code Issue5492TruncateBatchNotReplicatedIT}, {@code Issue5655CypherCommitsOnInnerDatabaseIT}) and a third
-   * had no defense at all ({@code Issue5492SchemaWalNotShippedIT}, {@code RaftReadConsistencyBookmarkIT}). This is
+   * (#5492 and #5655, now in {@code InnerDatabaseCommitReplicationIT}) and a third
+   * had no defense at all (#5492 schema callback, also there, and {@code RaftReadConsistencyBookmarkIT}). This is
    * the shared version, so a new HA IT that queries a follower shortly after inducing a resync gets it for free
    * instead of needing to know the trap exists.
    * <p>
@@ -881,15 +1035,16 @@ public abstract class BaseRaftHATest extends BaseGraphServerTest {
   }
 
   /**
-   * Counts through a freshly resolved database handle. {@code count(id)} rather than {@code count(*)}: the
-   * latter reads a cached per-bucket counter, the wrong tool when the question is whether the pages themselves
-   * arrived. A single attempt - no retry of its own - so a {@link DatabaseIsClosedException} propagates to the
+   * Counts the records of the type through a freshly resolved database handle. {@code count(@rid)}: every record, whatever
+   * properties it has ({@code count(id)} skipped the records without an {@code id}, so a type without that property counted 0),
+   * and not {@code count(*)}, which reads a cached per-bucket counter, the wrong tool when the question is whether the pages
+   * themselves arrived. A single attempt - no retry of its own - so a {@link DatabaseIsClosedException} propagates to the
    * caller, which is what {@link #awaitCountOn} relies on to treat a resync window as "try again shortly"
    * rather than a hard failure.
    */
   protected long countOn(final int serverIndex, final String typeName) {
     final Database db = getServerDatabase(serverIndex, getDatabaseName());
-    return ((Number) db.command("sql", "SELECT count(id) AS cnt FROM " + typeName).next().getProperty("cnt")).longValue();
+    return ((Number) db.command("sql", "SELECT count(@rid) AS cnt FROM " + typeName).next().getProperty("cnt")).longValue();
   }
 
   /**
@@ -1048,5 +1203,32 @@ public abstract class BaseRaftHATest extends BaseGraphServerTest {
         found.add(i + ":" + type);
     }
     return found;
+  }
+
+  /** Whether the entry {@code appended} at its index and term is no longer what {@code server}'s log holds there. */
+  protected static boolean isTruncated(final RaftHAServer server, final LogEntryProto appended) {
+    try {
+      final LogEntryProto current = server.getRaftDivision().getRaftLog().get(appended.getIndex());
+      return current != null && current.getTerm() != appended.getTerm();
+    } catch (final Exception e) {
+      LogManager.instance().log(BaseRaftHATest.class, Level.FINE,
+          "TEST: cannot read Raft log entry %d: %s", appended.getIndex(), e.getMessage());
+      return false;
+    }
+  }
+
+  /** Waits until the security of every server satisfies {@code condition}. */
+  protected void awaitOnEveryServer(final Predicate<ServerSecurity> condition, final String what) {
+    await().alias(what).atMost(30, TimeUnit.SECONDS).until(() -> {
+      for (int i = 0; i < getServerCount(); i++)
+        if (!condition.test(getServer(i).getSecurity()))
+          return false;
+      return true;
+    });
+  }
+
+  /** The {@code Authorization} header of HTTP Basic. */
+  protected static String basicAuthorization(final String user, final String password) {
+    return "Basic " + Base64.getEncoder().encodeToString((user + ":" + password).getBytes(StandardCharsets.UTF_8));
   }
 }

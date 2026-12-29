@@ -31,8 +31,10 @@ import com.arcadedb.query.sql.executor.CommandContext;
  * {@code lowValue} (default {@code -1.0}) when clear; the {@code ±1} default is the convention used by
  * binary embeddings with dot-product / Hamming scoring.
  * <p>
- * Accepts the {@link BinaryQuantizationResult} object returned by {@code vector.quantizeBinary()}
- * directly, so {@code vectorDequantizeBinary(vectorQuantizeBinary([...]))} works without unpacking.
+ * Accepts the map {@code vector.quantizeBinary()} returns ({@code packed}, {@code median}, {@code originalLength}),
+ * directly or once it has been stored in a record or sent back by a client (read through
+ * {@link BinaryQuantizationResult#of(Object)}), so {@code vectorDequantizeBinary(vectorQuantizeBinary([...]))} works
+ * without unpacking.
  *
  * Example: vectorDequantizeBinary(vectorQuantizeBinary([0.1, 0.5, 0.9])) -> [-1.0, 1.0, 1.0]
  *
@@ -46,16 +48,26 @@ public class SQLFunctionVectorDequantizeBinary extends SQLFunctionVectorAbstract
   }
 
   @Override
+  public int getMinArgs() {
+    return 1;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 3;
+  }
+
+  @Override
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
       final CommandContext context) {
-    if (params == null || params.length < 1 || params.length > 3)
-      throw new CommandSQLParsingException(getSyntax());
+    checkArity(params);
 
     final Object quantizedObj = params[0];
     if (quantizedObj == null)
       return null;
 
-    if (!(quantizedObj instanceof BinaryQuantizationResult quantized))
+    final BinaryQuantizationResult quantized = BinaryQuantizationResult.of(quantizedObj);
+    if (quantized == null)
       throw new CommandSQLParsingException(
           "Quantized vector must be the result of vector.quantizeBinary(), found: " + quantizedObj.getClass().getSimpleName());
 

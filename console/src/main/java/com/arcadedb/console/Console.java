@@ -26,6 +26,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.IsolationLevels;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.async.AsyncResultsetCallback;
 import com.arcadedb.engine.ComponentFile;
@@ -65,6 +66,7 @@ import java.io.File;
 import java.io.FileReader;
 import java.io.IOException;
 import java.io.PrintWriter;
+import java.nio.file.Files;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -72,13 +74,22 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 public class Console {
   private static final String               PROMPT                   = "%n%s> ";
   private static final String               REMOTE_PREFIX            = "remote:";
   private static final String               LOCAL_PREFIX             = "local:";
   private static final String               SQL_LANGUAGE             = "SQL";
+  private static final String               SQL_SCRIPT_LANGUAGE      = "sqlscript";
   private static final String               HISTORY_FILE             = ".history";
+  private static final String               CONNECT_PORTAL           = "connect portal";
+  private static final String               CONNECT_PORTAL_USAGE_SHORT = "connect portal remote:<host>[:<port>] <user> [<password>]";
+  private static final String               CONNECT_PORTAL_USAGE     = "Syntax: connect portal [remote:<host>[:<port>] <user> [<password>]]";
+  private static final long                 PORTAL_POLL_INTERVAL_MS  = 2_000L;
+  private static final Pattern              CYPHER_LOAD_CSV          = Pattern.compile("(?s)load\\s+csv\\s+(from|with)(?![\\w.]).*");
+  /** The server gives up on an unapproved code by itself; the console stops this long after its expiry too. */
+  private static final long                 PORTAL_WAIT_SLACK_MS     = 30_000L;
   private final        Terminal             terminal;
   private final        TerminalParser       parser                   = new TerminalParser();
   private              ConsoleOutput        output;
@@ -97,6 +108,7 @@ public class Console {
   private              long                 transactionBatchSize     = 0L;
   protected            long                 currentOperationsInBatch = 0L;
   private              RemoteServer         remoteServer;
+  private              long                 portalPollIntervalMs     = PORTAL_POLL_INTERVAL_MS;
   private              boolean              batchMode                = false;
   private              boolean              failAtEnd                = false;
   // VOLATILE: SET FROM THE ASYNC WORKER THREADS IN asyncMode, READ BY main() TO PICK THE EXIT CODE
@@ -133,10 +145,14 @@ public class Console {
 // feed it a safe dummy input stream so it never traps System.in monitor locks.
         java.io.InputStream inputStream = systemTerminal ? System.in : new ByteArrayInputStream(new byte[0]);
 
+        // THE NATIVE (JNI) PROVIDER BUILDS A NON-SYSTEM TERMINAL ON A PSEUDO-TERMINAL WHOSE OUTPUT A BACKGROUND PUMP THREAD COPIES TO
+        // System.out: terminal.close() STOPS THAT THREAD, SO WHAT THE LAST COMMANDS WROTE WAS CUT OFF, MID-LINE, WHENEVER STDOUT IS A
+        // PIPE OR A FILE. WITHOUT IT THE TERMINAL IS AN ExternalTerminal, WHICH WRITES SYNCHRONOUSLY. THE NATIVE PROVIDER IS ONLY
+        // NEEDED FOR THE REAL TERMINAL
         terminal = TerminalBuilder.builder()
                 .system(systemTerminal)
                 .streams(inputStream, System.out) // Use decoupled stream
-                .jni(true)
+                .jni(systemTerminal)
                 .build();
 
 
@@ -161,7 +177,7 @@ public class Console {
     LineReader getLineReader() {
         if (lineReader == null) {
             final Completer completer = new StringsCompleter("align database", "begin", "rollback", "commit", "check database", "close",
-                    "connect", "create database", "create user", "drop database", "drop user", "export", "import", "help", "info types",
+                    "connect", "connect portal", "create database", "create user", "drop database", "drop user", "export", "import", "help", "info types",
                     "list databases", "load", "exit", "quit", "set", "match", "select", "insert into", "update", "delete", "pwd");
 
             lineReader = LineReaderBuilder.builder().terminal(terminal).parser(parser)
@@ -169,7 +185,7 @@ public class Console {
                     .variable(LineReader.HISTORY_FILE, HISTORY_FILE).history(new DefaultHistory() {
                         @Override
                         public void add(final Instant time, final String line) {
-                            super.add(time, ConsoleCredentials.mask(line));
+                            super.add(time, ConsoleCredentials.mask(line, parser.isBackTickEscapedByBackslash()));
                         }
                     }).completer(completer).build();
         }
@@ -242,10 +258,8 @@ public class Console {
                 final String propertyValue = pair == null ? "" : pair[1];
                 if (key.isEmpty())
                     System.err.println("Ignoring malformed system property argument '" + value + "': missing key");
-                else {
-                    System.setProperty(key, propertyValue);
-                    setGlobalConfiguration(key, propertyValue, true);
-                }
+                else
+                    applyCommandLineSetting(key, propertyValue);
             } else if ("-b".equalsIgnoreCase(value)) {
                 batchMode = true;
             } else if ("-fae".equalsIgnoreCase(value)) {
@@ -369,16 +383,18 @@ public class Console {
                 return false;
             } else if ("help".equals(lineLowerCase) || "?".equals(line))
                 executeHelp();
-            else if (lineLowerCase.startsWith("begin"))
-                executeBegin();
-            else if (lineLowerCase.startsWith("close"))
+            else if (isCommandWord(lineLowerCase, "begin"))
+                executeBegin(lineTrimmed.substring("begin".length()).trim());
+            else if (isCommandWord(lineLowerCase, "close"))
                 executeClose();
-            else if (lineLowerCase.startsWith("commit"))
+            else if (isCommandWord(lineLowerCase, "commit"))
                 executeCommit();
-            else if (lineLowerCase.startsWith("rollback"))
+            else if (isCommandWord(lineLowerCase, "rollback"))
                 executeRollback();
-            else if (lineLowerCase.startsWith("list databases"))
+            else if (isCommandWord(lineLowerCase, "list databases"))
                 executeListDatabases(lineTrimmed.substring("list databases".length()).trim());
+            else if (lineLowerCase.equals(CONNECT_PORTAL) || lineLowerCase.startsWith(CONNECT_PORTAL + " "))
+                executeConnectPortal(lineTrimmed.substring(CONNECT_PORTAL.length()).trim());
             else if (lineLowerCase.startsWith("connect "))
                 executeConnect(lineTrimmed.substring("connect".length()).trim());
             else if (lineLowerCase.startsWith("create database "))
@@ -389,13 +405,13 @@ public class Console {
                 executeDropDatabase(lineTrimmed.substring("drop database".length()).trim());
             else if (lineLowerCase.startsWith("drop user "))
                 executeDropUser(lineTrimmed.substring("drop user".length()).trim());
-            else if (lineLowerCase.startsWith("info"))
+            else if (isCommandWord(lineLowerCase, "info"))
                 executeInfo(lineTrimmed.substring("info".length()).trim());
-            else if (lineLowerCase.startsWith("load"))
+            else if (isCommandWord(lineLowerCase, "load") && !isCypherLoadCsv(lineLowerCase))
                 executeLoad(lineTrimmed.substring("load".length()).trim());
             else if (lineLowerCase.startsWith("set ") && !lineLowerCase.startsWith("set global"))
                 executeSet(lineTrimmed.substring("set".length()).trim());
-            else if (lineLowerCase.startsWith("pwd"))
+            else if (isCommandWord(lineLowerCase, "pwd"))
                 outputLine(3, "Current directory: " + new File(".").getAbsolutePath());
             else
                 executeSQL(lineTrimmed);
@@ -428,7 +444,7 @@ public class Console {
         // THE SETTING NAMES ARE ASCII, SO THE CASE MUST FOLD IN ENGLISH: WITH A TURKISH DEFAULT LOCALE `LIMIT` WOULD NOT MATCH
         switch (key.toLowerCase(Locale.ENGLISH)) {
             case "limit" -> {
-                limit = Integer.parseInt(value);
+                limit = integerSetting(key, value);
                 outputLine(3, "Set new limit to %d", limit);
             }
             case "asyncmode" -> {
@@ -444,7 +460,7 @@ public class Console {
                 outputLine(3, "Set asyncMode to %s", asyncMode);
             }
             case "transactionbatchsize" -> {
-                transactionBatchSize = Integer.parseInt(value);
+                transactionBatchSize = integerSetting(key, value);
                 outputLine(3, "Set new transactionBatch to %d", transactionBatchSize);
             }
             case "language" -> {
@@ -458,24 +474,40 @@ public class Console {
                 outputLine(3, "Set expanded result set to %s", expandResultSet);
             }
             case "maxmultivalueentries" -> {
-                maxMultiValueEntries = Integer.parseInt(value);
+                maxMultiValueEntries = integerSetting(key, value);
                 outputLine(3, "Set maximum multi value entries to %d", maxMultiValueEntries);
             }
             case "verbose" -> {
-                verboseLevel = Integer.parseInt(value);
+                verboseLevel = integerSetting(key, value);
                 outputLine(3, "Set verbose level to %d", verboseLevel);
             }
             case "maxwidth" -> {
-                maxWidth = Integer.parseInt(value);
+                final int width = integerSetting(key, value);
+                // A WIDTH BELOW 1 CANNOT HOLD A TABLE: A NEGATIVE ONE FAILED WHILE THE ROWS WERE LAID OUT, ON EVERY LATER RESULT
+                if (width < 1)
+                    throw new ConsoleException("Invalid value for SET maxwidth: " + width + ", the width must be at least 1");
+                maxWidth = width;
                 outputLine(3, "Set maximum width to %d", maxWidth);
             }
             default -> {
-                if (!setGlobalConfiguration(key, value, false))
+                if (!setGlobalConfiguration(key, value))
                     outputLine(3, "Setting '%s' is not supported by the console", key);
             }
         }
 
         flushOutput();
+    }
+
+    /**
+     * The integer a numeric {@code SET} value stands for, refused with a message that names the setting and the value instead of the
+     * bare {@code NumberFormatException} text.
+     */
+    private static int integerSetting(final String key, final String value) {
+        try {
+            return Integer.parseInt(value);
+        } catch (final NumberFormatException e) {
+            throw new ConsoleException("Invalid value for SET " + key + ": '" + value + "' is not an integer");
+        }
     }
 
     /**
@@ -544,9 +576,42 @@ public class Console {
         }
     }
 
-    private void executeBegin() {
+    /**
+     * Whether the statement starts with the console command {@code command} as a whole word. A prefix test also took a statement
+     * that merely begins with the letters of a command for that command.
+     */
+    private static boolean isCommandWord(final String lineLowerCase, final String command) {
+        return lineLowerCase.startsWith(command)
+                && (lineLowerCase.length() == command.length() || Character.isWhitespace(lineLowerCase.charAt(command.length())));
+    }
+
+    /**
+     * Whether the statement is an openCypher {@code LOAD CSV} clause, which the query engine runs: the console's own {@code load
+     * <file>} command must not take it, or it looks for a file named "csv from ...". The clause is told from a script named
+     * {@code csv.cypher} by the {@code FROM} or {@code WITH HEADERS FROM} that must follow {@code CSV}. Only for the languages other than SQL and SQL
+     * script (both start with "sql"), as neither grammar has such a statement and {@code load csv ...} stays a file load there.
+     */
+    private boolean isCypherLoadCsv(final String lineLowerCase) {
+        return !language.toLowerCase(Locale.ENGLISH).startsWith("sql") && CYPHER_LOAD_CSV.matcher(lineLowerCase).matches();
+    }
+
+    /**
+     * {@code begin} or {@code begin isolation <level>}: the level is the one the SQL statement takes and is refused the same way when
+     * the engine does not provide it, instead of the statement being run as a plain {@code begin}.
+     */
+    private void executeBegin(final String arguments) {
         checkDatabaseIsOpen();
-        databaseProxy.begin();
+
+        if (arguments.isEmpty()) {
+            databaseProxy.begin();
+            return;
+        }
+
+        final String[] words = arguments.split("\\s+");
+        if (words.length != 2 || !"isolation".equalsIgnoreCase(words[0]))
+            throw new ConsoleException("Invalid syntax for BEGIN, use BEGIN [ISOLATION <level>]");
+
+        databaseProxy.begin(IsolationLevels.parse(words[1].toUpperCase(Locale.ENGLISH)));
     }
 
     private void executeCommit() {
@@ -630,6 +695,105 @@ public class Console {
 
         outputLine(3, "Database '%s' connected", databaseName);
         flushOutput();
+    }
+
+    /**
+     * {@code connect portal [remote:<host>[:<port>] <user> [<password>]]}: connects THE SERVER to the ArcadeDB customer portal
+     * without Studio, with the device authorization flow. The server asks the portal for a code, this prints the address to open
+     * (on any machine: the approving browser does not need to reach the server) and the code, and waits until a person who
+     * administers a workspace approves it there. The server then receives the workspace key itself, stores it and registers
+     * itself as an installation. The key never passes through the console.
+     * <p>
+     * Needs the root user of the server, like the {@code /api/v1/server/support/connect} routes it calls. Without a URL it uses
+     * the remote server the console is already connected to. Ctrl-C ends the wait on the server too.
+     */
+    private void executeConnectPortal(final String args) {
+        if (!args.isEmpty()) {
+            if (!args.toLowerCase(Locale.ENGLISH).startsWith(REMOTE_PREFIX))
+                throw new ConsoleException(CONNECT_PORTAL_USAGE);
+            connectToRemoteServer(args, false);
+        } else if (getRemoteServer() == null)
+            throw new ConsoleException("Not connected to a remote server. Use `" + CONNECT_PORTAL_USAGE_SHORT
+                    + "`, or connect to a remote database first");
+
+        final RemoteServer server = getRemoteServer();
+        final JSONObject started = server.startPortalConnect();
+        final long expiresIn = started.getLong("expiresIn", 600L);
+        outputLine(3, "Open %s and approve. Code: %s. Waiting...", started.getString("verifyUrl", ""),
+                started.getString("userCode", ""));
+        flushOutput();
+
+        // CTRL-C (OR A KILL) ENDS THE WAIT ON THE SERVER TOO, SO THE NEXT `connect portal` IS NOT REFUSED AS "IN PROGRESS"
+        final Thread cancelOnExit = new Thread(() -> {
+            try {
+                server.cancelPortalConnect();
+            } catch (final RuntimeException e) {
+                // THE SERVER IS GONE OR THE WAIT ALREADY ENDED: NOTHING LEFT TO CANCEL
+            }
+        }, "connect-portal-cancel");
+        Runtime.getRuntime().addShutdownHook(cancelOnExit);
+        try {
+            final long giveUpAt = System.currentTimeMillis() + expiresIn * 1_000L + PORTAL_WAIT_SLACK_MS;
+            JSONObject status;
+            do {
+                Thread.sleep(portalPollIntervalMs);
+                status = server.portalConnectStatus();
+            } while ("pending".equals(status.getString("status", "")) && System.currentTimeMillis() < giveUpAt);
+            reportPortalOutcome(status);
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            server.cancelPortalConnect();
+            throw new ConsoleException("Connection to the portal cancelled");
+        } finally {
+            try {
+                Runtime.getRuntime().removeShutdownHook(cancelOnExit);
+            } catch (final IllegalStateException e) {
+                // THE JVM IS ALREADY SHUTTING DOWN: THE HOOK IS RUNNING
+            }
+        }
+        flushOutput();
+    }
+
+    private void reportPortalOutcome(final JSONObject status) {
+        switch (status.getString("status", "")) {
+        case "connected" -> {
+            outputLine(3, "Connected to workspace '%s'", status.getString("workspaceName", ""));
+            final JSONObject registration = status.has("registration") ? status.getJSONObject("registration") : null;
+            if (registration == null)
+                return;
+            if (registration.has("error")) {
+                outputLine(3, "The key is stored, but registering this server as an installation failed: %s",
+                        registration.getString("message", registration.getString("error", "")));
+                return;
+            }
+            final String name = registration.getString("name", "");
+            if ("created".equals(registration.getString("status", "")))
+                outputLine(3, "Registered this server as installation '%s'. It has no seat yet: assign it in the portal", name);
+            else
+                outputLine(3, "This server is already registered as installation '%s'", name);
+            final List<String> differs = new ArrayList<>();
+            if (registration.has("differs"))
+                for (final Object field : registration.getJSONArray("differs").toList())
+                    differs.add(String.valueOf(field));
+            if (!differs.isEmpty())
+                outputLine(3, "%d field(s) differ from what the portal has (%s): see the installation in the portal", differs.size(),
+                        String.join(", ", differs));
+        }
+        case "denied" -> throw new ConsoleException("The connection was denied in the portal. Nothing was connected");
+        case "expired" -> throw new ConsoleException("The code expired before it was approved. Run `connect portal` again");
+        case "cancelled", "none" -> throw new ConsoleException("The connection to the portal was cancelled");
+        case "error" -> {
+            final JSONObject error = status.has("error") ? status.getJSONObject("error") : null;
+            throw new ConsoleException("The connection to the portal failed: "
+                    + (error == null ? "unknown error" : error.getString("message", error.getString("error", "unknown error"))));
+        }
+        default -> throw new ConsoleException("The portal did not answer in time. Run `connect portal` again");
+        }
+    }
+
+    /** For tests: how often the console asks the server for the state of the connection. */
+    void setPortalPollIntervalMs(final long intervalMs) {
+        this.portalPollIntervalMs = intervalMs;
     }
 
     private void executeCreateDatabase(final String url) {
@@ -883,14 +1047,17 @@ public class Console {
 
         if (expandOnThisQuery) {
             // EXPAND THE RECORD
-            if (first != null) {
-                printRecord(first);
-
-                for (int i = 0; resultSet.hasNext(); ++i) {
-                    printRecord(resultSet.next());
-                    if (limit > -1 && i > limit)
-                        break;
+            // THE LIMIT IS CHECKED BEFORE PRINTING AND COUNTS `first` TOO (ISSUE #11512). A RECORD IN HAND WHEN THE LIMIT IS REACHED
+            // MEANS THE RESULT HAS MORE ITEMS THAN THE LIMIT ADMITS, SO THE NOTICE IS DUE ONLY THEN, AS THE TABLE FORMAT DOES
+            Result current = first;
+            for (int printed = 0; current != null; ++printed) {
+                if (limit > -1 && printed >= limit) {
+                    outputLine(3, "LIMIT EXCEEDED: result set contains more items not displayed (limit=%d)", limit);
+                    break;
                 }
+
+                printRecord(current);
+                current = resultSet.hasNext() ? resultSet.next() : null;
             }
 
             elapsed = System.currentTimeMillis() - beginTime;
@@ -922,6 +1089,19 @@ public class Console {
         outputLine(3, "Command executed in %dms", elapsed);
     }
 
+    private void outputFileProcessed(final long elapsedMs) {
+        output(2, "\nFile processed in " + (elapsedMs / 1000) + " seconds");
+        flushOutput();
+    }
+
+    /**
+     * The number of characters the statement splitter has gone through so far, so a test can tell how much text {@code load} made
+     * it parse, which the clock cannot say reliably.
+     */
+    long parsedCharacters() {
+        return parser.getExaminedCharacters();
+    }
+
     private void executeLoad(final String fileName) throws IOException {
         checkIsEmpty("File name", fileName);
 
@@ -930,6 +1110,15 @@ public class Console {
             throw new ConsoleException("File name '" + fileName + "' not found");
 
         output(2, "\nExecuting commands from file %s...", fileName);
+
+        if (SQL_SCRIPT_LANGUAGE.equalsIgnoreCase(language)) {
+            // A SQL SCRIPT IS ONE UNIT: LET VARIABLES, FOREACH, IF AND WHILE SPAN SEVERAL STATEMENTS, SO SENDING THEM ONE BY ONE
+            // LOSES THE VARIABLES AND BREAKS THE BLOCKS (ISSUE #9454). HAND THE WHOLE FILE TO THE SCRIPT ENGINE, AS STUDIO DOES
+            final long scriptStartedOn = System.currentTimeMillis();
+            executeSQL(Files.readString(file.toPath(), DatabaseFactory.getDefaultCharset()));
+            outputFileProcessed(System.currentTimeMillis() - scriptStartedOn);
+            return;
+        }
 
         final long startedOn = System.currentTimeMillis();
         final long fileSize = file.length();
@@ -948,6 +1137,10 @@ public class Console {
         // RATHER THAN RELATIVE TO A BUFFER THAT RESTARTS AFTER EVERY EXECUTED STATEMENT (ISSUE #6439)
         int fileLineNumber = 0;
         int pendingStartLine = 1;
+        // TELLS WHEN pending CAN END A STATEMENT, EXAMINING EVERY CHARACTER ONCE. PARSING THE WHOLE OF pending AGAIN AT EVERY LINE
+        // COST THE SQUARE OF THE LENGTH OF A STATEMENT THAT SPANS MANY LINES: 16,000 LINES TOOK ABOUT A MINUTE (ISSUE #14443).
+        // ONE PER CALL, SO THE load OF A SCRIPT RUN FROM THIS SCRIPT HAS ITS OWN
+        final TerminalParser.StatementEndScanner statementEnd = parser.newStatementEndScanner();
 
         try (final BufferedReader bufferedReader = new BufferedReader(new FileReader(file, DatabaseFactory.getDefaultCharset()))) {
             while (bufferedReader.ready()) {
@@ -963,6 +1156,13 @@ public class Console {
 
                 pending.append(line).append('\n');
 
+                // THE SCANNER SAYS NO EXACTLY WHEN THE PARSE BELOW WOULD FIND AN OPEN COMMENT, AN UNCLOSED BRACE OR AN UNTERMINATED
+                // LAST STATEMENT, I.E. WHEN THE NEXT LINE IS NEEDED ANYWAY: pending IS PARSED ONCE, WHEN IT CAN END A STATEMENT, SO
+                // A STATEMENT STILL RUNS AS SOON AS ITS LAST LINE IS READ AND pending IS STILL EMPTIED AT THE END OF EVERY STATEMENT
+                if (!statementEnd.mayEndStatement(pending)) {
+                    byteReadFromFile += line.length() + 1;
+                    continue;
+                }
                 final ParsedLine parsedLine = parser.parse(pending.toString(), 0);
                 if (parser.isBlockCommentOpen() || parser.getUnbalancedBraceOffset() >= 0) {
                     // THE COMMENT OR THE JSON OBJECT CONTINUES ON THE NEXT LINE
@@ -995,6 +1195,7 @@ public class Console {
                 }
 
                 pending.setLength(0);
+                statementEnd.reset();
                 execute(parsedLine, true, pendingStartLine - 1);
 
                 ++executedLines;
@@ -1025,8 +1226,7 @@ public class Console {
 
         elapsed = System.currentTimeMillis() - startedOn;
 
-        output(2, "\nFile processed in " + (elapsed / 1000) + " seconds");
-        flushOutput();
+        outputFileProcessed(elapsed);
     }
 
     public boolean parse(final String line) throws IOException {
@@ -1075,7 +1275,7 @@ public class Console {
                 // USE THE TRIMMED WORD: AN UNTERMINATED LAST COMMAND CARRIES ITS TRAILING NEWLINE AS PART OF THE WORD, WHICH
                 // WOULD OTHERWISE PUSH THE RESULT DOWN BY AN EXTRA BLANK LINE (issue #6372). MASK ANY INLINE PASSWORD: THIS
                 // ECHO IS WHAT BATCH MODE WRITES TO STDOUT, I.E. STRAIGHT INTO A CI LOG (issue #6829)
-                output(3, getPrompt() + ConsoleCredentials.mask(trimmedWord));
+                output(3, getPrompt() + ConsoleCredentials.mask(trimmedWord, parser.isBackTickEscapedByBackslash()));
 
             // THE UNCLOSED BRACE, IF ANY, IS ALWAYS SOMEWHERE INSIDE THE LAST WORD: EVERY SEMICOLON FROM THE BRACE ONWARD FAILED
             // TO SEPARATE ANYTHING, SO THE REST OF THE INPUT WAS NEVER SPLIT
@@ -1360,6 +1560,7 @@ public class Console {
         outputLine(1, "check database                                    -> check database integrity");
         outputLine(1, "commit                                            -> commits current transaction");
         outputLine(1, "connect <path>|remote:<url> <user> [<pw>]         -> connects to a database");
+        outputLine(1, "connect portal [remote:<url> <user> [<pw>]]       -> connects the server to the ArcadeDB portal (support)");
         outputLine(1, "close                                             -> disconnects a database");
         outputLine(1, "create database <path>|remote:<url> <user> [<pw>] -> creates a new database");
         outputLine(1, "create user <user> identified by [<pw>] [grant connect to <db>*] -> creates a user");
@@ -1535,22 +1736,59 @@ public class Console {
         return StringUtils.splitKeyValue(pair);
     }
 
-    private static boolean setGlobalConfiguration(final String key, final String value, final boolean printError) {
+    /**
+     * The {@code SET} command's writer. A value the strict parse refuses ({@code yes} for a Boolean, issue #7870) is thrown,
+     * so it fails the command; {@code false} means the key is unknown or not available to the console.
+     */
+    private static boolean setGlobalConfiguration(final String key, final String value) {
         final GlobalConfiguration cfg = GlobalConfiguration.findByKey(key);
-        if (cfg != null) {
-            if (cfg.getScope() == GlobalConfiguration.SCOPE.SERVER) {
-                if (printError)
-                    System.err.println("Global configuration '" + key + "' is not available for console. The setting will be ignored");
-            } else {
-                cfg.setValue(value);
-                return true;
-            }
-        } else {
-            if (printError)
-                System.err.println("Global configuration '" + key + "' not found. The setting will be ignored");
+        if (cfg == null || cfg.getScope() == GlobalConfiguration.SCOPE.SERVER)
+            return false;
+
+        final Object coerced;
+        try {
+            coerced = cfg.coerceFromAdminCommand(value);
+        } catch (final IllegalArgumentException e) {
+            throw new ConsoleException(refusalMessage(e));
+        }
+        cfg.setValue(coerced);
+        return true;
+    }
+
+    /**
+     * The {@code -D<key>=<value>} writer. It never aborts the console: every refusal is printed and the setting ignored. A value
+     * the strict parse refuses is not published as a system property either, so no later reader can pick it up (issue #7870).
+     */
+    private static void applyCommandLineSetting(final String key, final String value) {
+        final GlobalConfiguration cfg = GlobalConfiguration.findByKey(key);
+        if (cfg == null) {
+            System.setProperty(key, value);
+            System.err.println("Global configuration '" + key + "' not found. The setting will be ignored");
+            return;
+        }
+        if (cfg.getScope() == GlobalConfiguration.SCOPE.SERVER) {
+            System.setProperty(key, value);
+            System.err.println("Global configuration '" + key + "' is not available for console. The setting will be ignored");
+            return;
         }
 
-        return false;
+        try {
+            cfg.setValue(cfg.coerceFromAdminCommand(value));
+        } catch (final RuntimeException e) {
+            System.err.println(refusalMessage(e) + ". The setting will be ignored");
+            return;
+        }
+        // PUBLISHED ONLY ONCE STORED: A REFUSED VALUE NEVER REACHES THE SYSTEM PROPERTIES
+        System.setProperty(key, value);
+    }
+
+    /**
+     * The strict parse puts what it accepts ("only 'true' and 'false' are accepted") in the CAUSE: print both, so an operator
+     * who typed {@code yes} learns what to type instead.
+     */
+    private static String refusalMessage(final RuntimeException e) {
+        final Throwable cause = e.getCause();
+        return cause != null && cause.getMessage() != null ? e.getMessage() + " (" + cause.getMessage() + ")" : e.getMessage();
     }
 
     private boolean isRemoteDatabase() {

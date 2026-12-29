@@ -113,7 +113,10 @@ if [ -n "$ARCADEDB_HEAP_DUMP_DIR" ]; then
 fi
 
 if [ -z "$JAVA_OPTS_SCRIPT" ]; then
-  JAVA_OPTS_SCRIPT="-XX:+HeapDumpOnOutOfMemoryError \
+  # ExitOnOutOfMemoryError (issue #11456): the heap dump above is written first, then the JVM exits so a supervisor restarts
+  # the node. Without it an OutOfMemoryError that kills one thread (the Raft apply thread, for one) leaves a half alive node
+  # that serves HTTP with a dead state machine. Set JAVA_OPTS_SCRIPT yourself (it replaces this default) to opt out.
+  JAVA_OPTS_SCRIPT="-XX:+HeapDumpOnOutOfMemoryError -XX:+ExitOnOutOfMemoryError \
         --add-exports java.management/sun.management=ALL-UNNAMED \
         --add-opens java.base/java.util.concurrent.atomic=ALL-UNNAMED \
         --add-opens java.base/java.nio.channels.spi=ALL-UNNAMED \
@@ -125,14 +128,16 @@ if [ -z "$JAVA_OPTS_SCRIPT" ]; then
         --enable-native-access=ALL-UNNAMED"
 fi
 
-if [ -z "$ARCADEDB_JMX" ]; then
-  ARCADEDB_JMX="-Dcom.sun.management.jmxremote=true \
-        -Dcom.sun.management.jmxremote.local.only=false \
-        -Dcom.sun.management.jmxremote.authenticate=false \
-        -Dcom.sun.management.jmxremote.ssl=false \
-        -Dcom.sun.management.jmxremote.port=9999 \
-        -Dcom.sun.management.jmxremote.rmi.port=9998"
-fi
+# Remote JMX is off by default. A remote JMX agent lets its clients invoke any MBean of the JVM, which is code execution
+# inside the server, so it must never listen without authentication. Local tools (jconsole, VisualVM, jcmd) attach to
+# the process without it, and the server metrics are served over HTTP. To open remote JMX, pass the flags in
+# ARCADEDB_JMX with authentication and SSL on, for example:
+#   ARCADEDB_JMX="-Dcom.sun.management.jmxremote.port=9999 -Dcom.sun.management.jmxremote.rmi.port=9998 \
+#     -Dcom.sun.management.jmxremote.authenticate=true \
+#     -Dcom.sun.management.jmxremote.password.file=/path/to/jmxremote.password \
+#     -Dcom.sun.management.jmxremote.access.file=/path/to/jmxremote.access \
+#     -Dcom.sun.management.jmxremote.ssl=true -Djavax.net.ssl.keyStore=... -Djavax.net.ssl.keyStorePassword=..."
+# The server logs a SEVERE message at startup when it finds a remote JMX agent with authentication disabled.
 
 echo $$ >$ARCADEDB_PID
 

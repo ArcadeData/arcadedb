@@ -128,6 +128,9 @@ public class GetClusterHandler extends AbstractServerHttpHandler {
     // or EXCEPTION cannot vote or accept a leader's contact - surfacing it here is the only way an
     // operator can see that the cluster is running without failover margin.
     response.put("raftState", raftHAServer.getRaftLifeCycleState().name());
+    // What raftState cannot show (issue #8900): a division can report RUNNING while the leader's appends never reach
+    // it. How long ago this follower last heard from its leader, -1 on the leader or with no leader known.
+    response.put("leaderContactElapsedMs", raftHAServer.getLeaderContactElapsedMs());
 
     // The raw role is not the same as the ability to serve: a node that has just won an election
     // rejects writes with the retryable LeaderNotReadyException until it has committed its
@@ -181,6 +184,28 @@ public class GetClusterHandler extends AbstractServerHttpHandler {
     // RaftHAServer.isFollowerStuckAtStaleTermConfirmed) so a normal leader change is not reported as one.
     final boolean stuckAtStaleTerm = raftHAServer.isFollowerStuckAtStaleTermConfirmed();
     response.put("localStuckAtStaleTerm", stuckAtStaleTerm);
+
+    // Whether this node's Raft layer was restarted in place and the leader's appends have not yet been seen reaching
+    // the new division: no replicated entry since, and no newer term with a known leader (issue #9013). It is what
+    // holds the stale-term reformat back (issue #8901), so it is what tells "held, restart this node by hand" from
+    // "will self-heal" when localStuckAtStaleTerm is true. On its own it is not an incident: an idle cluster sends a
+    // restarted follower no entry either.
+    final boolean replicationPathUnproven = raftHAServer.isReplicationPathUnprovenSinceRestart();
+    response.put("localReplicationPathUnproven", replicationPathUnproven);
+
+    // The incident form of the same condition (issue #8953): unproven since the in-place restart while no leader has
+    // made itself known, or while the leader reports entries this node does not hold, for longer than a healthy path
+    // takes to deliver them. raftState reads RUNNING throughout - the new division is running - and
+    // leaderContactElapsedMs cannot show it either, because a follower nobody reaches resets it on every rejected
+    // pre-vote. Masked on the leader for the reason the stall above is.
+    final LeaderReachSinceRestartTracker.Unreachable leaderUnreachable =
+        isLeader ? null : raftHAServer.getLeaderUnreachableSinceRestart();
+    response.put("localLeaderUnreachableSinceRestart", leaderUnreachable != null);
+
+    // How many times this node's Raft layer has been restarted in place since the process started, keeping its log or
+    // reformatting it (issue #9429). Until this the only trace was an INFO log line, which the HA chaos harness had to
+    // scrape - and would have counted as zero, silently, the day it was reworded.
+    response.put("localInPlaceRestarts", buildInPlaceRestarts(raftHAServer.getInPlaceRestartStats()));
 
     // This follower stalled behind its leader at the current term (issue #8342): its log stopped receiving entries
     // with no term change, so localReplicationLag above can read 0 and localStuckAtStaleTerm false, and only the
@@ -257,16 +282,8 @@ public class GetClusterHandler extends AbstractServerHttpHandler {
           raftHAServer.getPeerCapabilityRegistry().freshAdvertisementOf(peerId);
       final boolean published = putPeerCapabilities(peerJson, peerId, localPeerId.toString(), advertisement,
           raftHAServer.getAdvertisedCapabilities());
-      if (!published) {
-        // An absent capabilities field reads the same whether this peer runs a build that predates the route or
-        // was never asked because its address identifies no single peer - and the remedies are nothing alike, the
-        // second being "declare each node's 'http' port" (#6202) rather than "finish the upgrade". Written
-        // whenever this node has a reason to give (issues #7256, #7549); unknownReasonOf answers null when it has
-        // none, which is what a node that has not finished its first round has.
-        final String unknownReason = raftHAServer.getPeerCapabilityRegistry().unknownReasonOf(peerId);
-        if (unknownReason != null)
-          peerJson.put("capabilitiesUnknownReason", unknownReason);
-      }
+      if (!published)
+        putPeerCapabilitiesUnknown(peerJson, raftHAServer.getPeerCapabilityRegistry().unknownOf(peerId));
 
       final HAReplicationStatsProvider.FollowerSample health = followerHealth.get(peerId);
       if (!peerIsLeader && health != null) {
@@ -296,7 +313,7 @@ public class GetClusterHandler extends AbstractServerHttpHandler {
     // presence matrix and the bootstrap-state RPC both skip them, and offering Studio a per-database action
     // row for one would be meaningless. Dropped once, here, rather than inside the loop below, so that the
     // databases array and the alerts payload built from the same set agree on what exists.
-    final Set<String> authorizedDatabases = filterAuthorizedDatabases(user, httpServer.getServer().getDatabaseNames());
+    final Set<String> authorizedDatabases = filterAuthorizedDatabases(user, httpServer.getServer().getOpenOrIdleDatabaseNames());
     authorizedDatabases.removeIf(ArcadeDBServer::isReservedDatabaseName);
 
     final JSONArray databases = new JSONArray();
@@ -329,13 +346,14 @@ public class GetClusterHandler extends AbstractServerHttpHandler {
     if (isPresenceRequested(exchange)) {
       checkRootUser(user);
       if (isLeader)
-        response.put("databasePresence", buildPresenceMatrix(raftHAServer, localPeerId));
+        response.put("databasePresence", buildPresenceMatrix(httpServer.getServer(), raftHAServer, localPeerId, membership,
+            GetClusterHandler::listPeerDatabases));
     }
 
     // Cluster-level health alerts (e.g. single-bucket types that serialize concurrent writes on the
     // leader). Surfaced in Studio's HA panel so operators see actionable warnings without log-grepping.
     // Scoped like the database list above, because the alert payloads name databases and, for the
-    // single-bucket check, their type names too.
+    // single-bucket check, their type names too: those are scoped to the types the caller may read as well.
     // The membership divergence is a cluster-level condition: the only one on this endpoint that nothing else
     // flags, and the one an operator most needs told rather than left to diff the peer list by eye (issue #7040).
     // The local node's resync / WAL-gap quarantine state (issue #7136): the invariant is that anything making
@@ -385,9 +403,15 @@ public class GetClusterHandler extends AbstractServerHttpHandler {
 
     response.put("alerts",
         ClusterAlerts.scan(httpServer.getServer(), stateMachine, followerSamples, authorizedDatabases, membership,
-            localPeerId.toString(), localResync, nodeStatus, stuckAtStaleTerm, stalledBehindLeader));
+            localPeerId.toString(), localResync, nodeStatus, stuckAtStaleTerm, stalledBehindLeader,
+            replicationPathUnproven, leaderUnreachable, user));
 
     return new ExecutionResponse(200, response.toString());
+  }
+
+  /** The {@code localInPlaceRestarts} member (issue #9429): both counts, always written. */
+  static JSONObject buildInPlaceRestarts(final HAReplicationStatsProvider.InPlaceRestartStats restarts) {
+    return new JSONObject().put("recovered", restarts.recovered()).put("reformatted", restarts.reformatted());
   }
 
   /**
@@ -552,6 +576,29 @@ public class GetClusterHandler extends AbstractServerHttpHandler {
     return false;
   }
 
+  /**
+   * Says why a peer row carries no {@code capabilities}, when this node knows why.
+   * <p>
+   * An absent capabilities field reads the same whether the peer runs a build that predates the route or was never
+   * asked because its address identifies no single peer - and the remedies are nothing alike, the second being
+   * "declare each node's 'http' port" (#6202) rather than "finish the upgrade". Written whenever this node has a
+   * reason to give (issues #7256, #7549); {@code unknown} is null when it has none, which is what a node that has not
+   * finished its first round has.
+   * <p>
+   * {@code capabilitiesUnknownKind} is the same verdict for a client that has to act on it (issue #8655). A follower's
+   * probe is its own view, and Studio there gates nothing on a peer only this node could not reach, because the leader
+   * decides on its own probe. A {@code ROUTE_MISSING} peer is different: it answered that it has no capability route,
+   * which the leader's probe hears too, so the client can gate on it without matching the reason's text.
+   * Package-private and static so the row can be pinned without a cluster.
+   */
+  // @VisibleForTesting
+  static void putPeerCapabilitiesUnknown(final JSONObject peerJson, final PeerCapabilityRegistry.Unknown unknown) {
+    if (unknown == null)
+      return;
+    peerJson.put("capabilitiesUnknownReason", unknown.reason());
+    peerJson.put("capabilitiesUnknownKind", unknown.kind().name());
+  }
+
   /** A capability set as a stable, sorted JSON array, so two peers' documents can be diffed by eye. */
   private static JSONArray capabilitiesArray(final Set<String> capabilities) {
     final JSONArray array = new JSONArray();
@@ -568,11 +615,45 @@ public class GetClusterHandler extends AbstractServerHttpHandler {
     return v == null || v.isEmpty() || "true".equalsIgnoreCase(v) || "1".equals(v);
   }
 
+  /** How the presence matrix lists the databases of one peer: a seam, so the enumeration can be driven without a network. */
+  @FunctionalInterface
+  interface PeerDatabaseLister {
+    /**
+     * @throws Exception when the peer does not answer; the matrix then reports it {@code unreachable}
+     */
+    Set<String> list(ArcadeDBServer server, String peerId, PeerDialAddress dial, String clusterToken) throws Exception;
+  }
+
+  /** The production {@link PeerDatabaseLister}: the bootstrap-state RPC, bounded by {@link #PRESENCE_QUERY_TIMEOUT_MS}. */
+  private static Set<String> listPeerDatabases(final ArcadeDBServer server, final String peerId, final PeerDialAddress dial,
+      final String clusterToken) throws Exception {
+    // Use a short per-peer timeout (not HA_BOOTSTRAP_TIMEOUT_MS, which defaults to 120s): this fan-out runs on an
+    // Undertow worker thread (the dispatch above), and a peer that accepts the connection but then hangs would
+    // otherwise tie up the worker for the full bootstrap budget per peer. A worker is a far cheaper thing to hold
+    // than the IO thread this used to run on, but it is still one of a bounded pool, so the bound stays short.
+    // A few seconds is plenty for a peer to list its databases; a
+    // slower peer is simply reported unreachable in the matrix.
+    final Set<String> dbNames = new TreeSet<>();
+    for (final LeaderDatabaseQuery.DatabaseInfo info : LeaderDatabaseQuery.fetchDatabaseNames(peerId, dial.httpAddress(),
+        dial.httpsAddress(), clusterToken, PRESENCE_QUERY_TIMEOUT_MS, server).databases())
+      dbNames.add(info.name());
+    return dbNames;
+  }
+
   /**
    * Builds a per-database x per-node presence matrix (issue #4727) by fanning out the bootstrap-state RPC to
-   * every peer. Returns {@code {nodes:[peerId...], unreachable:[peerId...], databases:[{name, present:[...],
-   * missing:[...]}]}}. A peer that cannot be reached is reported in {@code unreachable} and omitted from the
-   * present/missing accounting so a transient blip is not mistaken for a dropped database.
+   * every peer. Returns {@code {nodes:[peerId...], unreachable:[peerId...], notInConfiguration:[peerId...],
+   * databases:[{name, present:[...], missing:[...]}]}}. A peer that cannot be reached is reported in {@code unreachable}
+   * and omitted from the present/missing accounting so a transient blip is not mistaken for a dropped database.
+   * <p>
+   * The nodes are every peer this node knows, {@code membership.peers()}: the server list reconciled with the live
+   * configuration, from the same sample the {@code peers} array of the response is built from, so the two halves of one
+   * response cannot disagree about which nodes exist (issue #10933). The parsed server list alone left out a peer that
+   * joined at runtime (the Kubernetes auto-join, {@code addPeer}): it was in neither {@code nodes} nor {@code unreachable},
+   * and every database it lacked read as present everywhere. A node the cluster replicates to is a row of the matrix, one
+   * the matrix cannot reach is in {@code unreachable}, and no node is absent from both. A declared peer the configuration
+   * does not hold is still queried and listed in {@code notInConfiguration}: the leader does not replicate to it, so what
+   * it lacks is not a replication gap.
    * <p>
    * The fan-out is sequential on an Undertow worker thread - which {@link #mustExecuteOnWorkerThread()}
    * is what makes true (issue #7861) - with a short per-peer timeout
@@ -581,19 +662,14 @@ public class GetClusterHandler extends AbstractServerHttpHandler {
    * would bound it for very large clusters. If parallelized later, honor the CLAUDE.md concurrency rule - do not
    * use {@code ForkJoinPool.commonPool()} for server-internal work; use a dedicated bounded pool wired into
    * {@code PoolMetrics}.
-   * Note the queried peer's bootstrap-state handler may open a closed database to fingerprint it, so this path -
-   * unlike the no-open cheap poll - can trigger a database load on the remote peer.
+   * The peers are asked for their database NAMES alone (issue #15526), so nothing is opened or hashed on them; a peer
+   * that predates the names-only listing fingerprints every database to answer and, past the short timeout, is reported
+   * unreachable.
    */
-  private JSONObject buildPresenceMatrix(final RaftHAServer raftHAServer, final RaftPeerId localPeerId) {
-    final ArcadeDBServer server = httpServer.getServer();
+  // @VisibleForTesting
+  static JSONObject buildPresenceMatrix(final ArcadeDBServer server, final RaftHAServer raftHAServer,
+      final RaftPeerId localPeerId, final ClusterMembership membership, final PeerDatabaseLister lister) {
     final String clusterToken = raftHAServer.getClusterToken();
-    // Use a short per-peer timeout (not HA_BOOTSTRAP_TIMEOUT_MS, which defaults to 120s): this fan-out runs on an
-    // Undertow worker thread (the dispatch above), and a peer that accepts the connection but then hangs would
-    // otherwise tie up the worker for the full bootstrap budget per peer. A worker is a far cheaper thing to hold
-    // than the IO thread this used to run on, but it is still one of a bounded pool, so the bound stays short.
-    // A few seconds is plenty for a peer to list its databases; a
-    // slower peer is simply reported unreachable in the matrix.
-    final long timeoutMs = PRESENCE_QUERY_TIMEOUT_MS;
 
     // Preserve a stable node order; collect each reachable peer's database set.
     final Set<String> nodes = new LinkedHashSet<>();
@@ -601,15 +677,15 @@ public class GetClusterHandler extends AbstractServerHttpHandler {
     final Map<String, Set<String>> dbsByNode = new TreeMap<>();
     final Set<String> allDbs = new TreeSet<>();
 
-    for (final RaftPeer peer : raftHAServer.getRaftGroup().getPeers()) {
+    for (final RaftPeer peer : membership.peers()) {
       final RaftPeerId peerId = peer.getId();
       final String peerIdStr = peerId.toString();
       nodes.add(peerIdStr);
 
       final Set<String> dbNames = new TreeSet<>();
       if (peerId.equals(localPeerId)) {
-        for (final String dbName : server.getDatabaseNames())
-          if (!dbName.startsWith(ArcadeDBServer.RESERVED_DATABASE_PREFIX))
+        for (final String dbName : server.getOpenOrIdleDatabaseNames())
+          if (!ArcadeDBServer.isReservedDatabaseName(dbName))
             dbNames.add(dbName);
       } else {
         // The guarded address, not the best-effort one (issue #6267). This fan-out attributes whatever comes back
@@ -619,25 +695,22 @@ public class GetClusterHandler extends AbstractServerHttpHandler {
         // guard the resync and verify paths use, so the three cannot drift apart.
         final PeerDialAddress dial = PeerDialAddress.resolve(raftHAServer, peerId, "peer");
         if (dial.refused()) {
-          LogManager.instance().log(this, Level.WARNING,
+          LogManager.instance().log(GetClusterHandler.class, Level.WARNING,
               "Presence matrix: not querying peer '%s': %s", peerIdStr, dial.refusal());
           unreachable.add(peerIdStr);
           continue;
         }
         try {
-          final List<LeaderDatabaseQuery.DatabaseInfo> infos =
-              LeaderDatabaseQuery.fetch(peerIdStr, dial.httpAddress(), dial.httpsAddress(), clusterToken, timeoutMs, server)
-                  .databases();
-          for (final LeaderDatabaseQuery.DatabaseInfo info : infos)
-            dbNames.add(info.name());
+          dbNames.addAll(lister.list(server, peerIdStr, dial, clusterToken));
         } catch (final InterruptedException e) {
           // Preserve the interrupt so the worker thread can be shut down cleanly.
           Thread.currentThread().interrupt();
-          LogManager.instance().log(this, Level.WARNING, "Presence matrix query interrupted for peer '%s'", peerIdStr);
+          LogManager.instance().log(GetClusterHandler.class, Level.WARNING, "Presence matrix query interrupted for peer '%s'",
+              peerIdStr);
           unreachable.add(peerIdStr);
           continue;
         } catch (final Exception e) {
-          LogManager.instance().log(this, Level.WARNING,
+          LogManager.instance().log(GetClusterHandler.class, Level.WARNING,
               "Presence matrix: could not query peer '%s' (%s)", peerIdStr, e.getMessage());
           unreachable.add(peerIdStr);
           continue;
@@ -667,9 +740,14 @@ public class GetClusterHandler extends AbstractServerHttpHandler {
     for (final String n : unreachable)
       unreachableArray.put(n);
 
+    final JSONArray notInConfigurationArray = new JSONArray();
+    for (final String n : membership.notInConfiguration())
+      notInConfigurationArray.put(n);
+
     return new JSONObject()
         .put("nodes", nodesArray)
         .put("unreachable", unreachableArray)
+        .put("notInConfiguration", notInConfigurationArray)
         .put("databases", databases);
   }
 }

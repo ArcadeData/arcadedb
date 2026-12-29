@@ -44,6 +44,7 @@ public class WithClause {
   private final OrderByClause orderByClause;
   private final Expression skip;
   private final Expression limit;
+  private final boolean letBinding;
 
   public WithClause(final List<ReturnClause.ReturnItem> items,
                     final boolean distinct,
@@ -51,12 +52,30 @@ public class WithClause {
                     final OrderByClause orderByClause,
                     final Expression skip,
                     final Expression limit) {
+    this(items, distinct, whereClause, orderByClause, skip, limit, false);
+  }
+
+  private WithClause(final List<ReturnClause.ReturnItem> items, final boolean distinct, final WhereClause whereClause,
+      final OrderByClause orderByClause, final Expression skip, final Expression limit, final boolean letBinding) {
     this.items = items;
     this.distinct = distinct;
     this.whereClause = whereClause;
     this.orderByClause = orderByClause;
     this.skip = skip;
     this.limit = limit;
+    this.letBinding = letBinding;
+  }
+
+  /**
+   * The rewrite of a GQL {@code LET} item, {@code WITH *, expr AS x} (issue #9940). A LET declares a NEW variable, so unlike
+   * a plain WITH it cannot reuse a name already in scope.
+   */
+  public static WithClause letBinding(final List<ReturnClause.ReturnItem> items) {
+    return new WithClause(items, false, null, null, null, null, true);
+  }
+
+  public boolean isLetBinding() {
+    return letBinding;
   }
 
   public List<ReturnClause.ReturnItem> getItems() {
@@ -84,6 +103,16 @@ public class WithClause {
   }
 
   /**
+   * Whether the WHERE has to run after the SKIP and LIMIT of this WITH. The WHERE filters the rows the WITH produces, and the
+   * projection body ({@code DISTINCT}, {@code ORDER BY}, {@code SKIP}, {@code LIMIT}) produces them, so a filter applied before
+   * the paging would hand the limit rows it should never have counted: {@code WITH x ORDER BY x LIMIT 1 WHERE x = 2} must answer
+   * no row (issue #11762). Without paging the order does not matter, and the filter stays where it removes rows earliest.
+   */
+  public boolean isWhereAfterPaging() {
+    return whereClause != null && (skip != null || limit != null);
+  }
+
+  /**
    * Check if any WITH item is an aggregation function.
    * This includes wrapped aggregations like head(collect(...)).
    */
@@ -99,7 +128,8 @@ public class WithClause {
   /**
    * Check if any WITH item is NOT an aggregation function.
    * Used to detect implicit GROUP BY (when WITH has both aggregations and non-aggregations).
-   * An expression is considered non-aggregation if it doesn't contain any aggregation.
+   * An expression is considered non-aggregation if it doesn't contain any aggregation. The variable an aggregating map
+   * projection groups by implicitly ({@link ImplicitGroupingKeys}) makes the projection grouping too.
    */
   public boolean hasNonAggregations() {
     for (final ReturnClause.ReturnItem item : items) {
@@ -107,6 +137,7 @@ public class WithClause {
         return true;
       }
     }
-    return false;
+    // An aggregating map projection groups by its variable without projecting it (issue #12316)
+    return !ImplicitGroupingKeys.of(items).isEmpty();
   }
 }

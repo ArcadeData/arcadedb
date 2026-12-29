@@ -18,7 +18,9 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -58,6 +60,13 @@ public class WhereClause {
   public static Set<String> collectVariables(final BooleanExpression expr) {
     final Set<String> vars = new HashSet<>();
     collectVariablesRecursive(expr, vars);
+    return vars;
+  }
+
+  /** {@link #collectVariables(BooleanExpression)} for an expression, such as a value of an inline property map. */
+  public static Set<String> collectExpressionVariables(final Expression expr) {
+    final Set<String> vars = new HashSet<>();
+    collectExpressionVariables(expr, vars);
     return vars;
   }
 
@@ -125,6 +134,48 @@ public class WhereClause {
     return null;
   }
 
+  /**
+   * The top-level AND conjuncts of a predicate, in their evaluation order. A predicate that is not an AND is its own single conjunct,
+   * and {@code null} has none.
+   */
+  public static List<BooleanExpression> conjuncts(final BooleanExpression expr) {
+    final List<BooleanExpression> conjuncts = new ArrayList<>();
+    collectConjuncts(expr, conjuncts);
+    return conjuncts;
+  }
+
+  private static void collectConjuncts(final BooleanExpression expr, final List<BooleanExpression> conjuncts) {
+    if (expr == null)
+      return;
+    if (expr instanceof LogicalExpression logical && logical.getOperator() == LogicalExpression.Operator.AND) {
+      collectConjuncts(logical.getLeft(), conjuncts);
+      collectConjuncts(logical.getRight(), conjuncts);
+    } else
+      conjuncts.add(expr);
+  }
+
+  /**
+   * The predicate without the top-level AND conjuncts in {@code taken}, which are compared by identity: a step that already decided
+   * a conjunct on every row it passes on takes it out of what is left to decide (issue #11102). Returns {@code null} when every
+   * conjunct was taken, and the predicate itself when none was.
+   */
+  public static BooleanExpression withoutConjuncts(final BooleanExpression expr, final Set<BooleanExpression> taken) {
+    if (expr == null || taken.isEmpty())
+      return expr;
+
+    if (expr instanceof LogicalExpression logical && logical.getOperator() == LogicalExpression.Operator.AND) {
+      final BooleanExpression left = withoutConjuncts(logical.getLeft(), taken);
+      final BooleanExpression right = withoutConjuncts(logical.getRight(), taken);
+      if (left == logical.getLeft() && right == logical.getRight())
+        return expr;
+      if (left != null && right != null)
+        return new LogicalExpression(LogicalExpression.Operator.AND, left, right);
+      return left != null ? left : right;
+    }
+
+    return taken.contains(expr) ? null : expr;
+  }
+
   private static void collectVariablesRecursive(final BooleanExpression expr, final Set<String> vars) {
     if (expr == null)
       return;
@@ -149,10 +200,53 @@ public class WhereClause {
       collectExpressionVariables(regexExpr.getPattern(), vars);
     } else if (expr instanceof LabelCheckExpression labelCheck) {
       collectExpressionVariables(labelCheck.getVariableExpression(), vars);
-    } else if (expr instanceof PatternPredicateExpression) {
-      // Pattern predicates reference multiple variables, collect from text
+      for (final Expression dynamicLabel : labelCheck.getDynamicLabels())
+        collectExpressionVariables(dynamicLabel, vars);
+    } else if (expr instanceof PatternPredicateExpression patternPredicate) {
+      // The variables a pattern predicate reads are the ones its nodes and relationships name; the text only yields
+      // the var.property ones, and a bare (a)-[:T]-(b) names none (issue #9282)
+      collectPatternVariables(patternPredicate, vars);
       collectFromText(expr.getText(), vars);
-    }
+    } else if (expr instanceof BooleanCoercionExpression coercion) {
+      // A bare predicate: WHERE b.flag, WHERE NOT b.flag, WHERE coalesce(b.flag, false). The node it reads went unnoticed, so a
+      // fused chain deferred its load and the predicate was decided on a vertex that was never bound (issue #10434)
+      collectExpressionVariables(coercion.getExpression(), vars);
+    } else
+      // Any other predicate type: the walk reaches every expression nested in it
+      collectWithWalker(expr, vars);
+  }
+
+  /**
+   * The names the complete {@link CypherExpressionWalker} reaches in a predicate or expression no arm above models, less the names a
+   * comprehension, quantifier or {@code reduce()} inside it binds where it binds them (issue #11818: a CASE holding a reduce() named
+   * its accumulator, so a WITH dropped the inline map that read it); a shape the walk gives up on falls back to the text.
+   */
+  private static void collectWithWalker(final BooleanExpression expr, final Set<String> vars) {
+    final CypherReferencedVariables referenced = CypherReferencedVariables.freeOf(expr);
+    if (referenced.isComplete())
+      vars.addAll(referenced.getNames());
+    else
+      collectFromText(expr.getText(), vars);
+  }
+
+  private static void collectWithWalker(final Expression expr, final Set<String> vars) {
+    final CypherReferencedVariables referenced = CypherReferencedVariables.freeOf(expr);
+    if (referenced.isComplete())
+      vars.addAll(referenced.getNames());
+    else
+      collectFromText(expr.getText(), vars);
+  }
+
+  private static void collectPatternVariables(final PatternPredicateExpression predicate, final Set<String> vars) {
+    final PathPattern pattern = predicate.getPathPattern();
+    if (pattern == null)
+      return;
+    for (final NodePattern node : pattern.getNodes())
+      if (node.getVariable() != null)
+        vars.add(node.getVariable());
+    for (final RelationshipPattern relationship : pattern.getRelationships())
+      if (relationship.getVariable() != null)
+        vars.add(relationship.getVariable());
   }
 
   private static void collectExpressionVariables(final Expression expr, final Set<String> vars) {
@@ -193,7 +287,19 @@ public class WhereClause {
         innerVars.remove(listPred.getVariable());
         vars.addAll(innerVars);
       }
-    }
+    } else if (expr instanceof ReduceExpression reduce) {
+      collectExpressionVariables(reduce.getInitialValue(), vars);
+      collectExpressionVariables(reduce.getListExpression(), vars);
+      final Set<String> innerVars = new HashSet<>();
+      collectExpressionVariables(reduce.getReduceExpression(), innerVars);
+      // the accumulator and the iterator are names the reduce binds, not variables of the row (issue #11818)
+      innerVars.remove(reduce.getAccumulatorVariable());
+      innerVars.remove(reduce.getIteratorVariable());
+      vars.addAll(innerVars);
+    } else if (expr != null && !(expr instanceof LiteralExpression) && !(expr instanceof ParameterExpression))
+      // Every expression type the arms above do not model (CASE, an index or slice, a map, a subquery...) is read by the
+      // walk, or its variable would be missed and the vertex it names never bound (issue #10434)
+      collectWithWalker(expr, vars);
   }
 
   /**

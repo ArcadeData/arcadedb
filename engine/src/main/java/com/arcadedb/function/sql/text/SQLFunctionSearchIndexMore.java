@@ -22,16 +22,20 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.index.Index;
-import com.arcadedb.index.IndexCursor;
-import com.arcadedb.index.IndexCursorEntry;
-import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.FullTextSearch;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.index.fulltext.MoreLikeThisConfig;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
+import com.arcadedb.schema.MultiTypeIndexes;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.*;
@@ -57,16 +61,28 @@ public class SQLFunctionSearchIndexMore extends SQLFunctionAbstract {
     return ALIAS;
   }
 
+  /**
+   * The declared arity is the contract the parse-time gate enforces (issue #11927): it used to be checked only inside
+   * execute(), and a fourth argument was ignored without a word.
+   */
+  @Override
+  public int getMinArgs() {
+    return 2;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 3;
+  }
+
   @Override
   public Object execute(final Object iThis, final Identifiable iCurrentRecord, final Object iCurrentResult,
       final Object[] iParams, final CommandContext iContext) {
 
-    // Validate parameters
-    if (iParams.length < 2)
-      throw new CommandExecutionException("SEARCH_INDEX_MORE() requires at least 2 parameters: indexName and sourceRIDs");
+    checkArity(iParams);
 
     if (iParams[0] == null || iParams[1] == null)
-      throw new CommandExecutionException("SEARCH_INDEX_MORE() parameters cannot be null");
+      throw new InvalidArgumentException("SEARCH_INDEX_MORE() parameters cannot be null");
 
     final String indexName = iParams[0].toString();
 
@@ -80,7 +96,12 @@ public class SQLFunctionSearchIndexMore extends SQLFunctionAbstract {
       if (iParams[2] instanceof Map<?, ?> rawMap) {
         config = MoreLikeThisConfig.fromOptions(new FunctionOptions(NAME, rawMap, MoreLikeThisConfig.OPTION_KEYS));
       } else {
-        config = MoreLikeThisConfig.fromJSON(new JSONObject(iParams[2].toString()));
+        try {
+          config = MoreLikeThisConfig.fromJSON(new JSONObject(iParams[2].toString()));
+        } catch (final JSONException e) {
+          // issue #11589: options that are neither a map nor a JSON object are the caller's mistake
+          throw new InvalidArgumentException(NAME + "() options must be a map or a JSON object: " + e.getMessage(), e);
+        }
       }
     } else {
       config = new MoreLikeThisConfig();
@@ -88,99 +109,60 @@ public class SQLFunctionSearchIndexMore extends SQLFunctionAbstract {
 
     // Validate source RID count
     if (sourceRids.isEmpty())
-      throw new CommandExecutionException("SEARCH_INDEX_MORE requires at least one source RID");
+      throw new InvalidArgumentException("SEARCH_INDEX_MORE requires at least one source RID");
 
     if (sourceRids.size() > config.getMaxSourceDocs())
-      throw new CommandExecutionException("Source RIDs (" + sourceRids.size() + ") exceeds maxSourceDocs limit (" + config.getMaxSourceDocs() + ")");
+      throw new InvalidArgumentException("Source RIDs (" + sourceRids.size() + ") exceeds maxSourceDocs limit (" + config.getMaxSourceDocs() + ")");
 
-    // Cache key - use hashCode to avoid special characters that might be interpreted as property paths
+    // Cache key, kept in the opaque cache rather than the variable namespace, which reads a '.' as a nested path (issue #4734)
     final String cacheKey = "search_index_more:" + indexName + ":" + sourceRids + ":" + config.hashCode();
 
     // Try to get cached results
-    @SuppressWarnings("unchecked")
-    Map<RID, float[]> allResults = (Map<RID, float[]>) iContext.getVariable(cacheKey);
+    MoreLikeThisFunctionSearch search = (MoreLikeThisFunctionSearch) iContext.getCachedValue(cacheKey);
 
-    if (allResults == null) {
-      allResults = new HashMap<>();
-
+    if (search == null) {
       final Database database = iContext.getDatabase();
-      final Index index = database.getSchema().getIndexByName(indexName);
-
-      if (index == null)
-        throw new CommandExecutionException("Index '" + indexName + "' not found");
-
-      if (!(index instanceof final TypeIndex typeIndex))
-        throw new CommandExecutionException("Index '" + indexName + "' is not a type index");
-
-      final Index[] bucketIndexes = typeIndex.getIndexesOnBuckets();
-
-      if (bucketIndexes.length == 0 || !(bucketIndexes[0] instanceof LSMTreeFullTextIndex))
-        throw new CommandExecutionException("Index '" + indexName + "' is not a full-text index");
-
-      // Validate source RIDs exist
-      for (final RID rid : sourceRids) {
-        if (!database.existsRecord(rid))
-          throw new CommandExecutionException("Record " + rid + " not found");
-      }
-
-      // Execute MLT search across all bucket indexes
-      float maxScore = 0f;
-
-      for (final Index bucketIndex : bucketIndexes) {
-        if (bucketIndex instanceof final LSMTreeFullTextIndex ftIndex) {
-          try (final IndexCursor cursor = ftIndex.searchMoreLikeThis(sourceRids, config)) {
-            while (cursor.hasNext()) {
-              final Identifiable match = cursor.next();
-              final float score = (float) cursor.getScore();
-
-              allResults.compute(match.getIdentity(), (k, v) -> {
-                if (v == null) return new float[] { score, 0f };
-                v[0] += score;
-                return v;
-              });
-
-              if (score > maxScore)
-                maxScore = score;
-            }
-          }
+      final Schema schema = database.getSchema();
+      // The name of a full-text index over several labels (issue #11137) designates the per-type indexes it spans. An index name is
+      // unique across the database, so a name that is an index is not a logical one, and the walk of the types is paid only by a
+      // name that is not
+      final List<TypeIndex> logical = schema.existsIndex(indexName) ? null : MultiTypeIndexes.resolve(schema, indexName);
+      final List<TypeIndex> typeIndexes = new ArrayList<>();
+      if (logical != null) {
+        if (logical.isEmpty())
+          throw new CommandExecutionException("Index '" + indexName + "' has no full-text index left");
+        // The members share the indexed properties, so the terms of a source document are read the same way through each of them,
+        // whatever its type: every member is searched with every source, and a record belongs to one type, so no two members match
+        // the same RID. The scores are those of each member (see MultiTypeIndexes)
+        for (final TypeIndex member : logical) {
+          final Index[] memberBuckets = member.getIndexesOnBuckets();
+          if (memberBuckets.length == 0 || !(memberBuckets[0] instanceof LSMTreeFullTextIndex))
+            throw new InvalidArgumentException("Index '" + member.getName() + "' is not a full-text index");
+          typeIndexes.add(member);
         }
-      }
-
-      // Normalize scores to 0.0-1.0 for $similarity
-      if (maxScore > 0f) {
-        for (final float[] scoreAndSim : allResults.values()) {
-          scoreAndSim[1] = scoreAndSim[0] / maxScore;
-        }
-      }
-
-      iContext.setVariable(cacheKey, allResults);
-    }
-
-    // Check if current record matches
-    if (iCurrentRecord != null) {
-      final RID rid = iCurrentRecord.getIdentity();
-      final boolean matches = allResults.containsKey(rid);
-
-      if (matches) {
-        final float[] scoreAndSim = allResults.get(rid);
-        iContext.setVariable("$score", scoreAndSim[0]);
-        iContext.setVariable("$similarity", scoreAndSim[1]);
       } else {
-        iContext.setVariable("$score", 0f);
-        iContext.setVariable("$similarity", 0f);
+        final Index index = schema.getIndexByName(indexName);
+
+        if (index == null)
+          throw new SchemaException("Index '" + indexName + "' not found");
+
+        if (!(index instanceof final TypeIndex typeIndex))
+          throw new InvalidArgumentException("Index '" + indexName + "' is not a type index");
+
+        final Index[] buckets = typeIndex.getIndexesOnBuckets();
+
+        if (buckets.length == 0 || !(buckets[0] instanceof LSMTreeFullTextIndex))
+          throw new InvalidArgumentException("Index '" + indexName + "' is not a full-text index");
+        // a TEXT index is a full-text index over trigrams: the terms of a source document are not what it holds (issue #15231)
+        FullTextSearch.requireNotTextIndex(typeIndex, indexName);
+        typeIndexes.add(typeIndex);
       }
 
-      return matches;
+      search = new MoreLikeThisFunctionSearch(typeIndexes, sourceRids, config, iContext);
+      iContext.setCachedValue(cacheKey, search);
     }
 
-    // Return cursor with all results
-    final List<IndexCursorEntry> entries = new ArrayList<>();
-    for (final Map.Entry<RID, float[]> entry : allResults.entrySet()) {
-      entries.add(new IndexCursorEntry(new Object[] {}, entry.getKey(), (int) entry.getValue()[0]));
-    }
-    entries.sort((a, b) -> Integer.compare(b.score, a.score));
-
-    return new TempIndexCursor(entries);
+    return search.evaluate(iCurrentRecord, iContext);
   }
 
   private Set<RID> parseSourceRIDs(final Object sourceRIDsParam) {
@@ -188,6 +170,8 @@ public class SQLFunctionSearchIndexMore extends SQLFunctionAbstract {
 
     if (sourceRIDsParam instanceof Collection) {
       for (final Object item : (Collection<?>) sourceRIDsParam) {
+        if (item == null)
+          throw new InvalidArgumentException(NAME + "() source RIDs cannot be null");
         if (item instanceof RID) {
           result.add((RID) item);
         } else if (item instanceof Identifiable) {
@@ -199,10 +183,21 @@ public class SQLFunctionSearchIndexMore extends SQLFunctionAbstract {
     } else if (sourceRIDsParam instanceof RID) {
       result.add((RID) sourceRIDsParam);
     } else {
-      throw new CommandExecutionException("sourceRIDs must be a Collection of RIDs");
+      throw new TypeMismatchException("sourceRIDs must be a Collection of RIDs");
     }
 
     return result;
+  }
+
+  /** Sets {@code $score} and {@code $similarity} on every record it is evaluated on, 0 for one it does not match (#11773). */
+  @Override
+  public boolean setsScore() {
+    return true;
+  }
+
+  @Override
+  public boolean setsSimilarity() {
+    return true;
   }
 
   @Override

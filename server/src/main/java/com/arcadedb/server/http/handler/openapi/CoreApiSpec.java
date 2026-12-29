@@ -18,7 +18,10 @@
  */
 package com.arcadedb.server.http.handler.openapi;
 
+import com.arcadedb.database.Database;
+import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.http.HttpSessionManager;
+import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.http.handler.DatabaseAbstractHandler;
 import io.swagger.v3.oas.models.OpenAPI;
 import io.swagger.v3.oas.models.Operation;
@@ -33,6 +36,7 @@ import io.swagger.v3.oas.models.parameters.RequestBody;
 import io.swagger.v3.oas.models.responses.ApiResponse;
 import io.swagger.v3.oas.models.responses.ApiResponses;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -52,12 +56,18 @@ public class CoreApiSpec implements OpenApiContributor {
   // was raised. GET /query degrades, and so do /begin, /commit and /rollback, whose degrade is what makes an
   // idempotent retry of a commit work. Documented on all of them, because a client generated from this contract
   // would otherwise not know to look for the one signal that says an answer came from OUTSIDE the transaction it
-  // named (code review on PR #7730). The operations that REFUSE a stale id instead - POST /query and
+  // named (code review on PR #7730). The operations that REFUSE a stale id instead - POST /query, whose
+  // rejectsUnresolvableSession() override keeps it refusing though requiresTransaction() is false (#8775), and
   // /command, whose requiresTransaction() is true - never send it, and do not name it here.
   // The paragraph itself lives in SpecBuilders, next to the other four, because issue #7681 needs it on ten
   // Grafana and Prometheus operations too.
   private static final String SESSION_EXPIRED_HEADER = SpecBuilders.SESSION_EXPIRED_HEADER;
   private static final String COMMIT_INDEX_HEADER = "X-ArcadeDB-Commit-Index";
+  /** The 409 a query or command answers when it was stopped by 'terminate query' (issue #9680). */
+  private static final String QUERY_TERMINATED_409_DESCRIPTION = """
+      Query terminated: the statement was stopped by 'terminate query', 'terminate queries' or 'terminate transaction' \
+      (POST /api/v1/server) and what it wrote was rolled back. Not retryable: somebody stopped this work on purpose""";
+  private static final String STREAMED_RETRY_AFTER = AbstractServerHttpHandler.STREAMED_RETRY_AFTER_MEMBER;
 
   // Issue #8062. Set by DatabaseAbstractHandler on any session-bound request whose transaction published a
   // commit while it ran - a statement with an explicit BATCH boundary. Declared on the three data-plane
@@ -117,6 +127,41 @@ public class CoreApiSpec implements OpenApiContributor {
       Session id returned by 'beginTransaction', identifying the transaction to end. Omitting it, or \
       presenting an id that no longer resolves to an open transaction, is an idempotent no-op: the \
       call still answers 204, but commits or rolls back nothing.""";
+  // Issue #10164: a commit naming a session the server does not hold answered 204 too, the same answer as a real commit,
+  // so a client whose transaction had been rolled back - by 'terminate transaction', the idle timeout, a /rollback - was
+  // told its work stood. Rollback keeps the no-op above: the outcome its caller asked for holds either way.
+  private static final String COMMIT_SESSION_REQUEST_DESCRIPTION = """
+      Session id returned by 'beginTransaction', identifying the transaction to commit. Omitting it commits \
+      nothing and answers 204. An id that no longer resolves to an open transaction of the caller - never \
+      issued, rolled back, ended by 'terminate transaction', expired, or another user's - answers 404: nothing \
+      was committed. The exception is a retry of a commit that did end this session, sent to the same server \
+      within the session timeout ('arcadedb.server.httpSessionExpireTimeout'): it answers 204 again, so a client whose \
+      first answer was lost is not told its work is gone. A retry sent while the first commit is still running \
+      waits for it, up to 5 seconds: it answers 204 when that commit succeeded, 404 when it failed, and a lock \
+      timeout error when the commit outlasts the wait. The server remembers this in memory only: a retry sent to another server \
+      of a cluster, after a restart or past the timeout answers 404 although the first commit may have landed.""";
+  private static final String COMMIT_404_DESCRIPTION = """
+      Database not found, or the session id header names a transaction that no longer resolves \
+      ("Remote transaction session not found or expired"): it was rolled back, terminated, expired or never \
+      existed, and nothing was committed. The same answer for a session id of a transaction begun on another \
+      database: nothing was committed, and that transaction is left as it was""";
+  // Issues #12440, #12441: the commit is where a conflict with a concurrent commit surfaces, and the route did not list it
+  private static final String COMMIT_503_DESCRIPTION = """
+      The commit lost a race with a concurrent commit that changed the same records (ConcurrentModificationException \
+      in 'exception'), or another retryable refusal. Nothing was committed and the session is closed: begin a new \
+      transaction, read the records again and re-apply the change. The Retry-After header says how long to wait, \
+      0 for a conflict, which clears as soon as the competing commit has landed""";
+  private static final String RETRY_AFTER_DESCRIPTION = """
+      Seconds to wait before retrying: 0 for a refusal that clears by itself (a conflict with a concurrent commit), \
+      1 or more for a server too busy to start the request. It is a floor, not a schedule: a client that retries in a \
+      loop still backs off, with jitter, when the same refusal comes back""";
+
+  // The 504 of a write whose outcome could not be learned (issue #11887), on the two operations that commit a write.
+  private static final String OUTCOME_UNKNOWN_504_DESCRIPTION = """
+      Transaction outcome unknown (exception com.arcadedb.exception.TransactionOutcomeUnknownException, or its HA subtype \
+      com.arcadedb.server.ha.raft.ReplicationDispatchedTimeoutException): in an HA cluster the write was handed to the \
+      replication, or forwarded by a follower to a leader that did not answer, and it may or may not have been applied. \
+      Check whether it landed before sending it again""";
 
   // Shared by the POST query and command operations, which both reach the stale-session branch of
   // DatabaseAbstractHandler.setTransactionInThreadLocal. Held in one place so the two cannot desync:
@@ -126,6 +171,24 @@ public class CoreApiSpec implements OpenApiContributor {
   private static final String STALE_SESSION_404_DESCRIPTION =
       "Database not found, or the session id header names a transaction that no longer resolves "
           + "(\"Remote transaction session not found or expired\")";
+
+  // The values of the 'params' of a query and of a command, which carry the same typed markers (issue #12187). Held in one place
+  // so the two request objects cannot list different ones.
+  private static final String TYPED_MARKERS_DESCRIPTION = """
+      Values may be JSON primitives, arrays, or typed-marker objects: \
+      {"$bytes": "<base64>"} for byte[] (standard or URL-safe base64), \
+      {"$int8": [v0, v1, ...]} for byte[] from integers in [-128, 127] (used to send \
+      INT8-encoded vectors to LSM_VECTOR indexes without a float32 round-trip), \
+      {"$date": "2024-01-15"} for a DATE, \
+      {"$rid": "#12:0"} for a link to a record rather than its text, \
+      {"$decimal": "0.10"} for a DECIMAL with its scale kept rather than a double, \
+      {"$datetime": 1700000000123} for a DATETIME from epoch milliseconds, \
+      {"$double": "NaN"}, {"$double": "PosInfinity"}, {"$double": "NegInfinity"} and the same under "$float" for the \
+      non-finite DOUBLE and FLOAT values JSON has no number for, \
+      {"$localDateTime": "2024-02-29T13:14:15"}, {"$instant": "2023-11-14T22:13:20.123Z"} and \
+      {"$zonedDateTime": "2024-01-01T10:00:00+01:00[Europe/Rome]"} for the date-time types, as ISO-8601 text. \
+      A marker that does not decode, or a '$decimal' beyond the limits of a JSON number (1000 characters, an \
+      exponent up to 1000), is refused with 400 before the statement runs.""";
 
   // Shared by all three operations that advertise 'application/x-ndjson' under their 200. PostQueryHandler
   // extends PostCommandHandler and overrides only executeCommand(), and GetQueryHandler - a sibling under
@@ -155,6 +218,7 @@ public class CoreApiSpec implements OpenApiContributor {
   @Override
   public void contribute(final OpenAPI openAPI) {
     openAPI.getPaths().addPathItem("/api/v1/server", createServerPath());
+    openAPI.getPaths().addPathItem("/api/v1/server/backups/{database}/{archive}", createBackupArchivePath());
     openAPI.getPaths().addPathItem("/api/v1/ready", createReadyPath());
     openAPI.getPaths().addPathItem("/api/v1/health", createHealthPath());
     openAPI.getPaths().addPathItem("/api/v1/databases", createDatabasesPath());
@@ -171,7 +235,17 @@ public class CoreApiSpec implements OpenApiContributor {
     openAPI.getComponents().addSchemas("QueryRequest", createQueryRequestSchema());
     openAPI.getComponents().addSchemas("QueryResponse", createQueryResponseSchema());
     openAPI.getComponents().addSchemas("NdJsonQueryEvent", createNdJsonQueryEventSchema());
+    openAPI.getComponents().addSchemas("Facets", createFacetsSchema());
+    openAPI.getComponents().addSchemas("FacetsMeta", createFacetsMetaSchema());
+    openAPI.getComponents().addSchemas("FacetResult", createFacetResultSchema());
+    openAPI.getComponents().addSchemas("FacetBucket", createFacetBucketSchema());
+    openAPI.getComponents().addSchemas("FacetValueSuggestion", createFacetValueSuggestionSchema());
     openAPI.getComponents().addSchemas("CommandRequest", createCommandRequestSchema());
+    openAPI.getComponents().addSchemas("ServerCommandResponse", createServerCommandResponseSchema());
+    openAPI.getComponents().addSchemas("RunningQuery", createRunningQuerySchema());
+    openAPI.getComponents().addSchemas("BeginRequest", createBeginRequestSchema());
+    openAPI.getComponents().addSchemas("TransactionSession", createTransactionSessionSchema());
+    openAPI.getComponents().addSchemas("TerminationStatus", createTerminationStatusSchema());
     openAPI.getComponents().addSchemas("ErrorResponse", createErrorResponseSchema());
     openAPI.getComponents().addSchemas("ServerInfo", createServerInfoSchema());
     openAPI.getComponents().addSchemas("DatabaseList", createDatabaseListSchema());
@@ -183,6 +257,81 @@ public class CoreApiSpec implements OpenApiContributor {
     openAPI.getComponents().addSchemas("BatchLine", createBatchLineSchema());
     openAPI.getComponents().addSchemas("BatchVertexLine", createBatchVertexLineSchema());
     openAPI.getComponents().addSchemas("BatchEdgeLine", createBatchEdgeLineSchema());
+  }
+
+  /** GET and DELETE of BackupArchiveHandler (issue #15629). */
+  private PathItem createBackupArchivePath() {
+    final String where = """
+        Root only. The node that is asked serves its own archives and never forwards the request to the leader: an \
+        archive is on the node that wrote it, which the answer of the 'trigger backup' command names in 'server'. \
+        The archive is addressed by the database name and the file name that 'trigger backup' and 'list backups' \
+        report. A name that is not a plain '.zip' file name, an archive that does not exist, and an archive that is a \
+        symbolic link are all answered 404 the same way. """;
+    final Parameter database = SpecBuilders.pathParam("database", "Database name");
+    final Parameter archive = SpecBuilders.pathParam("archive", "File name of the archive, as 'trigger backup' and 'list backups' report it");
+
+    final Operation getOp = SpecBuilders.operation("downloadBackupArchive", "Server", "Download a backup archive", where + """
+        The body is the zip file, streamed without being held in memory. Its length is announced before the first \
+        byte, so a transfer that stops early is a broken connection, never a short answer that looks complete. One \
+        byte range is supported for a client that resumes a download ('Range', optionally with 'If-Range'); several \
+        ranges, a malformed 'Range' and an 'If-Range' that is not the 'ETag' of this archive answer 200 with the whole \
+        archive. A range that selects no byte of the archive answers 416. 'ETag' is the SHA-256 of the archive in double \
+        quotes, present only when the backup recorded one (an archive written by an older server has none). Clients \
+        should verify the SHA-256 of what they downloaded against it.""");
+    getOp.addParametersItem(database);
+    getOp.addParametersItem(archive);
+    getOp.addParametersItem(SpecBuilders.headerParam("Range", """
+        One byte range of the archive: 'bytes=first-last', 'bytes=first-' or 'bytes=-suffixLength'""", false));
+    getOp.addParametersItem(SpecBuilders.headerParam("If-Range", """
+        The 'ETag' of the archive the first part of the download came from. The range is honored only if it is the \
+        'ETag' of this archive, otherwise the whole archive is answered""", false));
+
+    final ApiResponses getResponses = new ApiResponses();
+    getResponses.addApiResponse("200", zipResponse("The whole archive", false));
+    getResponses.addApiResponse("206", zipResponse("The requested byte range of the archive", true));
+    getResponses.addApiResponse("401", SpecBuilders.errorResponse("Unauthorized"));
+    getResponses.addApiResponse("403", SpecBuilders.errorResponse("Forbidden: not the root user"));
+    getResponses.addApiResponse("404", SpecBuilders.errorResponse("Backup archive not found on this node"));
+    final ApiResponse unsatisfiable = SpecBuilders.errorResponse("The range selects no byte of the archive");
+    unsatisfiable.addHeaderObject("Content-Range", SpecBuilders.stringHeader("'bytes */<size of the archive>'"));
+    getResponses.addApiResponse("416", unsatisfiable);
+    getResponses.addApiResponse("500", SpecBuilders.errorResponse("""
+        The archive cannot be read before the transfer starts. The message is 'Cannot read the backup archive'; \
+        the cause is in the log of the server"""));
+    getOp.setResponses(getResponses);
+
+    final Operation deleteOp = SpecBuilders.operation("deleteBackupArchive", "Server", "Delete a backup archive", where + """
+        Removes the archive and its SHA-256 file. The archive decides the answer: if only the SHA-256 file cannot be \
+        removed, the answer is still 200 and the log of the server says so.""");
+    deleteOp.addParametersItem(database);
+    deleteOp.addParametersItem(archive);
+    final ApiResponses deleteResponses = new ApiResponses();
+    deleteResponses.addApiResponse("200", SpecBuilders.jsonResponse("Deleted: {\"result\":\"ok\"}", "ServerCommandResponse"));
+    deleteResponses.addApiResponse("401", SpecBuilders.errorResponse("Unauthorized"));
+    deleteResponses.addApiResponse("403", SpecBuilders.errorResponse("Forbidden: not the root user"));
+    deleteResponses.addApiResponse("404", SpecBuilders.errorResponse("Backup archive not found on this node"));
+    deleteResponses.addApiResponse("500", SpecBuilders.errorResponse("""
+        The archive cannot be deleted. The message is 'Cannot delete the backup archive'; the cause is in the \
+        log of the server"""));
+    deleteOp.setResponses(deleteResponses);
+
+    final PathItem pathItem = new PathItem();
+    pathItem.setGet(getOp);
+    pathItem.setDelete(deleteOp);
+    return pathItem;
+  }
+
+  private static ApiResponse zipResponse(final String description, final boolean partial) {
+    final ApiResponse response = new ApiResponse();
+    response.setDescription(description);
+    response.setContent(new Content().addMediaType("application/zip", new MediaType().schema(new Schema<>().type("string").format("binary"))));
+    response.addHeaderObject("ETag", SpecBuilders.stringHeader("""
+        The SHA-256 of the archive in double quotes. Present only when the backup recorded one"""));
+    response.addHeaderObject("Accept-Ranges", SpecBuilders.stringHeader("Always 'bytes'"));
+    response.addHeaderObject("Content-Disposition", SpecBuilders.stringHeader("'attachment' with the file name of the archive"));
+    if (partial)
+      response.addHeaderObject("Content-Range", SpecBuilders.stringHeader("'bytes <first>-<last>/<size of the archive>'"));
+    return response;
   }
 
   private PathItem createServerPath() {
@@ -211,7 +360,8 @@ public class CoreApiSpec implements OpenApiContributor {
     final Operation postOp = new Operation();
     postOp.setSummary("Execute server command");
     postOp.setDescription("""
-        Executes administrative commands on the server (root user only). \
+        Executes administrative commands on the server (root user only, except 'list databases' and the \
+        commands on running work below). \
         Available commands: create database, drop database, open database, close database, \
         restore database <name> <url>, import database <name> <url>, \
         create user, drop user, shutdown, set server setting, get server events, align database, \
@@ -228,11 +378,32 @@ public class CoreApiSpec implements OpenApiContributor {
         direction: it never makes THIS server join another cluster, and an address that resolves to this \
         server is answered 400 rather than accepted as a no-op. To make a running server join a cluster \
         it is not configured for, issue this same command on a server that is already a member of that \
-        cluster, or declare arcadedb.ha.serverList and restart""");
+        cluster, or declare arcadedb.ha.serverList and restart. \
+        Running work (any authenticated user; root sees and stops every statement, another user only their own, \
+        and someone else's is answered 'not found'): 'list queries [database <name>] [tag <label>]' lists the \
+        statements this server is running, with the label a client gave them in the X-ArcadeDB-Query-Tag request \
+        header; 'terminate query <id>' and 'terminate queries tag <label>' stop them and wait for them to end, up to \
+        the payload's 'wait' in milliseconds (default 5000, at most 10000), answering each with a status: \
+        'terminated' (it stopped and what it wrote was rolled back), 'completed' (it ended on its own before it \
+        noticed: what it did stands), 'terminating' (not stopped yet) or 'not found'; 'list transactions' lists the \
+        open transaction sessions and 'terminate transaction <session id>' rolls one back and ends it. A command \
+        terminated inside a session ends the session too, rolling it back, while a terminated read leaves the session to \
+        its client: the answer for a statement that ran in a session carries its 'sessionId' and 'sessionOpen' (for a \
+        'terminating' statement only the state at the time of the answer: a command ends its session as it stops). A \
+        terminated request is answered 409 'Query terminated'. \
+        These commands are never forwarded to the leader: each server lists and stops its own work""");
     postOp.setOperationId("executeServerCommand");
     postOp.addTagsItem("Server");
     postOp.setRequestBody(SpecBuilders.jsonBody("Command request with command and optional parameters", "CommandRequest", true));
     postOp.setResponses(createCommandResponses());
+    // Not QueryResponse: every server command answers {"result": ...}, whose shape depends on the command (issue #10164)
+    postOp.getResponses().addApiResponse("200", SpecBuilders.jsonResponse("Command executed successfully", "ServerCommandResponse"));
+    // Besides the 'Query terminated' the shared set declares, 'create database' and 'import database' answer 409 for a
+    // name that is already taken (issue #10074). 'restore database' and 'restore backup' keep their 400 for a taken
+    // target (issue #7395).
+    postOp.getResponses().addApiResponse("409", SpecBuilders.errorResponse(
+        QUERY_TERMINATED_409_DESCRIPTION + ". Also 'create database' and 'import database' on a database name that is "
+            + "already taken (detail names the database)"));
     // Only this operation forwards to the HA leader, so the 504 is added here rather than in the shared
     // createCommandResponses() that POST /api/v1/command/{database} also uses (issue #7507).
     postOp.getResponses().addApiResponse("504", SpecBuilders.errorResponse(SpecBuilders.LEADER_FORWARD_TIMEOUT_DESCRIPTION));
@@ -365,6 +536,7 @@ public class CoreApiSpec implements OpenApiContributor {
         List.of("sql", "cypher", "gremlin", "graphql", "mongo")));
     getOp.addParametersItem(SpecBuilders.pathParam("command", "Query or command to execute"));
     getOp.addParametersItem(SpecBuilders.headerParam(SESSION_HEADER, SESSION_REQUEST_DESCRIPTION, false));
+    getOp.addParametersItem(SpecBuilders.queryTagHeaderParam());
     getOp.addParametersItem(ndJsonAcceptParam());
     getOp.setResponses(createGetQueryResponses());
     addNdJsonAlternative(getOp.getResponses());
@@ -385,6 +557,7 @@ public class CoreApiSpec implements OpenApiContributor {
     postOp.addTagsItem("Query");
     postOp.addParametersItem(SpecBuilders.pathParam("database", "Database name"));
     postOp.addParametersItem(SpecBuilders.headerParam(SESSION_HEADER, SESSION_REQUEST_DESCRIPTION, false));
+    postOp.addParametersItem(SpecBuilders.queryTagHeaderParam());
     postOp.addParametersItem(ndJsonAcceptParam());
     postOp.setRequestBody(SpecBuilders.jsonBody("Query request with command and optional parameters", "QueryRequest", true));
     postOp.setResponses(createQueryResponses());
@@ -407,9 +580,11 @@ public class CoreApiSpec implements OpenApiContributor {
     postOp.addTagsItem("Command");
     postOp.addParametersItem(SpecBuilders.pathParam("database", "Database name"));
     postOp.addParametersItem(SpecBuilders.headerParam(SESSION_HEADER, SESSION_REQUEST_DESCRIPTION, false));
+    postOp.addParametersItem(SpecBuilders.queryTagHeaderParam());
     postOp.addParametersItem(ndJsonAcceptParam());
     postOp.setRequestBody(SpecBuilders.jsonBody("Command request with command and optional parameters", "CommandRequest", true));
     postOp.setResponses(createCommandResponses());
+    postOp.getResponses().addApiResponse("504", SpecBuilders.errorResponse(OUTCOME_UNKNOWN_504_DESCRIPTION));
     addNdJsonAlternative(postOp.getResponses());
     addCommitIndexBookmarkHeader(postOp.getResponses());
     addSessionPartialCommitHeader(postOp.getResponses());
@@ -428,6 +603,11 @@ public class CoreApiSpec implements OpenApiContributor {
     postOp.addTagsItem("Transaction");
     postOp.addParametersItem(SpecBuilders.pathParam("database", "Database name"));
     postOp.addParametersItem(SpecBuilders.headerParam(SESSION_HEADER, BEGIN_SESSION_REQUEST_DESCRIPTION, false));
+    postOp.addParametersItem(SpecBuilders.queryTagHeaderParam());
+    // PostBeginHandler reads an optional 'isolationLevel' from this body; with no body, or one that omits it, the
+    // transaction runs at the database's default isolation (issue #10295)
+    postOp.setRequestBody(SpecBuilders.jsonBody("Optional transaction settings. Omit the body to begin at the database's "
+        + "default isolation level", "BeginRequest", false));
     postOp.setResponses(createBeginResponses());
     pathItem.setPost(postOp);
 
@@ -443,8 +623,14 @@ public class CoreApiSpec implements OpenApiContributor {
     postOp.setOperationId("commitTransaction");
     postOp.addTagsItem("Transaction");
     postOp.addParametersItem(SpecBuilders.pathParam("database", "Database name"));
-    postOp.addParametersItem(SpecBuilders.headerParam(SESSION_HEADER, TRANSACTION_END_SESSION_REQUEST_DESCRIPTION, false));
+    postOp.addParametersItem(SpecBuilders.headerParam(SESSION_HEADER, COMMIT_SESSION_REQUEST_DESCRIPTION, false));
+    // A fresh set: rollback shares createTransactionResponses() and keeps its plain 404 (issue #10164)
     postOp.setResponses(createTransactionResponses());
+    postOp.getResponses().addApiResponse("404", SpecBuilders.errorResponse(COMMIT_404_DESCRIPTION));
+    final ApiResponse conflict = SpecBuilders.errorResponse(COMMIT_503_DESCRIPTION);
+    conflict.addHeaderObject("Retry-After", SpecBuilders.stringHeader(RETRY_AFTER_DESCRIPTION));
+    postOp.getResponses().addApiResponse("503", conflict);
+    postOp.getResponses().addApiResponse("504", SpecBuilders.errorResponse(OUTCOME_UNKNOWN_504_DESCRIPTION));
     pathItem.setPost(postOp);
 
     return pathItem;
@@ -511,8 +697,9 @@ public class CoreApiSpec implements OpenApiContributor {
     post.addParametersItem(SpecBuilders.pathParam("database", "Database name"));
     post.addParametersItem(batchNdJsonAcceptParam());
     post.addParametersItem(SpecBuilders.headerParam(SESSION_HEADER, BATCH_SESSION_REQUEST_DESCRIPTION, false));
+    post.addParametersItem(SpecBuilders.queryTagHeaderParam());
     post.addParametersItem(SpecBuilders.queryParam("batchSize",
-        "Records buffered per GraphBatch flush. Default 100000.", false, "integer"));
+        "Records buffered per GraphBatch flush. Default 100000, at most 5000000.", false, "integer"));
     post.addParametersItem(SpecBuilders.queryParam("lightEdges",
         "Create edges without their own record. Default false.", false, "boolean"));
     post.addParametersItem(SpecBuilders.queryParam("wal",
@@ -542,7 +729,7 @@ public class CoreApiSpec implements OpenApiContributor {
     post.addParametersItem(SpecBuilders.queryParam("vertexBatchSize",
         """
             Vertices accumulated before they are created and committed in one transaction. On a \
-            replicated database that transaction becomes one Raft entry. Default 10000.""",
+            replicated database that transaction becomes one Raft entry. Default 10000, at most 1000000.""",
         false, "integer"));
     post.addParametersItem(SpecBuilders.queryParam("expectedVertexCount",
         """
@@ -602,11 +789,20 @@ public class CoreApiSpec implements OpenApiContributor {
     responses.addApiResponse("404", SpecBuilders.errorResponse(
         "Database not found, or the 'arcadedb-session-id' names a session this server cannot resolve"));
     responses.addApiResponse("409", SpecBuilders.errorResponse(
-        "Concurrent modification: a page the load touched changed underneath it"));
+        "Concurrent modification: a page the load touched changed underneath it. Also another GraphBatch load already in "
+            + "progress on this database ('A GraphBatch load is already in progress on this database', exception "
+            + "com.arcadedb.exception.GraphBatchInProgressException): nothing of this load ran, send it again once the other "
+            + "one has finished"));
     responses.addApiResponse("413", SpecBuilders.errorResponse("Request body too large"));
     responses.addApiResponse("500", SpecBuilders.errorResponse("Internal server error"));
     responses.addApiResponse("503", SpecBuilders.errorResponse(
         "Service unavailable: on a replicated database, no leader was reachable"));
+    // Issue #11899: the follower forwarding the load to the leader could not learn its outcome
+    responses.addApiResponse("504", SpecBuilders.errorResponse(
+        "On an HA follower the load is forwarded to the leader. 'Cannot connect' (no exception field): it did not reach the "
+            + "leader. With exception com.arcadedb.exception.TransactionOutcomeUnknownException: the connection to the leader "
+            + "was lost or the leader did not answer in time, and the load may have been applied in whole or in part. Check "
+            + "before sending it again"));
     post.setResponses(responses);
 
     final PathItem pathItem = new PathItem();
@@ -619,9 +815,10 @@ public class CoreApiSpec implements OpenApiContributor {
         "List in-progress maintenance operations",
         """
             Returns the long-running maintenance operations currently running on this server for one \
-            database, with their step-by-step progress. Reads a lock-free snapshot: no database \
-            access and no transaction, so polling at any frequency is safe and cannot interfere with \
-            the operation being watched.""");
+            database, with their step-by-step progress. Reads a lock-free snapshot: no database is opened \
+            and no transaction is started, so polling at any frequency is safe and cannot interfere with \
+            the operation being watched. A caller who may not read every type of the database gets an \
+            empty stepName, done=0 and total=-1.""");
     get.addParametersItem(SpecBuilders.pathParam("database", "Database name"));
     get.setResponses(SpecBuilders.standardResponses("200",
         SpecBuilders.jsonResponse("Progress snapshot", "ProgressResponse"),
@@ -678,7 +875,8 @@ public class CoreApiSpec implements OpenApiContributor {
 
   // GetQueryHandler.requiresTransaction() returns false, so a stale session id on GET query degrades
   // session-less (DatabaseAbstractHandler.setTransactionInThreadLocal) and answers 200, never 404. The
-  // POST endpoint has no such override, so its 404 does cover the stale-session case.
+  // POST endpoint overrides rejectsUnresolvableSession() to true (PostQueryHandler), so its 404 does cover the
+  // stale-session case. A session of ANOTHER database is not a stale one: it is refused with 404 on both (issue #12810).
   private ApiResponses createQueryResponses() {
     return createQueryResponses(true);
   }
@@ -694,12 +892,13 @@ public class CoreApiSpec implements OpenApiContributor {
     responses.addApiResponse("401", SpecBuilders.errorResponse("Unauthorized"));
     responses.addApiResponse("404", SpecBuilders.errorResponse(sessionAware
         ? STALE_SESSION_404_DESCRIPTION
-        : "Database not found"));
+        : "Database not found." + SpecBuilders.SESSION_OF_ANOTHER_DATABASE_DESCRIPTION));
     if (!sessionAware)
       // The GET operation is the degrading one: it overrides requiresTransaction() to false, so a stale id runs
       // session-less and says so in this header rather than answering 404 (issue #7714).
       responses.get("200").addHeaderObject(SESSION_EXPIRED_HEADER,
           SpecBuilders.sessionExpiredHeader());
+    responses.addApiResponse("409", SpecBuilders.errorResponse(QUERY_TERMINATED_409_DESCRIPTION));
     responses.addApiResponse("413", SpecBuilders.errorResponse(
         "The result exceeds 'arcadedb.server.httpQueryMaxResultRows': narrow or page the query"));
     responses.addApiResponse("500", SpecBuilders.errorResponse("Internal server error"));
@@ -712,6 +911,11 @@ public class CoreApiSpec implements OpenApiContributor {
     responses.addApiResponse("400", SpecBuilders.errorResponse("Bad request"));
     responses.addApiResponse("401", SpecBuilders.errorResponse("Unauthorized"));
     responses.addApiResponse("404", SpecBuilders.errorResponse(STALE_SESSION_404_DESCRIPTION));
+    // A create or rename onto a taken schema object name is the other conflict a command answers (issue #10153)
+    responses.addApiResponse("409", SpecBuilders.errorResponse(QUERY_TERMINATED_409_DESCRIPTION + ". Also a create, or a rename, "
+        + "onto a schema object name already taken - a type, property, index, constraint, bucket, trigger, view or function: "
+        + "'error' names the kind (e.g. 'Type already exists'), 'exception' is com.arcadedb.exception.AlreadyExistsException "
+        + "and 'exceptionArgs' the kind (TYPE, PROPERTY, INDEX, ...). Not retryable: the name is held"));
     responses.addApiResponse("413", SpecBuilders.errorResponse(
         "The result exceeds 'arcadedb.server.httpQueryMaxResultRows': narrow or page the command"));
     responses.addApiResponse("500", SpecBuilders.errorResponse("Internal server error"));
@@ -724,13 +928,16 @@ public class CoreApiSpec implements OpenApiContributor {
     final ApiResponse successResponse = new ApiResponse();
     successResponse.setDescription("Transaction operation completed successfully");
     // All three transaction operations degrade rather than refuse an id they cannot resolve, which is what makes
-    // an idempotent retry of a commit or a rollback a no-op instead of an error (issue #7714).
+    // an idempotent retry of a commit or a rollback a no-op instead of an error (issue #7714). A commit answers the
+    // degrade 404 unless it is the retry of a commit that ended that session (issue #10164).
     successResponse.addHeaderObject(SESSION_EXPIRED_HEADER, SpecBuilders.sessionExpiredHeader());
     responses.addApiResponse("204", successResponse);
 
     responses.addApiResponse("400", SpecBuilders.errorResponse("Bad request"));
     responses.addApiResponse("401", SpecBuilders.errorResponse("Unauthorized"));
-    responses.addApiResponse("404", SpecBuilders.errorResponse("Database not found"));
+    // An id that does not resolve is the degrade above, never a 404. One that resolves to another database's transaction is (#12810)
+    responses.addApiResponse("404", SpecBuilders.errorResponse(
+        "Database not found." + SpecBuilders.SESSION_OF_ANOTHER_DATABASE_DESCRIPTION));
     responses.addApiResponse("500", SpecBuilders.errorResponse("Internal server error"));
 
     return responses;
@@ -749,7 +956,21 @@ public class CoreApiSpec implements OpenApiContributor {
         of every subsequent call that belongs to this transaction.""".formatted(SESSION_HEADER)));
     responses.addApiResponse("409", SpecBuilders.errorResponse(
         "A transaction is already open on this session"));
+    // The 400 is begin's own wording: commit and rollback share createTransactionResponses() and take no body (issue #10295)
+    responses.addApiResponse("400", SpecBuilders.errorResponse(
+        "Bad request, including an 'isolationLevel' that is not one of the values the request body declares"));
     return responses;
+  }
+
+  private Schema<?> createBeginRequestSchema() {
+    final Schema<Object> schema = SpecBuilders.object("Begin transaction request object");
+    final Schema<String> isolationLevel = SpecBuilders.string("Isolation level of the transaction. Optional: when absent "
+        + "the transaction runs at the database's default isolation level. The value is case-sensitive, and any other "
+        + "value is refused with 400.");
+    // Taken from the engine enum PostBeginHandler resolves the value against, so the two cannot drift apart
+    isolationLevel.setEnum(Arrays.stream(Database.TRANSACTION_ISOLATION_LEVEL.values()).map(Enum::name).toList());
+    schema.addProperty("isolationLevel", isolationLevel);
+    return schema;
   }
 
   private Schema<?> createQueryRequestSchema() {
@@ -757,11 +978,7 @@ public class CoreApiSpec implements OpenApiContributor {
     schema.addProperty("command", SpecBuilders.string("Query or command to execute"));
     schema.addProperty("language", SpecBuilders.string("Query language").example("sql"));
     schema.addProperty("params", SpecBuilders.mapOf(SpecBuilders.anyValue("One parameter value"),
-        """
-        Query parameters. Values may be JSON primitives, arrays, or typed-marker objects: \
-        {"$bytes": "<base64>"} for byte[] (standard or URL-safe base64), \
-        {"$int8": [v0, v1, ...]} for byte[] from integers in [-128, 127] (used to send \
-        INT8-encoded vectors to LSM_VECTOR indexes without a float32 round-trip)."""));
+        "Query parameters. " + TYPED_MARKERS_DESCRIPTION));
     schema.addProperty("serializer", SpecBuilders.string("Response serializer").example("json"));
     schema.addProperty("limit", SpecBuilders.integer(
         """
@@ -781,11 +998,7 @@ public class CoreApiSpec implements OpenApiContributor {
     schema.addProperty("command", SpecBuilders.string("Command to execute"));
     schema.addProperty("language", SpecBuilders.string("Command language").example("sql"));
     schema.addProperty("params", SpecBuilders.mapOf(SpecBuilders.anyValue("One parameter value"),
-        """
-        Command parameters. Values may be JSON primitives, arrays, or typed-marker objects: \
-        {"$bytes": "<base64>"} for byte[] (standard or URL-safe base64), \
-        {"$int8": [v0, v1, ...]} for byte[] from integers in [-128, 127] (used to send \
-        INT8-encoded vectors to LSM_VECTOR indexes without a float32 round-trip)."""));
+        "Command parameters. " + TYPED_MARKERS_DESCRIPTION));
     // PostQueryHandler extends PostCommandHandler and overrides only executeCommand(), not execute(), so
     // both /api/v1/query/{database} and /api/v1/command/{database} honor 'limit' identically (issue #6584).
     schema.addProperty("limit", SpecBuilders.integer(
@@ -797,7 +1010,108 @@ public class CoreApiSpec implements OpenApiContributor {
         behind ('truncated'). No value here can widen a single response past the server's hard ceiling \
         ('arcadedb.server.httpQueryMaxResultRows'): a result that would exceed it is refused with 413 \
         instead of being truncated.""").example(100));
+    // Read only by POST /api/v1/server, which shares this request object (issue #10164)
+    schema.addProperty("wait", SpecBuilders.integer("""
+        Server commands only (POST /api/v1/server): how long 'terminate query', 'terminate queries tag' and \
+        'terminate transaction' wait for the work to end before answering, in milliseconds. %d when absent, at \
+        most %d. Work still running when it is over is answered 'terminating'.""".formatted(
+        ServerControlPlane.DEFAULT_TERMINATE_WAIT_MS, ServerControlPlane.MAX_TERMINATE_WAIT_MS)).example(1000));
     schema.setRequired(List.of("command", "language"));
+    return schema;
+  }
+
+  /**
+   * The answer of POST /api/v1/server, which used to be declared as a QueryResponse for every command (issue #10164). Its
+   * 'result' is anyOf rather than oneOf: an empty array validates against every array branch.
+   */
+  private Schema<?> createServerCommandResponseSchema() {
+    final Schema<Object> schema = SpecBuilders.object("Answer of a server command");
+    final Schema<Object> result = SpecBuilders.anyValue("""
+        What the command answered. "ok" for the commands that only act; the names of the databases for 'list \
+        databases'; RunningQuery rows for 'list queries'; TransactionSession rows for 'list transactions'; one \
+        TerminationStatus for 'terminate query' and 'terminate transaction'; an array of them for 'terminate \
+        queries tag'; an object for the commands that report one, such as 'get server events'""");
+    result.setAnyOf(List.of(//
+        SpecBuilders.string("\"ok\""),//
+        SpecBuilders.arrayOf(SpecBuilders.string("Database name"), "list databases"),//
+        SpecBuilders.arrayOf(SpecBuilders.ref("RunningQuery"), "list queries"),//
+        SpecBuilders.arrayOf(SpecBuilders.ref("TransactionSession"), "list transactions"),//
+        SpecBuilders.ref("TerminationStatus"),//
+        SpecBuilders.arrayOf(SpecBuilders.ref("TerminationStatus"), "terminate queries tag"),//
+        SpecBuilders.freeFormObject("The report of a command that answers one, such as 'get server events'")));
+    schema.addProperty("result", result);
+
+    // The answer of 'trigger backup' carries these beside the result (issue #15629)
+    schema.addProperty("backupFile", SpecBuilders.string("'trigger backup' only: the path of the archive on the node that wrote it"));
+    schema.addProperty("server", SpecBuilders.string("""
+        'trigger backup' only: the name of the node that wrote the archive. The archive is downloaded from that node with \
+        GET /api/v1/server/backups/{database}/{archive}. During a rolling upgrade a leader of an older version answers \
+        none of 'server', 'fileName', 'size' and 'sha256': a client that gets no 'server' must not guess the node"""));
+    schema.addProperty("fileName", SpecBuilders.string("'trigger backup' only: the name of the archive"));
+    schema.addProperty("size", SpecBuilders.integer("'trigger backup' only: the size of the archive in bytes, when known"));
+    schema.addProperty("sha256", SpecBuilders.string("""
+        'trigger backup' only: the SHA-256 of the archive, 64 lowercase hex characters, when the backup recorded one"""));
+    schema.setRequired(List.of("result"));
+    return schema;
+  }
+
+  /** One row of 'list queries': RunningQuery.toJSON() plus the server that runs it (issue #10164). */
+  private Schema<?> createRunningQuerySchema() {
+    final Schema<Object> schema = SpecBuilders.object("A statement this server is running");
+    schema.addProperty("id", SpecBuilders.string("Id to pass to 'terminate query'"));
+    schema.addProperty("database", SpecBuilders.string("Database the statement runs against"));
+    schema.addProperty("user", SpecBuilders.string("User that sent it"));
+    schema.addProperty("protocol", SpecBuilders.string("Protocol it arrived on, such as 'http'"));
+    schema.addProperty("language", SpecBuilders.string("Query language"));
+    schema.addProperty("text", SpecBuilders.string("Statement text"));
+    schema.addProperty("startedAt", SpecBuilders.integer("When it started, in milliseconds since the epoch"));
+    schema.addProperty("elapsedMs", SpecBuilders.integer("How long it has been running, in milliseconds"));
+    schema.addProperty("terminating", SpecBuilders.bool("True once a terminate asked it to stop"));
+    schema.addProperty("server", SpecBuilders.string("Name of the server running it"));
+    schema.addProperty("sessionId", SpecBuilders.string("Transaction session it runs in. Absent outside one"));
+    schema.addProperty("tag", SpecBuilders.string("Label from the X-ArcadeDB-Query-Tag request header. Absent without one"));
+    schema.addProperty("terminatedBy", SpecBuilders.string("User that asked it to stop. Absent until one did"));
+    schema.addProperty("connectionId", SpecBuilders.string("Connection it arrived on, where the protocol has one"));
+    schema.addProperty("clientAddress", SpecBuilders.string("Address of the client, where known"));
+    schema.addProperty("forwardedFrom", SpecBuilders.string("Id it has on the server that forwarded it here"));
+    schema.addProperty("forwardedTo", SpecBuilders.string("Server this one forwarded it to"));
+    schema.setRequired(List.of("id", "database", "user", "protocol", "language", "text", "startedAt", "elapsedMs", "terminating",
+        "server"));
+    return schema;
+  }
+
+  /** One row of 'list transactions' (issue #10164). */
+  private Schema<?> createTransactionSessionSchema() {
+    final Schema<Object> schema = SpecBuilders.object("An open transaction session");
+    schema.addProperty("id", SpecBuilders.string("Session id, to pass to 'terminate transaction'"));
+    schema.addProperty("user", SpecBuilders.string("User that opened it"));
+    schema.addProperty("database", SpecBuilders.string("Database of its transaction"));
+    schema.addProperty("idleMs", SpecBuilders.integer("Milliseconds since it was last used"));
+    schema.addProperty("busy", SpecBuilders.bool("True while a request runs in it"));
+    schema.addProperty("runningQueries", SpecBuilders.arrayOf(SpecBuilders.string("RunningQuery id"),
+        "Ids of the statements running in it"));
+    schema.addProperty("server", SpecBuilders.string("Name of the server holding it"));
+    schema.addProperty("tag", SpecBuilders.string("Label it was opened with. Absent without one"));
+    schema.setRequired(List.of("id", "user", "database", "idleMs", "busy", "runningQueries", "server"));
+    return schema;
+  }
+
+  /** What 'terminate query', 'terminate queries tag' and 'terminate transaction' answer for each piece of work (issue #10164). */
+  private Schema<?> createTerminationStatusSchema() {
+    final Schema<Object> schema = SpecBuilders.object("How a terminate ended");
+    schema.addProperty("id", SpecBuilders.string("Statement id, or session id for 'terminate transaction'"));
+    final Schema<String> status = SpecBuilders.string("""
+        'terminated': it stopped and what it wrote was rolled back. 'completed': it ended on its own before it \
+        noticed, and what it did stands (statements only). 'terminating': not stopped within 'wait'. 'not found': \
+        no such work, or not the caller's to see.""");
+    status.setEnum(List.of("terminated", "completed", "terminating", "not found"));
+    schema.addProperty("status", status);
+    schema.addProperty("sessionId", SpecBuilders.string("""
+        Statements only: the transaction session the statement ran in. Absent outside one"""));
+    schema.addProperty("sessionOpen", SpecBuilders.bool("""
+        Statements only, with 'sessionId': whether the session is still open. A terminated command ends its \
+        session, a terminated read leaves it to its client. For 'terminating', only the state when the answer was built"""));
+    schema.setRequired(List.of("id", "status"));
     return schema;
   }
 
@@ -833,7 +1147,8 @@ public class CoreApiSpec implements OpenApiContributor {
     result.setDescription("""
         The rows, shaped by the 'serializer' the request asked for: an array with the default 'record' \
         serializer, and one {vertices, edges} object - plus 'records' under 'studio' - with the two graph \
-        serializers.""");
+        serializers. The rows of SELECT expand(facet.searchValues(...)) are FacetValueSuggestion objects \
+        (#/components/schemas/FacetValueSuggestion).""");
     result.setOneOf(List.of(SpecBuilders.arrayOf(resultRow(), "Query results"), graphResult));
     schema.addProperty("result", result);
     schema.addProperty("limit", SpecBuilders.integer(
@@ -871,6 +1186,128 @@ public class CoreApiSpec implements OpenApiContributor {
     // only a query-language plugin can produce - and a 'required' that is true of the three engines in the
     // distribution and false of a fourth is the lie #7578 warns about in the other direction.
     schema.setRequired(List.of("limit", "returned", "truncated"));
+    schema.addProperty("facets", SpecBuilders.ref("Facets"));
+    return schema;
+  }
+
+  private Schema<?> createFacetsSchema() {
+    final Schema<Object> schema = SpecBuilders.object("""
+        The facets of a SELECT with a FACETS clause: one entry per facet alias, plus 'meta'. Present only when \
+        the statement asked for facets. Facets cover the full WHERE match set, not the LIMIT page: 'returned' \
+        and 'truncated' describe the rows only, the facets always count every match. Inside a REPEATABLE_READ \
+        transaction the facets count the latest committed data, corrected by patching for the records written \
+        since the projection was applied (and for the transaction's own writes), not the transaction's snapshot.""");
+    schema.addProperty("meta", SpecBuilders.ref("FacetsMeta"));
+    schema.setAdditionalProperties(SpecBuilders.ref("FacetResult"));
+    schema.setRequired(List.of("meta"));
+    return schema;
+  }
+
+  private Schema<?> createFacetsMetaSchema() {
+    final Schema<Object> schema = SpecBuilders.object("How exact the facets of this response are");
+    schema.addProperty("exact", SpecBuilders.bool("""
+        False when the counts may lag the committed data because the patch budget was exceeded, or when a DISTINCT \
+        facet is approximate. True when every count is exact."""));
+    schema.addProperty("patched", SpecBuilders.integer(
+        "Number of records read from the record itself to correct the columnar projection"));
+    schema.addProperty("lagMs", SpecBuilders.integer(
+        "How many milliseconds the columnar projection was behind the committed data"));
+    schema.setRequired(List.of("exact", "patched", "lagMs"));
+    return schema;
+  }
+
+  private Schema<?> createFacetResultSchema() {
+    final Schema<Object> schema = SpecBuilders.object("""
+        One facet. Terms, range, histogram and hierarchy facets carry 'buckets'; a distinct facet carries 'value' \
+        and 'exact'; a stats facet carries 'count', 'min', 'max', 'sum' and 'avg'. A facet that could not be \
+        computed has source 'unavailable', a 'reason' and no other result member.""");
+    final Schema<String> type = SpecBuilders.string("Kind of the facet");
+    type.setEnum(List.of("terms", "range", "histogram", "hierarchy", "distinct", "stats"));
+    schema.addProperty("type", type);
+    final Schema<String> source = SpecBuilders.string("""
+        How the facet was computed: 'index' from the columnar projection, 'scan' when at least one bucket of the \
+        type was read from the records, 'unavailable' when it could not be computed (see 'reason').""");
+    source.setEnum(List.of("index", "scan", "unavailable"));
+    schema.addProperty("source", source);
+    schema.addProperty("reason", SpecBuilders.string("Why the facet is unavailable. Present only when source is 'unavailable'"));
+    schema.addProperty("buckets", SpecBuilders.arrayOf(SpecBuilders.ref("FacetBucket"),
+        "The buckets, ranked as the FACETS clause asked. Absent from distinct, stats and unavailable facets"));
+    schema.addProperty("otherCount", SpecBuilders.integer(
+        "Sum of the counts of the values not returned in 'buckets'. Written by terms and hierarchy facets only"));
+    schema.addProperty("missing", SpecBuilders.integer("Number of matching records without a value for the faceted property"));
+    schema.addProperty("after", SpecBuilders.anyValue("""
+        Cursor to pass to AFTER to get the next page of buckets: the last value of this page, written as a row's \
+        value of the property; null when no value follows. Present on every terms facet ordered by VALUE ASC (the \
+        default for VALUE, and implied by AFTER) without INCLUDE; a VALUE DESC facet has none. Echo it exactly as received: a value rewritten by the client, such as \
+        a date-time reformatted or truncated to its sub-second part, can start the next page elsewhere."""));
+    schema.addProperty("@props", SpecBuilders.string("""
+        Present only when the request asked for type hints ('typeHints') and a member of the facet is of a type \
+        JSON does not round-trip (a date, a decimal, a long, a float, ...): comma separated entries in the form a \
+        result row's hint takes, 'value:<type id>' for the values of the property (bucket values, a stats facet's \
+        min and max, the cursor), 'sum:<type id>' and 'avg:<type id>' for a stats facet's sum and average, to \
+        restore each as a column of that type."""));
+    schema.addProperty("value", SpecBuilders.integer("DISTINCT: the number of distinct values"));
+    schema.addProperty("exact", SpecBuilders.bool("DISTINCT: false when the number of distinct values is approximate"));
+    schema.addProperty("count", SpecBuilders.integer("STATS: the number of matching records with a value"));
+    schema.addProperty("min", SpecBuilders.anyValue("""
+        STATS: the smallest value, a value of the type of the property written as a row's value of it (a date in \
+        the database's date format); null when no matching record has a value"""));
+    schema.addProperty("max", SpecBuilders.anyValue("""
+        STATS: the largest value, a value of the type of the property written as a row's value of it; null when \
+        no matching record has a value"""));
+    schema.addProperty("sum", SpecBuilders.anyValue("""
+        STATS: the sum of the values, the value and type SELECT sum() gives (a non-finite one by its name, as a \
+        row's); null for a date property or when no matching record has a value"""));
+    schema.addProperty("avg", SpecBuilders.anyValue("""
+        STATS: the average of the values, the value and type SELECT avg() gives (a non-finite one by its name, as \
+        a row's); null for a date property or when no matching record has a value"""));
+    schema.setRequired(List.of("type", "source"));
+    return schema;
+  }
+
+  private Schema<?> createFacetBucketSchema() {
+    final Schema<Object> schema = SpecBuilders.object("""
+        One bucket of a facet. A term bucket carries 'value'; a range or histogram bucket carries 'key' and its \
+        bounds; the bucket of the records without a value carries 'value' null and 'missing' true. Open: a facet \
+        kind may add attributes of its own (a hierarchy bucket carries 'parent', 'depth' and 'orphan').""");
+    schema.addProperty("value", SpecBuilders.anyValue("""
+        The term, written as a row's value of the faceted property is (a date in the database's date format, a \
+        date-time in its date-time format, a non-finite number by its name); null for the missing bucket"""));
+    schema.addProperty("missing", SpecBuilders.bool("True on the bucket of the records without a value"));
+    schema.addProperty("key", SpecBuilders.string("Label of a range or histogram bucket"));
+    schema.addProperty("from", SpecBuilders.anyValue("Inclusive lower bound of a range or histogram bucket; absent when unbounded"));
+    schema.addProperty("to", SpecBuilders.anyValue("Exclusive upper bound of a range or histogram bucket; absent when unbounded"));
+    schema.addProperty("default", SpecBuilders.bool("True on the bucket of the values that fall in no range"));
+    schema.addProperty("parent", SpecBuilders.anyValue("""
+        Hierarchy facets: the key of the node's first parent (parents ordered by key), null for a root and for an \
+        orphan"""));
+    schema.addProperty("depth", SpecBuilders.integer("""
+        Hierarchy facets: the shortest distance from a root, 0 for a root and for an orphan, -1 for a node no root \
+        reaches (it lies on or under a cycle of the hierarchy)"""));
+    schema.addProperty("orphan", SpecBuilders.bool("""
+        Hierarchy facets: true on a value that has no vertex in the hierarchy; it is counted as its own root bucket. \
+        Absent otherwise"""));
+    schema.addProperty("count", SpecBuilders.integer("Number of matching records in the bucket"));
+    schema.setRequired(List.of("count"));
+    // the attributes of a bucket (FacetBucket.withAttributes) are merged into it: kinds added later add members
+    schema.setAdditionalProperties(Boolean.TRUE);
+    return schema;
+  }
+
+  /** A row of the SQL function {@code facet.searchValues(type, property, prefix, limit)}, in the 'result' array of a query response. */
+  private Schema<?> createFacetValueSuggestionSchema() {
+    final Schema<Object> schema = SpecBuilders.object("""
+        A row of SELECT expand(facet.searchValues(type, property, prefix, limit)): a value of a COLUMNAR \
+        dictionary property that starts with the prefix (case-sensitive, in value order) and the number of \
+        documents of the type carrying it now. Values come only from the applied dictionaries of indexed buckets: \
+        a value held only by a type without the COLUMNAR index, or only by the caller's own uncommitted writes, is \
+        not suggested. A value no live document carries any more is not returned.""");
+    schema.addProperty("value", SpecBuilders.string("The suggested value"));
+    schema.addProperty("count", SpecBuilders.integer("Number of documents of the type carrying the value, as a facet counts it"));
+    schema.addProperty("exact", SpecBuilders.bool("""
+        Present, and false, only when the count of the batch the value came from may lag the committed data (the \
+        patch budget was exceeded); absent when the count is exact"""));
+    schema.setRequired(List.of("value", "count"));
     return schema;
   }
 
@@ -883,7 +1320,7 @@ public class CoreApiSpec implements OpenApiContributor {
   private Schema<?> createNdJsonQueryEventSchema() {
     final Schema<Object> schema = SpecBuilders.object("""
         One line of a newline-delimited streaming response. Exactly one of 'record', 'stats' or 'error' is \
-        present.""");
+        present; the 'stats' trailer of a SELECT with a FACETS clause also carries its facets.""");
     schema.addProperty("record", SpecBuilders.freeFormObject("""
         One result row, identical to an element of the 'result' array of the buffered application/json \
         response. An open map: a row's keys are the projections the statement asked for, plus the '@rid' and \
@@ -891,17 +1328,45 @@ public class CoreApiSpec implements OpenApiContributor {
 
     final Schema<Object> stats = SpecBuilders.object("""
         Trailer, always the last line of a complete stream. Carries the same three numbers the buffered \
-        response reports at top level.""");
+        response reports at top level, and the facets of a SELECT with a FACETS clause.""");
     stats.addProperty("limit", SpecBuilders.integer("Effective row cap applied while streaming, -1 when uncapped"));
     stats.addProperty("returned", SpecBuilders.integer("Number of rows that reached the client"));
     stats.addProperty("truncated", SpecBuilders.bool(
         "True when the cap stopped the stream with rows still pending, so the result is incomplete"));
+    final Schema<?> facets = SpecBuilders.ref("Facets");
+    facets.setDescription("""
+        The facets of a SELECT with a FACETS clause, exactly the 'facets' member of the buffered response. Present only \
+        when the statement asked for facets; a client that does not know them ignores the member.""");
+    stats.addProperty("facets", facets);
     schema.addProperty("stats", stats);
 
     final Schema<Object> error = SpecBuilders.object("""
         A failure raised after the 200 had already been sent. The status code cannot be taken back at that \
         point, so the failure is reported in band and no 'stats' line follows.""");
-    error.addProperty("message", SpecBuilders.string("Why the stream failed"));
+    error.addProperty("message", SpecBuilders.string("""
+        Why the stream failed. Outside production mode the failure's own message; in production mode the \
+        classified label also carried in 'error', because the raw text can carry file paths and engine internals \
+        the buffered error body conceals for the same failure (issue #8899)."""));
+    error.addProperty("status", SpecBuilders.integer("""
+        HTTP status the buffered encoding would have answered the same failure with, decided by the same error \
+        mapping: 503 for a retryable conflict, 409 for a duplicated key, 403 for a security refusal, 413 when \
+        arcadedb.server.httpQueryMaxResultRows cut the result short, 500 for an unexpected failure (issue \
+        #8235). Key on this rather than on 'message' to decide whether to retry."""));
+    error.addProperty("error", SpecBuilders.string("""
+        Classified label of the failure, the value the buffered error body carries in its 'error' member."""));
+    error.addProperty("exception", SpecBuilders.string("""
+        Class name of the reported exception, the value the buffered error body carries in its 'exception' \
+        member."""));
+    error.addProperty("exceptionArgs", SpecBuilders.string("""
+        Structured arguments of the failure, as the buffered error body carries them: present only for a failure \
+        that has any, e.g. 'index|keys|rid' for a duplicated key."""));
+    error.addProperty(STREAMED_RETRY_AFTER, streamedRetryAfterSchema());
+    error.addProperty("detail", SpecBuilders.string("""
+        Cause chain of the failure, as the buffered error body carries it. Absent in production mode."""));
+    error.addProperty("requestId", SpecBuilders.string("""
+        Correlation id echoing X-Request-Id, for cross-referencing the failure against the server log. Absent when \
+        the request carried no correlation id."""));
+    error.setRequired(List.of("message", "status"));
     schema.addProperty("error", error);
     return schema;
   }
@@ -978,7 +1443,8 @@ public class CoreApiSpec implements OpenApiContributor {
       entry.getValue().addHeaderObject(SESSION_PARTIAL_COMMIT_HEADER, SpecBuilders.stringHeader("""
           Present, with the value 'true', only when this request ran inside a transaction named by \
           'arcadedb-session-id' AND that transaction published a commit while the request was executing - \
-          which is what a statement carrying an explicit 'BATCH n' boundary does. It says part of the \
+          which is what a statement carrying an explicit 'BATCH n' boundary does - or the request changed \
+          the schema, which no rollback takes back. It says part of the \
           caller's transaction is already durable and cannot be rolled back, so a client that retries its \
           transaction block on a conflict must NOT replay it: the replay would apply the durable part a \
           second time. Absent on every other response, including one from a request that ran outside a \
@@ -1048,7 +1514,8 @@ public class CoreApiSpec implements OpenApiContributor {
         mode=default only. An open map: the counter set follows the build and the plugins loaded."""));
     schema.addProperty("settings", SpecBuilders.arrayOf(settingSchema(), """
         Every server setting with its current and default value. Present with mode=default only. A setting \
-        marked hidden reports '*****' for both, and so does any setting whose key contains 'password'."""));
+        marked hidden reports '*****' for both, and so does any setting whose key contains 'password'. The \
+        value of arcadedb.server.defaultDatabases is '*****' for a caller other than the server administrator."""));
     schema.addProperty("ha", SpecBuilders.freeFormObject("""
         Cluster topology and per-database replication state. Present with mode=cluster only, and only when \
         this server runs an HA implementation. The per-database rows are scoped to the caller's authorized \
@@ -1132,6 +1599,11 @@ public class CoreApiSpec implements OpenApiContributor {
         NOT nested under a 'properties' object. The '@' prefix is reserved: a key starting with '@' that is not one \
         of @type, @class, @id, @from or @to is refused with a 400 naming the line, and so is a 'properties' key \
         carrying an object, because both can only ever be a misread of this encoding.
+
+        JSON has no number for NaN and the infinities, and a bare NaN or Infinity token is read as the STRING of that \
+        name. A non-finite DOUBLE or FLOAT property is sent as {"$double": "NaN"}, {"$double": "PosInfinity"}, \
+        {"$double": "NegInfinity"} or the same under "$float", alone or as an item of a list or an object, the markers \
+        the command parameters take. A marker that does not decode is refused with a 400 naming the line.
 
         The control keys and the '@type' values are matched case-sensitively: '@Type' is not '@type' and is refused \
         as an unknown control key, and 'Vertex' is not 'vertex'. Only the CSV boolean literals 'true' and 'false' \
@@ -1356,6 +1828,7 @@ public class CoreApiSpec implements OpenApiContributor {
     error.addProperty("exceptionArgs", SpecBuilders.string("""
         Structured arguments of the failure, as the buffered error body carries them: present only for a failure \
         that has any, e.g. 'index|keys|rid' for a duplicated key."""));
+    error.addProperty(STREAMED_RETRY_AFTER, streamedRetryAfterSchema());
     // Carried on a FAILED load too, and not by accident: a batch is not atomic, so a load that failed
     // mid-stream still committed the chunks before the failure, and a READ_YOUR_WRITES client has to be able
     // to read them back. That is the same rule the buffered encoding follows by emitting the header on its
@@ -1366,6 +1839,19 @@ public class CoreApiSpec implements OpenApiContributor {
             + "that were committed before the failure"));
     schema.addProperty("error", error);
     return schema;
+  }
+
+  /**
+   * The {@code retryAfter} member of a streamed error line (issue #8899): the back-off the buffered encoding sends as
+   * a {@code Retry-After} header, which a response that has already started can no longer carry. Declared once for
+   * both streams so the query and the batch line cannot describe it differently.
+   */
+  private static Schema<?> streamedRetryAfterSchema() {
+    return SpecBuilders.integer("""
+        Seconds to wait before retrying, the value the buffered encoding sends as a Retry-After header for the same \
+        failure: present only for a refusal that carries one - 503 when the node cannot execute the request yet \
+        (e.g. a snapshot install), 409 when an identical request is still in flight. A header cannot be added \
+        once the stream has started, so the back-off travels in band (issue #8899).""");
   }
 
   private Schema<?> createBatchErrorSchema() {

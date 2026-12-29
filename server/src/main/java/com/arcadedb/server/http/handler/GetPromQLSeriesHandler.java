@@ -24,10 +24,13 @@ import com.arcadedb.engine.timeseries.AggregationMetrics;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
+import com.arcadedb.engine.timeseries.TimeSeriesReadBounds;
 import com.arcadedb.engine.timeseries.promql.PromQLEvaluator;
+import com.arcadedb.engine.timeseries.promql.PromQLEvaluator.RowMatchers;
 import com.arcadedb.engine.timeseries.promql.PromQLParser;
 import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr;
 import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr.VectorSelector;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -38,6 +41,7 @@ import com.arcadedb.server.monitor.TimeSeriesReadMetrics;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.server.HttpServerExchange;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Deque;
@@ -107,14 +111,26 @@ public class GetPromQLSeriesHandler extends AbstractObservabilityHandler {
           PromQLResponseFormatter.formatError("bad_data", "end timestamp must not be before start timestamp"));
 
     final DatabaseInternal database = (DatabaseInternal) db;
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(database)) {
+      return findSeries(database, matchParams, startMs, endMs, bounds);
+    }
+  }
+
+  private ExecutionResponse findSeries(final DatabaseInternal database, final Deque<String> matchParams, final long startMs,
+      final long endMs, final TimeSeriesReadBounds bounds) throws IOException {
     // Keyed by the label combination, in first-seen order.
     // The order matters: query() used to hand this loop the rows already sorted by timestamp, so the response
     // came out ordered by when each series first appears. forEachRow visits shard by shard, which would have
     // silently reordered the response - so the ordering the old sort produced is now stated rather than
     // inherited, and it costs one long per distinct series instead of a sort of the whole range (issue #7354).
     final Map<String, ObservedSeries> seriesByKey = new LinkedHashMap<>();
+    // The series are held until the answer is written, whatever the number of samples they were read from
+    final TimeSeriesReadBounds.Account held = bounds.open();
+    // One evaluator for the whole request, so its regex deadline is shared by every match[] and every row (issue #9386).
+    final PromQLEvaluator matcherEvaluator = new PromQLEvaluator(database);
 
     for (final String matchStr : matchParams) {
+      bounds.check();
       try {
         final PromQLExpr expr = new PromQLParser(matchStr).parse();
         if (!(expr instanceof VectorSelector vs))
@@ -143,6 +159,12 @@ public class GetPromQLSeriesHandler extends AbstractObservabilityHandler {
         final TimeSeriesEngine engine = tsType.getEngine();
         final List<ColumnDefinition> columns = tsType.getTsColumns();
 
+        // The label matchers of the selector narrow the answer to the series they select, exactly as /query does
+        // (issue #9386). A matcher on a label the type does not declare is settled for the whole type, before the scan.
+        final List<PromQLExpr.LabelMatcher> matchers = vs.matchers();
+        if (matcherEvaluator.selectsNoSeries(matchers, columns))
+          continue;
+
         // PROJECTION, not the whole row (issue #7371). The answer is made of the TAG columns, so those are the
         // only ones the scan decodes: a sealed block stores each column in its own byte range and
         // TimeSeriesSealedStore.decompressColumns() reads only the ranges the projection names, while
@@ -168,6 +190,9 @@ public class GetPromQLSeriesHandler extends AbstractObservabilityHandler {
         final String[] tagNames = new String[projected.size() - 1];
         for (int i = 1; i < projected.size(); i++)
           tagNames[i - 1] = projected.get(i).getName();
+        // Bound to the declared type of each tag, so {code="007"} selects the LONG tag 7 here exactly as /query does (issue #9833)
+        final RowMatchers rowMatchers = matcherEvaluator.projectedRowMatchers(matchers,
+            projected.subList(1, projected.size()));
         // Reused across rows: the dedup key is built per row because that is what identifies the combination,
         // but the buffer it is built in need not be. The labels map is built only for a combination not seen
         // before, i.e. once per SERIES rather than once per sample (issue #7354).
@@ -186,6 +211,8 @@ public class GetPromQLSeriesHandler extends AbstractObservabilityHandler {
         final AggregationMetrics readMetrics = TimeSeriesReadMetrics.start();
         try {
           engine.forEachTagCombination(startMs, endMs, columnIndices, readMetrics, row -> {
+            if (!matchers.isEmpty() && !matcherEvaluator.matchesRow(row, rowMatchers))
+              return true;
             key.setLength(0);
             // The metric name is length-prefixed for the same reason its tags are: two match[] patterns naming
             // different metrics share this map.
@@ -213,11 +240,14 @@ public class GetPromQLSeriesHandler extends AbstractObservabilityHandler {
             final ObservedSeries seen = seriesByKey.get(combination);
             if (seen != null)
               seen.earliest = Math.min(seen.earliest, timestamp);
-            else
-              seriesByKey.put(combination,
-                  new ObservedSeries(labelsOf(vs.metricName(), tagNames, row), timestamp));
+            else {
+              final Map<String, String> labels = labelsOf(vs.metricName(), tagNames, row);
+              held.hold(combination);
+              held.hold(labels);
+              seriesByKey.put(combination, new ObservedSeries(labels, timestamp));
+            }
             return true;
-          });
+          }, bounds);
         } finally {
           TimeSeriesReadMetrics.publish(readMetrics, database.getName(), typeName,
               TimeSeriesReadMetrics.SURFACE_PROM_SERIES);
@@ -237,7 +267,7 @@ public class GetPromQLSeriesHandler extends AbstractObservabilityHandler {
     for (final ObservedSeries series : observed)
       seriesList.add(series.labels);
 
-    return new ExecutionResponse(200, PromQLResponseFormatter.formatSeriesResponse(seriesList));
+    return new ExecutionResponse(200, PromQLResponseFormatter.formatSeriesResponse(seriesList, bounds.getRowLimit()));
   }
 
   /** One distinct label combination and the earliest timestamp any sample carrying it was observed at. */

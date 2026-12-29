@@ -24,6 +24,7 @@ public class Value extends SimpleNode {
   protected FloatValue   floatValue;
   protected StringValue  stringValue;
   protected BooleanValue booleanValue;
+  protected NullValue    nullValue;
   protected EnumValue    enumValue;
   protected ListValue    listValue;
   protected ObjectValue  objectValue;
@@ -48,10 +49,17 @@ public class Value extends SimpleNode {
       return stringValue;
     else if (booleanValue != null)
       return booleanValue;
+    else if (nullValue != null)
+      return nullValue;
     else if (enumValue != null)
       return enumValue;
 
     return null;
+  }
+
+  /** The list this value node holds, or null for any other production. */
+  public ListValue getListValue() {
+    return listValue;
   }
 
   @Override

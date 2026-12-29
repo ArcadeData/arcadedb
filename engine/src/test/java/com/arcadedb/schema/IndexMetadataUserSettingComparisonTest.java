@@ -66,12 +66,33 @@ class IndexMetadataUserSettingComparisonTest {
     samples.put("pqClusters", new Object[] { 128, 256 });
     samples.put("pqCenterGlobally", new Object[] { true, false });
     samples.put("pqTrainingLimit", new Object[] { 10_000, 20_000 });
+    samples.put("fusedPQ", new Object[] { true, false });
+    samples.put("rerankOversample", new Object[] { 0, 10 });
+    // "sizeOnFirstVector" is compared by sizeOnFirstVectorIsSatisfiedBySizedIndex: once the index has its dimensions the setting
+    // has taken effect, so a request for it is satisfied whatever the index holds
+    samples.put("sizeOnFirstVector", null);
     // "locationCacheSize" has exactly one legal value: the setter refuses anything above 0 (issues #5559, #5568), so
     // there is no pair of distinct values to compare and no request that can differ from an existing index.
     samples.put("locationCacheSize", null);
 
     assertEverySettingIsComparable(new LSMVectorIndexMetadata("Doc", PROPERTIES, -1), samples,
         Schema.INDEX_TYPE.LSM_VECTOR);
+  }
+
+  @Test
+  void sizeOnFirstVectorIsSatisfiedBySizedIndex() {
+    final JSONObject requested = new JSONObject().put("sizeOnFirstVector", true);
+
+    final LSMVectorIndexMetadata waiting = new LSMVectorIndexMetadata("Doc", PROPERTIES, -1);
+    waiting.fromUserMetadata(requested, Schema.INDEX_TYPE.LSM_VECTOR);
+    assertThat(waiting.findUserSettingMismatches(requested, Schema.INDEX_TYPE.LSM_VECTOR)).isEmpty();
+    assertThat(waiting.findUserSettingMismatches(new JSONObject().put("sizeOnFirstVector", false), Schema.INDEX_TYPE.LSM_VECTOR))
+        .singleElement(STRING).startsWith("sizeOnFirstVector=");
+
+    // sized by its first vector: the flag is cleared, and the request written for the schema-before-data order still holds
+    waiting.dimensions = 3;
+    waiting.sizeOnFirstVector = false;
+    assertThat(waiting.findUserSettingMismatches(requested, Schema.INDEX_TYPE.LSM_VECTOR)).isEmpty();
   }
 
   @Test
@@ -96,6 +117,16 @@ class IndexMetadataUserSettingComparisonTest {
   }
 
   @Test
+  void everyColumnarSettingIsComparable() {
+    final Map<String, Object[]> samples = new LinkedHashMap<>();
+    samples.put("hierarchy", new Object[] { new JSONObject().put("vertexType", "Tag").put("key", "path").put("parentEdge", "ParentOf"),
+        new JSONObject().put("vertexType", "Tag").put("key", "path").put("parentEdge", "ChildOf") });
+    samples.put("maxCardinality", new Object[] { 100, 200 });
+
+    assertEverySettingIsComparable(new ColumnarIndexMetadata("Doc", PROPERTIES, -1), samples, Schema.INDEX_TYPE.COLUMNAR);
+  }
+
+  @Test
   void everyFullTextSettingIsComparable() {
     final Map<String, Object[]> samples = new LinkedHashMap<>();
     samples.put("analyzer", new Object[] { "a.b.C", "a.b.D" });
@@ -106,6 +137,7 @@ class IndexMetadataUserSettingComparisonTest {
     samples.put("similarity", new Object[] { "BM25", "CLASSIC" });
     samples.put("bm25_k1", new Object[] { 1.2f, 1.5f });
     samples.put("bm25_b", new Object[] { 0.75f, 0.5f });
+    samples.put("fuzzyMaxExpansions", new Object[] { 50, 10 });
 
     final FullTextIndexMetadata metadata = new FullTextIndexMetadata("Doc", PROPERTIES, -1);
     assertEverySettingIsComparable(metadata, samples, Schema.INDEX_TYPE.FULL_TEXT);

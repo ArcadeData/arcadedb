@@ -271,6 +271,102 @@ class Issue7305TimeSeriesGrpcIT extends BaseGrpcClientServerTest {
     assertThat(summary.unknownTypes()).containsExactly("nosuchtype");
   }
 
+  /**
+   * Issue #8646: a misspelled tag key used to be ignored, storing the point with {@code location = null} and
+   * answering OK. Both gRPC write RPCs and the HTTP client must report the key and not store the sample.
+   */
+  private static List<TimeSeriesPoint> oneGoodOneMisspelled(final long base) {
+    return List.of(
+        new TimeSeriesPoint(TYPE, base, Map.of("location", "us-east"), Map.of("temperature", 22.5)),
+        new TimeSeriesPoint(TYPE, base + 1, Map.of("locaton", "us-west"), Map.of("temperature", 18.3)));
+  }
+
+  @Test
+  void anUndeclaredKeyIsReportedByTheUnaryWrite() {
+    createType();
+
+    final TimeSeriesWriteSummary summary = grpcClient().timeSeriesWrite(oneGoodOneMisspelled(1_000L));
+
+    assertThat(summary.written()).isEqualTo(1);
+    assertThat(summary.dropped()).isEqualTo(1);
+    assertThat(summary.undeclaredKeys()).containsExactly(TYPE + ".locaton (tag)");
+    assertThat(grpcClient().timeSeriesQuery(new TimeSeriesQuery(TYPE)).count()).isEqualTo(1);
+  }
+
+  @Test
+  void anUndeclaredKeyIsReportedByTheStreamingWrite() {
+    createType();
+
+    final List<TimeSeriesPoint> points = new ArrayList<>(oneGoodOneMisspelled(1_000L));
+    points.addAll(oneGoodOneMisspelled(2_000L));
+    // One point per chunk, so the key is reported once across chunks rather than once per chunk
+    final TimeSeriesWriteSummary summary = grpcClient().timeSeriesWriteStream(points, 1);
+
+    assertThat(summary.received()).isEqualTo(4);
+    assertThat(summary.written()).isEqualTo(2);
+    assertThat(summary.dropped()).isEqualTo(2);
+    assertThat(summary.undeclaredKeys()).containsExactly(TYPE + ".locaton (tag)");
+  }
+
+  @Test
+  void anUndeclaredKeyIsReportedByTheHttpClient() {
+    createType();
+
+    final TimeSeriesWriteSummary summary = httpClient().timeSeriesWrite(oneGoodOneMisspelled(1_000L));
+
+    assertThat(summary.written()).isEqualTo(1);
+    assertThat(summary.dropped()).isEqualTo(1);
+    assertThat(summary.undeclaredKeys()).containsExactly(TYPE + ".locaton (tag)");
+  }
+
+  /**
+   * Issue #9809: a value the column cannot store (text in a DOUBLE field) used to fail the whole write with a raw cast failure.
+   * Every client must see the sample dropped and the column named, and the rest of the write stored.
+   */
+  private static List<TimeSeriesPoint> oneGoodOneUnreadable(final long base) {
+    return List.of(
+        new TimeSeriesPoint(TYPE, base, Map.of("location", "us-east"), Map.of("temperature", 22.5)),
+        new TimeSeriesPoint(TYPE, base + 1, Map.of("location", "us-west"), Map.of("temperature", "warm")));
+  }
+
+  @Test
+  void anUnreadableValueIsReportedByTheUnaryWrite() {
+    createType();
+
+    final TimeSeriesWriteSummary summary = grpcClient().timeSeriesWrite(oneGoodOneUnreadable(1_000L));
+
+    assertThat(summary.written()).isEqualTo(1);
+    assertThat(summary.dropped()).isEqualTo(1);
+    assertThat(summary.unreadableValues()).hasSize(1);
+    assertThat(summary.unreadableValues().getFirst()).startsWith(TYPE + ".temperature (field)").contains("'temperature'");
+    assertThat(grpcClient().timeSeriesQuery(new TimeSeriesQuery(TYPE)).count()).isEqualTo(1);
+  }
+
+  @Test
+  void anUnreadableValueIsReportedByTheStreamingWrite() {
+    createType();
+
+    final List<TimeSeriesPoint> points = new ArrayList<>(oneGoodOneUnreadable(1_000L));
+    points.addAll(oneGoodOneUnreadable(2_000L));
+    final TimeSeriesWriteSummary summary = grpcClient().timeSeriesWriteStream(points, 1);
+
+    assertThat(summary.written()).isEqualTo(2);
+    assertThat(summary.dropped()).isEqualTo(2);
+    assertThat(summary.unreadableValues()).hasSize(1);
+  }
+
+  @Test
+  void anUnreadableValueIsReportedByTheHttpClient() {
+    createType();
+
+    final TimeSeriesWriteSummary summary = httpClient().timeSeriesWrite(oneGoodOneUnreadable(1_000L));
+
+    assertThat(summary.written()).isEqualTo(1);
+    assertThat(summary.dropped()).isEqualTo(1);
+    assertThat(summary.unreadableValues()).hasSize(1);
+    assertThat(summary.unreadableValues().getFirst()).startsWith(TYPE + ".temperature (field)");
+  }
+
   @Test
   void queryingATypeThatDoesNotExistFailsRatherThanReturningNothing() {
     // An empty answer and "there is no such type" are different facts, and a client that cannot tell them
@@ -391,7 +487,7 @@ class Issue7305TimeSeriesGrpcIT extends BaseGrpcClientServerTest {
    * mutable bucket, while claiming to cover the raw {@code FileChannel} reader.
    */
   private void sealEveryShard() throws Exception {
-    final DatabaseInternal database = (DatabaseInternal) getServer(0).getDatabase(getDatabaseName());
+    final DatabaseInternal database = (DatabaseInternal) getServer(0).getDatabaseForOperator(getDatabaseName());
     final LocalTimeSeriesType type = (LocalTimeSeriesType) database.getSchema().getType(TYPE);
     type.requireEngine().compactAll();
 

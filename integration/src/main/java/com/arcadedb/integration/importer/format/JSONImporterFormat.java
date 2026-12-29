@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
@@ -33,6 +34,7 @@ import com.arcadedb.integration.importer.AnalyzedSchema;
 import com.arcadedb.integration.importer.ImportException;
 import com.arcadedb.integration.importer.ImporterContext;
 import com.arcadedb.integration.importer.ImporterSettings;
+import com.arcadedb.integration.importer.ImporterTransactions;
 import com.arcadedb.integration.importer.Parser;
 import com.arcadedb.integration.importer.SourceSchema;
 import com.arcadedb.log.LogManager;
@@ -41,10 +43,12 @@ import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.google.gson.Gson;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
+import com.google.gson.stream.MalformedJsonException;
 
 import java.io.IOException;
 import java.util.*;
@@ -58,9 +62,11 @@ import static com.google.gson.stream.JsonToken.END_OBJECT;
 
 /**
  * When the import owns the transaction ({@link ImporterContext#importOwnsTransaction}), {@code parseRecords} commits
- * every record in a transaction of its own, so {@code -onRowError skip} can discard one record without touching the
- * others. When the caller already holds a transaction, the records are created in it and nothing here commits: a
- * nested commit is independently durable, so the caller's rollback would not take them back (issue #8171).
+ * every {@code -commitEvery} records (issue #12739): an import that fails keeps the batches already committed and rolls
+ * back the one in flight, and says so. Under {@code -onRowError skip} it commits every record in a transaction of its
+ * own instead, so one record can be discarded without touching the others. When the caller already holds a
+ * transaction, the records are created in it and nothing here commits: a nested commit is independently durable, so
+ * the caller's rollback would not take them back (issue #8171).
  * {@code -onRowError skip} is refused in that case, since discarding one record would mean rolling back the caller's.
  * See {@link ImporterSettings#isSkipOnRowError()} for the full contract.
  */
@@ -89,6 +95,20 @@ public class JSONImporterFormat implements FormatImporter {
       while (reader.hasNext()) {
         JsonToken token = reader.peek();
 
+        if (mapping == null && token == BEGIN_ARRAY) {
+          // A TOP-LEVEL ARRAY WITH NO MAPPING: EVERY OBJECT IN IT IS A RECORD, IMPORTED AS AN ANONYMOUS DOCUMENT LIKE THE
+          // SINGLE TOP-LEVEL OBJECT BELOW, EACH IN ITS OWN TRANSACTION UNDER -onRowError skip, SO IT CAN DISCARD ONE. IT
+          // USED TO REACH parseRecord() AND DIE ON "Expected BEGIN_OBJECT but was BEGIN_ARRAY", AND THE SNIFFER, WHICH DID
+          // NOT KNOW '[' EITHER, DECLARED THE FILE CSV AND IMPORTED NOTHING (ISSUE #10754)
+          parseRecords(reader, parser, database, settings, context, null, false);
+          // THE RECORDS OF THE ARRAY ARE IN: SAYING SO NOW IS THE ONLY WAY LEFT NOT TO DROP WHAT FOLLOWS IT IN SILENCE (ISSUE #11729)
+          if (!endsAfterTopLevelValue(reader))
+            throw new ImportException("The JSON source holds one top-level array, which was imported, but more content follows it "
+                + "and was not imported: a JSON document is one value. If the source is newline-delimited JSON, split it into "
+                + "one document per file or wrap its objects in an array", null);
+          return;
+        }
+
         if (mapping == null) {
           // A single top-level object: there is no sibling record to continue with on failure, so -onRowError skip
           // has no recovery to do here - any error still aborts the import.
@@ -97,11 +117,31 @@ public class JSONImporterFormat implements FormatImporter {
                 .log(this, Level.INFO,
                     "-onRowError skip has no effect on a single top-level JSON object (no -mapping set): there is no "
                         + "sibling record to continue with, so any error still aborts the import");
-          // Discarded rather than checked here: safe because createRecord() returns null immediately whenever
-          // mapping is null, before any type conversion that could actually throw.
-          final Object record = parseRecord(reader, settings, context, database, mapping, false, new AtomicBoolean());
-          if (record instanceof Map)
-            saveAnonymousRecord(database, settings, (Map<String, Object>) record);
+          // Checked, not discarded: createRecord() returns null at once without a mapping, but a value parseRecord() reads
+          // can still fail on its own (a number token only a hostile payload writes, issue #10756), and under -onRowError
+          // skip that failure is recorded here instead of thrown. Saving the record with the value as null would be the
+          // silent skip the message above says this path does not do.
+          final AtomicBoolean recordFailed = new AtomicBoolean();
+          final Object record = parseRecord(reader, settings, context, database, mapping, false, recordFailed);
+          if (recordFailed.get())
+            throw new ImportException("A value of the single top-level JSON object failed to import, aborting the import", null);
+          // CHECKED BEFORE THE RECORD IS SAVED: AN IMPORT THAT READ ONE OBJECT, DROPPED EVERYTHING AFTER IT AND REPORTED OK IS
+          // WHAT TURNED AN ARCADEDB EXPORT NAMED WITHOUT .jsonl INTO ONE DOCUMENT MADE OF ITS HEADER LINE (ISSUE #11729)
+          if (!endsAfterTopLevelValue(reader))
+            throw new ImportException(record instanceof Map<?, ?> map && JsonlImporterFormat.isExportHeader(map) ?
+                "The source is an ArcadeDB export, which is newline-delimited JSON: import it with the file type 'jsonl' "
+                    + "(-fileType jsonl, or WITH fileType = 'jsonl') or name it with the .jsonl extension" :
+                "The JSON source holds more than one top-level value: the first object was read and more content follows it. "
+                    + "A JSON document is one value: if the source is newline-delimited JSON, wrap its objects in an array",
+                null);
+          // THE ONE OBJECT IS THE SOURCE'S FIRST ENTRY: -documentsSkipEntries 1 OR MORE SKIPS IT, AS IT SKIPS THE FIRST ENTRY OF AN
+          // ARRAY (ISSUE #14277)
+          if (record instanceof Map) {
+            if (settings.documentsSkipEntries != null && settings.documentsSkipEntries >= 1)
+              context.skippedRecords.incrementAndGet();
+            else
+              saveTopLevelRecord(database, settings, context, (Map<String, Object>) record);
+          }
           return;
         }
 
@@ -125,6 +165,19 @@ public class JSONImporterFormat implements FormatImporter {
           }
         }
       }
+    }
+  }
+
+  /**
+   * Whether the source ends after the top-level value just read, whitespace aside. The reader is strict, so content after that
+   * value - a second object of a newline-delimited source above all - does not parse as a token and is answered here as "it does
+   * not end", without being read any further.
+   */
+  private static boolean endsAfterTopLevelValue(final JsonReader reader) throws IOException {
+    try {
+      return reader.peek() == JsonToken.END_DOCUMENT;
+    } catch (final MalformedJsonException e) {
+      return false;
     }
   }
 
@@ -157,153 +210,279 @@ public class JSONImporterFormat implements FormatImporter {
     // that threw: LocalDatabase#commit() pops in a finally whether or not the commit succeeded, so the transaction
     // database.isTransactionActive() then reports is the CALLER's, and rolling it back silently discarded their
     // unrelated pending work (issue #7860, the mechanism #7732 fixed for the TimeSeries append and #7272 for the RDF
-    // loop). Cleared right before every commit, set right after every begin.
-    final AtomicBoolean txOpen = new AtomicBoolean();
+    // loop). Set right after every begin, and resolved only through ImporterTransactions, which clears it before a
+    // commit and restores it when the commit is refused without popping the transaction (issue #11208): the flag
+    // alone, cleared by hand, stranded a rollback-only transaction on the caller's thread.
+    final boolean[] txOpen = { false };
+    // The transaction the last begin() below pushed, which tells a refused commit from one that popped it
+    final TransactionContext[] ownTx = { null };
 
     // Whether the transaction the records land in belongs to the import, as opposed to the caller's, and so whether
-    // the loop may commit it per record and at the end. A nested commit() is independently durable, so beginning and
+    // the loop may commit it as it goes and at the end. A nested commit() is independently durable, so beginning and
     // committing our own level inside a caller's transaction made every record survive the caller's rollback
     // (issue #8171). Read once, here, before anything below opens a transaction: after that one is always active.
     // When the caller owns it, the records are created in the caller's transaction and the caller decides when, and
     // whether, to commit - exactly as JsonlImporterFormat, CSVImporterFormat and RDFImporterFormat do.
     final boolean ownsTransaction = context.importOwnsTransaction(database);
 
-    if (ownsTransaction) {
-      database.begin();
-      txOpen.set(true);
-    }
+    if (ownsTransaction)
+      ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
     try {
-      parseRecordsArray(reader, parser, database, settings, context, mapping, ignore, txOpen, ownsTransaction);
+      parseRecordsArray(reader, parser, database, settings, context, mapping, ignore, txOpen, ownTx, ownsTransaction);
     } catch (final IOException | RuntimeException e) {
-      // Gated on txOpen rather than on database.isTransactionActive() alone: a failure that left our own level on
-      // the stack still has to discard it, and one that did not - a throw out of commit() - must not reach past it
-      // for whatever is underneath.
-      if (txOpen.get() && database.isTransactionActive()) {
-        txOpen.set(false);
-        database.rollback();
-      }
+      // Gated on the loop's own transaction being the live one rather than on database.isTransactionActive() alone: a
+      // failure that left our own level on the stack still has to discard it, and one that did not - a commit() that
+      // popped it - must not reach past it for whatever is underneath.
+      ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
       throw e;
     }
   }
 
   private void parseRecordsArray(final JsonReader reader, final Parser parser, final Database database, final ImporterSettings settings,
-      final ImporterContext context, final JSONArray mapping, boolean ignore, final AtomicBoolean txOpen,
-      final boolean ownsTransaction) throws IOException {
+      final ImporterContext context, final JSONArray mapping, boolean ignore, final boolean[] txOpen,
+      final TransactionContext[] ownTx, final boolean ownsTransaction) throws IOException {
     final Object mappingValue = mapping != null && !mapping.isEmpty() ? mapping.get(0) : null;
     JSONObject mappingObject;
 
     long recordIndex = 0;
-    while (true) {
-      final JsonToken next;
-      try {
-        next = reader.peek();
-      } catch (final RuntimeException e) {
-        // Right here, the active transaction is this loop's own level, just begun and not yet touched by anything
-        // else this iteration (either parseRecords()'s initial database.begin() or this loop's own, at the end of
-        // the previous iteration), so rolling it back is right - txOpen says so and is true on every path that
-        // reaches this line.
-        if (txOpen.get() && database.isTransactionActive()) {
-          txOpen.set(false);
-          database.rollback();
-        }
-        throw e;
-      }
-      if (next != BEGIN_OBJECT)
-        break;
-      ++recordIndex;
-
-      if (mappingValue instanceof JSONObject object) {
-        mappingObject = object;
-        ignore = false;
-      } else
-        mappingObject = null;
-
-      // Set by parseRecord()/parseArray() if a nested BEGIN_OBJECT/BEGIN_ARRAY recursion failed somewhere below this
-      // record: the only safe way to discard that partial write is to roll back this whole top-level record's own
-      // transaction below.
-      final AtomicBoolean recordFailed = new AtomicBoolean();
-
-      // createRecord()/convertMap() count a new document/vertex/edge as soon as it is allocated, well before
-      // save()/commit(), either of which can still fail - snapshot the counters so a rolled-back record can have
-      // its counts undone below instead of leaking into the summary.
-      final long createdDocumentsBefore = context.createdDocuments.get();
-      final long createdVerticesBefore = context.createdVertices.get();
-      final long createdEdgesBefore = context.createdEdges.get();
-
-      try {
-        final Object record = parseRecord(reader, settings, context, database, mappingObject, ignore, recordFailed);
-        if (recordFailed.get())
-          throw new ImportException("A nested object/array failed to import, skipping the whole record", null);
-
-        // ONLY A RECORD WITH NO MAPPING AT ALL IS AN ANONYMOUS DOCUMENT. WITH A MAPPING OBJECT, a Map COMING BACK
-        // MEANS createRecord() REFUSED THE RECORD (MISSING @cat/@type, UNRESOLVABLE @type, OR AN EDGE DEFERRED TO
-        // THE MAPPING PHASE) - MATERIALIZING IT INTO settings.documentTypeName SAVED EXACTLY WHAT THE IMPORTER HAD
-        // JUST LOGGED AS SKIPPED (ISSUE #6812)
-        if (record instanceof Map && mappingObject == null)
-          saveAnonymousRecord(database, settings, (Map<String, Object>) record);
-
-        // Cleared BEFORE the call, not after it: commit() pops the transaction in a finally, so a commit that throws
-        // has already taken our level off the stack and whatever isTransactionActive() reports below belongs to
-        // somebody else (issue #7860).
-        if (ownsTransaction) {
-          txOpen.set(false);
-          database.commit();
-        }
-      } catch (final RuntimeException e) {
-        if (txOpen.get() && database.isTransactionActive()) {
-          txOpen.set(false);
-          database.rollback();
+    // -documentPropertiesInclude, RESOLVED ONCE FOR THE WHOLE ARRAY RATHER THAN SPLIT AGAIN FOR EVERY RECORD (ISSUE #14277)
+    final Set<String> includedProperties = ImporterSettings.includedProperties(settings.documentPropertiesInclude);
+    // "abort" mode on a transaction the import owns commits every -commitEvery records. "skip" mode commits every record on its
+    // own: only a rollback that takes back no other record can keep the rest of the file importable.
+    final boolean batched = ownsTransaction && !settings.isSkipOnRowError();
+    // The records read into the batch in flight, the failing one included, and the records the batch commits made durable
+    long pendingRecords = 0;
+    long committedRecords = 0;
+    // createRecord()/convertMap() count a new document/vertex/edge as soon as it is allocated, well before save()/commit(),
+    // either of which can still fail: these are the counters as they stood at the beginning of what a failure takes back, so a
+    // rolled-back record does not leak into the summary. That is the batch in flight when the loop commits in batches, and the
+    // record being read otherwise ("skip" mode, or a caller's transaction, which nothing here rolls back).
+    long documentsBefore = context.createdDocuments.get();
+    long verticesBefore = context.createdVertices.get();
+    long edgesBefore = context.createdEdges.get();
+    // Whether the array was imported to its end. Read in the finally, NOT in a catch: a truncated or malformed source
+    // (IOException), an array entry that is not an object and a refused last commit all leave the loop without passing
+    // through the per-record handler, and each of them takes back the batch in flight like a failing record does
+    boolean completed = false;
+    try {
+      while (true) {
+        if (!batched) {
+          documentsBefore = context.createdDocuments.get();
+          verticesBefore = context.createdVertices.get();
+          edgesBefore = context.createdEdges.get();
         }
 
-        context.createdDocuments.set(createdDocumentsBefore);
-        context.createdVertices.set(createdVerticesBefore);
-        context.createdEdges.set(createdEdgesBefore);
-
-        if (!settings.isSkipOnRowError())
+        final JsonToken next;
+        try {
+          next = reader.peek();
+        } catch (final RuntimeException e) {
+          // Right here, the active transaction is this loop's own level (either parseRecords()'s initial database.begin()
+          // or this loop's own, after the last commit), so rolling it back is right - txOpen says so and is true on every
+          // path that reaches this line.
+          ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
           throw e;
+        }
+        if (next != BEGIN_OBJECT) {
+          if (next != END_ARRAY)
+            // NAMED HERE: reader.endArray() BELOW WOULD REFUSE IT TOO, BUT AS "Expected END_ARRAY but was NUMBER". THE
+            // TRANSACTION THIS LOOP HOLDS IS ROLLED BACK BY parseRecords()'s CATCH
+            throw new ImportException(
+                "Cannot import the JSON array entry at " + reader.getPath() + ": it is a " + next + ", only an object is a record");
+          break;
+        }
+        ++recordIndex;
+        ++pendingRecords;
 
-        // The underlying JsonReader is positioned right after the offending record, so it's safe to continue with
-        // the next array entry.
-        logSkippedRecord("JSON record #" + recordIndex, e);
-        context.errors.incrementAndGet();
+        if (mappingValue instanceof JSONObject object) {
+          mappingObject = object;
+          ignore = false;
+        } else
+          mappingObject = null;
+
+        // Set by parseRecord()/parseArray() if a nested BEGIN_OBJECT/BEGIN_ARRAY recursion failed somewhere below this
+        // record: the only safe way to discard that partial write is to roll back this whole top-level record's own
+        // transaction below.
+        final AtomicBoolean recordFailed = new AtomicBoolean();
+
+        try {
+          // -documentsSkipEntries DROPS THE FIRST N ANONYMOUS RECORDS, COUNTED IN skippedRecords AS THE DELIMITED-TEXT IMPORTERS
+          // COUNT THEIRS, AND IN parsed AS A SKIPPED XML OBJECT IS. SKIPPED UNREAD: BUILDING THE MAP OF A RECORD THAT IS THROWN AWAY
+          // ONLY FEEDS THE GARBAGE COLLECTOR. A MAPPED IMPORT KEEPS ITS OWN @ignore DIRECTIVE INSTEAD (ISSUE #14277)
+          if (mappingObject == null && settings.documentsSkipEntries != null && recordIndex <= settings.documentsSkipEntries) {
+            reader.skipValue();
+            context.parsed.incrementAndGet();
+            context.skippedRecords.incrementAndGet();
+          } else {
+            final Object record = parseRecord(reader, settings, context, database, mappingObject, ignore, recordFailed);
+            if (recordFailed.get())
+              throw new ImportException("A nested object/array failed to import, skipping the whole record", null);
+
+            // ONLY A RECORD WITH NO MAPPING AT ALL IS AN ANONYMOUS DOCUMENT. WITH A MAPPING OBJECT, a Map COMING BACK
+            // MEANS createRecord() REFUSED THE RECORD (MISSING @cat/@type, UNRESOLVABLE @type, OR AN EDGE DEFERRED TO
+            // THE MAPPING PHASE) - MATERIALIZING IT INTO settings.documentTypeName SAVED EXACTLY WHAT THE IMPORTER HAD
+            // JUST LOGGED AS SKIPPED (ISSUE #6812)
+            if (record instanceof Map && mappingObject == null)
+              saveAnonymousRecord(database, settings, context, (Map<String, Object>) record, includedProperties);
+          }
+
+          // The flag is cleared BEFORE the call (a commit that pops our nested level leaves somebody else's transaction
+          // on top, issue #7860) and restored when the commit is refused without popping it, so the catch below still
+          // rolls it back (issue #11208). In "abort" mode only every -commitEvery records: one commit per record made a
+          // large array import dominated by the write-ahead log and the page flush, not by parsing (issue #12739).
+          // A -commitEvery of zero or less has no batch to fill, so every record commits, as it did before.
+          if (ownsTransaction && (!batched || pendingRecords >= settings.commitEvery || ImporterTransactions.isBatchLarge(ownTx[0]))) {
+            ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
+            if (batched) {
+              committedRecords += pendingRecords;
+              documentsBefore = context.createdDocuments.get();
+              verticesBefore = context.createdVertices.get();
+              edgesBefore = context.createdEdges.get();
+            }
+            pendingRecords = 0;
+          }
+        } catch (final RuntimeException e) {
+          ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
+
+          // The finally below restores the counters and reports a partial import
+          if (!settings.isSkipOnRowError())
+            throw e;
+
+          context.createdDocuments.set(documentsBefore);
+          context.createdVertices.set(verticesBefore);
+          context.createdEdges.set(edgesBefore);
+          pendingRecords = 0;
+
+          // The underlying JsonReader is positioned right after the offending record, so it's safe to continue with
+          // the next array entry.
+          logSkippedRecord("JSON record #" + recordIndex, e);
+          context.errors.incrementAndGet();
+        }
+
+        // By liveness, not by the flag alone: a listener or trigger of a record that resolved the import's transaction
+        // leaves the flag set, and the next record of the batch would then be saved with no transaction begun
+        if (ownsTransaction && !ImporterTransactions.isOwnTransactionLive(database, txOpen[0], ownTx[0]))
+          ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
+
+        // recordIndex, NOT context.parsed: parseRecord() increments context.parsed for every nested object it
+        // recurses into too (a BEGIN_OBJECT property, or a BEGIN_OBJECT array entry via parseArray()), so a record
+        // with even one nested object pushed context.parsed two past where this array's own entry count actually
+        // was, making the cap trip after fewer TOP-LEVEL records than requested. recordIndex is incremented exactly
+        // once per top-level array object above, which is what '-parsingLimitEntries N' means here - the same '>='
+        // as XMLImporterFormat.load()'s cap (ISSUE #7341): the record that trips it is still imported, so N of them
+        // land, not N-1. reader.endArray() below requires the array to be fully consumed first, so whatever records
+        // the limit left unread are skipped rather than parsed (#7482). parser.getPosition(), not the more precise
+        // per-token position XMLImporterFormat uses: Gson's JsonReader does its own internal buffering the same way
+        // the XML fix worked around, so this byte budget carries the same "coarse as one buffer full" caveat.
+        if ((settings.parsingLimitEntries > 0 && recordIndex >= settings.parsingLimitEntries)
+            || (settings.parsingLimitBytes > 0 && parser.getPosition() > settings.parsingLimitBytes)) {
+          while (reader.hasNext())
+            reader.skipValue();
+          break;
+        }
       }
 
-      if (ownsTransaction) {
-        database.begin();
-        txOpen.set(true);
-      }
+      // Outside the per-record try: a refusal here reaches parseRecords()'s catch, which finds the flag restored and rolls
+      // back. It carries the last, partial batch, which the finally below takes out of the counters
+      if (ownsTransaction)
+        ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
+      completed = true;
+    } finally {
+      if (!completed) {
+        // What the report calls "created" has to be what survived. The import's own transaction in flight is rolled back
+        // above or by parseRecords()'s catch, on every path that reaches this line; under a caller's transaction the record
+        // that failed is the one left out, as it always was
+        context.createdDocuments.set(documentsBefore);
+        context.createdVertices.set(verticesBefore);
+        context.createdEdges.set(edgesBefore);
 
-      // recordIndex, NOT context.parsed: parseRecord() increments context.parsed for every nested object it
-      // recurses into too (a BEGIN_OBJECT property, or a BEGIN_OBJECT array entry via parseArray()), so a record
-      // with even one nested object pushed context.parsed two past where this array's own entry count actually
-      // was, making the cap trip after fewer TOP-LEVEL records than requested. recordIndex is incremented exactly
-      // once per top-level array object above, which is what '-parsingLimitEntries N' means here - the same '>='
-      // as XMLImporterFormat.load()'s cap (ISSUE #7341): the record that trips it is still imported, so N of them
-      // land, not N-1. reader.endArray() below requires the array to be fully consumed first, so whatever records
-      // the limit left unread are skipped rather than parsed (#7482). parser.getPosition(), not the more precise
-      // per-token position XMLImporterFormat uses: Gson's JsonReader does its own internal buffering the same way
-      // the XML fix worked around, so this byte budget carries the same "coarse as one buffer full" caveat.
-      if ((settings.parsingLimitEntries > 0 && recordIndex >= settings.parsingLimitEntries)
-          || (settings.parsingLimitBytes > 0 && parser.getPosition() > settings.parsingLimitBytes)) {
-        while (reader.hasNext())
-          reader.skipValue();
-        break;
+        if (committedRecords > 0)
+          LogManager.instance().log(this, Level.WARNING,
+              "JSON import failed: the import is PARTIAL - %,d records were made durable by earlier batch commits and stay on "
+                  + "the disk, the other %,d read since the last commit were rolled back", null, committedRecords,
+              pendingRecords);
       }
-    }
-
-    if (ownsTransaction) {
-      txOpen.set(false);
-      database.commit();
     }
 
     reader.endArray();
   }
 
-  private static MutableDocument saveAnonymousRecord(final Database database, final ImporterSettings settings,
+  /**
+   * A JSON number as the value it spells, decoded by {@link JSONObject#parseNumber(String)}, the same decoder the HTTP API
+   * and every other JSON reader of the project use: an {@code Integer} or a {@code Long} for an integer, a {@code Double}
+   * when a double holds the token, a {@code BigDecimal} otherwise. Every number used to be read as a {@code double}, so
+   * {@code 42} was stored as {@code 42.0} and {@code 9007199254740993} as {@code 9007199254740992} (issues #10754, #10756),
+   * and a second decoder here then disagreed with that one on decimals of more than 17 digits and on hostile tokens.
+   */
+  private Object readNumber(final JsonReader reader, final ImporterSettings settings, final AtomicBoolean recordFailed)
+      throws IOException {
+    final String path = reader.getPath();
+    final String token = reader.nextString();
+    try {
+      return JSONObject.parseNumber(token);
+    } catch (final JSONException e) {
+      // A TOKEN ONLY A HOSTILE PAYLOAD WRITES (1e999999999). THE TOKEN IS CONSUMED, SO THE READER STAYS IN STEP: THE
+      // ENCLOSING TOP-LEVEL RECORD IS DISCARDED THE WAY A FAILED NESTED OBJECT DISCARDS IT, NOT BY UNWINDING MID-OBJECT
+      if (!settings.isSkipOnRowError())
+        throw e;
+      logSkippedRecord("JSON number at " + path, e);
+      recordFailed.set(true);
+      return null;
+    }
+  }
+
+  /**
+   * The type of the unique {@code @id} property, declared from the first record's value when the mapping names no
+   * {@code @idType}. The first value is one sample of a whole column, so a number declares the widest type of its kind
+   * rather than its own: an INTEGER id column refuses the first id past 2^31, and a DOUBLE one rounds two decimal ids
+   * that differ past the 17th digit into one key of the unique index, which then discards the second record as an
+   * already imported one (issue #10756).
+   */
+  static Type idTypeOf(final Object idValue) {
+    return switch (idValue) {
+      case Integer i -> Type.LONG;
+      case Long l -> Type.LONG;
+      case Short s -> Type.LONG;
+      case Byte b -> Type.LONG;
+      case Number n -> Type.DECIMAL;
+      default -> Type.getTypeByValue(idValue);
+    };
+  }
+
+  /**
+   * Saves a single top-level object in a transaction of its own, unless the caller holds one. Nothing on this path opened one, so
+   * only the command line, whose import keeps a transaction open throughout, could save it: {@code IMPORT DATABASE} of a source
+   * holding one object was refused with "Transaction not begun", naming no problem with the source (issue #11311).
+   */
+  private static void saveTopLevelRecord(final Database database, final ImporterSettings settings, final ImporterContext context,
       final Map<String, Object> map) {
-    // NO MAPPING, SAVE THE RECORD AS A DOCUMENT
+    final boolean[] txOpen = { false };
+    final TransactionContext[] ownTx = { null };
+    final boolean ownsTransaction = context.importOwnsTransaction(database);
+    final long createdDocumentsBefore = context.createdDocuments.get();
+
+    if (ownsTransaction)
+      ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
+    try {
+      saveAnonymousRecord(database, settings, context, map, ImporterSettings.includedProperties(settings.documentPropertiesInclude));
+      if (ownsTransaction)
+        ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
+    } catch (final RuntimeException e) {
+      ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
+      context.createdDocuments.set(createdDocumentsBefore);
+      throw e;
+    }
+  }
+
+  private static MutableDocument saveAnonymousRecord(final Database database, final ImporterSettings settings,
+      final ImporterContext context, final Map<String, Object> map, final Set<String> includedProperties) {
+    // NO MAPPING, SAVE THE RECORD AS A DOCUMENT. COUNTED LIKE EVERY MAPPED ONE, OR THE IMPORT REPORTS 0 DOCUMENTS FOR A
+    // SOURCE IT IMPORTED (ISSUE #10754). ONLY THE -documentPropertiesInclude PROPERTIES ARE KEPT: THE MAP IS THE RECORD JUST
+    // PARSED, SO IT IS FILTERED IN PLACE (ISSUE #14277)
     database.getSchema().getOrCreateDocumentType(settings.documentTypeName);
-    return database.newDocument(settings.documentTypeName).set(map).save();
+    ImporterSettings.retainIncluded(map, includedProperties);
+    final MutableDocument document = database.newDocument(settings.documentTypeName).set(map).save();
+    context.createdDocuments.incrementAndGet();
+    return document;
   }
 
   /**
@@ -333,7 +512,7 @@ public class JSONImporterFormat implements FormatImporter {
         attributeValue = reader.nextString();
         break;
       case NUMBER:
-        attributeValue = reader.nextDouble();
+        attributeValue = readNumber(reader, settings, recordFailed);
         break;
       case BOOLEAN:
         attributeValue = reader.nextBoolean();
@@ -510,7 +689,7 @@ public class JSONImporterFormat implements FormatImporter {
           return null;
         }
 
-        Type propType = Type.getTypeByValue(idValue);
+        Type propType = idTypeOf(idValue);
         if (mapping.has("@idType"))
           propType = Type.getTypeByName(mapping.getString("@idType").toUpperCase(Locale.ENGLISH));
 
@@ -620,7 +799,7 @@ public class JSONImporterFormat implements FormatImporter {
         entryValue = reader.nextString();
         break;
       case NUMBER:
-        entryValue = reader.nextDouble();
+        entryValue = readNumber(reader, settings, recordFailed);
         break;
       case BOOLEAN:
         entryValue = reader.nextBoolean();
@@ -772,11 +951,10 @@ public class JSONImporterFormat implements FormatImporter {
           }
         }
 
-        final MutableEdge edge = ((Vertex) record).newEdge(subTypeName, destVertex);
-
+        // CREATED WITH ITS PROPERTIES IN ONE SAVE (issue #15443): CREATED BARE AND THEN UPDATED, THE EDGE WAS REFUSED ON A PARTITIONED
+        // EDGE TYPE (THE UPDATE CHANGES THE KEY OF A STORED RECORD) AND ON A MANDATORY PROPERTY (THE CREATE HAS NONE)
         attributeMap.keySet().removeIf(name -> name.startsWith("@"));
-        edge.set(attributeMap);
-        edge.save();
+        final MutableEdge edge = ((Vertex) record).newEdge(subTypeName, destVertex, attributeMap);
 
         context.createdEdges.incrementAndGet();
 

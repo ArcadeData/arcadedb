@@ -19,8 +19,8 @@
 package com.arcadedb.function.sql.graph;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.database.Record;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.function.sql.math.SQLFunctionMathAbstract;
@@ -29,6 +29,9 @@ import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.graph.GraphViewPins;
+import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.LinkedVertex;
 import com.arcadedb.graph.NodeEdgeWeights;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -56,7 +59,9 @@ import java.util.Set;
  * Syntax: {@code bellmanFord(<sourceVertex>, <destinationVertex>, <weightEdgeFieldName> [, <direction>])}
  * <p>
  * Returns a list of RIDs representing the path from source to destination, or an empty list
- * if no path exists.
+ * if no path exists. A negative-weight cycle reachable from the source is refused, as {@code algo.bellmanford} reports it
+ * (issue #14891): no shortest path exists then. With direction BOTH every negative edge is walked both ways, so it is such a
+ * cycle of two.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -70,18 +75,29 @@ public class SQLFunctionBellmanFord extends SQLFunctionMathAbstract {
   }
 
   @Override
+  public int getMinArgs() {
+    return 3;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 4;
+  }
+
+  @Override
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult,
       final Object[] params, final CommandContext context) {
-    if (params.length < 3)
-      throw new IllegalArgumentException("bellmanFord() requires at least 3 parameters: source, destination, weightProperty");
+    checkArity(params);
 
-    final Vertex sourceVertex = toVertex(params[0], context);
-    final Vertex destVertex = toVertex(params[1], context);
+    final Vertex sourceVertex = SQLFunctionPathFinder.toVertex(params[0], null, "sourceVertex");
+    final Vertex destVertex = SQLFunctionPathFinder.toVertex(params[1], null, "destinationVertex");
     final String weightProperty = FileUtils.getStringContent(params[2]);
     final String direction = parseDirectionParam(params);
 
-    if (sourceVertex == null || destVertex == null)
-      return new LinkedList<>();
+    // BEFORE THE VERTICES ARE READ: A DATABASE WITHOUT ANY WOULD ANSWER AN EMPTY PATH
+    for (final Vertex end : new Vertex[] { sourceVertex, destVertex })
+      if (end instanceof LinkedVertex)
+        throw DatabaseLinks.notInAlgorithms(end.getIdentity());
 
     final Database db = context.getDatabase();
     final List<Vertex> vertices = getAllVertices(db);
@@ -110,7 +126,9 @@ public class SQLFunctionBellmanFord extends SQLFunctionMathAbstract {
     final List<Double> edgeWeights = new ArrayList<>();
     final Vertex.DIRECTION dir = GraphEngine.parseDirection(direction);
 
-    final GraphTraversalProvider provider = GraphTraversalProviderRegistry.findProvider(db);
+    // Pinned: a node id read for one vertex and the RIDs of its neighbours have to be of the same numbering (issue #10350), the
+    // statement's pin when it has one (issue #10415)
+    final GraphTraversalProvider provider = GraphViewPins.pin(context, GraphTraversalProviderRegistry.findProvider(db));
     // The columnar path is taken per node and only when edgeWeightsOf() can answer - i.e. when the provider can
     // serve THIS property for every type it holds. Assembling the neighbourhood by hand was wrong in two ways
     // (issue #6301): the neighbour list is merged and sorted across types while the values are served per type,
@@ -150,8 +168,10 @@ public class SQLFunctionBellmanFord extends SQLFunctionMathAbstract {
         }
       }
 
-      // OLTP fallback
-      for (final Edge edge : v.getEdges(dir)) {
+      // OLTP fallback, completed with the incoming side of the unidirectional edge types as the view above answers it
+      // (issue #8629)
+      for (final Iterator<Edge> edges = IncomingEdgeLookup.getEdges(context, v, dir); edges.hasNext(); ) {
+        final Edge edge = edges.next();
         try {
           final Vertex neighbor;
           if (dir == Vertex.DIRECTION.OUT)
@@ -160,6 +180,9 @@ public class SQLFunctionBellmanFord extends SQLFunctionMathAbstract {
             neighbor = edge.getOutVertex();
           else
             neighbor = edge.getOut().equals(v.getIdentity()) ? edge.getInVertex() : edge.getOutVertex();
+
+          if (neighbor instanceof LinkedVertex)
+            throw DatabaseLinks.notInAlgorithms(neighbor.getIdentity());
 
           final Integer j = vertexIndex.get(neighbor);
           if (j == null)
@@ -179,9 +202,11 @@ public class SQLFunctionBellmanFord extends SQLFunctionMathAbstract {
       }
     }
 
-    // Bellman-Ford: V-1 relaxation iterations
-    for (int iter = 0; iter < n - 1; iter++) {
-      boolean relaxed = false;
+    // Bellman-Ford: V-1 relaxation iterations, then one more pass that relaxes an edge only when a negative-weight cycle is
+    // reachable from the source (issue #14891). A pass that relaxes nothing has converged and makes the check pass moot.
+    boolean relaxed = true;
+    for (int iter = 0; iter < n && relaxed; iter++) {
+      relaxed = false;
       for (int e = 0; e < edgeList.size(); e++) {
         final int u = edgeList.get(e)[0];
         final int v = edgeList.get(e)[1];
@@ -192,14 +217,15 @@ public class SQLFunctionBellmanFord extends SQLFunctionMathAbstract {
           relaxed = true;
         }
       }
-      if (!relaxed)
-        break;
     }
+    if (relaxed)
+      throw new IllegalArgumentException("bellmanFord(): a negative-weight cycle is reachable from the source vertex, so no "
+          + "shortest path exists (with direction BOTH every negative edge is walked both ways, a cycle of two)");
 
     if (dist[endIdx] == Double.MAX_VALUE)
       return new LinkedList<>();
 
-    // Reconstruct path with cycle guard (negative cycles may corrupt prev[])
+    // Reconstruct path. A reachable negative cycle was refused above, so prev[] is a tree; the guard stays as a defence
     final LinkedList<Vertex> path = new LinkedList<>();
     int current = endIdx;
     final Set<Integer> visited = new HashSet<>();
@@ -216,17 +242,6 @@ public class SQLFunctionBellmanFord extends SQLFunctionMathAbstract {
     for (final Vertex v : path)
       result.add(v.getIdentity());
     return result;
-  }
-
-  private Vertex toVertex(final Object arg, final CommandContext context) {
-    if (arg instanceof Vertex v)
-      return v;
-    if (arg instanceof Identifiable id) {
-      final Record rec = id.getRecord();
-      if (rec instanceof Vertex v)
-        return v;
-    }
-    return null;
   }
 
   @SuppressWarnings("unchecked")

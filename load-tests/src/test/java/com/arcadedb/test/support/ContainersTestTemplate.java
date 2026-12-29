@@ -76,9 +76,31 @@ public abstract class ContainersTestTemplate {
    */
   public static final String                    IMAGE      = System.getProperty("arcadedb.test.image",
       "arcadedata/arcadedb:latest");
+  /**
+   * Whether {@link #IMAGE} runs the GraalVM native binary: {@code -Darcadedb.test.native=true|false}, else guessed from
+   * the image TAG only ({@code latest-native}, {@code <version>-native-<arch>}), so a repository name containing
+   * "native" does not count. The native entrypoint is the binary itself, with no {@code server.sh} to expand
+   * {@code JAVA_OPTS} or {@code ARCADEDB_OPTS_MEMORY}: see {@link #configureServer}.
+   */
+  public static final boolean                   NATIVE     = Boolean.parseBoolean(
+      System.getProperty("arcadedb.test.native", String.valueOf(isNativeTag(IMAGE))));
+  /**
+   * Runs the privileged cleanup. Not {@link #IMAGE}: the native images ship no {@code rm} (amd64 is FROM scratch).
+   * Same pin as the native Dockerfiles.
+   */
+  static final        String                    CLEANUP_IMAGE =
+      "busybox:1.37.0-musl@sha256:222ad6d973c0d198014546a65cd02c5fdedcc172123c5b4c2bf0af636550bd94";
+
+  static {
+    // which image a run tested must be visible in its log, the native leg must never silently test the JVM image
+    LoggerFactory.getLogger(ContainersTestTemplate.class).info("ArcadeDB test image: {}{}", IMAGE, NATIVE ? " (native)" : "");
+  }
+
+
   public static final String                    PASSWORD   = "playwithdata";
   public static final String                    DATABASE   = "playwithpictures";
   protected           LoggingMeterRegistry      loggingMeterRegistry;
+  protected           SimpleMeterRegistry       cumulativeMeterRegistry;
   protected           Logger                    logger     = LoggerFactory.getLogger(getClass());
   protected           Network                   network;
   protected           ToxiproxyContainer        toxiproxy;
@@ -125,22 +147,7 @@ public abstract class ContainersTestTemplate {
   void setUp() throws IOException, InterruptedException {
     deleteContainersDirectories();
 
-    // METRICS
-    LoggingRegistryConfig config = new LoggingRegistryConfig() {
-      @Override
-      public String get(String key) {
-        return null;
-      }
-
-      @Override
-      public Duration step() {
-        return Duration.ofSeconds(10);
-      }
-    };
-
-    Metrics.addRegistry(new SimpleMeterRegistry());
-    loggingMeterRegistry = LoggingMeterRegistry.builder(config).build();
-    Metrics.addRegistry(loggingMeterRegistry);
+    initMetrics();
 
     // NETWORK
     network = Network.newNetwork();
@@ -155,6 +162,29 @@ public abstract class ContainersTestTemplate {
       toxiproxyClient = new ToxiproxyClient(toxiproxy.getHost(), toxiproxy.getControlPort());
     }
 
+  }
+
+  /**
+   * Registers the per-test registries: a cumulative one that {@link #sumCounter(String)} reads, and a logging one that
+   * only reports progress every step.
+   */
+  void initMetrics() {
+    LoggingRegistryConfig config = new LoggingRegistryConfig() {
+      @Override
+      public String get(String key) {
+        return null;
+      }
+
+      @Override
+      public Duration step() {
+        return Duration.ofSeconds(10);
+      }
+    };
+
+    cumulativeMeterRegistry = new SimpleMeterRegistry();
+    Metrics.addRegistry(cumulativeMeterRegistry);
+    loggingMeterRegistry = LoggingMeterRegistry.builder(config).build();
+    Metrics.addRegistry(loggingMeterRegistry);
   }
 
   /**
@@ -189,6 +219,7 @@ public abstract class ContainersTestTemplate {
     deleteContainersDirectories();
 
     Metrics.removeRegistry(loggingMeterRegistry);
+    Metrics.removeRegistry(cumulativeMeterRegistry);
   }
 
   /**
@@ -274,12 +305,13 @@ public abstract class ContainersTestTemplate {
   /**
    * Removes the bind-mounted state directories from inside a short-lived container running as root,
    * which can unlink files the build user cannot. The paths are passed literally rather than as globs
-   * so this can only ever touch the three directories the scenarios own.
+   * so this can only ever touch the three directories the scenarios own. Runs {@link #CLEANUP_IMAGE}, not the image
+   * under test, which may be a native one without {@code rm}.
    */
   private void deleteContainersDirectoriesFromContainer() {
     final String targetPath = Path.of("./target").toAbsolutePath().normalize().toString();
 
-    try (final GenericContainer<?> cleaner = new GenericContainer<>(IMAGE)
+    try (final GenericContainer<?> cleaner = new GenericContainer<>(CLEANUP_IMAGE)
         .withFileSystemBind(targetPath, "/cleanup", BindMode.READ_WRITE)
         .withCreateContainerCmdModifier(cmd -> cmd.withUser("root"))
         .withCommand("rm", "-rf", "/cleanup/databases", "/cleanup/replication")
@@ -288,6 +320,70 @@ public abstract class ContainersTestTemplate {
     } catch (final Exception e) {
       logger.warn("Privileged cleanup container failed: {}", e.getMessage());
     }
+  }
+
+  /**
+   * Makes the bind-mounted databases readable by the build user, from a short-lived root container. The server writes
+   * them as the image's own user, so on Linux CI a node's {@code configuration.json} and schema file can be unreadable
+   * here: the database then opens with no types, and the comparison reports a bogus {@code Types: 4 <> 0} divergence
+   * instead of comparing anything. Same reason, and same image, as {@link #deleteContainersDirectoriesFromContainer()}.
+   */
+  private void makeDatabasesReadableFromContainer() {
+    final String targetPath = Path.of("./target").toAbsolutePath().normalize().toString();
+
+    try (final GenericContainer<?> fixer = new GenericContainer<>(CLEANUP_IMAGE)
+        .withFileSystemBind(targetPath, "/cleanup", BindMode.READ_WRITE)
+        .withCreateContainerCmdModifier(cmd -> cmd.withUser("root"))
+        .withCommand("chmod", "-R", "a+rX", "/cleanup/databases")
+        .withStartupCheckStrategy(new OneShotStartupCheckStrategy())) {
+      fixer.start();
+    } catch (final Exception e) {
+      logger.warn("Privileged chmod container failed, the comparison may not be able to read every node: {}", e.getMessage());
+    }
+  }
+
+  /** Whether the tag of an image reference (what follows the last ':' after the last '/') names a native build. */
+  static boolean isNativeTag(final String image) {
+    final int colon = image.lastIndexOf(':');
+    return colon > image.lastIndexOf('/') && image.substring(colon + 1).contains("native");
+  }
+
+  /**
+   * Configures the server the same way for both images. Every setting is an environment variable named after it, which
+   * {@code GlobalConfiguration} reads in both. Heap options go to {@code ARCADEDB_OPTS_MEMORY} for the JVM image, whose
+   * {@code server.sh} expands it (a command would replace that script), and to the native binary as arguments.
+   */
+  static GenericContainer<?> configureServer(final GenericContainer<?> container, final Map<String, String> settings,
+      final String memoryOpts, final boolean nativeImage) {
+    settings.forEach(container::withEnv);
+    if (!nativeImage)
+      container.withEnv("ARCADEDB_OPTS_MEMORY", memoryOpts);
+    else if (!memoryOpts.isBlank())
+      container.withCommand(memoryOpts.trim().split("\\s+"));
+    return container;
+  }
+
+  /** The settings every server gets, in or out of a cluster. */
+  private static Map<String, String> baseSettings(final String name) {
+    final Map<String, String> settings = new LinkedHashMap<>();
+    settings.put("arcadedb.server.rootPassword", PASSWORD);
+    settings.put("arcadedb.server.plugins", "GrpcServerPlugin,PrometheusMetricsPlugin");
+    settings.put("arcadedb.server.name", name);
+    settings.put("arcadedb.backup.enabled", "false");
+    settings.put("arcadedb.typeDefaultBuckets", "10");
+    return settings;
+  }
+
+  /** {@link #baseSettings} plus the Raft HA settings of a cluster member. */
+  private static Map<String, String> haSettings(final String name, final String quorum, final String serverList) {
+    final Map<String, String> settings = baseSettings(name);
+    settings.put("arcadedb.ha.enabled", "true");
+    settings.put("arcadedb.ha.quorum", quorum);
+    settings.put("arcadedb.server.readinessRequiresHA", "true");
+    settings.put("arcadedb.ha.raft.port", "2434");
+    settings.put("arcadedb.ha.serverList", serverList);
+    settings.put("arcadedb.server.restoreImportAllowLocalUrls", "true");
+    return settings;
   }
 
   private void makeContainersDirectories(String name) {
@@ -488,21 +584,13 @@ public abstract class ContainersTestTemplate {
   protected GenericContainer<?> createArcadeContainer(String name, Network network) {
     makeContainersDirectories(name);
 
-    GenericContainer<?> container = new GenericContainer<>(IMAGE)
+    GenericContainer<?> container = configureServer(new GenericContainer<>(IMAGE), baseSettings(name), "-Xms2G -Xmx2G", NATIVE)
         .withExposedPorts(2480, 5432, 50051)
         .withNetwork(network)
         .withNetworkAliases(name)
         .withStartupTimeout(Duration.ofSeconds(90))
         .withCopyToContainer(MountableFile.forHostPath("./target/databases/" + name, 0777), "/home/arcadedb/databases")
         .withCopyToContainer(MountableFile.forHostPath("./target/logs/" + name, 0777), "/home/arcadedb/logs")
-        .withEnv("JAVA_OPTS", String.format("""
-            -Darcadedb.server.rootPassword=playwithdata
-            -Darcadedb.server.plugins=GrpcServerPlugin,PrometheusMetricsPlugin
-            -Darcadedb.server.name=%s
-            -Darcadedb.backup.enabled=false
-            -Darcadedb.typeDefaultBuckets=10
-            """, name))
-        .withEnv("ARCADEDB_OPTS_MEMORY", "-Xms2G -Xmx2G")
         .withCreateContainerCmdModifier(cmd -> cmd.getHostConfig().withMemory(3L * 1024 * 1024 * 1024))
         .waitingFor(Wait.forHttp("/api/v1/health").forPort(2480).forStatusCode(204));
     containers.add(container);
@@ -527,7 +615,8 @@ public abstract class ContainersTestTemplate {
 
     makeContainersDirectories(name);
 
-    GenericContainer<?> container = new GenericContainer<>(IMAGE)
+    GenericContainer<?> container = configureServer(new GenericContainer<>(IMAGE), haSettings(name, quorum, serverList),
+        "-Xms2G -Xmx2G", NATIVE)
         .withExposedPorts(2480, 2434, 5432, 50051)
         .withNetwork(network)
         .withNetworkAliases(name)
@@ -535,21 +624,6 @@ public abstract class ContainersTestTemplate {
         .withCopyToContainer(MountableFile.forHostPath("./target/databases/" + name, 0777), "/home/arcadedb/databases")
         .withCopyToContainer(MountableFile.forHostPath("./target/replication/" + name, 0777), "/home/arcadedb/replication")
         .withCopyToContainer(MountableFile.forHostPath("./target/logs/" + name, 0777), "/home/arcadedb/logs")
-
-        .withEnv("JAVA_OPTS", String.format("""
-            -Darcadedb.server.rootPassword=playwithdata
-            -Darcadedb.server.plugins=GrpcServerPlugin,PrometheusMetricsPlugin
-            -Darcadedb.server.name=%s
-            -Darcadedb.backup.enabled=false
-            -Darcadedb.typeDefaultBuckets=10
-            -Darcadedb.ha.enabled=true
-            -Darcadedb.ha.quorum=%s
-            -Darcadedb.server.readinessRequiresHA=true
-            -Darcadedb.ha.raft.port=2434
-            -Darcadedb.ha.serverList=%s
-            -Darcadedb.server.restoreImportAllowLocalUrls=true
-            """, name, quorum, serverList))
-        .withEnv("ARCADEDB_OPTS_MEMORY", "-Xms2G -Xmx2G")
         .withCreateContainerCmdModifier(cmd -> cmd.getHostConfig().withMemory(3L * 1024 * 1024 * 1024))
         .waitingFor(Wait.forHttp("/api/v1/health").forPort(2480).forStatusCode(204));
     containers.add(container);
@@ -587,7 +661,8 @@ public abstract class ContainersTestTemplate {
     final String replPath = Path.of("./target/replication/" + name).toAbsolutePath().toString();
     final String logPath = Path.of("./target/logs/" + name).toAbsolutePath().toString();
 
-    final GenericContainer<?> container = new GenericContainer<>(IMAGE)
+    final GenericContainer<?> container = configureServer(new GenericContainer<>(IMAGE), haSettings(name, quorum, serverList),
+        memoryOpts, NATIVE)
         .withExposedPorts(2480, 2434, 5432, 50051)
         .withNetwork(network)
         .withNetworkAliases(name)
@@ -595,22 +670,13 @@ public abstract class ContainersTestTemplate {
         .withFileSystemBind(dbPath, "/home/arcadedb/databases", BindMode.READ_WRITE)
         .withFileSystemBind(replPath, "/home/arcadedb/replication", BindMode.READ_WRITE)
         .withFileSystemBind(logPath, "/home/arcadedb/logs", BindMode.READ_WRITE)
-        .withEnv("JAVA_OPTS", String.format("""
-            -Darcadedb.server.rootPassword=playwithdata
-            -Darcadedb.server.plugins=GrpcServerPlugin,PrometheusMetricsPlugin
-            -Darcadedb.server.name=%s
-            -Darcadedb.backup.enabled=false
-            -Darcadedb.typeDefaultBuckets=10
-            -Darcadedb.ha.enabled=true
-            -Darcadedb.server.readinessRequiresHA=true
-            -Darcadedb.ha.quorum=%s
-            -Darcadedb.ha.raft.port=2434
-            -Darcadedb.ha.serverList=%s
-            -Darcadedb.server.restoreImportAllowLocalUrls=true
-            """, name, quorum, serverList))
-        .withEnv("ARCADEDB_OPTS_MEMORY", memoryOpts)
         .withCreateContainerCmdModifier(cmd -> cmd.getHostConfig().withMemory(containerMemoryBytes))
         .waitingFor(Wait.forHttp("/api/v1/health").forPort(2480).forStatusCode(204));
+    // Issue #9549: an OutOfMemoryError heap dump goes to the bind-mounted ./target/logs/<name>, which the CI jobs
+    // upload, instead of the image's anonymous log volume, where it was lost with the container. server.sh reads this
+    // variable, so the JVM image only: the native image runs with its defaults, untuned for now
+    if (!NATIVE)
+      container.withEnv("ARCADEDB_HEAP_DUMP_DIR", "/home/arcadedb/logs");
     containers.add(container);
     return container;
   }
@@ -629,6 +695,8 @@ public abstract class ContainersTestTemplate {
       logger.warn("Cannot compare databases: directory ./target/databases does not exist");
       return;
     }
+
+    makeDatabasesReadableFromContainer();
 
     final File[] serverDirs = databasesDir.listFiles(File::isDirectory);
     if (serverDirs == null || serverDirs.length < 2) {
@@ -694,8 +762,9 @@ public abstract class ContainersTestTemplate {
    * Checks the health status of all containers and logs diagnostics for any that have stopped.
    */
   protected void diagnoseContainers() {
-    for (final GenericContainer<?> container : containers) {
-      final String name = container.getContainerName();
+    for (int i = 0; i < containers.size(); i++) {
+      final GenericContainer<?> container = containers.get(i);
+      final String name = containerLabel(container, i);
       final boolean running = container.isRunning();
 
       if (!running) {
@@ -707,12 +776,8 @@ public abstract class ContainersTestTemplate {
           logger.error("Container {} state: Status={}, ExitCode={}, OOMKilled={}, Error={}",
               name, state.getStatus(), state.getExitCodeLong(), state.getOOMKilled(), state.getError());
 
-          final String logs = container.getLogs();
-          final String[] logLines = logs.split("\n");
-          final int start = Math.max(0, logLines.length - 50);
           logger.error("Last 50 log lines for container {}:", name);
-          for (int i = start; i < logLines.length; i++)
-            logger.error("  {}", logLines[i]);
+          ContainerLogs.forEachLastLine(container, 50, line -> logger.error("  {}", line));
         } catch (final Exception e) {
           logger.error("Failed to get diagnostics for container {}: {}", name, e.getMessage());
         }
@@ -726,7 +791,7 @@ public abstract class ContainersTestTemplate {
    * Writes each container's stdout to {@code target/container-logs/<label>-<name>.log} while the containers are still
    * up. Testcontainers removes them during teardown, taking the logs with them, so anything not written out here
    * cannot be examined after the run - which matters when a count printed at the end raises a question the raw log is
-   * the only thing that can answer.
+   * the only thing that can answer. Of a log over {@link ContainerLogs#MAX_FILE_BYTES} the middle is left out (#16106).
    *
    * @param label prefix identifying the scenario, so arms of the same comparison do not overwrite each other
    */
@@ -738,11 +803,17 @@ public abstract class ContainersTestTemplate {
       logger.warn("Could not create {}: {}", target, e.getMessage());
       return;
     }
-    for (final GenericContainer<?> container : containers) {
-      final String name = containerLabel(container);
+    for (int i = 0; i < containers.size(); i++) {
+      final GenericContainer<?> container = containers.get(i);
+      final String name = containerLabel(container, i);
+      // a stopped container is removed with its log: nothing left to write
+      if (!container.isRunning()) {
+        logger.info("Container {} is not running, no log to write", name);
+        continue;
+      }
       final Path file = target.resolve(label + "-" + name + ".log");
       try {
-        Files.writeString(file, container.getLogs());
+        ContainerLogs.writeTo(container, file);
         logger.info("Wrote container log to {}", file.toAbsolutePath());
       } catch (final Exception e) {
         logger.warn("Could not write log of container {}: {}", name, e.getMessage());
@@ -751,18 +822,19 @@ public abstract class ContainersTestTemplate {
   }
 
   /**
-   * Sums a counter over the per-test {@link #loggingMeterRegistry} rather than {@link Metrics#globalRegistry}.
+   * Sums a counter over the per-test {@link #cumulativeMeterRegistry} rather than {@link Metrics#globalRegistry}.
    * A meter on the global composite reports the value of one arbitrarily chosen child registry, not the sum, and this
    * class adds and removes a backing registry around every test - so reading a counter off the composite can return
    * another test method's value or zero. The per-test registry is created fresh in setup, which makes the value both
-   * unambiguous and scoped to the run being measured.
+   * unambiguous and scoped to the run being measured. The registry is cumulative on purpose: the logging registry is a
+   * step registry and reports only the last completed step, which would hide most of a long run.
    *
    * @param name counter name, matched exactly
    *
    * @return summed count across every counter registered under that name
    */
   protected double sumCounter(final String name) {
-    return loggingMeterRegistry.find(name).counters().stream().mapToDouble(Counter::count).sum();
+    return cumulativeMeterRegistry.find(name).counters().stream().mapToDouble(Counter::count).sum();
   }
 
   /**
@@ -784,11 +856,11 @@ public abstract class ContainersTestTemplate {
   /**
    * Counts several markers in one pass over each container's stdout.
    * <p>
-   * {@code getLogs()} pulls the container's entire stdout over the Docker API and materializes it as a String, which
-   * on a diverging run is megabytes. Counting markers one call at a time re-fetches and re-scans all of it per marker,
-   * so every marker a caller wants belongs in a single call.
+   * Each call pulls the container's entire stdout over the Docker API, which on a diverging run is megabytes and has been
+   * more than a gigabyte (#16106). Counting markers one call at a time re-fetches and re-scans all of it per marker, so
+   * every marker a caller wants belongs in a single call.
    *
-   * @param markers substrings to look for, each matched literally
+   * @param markers substrings to look for, each matched literally within a line
    *
    * @return per-marker total occurrences across every container, in the order given
    */
@@ -797,21 +869,19 @@ public abstract class ContainersTestTemplate {
     for (final String marker : markers)
       totals.put(marker, 0);
 
-    for (final GenericContainer<?> container : containers) {
-      final String name = containerLabel(container);
-      final String logs;
+    for (int i = 0; i < containers.size(); i++) {
+      final GenericContainer<?> container = containers.get(i);
+      final String name = containerLabel(container, i);
+      final int[] occurrences;
       try {
-        logs = container.getLogs();
+        occurrences = ContainerLogs.count(container, markers);
       } catch (final Exception e) {
         logger.warn("Could not read logs of container {}: {}", name, e.getMessage());
         continue;
       }
-      for (final String marker : markers) {
-        int occurrences = 0;
-        for (int from = logs.indexOf(marker); from >= 0; from = logs.indexOf(marker, from + marker.length()))
-          ++occurrences;
-        logger.info("Container {}: '{}' x{}", name, marker, occurrences);
-        totals.merge(marker, occurrences, Integer::sum);
+      for (int m = 0; m < markers.length; m++) {
+        logger.info("Container {}: '{}' x{}", name, markers[m], occurrences[m]);
+        totals.merge(markers[m], occurrences[m], Integer::sum);
       }
     }
     return totals;
@@ -819,10 +889,26 @@ public abstract class ContainersTestTemplate {
 
   /**
    * Container name without the leading slash Docker prefixes it with, so log lines and dumped file names agree.
+   * <p>
+   * Never throws: a container that was never started, or that a test stopped ({@code stop()} removes it), has no inspect
+   * info, and {@link GenericContainer#getContainerName()} then fails with a NullPointerException. The label is used in
+   * the diagnostics a test writes from its finally block, right after it killed a node on purpose, where a throw would
+   * replace the test's real failure. Such a container is labelled by its network alias (the node name the harness gives
+   * it), else by its position.
+   *
+   * @param index position of the container in {@link #containers}, the last-resort label
    */
-  private String containerLabel(final GenericContainer<?> container) {
-    final String name = container.getContainerName();
-    return name != null && name.startsWith("/") ? name.substring(1) : name;
+  static String containerLabel(final GenericContainer<?> container, final int index) {
+    if (container.getContainerInfo() != null) {
+      final String name = container.getContainerName();
+      if (name != null)
+        return name.startsWith("/") ? name.substring(1) : name;
+    }
+    // Testcontainers adds a random "tc-" alias of its own to every container
+    for (final String alias : container.getNetworkAliases())
+      if (!alias.startsWith("tc-"))
+        return alias;
+    return "container-" + index;
   }
 
   /**

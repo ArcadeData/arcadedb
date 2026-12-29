@@ -19,8 +19,13 @@
 package com.arcadedb.graphql.schema;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graphql.parser.AbstractValue;
 import com.arcadedb.graphql.parser.Argument;
 import com.arcadedb.graphql.parser.Arguments;
@@ -30,29 +35,38 @@ import com.arcadedb.graphql.parser.Directives;
 import com.arcadedb.graphql.parser.Document;
 import com.arcadedb.graphql.parser.FieldDefinition;
 import com.arcadedb.graphql.parser.GraphQLParser;
+import com.arcadedb.graphql.parser.GraphQLParserTreeConstants;
 import com.arcadedb.graphql.parser.InputValueDefinition;
 import com.arcadedb.graphql.parser.ListType;
+import com.arcadedb.graphql.parser.ListValueWithVariable;
+import com.arcadedb.graphql.parser.ObjectFieldWithValue;
 import com.arcadedb.graphql.parser.ObjectTypeDefinition;
+import com.arcadedb.graphql.parser.ObjectValueWithVariable;
 import com.arcadedb.graphql.parser.OperationDefinition;
 import com.arcadedb.graphql.parser.ParseException;
 import com.arcadedb.graphql.parser.Selection;
 import com.arcadedb.graphql.parser.SelectionSet;
-import com.arcadedb.graphql.parser.TypeDefinition;
 import com.arcadedb.graphql.parser.TypeName;
 import com.arcadedb.graphql.parser.TypeSystemDefinition;
+import com.arcadedb.graphql.parser.Value;
 import com.arcadedb.graphql.parser.ValueWithVariable;
 import com.arcadedb.graphql.parser.VariableDefinition;
 import com.arcadedb.graphql.parser.VariableDefinitions;
 import com.arcadedb.graphql.parser.VariableLiteral;
+import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.*;
+import java.util.function.Function;
 
 public class GraphQLSchema {
   /**
@@ -61,13 +75,40 @@ public class GraphQLSchema {
    * unlikely choice, a predicate that uses it at all is rejected: the reservation is enforced, not hoped for.
    */
   private static final String BOUND_PARAMETER_PREFIX = "__gqlArg";
+  /**
+   * How many {@code fields} selections an introspection document may nest. A named type reached through {@code type}/{@code ofType}
+   * is a full {@code __Type}, so without a cap each nested {@code fields} multiplies the work by the fan-out of the type it lists.
+   */
+  static final int MAX_INTROSPECTION_FIELDS_DEPTH = 2;
 
-  private final Database                          database;
-  private final Map<String, ObjectTypeDefinition> objectTypeDefinitionMap = new HashMap<>();
-  private ObjectTypeDefinition              queryDefinition;
+  /**
+   * Scalars introspection publishes and resolves. {@code Long} is not a GraphQL built-in, but a LONG / ARRAY_OF_LONGS
+   * property is described with it, so it is declared here for {@code __type} and {@code __schema} to resolve (#7876).
+   * {@code JSON} (a MAP, or an EMBEDDED property with no declared type) and {@code BigDecimal} (a DECIMAL) are declared
+   * for the same reason (#8756).
+   * <p>
+   * These custom scalars are descriptive: they tell a client what the result serializes, and this module applies no
+   * coercion of its own for them, neither to a result value nor to an argument. The one check is the width of a {@code Long}
+   * input value, which an integer literal of more than 64 bits exceeds (#11451).
+   */
+  private static final String[]    BUILT_IN_SCALARS    = { "String", "Int", "Float", "Boolean", "ID", "Long", "JSON", "BigDecimal" };
+  private static final Set<String> BUILT_IN_SCALAR_SET = Set.of(BUILT_IN_SCALARS);
+  /** A declared default with no Java value: an object, which is not supported (issue #11098). */
+  private static final Object      UNSUPPORTED_DEFAULT = new Object();
+
+  private final    Database            database;
+  /**
+   * The SDL registered so far. This instance is shared by every request thread of the database, so the registry is replaced, never
+   * changed: see {@link GraphQLTypeRegistry} (issue #10764). Written only by {@link #declare}.
+   */
+  private volatile GraphQLTypeRegistry registry = GraphQLTypeRegistry.EMPTY;
 
   public GraphQLSchema(final Database database) {
     this.database = database;
+  }
+
+  Database getDatabase() {
+    return database;
   }
 
   public ResultSet execute(final String query) throws ParseException {
@@ -87,39 +128,82 @@ public class GraphQLSchema {
       // IT SPREADS MAY BE DECLARED AFTER IT. SEE ISSUE #7770
       final GraphQLFragments fragments = GraphQLFragments.of(definitions);
 
-      for (final Definition definition : definitions) {
-        if (definition instanceof TypeSystemDefinition typeSystemDefinition) {
-
-          final TypeDefinition type = typeSystemDefinition.getTypeDefinition();
-          if (type instanceof ObjectTypeDefinition obj) {
-            objectTypeDefinitionMap.put(obj.getName(), obj);
-
-            if ("Query".equals(obj.getName()))
-              // SPECIAL TYPE QUERY
-              queryDefinition = obj;
-          }
-
-        } else if (definition instanceof OperationDefinition operationDefinition) {
-          final OperationDefinition op = operationDefinition;
-          if (op.isQuery()) {
-            return executeQuery(op, parameters, fragments);
-          } else
-            throw new UnsupportedOperationException("GraphQL mutations not supported yet");
+      // The GraphQL schema is shared by every user of the database: replacing a type is a schema change. Checked once,
+      // before anything in the document is executed or applied, so a denied document does nothing at all.
+      for (final Definition definition : definitions)
+        if (definition instanceof TypeSystemDefinition) {
+          ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+          break;
         }
-      }
+
+      // THE TYPES OF THE DOCUMENT ARE DECLARED AS ONE CHANGE, BEFORE ITS OPERATION RUNS: A CONCURRENT READER SEES THE SDL BEFORE THE
+      // DOCUMENT OR AFTER IT, NEVER A PART OF IT (#10764). The operation resolves every type against the registry read here
+      final List<ObjectTypeDefinition> declared = new ArrayList<>();
+      for (final Definition definition : definitions)
+        if (definition instanceof TypeSystemDefinition typeSystemDefinition
+            && typeSystemDefinition.getTypeDefinition() instanceof ObjectTypeDefinition obj)
+          declared.add(obj);
+      final GraphQLTypeRegistry current = declared.isEmpty() ? registry : declare(declared);
+
+      for (final Definition definition : definitions)
+        if (definition instanceof OperationDefinition op) {
+          if (op.isQuery())
+            return executeQuery(op, parameters, fragments, current);
+          throw new UnsupportedOperationException("GraphQL mutations not supported yet");
+        }
     }
 
     return new InternalResultSet();
   }
 
+  /**
+   * Publishes the registry with {@code definitions} declared on top of the current one and answers it. Serialized, so two documents
+   * declaring types at the same time both land: each builds on what the other published, none on a registry already replaced.
+   */
+  private synchronized GraphQLTypeRegistry declare(final List<ObjectTypeDefinition> definitions) {
+    final GraphQLTypeRegistry next = registry.with(definitions, GraphQLDeclarer.current(database));
+    registry = next;
+    return next;
+  }
+
+  /**
+   * Collapses the top-level selections of an operation into the one field they select and returns the merged selection set
+   * (the first selection's own when there is just one). Selections sharing a response key are one field per the GraphQL
+   * specification (CollectFields / MergeSelectionSets), so their sub-selections are concatenated and merged level by level
+   * by the code that consumes them (#7770, #8744). Different response keys are several queries, and the same key over a
+   * different field or different arguments cannot be merged (FieldsInSetCanMerge): both stay rejected. The first selection of the list
+   * stands for the merged field.
+   */
+  private static SelectionSet mergeTopLevelSelections(final List<Selection> selections, final Map<String, Object> variables) {
+    if (selections.size() < 2)
+      return selections.isEmpty() ? null : selections.getFirst().getSelectionSet();
+
+    final Selection first = selections.getFirst();
+    final Map<String, Object> firstArguments = getArguments(first.getArguments(), variables);
+    SelectionSet merged = null;
+    for (final Selection selection : selections) {
+      if (!Objects.equals(first.getName(), selection.getName()) || !Objects.equals(first.getFieldName(), selection.getFieldName())
+          || !Objects.equals(firstArguments, getArguments(selection.getArguments(), variables)))
+        throw new CommandParsingException("Error on executing multiple queries");
+
+      final SelectionSet set = selection.getSelectionSet();
+      if (set == null)
+        continue;
+      if (merged == null)
+        merged = new SelectionSet(GraphQLParserTreeConstants.JJTSELECTIONSET);
+      merged.getSelections().addAll(set.getSelections());
+    }
+
+    return merged;
+  }
+
   private ResultSet executeQuery(final OperationDefinition op, final Map<String, Object> parameters,
-      final GraphQLFragments documentFragments) {
+      final GraphQLFragments documentFragments, final GraphQLTypeRegistry registry) {
     String from = null;
 
     SelectionSet projection = null;
     ObjectTypeDefinition returnType = null;
     FieldDefinition typeDefinition = null;
-    final Set<String> typeArgumentNames = new HashSet<>();
 
     final Map<String, Object> variables = resolveVariables(op, parameters);
     // BOUND TO THE VARIABLES BEFORE ANYTHING IS EXPANDED: THE if ARGUMENT OF @skip AND @include CAN REFERENCE THEM
@@ -131,8 +215,8 @@ public class GraphQLSchema {
 
     // THE OPERATION'S OWN SELECTIONS ARE FIELDS OF THE Query TYPE, WHICH A TOP-LEVEL FRAGMENT CAN BE WRITTEN ON
     final List<Selection> operationSelections = fragments.expand(op.getSelectionSet().getSelections(), "Query"::equals);
-    if (operationSelections.size() > 1)
-      throw new CommandParsingException("Error on executing multiple queries");
+    // SELECTIONS SHARING A RESPONSE KEY ARE ONE FIELD WHOSE SUB-SELECTIONS ARE MERGED, NOT SEVERAL QUERIES (#9356)
+    final SelectionSet operationSelectionSet = mergeTopLevelSelections(operationSelections, variables);
     if (operationSelections.isEmpty()) {
       // EXCLUDED BY @skip OR @include, THE ONLY FIELD IS WHAT A VALID DOCUMENT ASKED FOR: A RESPONSE WITH NO FIELD. WITHOUT
       // THEM THERE IS STILL NO FIELD WHEN THE FRAGMENTS CANNOT APPLY TO Query, WHICH THE SPECIFICATION REJECTS
@@ -149,21 +233,17 @@ public class GraphQLSchema {
 
       // HANDLE INTROSPECTION QUERIES
       if ("__schema".equals(queryName))
-        return executeIntrospectionSchema(selection, fragments);
+        return executeIntrospectionSchema(operationSelectionSet, fragments, registry);
       else if ("__type".equals(queryName))
-        return executeIntrospectionType(selection, variables, fragments);
+        return executeIntrospectionType(selection, operationSelectionSet, variables, fragments, registry);
       else if ("__typename".equals(queryName))
-        return executeIntrospectionTypename();
+        return executeIntrospectionTypename(selection);
+      final ObjectTypeDefinition queryDefinition = registry.getQueryDefinition();
       if (queryDefinition != null) {
         for (final FieldDefinition f : queryDefinition.getFieldDefinitions()) {
           if (queryName.equals(f.getName())) {
             typeDefinition = f;
-            returnType = getTypeFromField(f);
-            // THE ARGUMENTS DEFINITION IS OPTIONAL IN THE GRAMMAR: A FIELD DECLARED WITHOUT A PARAMETER LIST
-            // (E.G. `allBooks: [Book]`) LEAVES IT NULL. SEE ISSUE #6835
-            if (f.getArgumentsDefinition() != null)
-              for (final InputValueDefinition d : f.getArgumentsDefinition().getInputValueDefinitions())
-                typeArgumentNames.add(d.getName().getValue());
+            returnType = registry.getTypeFromField(f);
             if (returnType != null)
               from = returnType.getName();
           }
@@ -183,16 +263,17 @@ public class GraphQLSchema {
             if ("sql".equals(directiveName) ||
                 "gremlin".equals(directiveName) ||
                 "cypher".equals(directiveName))
-              return parseNativeQueryDirective(directiveName, directive, selection, returnType, variables, fragments);
+              return parseNativeQueryDirective(directiveName, directive, typeDefinition, selection, operationSelectionSet, returnType,
+                  variables, fragments, registry);
           }
         }
       }
 
       final Arguments queryArguments = selection.getArguments();
-      projection = selection.getSelectionSet();
+      projection = operationSelectionSet;
 
       final Map<String, Object> boundParameters = new HashMap<>();
-      final String where = buildWhereClause(queryArguments, typeArgumentNames, variables, boundParameters);
+      final String where = buildWhereClause(queryArguments, typeDefinition, variables, boundParameters);
 
       String query = "select from " + from;
       if (!where.isEmpty())
@@ -201,10 +282,12 @@ public class GraphQLSchema {
       final ResultSet resultSet =
           boundParameters.isEmpty() ? database.query("sql", query) : database.query("sql", query, boundParameters);
 
-      return new GraphQLResultSet(this, resultSet, projection != null ? projection.getSelections() : null, returnType,
-          variables, fragments);
+      return new GraphQLResultSet(this, registry, resultSet, projection != null ? projection.getSelections() : null, returnType,
+          variables, fragments, null);
 
-    } catch (final CommandParsingException | CommandExecutionException e) {
+    } catch (final CommandParsingException | CommandExecutionException | TimeoutException | QueryTerminatedException e) {
+      // The stop of a query that exceeded its timeout or was terminated is no failure of the document either.
+      //
       // An execution failure raised by the statement this query delegates to keeps the classification the engine
       // gave it. Rewrapping it as a parsing exception reported a runtime error - an arithmetic error, or the
       // NoSuchElementException #5219 covers - as a malformed document. See issue #5628.
@@ -236,42 +319,63 @@ public class GraphQLSchema {
    * GraphQL document as trusted and its variables as untrusted input would otherwise be handing a caller raw SQL
    * without meaning to. Variables never resolved before issue #6834, so nothing can depend on that combination; a
    * predicate that genuinely has to vary at runtime belongs in a {@code @sql} directive with a bound parameter.
+   * <p>
+   * Every term is one parenthesised operand of the {@code and} that joins them, whoever wrote it: an {@code or} inside the
+   * predicate bound looser than that {@code and} and swallowed the equality of the other arguments, so the rows depended on
+   * the order the arguments were written in, which GraphQL leaves undefined (issue #10753). The parentheses alone are not
+   * enough for a text the module does not control: a predicate that closes them and opens new ones ({@code a > 1) or (b < 2})
+   * balances the wrapping. So the predicate must first parse as a complete condition on its own, which is exactly the
+   * guarantee that, wrapped, it is one operand.
+   * <p>
+   * The terms come from the arguments coerced by {@link #coerceArguments}, the same ones a native-query directive binds: an
+   * argument the operation does not provide takes its declared default, so a default filters here exactly as it does in the
+   * directive's statement, and a non-null argument without a value is refused instead of dropping its term and returning
+   * every record of the type (issue #11447). An omitted nullable argument without a default adds no term, which is what it
+   * always meant on this path.
    */
-  private String buildWhereClause(final Arguments queryArguments, final Set<String> typeArgumentNames,
+  private String buildWhereClause(final Arguments queryArguments, final FieldDefinition field,
       final Map<String, Object> variables, final Map<String, Object> boundParameters) {
-    final StringBuilder where = new StringBuilder();
-
     if (queryArguments != null)
       for (final Argument queryArgument : queryArguments.getList()) {
-        final String argName = queryArgument.getName();
-        if (!typeArgumentNames.contains(argName))
-          throw new CommandParsingException("Parameter '" + argName + "' not defined in query");
-
         final ValueWithVariable argument = queryArgument.getValueWithVariable();
-
-        if ("where".equals(argName) && argument != null && argument.getValue() instanceof VariableLiteral variable)
+        if ("where".equals(queryArgument.getName()) && argument != null && argument.getValue() instanceof VariableLiteral variable)
           throw new CommandParsingException("The reserved 'where' argument is interpolated into the statement verbatim, "
               + "so it cannot be filled from the variable '$" + variable.getName()
               + "': use a @sql directive with a bound parameter for a predicate that has to vary at runtime");
-
-        final Object argValue = resolveValue(argument, variables);
-
-        if (!where.isEmpty())
-          where.append(" and ");
-
-        if ("where".equals(argName)) {
-          final String predicate = String.valueOf(argValue);
-          if (predicate.contains(BOUND_PARAMETER_PREFIX))
-            throw new CommandParsingException("The 'where' predicate cannot name a parameter starting with '"
-                + BOUND_PARAMETER_PREFIX + "': that prefix is reserved for the parameters bound for the other arguments");
-          where.append(predicate);
-        } else {
-          final String parameterName = BOUND_PARAMETER_PREFIX + boundParameters.size();
-          boundParameters.put(parameterName, argValue);
-          where.append(argName).append(" = :").append(parameterName);
-        }
       }
 
+    final List<String> terms = new ArrayList<>();
+    for (final Map.Entry<String, Object> coerced : coerceArguments(queryArguments, field, variables, false).entrySet()) {
+      final String argName = coerced.getKey();
+      final Object argValue = coerced.getValue();
+      if ("where".equals(argName)) {
+        if (argValue == null)
+          // an explicit null predicate is no predicate: String.valueOf() would turn it into the condition text "null"
+          continue;
+        final String predicate = argValue.toString();
+        if (predicate.contains(BOUND_PARAMETER_PREFIX))
+          throw new CommandParsingException("The 'where' predicate cannot name a parameter starting with '"
+              + BOUND_PARAMETER_PREFIX + "': that prefix is reserved for the parameters bound for the other arguments");
+        try {
+          new SQLAntlrParser(database).parseCondition(predicate);
+        } catch (final CommandSQLParsingException e) {
+          throw new CommandParsingException("The 'where' predicate '" + predicate + "' is not a complete SQL condition", e);
+        }
+        terms.add(predicate);
+      } else {
+        final String parameterName = BOUND_PARAMETER_PREFIX + boundParameters.size();
+        boundParameters.put(parameterName, argValue);
+        terms.add(argName + " = :" + parameterName);
+      }
+    }
+
+    final StringBuilder where = new StringBuilder();
+    for (final String term : terms) {
+      if (!where.isEmpty())
+        where.append(" and ");
+      // the closing parenthesis on a line of its own: a predicate that ends in a line comment does not comment it out
+      where.append('(').append(term).append("\n)");
+    }
     return where.toString();
   }
 
@@ -286,14 +390,14 @@ public class GraphQLSchema {
     if (definitions == null || definitions.getVariableDefinitions().isEmpty())
       return Collections.emptyMap();
 
-    final Map<String, Object> variables = new HashMap<>(definitions.getVariableDefinitions().size());
+    final CoercedVariables variables = new CoercedVariables(definitions.getVariableDefinitions().size());
     for (final VariableDefinition definition : definitions.getVariableDefinitions()) {
       final VariableLiteral literal = definition.getVariableLiteral();
       if (literal == null)
         continue;
 
       final String name = literal.getName();
-      final boolean nonNull = definition.getType() != null && definition.getType().isBang();
+      final boolean nonNull = definition.getType() != null && definition.getType().isNonNull();
 
       if (parameters != null && parameters.containsKey(name)) {
         final Object parameterValue = parameters.get(name);
@@ -311,6 +415,9 @@ public class GraphQLSchema {
           throw new CommandParsingException(
               "Default value of GraphQL variable '$" + name + "' is not a scalar: list and object default values are not supported");
         final Object value = defaultValue.getValue();
+        // the specification forbids a null default for a non-null variable, which could never be satisfied by it (#11451)
+        if (value == null && nonNull)
+          throw new CommandParsingException("GraphQL variable '$" + name + "' is declared as non-null but its default value is null");
         checkDeclaredType(name, definition, value, "declared as its default");
         variables.put(name, value);
         continue;
@@ -320,9 +427,23 @@ public class GraphQLSchema {
         throw new CommandParsingException("GraphQL variable '$" + name + "' is declared as non-null but no value was passed");
 
       variables.put(name, null);
+      variables.omitted.add(name);
     }
 
     return variables;
+  }
+
+  /**
+   * The coerced variables of an operation, which also remember the ones declared with neither a value nor a default: an
+   * argument bound to one of those is not provided, so it takes the default of the argument, where an explicit null keeps
+   * null (issue #11098).
+   */
+  private static final class CoercedVariables extends HashMap<String, Object> {
+    private final Set<String> omitted = new HashSet<>();
+
+    private CoercedVariables(final int expectedSize) {
+      super(expectedSize * 2);
+    }
   }
 
   /**
@@ -334,7 +455,8 @@ public class GraphQLSchema {
    * integral values in 32-bit range, {@code Float} takes any finite number (an integer input value is a valid
    * float, {@code NaN} and the infinities are not values the specification lets a Float carry),
    * {@code ID} takes a string or an integral value of any width - it is serialised as a string and carries no range
-   * of its own, which is exactly why a schema uses it for a key too large for {@code Int}. Every other declared type name - a custom scalar such as the
+   * of its own, which is exactly why a schema uses it for a key too large for {@code Int}. The custom {@code Long} scalar takes an
+   * integral value in 64-bit range, or a string holding one (see {@link #isValueOf}). Every other declared type name - a custom scalar such as the
    * {@code WHERE} used for the free-form predicate argument, an enum, an input object - is deliberately left
    * unchecked: this module does not model them, and rejecting what it cannot describe would be worse than passing
    * it through. A list type is skipped for the same reason.
@@ -349,19 +471,145 @@ public class GraphQLSchema {
       return;
 
     final String declared = typeName.getName();
-    final boolean valid = switch (declared) {
+    if (!isValueOf(declared, checkedValue(value)))
+      throw new CommandParsingException(
+          "GraphQL variable '$" + name + "' is declared as " + declared + " but a " + value.getClass().getSimpleName()
+              + " value was " + origin);
+  }
+
+  /**
+   * Whether a non-null value is one the scalar named {@code declared} can hold, with the rules of {@link #checkDeclaredType}.
+   * {@code Long}, the one custom scalar this module models, takes an integral value in signed 64-bit range (issue #11451), or a
+   * string holding one, the form a JSON client uses for a value wider than the 53 bits a JavaScript number keeps exact. A
+   * floating-point value is refused as {@code Int} refuses it: bound to a LONG property it would match nothing without saying
+   * why (issue #11621).
+   */
+  private static boolean isValueOf(final String declared, final Object value) {
+    return switch (declared) {
       case "Int" -> isInteger(value);
+      case "Long" -> isLong(value);
       case "Float" -> value instanceof Number && isFinite(value);
       case "Boolean" -> value instanceof Boolean;
       case "String" -> value instanceof String;
       case "ID" -> value instanceof String || isIntegral(value);
       default -> true;
     };
+  }
 
-    if (!valid)
+  /**
+   * The values of the arguments of {@code field}, coerced as the specification's CoerceArgumentValues() does, for both ways a
+   * Query field is answered - the plain {@code select} built from the arguments and the statement of a native-query directive -
+   * so the two cannot drift apart again (issues #11098 and #11447):
+   * <ul>
+   *   <li>an argument the field does not declare is refused;</li>
+   *   <li>an argument the operation does not provide - omitted, or bound to a variable the caller gave no value - takes the
+   *   default the field declares;</li>
+   *   <li>a non-null argument with neither a value nor a default, or given null, is refused;</li>
+   *   <li>a literal is checked against the declared scalar, so an integer literal beyond 32 bits is refused for an {@code Int}
+   *   and taken by a {@code Long} or an {@code ID} (issue #11451). A variable is checked against the type of its own
+   *   declaration instead, by {@link #resolveVariables}.</li>
+   * </ul>
+   * An argument still without a value is left out, or bound to null when {@code bindOmittedAsNull} is set: a directive's
+   * statement reads each declared argument as a parameter, and a parameter with no value is refused rather than read as null.
+   * The written arguments come first, in document order.
+   */
+  private static Map<String, Object> coerceArguments(final Arguments queryArguments, final FieldDefinition field,
+      final Map<String, Object> variables, final boolean bindOmittedAsNull) {
+    final List<InputValueDefinition> declared = field != null && field.getArgumentsDefinition() != null ?
+        field.getArgumentsDefinition().getInputValueDefinitions() :
+        Collections.emptyList();
+
+    final Map<String, Object> coerced = new LinkedHashMap<>();
+    if (queryArguments != null)
+      for (final Argument queryArgument : queryArguments.getList()) {
+        final String name = queryArgument.getName();
+        final InputValueDefinition definition = declaredArgument(declared, name);
+        if (definition == null)
+          throw new CommandParsingException("Parameter '" + name + "' not defined in query");
+
+        final ValueWithVariable argument = queryArgument.getValueWithVariable();
+        final AbstractValue written = argument != null ? argument.getValue() : null;
+        // AN ARGUMENT BOUND TO A VARIABLE THE CALLER DID NOT PROVIDE IS NOT PROVIDED EITHER (ISSUE #11098)
+        if (written instanceof VariableLiteral variable && variables instanceof CoercedVariables coercedVariables
+            && coercedVariables.omitted.contains(variable.getName()))
+          continue;
+
+        final Object value = resolveValue(argument, variables);
+        checkArgument(field, definition, value, !(written instanceof VariableLiteral));
+        coerced.put(name, value);
+      }
+
+    for (final InputValueDefinition definition : declared) {
+      final String name = definition.getName().getValue();
+      if (coerced.containsKey(name))
+        continue;
+
+      if (definition.getDefaultValue() != null) {
+        final Object value = defaultValueOf(definition.getDefaultValue().getValue());
+        if (value == UNSUPPORTED_DEFAULT)
+          // an object default is not supported: the argument stays unbound, which only a statement that reads it refuses
+          continue;
+        checkArgument(field, definition, value, true);
+        coerced.put(name, value);
+      } else if (definition.getType() != null && definition.getType().isNonNull())
+        throw new CommandParsingException(
+            "GraphQL argument '" + name + "' of field '" + field.getName() + "' is declared as " + definition.getType()
+                + " but no value was provided");
+      else if (bindOmittedAsNull)
+        coerced.put(name, null);
+    }
+    return coerced;
+  }
+
+  private static InputValueDefinition declaredArgument(final List<InputValueDefinition> declared, final String name) {
+    for (final InputValueDefinition definition : declared)
+      if (name.equals(definition.getName().getValue()))
+        return definition;
+    return null;
+  }
+
+  /**
+   * Refuses null for a non-null argument, and a literal the declared scalar cannot hold. A list type is not checked element by
+   * element, and a type this module does not model passes through, as for the variables (see {@link #checkDeclaredType}).
+   */
+  private static void checkArgument(final FieldDefinition field, final InputValueDefinition definition, final Object value,
+      final boolean literal) {
+    final com.arcadedb.graphql.parser.Type type = definition.getType();
+    if (type == null)
+      return;
+
+    final String name = definition.getName().getValue();
+    if (value == null) {
+      if (type.isNonNull())
+        throw new CommandParsingException(
+            "GraphQL argument '" + name + "' of field '" + field.getName() + "' is declared as " + type + " but null was provided");
+      return;
+    }
+
+    // A VARIABLE IS CHECKED AGAINST THE ARGUMENT TOO: ITS OWN DECLARATION MAY BE A WIDER TYPE ($t: Float BOUND TO A Long
+    // ARGUMENT), WHICH THE SPECIFICATION DOES NOT ALLOW IN THAT POSITION (ISSUE #11621)
+    if (type.getTypeName() != null && !isValueOf(type.getTypeName().getName(), checkedValue(value)))
       throw new CommandParsingException(
-          "GraphQL variable '$" + name + "' is declared as " + declared + " but a " + value.getClass().getSimpleName()
-              + " value was " + origin);
+          "GraphQL argument '" + name + "' of field '" + field.getName() + "' is declared as " + type + ", which cannot represent "
+              + (literal ? "the literal " : "the value ") + value + scalarRange(type.getTypeName().getName()));
+  }
+
+  /**
+   * The value a scalar check reads. The JSON decoder hands an integer token beyond the long range over as a {@link BigDecimal} of
+   * scale 0, which is an integral value (a float token is a {@code Double}, or a {@code BigDecimal} with a fraction): an ID takes
+   * it, a Long refuses it for its width (issue #11621).
+   */
+  private static Object checkedValue(final Object value) {
+    return value instanceof BigDecimal decimal && decimal.scale() == 0 ? decimal.toBigInteger() : value;
+  }
+
+  /** Why an integer literal does not fit the scalar, for the scalars with a range. */
+  private static String scalarRange(final String declared) {
+    return switch (declared) {
+      case "Int" -> ": an Int is a signed 32-bit integer, declare the argument as Long or ID for a wider value";
+      case "Long" -> ": a Long is a signed 64-bit integer";
+      default -> "";
+    };
   }
 
   /**
@@ -375,6 +623,33 @@ public class GraphQLSchema {
       // bitLength() EXCLUDES THE SIGN BIT, SO A SIGNED 32-BIT VALUE IS EXACTLY ONE OF AT MOST 31 BITS
       return b.bitLength() < Integer.SIZE;
     return value instanceof Integer || value instanceof Short || value instanceof Byte;
+  }
+
+  /** Whether the value is an integral number the 64-bit {@code Long} scalar can hold, or a string holding one. */
+  private static boolean isLong(final Object value) {
+    if (value instanceof BigInteger b)
+      // bitLength() EXCLUDES THE SIGN BIT, SO A SIGNED 64-BIT VALUE IS EXACTLY ONE OF AT MOST 63 BITS
+      return b.bitLength() < Long.SIZE;
+    if (value instanceof String s)
+      return isLongText(s);
+    return isIntegral(value);
+  }
+
+  /** Whether the text is a decimal integer in signed 64-bit range: an optional minus sign and up to 19 digits, nothing else. */
+  private static boolean isLongText(final String text) {
+    final int start = !text.isEmpty() && text.charAt(0) == '-' ? 1 : 0;
+    final int digits = text.length() - start;
+    if (digits < 1 || digits > 19)
+      return false;
+    for (int i = start; i < text.length(); i++) {
+      final char c = text.charAt(i);
+      if (c < '0' || c > '9')
+        return false;
+    }
+    if (digits < 19)
+      return true;
+    // 19 DIGITS MAY EXCEED THE RANGE: THE RARE CASE PAYS FOR THE COMPARISON
+    return new BigInteger(text).bitLength() < Long.SIZE;
   }
 
   /**
@@ -399,7 +674,10 @@ public class GraphQLSchema {
   }
 
   /**
-   * Resolves an argument value, substituting the operation's variable values for a {@code $variable} reference.
+   * Resolves an argument value, substituting the operation's variable values for a {@code $variable} reference. A list literal
+   * resolves to a list of the values of its items and an object literal to a map of the values of its fields, the variables in
+   * them included: their nodes used to reach the statement as they were, so a list literal bound to {@code in :names} matched
+   * nothing (issue #11451).
    */
   static Object resolveValue(final ValueWithVariable valueWithVariable, final Map<String, Object> variables) {
     final AbstractValue value = valueWithVariable != null ? valueWithVariable.getValue() : null;
@@ -409,11 +687,25 @@ public class GraphQLSchema {
         throw new CommandParsingException("GraphQL variable '$" + name + "' is not declared by the operation");
       return variables.get(name);
     }
+    if (value instanceof ListValueWithVariable list) {
+      final List<Object> items = new ArrayList<>(list.getValues().size());
+      for (final ValueWithVariable item : list.getValues())
+        items.add(resolveValue(item, variables));
+      return items;
+    }
+    if (value instanceof ObjectValueWithVariable object) {
+      final Map<String, Object> fields = new LinkedHashMap<>(object.getValues().size() * 2);
+      for (final ObjectFieldWithValue field : object.getValues())
+        fields.put(field.getName(), resolveValue(field.getValueWithVariable(), variables));
+      return fields;
+    }
     return value != null ? value.getValue() : null;
   }
 
-  private GraphQLResultSet parseNativeQueryDirective(final String language, final Directive directive, final Selection selection,
-      final ObjectTypeDefinition returnType, final Map<String, Object> variables, final GraphQLFragments fragments) {
+  private GraphQLResultSet parseNativeQueryDirective(final String language, final Directive directive, final FieldDefinition field,
+      final Selection selection,
+      final SelectionSet selectionSet, final ObjectTypeDefinition returnType, final Map<String, Object> variables, final GraphQLFragments fragments,
+      final GraphQLTypeRegistry registry) {
     if (directive.getArguments() == null)
       throw new CommandParsingException(language.toUpperCase(Locale.ENGLISH) + " directive has no `statement` argument");
 
@@ -427,18 +719,48 @@ public class GraphQLSchema {
         final Object statementValue = resolveValue(argument.getValueWithVariable(), null);
         statement = statementValue != null ? statementValue.toString() : null;
 
-        arguments = getArguments(selection.getArguments(), variables);
-        projection = selection.getSelectionSet();
+        arguments = coerceArguments(selection.getArguments(), field, variables, true);
+        projection = selectionSet;
       }
     }
 
     if (statement == null)
       throw new CommandParsingException(language.toUpperCase(Locale.ROOT) + " directive has no `statement` argument");
 
-    final ResultSet resultSet = arguments != null ? database.query(language, statement, arguments) : database.query(language, statement);
+    // THE STATEMENT IS OF THE USER WHO DECLARED THE FIELD: IT RUNS WITH WHAT BOTH THAT USER AND THE CURRENT ONE MAY DO, HERE AND WHILE
+    // THE ROWS ARE READ
+    final GraphQLDeclarer declarer = registry.getQueryDeclarer();
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final SecurityDatabaseUser limitedUser = declarer != null ? declarer.limitCurrentUser(db, field.getName()) : null;
 
-    return new GraphQLResultSet(this, resultSet, projection != null ? projection.getSelections() : null, returnType, variables,
-        fragments);
+    final SecurityDatabaseUser previous = limitedUser != null ? GraphQLDeclarer.bind(db, limitedUser) : null;
+    try {
+      final ResultSet resultSet =
+          arguments != null && !arguments.isEmpty() ? database.query(language, statement, arguments) : database.query(language, statement);
+
+      return new GraphQLResultSet(this, registry, resultSet, projection != null ? projection.getSelections() : null, returnType,
+          variables, fragments, limitedUser);
+    } finally {
+      if (limitedUser != null)
+        GraphQLDeclarer.restore(db, previous);
+    }
+  }
+
+  /** The Java value of a declared default: a scalar, or a list of them, or {@link #UNSUPPORTED_DEFAULT} for an object. */
+  private static Object defaultValueOf(final Value value) {
+    final AbstractValue scalar = value.getValue();
+    if (scalar != null)
+      return scalar.getValue();
+    if (value.getListValue() == null)
+      return UNSUPPORTED_DEFAULT;
+    final List<Object> list = new ArrayList<>(value.getListValue().getValues().size());
+    for (final Value item : value.getListValue().getValues()) {
+      final Object element = defaultValueOf(item);
+      if (element == UNSUPPORTED_DEFAULT)
+        return UNSUPPORTED_DEFAULT;
+      list.add(element);
+    }
+    return list;
   }
 
   private static Map<String, Object> getArguments(final Arguments queryArguments, final Map<String, Object> variables) {
@@ -447,6 +769,11 @@ public class GraphQLSchema {
     if (queryArguments != null) {
       for (final Argument queryArgument : queryArguments.getList()) {
         final String argName = queryArgument.getName();
+        // AN ARGUMENT BOUND TO A VARIABLE THE CALLER DID NOT PROVIDE IS NOT PROVIDED EITHER (ISSUE #11098)
+        if (variables instanceof CoercedVariables coerced && !coerced.omitted.isEmpty() && queryArgument.getValueWithVariable() != null
+            && queryArgument.getValueWithVariable().getValue() instanceof VariableLiteral variable && coerced.omitted.contains(
+            variable.getName()))
+          continue;
         final Object argValue = resolveValue(queryArgument.getValueWithVariable(), variables);
 
         if (arguments == null)
@@ -459,29 +786,33 @@ public class GraphQLSchema {
     return arguments;
   }
 
-  private ResultSet executeIntrospectionSchema(final Selection selection, final GraphQLFragments fragments) {
+  private ResultSet executeIntrospectionSchema(final SelectionSet selectionSet, final GraphQLFragments fragments,
+      final GraphQLTypeRegistry registry) {
     final InternalResultSet resultSet = new InternalResultSet();
+    final IntrospectionBudget budget = IntrospectionBudget.of(database);
+    budget.charge(1);
     final ResultInternal schemaResult = new ResultInternal();
 
-    // Resolved through Selection.getSelectionSet()/getFieldName() so an aliased selection (`s: __schema { ... }`,
+    // The selection set comes through Selection.getSelectionSet() so an aliased selection (`s: __schema { ... }`,
     // `t: types { ... }`) is served exactly as the plain one, and the result is keyed by the alias the client wrote,
     // as the GraphQL spec requires for response keys (issue #7036)
-    final SelectionSet selectionSet = selection.getSelectionSet();
-
     if (selectionSet != null) {
-      for (final Selection sub : fragments.expand(selectionSet.getSelections(), "__Schema"::equals)) {
+      for (final Selection sub : fragments.expand(selectionSet.getSelections(), "__Schema"::equals, budget)) {
+        budget.charge(1);
         final String fieldName = sub.getFieldName();
         final String responseKey = sub.getName();
         if ("types".equals(fieldName))
-          schemaResult.setProperty(responseKey, buildTypeList(sub, fragments));
+          setMerged(schemaResult, responseKey, buildTypeList(sub, fragments, registry, budget));
         else if ("queryType".equals(fieldName))
-          schemaResult.setProperty(responseKey, buildNameResult("Query"));
+          setMerged(schemaResult, responseKey, buildQueryTypeResult(sub.getSelectionSet(), fragments, 0, registry, budget));
         else if ("mutationType".equals(fieldName))
-          schemaResult.setProperty(responseKey, null);
+          setMerged(schemaResult, responseKey, null);
         else if ("subscriptionType".equals(fieldName))
-          schemaResult.setProperty(responseKey, null);
+          setMerged(schemaResult, responseKey, null);
         else if ("directives".equals(fieldName))
-          schemaResult.setProperty(responseKey, Collections.emptyList());
+          setMerged(schemaResult, responseKey, Collections.emptyList());
+        else if ("__typename".equals(fieldName))
+          setMerged(schemaResult, responseKey, "__Schema");
       }
     }
 
@@ -489,8 +820,8 @@ public class GraphQLSchema {
     return resultSet;
   }
 
-  private ResultSet executeIntrospectionType(final Selection selection, final Map<String, Object> variables,
-      final GraphQLFragments fragments) {
+  private ResultSet executeIntrospectionType(final Selection selection, final SelectionSet selectionSet,
+      final Map<String, Object> variables, final GraphQLFragments fragments, final GraphQLTypeRegistry registry) {
     final Arguments arguments = selection.getArguments();
     String typeName = null;
 
@@ -504,189 +835,347 @@ public class GraphQLSchema {
     if (typeName == null)
       throw new CommandParsingException("__type query requires a 'name' argument");
 
-    final ResultInternal typeResult = buildTypeResult(typeName, selection.getSelectionSet(), fragments);
+    final ResultInternal typeResult = buildTypeResult(typeName, selectionSet, fragments, 0, registry, IntrospectionBudget.of(database));
 
+    // A name no type answers, and a database type the caller may not read, alike: the missing schema object every other lookup of
+    // a type raises, rather than a statement that cannot be read (issue #11384)
     if (typeResult == null)
-      throw new CommandParsingException("Type '" + typeName + "' not found");
+      throw new SchemaException("Type '" + typeName + "' not found");
 
     final InternalResultSet resultSet = new InternalResultSet();
     resultSet.add(typeResult);
     return resultSet;
   }
 
-  private ResultSet executeIntrospectionTypename() {
+  private ResultSet executeIntrospectionTypename(final Selection selection) {
     final InternalResultSet resultSet = new InternalResultSet();
     final ResultInternal result = new ResultInternal();
-    result.setProperty("__typename", "Query");
+    // Keyed by the response key the client wrote: `{ t: __typename }` answers under "t" (issue #7888)
+    result.setProperty(selection.getName(), "Query");
     resultSet.add(result);
     return resultSet;
   }
 
-  private List<ResultInternal> buildTypeList(final Selection selection, final GraphQLFragments fragments) {
+  private List<ResultInternal> buildTypeList(final Selection selection, final GraphQLFragments fragments,
+      final GraphQLTypeRegistry registry, final IntrospectionBudget budget) {
     final List<ResultInternal> types = new ArrayList<>();
     final Set<String> addedTypes = new HashSet<>();
 
     final SelectionSet selectionSet = selection.getSelectionSet();
 
-    // Add GraphQL-defined types
-    for (final Map.Entry<String, ObjectTypeDefinition> entry : objectTypeDefinitionMap.entrySet()) {
-      types.add(buildTypeResult(entry.getKey(), selectionSet, fragments));
-      addedTypes.add(entry.getKey());
+    // Add GraphQL-defined types. One declared for a database type the caller may not read is hidden with that type: its
+    // fields describe the same records
+    for (final ObjectTypeDefinition objType : registry.getTypes()) {
+      if (isHiddenDatabaseType(objType.getName())) {
+        budget.charge(1);
+        continue;
+      }
+      types.add(buildGraphQLTypeResult(objType, selectionSet, fragments, 0, registry, budget));
+      addedTypes.add(objType.getName());
     }
 
-    // Add database types not already covered by GraphQL definitions
-    for (final DocumentType dbType : database.getSchema().getTypes()) {
+    // Add database types not already covered by GraphQL definitions, only those the caller may read (as schema:types lists them)
+    for (final DocumentType dbType : SecurityHelper.readableTypes((DatabaseInternal) database)) {
       if (!addedTypes.contains(dbType.getName())) {
-        types.add(buildDatabaseTypeResult(dbType, selectionSet, fragments));
+        types.add(buildDatabaseTypeResult(dbType, selectionSet, fragments, 0, budget));
         addedTypes.add(dbType.getName());
-      }
+      } else
+        budget.charge(1);
     }
 
     // Add GraphQL built-in scalar types
-    for (final String scalar : new String[] { "String", "Int", "Float", "Boolean", "ID" }) {
-      if (!addedTypes.contains(scalar)) {
-        final ResultInternal scalarResult = new ResultInternal();
-        scalarResult.setProperty("name", scalar);
-        scalarResult.setProperty("kind", "SCALAR");
-        types.add(scalarResult);
-      }
+    for (final String scalar : BUILT_IN_SCALARS) {
+      if (!addedTypes.contains(scalar))
+        types.add(buildIntrospectionLeafType(scalar, "SCALAR", selectionSet, fragments, budget));
     }
 
     return types;
   }
 
-  private ResultInternal buildTypeResult(final String typeName, final SelectionSet selectionSet, final GraphQLFragments fragments) {
-    final ObjectTypeDefinition objType = objectTypeDefinitionMap.get(typeName);
+  private ResultInternal buildTypeResult(final String typeName, final SelectionSet selectionSet, final GraphQLFragments fragments,
+      final int fieldsDepth, final GraphQLTypeRegistry registry, final IntrospectionBudget budget) {
+    // A database type the caller may not read is "not found", the answer for a name that does not exist: a refusal would tell the
+    // caller that it exists
+    if (isHiddenDatabaseType(typeName))
+      return null;
+
+    final ObjectTypeDefinition objType = registry.get(typeName);
     if (objType != null)
-      return buildGraphQLTypeResult(objType, selectionSet, fragments);
+      return buildGraphQLTypeResult(objType, selectionSet, fragments, fieldsDepth, registry, budget);
 
     // Check database types
-    if (database.getSchema().existsType(typeName))
-      return buildDatabaseTypeResult(database.getSchema().getType(typeName), selectionSet, fragments);
+    final DocumentType dbType = readableDatabaseType(typeName);
+    if (dbType != null)
+      return buildDatabaseTypeResult(dbType, selectionSet, fragments, fieldsDepth, budget);
 
     // Check scalars
-    if (Set.of("String", "Int", "Float", "Boolean", "ID").contains(typeName)) {
-      final ResultInternal result = new ResultInternal();
-      result.setProperty("name", typeName);
-      result.setProperty("kind", "SCALAR");
-      return result;
-    }
+    if (BUILT_IN_SCALAR_SET.contains(typeName))
+      return buildIntrospectionLeafType(typeName, "SCALAR", selectionSet, fragments, budget);
 
     return null;
   }
 
   private ResultInternal buildGraphQLTypeResult(final ObjectTypeDefinition objType, final SelectionSet selectionSet,
-      final GraphQLFragments fragments) {
-    final ResultInternal result = new ResultInternal();
-    result.setProperty("name", objType.getName());
-    result.setProperty("kind", "OBJECT");
-
-    if (selectionSet != null) {
-      for (final Selection sub : fragments.expand(selectionSet.getSelections(), "__Type"::equals)) {
-        if ("fields".equals(sub.getFieldName())) {
-          final List<ResultInternal> fields = new ArrayList<>();
-          final SelectionSet fieldSelectionSet = sub.getSelectionSet();
-          final List<Selection> fieldSelections =
-              fieldSelectionSet != null ? fragments.expand(fieldSelectionSet.getSelections(), "__Field"::equals) : null;
-          for (final FieldDefinition fd : objType.getFieldDefinitions()) {
-            final ResultInternal fieldResult = new ResultInternal();
-            fieldResult.setProperty("name", fd.getName());
-
-            if (fieldSelections != null) {
-              for (final Selection fieldSub : fieldSelections) {
-                if ("type".equals(fieldSub.getFieldName()))
-                  fieldResult.setProperty(fieldSub.getName(), buildFieldTypeInfo(fd));
-              }
-            }
-
-            fields.add(fieldResult);
-          }
-          result.setProperty(sub.getName(), fields);
+      final GraphQLFragments fragments, final int fieldsDepth, final GraphQLTypeRegistry registry, final IntrospectionBudget budget) {
+    return buildIntrospectionType(objType.getName(), "OBJECT", selectionSet, fragments, budget, fieldsSelection -> {
+      final List<Selection> fieldSelections = expandFieldSelections(fieldsSelection, fragments, fieldsDepth, budget);
+      final List<ResultInternal> fields = new ArrayList<>();
+      for (final FieldDefinition fd : objType.getFieldDefinitions()) {
+        // A field typed by a database type the caller may not read goes with that type (the Query root names them all)
+        if (isHiddenDatabaseType(namedTypeOf(fd.getType()))) {
+          budget.charge(1);
+          continue;
         }
+        fields.add(buildIntrospectionField(fd.getName(), fieldSelections, budget,
+            typeSelectionSet -> buildTypeInfo(fd.getType(), typeSelectionSet, fragments, fieldsDepth + 1, registry, budget)));
       }
-    }
-
-    return result;
+      return fields;
+    }, null);
   }
 
   private ResultInternal buildDatabaseTypeResult(final DocumentType dbType, final SelectionSet selectionSet,
-      final GraphQLFragments fragments) {
-    final ResultInternal result = new ResultInternal();
-    result.setProperty("name", dbType.getName());
-    result.setProperty("kind", "OBJECT");
-
-    if (selectionSet != null) {
-      for (final Selection sub : fragments.expand(selectionSet.getSelections(), "__Type"::equals)) {
-        if ("fields".equals(sub.getFieldName())) {
-          final List<ResultInternal> fields = new ArrayList<>();
-          final SelectionSet fieldSelectionSet = sub.getSelectionSet();
-          final List<Selection> fieldSelections =
-              fieldSelectionSet != null ? fragments.expand(fieldSelectionSet.getSelections(), "__Field"::equals) : null;
-          for (final Property prop : dbType.getProperties()) {
-            final ResultInternal fieldResult = new ResultInternal();
-            fieldResult.setProperty("name", prop.getName());
-
-            if (fieldSelections != null) {
-              for (final Selection fieldSub : fieldSelections) {
-                if ("type".equals(fieldSub.getFieldName())) {
-                  final ResultInternal typeInfo = new ResultInternal();
-                  typeInfo.setProperty("name", mapDatabaseTypeToGraphQL(prop.getType()));
-                  typeInfo.setProperty("kind", "SCALAR");
-                  fieldResult.setProperty(fieldSub.getName(), typeInfo);
-                }
-              }
-            }
-
-            fields.add(fieldResult);
-          }
-          result.setProperty(sub.getName(), fields);
-        }
-      }
-    }
-
-    return result;
-  }
-
-  private ResultInternal buildFieldTypeInfo(final FieldDefinition fd) {
-    return buildTypeInfo(fd.getType());
+      final GraphQLFragments fragments, final int fieldsDepth, final IntrospectionBudget budget) {
+    return buildIntrospectionType(dbType.getName(), "OBJECT", selectionSet, fragments, budget, fieldsSelection -> {
+      final List<Selection> fieldSelections = expandFieldSelections(fieldsSelection, fragments, fieldsDepth, budget);
+      final List<ResultInternal> fields = new ArrayList<>();
+      for (final Property prop : dbType.getProperties())
+        fields.add(buildIntrospectionField(prop.getName(), fieldSelections, budget,
+            typeSelectionSet -> buildDatabaseFieldTypeInfo(prop, typeSelectionSet, fragments, fieldsDepth + 1, budget)));
+      return fields;
+    }, null);
   }
 
   /**
-   * Recursively describes a GraphQL type reference, matching the introspection schema a client
-   * relies on to walk list/non-null wrappers (#7116): a wrapping type (LIST or NON_NULL) carries
-   * {@code ofType} and no {@code name} of its own; only the innermost named type carries
-   * {@code name}. The parameter is {@code com.arcadedb.graphql.parser.Type}, qualified because
-   * {@code com.arcadedb.schema.Type} is already imported under the same simple name.
+   * Describes a database property with the same wrapper chain {@link #buildTypeInfo} produces for a schema-declared
+   * field (#7876, extending #7116 to types with no {@code .gql} declaration): a property both MANDATORY and NOTNULL is
+   * wrapped in {@code NON_NULL} around the descriptor of its value, see {@link #buildDatabaseValueTypeInfo}. Every hop is
+   * built from the selection set the client wrote for it (#7888).
+   * <p>
+   * NON_NULL is a promise that the field never resolves to {@code null}, which code generators turn into non-nullable
+   * client types. MANDATORY alone still allows an explicit {@code null}, and NOTNULL alone allows the property to be
+   * absent (which the resolver returns as {@code null}), so only the two together keep that promise. A LIST element is
+   * never wrapped: the schema has no flag constraining the elements of a collection.
    */
-  private ResultInternal buildTypeInfo(final com.arcadedb.graphql.parser.Type type) {
+  private ResultInternal buildDatabaseFieldTypeInfo(final Property prop, final SelectionSet selectionSet,
+      final GraphQLFragments fragments, final int fieldsDepth, final IntrospectionBudget budget) {
+    final Type type = prop.getType();
+    final String ofType = prop.getOfType();
+    return prop.isMandatory() && prop.isNotNull() ?
+        buildIntrospectionType(null, "NON_NULL", selectionSet, fragments, budget, null,
+            valueSelectionSet -> buildDatabaseValueTypeInfo(type, ofType, valueSelectionSet, fragments, fieldsDepth, budget)) :
+        buildDatabaseValueTypeInfo(type, ofType, selectionSet, fragments, fieldsDepth, budget);
+  }
+
+  /**
+   * Describes a value of a database type as the GraphQL result serializes it (#8756): a LIST, an ARRAY_OF_* or a BINARY
+   * (serialized as an array of its byte values) is a {@code LIST} wrapper around its element; an EMBEDDED whose
+   * {@code ofType} names a database type is that OBJECT type, since the resolver returns the nested document for a
+   * sub-selection to walk; anything else is the scalar {@link #mapDatabaseTypeToGraphQL} names for it.
+   */
+  private ResultInternal buildDatabaseValueTypeInfo(final Type type, final String ofType, final SelectionSet selectionSet,
+      final GraphQLFragments fragments, final int fieldsDepth, final IntrospectionBudget budget) {
+    if (type == Type.LIST)
+      return buildIntrospectionType(null, "LIST", selectionSet, fragments, budget, null,
+          elementSelectionSet -> buildDatabaseListElementInfo(ofType, elementSelectionSet, fragments, fieldsDepth, budget));
+
+    final String arrayElement = mapDatabaseArrayElementToGraphQL(type);
+    if (arrayElement != null)
+      return buildIntrospectionType(null, "LIST", selectionSet, fragments, budget, null,
+          elementSelectionSet -> buildIntrospectionLeafType(arrayElement, "SCALAR", elementSelectionSet, fragments, budget));
+
+    final DocumentType embeddedType = type == Type.EMBEDDED ? readableDatabaseType(ofType) : null;
+    if (embeddedType != null)
+      return buildDatabaseTypeResult(embeddedType, selectionSet, fragments, fieldsDepth, budget);
+
+    return buildIntrospectionLeafType(mapDatabaseTypeToGraphQL(type), "SCALAR", selectionSet, fragments, budget);
+  }
+
+  /**
+   * The element of a LIST property: its declared {@code ofType} when that names a primitive type (described as a value of
+   * that type is, so a LIST of BINARY is a list of lists), or a database type (described as {@code __type(name:)} would,
+   * like a named type reached through {@link #buildTypeInfo}). With no {@code ofType}, or one naming neither, the element
+   * keeps the historic {@code String}.
+   */
+  private ResultInternal buildDatabaseListElementInfo(final String ofType, final SelectionSet selectionSet,
+      final GraphQLFragments fragments, final int fieldsDepth, final IntrospectionBudget budget) {
+    if (ofType != null && !ofType.isEmpty()) {
+      // A primitive wins over a database type of the same name, the order LocalProperty.setOfType() resolves it in:
+      // "Date" is stored as the primitive DATE even when a document type called Date exists
+      final Type elementType = Type.getTypeByName(ofType);
+      if (elementType != null)
+        // A primitive element declares no ofType of its own: a LIST of EMBEDDED is a list of open JSON objects
+        return buildDatabaseValueTypeInfo(elementType, null, selectionSet, fragments, fieldsDepth, budget);
+      final DocumentType elementDbType = readableDatabaseType(ofType);
+      if (elementDbType != null)
+        return buildDatabaseTypeResult(elementDbType, selectionSet, fragments, fieldsDepth, budget);
+    }
+    return buildIntrospectionLeafType("String", "SCALAR", selectionSet, fragments, budget);
+  }
+
+  /**
+   * The {@code Query} root type of {@code __schema { queryType { ... } }}: the full {@code __Type} when the SDL declares it, otherwise
+   * a named OBJECT with no fields to list.
+   */
+  private ResultInternal buildQueryTypeResult(final SelectionSet selectionSet, final GraphQLFragments fragments,
+      final int fieldsDepth, final GraphQLTypeRegistry registry, final IntrospectionBudget budget) {
+    final ObjectTypeDefinition queryType = registry.getQueryDefinition();
+    if (queryType != null)
+      return buildGraphQLTypeResult(queryType, selectionSet, fragments, fieldsDepth, registry, budget);
+    return buildIntrospectionLeafType("Query", "OBJECT", selectionSet, fragments, budget);
+  }
+
+  /**
+   * Recursively describes a GraphQL type reference, matching the introspection schema a client relies on to walk list/non-null
+   * wrappers (#7116): a wrapping type (LIST or NON_NULL) carries {@code ofType} and no {@code name} of its own; only the innermost
+   * named type carries {@code name}. Every hop is built from the selection set the client wrote for it (#7888). The parameter is
+   * {@code com.arcadedb.graphql.parser.Type}, qualified because {@code com.arcadedb.schema.Type} is already imported under the same
+   * simple name.
+   */
+  private ResultInternal buildTypeInfo(final com.arcadedb.graphql.parser.Type type, final SelectionSet selectionSet,
+      final GraphQLFragments fragments, final int fieldsDepth, final GraphQLTypeRegistry registry, final IntrospectionBudget budget) {
+    final Function<SelectionSet, ResultInternal> unwrapped;
+    final boolean nonNull;
     if (type.getListType() != null) {
       final ListType listType = type.getListType();
-      final ResultInternal listInfo = new ResultInternal();
-      listInfo.setProperty("name", null);
-      listInfo.setProperty("kind", "LIST");
-      listInfo.setProperty("ofType", buildTypeInfo(listType.getType()));
-      return listType.isBang() ? wrapNonNull(listInfo) : listInfo;
+      unwrapped = listSelectionSet -> buildIntrospectionType(null, "LIST", listSelectionSet, fragments, budget, null,
+          ofTypeSelectionSet -> buildTypeInfo(listType.getType(), ofTypeSelectionSet, fragments, fieldsDepth, registry, budget));
+      nonNull = listType.isBang();
+    } else {
+      final String name = type.getTypeName().getName();
+      unwrapped = namedSelectionSet -> {
+        // SDL object, database type or built-in scalar, as `__type(name:)` would describe it; anything else is a custom scalar
+        final ResultInternal named = buildTypeResult(name, namedSelectionSet, fragments, fieldsDepth, registry, budget);
+        return named != null ? named : buildIntrospectionLeafType(name, "SCALAR", namedSelectionSet, fragments, budget);
+      };
+      nonNull = type.isBang();
+    }
+    return nonNull ?
+        buildIntrospectionType(null, "NON_NULL", selectionSet, fragments, budget, null, unwrapped) :
+        unwrapped.apply(selectionSet);
+  }
+
+  /**
+   * Builds one {@code __Type} object from the selections the client wrote: each leaf is written only when selected, under the
+   * response key the selection carries (the alias when there is one), as the GraphQL spec requires (issue #7888). A selection set
+   * of null, which a valid document never has for an object-typed field, keeps the historical shape: {@code name} and {@code kind},
+   * plus the {@code ofType} chain of a wrapper.
+   *
+   * @param budget the entries the answer to the query may still take: the object and every selection it walks are charged to it
+   * @param fields the builder of the {@code fields} list, given the {@code fields} selection; null for a type with no fields
+   * @param ofType the builder of the wrapped type, given the {@code ofType} selection set; null for a named type
+   */
+  private static ResultInternal buildIntrospectionType(final String name, final String kind, final SelectionSet selectionSet,
+      final GraphQLFragments fragments, final IntrospectionBudget budget, final Function<Selection, List<ResultInternal>> fields,
+      final Function<SelectionSet, ResultInternal> ofType) {
+    budget.charge(1);
+    final ResultInternal result = new ResultInternal();
+    if (selectionSet == null) {
+      budget.charge(2);
+      result.setProperty("name", name);
+      result.setProperty("kind", kind);
+      if (ofType != null)
+        result.setProperty("ofType", ofType.apply(null));
+      return result;
     }
 
-    final String name = type.getTypeName().getName();
-    final ResultInternal namedInfo = new ResultInternal();
-    namedInfo.setProperty("name", name);
-    namedInfo.setProperty("kind", objectTypeDefinitionMap.containsKey(name) ? "OBJECT" : "SCALAR");
-    return type.isBang() ? wrapNonNull(namedInfo) : namedInfo;
-  }
-
-  private static ResultInternal wrapNonNull(final ResultInternal inner) {
-    final ResultInternal wrapper = new ResultInternal();
-    wrapper.setProperty("name", null);
-    wrapper.setProperty("kind", "NON_NULL");
-    wrapper.setProperty("ofType", inner);
-    return wrapper;
-  }
-
-  private ResultInternal buildNameResult(final String name) {
-    final ResultInternal result = new ResultInternal();
-    result.setProperty("name", name);
+    for (final Selection sub : fragments.expand(selectionSet.getSelections(), "__Type"::equals, budget)) {
+      budget.charge(1);
+      final String fieldName = sub.getFieldName();
+      final String responseKey = sub.getName();
+      if ("name".equals(fieldName))
+        setMerged(result, responseKey, name);
+      else if ("kind".equals(fieldName))
+        setMerged(result, responseKey, kind);
+      else if ("fields".equals(fieldName))
+        setMerged(result, responseKey, fields != null ? fields.apply(sub) : null);
+      else if ("ofType".equals(fieldName))
+        setMerged(result, responseKey, ofType != null ? ofType.apply(sub.getSelectionSet()) : null);
+      else if ("__typename".equals(fieldName))
+        setMerged(result, responseKey, "__Type");
+    }
     return result;
+  }
+
+  /**
+   * A {@code __Type} with neither {@code fields} nor {@code ofType} to describe: a SCALAR, or an OBJECT whose fields are not known.
+   */
+  private static ResultInternal buildIntrospectionLeafType(final String name, final String kind, final SelectionSet selectionSet,
+      final GraphQLFragments fragments, final IntrospectionBudget budget) {
+    return buildIntrospectionType(name, kind, selectionSet, fragments, budget, null, null);
+  }
+
+  /**
+   * Builds one {@code __Field} object, with the same selection-driven keying as {@link #buildIntrospectionType}. Null selections (a
+   * {@code fields} selection with no selection set of its own) keep the historical shape: the field's {@code name} only.
+   */
+  private static ResultInternal buildIntrospectionField(final String name, final List<Selection> fieldSelections,
+      final IntrospectionBudget budget, final Function<SelectionSet, ResultInternal> type) {
+    budget.charge(1);
+    final ResultInternal result = new ResultInternal();
+    if (fieldSelections == null) {
+      budget.charge(1);
+      result.setProperty("name", name);
+      return result;
+    }
+
+    // THE SELECTIONS WERE EXPANDED, AND CHARGED, ONCE FOR THE WHOLE LIST OF FIELDS: EVERY FIELD WALKS THEM AGAIN
+    budget.charge(fieldSelections.size());
+    for (final Selection sub : fieldSelections) {
+      final String fieldName = sub.getFieldName();
+      if ("name".equals(fieldName))
+        setMerged(result, sub.getName(), name);
+      else if ("type".equals(fieldName))
+        setMerged(result, sub.getName(), type.apply(sub.getSelectionSet()));
+      else if ("__typename".equals(fieldName))
+        setMerged(result, sub.getName(), "__Field");
+    }
+    return result;
+  }
+
+  /**
+   * The selections of a {@code fields { ... }} selection, with its fragments expanded once for every field it describes.
+   */
+  private static List<Selection> expandFieldSelections(final Selection fieldsSelection, final GraphQLFragments fragments,
+      final int fieldsDepth, final IntrospectionBudget budget) {
+    if (fieldsDepth >= MAX_INTROSPECTION_FIELDS_DEPTH)
+      throw new CommandParsingException(
+          "Introspection query nests 'fields' more than " + MAX_INTROSPECTION_FIELDS_DEPTH + " levels deep");
+    final SelectionSet fieldSelectionSet = fieldsSelection.getSelectionSet();
+    return fieldSelectionSet != null ? fragments.expand(fieldSelectionSet.getSelections(), "__Field"::equals, budget) : null;
+  }
+
+  /**
+   * Writes one introspection value under its response key, merging it into what an earlier selection with the same key already
+   * wrote rather than replacing it (issue #8744). The specification (CollectFields / MergeSelectionSets) merges the
+   * sub-selections of fields sharing a response key, which a fragment spread makes ordinary: {@code fields { name } ...F} with
+   * {@code F} selecting {@code fields { type { name } }}. Every introspection value is a pure function of the schema and of the
+   * selection it was built from, so merging the two built values is the same as building once from the merged selections: two
+   * objects merge key by key, two lists (built over the same types or fields, in the same order) element by element.
+   * <p>
+   * Anything else is two selections under one key that do not resolve to the same field ({@code x: name x: kind}), a validation
+   * error in the specification that this module does not perform: the first one written is kept, as {@link GraphQLResultSet}
+   * does for data selections.
+   */
+  private static void setMerged(final ResultInternal target, final String responseKey, final Object value) {
+    // A KEY WRITTEN WITH null (mutationType, THE ofType OF A NAMED TYPE) IS PRESENT TOO: hasProperty() READS THE CONTENT MAP'S
+    // KEYS, SO A LATER SELECTION UNDER THE SAME KEY NEVER REPLACES IT
+    if (!target.hasProperty(responseKey))
+      target.setProperty(responseKey, value);
+    else
+      mergeInto(target.getProperty(responseKey), value);
+  }
+
+  private static void mergeInto(final Object existing, final Object value) {
+    if (existing instanceof ResultInternal existingObject && value instanceof ResultInternal valueObject) {
+      for (final String key : valueObject.getPropertyNames())
+        setMerged(existingObject, key, valueObject.getProperty(key));
+    } else if (existing instanceof List<?> existingList && value instanceof List<?> valueList
+        && existingList.size() == valueList.size()) {
+      for (int i = 0; i < existingList.size(); i++)
+        mergeInto(existingList.get(i), valueList.get(i));
+    }
+    // ANY OTHER PAIR (A LEAF, A null, AN OBJECT AGAINST A LEAF, OR TWO LISTS OF DIFFERENT SIZES, WHICH TWO BUILDS OF THE SAME
+    // FIELD IN ONE EXECUTION CANNOT PRODUCE) KEEPS THE FIRST VALUE WRITTEN
   }
 
   private static String mapDatabaseTypeToGraphQL(final Type type) {
@@ -698,7 +1187,29 @@ public class GraphQLSchema {
       case FLOAT -> "Float";
       case DOUBLE -> "Float";
       case BOOLEAN -> "Boolean";
+      // A JSON object whose keys the schema does not declare (#8756)
+      case MAP, EMBEDDED -> "JSON";
+      // The resolver returns the RID, serialized as "#bucket:position", not the linked record (#8756)
+      case LINK -> "ID";
+      // A JSON number carrying every digit of the value (#8756)
+      case DECIMAL -> "BigDecimal";
+      // Temporal values are serialized as formatted text
       default -> "String";
+    };
+  }
+
+  /**
+   * The GraphQL element scalar of an ARRAY_OF_* or BINARY property, or {@code null} when the type is not a primitive
+   * array. A BINARY is serialized as a JSON array of its byte values (#8756).
+   */
+  private static String mapDatabaseArrayElementToGraphQL(final Type type) {
+    if (type == null)
+      return null;
+    return switch (type) {
+      case BINARY, ARRAY_OF_SHORTS, ARRAY_OF_INTEGERS -> "Int";
+      case ARRAY_OF_LONGS -> "Long";
+      case ARRAY_OF_FLOATS, ARRAY_OF_DOUBLES -> "Float";
+      default -> null;
     };
   }
 
@@ -707,7 +1218,39 @@ public class GraphQLSchema {
    * not modeled, so they are never reported.
    */
   public boolean isObjectType(final String name) {
-    return objectTypeDefinitionMap.containsKey(name);
+    return registry.isObjectType(name);
+  }
+
+  /**
+   * Whether {@code name} is one of the built-in scalars this module publishes. A selection set written on a field of one of them
+   * is a validation error (ScalarLeafs, #10762).
+   */
+  static boolean isBuiltInScalar(final String name) {
+    return BUILT_IN_SCALAR_SET.contains(name);
+  }
+
+  /**
+   * The database type of this name when it exists AND the principal bound to the database may read it, otherwise null:
+   * introspection describes a type the caller may not read exactly as one that does not exist.
+   */
+  private DocumentType readableDatabaseType(final String name) {
+    if (name == null || name.isEmpty() || !database.getSchema().existsType(name))
+      return null;
+    final DocumentType type = database.getSchema().getType(name);
+    return SecurityHelper.isReadable((DatabaseInternal) database, type) ? type : null;
+  }
+
+  /** The named type at the bottom of the LIST/NON_NULL wrappers of a field type. */
+  private static String namedTypeOf(com.arcadedb.graphql.parser.Type type) {
+    while (type.getListType() != null)
+      type = type.getListType().getType();
+    return type.getTypeName().getName();
+  }
+
+  /** Whether {@code name} is a database type the principal bound to the database may not read. */
+  private boolean isHiddenDatabaseType(final String name) {
+    return database.getSchema().existsType(name) && !SecurityHelper.isReadable((DatabaseInternal) database,
+        database.getSchema().getType(name));
   }
 
   /**
@@ -718,15 +1261,6 @@ public class GraphQLSchema {
   }
 
   public ObjectTypeDefinition getTypeFromField(final FieldDefinition fieldDefinition) {
-    ObjectTypeDefinition returnType = null;
-    if (fieldDefinition.getType().getTypeName() != null) {
-      final String returnTypeName = fieldDefinition.getType().getTypeName().getName();
-      returnType = objectTypeDefinitionMap.get(returnTypeName);
-
-    } else if (fieldDefinition.getType().getListType() != null) {
-      final String returnTypeName = fieldDefinition.getType().getListType().getType().getTypeName().getName();
-      returnType = objectTypeDefinitionMap.get(returnTypeName);
-    }
-    return returnType;
+    return registry.getTypeFromField(fieldDefinition);
   }
 }

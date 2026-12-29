@@ -23,9 +23,11 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.BasicDatabase;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseRID;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.TransactionRetryPolicy;
 import com.arcadedb.database.async.ErrorCallback;
 import com.arcadedb.database.async.OkCallback;
 import com.arcadedb.exception.ArcadeDBException;
@@ -34,15 +36,20 @@ import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.BinarySerializer;
 import com.arcadedb.engine.timeseries.LineProtocolWriter;
 import com.arcadedb.remote.timeseries.TimeSeriesBucket;
@@ -68,17 +75,20 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Locale;
 import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 
 import static com.arcadedb.schema.Property.CAT_PROPERTY;
-import static com.arcadedb.schema.Property.RID_PROPERTY;
 
 /**
  * Remote Database implementation. It's not thread safe. For multi-thread usage create one instance of RemoteDatabase
@@ -100,6 +110,9 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
   public static final String ARCADEDB_SESSION_ID = "arcadedb-session-id";
 
+  /** The longest an interrupted thread waits for the answer of the rollback it still sends, see {@link #rollback()}. */
+  private static final long INTERRUPTED_ROLLBACK_TIMEOUT_MS = 5_000L;
+
   /**
    * Response header the server sets when the session transaction a request ran in published a COMMIT while that
    * request was executing (issue #8062). Deliberately duplicated as
@@ -117,15 +130,18 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   public static final String ARCADEDB_SESSION_CLOSED = "arcadedb-session-closed";
 
   private final    String                               databaseName;
+  // The name as it is written into a request path: the name never changes, so it is encoded once and not on every request
+  private final    String                               databaseSegment;
   private          BinarySerializer                     serializer;
   private          String                               sessionId;
   private          Database.TRANSACTION_ISOLATION_LEVEL transactionIsolationLevel =
       Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
   private final    RemoteSchema                         schema                    = new RemoteSchema(this);
   private          boolean                              open                      = true;
-  // Records created inside the current transaction. If the transaction is rolled back (explicitly or by a failed
-  // commit), their server-assigned RID no longer exists, so the identity is reset to provisional letting the same
-  // in-memory object be cleanly re-inserted in a later transaction, matching the embedded engine (issue #4562).
+  // Records created inside the current transaction. If the transaction is rolled back (explicitly or by a commit that
+  // provably did not land), their server-assigned RID no longer exists, so the identity is reset to provisional letting the
+  // same in-memory object be cleanly re-inserted in a later transaction, matching the embedded engine (issue #4562). A commit
+  // whose outcome is unknown keeps them (issue #11541).
   protected final  List<MutableDocument>                txCreatedRecords          = new ArrayList<>();
   private          RemoteTransactionExplicitLock        explicitLock;
   private          int                                  cachedHashCode            = 0;
@@ -149,6 +165,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
                         final String userPassword, final ContextConfiguration configuration) {
     super(server, port, userName, userPassword, configuration);
     this.databaseName = databaseName;
+    this.databaseSegment = pathSegment(databaseName);
     // Issue #7163: no longer wrapped in a catch that logged and carried on with a NULL serializer. An
     // unresolvable arcadedb.dateImplementation now fails the construction with a ConfigurationException naming
     // the class, which is the better of the two: the degraded path only deferred the failure to the first
@@ -171,7 +188,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   @Override
   public long getSize() {
     checkDatabaseIsOpen();
-    try (final ResultSet resultSet = command("sql", "select size from schema:database")) {
+    try (final ResultSet resultSet = commandUncounted("sql", "select size from schema:database", null)) {
       final Result result = resultSet.nextIfAvailable();
       if (result != null)
         return (long) Type.convert(null, result.getProperty("size"), Long.class);
@@ -212,6 +229,13 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     if (typeName == null)
       throw new IllegalArgumentException("Type is null");
 
+    // Issue #12190: as the embedded API, a vertex or edge type is refused here. Not checked, save() ran INSERT INTO <type>,
+    // which on a vertex type created a vertex. The kind is the one of the cached schema: the server stays the authority for a
+    // type another client recreated as a different kind since
+    final DocumentType type = getSchema().getType(typeName);
+    if (type instanceof VertexType || type instanceof EdgeType)
+      throw new IllegalArgumentException("Cannot create a document of type '" + typeName + "' because is not a document type");
+
     return new RemoteMutableDocument(this, typeName);
   }
 
@@ -227,6 +251,10 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     checkDatabaseIsOpen();
     if (typeName == null)
       throw new IllegalArgumentException("Type is null");
+
+    // Issue #12190: the embedded API's refusal, instead of the ClassCastException of RemoteMutableVertex's cast
+    if (!(getSchema().getType(typeName) instanceof VertexType))
+      throw new IllegalArgumentException("Cannot create a vertex of type '" + typeName + "' because is not a vertex type");
 
     return new RemoteMutableVertex(this, typeName);
   }
@@ -260,12 +288,15 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     if (attempts < 1)
       attempts = 1;
 
-    boolean duplicatedKeyRetried = false;
+    final TransactionRetryPolicy retryPolicy = TransactionRetryPolicy.fromClient();
 
     for (int retry = 0; retry < attempts; ++retry) {
       boolean createdNewTx = true;
+      // #10135: a session that was open before this attempt belongs to the caller, whatever happens below - joined, or
+      // refused by begin() ("Transaction already begun") when not joining
+      final boolean callerTxActive = isTransactionActive();
       try {
-        if (joinCurrentTransaction && isTransactionActive())
+        if (joinCurrentTransaction && callerTxActive)
           createdNewTx = false;
         else
           begin();
@@ -327,24 +358,29 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
           throw e;
         }
 
-        if (e instanceof DuplicatedKeyException) {
-          // #4959, ported from LocalDatabase.transaction(): a genuine duplicate is deterministic and fails identically
-          // on every attempt. Only racing a commit that landed between attempts can succeed on a retry, and one retry
-          // is enough to tell: fail fast instead of burning the remaining attempts and their pauses (issue #8617).
-          if (duplicatedKeyRetried)
-            throw e;
-          duplicatedKeyRetried = true;
-        }
+        // #4959, ported from LocalDatabase.transaction(): a genuine duplicate is deterministic and fails identically on
+        // every attempt. Only racing a commit that landed between attempts can succeed on a retry, and one retry per key is
+        // enough to tell (#14189): fail fast instead of burning the remaining attempts and their pauses (issue #8617). The client policy
+        // keeps retrying a node-bound refusal: the next attempt can reach another node. Shared with every retry loop (#10759)
+        if (!retryPolicy.mayRetry(e))
+          throw e;
 
         if (retry + 1 < attempts)
           pauseBeforeRetry(retry, e);
 
-      } catch (final Exception e) {
+      } catch (final Throwable e) {
         // Same as above: the transaction this attempt left open on the server is never going to be committed,
         // so release it now instead of holding its locks until the server-side timeout (issue #7030).
-        rollbackQuietly();
-        setSessionId(null);
-        resetCreatedRecordsIdentity();
+        // #10135: but only when this call OPENED it. A call that joined the caller's transaction owns nothing, and
+        // rolling it back here would discard the caller's earlier work and drop its session, so its next request
+        // would run outside any transaction. The same ownership rule the retryable arm above applies. Throwable, not
+        // Exception: an Error thrown by a block this call opened must release the server-side transaction too. Best
+        // effort for an OutOfMemoryError or StackOverflowError: rollbackQuietly() swallows its own failure.
+        if (!callerTxActive) {
+          rollbackQuietly();
+          setSessionId(null);
+          resetCreatedRecordsIdentity();
+        }
 
         if (error != null)
           error.call(e);
@@ -449,7 +485,8 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
     // For STICKY strategy: pin to a concrete cluster member before the HTTP call so
     // that begin, command, and commit all reach the same physical node. Prefer the
-    // leader (already resolved from the cluster topology) to avoid an extra LB hop.
+    // leader (already resolved from the cluster topology) to avoid an extra LB hop. The other strategies pin the transaction to the
+    // server that answers the begin (see sendBegin()).
     if (getConnectionStrategy() == CONNECTION_STRATEGY.STICKY)
       setStickyTransactionServer(resolveStickyTargetServer());
 
@@ -457,10 +494,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       final JSONObject jsonRequest = new JSONObject().put("isolationLevel", isolationLevel);
       String payload = getRequestPayload(jsonRequest);
 
-      HttpRequest request = createRequestBuilder("POST", getUrl("begin", databaseName)).POST(
-          HttpRequest.BodyPublishers.ofString(payload)).header("Content-Type", "application/json").build();
-
-      HttpResponse<String> response = sendWithWatchdog(request);
+      HttpResponse<String> response = sendBegin(payload);
 
       if (response.statusCode() != 204) {
         final Exception detail = manageException(response, "begin transaction");
@@ -476,12 +510,18 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       setSessionId(response.headers().firstValue(ARCADEDB_SESSION_ID).orElse(null));
     } catch (final NeedRetryException e) {
       throw e;
+    } catch (final TransactionException e) {
+      // THE ONE THROWN ABOVE, WITH THE MAPPED FAILURE AS ITS CAUSE: NOT WRAPPED A SECOND TIME BY THE GENERIC CLAUSE (ISSUE #11387)
+      throw e;
     } catch (final IOException e) {
       // A connection that could not even be established proves the begin never reached the server, the verdict gRPC's
       // UNAVAILABLE carries on the same call: retryable as well (issue #8617). Any other transport failure may have
       // left a session open on the server and stays a TransactionException, as a timeout does over gRPC.
       if (provablyNeverSent(e))
         throw new NeedRetryException("Error on transaction begin: the server could not be reached", e);
+      throw new TransactionException("Error on transaction begin", e);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
       throw new TransactionException("Error on transaction begin", e);
     } catch (final Exception e) {
       throw new TransactionException("Error on transaction begin", e);
@@ -491,12 +531,89 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     }
   }
 
+  /**
+   * Sends the begin request, moving to another server while it provably never reached one (issue #12615). No transaction exists
+   * yet, so unlike a request inside one this may go to any live server. Only {@code httpCommand()} failed over before, so with the
+   * server the client was connected to stopped, every {@code begin()} failed and nothing moved {@code currentServer} to a live node.
+   * The FIXED strategy keeps to its server, as it does for every other request.
+   * <p>
+   * The next server is chosen the way {@code httpCommand()} chooses it ({@link #nextFailoverServer}): the one that answered the
+   * reload, else the next known replica, never the advertised leader, which during an election can still be the stopped node.
+   * <p>
+   * The server that answers is the one the transaction is bound to, whatever the strategy (issue #13330): the HTTP session lives on
+   * that node only, so the commands, the queries, the commit and the rollback all have to reach it. Without the pin a command, which
+   * prefers the leader, left the node that held the session. After a failover the current server moves to the answering node too, so
+   * that what follows the transaction does not start on a node that was found stopped; STICKY keeps its current server, as before.
+   */
+  private HttpResponse<String> sendBegin(final String payload) throws IOException, InterruptedException {
+    final CONNECTION_STRATEGY strategy = getConnectionStrategy();
+    final int maxAttempts = strategy == CONNECTION_STRATEGY.FIXED ? 1 : maxFailoverAttempts();
+    final String command = "begin/" + databaseSegment;
+
+    Pair<String, Integer> target = getRoutedServer();
+    boolean failedOver = false;
+    // Once a reload found no server able to answer, asking them all again on every attempt only multiplies the timeouts
+    boolean reloadFailed = false;
+    // The servers this begin could not reach, so the walk tries every known server once before it revisits one
+    Set<Pair<String, Integer>> unreachable = null;
+
+    for (int attempt = 1; ; attempt++) {
+      final HttpRequest request = createRequestBuilder("POST", getUrl(target, command)).POST(
+          HttpRequest.BodyPublishers.ofString(payload)).header("Content-Type", "application/json").build();
+      try {
+        final HttpResponse<String> response = sendWithWatchdog(request);
+        // The server answered, so it is alive and, when it opened a session, holds it: the rest of the transaction goes where the
+        // session is. begin() releases the pin again when no session came back
+        setStickyTransactionServer(target);
+        if (failedOver && strategy != CONNECTION_STRATEGY.STICKY) {
+          currentServer = target.getFirst();
+          currentPort = target.getSecond();
+        }
+        return response;
+      } catch (final IOException e) {
+        if (attempt >= maxAttempts || !provablyNeverSent(e))
+          throw e;
+
+        if (!reloadFailed)
+          reloadFailed = !reloadClusterConfiguration();
+
+        if (unreachable == null)
+          unreachable = new HashSet<>();
+        unreachable.add(target);
+        final Pair<String, Integer> next = nextFailoverServer(target, false, unreachable);
+        if (next == null)
+          throw e;
+
+        LogManager.instance()
+            .log(this, Level.WARNING, "Remote server (%s:%d) seems unreachable, switching to server %s:%d to begin the transaction...",
+                target.getFirst(), target.getSecond(), next.getFirst(), next.getSecond());
+
+        target = next;
+        failedOver = true;
+      }
+    }
+  }
+
   // Prefer the leader (concrete pod) over currentServer (typically the LB hostname).
   Pair<String, Integer> resolveStickyTargetServer() {
     final Pair<String, Integer> leader = getLeaderServer();
     return leader != null ? leader : new Pair<>(currentServer, currentPort);
   }
 
+  /**
+   * Commits the server-side transaction.
+   * <p>
+   * On a failure the records created in the transaction go back to provisional identities (so re-saving them inserts them
+   * again, issue #4562) only when the failure proves the commit was not applied: a retryable refusal of the server, a
+   * duplicated key, or a connection that could not even be established. Every other failure leaves the outcome open (a
+   * dispatched replication that timed out, a 503 page of a hop in front of the server, a transport failure after the
+   * request was sent) or reports a commit that did land (409 committed remotely), and keeps the identities the server
+   * assigned: the records may be durable under them, and a re-save then updates them instead of inserting them a second
+   * time. The caller has to reconcile such an outcome before saving the records again (issue #11541). Any other answer of the
+   * server (a validation or schema error raised at commit, a session the server no longer holds) keeps them as well: it is
+   * not on the short list of answers that prove nothing was applied, and a re-save of a record the server does not hold
+   * fails loudly with a {@code RecordNotFoundException}, where a reset that turned out wrong inserts a silent duplicate.
+   */
   public void commit() {
     checkDatabaseIsOpen();
     stats.writeTx.incrementAndGet();
@@ -505,15 +622,32 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       throw new TransactionException("Transaction not begun");
 
     boolean committed = false;
+    boolean provenNotApplied = false;
     try {
+      // An interrupted thread sends no commit (issue #16002), which proves it was not applied. The session is still open on the
+      // server, and this method forgets it on its way out: released here, or it would hold its locks until its timeout
+      if (Thread.currentThread().isInterrupted()) {
+        provenNotApplied = true;
+        rollbackQuietly();
+        throw new TransactionException("Error on transaction commit: the thread is interrupted, the commit was not sent",
+            new InterruptedException("Interrupted before sending the commit"));
+      }
+
       HttpRequest request =
-          createRequestBuilder("POST", getUrl("commit", databaseName)).POST(HttpRequest.BodyPublishers.noBody())
+          createRequestBuilder("POST", getDatabaseUrl("commit")).POST(HttpRequest.BodyPublishers.noBody())
               .build();
 
       HttpResponse<String> response = sendWithWatchdog(request);
 
       if (response.statusCode() != 204) {
         final Exception detail = manageException(response, "commit transaction");
+        provenNotApplied = provesCommitNotApplied(detail);
+
+        // A 503 page from a hop in front of the server (issue #11387) does not prove the commit did not land: the hop may have
+        // forwarded it. Not retried and not rolled back, like any outcome that may have landed
+        if (detail instanceof RemoteIntermediaryRefusalException)
+          throw new TransactionException(
+              "Error on transaction commit: a hop in front of the server answered 503, so the commit may have been applied", detail);
 
         // Issue #8618: the server ANSWERED, so nothing of this commit is still running on it, and it may still hold the
         // session. A refusal issued before the handler ran (the 503 of a node installing a snapshot) left the
@@ -541,43 +675,98 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       }
       captureResponseHeaders(response);
       committed = true;
-    } catch (final NeedRetryException | DuplicatedKeyException e) {
+    } catch (final NeedRetryException | DuplicatedKeyException | TransactionException e) {
       throw e;
+    } catch (final InterruptedException e) {
+      // INTERRUPTED WHILE WAITING FOR THE ANSWER: THE COMMIT MAY HAVE BEEN APPLIED
+      Thread.currentThread().interrupt();
+      throw new TransactionException("Error on transaction commit", e);
     } catch (final Exception e) {
+      // A CONNECTION THAT COULD NOT BE ESTABLISHED PROVES THE COMMIT NEVER REACHED THE SERVER; ANY OTHER TRANSPORT FAILURE MAY
+      // HAVE BEEN RAISED AFTER THE SERVER APPLIED IT
+      provenNotApplied = provesCommitNotApplied(e);
       throw new TransactionException("Error on transaction commit", e);
     } finally {
-      if (committed)
-        // SUCCESSFUL COMMIT: THE ASSIGNED RIDs ARE DURABLE, JUST DROP THE TRACKING
-        txCreatedRecords.clear();
-      else
-        // FAILED COMMIT = SERVER-SIDE ROLLBACK: RESET CREATED RECORDS SO THEY CAN BE CLEANLY RE-INSERTED (ISSUE #4562)
-        resetCreatedRecordsIdentity();
+      endCommitTracking(committed, provenNotApplied);
       setSessionId(null);
     }
   }
 
+  /**
+   * Whether the failure a commit ended with proves the server did NOT apply it (issue #11541): a retryable refusal of the
+   * server, which it answers only for a commit it refused before the entry reached the replicated log, a duplicated key,
+   * or a transport failure that proves the request never left this client. A 503 page of a hop in front of the server
+   * (issue #11387) is a {@link NeedRetryException} too, but does not carry that guarantee: the hop may have forwarded the
+   * commit. Everything else - a commit that landed remotely, an outcome the server could not learn, an answer this client
+   * cannot type, a transport failure after the request was sent - leaves open that the commit was applied.
+   *
+   * @param failure the exception the server's answer was mapped to, or the transport failure, before any wrapping
+   */
+  protected static boolean provesCommitNotApplied(final Throwable failure) {
+    if (failure instanceof RemoteIntermediaryRefusalException)
+      return false;
+    if (failure instanceof NeedRetryException || failure instanceof DuplicatedKeyException)
+      return true;
+    return failure instanceof IOException io && provablyNeverSent(io);
+  }
+
+  /**
+   * Ends the tracking of the records created in the transaction a commit closed. A committed transaction keeps the RIDs the
+   * server assigned, and so does one whose commit may have landed (issue #11541): resetting them would turn the caller's
+   * re-save of a durable record into a second insert. Only a commit proven not applied resets them, so the same in-memory
+   * objects can be cleanly inserted again (issue #4562). The tracking is dropped either way, so a later reset (the failure
+   * arm of {@link #transaction(TransactionScope, boolean, int, OkCallback, ErrorCallback)}) cannot undo the decision.
+   */
+  protected void endCommitTracking(final boolean committed, final boolean provenNotApplied) {
+    if (!committed && provenNotApplied)
+      resetCreatedRecordsIdentity();
+    else
+      txCreatedRecords.clear();
+  }
+
+  /**
+   * Rolls back the server-side transaction.
+   * <p>
+   * The one request an interrupted thread still sends (issue #16002): it releases the session and its locks, which would
+   * otherwise stay on the server until its timeout. The interrupt is put aside for the exchange, waited on for at most
+   * {@link #INTERRUPTED_ROLLBACK_TIMEOUT_MS}, and set again on the way out.
+   */
   public void rollback() {
     checkDatabaseIsOpen();
     stats.txRollbacks.incrementAndGet();
 
+    // NOTHING TO ROLL BACK IS NOT AN ERROR, AS ON THE EMBEDDED ENGINE ("ALREADY ROLLED BACK" IN LocalDatabase.rollback()):
+    // commit() CLEARS THE SESSION IN ITS finally, SO THE DEFENSIVE ROLLBACK IN A finally RUNS HERE ON THE SUCCESS PATH,
+    // AFTER THE DATA IS DURABLE, AND THROWING WOULD REPORT A COMMITTED UNIT OF WORK AS FAILED (ISSUE #11057)
     if (getSessionId() == null)
-      throw new TransactionException("Transaction not begun");
+      return;
 
+    final boolean interrupted = Thread.interrupted();
     try {
       HttpRequest request =
-          createRequestBuilder("POST", getUrl("rollback", databaseName)).POST(HttpRequest.BodyPublishers.noBody())
+          createRequestBuilder("POST", getDatabaseUrl("rollback")).POST(HttpRequest.BodyPublishers.noBody())
               .build();
 
-      HttpResponse<String> response = sendWithWatchdog(request);
+      HttpResponse<String> response = interrupted ?
+          sendWithWatchdog(request, INTERRUPTED_ROLLBACK_TIMEOUT_MS) :
+          sendWithWatchdog(request);
 
       if (response.statusCode() != 204) {
         final Exception detail = manageException(response, "rollback transaction");
         throw new TransactionException("Error on transaction rollback", detail);
       }
       captureResponseHeaders(response);
+    } catch (final TransactionException e) {
+      // THE ONE THROWN ABOVE, WITH THE MAPPED FAILURE AS ITS CAUSE: NOT WRAPPED A SECOND TIME BY THE GENERIC CLAUSE (ISSUE #11387)
+      throw e;
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new TransactionException("Error on transaction rollback", e);
     } catch (final Exception e) {
       throw new TransactionException("Error on transaction rollback", e);
     } finally {
+      if (interrupted)
+        Thread.currentThread().interrupt();
       resetCreatedRecordsIdentity();
       setSessionId(null);
     }
@@ -702,10 +891,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   }
 
   public Record lookupByRID(final RID rid) {
-    stats.readRecord.incrementAndGet();
-    if (rid == null)
-      throw new IllegalArgumentException("Record is null");
-
+    // NOT COUNTED HERE: THE OVERLOAD IT DELEGATES TO COUNTS THE READ, AND COUNTING IN BOTH MADE ONE READ TWO (ISSUE #11056)
     return lookupByRID(rid, true);
   }
 
@@ -715,8 +901,10 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     if (rid == null)
       throw new IllegalArgumentException("Record is null");
 
+    checkDatabaseIsOpen();
     try {
-      lookupByRID(rid, false);
+      // UNCOUNTED: AN EXISTENCE CHECK IS ONE existsRecord, AS ON THE EMBEDDED ENGINE, NOT ALSO A READ AND A QUERY (ISSUE #11056)
+      lookupByRIDUncounted(rid);
       return true;
     } catch (RecordNotFoundException e) {
       return false;
@@ -730,7 +918,11 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     if (rid == null)
       throw new IllegalArgumentException("Record is null");
 
-    final ResultSet result = query("sql", "select from " + rid);
+    return lookupByRIDUncounted(rid);
+  }
+
+  private Record lookupByRIDUncounted(final RID rid) {
+    final ResultSet result = queryUncounted("sql", "select from " + rid, null);
     if (!result.hasNext())
       throw new RecordNotFoundException("Record " + rid + " not found", rid);
 
@@ -744,12 +936,30 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   @Override
   public void deleteRecord(final Record record) {
     checkDatabaseIsOpen();
-    stats.deleteRecord.incrementAndGet();
 
     if (record.getIdentity() == null)
       throw new IllegalArgumentException("Cannot delete a non persistent record");
 
-    command("SQL", "delete from " + record.getIdentity());
+    // a SQL DELETE answers one row whose "count" is the number of records deleted (DeleteExecutionPlanner chains CountStep),
+    // the same contract the update arm of saveRecord reads
+    final long deleted;
+    try (final ResultSet result = command("SQL", "delete from " + record.getIdentity())) {
+      deleted = result.hasNext() ? result.next().<Number>getProperty("count", 0).longValue() : 0;
+    }
+    // a DELETE matches zero records both when the RID no longer exists and when a before-delete listener vetoed it. The first
+    // fails with RecordNotFoundException as the embedded engine and the gRPC remote do, the second with RecordVetoedException,
+    // as the update arm of saveRecord does (issue #10230): the probe tells them apart, on the refusal path only. It is the same
+    // heuristic as saveRecord's (see recordExistsUncounted): a record another client deletes or recreates between the DELETE and
+    // the probe is reported as it stands at the probe. A probe that fails (network, permission) raises its own error, the only
+    // one there is: the DELETE raised nothing
+    if (deleted == 0) {
+      if (recordExistsUncounted(record.getIdentity()))
+        throw RecordVetoedException.ofDelete(record.getIdentity());
+      throw new RecordNotFoundException("Record " + record.getIdentity() + " not found", record.getIdentity());
+    }
+    // counted only once the server reported the row it deleted, like createRecord and updateRecord in saveRecord: a
+    // record that never left the client, a refused delete or one that matched nothing is not a delete (issue #10141)
+    stats.deleteRecord.incrementAndGet();
   }
 
   @Override
@@ -760,9 +970,17 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     final String query = "select from " + Identifier.quote(typeName)
         + (polymorphic ? "" : " where @type = :typeName");
 
-    final ResultSet resultSet = polymorphic ?
-        query("sql", query) :
-        query("sql", query, Map.of("typeName", typeName));
+    checkDatabaseIsOpen();
+    stats.iterateType.incrementAndGet();
+    final ResultSet resultSet = queryAllRows(query, polymorphic ? null : Map.of("typeName", typeName));
+    return countedRecordIterator(resultSet);
+  }
+
+  /**
+   * The records of an iteration, one {@code readRecord} per record yielded, as the embedded {@code BucketIterator} counts every
+   * record it reads (issue #11056).
+   */
+  private Iterator<Record> countedRecordIterator(final ResultSet resultSet) {
     return new Iterator<>() {
       @Override
       public boolean hasNext() {
@@ -771,7 +989,9 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
       @Override
       public Record next() {
-        return resultSet.next().getElement().get();
+        final Record record = resultSet.next().getElement().get();
+        stats.readRecord.incrementAndGet();
+        return record;
       }
     };
   }
@@ -791,18 +1011,10 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
   @Override
   public Iterator<Record> iterateBucket(final String bucketName) {
-    final ResultSet resultSet = query("sql", "select from " + bucketTarget(bucketName));
-    return new Iterator<>() {
-      @Override
-      public boolean hasNext() {
-        return resultSet.hasNext();
-      }
-
-      @Override
-      public Record next() {
-        return resultSet.next().getElement().get();
-      }
-    };
+    checkDatabaseIsOpen();
+    stats.iterateBucket.incrementAndGet();
+    final ResultSet resultSet = queryAllRows("select from " + bucketTarget(bucketName), null);
+    return countedRecordIterator(resultSet);
   }
 
   @Override
@@ -821,7 +1033,17 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
                            final Map<String, Object> params) {
     checkDatabaseIsOpen();
     stats.commands.incrementAndGet();
+    return commandUncounted(language, command, params);
+  }
 
+  /**
+   * Runs a command without moving any statistic, for the driver's own reads of the schema metadata ({@link RemoteSchema},
+   * {@link #getSize()}): the embedded schema answers them without running anything, so they are not a {@code command()} of the
+   * application, and filing them as one grew {@code commands} on a read-only workload (issue #11056). Sent as a command
+   * rather than a query so it is still answered by the leader, as before.
+   */
+  protected ResultSet commandUncounted(final String language, final String command, final Map<String, Object> params) {
+    checkDatabaseIsOpen();
     return (ResultSet) databaseCommand("command", language, command, params, true,
         (connection, response) -> createResultSet(response));
   }
@@ -859,10 +1081,32 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   @Override
   public ResultSet query(final String language, final String query, final Map<String, Object> params) {
     checkDatabaseIsOpen();
-    stats.commands.incrementAndGet();
+    // A QUERY, LIKE THE OTHER TWO OVERLOADS AND THE EMBEDDED ENGINE'S THREE: THIS ONE USED TO COUNT INTO commands, AND THE
+    // TWO-ARGUMENT FORM DELEGATES HERE (ISSUE #11056)
+    stats.queries.incrementAndGet();
+    return queryUncounted(language, query, params);
+  }
 
+  /**
+   * Runs a query without moving any statistic. For the driver's own helpers that are not a {@code query()} call of the
+   * application ({@link #lookupByRID}, {@link #iterateType}, the edge and vertex walks of {@link RemoteVertex}): each of them
+   * counts its own statistic, the one the embedded engine counts for the same call, so routing them through the public
+   * {@code query()} also filed every one of them as a query (issue #11056).
+   */
+  protected ResultSet queryUncounted(final String language, final String query, final Map<String, Object> params) {
+    checkDatabaseIsOpen();
     return (ResultSet) databaseCommand("query", language, query, params, false,
         (connection, response) -> createResultSet(response));
+  }
+
+  /**
+   * Reads one record by RID for the remote records that need an empty answer rather than a {@link RecordNotFoundException}
+   * (the endpoint vertices of an edge). Counted as one {@code readRecord}, as the embedded edge counts its
+   * {@code lookupByRID}, and not as a query (issue #11056).
+   */
+  ResultSet readRecordOrEmpty(final RID rid) {
+    stats.readRecord.incrementAndGet();
+    return queryUncounted("sql", "select from " + rid, null);
   }
 
   /**
@@ -892,6 +1136,11 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
    * a try-with-resources. It is also single-pass: {@code reset()} is not supported, and the rows are gone once
    * read. A caller that needs the whole result in memory, or the {@code explain} / {@code stats} envelope
    * properties, wants {@link #query(String, String, Map)} instead - which is unchanged.
+   * <p>
+   * Unlike the buffered {@link #query(String, String, Map)}, a stream is not capped by the server's default row limit
+   * ({@code arcadedb.server.httpQueryDefaultLimit}): it asks for every row unless {@link #setMaxResultRows(Integer)} set a
+   * cap of the application's own (issue #12185). The server's hard ceiling still applies and ends the stream with an
+   * error rather than a short result.
    *
    * @param params named parameters, or an empty map
    *
@@ -966,7 +1215,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
     try {
       final HttpRequest httpRequest = addReadConsistencyHeaders(createRequestBuilder("POST",
-          getUrl("vector/" + databaseName + "/" + operation)))
+          getUrl("vector/" + databaseSegment + "/" + operation)))
           .method("POST", HttpRequest.BodyPublishers.ofString(request.toString()))
           .header("Content-Type", "application/json")
           .build();
@@ -1006,6 +1255,29 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   }
 
   /**
+   * {@link #asRuntime} for a request that may write. A proxy's 503 page may come after the proxy forwarded the request
+   * (issue #11387), so it is no proof the write did not run: it is raised as a {@link RemoteException}, which no retry loop
+   * ({@code transaction()} included) runs again, instead of the retryable type a read keeps. The server's own 503 keeps its
+   * type: it is sent only for a request refused before it ran.
+   */
+  private static RuntimeException asRuntimeForAWrite(final Exception mapped, final String operation) {
+    if (mapped instanceof RemoteIntermediaryRefusalException)
+      return new RemoteException("Error on executing " + operation + ": a hop in front of the server answered 503 (" + mapped.getMessage()
+          + "), possibly after forwarding the request, so the server may already have applied it", mapped);
+    return asRuntime(mapped, operation);
+  }
+
+  /**
+   * The result set over a streamed body: rows converted as the buffered encoding converts them, and an in-band
+   * {@code error} line rebuilt into the typed exception the buffered encoding would have raised (issue #8874).
+   */
+  RemoteStreamingResultSet newStreamingResultSet(final BufferedReader reader, final boolean warnOnTruncation,
+      final String command) {
+    return new RemoteStreamingResultSet(reader, this::json2Result, warnOnTruncation,
+        error -> manageStreamedError(error, command), this::json2Facets);
+  }
+
+  /**
    * Issues one query/command and hands back its NDJSON body as a lazily-read {@link ResultSet}.
    * <p>
    * Deliberately a single attempt against the currently selected server, unlike the buffered
@@ -1025,24 +1297,25 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     // projection/aggregate column from the @props hint, so it has to ask for it.
     jsonRequest.put("typeHints", true);
     jsonRequest.put("retries", txRetries);
+    // Every row unless the application set its own cap: the default row limit of the server exists to bound a BUFFERED
+    // response, and a stream is the API for results too large to buffer (issue #12185)
     final Integer maxRows = getMaxResultRows();
-    if (maxRows != null)
-      jsonRequest.put("limit", maxRows);
+    jsonRequest.put("limit", maxRows != null ? maxRows : UNLIMITED_ROWS);
     if (params != null && !params.isEmpty())
-      jsonRequest.put("params", new JSONObject(params));
+      jsonRequest.put("params", new JSONObject(encodeParameters(params)));
 
     InputStream body = null;
     try {
       // No request timeout: on JDK 26+ it covers the whole body, which would cap how long a result may stream.
       // sendStreamed bounds the wait for the headers and then every read of the body instead (issue #8473).
       final HttpRequest request = addReadConsistencyHeaders(
-          createRequestBuilder("POST", getUrl(operation + "/" + databaseName), false))
+          createRequestBuilder("POST", getUrl(operation + "/" + databaseSegment), false))
           .method("POST", HttpRequest.BodyPublishers.ofString(jsonRequest.toString()))
           .header("Content-Type", "application/json")
           .header("Accept", NDJSON_CONTENT_TYPE)
           .build();
 
-      final HttpResponse<InputStream> response = sendStreamed(request, getTimeout());
+      final HttpResponse<InputStream> response = sendStreamed(request, streamSilenceMs());
       body = response.body();
 
       // Before the status check, and deliberately: on an HA cluster the bookmark is meaningful on a refused
@@ -1056,7 +1329,9 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
         final String errorBody = new String(body.readAllBytes(), StandardCharsets.UTF_8);
         body.close();
         body = null;
-        throw asRuntime(manageException(response.statusCode(), errorBody, command), "streamed " + operation);
+        final Exception mapped = manageException(response.statusCode(), errorBody, command);
+        throw isReplayable("POST", operation) ? asRuntime(mapped, "streamed " + operation) :
+            asRuntimeForAWrite(mapped, "streamed " + operation);
       }
 
       // A server that predates #7306 ignores the Accept header and answers the buffered envelope with a 200.
@@ -1074,12 +1349,13 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
       final BufferedReader reader = new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8));
       body = null; // ownership passes to the ResultSet, which closes it
-      return new RemoteStreamingResultSet(reader, this::json2Result, maxRows == null);
+      return newStreamingResultSet(reader, maxRows == null, command);
 
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new RemoteException("Request interrupted", e);
-    } catch (final RemoteException | ArcadeDBException e) {
+    } catch (final ArcadeDBException e) {
+      // A RemoteException is one too (issue #11045)
       throw e;
     } catch (final IOException e) {
       throw new RemoteException("Error on executing streamed " + operation, e);
@@ -1144,8 +1420,21 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
                                  final Map<String, Object> params, final boolean requiresLeader,
                                  final Callback callback) {
     checkDatabaseIsOpen();
-    return httpCommand("POST", databaseName, operation, language, payloadCommand, params, requiresLeader, true,
+    return httpCommand("POST", databaseSegment, operation, language, payloadCommand, params, requiresLeader, true,
         callback);
+  }
+
+  /**
+   * Reads every row of a SQL query, whatever the server's default row limit and {@link #getMaxResultRows()}: for the
+   * driver's own iterations whose contract is the whole type or bucket ({@link #iterateType}, {@link #iterateBucket}),
+   * which the embedded engine answers in full. Stopping at the server default (20,000 rows) handed the caller a partial
+   * iteration that {@code countType()} contradicted (issue #12185). A result above the server's hard ceiling is refused
+   * (HTTP 413) rather than cut. Not counted in any statistic, as {@link #queryUncounted} is not.
+   */
+  private ResultSet queryAllRows(final String query, final Map<String, Object> params) {
+    checkDatabaseIsOpen();
+    return (ResultSet) httpQueryWithRowLimit(databaseSegment, "sql", query, params,
+        (connection, response) -> createResultSet(response), UNLIMITED_ROWS);
   }
 
   /**
@@ -1158,7 +1447,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   public List<JSONObject> getProgress() {
     checkDatabaseIsOpen();
     try {
-      final HttpRequest request = createRequestBuilder("GET", getUrl("progress", databaseName)).GET().build();
+      final HttpRequest request = createRequestBuilder("GET", getDatabaseUrl("progress")).GET().build();
       final HttpResponse<String> response = sendWithWatchdog(request);
 
       if (response.statusCode() != 200)
@@ -1171,6 +1460,9 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       return operations;
     } catch (final RemoteException | SecurityException e) {
       throw e;
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new RemoteException("Request interrupted", e);
     } catch (final Exception e) {
       throw new RemoteException("Error on requesting operation progress", e);
     }
@@ -1209,7 +1501,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       // precision=ms is not optional: the endpoint defaults to nanoseconds, which would divide every timestamp
       // LineProtocolWriter emits by a million.
       final HttpRequest request = createRequestBuilder("POST",
-          getUrl("ts", databaseName) + "/write?precision=ms")
+          getDatabaseUrl("ts") + "/write?precision=ms")
           .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
           .header("Content-Type", "text/plain")
           .build();
@@ -1225,17 +1517,24 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
         return new TimeSeriesWriteSummary(points.size(), points.size(), 0, List.of(), List.of(), List.of());
 
       if (response.statusCode() == 400) {
-        final JSONObject error = new JSONObject(response.body());
         // A partial write and a rejected request share the 400. The counts are what tells them apart: a
-        // rejected request (empty body, missing database) carries none.
-        if (error.has("written") && error.has("dropped"))
+        // rejected request (empty body, missing database) carries none. A body that is not JSON (a proxy's
+        // error page, issue #11387) carries none either, and goes to manageException with its status code
+        JSONObject error = null;
+        try {
+          error = new JSONObject(response.body());
+        } catch (final JSONException e) {
+          // NOT THE SERVER'S ANSWER: MAPPED ON THE STATUS CODE BELOW
+        }
+        if (error != null && error.has("written") && error.has("dropped"))
           return new TimeSeriesWriteSummary(points.size(), error.getLong("written"), error.getLong("dropped"),
               stringList(error.getJSONArray("unknownTypes", null)), stringList(error.getJSONArray("nonTimeSeriesTypes", null)),
-              stringList(error.getJSONArray("unavailableTypes", null)));
+              stringList(error.getJSONArray("unavailableTypes", null)),
+              stringList(error.getJSONArray("undeclaredKeys", null)), stringList(error.getJSONArray("unreadableValues", null)));
       }
 
       // The server's sentence in the message, for the reason postToTimeSeriesEndpoint gives (issue #7716).
-      throw asRuntime(manageException(response, "ts write"), "time series write");
+      throw asRuntimeForAWrite(manageException(response, "ts write"), "time series write");
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new RemoteException("Request interrupted", e);
@@ -1315,6 +1614,8 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       }
       final JSONObject aggregation = new JSONObject();
       aggregation.put("bucketInterval", query.getBucketIntervalMs());
+      if (query.getBucketOriginMs() != 0)
+        aggregation.put("bucketOrigin", query.getBucketOriginMs());
       aggregation.put("requests", requests);
       payload.put("aggregation", aggregation);
     }
@@ -1331,7 +1632,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
           parsed.add(new TimeSeriesBucket(bucket.getLong("timestamp"), jsonValues(bucket.getJSONArray("values"))));
         }
       return new TimeSeriesQueryResult(response.getString("type"), List.of(), List.of(), stringList(aggregations),
-          parsed, false);
+          parsed, response.getBoolean("truncated", false));
     }
 
     final JSONArray rows = response.getJSONArray("rows", null);
@@ -1365,7 +1666,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       final Object tagValue) {
     checkDatabaseIsOpen();
 
-    final StringBuilder url = new StringBuilder(getUrl("ts", databaseName)).append("/latest?type=")
+    final StringBuilder url = new StringBuilder(getDatabaseUrl("ts")).append("/latest?type=")
         .append(URLEncoder.encode(typeName, DatabaseFactory.getDefaultCharset()));
     if (tagName != null && !tagName.isBlank())
       url.append("&tag=").append(URLEncoder.encode(tagName + ":" + tagValue, DatabaseFactory.getDefaultCharset()));
@@ -1397,7 +1698,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   private JSONObject postToTimeSeriesEndpoint(final String endpoint, final JSONObject payload,
       final String operation) {
     try {
-      final HttpRequest request = createRequestBuilder("POST", getUrl("ts", databaseName) + "/" + endpoint)
+      final HttpRequest request = createRequestBuilder("POST", getDatabaseUrl("ts") + "/" + endpoint)
           .POST(HttpRequest.BodyPublishers.ofString(payload.toString()))
           .header("Content-Type", "application/json")
           .build();
@@ -1507,8 +1808,9 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     return builder;
   }
 
-  private String getUrl(final String command, final String databaseName) {
-    return getUrl(command) + "/" + databaseName;
+  /** The URL of a route that takes the database as its next path segment, {@code /api/v1/<command>/<database>}. */
+  private String getDatabaseUrl(final String command) {
+    return getUrl(command) + "/" + databaseSegment;
   }
 
   /**
@@ -1552,7 +1854,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
           .header("Content-Type", NDJSON_CONTENT_TYPE);
 
       if (onProgress != null)
-        return readStreamedBatch(sendStreamed(builder.header("Accept", NDJSON_CONTENT_TYPE).build(), getTimeout()),
+        return readStreamedBatch(sendStreamed(builder.header("Accept", NDJSON_CONTENT_TYPE).build(), streamSilenceMs()),
             onProgress);
 
       final HttpResponse<String> response = sendWithWatchdog(builder.build());
@@ -1571,6 +1873,9 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       return new JSONObject(response.body());
     } catch (final DatabaseOperationException e) {
       throw e;
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new DatabaseOperationException("Error on batch import", e);
     } catch (final Exception e) {
       throw new DatabaseOperationException("Error on batch import", e);
     }
@@ -1578,7 +1883,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
   /** The {@code POST /api/v1/batch} URL with the caller's options rendered as its query string. */
   private String batchUrl(final Map<String, String> queryParams) {
-    final StringBuilder urlBuilder = new StringBuilder(getUrl("batch", databaseName));
+    final StringBuilder urlBuilder = new StringBuilder(getDatabaseUrl("batch"));
     if (queryParams != null && !queryParams.isEmpty()) {
       urlBuilder.append('?');
       boolean first = true;
@@ -1616,10 +1921,12 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       // server too old to stream, on its way to being unreachable.
       try (final InputStream in = response.body()) {
         final String body = new String(in.readAllBytes(), DatabaseFactory.getDefaultCharset());
+        // A failed status is no proof of an old server: the server's own refusals and a proxy's error page (issue
+        // #11387) arrive without the streaming encoding too. Mapped as the buffered batch path maps them, so the
+        // status and the server's type survive, and a page that is not JSON reaches the message bounded
         if (response.statusCode() != 200)
-          throw new DatabaseOperationException(
-              "Error on batch import (server did not honour the streaming encoding, HTTP " + response.statusCode()
-                  + "): " + body);
+          throw new DatabaseOperationException("Error on batch import (HTTP " + response.statusCode() + ")",
+              manageException(response.statusCode(), body, "batch import"));
         return new JSONObject(body);
       }
     }
@@ -1679,7 +1986,19 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       final JSONObject result = resultArray.getJSONObject(i);
       ((InternalResultSet) resultSet).add(json2Result(result));
     }
+    // The facets of a SELECT ... FACETS query, in the one shape every transport shares
+    if (response.has("facets"))
+      ((InternalResultSet) resultSet).setFacets(json2Facets(response.getJSONObject("facets")));
     return resultSet;
+  }
+
+  /**
+   * The facets of a response, their values decoded as {@link #json2Result} decodes a projection row's (final review C-I8): a terms
+   * facet whose {@code @props} hint names a type JSON does not round-trip has its values restored to that type, exactly as a column
+   * with that hint; any other value is kept as the JSON parse gives it, as a row's would be.
+   */
+  FacetResults json2Facets(final JSONObject facets) {
+    return FacetResults.fromJSON(facets, (value, type) -> type != null ? convertWithHint(value, new ColumnTypeHint(type, null)) : value);
   }
 
   protected Result json2Result(final JSONObject result) {
@@ -1694,26 +2013,84 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
     // toMap() hands back a fresh LinkedHashMap nobody else holds, so the row is typed and stripped in place.
     final Map<String, Object> map = result.toMap();
-    if (map.containsKey(Property.PROPERTY_TYPES_PROPERTY)) {
-      // Issue #4267: honor the per-column type hints emitted by JsonSerializer.serializeResult so
-      // numeric aggregates like count(*) preserve their declared Java type (e.g. Long) instead of
-      // collapsing to the JSONObject default of Integer when the value fits in 32 bits. Matches the
-      // behavior of the gRPC client, which already routes the value through a typed channel.
-      final Map<String, ColumnTypeHint> propTypes = propertyTypeHints((String) map.get(Property.PROPERTY_TYPES_PROPERTY));
-      final Iterator<Map.Entry<String, Object>> it = map.entrySet().iterator();
-      while (it.hasNext()) {
-        final Map.Entry<String, Object> entry = it.next();
-        if (Property.METADATA_PROPERTIES.contains(entry.getKey())) {
-          it.remove();
-          continue;
-        }
-        final ColumnTypeHint hint = propTypes.get(entry.getKey());
-        final Object value = entry.getValue();
-        if (hint != null && value != null)
-          entry.setValue(convertWithHint(value, hint));
+    // Issue #4267: honor the per-column type hints emitted by JsonSerializer.serializeResult so
+    // numeric aggregates like count(*) preserve their declared Java type (e.g. Long) instead of
+    // collapsing to the JSONObject default of Integer when the value fits in 32 bits. Matches the
+    // behavior of the gRPC client, which already routes the value through a typed channel.
+    final Map<String, ColumnTypeHint> propTypes = map.containsKey(Property.PROPERTY_TYPES_PROPERTY) ?
+        propertyTypeHints((String) map.remove(Property.PROPERTY_TYPES_PROPERTY)) :
+        Collections.emptyMap();
+    // Issue #9804: the hint is the ONLY key of the metadata vocabulary this row can carry. The row has no @cat, so it is a
+    // projection and the server wrote every other key as a column name chosen by the query: a record never carries @props
+    // (serializeResult emits it for a non-element row alone), and a row carrying @rid, @type, @in or @out is one that selected
+    // them - SELECT @rid always does, its LINK column being what arms the hint - or a Gremlin map named by ArcadeGremlin
+    for (final Map.Entry<String, Object> entry : map.entrySet()) {
+      final Object value = entry.getValue();
+      if (value == null)
+        continue;
+      // Issue #12184: a column holding a record (Cypher RETURN a, r, b; SQL @this, first(out())), or a list, map or path holding
+      // records (collect(a), {who: a}, a path's nodes and relationships), arrives as the records' JSON with their @cat, and is
+      // rebuilt as the records a whole-row record is. The column's hint must not touch what was rebuilt: it is written for the
+      // JSON, and a LINK hint converted the record's map to an Identifiable, which kept the strings that parse as RIDs (@rid,
+      // @in, @out) and dropped every property.
+      final Record record = recordOf(value);
+      if (record != null) {
+        entry.setValue(record);
+        continue;
       }
+      if (rebuildRecordsIn(value))
+        continue;
+      final ColumnTypeHint hint = propTypes.get(entry.getKey());
+      if (hint != null)
+        entry.setValue(convertWithHint(value, hint));
     }
     return new ResultInternal(map);
+  }
+
+  /**
+   * The record a value of a projection column describes as JSON, or null when the value is not one: a map that carries a record's
+   * {@code @cat} and the {@code @type} that names its type (issue #12184). A map with the key and no type is a map the query built,
+   * and building it as a record would ask the schema for a type it does not have.
+   */
+  private Record recordOf(final Object value) {
+    return value instanceof Map<?, ?> map && map.get(Property.TYPE_PROPERTY) instanceof String ? map2Record(map) : null;
+  }
+
+  /**
+   * Replaces, in place, every record held as JSON by the list or map {@code container} - at any depth, in the lists, maps and
+   * path objects it holds - with the record it describes, and tells whether it replaced any (issue #12184). Nothing is allocated for
+   * a container that holds none. In place is safe: a row is converted by {@code toMap()}, which hands back a tree of fresh
+   * {@code LinkedHashMap}s and {@code ArrayList}s that nobody else holds. A record's own map is never walked: it is the record's
+   * attributes, and the record reads its nested values itself.
+   *
+   * @return false when {@code container} is not a list or a map, or holds no record
+   */
+  @SuppressWarnings("unchecked")
+  private boolean rebuildRecordsIn(final Object container) {
+    boolean rebuilt = false;
+    if (container instanceof List<?> list) {
+      final ListIterator<Object> iterator = ((List<Object>) list).listIterator();
+      while (iterator.hasNext()) {
+        final Object item = iterator.next();
+        final Record record = recordOf(item);
+        if (record != null) {
+          iterator.set(record);
+          rebuilt = true;
+        } else
+          rebuilt |= rebuildRecordsIn(item);
+      }
+    } else if (container instanceof Map<?, ?> map) {
+      for (final Map.Entry<Object, Object> entry : ((Map<Object, Object>) map).entrySet()) {
+        final Object item = entry.getValue();
+        final Record record = recordOf(item);
+        if (record != null) {
+          entry.setValue(record);
+          rebuilt = true;
+        } else
+          rebuilt |= rebuildRecordsIn(item);
+      }
+    }
+    return rebuilt;
   }
 
   /**
@@ -1751,18 +2128,42 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       if (value instanceof List<?> list) {
         final List<Object> converted = new ArrayList<>(list.size());
         for (final Object item : list)
-          converted.add(item == null ? null : Type.convertOrKeep(null, item, elementImplementation));
+          converted.add(item == null ? null : bindLink(Type.convertOrKeep(null, item, elementImplementation)));
         return converted;
       }
       if (value instanceof Map<?, ?> map) {
         final Map<Object, Object> converted = new LinkedHashMap<>(map.size());
         for (final Map.Entry<?, ?> mapEntry : map.entrySet())
           converted.put(mapEntry.getKey(),
-              mapEntry.getValue() == null ? null : Type.convertOrKeep(null, mapEntry.getValue(), elementImplementation));
+              mapEntry.getValue() == null ? null : bindLink(Type.convertOrKeep(null, mapEntry.getValue(), elementImplementation)));
         return converted;
       }
     }
-    return Type.convertOrKeep(null, value, javaImplementationForType(hint.type()));
+    return bindLink(Type.convertOrKeep(null, value, javaImplementationForType(hint.type())));
+  }
+
+  /**
+   * A link this driver decoded, bound to this database, and any other value as it is. The conversion has no embedded database to
+   * give {@code RID.create()}, so it answers a plain {@link RID}, and {@code rid.asDocument()} on a plain RID looks for a database
+   * active on the calling thread, which an application that only uses a remote client never has (issue #12603). The record's own
+   * identity was already bound ({@link #newRID(String)}); this binds the links it holds the same way, as the embedded API does.
+   * Only a RID is touched: any other value costs one type check.
+   */
+  private Object bindLink(final Object value) {
+    return bindLink(this, value);
+  }
+
+  /** {@code value} with a link bound to {@code database}; see {@link #bindLink(Object)} (issue #12603). */
+  static Object bindLink(final RemoteDatabase database, final Object value) {
+    return value instanceof RID rid ? bindRID(database, rid) : value;
+  }
+
+  /**
+   * {@code rid} bound to {@code database} when it is a plain {@link RID} (issue #12603). Any subclass is kept as it is: a
+   * {@link DatabaseRID} is bound already, and another kind carries state a copy would drop.
+   */
+  static RID bindRID(final RemoteDatabase database, final RID rid) {
+    return rid.getClass() == RID.class ? new DatabaseRID(database, rid) : rid;
   }
 
   private Class<?> javaImplementationForType(final Type type) {
@@ -1832,68 +2233,186 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
     if (!result.has(CAT_PROPERTY))
       return null;
 
+    // A category no record has is answered on the parsed JSON too, so the projection it falls back to is converted once (#8332)
     final String cat = result.getString(CAT_PROPERTY);
+    if (!"d".equals(cat) && !"v".equals(cat) && !"e".equals(cat))
+      return null;
+
+    return map2Record(result.toMap());
+  }
+
+  /**
+   * Builds the record a parsed record JSON describes, or returns null when its {@code @cat} names no record category: the
+   * shared step of a whole-row record ({@link #json2Record}) and a record held by a projection column (issue #12184).
+   */
+  @SuppressWarnings("unchecked")
+  private Record map2Record(final Map<?, ?> map) {
+    if (!(map.get(CAT_PROPERTY) instanceof String cat))
+      return null;
+
+    final Map<String, Object> attributes = (Map<String, Object>) map;
     return switch (cat) {
-      case "d" -> new RemoteImmutableDocument(this, result.toMap());
-      case "v" -> new RemoteImmutableVertex(this, result.toMap());
-      case "e" -> new RemoteImmutableEdge(this, result.toMap());
+      case "d" -> new RemoteImmutableDocument(this, attributes);
+      case "v" -> new RemoteImmutableVertex(this, attributes);
+      case "e" -> new RemoteImmutableEdge(this, attributes);
       default -> null; // Or throw an exception for unknown category
     };
   }
 
   protected RID saveRecord(final MutableDocument record) {
-    stats.createRecord.incrementAndGet();
-
     RID rid = record.getIdentity();
-    final JSONObject json = record.toJSON();
-    json.remove(RID_PROPERTY);  // Remove @rid to avoid SQL parsing issues
+    // Each value travels as a PARAMETER of the CONTENT document, not as JSON text spliced into the statement: the parameter
+    // encoding keeps the Java type of every value (a link, a decimal, binary, a date-time), which a JSON literal cannot, so an
+    // undeclared property is stored as the embedded API stores it (issue #12186)
+    final Content content = Content.of(record);
     if (rid != null) {
-      // SQL UPDATE silently matches zero records when the RID no longer exists (e.g. the record was deleted or the
-      // transaction that created it was rolled back). Saving such a record must fail with RecordNotFoundException to be
-      // consistent with the embedded engine and the gRPC remote (issue #4562).
-      final ResultSet result = command("sql", "update " + rid + " content " + json);
-      final long updated = result.hasNext() ? result.next().<Number>getProperty("count").longValue() : 0;
-      if (updated == 0)
+      // SQL UPDATE matches zero records both when the RID no longer exists (e.g. the record was deleted or the transaction
+      // that created it was rolled back) and when a before-update listener vetoed the write. The first must fail with
+      // RecordNotFoundException to be consistent with the embedded engine and the gRPC remote (issue #4562), the second with
+      // RecordVetoedException, as the gRPC remote does (issue #10161): the probe tells them apart, on the refusal path only
+      final long updated;
+      try (final ResultSet result = command("sql", "update " + rid + " content " + content.json(), content.params())) {
+        updated = result.hasNext() ? result.next().<Number>getProperty("count").longValue() : 0;
+      }
+      if (updated == 0) {
+        if (recordExistsUncounted(rid))
+          throw RecordVetoedException.ofUpdate(record.getTypeName(), rid);
         throw new RecordNotFoundException("Record " + rid + " not found", rid);
+      }
+      // each arm counts its own statistic, and only once the server confirmed the write (issue #10095)
+      stats.updateRecord.incrementAndGet();
     } else {
       final ResultSet result = command("sql",
-          "insert into " + Identifier.quote(record.getTypeName()) + " content " + json);
-      rid = result.next().getIdentity().get();
+          "insert into " + Identifier.quote(record.getTypeName()) + " content " + content.json(), content.params());
+      rid = insertedRID(result, record);
       trackCreatedRecord(record);
+      stats.createRecord.incrementAndGet();
     }
     return rid;
   }
 
   protected RID saveRecord(final MutableDocument record, final String bucketName) {
-    stats.createRecord.incrementAndGet();
-
     RID rid = record.getIdentity();
     if (rid != null)
       throw new IllegalStateException("Cannot update a record in a custom bucket");
 
-    final JSONObject json = record.toJSON();
-    json.remove(RID_PROPERTY);  // Remove @rid to avoid SQL parsing issues
+    final Content content = Content.of(record);
     // Both names escaped: the bucket name is caller-supplied on this overload, and the type name is only as
     // trustworthy as whoever built the record (PR #7942 review).
     final ResultSet result = command("sql",
         "insert into " + Identifier.quote(record.getTypeName()) + " bucket " + Identifier.quote(bucketName)
-            + " content " + json);
-    final RID newRID = result.next().getIdentity().get();
+            + " content " + content.json(), content.params());
+    final RID newRID = insertedRID(result, record);
     trackCreatedRecord(record);
+    stats.createRecord.incrementAndGet();
     return newRID;
+  }
+
+  /**
+   * The CONTENT document of the INSERT/UPDATE that saves a record: its property names as JSON keys, each value bound to its
+   * own top-level parameter ({@code {"name": :p0, ...}}), metadata left out. One parameter per property rather than the whole
+   * document as one map parameter: the server reads a numeric array nested in a map parameter as a primitive array, which
+   * would store a schemaless LIST as an ARRAY_OF_LONGS, while a top-level parameter's array stays a list (#9002). A null
+   * value is written as the literal {@code null}.
+   */
+  private record Content(String json, Map<String, Object> params) {
+    static Content of(final MutableDocument record) {
+      final Map<String, Object> properties = record.toMap(false);
+      final Map<String, Object> params = new HashMap<>((int) (properties.size() / 0.75f) + 1);
+      final StringBuilder json = new StringBuilder(16 + properties.size() * 16).append('{');
+      for (final Map.Entry<String, Object> entry : properties.entrySet()) {
+        if (json.length() > 1)
+          json.append(", ");
+        appendJsonString(json, entry.getKey()).append(": ");
+        if (entry.getValue() == null)
+          json.append("null");
+        else {
+          final String param = "p" + params.size();
+          json.append(':').append(param);
+          params.put(param, entry.getValue());
+        }
+      }
+      return new Content(json.append('}').toString(), params);
+    }
+
+    /** A property name as a double-quoted JSON string, escaped the way the SQL parser reads a JSON key back. */
+    private static StringBuilder appendJsonString(final StringBuilder buffer, final String text) {
+      buffer.append('"');
+      for (int i = 0; i < text.length(); i++) {
+        final char c = text.charAt(i);
+        switch (c) {
+        case '"' -> buffer.append("\\\"");
+        case '\\' -> buffer.append("\\\\");
+        case '\n' -> buffer.append("\\n");
+        case '\r' -> buffer.append("\\r");
+        case '\t' -> buffer.append("\\t");
+        case '\b' -> buffer.append("\\b");
+        case '\f' -> buffer.append("\\f");
+        default -> {
+          if (c < 0x20)
+            buffer.append("\\u00").append(Character.forDigit(c >> 4, 16)).append(Character.forDigit(c & 0xF, 16));
+          else
+            buffer.append(c);
+        }
+        }
+      }
+      return buffer.append('"');
+    }
+  }
+
+  /**
+   * The {@code saveReportingVeto()} of the remote records: runs their {@code save()}, which raises {@link RecordVetoedException}
+   * for a create or an update a server side listener refused, and answers that refusal as {@code false} (issue #10161).
+   */
+  static boolean savedUnlessVetoed(final Runnable save) {
+    try {
+      save.run();
+      return true;
+    } catch (final RecordVetoedException e) {
+      return false;
+    }
+  }
+
+  /**
+   * Whether {@code rid} names a record, asked on the refusal path of {@link #saveRecord(MutableDocument)} and
+   * {@link #deleteRecord(Record)} to tell a veto from a missing record. Not counted in any statistic: the caller made no read,
+   * and the statistics count what the caller did (issue #10095). It runs in the caller's session, so inside a remote
+   * transaction it sees that transaction's records.
+   * <p>
+   * A heuristic, as an UPDATE that matched nothing says no more: a record deleted by someone else between the UPDATE and this
+   * probe reads as missing, which it is by then, and a record the UPDATE could not change for any other reason that leaves it
+   * readable and raises nothing reads as vetoed. A listener's veto is the one such reason the server has today.
+   */
+  private boolean recordExistsUncounted(final RID rid) {
+    // ASKED OF THE LEADER, AS THE UPDATE WAS: A LAGGING REPLICA COULD STILL HOLD A RECORD THE LEADER DELETED, OR NOT YET HOLD ONE
+    // IT JUST CREATED
+    try (final ResultSet result = (ResultSet) databaseCommand("query", "sql", "select @rid from " + rid, null, true,
+        (connection, response) -> createResultSet(response))) {
+      return result.hasNext();
+    } catch (final RecordNotFoundException e) {
+      return false;
+    }
+  }
+
+  /**
+   * The RID an INSERT answered. An INSERT a before-create listener vetoed answers no row at all, which used to escape as a bare
+   * {@link NoSuchElementException} out of {@code save()} (issue #10161).
+   */
+  private static RID insertedRID(final ResultSet result, final MutableDocument record) {
+    try (result) {
+      if (!result.hasNext())
+        throw RecordVetoedException.ofCreate(record.getTypeName());
+      return result.next().getIdentity().get();
+    }
   }
 
   protected Map<String, Object> mapArgs(final Object[] args) {
     Map<String, Object> params = null;
     if (args != null && args.length > 0) {
-      if (args.length == 1 && args[0] instanceof Map)
-        params = (Map<String, Object>) args[0];
-      else {
-        params = new HashMap<>();
-        for (final Object o : args) {
-          params.put("" + params.size(), o);
-        }
-      }
+      // same semantics as the embedded engine: every argument is positional, a Map included (issue #9046)
+      params = new HashMap<>();
+      for (final Object o : args)
+        params.put("" + params.size(), o);
     }
     return params;
   }

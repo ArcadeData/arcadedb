@@ -65,6 +65,15 @@ public final class TagFilter {
   }
 
   /**
+   * The values a row's tag is compared with by {@link #eq eq(column, value)}: {@code value} and every other representation a
+   * scan can present the same tag in. A caller that decides a tag equality row by row, rather than through a filter, tests
+   * membership in this set and so selects exactly what the filter would select (issue #9833).
+   */
+  public static Set<Object> equalityForms(final Object value) {
+    return Condition.matchFormsOf(CollectionUtils.singletonSet(value));
+  }
+
+  /**
    * Returns a new TagFilter that ANDs this filter with an additional tag equality condition.
    *
    * @param nonTsColumnIndex zero-based column index excluding the timestamp column
@@ -209,6 +218,19 @@ public final class TagFilter {
 
     static Condition of(final int columnIndex, final Set<Object> values) {
       return new Condition(columnIndex, values, matchFormsOf(values));
+    }
+
+    /**
+     * Whether a tag whose sealed dictionary text is {@code storedText} satisfies this condition: the text is read back
+     * into {@code column}'s declared type first ({@link ColumnDefinition#boxString}), exactly as a row scan presents it.
+     * <p>
+     * ONE row test for every sealed path - the scan, the aggregation push-down and the block-level skip - so they decide
+     * a predicate on the same value. The push-down used to test the raw text instead, which disagreed with the scan
+     * wherever the reading is not the identity: an unset BOOLEAN tag stored as the empty text, for one (issue #10874).
+     * Called once per DISTINCT stored text, never per row.
+     */
+    boolean matchesStored(final ColumnDefinition column, final String storedText) {
+      return matchValues.contains(column.boxString(storedText));
     }
 
     /**

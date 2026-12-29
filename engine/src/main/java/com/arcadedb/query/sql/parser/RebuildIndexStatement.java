@@ -36,6 +36,7 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
@@ -44,14 +45,18 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.IndexBuilder;
+import com.arcadedb.schema.InPlaceIndexRebuild;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.PendingIndexRebuild;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import java.util.logging.Level;
 
 public class RebuildIndexStatement extends DDLStatement {
@@ -67,7 +72,7 @@ public class RebuildIndexStatement extends DDLStatement {
   public               Identifier                  name;
   public               Expression                  key;
   public               Expression                  value;
-  public final         Map<Expression, Expression> settings     = new HashMap<>();
+  public final         Map<Expression, Expression> settings     = new LinkedHashMap<>();
 
   public RebuildIndexStatement() {
   }
@@ -104,6 +109,33 @@ public class RebuildIndexStatement extends DDLStatement {
     }
 
     final Database database = context.getDatabase();
+
+    // The index a truncate dropped and did not create again (issue #14339) is no index of the schema, only its definition: it is
+    // created from it, a failed one included
+    if (!all && !statsOnly && !database.getSchema().existsIndex(name.getValue())) {
+      final LocalSchema localSchema = database.getSchema().getEmbedded();
+      final PendingIndexRebuild pending = localSchema.getPendingIndexRebuild(name.getValue());
+      // the settings of the statement, and the records the build indexed: those of the subtypes too, which an index of a type covers
+      final int pendingBatchSize = batchSize;
+      final int pendingMaxAttempts = maxAttempts;
+      final AtomicLong pendingIndexed = new AtomicLong();
+      if (pending != null && localSchema.rebuildPendingIndex(name.getValue(), builder -> builder.withBatchSize(pendingBatchSize)
+          .withMaxAttempts(pendingMaxAttempts).withCallback((document, totalIndexed) -> pendingIndexed.incrementAndGet()))) {
+        // the index created, found by its family on its properties: its name is not the definition's when another index took it
+        final LocalDocumentType createdOn = localSchema.getTypeOrNull(pending.typeName());
+        final TypeIndex created = createdOn != null ? createdOn.getIndexByProperties(pending.propertyNames(), pending.indexType()) : null;
+        result.setProperty("indexes", List.of(created != null ? created.getName() : name.getValue()));
+        result.setProperty("totalIndexed", pendingIndexed.get());
+        final InternalResultSet rs = new InternalResultSet();
+        rs.add(result);
+        return rs;
+      }
+    }
+
+    // The index a named rebuild targets is resolved here, ahead of the waits and outside the try below (issue #11803): a name
+    // the schema does not have is the caller's mistake, refused with the SchemaException the lookup raises, which the catch
+    // below used to wrap in an IndexException carrying it as its cause - and a refusal with a cause reads as a server fault
+    final Index namedIndex = all ? null : database.getSchema().getIndexByName(name.getValue());
 
     // THE REFUSAL OF #2097 IS GONE FROM HERE, and one mechanism is left where there were two (issue #6303, note b).
     // It tested the DatabaseContext.perThreadBucketSelection thread-local; the barrier below tests thread IDENTITY
@@ -209,12 +241,19 @@ public class RebuildIndexStatement extends DDLStatement {
           if (idx.isAutomatic() && !(idx instanceof TypeIndex))
             targetIndexes.add(idx);
       } else
-        targetIndexes.add(database.getSchema().getIndexByName(name.getValue()));
+        targetIndexes.add(namedIndex);
 
       // REBUILD INDEX * is a bulk repair tool: a single broken index (e.g. an orphaned sub-index whose bucket is
       // gone) must not abort the whole sweep and leave every healthy index un-rebuilt. Record each failure, keep
       // going, and surface the list. A named single-index rebuild keeps failing loudly (rethrown below).
       final List<String> failedIndexes = new ArrayList<>();
+      // reported only when a vector index was rebuilt, so the result of any other rebuild keeps its shape
+      boolean vectorRebuilt = false;
+      long vectorSkipped = 0;
+
+      // the type indexes whose bucket indexes the sweep rebuilt in place, completed once each: the type-wide work of their kind and,
+      // for a UNIQUE one, the check for a key two buckets share
+      final Set<TypeIndex> typeIndexesToComplete = new LinkedHashSet<>();
 
       int stepIndex = 0;
       for (final Index idx : targetIndexes) {
@@ -244,8 +283,9 @@ public class RebuildIndexStatement extends DDLStatement {
             progress.onProgress(stepName, step, targetIndexes.size(), done, recordsTotal);
         };
 
+        final Index rebuilt;
         try {
-          buildIndex(maxAttempts, database, progressCallback, idx, batchSize);
+          rebuilt = buildIndex(maxAttempts, database, progressCallback, idx, batchSize, typeIndexesToComplete);
         } catch (final Exception e) {
           // A named single-index rebuild must still fail loudly; only the '*' sweep tolerates a broken index.
           if (!all)
@@ -261,11 +301,31 @@ public class RebuildIndexStatement extends DDLStatement {
         progress.onProgress(stepName, step, targetIndexes.size(), recordsTotal > 0 ? recordsTotal : stepDone.get(),
             recordsTotal > 0 ? recordsTotal : stepDone.get());
         indexList.add(idx.getName());
+        final long skipped = lastBuildSkippedRecords(rebuilt);
+        if (skipped > -1) {
+          vectorRebuilt = true;
+          vectorSkipped += skipped;
+        }
       }
+      for (final TypeIndex typeIndex : typeIndexesToComplete) {
+        try {
+          InPlaceIndexRebuild.completeBucketRebuilds((DatabaseInternal) database, typeIndex, maxAttempts);
+        } catch (final RuntimeException e) {
+          // as for the rebuild itself: a named rebuild fails loudly, only the '*' sweep reports and goes on
+          if (!all)
+            throw e;
+          failedIndexes.add(typeIndex.getName());
+          LogManager.instance().log(this, Level.SEVERE, "%s", e, e.getMessage());
+        }
+      }
+
       result.setProperty("indexes", indexList);
       if (!failedIndexes.isEmpty())
         result.setProperty("failedIndexes", failedIndexes);
       result.setProperty("totalIndexed", total.get());
+      // the records a vector index rebuild left out, holding no vector of its dimensions (issue #10938)
+      if (vectorRebuilt)
+        result.setProperty("skipped", vectorSkipped);
       result.setProperty("recordsMisplaced", misplaced.get());
 
       // Raise needsRepartition once per affected type and tell the operator how to fix it. Doing
@@ -314,7 +374,7 @@ public class RebuildIndexStatement extends DDLStatement {
     } else {
       final Index idx = database.getSchema().getIndexByName(name.getValue());
       if (idx == null)
-        throw new CommandExecutionException("Index '" + name.getValue() + "' not found");
+        throw new SchemaException("Index '" + name.getValue() + "' not found");
       if (!(idx instanceof final IndexInternal internal))
         throw new CommandExecutionException("Index '" + idx.getName() + "' does not support statistics recomputation");
       if (internal.recomputeStatistics())
@@ -332,14 +392,100 @@ public class RebuildIndexStatement extends DDLStatement {
     return rs;
   }
 
-  private static void buildIndex(final int maxAttempts, Database database, Index.BuildIndexCallback callback, Index idx,
-      final int batchSize) {
+  /**
+   * Puts back the index a failed rebuild dropped (#9254), so the statement that reports an error leaves the schema as it
+   * found it: lookups keep using the index and a UNIQUE index keeps refusing duplicates.
+   * <p>
+   * The index is created again with its own definition. When that is refused too, the cause is the stored data against
+   * the definition (rows with a null key under a strategy that was switched to ERROR after they were stored): the index
+   * is then created with the SKIP strategy, which accepts what the old index held, and the original strategy is set
+   * back on it, which is the state the old index was in. Index.setNullStrategy() is not persisted,
+   * so after a restart a restored index holds the strategy it was created with (SKIP), exactly as the index it replaces
+   * would have. A failure to restore is attached to the original error rather
+   * than raised, so the caller still sees why the rebuild failed.
+   */
+  private static void restoreDroppedIndex(final Database database, final String indexName, final Schema.INDEX_TYPE indexType,
+      final String typeName, final List<String> propertyNames, final LSMTreeIndexAbstract.NULL_STRATEGY nullStrategy,
+      final BiConsumer<LSMTreeIndexAbstract.NULL_STRATEGY, Index.BuildIndexCallback> createIndex, final RuntimeException failure) {
+    boolean created = false;
+    try {
+      try {
+        createIndex.accept(nullStrategy, null);
+        return;
+      } catch (final RuntimeException e) {
+        if (nullStrategy == LSMTreeIndexAbstract.NULL_STRATEGY.SKIP)
+          throw e;
+        // a failed attempt cleans up after itself, so nothing of it is left to drop before trying again
+      }
+      LogManager.instance().log(RebuildIndexStatement.class, Level.WARNING,
+          "Index '%s' cannot be rebuilt with null strategy %s over the stored data: it is restored with SKIP, which is what it "
+              + "held before the rebuild, and the strategy is set back in memory only", null, indexName, nullStrategy);
+      createIndex.accept(LSMTreeIndexAbstract.NULL_STRATEGY.SKIP, null);
+      created = true;
+      // by properties, not by name: a rebuilt bucket index gets a new unique name. And by family: a key index and a COLUMNAR
+      // one can sit on the same properties
+      final TypeIndex restored = ((LocalDocumentType) database.getSchema().getType(typeName)).getIndexByProperties(propertyNames,
+          indexType);
+      for (final IndexInternal onBucket : restored.getIndexesOnBuckets())
+        onBucket.setNullStrategy(nullStrategy);
+    } catch (final RuntimeException restoreError) {
+      failure.addSuppressed(restoreError);
+      LogManager.instance().log(RebuildIndexStatement.class, Level.SEVERE,
+          created ?
+              "Index '%s' was restored after a failed rebuild but its null strategy could not be set back to " + nullStrategy :
+              "Cannot restore index '%s' after a failed rebuild. The index is now missing: create it again", restoreError,
+          indexName);
+    }
+  }
+
+  /**
+   * The records the rebuild that put {@code rebuilt} in place left out because they hold no vector of its dimensions, or -1
+   * when it is no vector index (issue #10938).
+   */
+  private static long lastBuildSkippedRecords(final Index rebuilt) {
+    if (rebuilt instanceof LSMVectorIndex vectorIndex)
+      return vectorIndex.getLastBuildSkippedRecords();
+    if (!(rebuilt instanceof TypeIndex typeIndex) || typeIndex.getType() != Schema.INDEX_TYPE.LSM_VECTOR)
+      return -1;
+    long skipped = 0;
+    for (final Index bucketIndex : typeIndex.getIndexesOnBuckets())
+      if (bucketIndex instanceof LSMVectorIndex vectorIndex)
+        skipped += vectorIndex.getLastBuildSkippedRecords();
+    return skipped;
+  }
+
+  /**
+   * @return the index the rebuild put in place: the same index when rebuilt in place, otherwise a bucket index is re-created under a
+   * new name
+   */
+  private static Index buildIndex(final int maxAttempts, Database database, Index.BuildIndexCallback callback, Index idx,
+      final int batchSize, final Set<TypeIndex> typeIndexesToComplete) {
     if (idx == null)
       throw new CommandExecutionException("Index name is null");
 
     if (!idx.isAutomatic())
       throw new CommandExecutionException(
           "Cannot rebuild index '" + idx.getName() + "' because it's manual and there aren't indications of what to index");
+
+    // IN PLACE whenever it can be (an index of a kind InPlaceRebuildStrategy knows, on a database that is not replicated): every
+    // bucket index gets its new
+    // content the way a full compaction gives it, one bucket at a time, without the database write lock and without ever
+    // dropping the index. A query on another type does not wait for it, the index keeps answering until each bucket's swap,
+    // and a crash at any point reopens with the previous or the new content of every bucket, never without the index. The
+    // drop-and-create below is what is left for the other index kinds, see InPlaceIndexRebuild.
+    final String inPlaceRefusal = InPlaceIndexRebuild.refusal((DatabaseInternal) database, idx);
+    if (inPlaceRefusal == null) {
+      LogManager.instance().log(RebuildIndexStatement.class, Level.FINE, "Index '%s' is rebuilt in place", idx.getName());
+      final Index rebuilt = InPlaceIndexRebuild.rebuild((DatabaseInternal) database, idx, callback, maxAttempts);
+      if (!(idx instanceof TypeIndex)) {
+        final TypeIndex owner = ((IndexInternal) idx).getTypeIndex();
+        if (owner != null)
+          typeIndexesToComplete.add(owner);
+      }
+      return rebuilt;
+    }
+    LogManager.instance().log(RebuildIndexStatement.class, Level.FINE, "Index '%s' is rebuilt by dropping and creating it again: %s",
+        idx.getName(), inPlaceRefusal);
 
     // The async-context refusal of issue #2097 used to live here. It now runs at the top of executeDDL(), the only
     // path that reaches this method, because the async barrier added there (issue #6281) would otherwise deadlock
@@ -392,6 +538,10 @@ public class RebuildIndexStatement extends DDLStatement {
         // reattach to and mints a new one, which - without the name carried through explicitly - always takes the
         // auto-derived form even for an explicitly-named logical index.
         final TypeIndex ownerTypeIndex = typeIndexRebuild ? null : ((IndexInternal) idx).getTypeIndex();
+        // A sub-index on the bucket of a sub type belongs to the index its super type declares, and is re-created through that type:
+        // re-created through the sub type that owns the bucket, it minted a wrapper of the sub type under the declaring index's
+        // name, which took the name over in the schema and left the super type's own buckets out of the index (issue #10734)
+        final String declaringTypeName = ownerTypeIndex != null ? ownerTypeIndex.getTypeName() : typeName;
 
         // For a bucket sub-index, resolve its target bucket BEFORE the destructive drop below, so a truly orphaned
         // index (its bucket gone) is reported without first being deleted. Self-heal a lost association
@@ -427,36 +577,55 @@ public class RebuildIndexStatement extends DDLStatement {
           bucketName = bucket.getName();
         }
 
-        ((DatabaseInternal) database).executeLockingFiles(((IndexInternal) idx).getFileIds(), () -> {
-          database.getSchema().dropIndex(idx.getName());
-          droppedThisAttempt[0] = true;
-
+        // Creates the index with the definition of the one being rebuilt. Used for the rebuild itself and, with the
+        // callback left out, to put the old index back when the rebuild fails (#9254)
+        final Index[] created = new Index[1];
+        final BiConsumer<LSMTreeIndexAbstract.NULL_STRATEGY, Index.BuildIndexCallback> createIndex = (strategy, buildCallback) -> {
           if (typeIndexRebuild) {
             // Preserve the logical index's own name (issue #5791, follow-up to #4732/#4139): without this the
             // builder falls back to the auto-derived "typeName[properties]" form, so a REBUILD silently renames
             // any explicitly-named index and every SEARCH_INDEX / name-based lookup against the old name breaks.
-            database.getSchema().buildTypeIndex(typeName, propertyNames.toArray(new String[propertyNames.size()])).withType(type)
-                .withUnique(unique).withPageSize(pageSize).withCallback(callback).withBatchSize(batchSize)
-                .withMaxAttempts(maxAttempts).withNullStrategy(nullStrategy)
+            //
+            // A replay of the type's own index: an index a super type declares on the same properties (the type was linked to it after
+            // its index was created) must not refuse it once the own index is dropped, or the type loses it (issue #15279)
+            created[0] = database.getSchema().buildTypeIndex(typeName, propertyNames.toArray(new String[propertyNames.size()]))
+                .withType(type).withReplayOfOwnIndex(true).withUnique(unique).withPageSize(pageSize).withCallback(buildCallback)
+                .withBatchSize(batchSize).withMaxAttempts(maxAttempts).withNullStrategy(strategy)
                 .withMetadata(rebuildMetadata)
                 .withIndexName(idx.getName())
                 .create();
 
           } else {
-            database.getSchema()
-                .buildBucketIndex(typeName, bucketName,
-                    propertyNames.toArray(new String[propertyNames.size()])).withType(type).withUnique(unique)
-                .withPageSize(pageSize).withCallback(callback).withBatchSize(batchSize).withMaxAttempts(maxAttempts)
-                .withNullStrategy(nullStrategy)
+            created[0] = database.getSchema()
+                .buildBucketIndex(declaringTypeName, bucketName,
+                    propertyNames.toArray(new String[propertyNames.size()])).withType(type).withPuttingBack(true).withUnique(unique)
+                .withPageSize(pageSize).withCallback(buildCallback).withBatchSize(batchSize).withMaxAttempts(maxAttempts)
+                .withNullStrategy(strategy)
                 .withMetadata(rebuildMetadata)
                 .withIndexName(ownerTypeIndex != null ? ownerTypeIndex.getName() : null)
                 .create();
           }
-          return null;
-        });
+        };
+
+        try {
+          ((DatabaseInternal) database).executeLockingFiles(((IndexInternal) idx).getFileIds(), () -> {
+            database.getSchema().dropIndex(idx.getName());
+            droppedThisAttempt[0] = true;
+            createIndex.accept(nullStrategy, callback);
+            return null;
+          });
+        } catch (final NeedRetryException e) {
+          throw e;
+        } catch (final RuntimeException e) {
+          // The drop and the build are two committed schema changes, so a build that fails for a reason that is not
+          // contention (the stored data refused by the index, #9254) has already cost the type its index
+          if (droppedThisAttempt[0])
+            restoreDroppedIndex(database, idx.getName(), type, typeName, propertyNames, nullStrategy, createIndex, e);
+          throw e;
+        }
 
         // OK
-        return;
+        return created[0];
 
       } catch (NeedRetryException e) {
         if (droppedThisAttempt[0])

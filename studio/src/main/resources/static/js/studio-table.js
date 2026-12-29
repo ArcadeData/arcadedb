@@ -1,3 +1,29 @@
+// The metadata columns, which the table shows at the start (@rid, @type) and at the end (@in, @out) of a row.
+var TABLE_METADATA_COLUMNS = ["@rid", "@type", "@cat", "@props", "@in", "@out"];
+
+// The column names of a result, in the order the table shows them: @rid and @type first, the other columns in the order they
+// first appear in a row, @in and @out last. A column is a property name, which is free-form: it may be `constructor`,
+// `toString` or `__proto__`, so the names are kept in a Set: in a plain object the members of Object.prototype already answer
+// truthy, and a column with one of those names was never created.
+function tableColumnNames(records) {
+  const seen = new Set();
+  for (const row of records) for (const name of Object.keys(row)) seen.add(name);
+
+  const ordered = [];
+  if (seen.has("@rid")) ordered.push("@rid");
+  if (seen.has("@type")) ordered.push("@type");
+  for (const name of seen) if (!TABLE_METADATA_COLUMNS.includes(name)) ordered.push(name);
+  if (seen.has("@in")) ordered.push("@in");
+  if (seen.has("@out")) ordered.push("@out");
+  return ordered;
+}
+
+// The value a row holds under a column name, or undefined when the row has no such column: a row that lacks `constructor`
+// must not answer with Object's constructor function.
+function tableCellValue(row, name) {
+  return Object.prototype.hasOwnProperty.call(row, name) ? row[name] : undefined;
+}
+
 function renderTable() {
   if (globalResultset == null) return;
 
@@ -23,6 +49,8 @@ function renderTable() {
 
   if (tableFitInPage == true) $("#result").css({ width: "100%", "min-width": "", "table-layout": "fixed", "white-space": "normal" });
   else $("#result").css({ width: "max-content", "min-width": "100%", "table-layout": "auto", "white-space": "nowrap" });
+  // A new render rebuilds the header, so the column widths the user dragged are gone
+  $("#result").removeClass("col-resized").toggleClass("truncate-cells", tableTruncateColumns == true);
 
   let tablePageLength = parseInt(globalStorageLoad("table.pageLength"));
   if (isNaN(tablePageLength)) tablePageLength = 20;
@@ -35,28 +63,9 @@ function renderTable() {
 
   var tableColumns = [];
   var tableRecords = [];
-  var metadataColumns = ["@rid", "@type", "@cat", "@props", "@in", "@out"];
 
   if (globalResultset.records.length > 0) {
-    let columns = {};
-    for (let i in globalResultset.records) {
-      let row = globalResultset.records[i];
-
-      for (let p in row) {
-        if (!columns[p]) columns[p] = true;
-      }
-    }
-
-    let orderedColumns = [];
-    if (columns["@rid"]) orderedColumns.push("@rid");
-    if (columns["@type"]) orderedColumns.push("@type");
-
-    for (let colName in columns) {
-      if (!metadataColumns.includes(colName)) orderedColumns.push(colName);
-    }
-
-    if (columns["@in"]) orderedColumns.push("@in");
-    if (columns["@out"]) orderedColumns.push("@out");
+    let orderedColumns = tableColumnNames(globalResultset.records);
 
     for (let i in orderedColumns) {
       if (orderedColumns[i] == "@rid" || orderedColumns[i] == "@in" || orderedColumns[i] == "@out")
@@ -70,6 +79,14 @@ function renderTable() {
         tableColumns.push({
           title: escapeHtml(orderedColumns[i]),
           defaultContent: "",
+          // A long value is cut by the cell's width (CSS), so resizing the column shows more of it; the whole value is in the tooltip.
+          // Every string cell has it: the stylesheet cuts by width (30ch), not by a count of characters, so a short value of wide glyphs
+          // is cut too. cellData is the value already passed through escapeHtml() (see the rows below), so parsing it as HTML only turns
+          // the entities back into text and creates no element, and a value with no "&" has none to turn back.
+          createdCell: function (td, cellData) {
+            if (!tableTruncateColumns || typeof cellData !== "string") return;
+            td.title = cellData.indexOf("&") < 0 ? cellData : $("<div/>").html(cellData).text();
+          },
           // Use explicit text rendering to properly display special characters (#1602)
           render: function (data, type, full) {
             if (type === "display" || type === "filter") {
@@ -82,7 +99,7 @@ function renderTable() {
         });
     }
 
-    if (Object.keys(columns).length == 0) return;
+    if (orderedColumns.length == 0) return;
 
     for (let i in globalResultset.records) {
       let row = globalResultset.records[i];
@@ -90,16 +107,14 @@ function renderTable() {
       let record = [];
       for (let i in orderedColumns) {
         let colName = orderedColumns[i];
-        let value = row[colName];
+        let value = tableCellValue(row, colName);
 
         if (colName == "@rid" && value != null) {
           //RID
-          value = "<a class='link' onclick=\"openRecordEditorFromTable('" + value + "')\">" + value + "</a>";
+          value = "<a class='link'" + studioAction("openRecordEditorFromTable", [value]) + ">" + escapeHtml(value) + "</a>";
         } else if ((colName == "@in" || colName == "@out") && typeof value === "string" && value.charAt(0) === "#") {
           //RID reference (edges only; on vertices these are numeric counts)
-          value = "<a class='link' onclick=\"openRecordEditorFromTable('" + value + "')\">" + value + "</a>";
-        } else if (value != null && (typeof value === "string" || value instanceof String) && value.toString().length > 30) {
-          if (tableTruncateColumns) value = value.toString().substr(0, 30) + "...";
+          value = "<a class='link'" + studioAction("openRecordEditorFromTable", [value]) + ">" + escapeHtml(value) + "</a>";
         }
 
         if (value == null) value = "<null>";
@@ -130,7 +145,6 @@ function renderTable() {
         { extend: "copy", text: "<i class='fas fa-copy'></i> Copy" },
         { extend: "excel", text: "<i class='fas fa-file-excel'></i> Excel" },
         { extend: "csv", text: "<i class='fas fa-file-csv'></i> CSV" },
-        { extend: "pdf", text: "<i class='fas fa-file-pdf'></i> PDF", orientation: "landscape" },
         { extend: "print", text: "<i class='fas fa-print'></i> Print", orientation: "landscape" },
       ],
       initComplete: function () {
@@ -142,7 +156,7 @@ function renderTable() {
         // Build custom export dropdown (defer to ensure buttons are in DOM)
         setTimeout(function () {
           let exportHtml = "<div class='dt-export-dropdown'>";
-          exportHtml += "<button class='dt-export-btn' onclick='toggleExportMenu(this)' title='Export'><i class='fa fa-arrow-up-from-bracket'></i></button>";
+          exportHtml += "<button class='dt-export-btn'" + studioAction("toggleExportMenu", [STUDIO_ARG_THIS]) + " title='Export'><i class='fa fa-arrow-up-from-bracket'></i></button>";
           exportHtml += "<div class='dt-export-menu'></div>";
           exportHtml += "</div>";
 
@@ -165,7 +179,7 @@ function renderTable() {
 
           // Fullscreen toggle: insert before search so that with float:right it lands on the rightmost edge
           let fullscreenHtml = "<div class='dt-fullscreen-wrapper'>";
-          fullscreenHtml += "<button id='toggleTableFullscreenBtn' type='button' class='dt-fullscreen-btn fullscreen-toggle-btn' onclick='toggleWorkareaFullscreen()' title='Maximize'>";
+          fullscreenHtml += "<button id='toggleTableFullscreenBtn' type='button' class='dt-fullscreen-btn fullscreen-toggle-btn'" + studioAction("toggleWorkareaFullscreen") + " title='Maximize'>";
           fullscreenHtml += "<i class='fa fa-expand'></i><i class='fa fa-compress'></i>";
           fullscreenHtml += "</button></div>";
           let fullscreenEl = $(fullscreenHtml);

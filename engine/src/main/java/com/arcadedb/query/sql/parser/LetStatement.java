@@ -20,35 +20,55 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.query.OperationType;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.InternalResultSet;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 public class LetStatement extends SimpleExecStatement {
   public Identifier variableName;
   public Statement  statement;
   public Expression expression;
 
+  /**
+   * The items of a LET that assigns more than one variable: {@code LET $a = 1, $b = 2}. The first item is in the fields above,
+   * the ones after it are here. They used to be dropped in silence, so the second variable stayed undefined and every read of it
+   * answered null (issue #14045).
+   */
+  public final List<LetItem> additionalItems = new ArrayList<>();
+
   public LetStatement() {
   }
 
   @Override
   public ResultSet executeSimple(final CommandContext context) {
-    final String varName = SQLQueryEngine.validateVariableName(variableName.getStringValue());
+    assign(variableName, expression, statement, context);
+    for (final LetItem item : additionalItems)
+      assign(item.getVarName(), item.getExpression(), item.getQuery(), context);
+    return new InternalResultSet();
+  }
+
+  /** Assigns one variable of a LET, the first one or any of the ones after it. */
+  private void assign(final Identifier name, final Expression expr, final Statement stmt, final CommandContext context) {
+    final String varName = SQLQueryEngine.validateVariableName(name.getStringValue());
 
     Object result;
-    if (expression != null) {
-      result = expression.execute((Result) null, context);
+    if (expr != null) {
+      result = expr.execute((Result) null, context);
     } else {
       final Map<String, Object> params = context.getInputParameters();
-      result = statement.execute(context.getDatabase(), params, context);
+      result = stmt.execute(context.getDatabase(), params, context);
     }
     if (result instanceof ResultSet set) {
       final List<Result> list = new ArrayList<>();
@@ -58,6 +78,7 @@ public class LetStatement extends SimpleExecStatement {
     }
 
     if (context != null) {
+      holdOnBudget(context, varName, result);
       final CommandContext varContext = context.getContextDeclaredVariable(varName);
       if (varContext != null)
         varContext.setVariable(varName, result);
@@ -65,7 +86,15 @@ public class LetStatement extends SimpleExecStatement {
         // SET IN THE CURRENT CONTEXT
         context.setVariable(varName, result);
     }
-    return new InternalResultSet();
+  }
+
+  private static void holdOnBudget(final CommandContext context, final String varName, final Object value) {
+    if (!QueryHeapBudget.isEnabled())
+      return;
+    final long bytes = value instanceof String || value instanceof Collection<?> || value instanceof Map<?, ?> ?
+        ExpressionHeapLimit.weigh(value) :
+        0L;
+    context.getQueryHeapTracker().holdVariable(varName, bytes < ExpressionHeapLimit.SMALL_BYTES ? 0L : bytes);
   }
 
   @Override
@@ -74,9 +103,20 @@ public class LetStatement extends SimpleExecStatement {
     variableName.toString(params, builder);
     builder.append(" = ");
     if (statement != null) {
+      // a statement that other items follow is printed in parentheses: bare, the comma after it would read as the next
+      // projection (or the next target) of that statement rather than as the next item of this LET
+      final boolean parenthesize = !additionalItems.isEmpty();
+      if (parenthesize)
+        builder.append('(');
       statement.toString(params, builder);
+      if (parenthesize)
+        builder.append(')');
     } else {
       expression.toString(params, builder);
+    }
+    for (final LetItem item : additionalItems) {
+      builder.append(", ");
+      item.toString(params, builder);
     }
   }
 
@@ -86,6 +126,8 @@ public class LetStatement extends SimpleExecStatement {
     result.variableName = variableName == null ? null : variableName.copy();
     result.statement = statement == null ? null : statement.copy();
     result.expression = expression == null ? null : expression.copy();
+    for (int i = 0; i < additionalItems.size(); i++)
+      result.additionalItems.add(additionalItems.get(i).copy());
     return result;
   }
 
@@ -102,6 +144,8 @@ public class LetStatement extends SimpleExecStatement {
       return false;
     if (!Objects.equals(statement, that.statement))
       return false;
+    if (!Objects.equals(additionalItems, that.additionalItems))
+      return false;
     return Objects.equals(expression, that.expression);
   }
 
@@ -110,6 +154,7 @@ public class LetStatement extends SimpleExecStatement {
     int result = variableName != null ? variableName.hashCode() : 0;
     result = 31 * result + (statement != null ? statement.hashCode() : 0);
     result = 31 * result + (expression != null ? expression.hashCode() : 0);
+    result = 31 * result + additionalItems.hashCode();
     return result;
   }
 
@@ -117,12 +162,48 @@ public class LetStatement extends SimpleExecStatement {
     return variableName;
   }
 
+  /** The names of every variable this LET assigns, the first one and the ones after it. */
+  public List<String> getVariableNames() {
+    final List<String> names = new ArrayList<>();
+    if (variableName != null)
+      names.add(variableName.getStringValue());
+    for (final LetItem item : additionalItems)
+      names.add(item.getVarName().getStringValue());
+    return names;
+  }
+
   @Override
-  public boolean isIdempotent() {
-    if (statement != null)
-      return statement.isIdempotent();
-    // expressions (literals, variable references, method calls) do not write data
+  public boolean refersToParent() {
+    if (statement != null ? statement.refersToParent() : expression != null && expression.refersToParent())
+      return true;
+    for (int i = 0; i < additionalItems.size(); i++) {
+      final LetItem item = additionalItems.get(i);
+      if (item.getQuery() != null ? item.getQuery().refersToParent() : item.getExpression() != null && item.getExpression().refersToParent())
+        return true;
+    }
+    return false;
+  }
+
+  /**
+   * The assignment writes nothing itself; what it evaluates - a statement, or an expression that can be a parenthesized
+   * INSERT, DELETE or CREATE TYPE - is nested in it and classified with it (issue #9628).
+   */
+  @Override
+  protected boolean isIdempotentItself() {
     return true;
   }
+
+  /** No operation of its own: the right-hand side, nested in this statement, contributes its own (issue #9628). */
+  @Override
+  protected Set<OperationType> getOperationTypesItself() {
+    return Set.of();
+  }
+
+  /** Setting a variable returns nothing. */
+  @Override
+  public boolean returnsAcknowledgementOnly() {
+    return true;
+  }
+
 }
 /* JavaCC - OriginalChecksum=cc646e5449351ad9ced844f61b687928 (do not edit this line) */

@@ -32,6 +32,7 @@ import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.engine.PaginatedComponentFile;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Type;
 
 import java.io.File;
@@ -77,7 +78,10 @@ import java.util.logging.Level;
  * separately means the data pages never conflict with the dictionary tail page, and the in-RAM
  * mapping is published only after that commit succeeds, so a failed commit leaves RAM and disk
  * agreeing. The converse - a committed id whose data transaction then rolls back - leaves an unused
- * entry, which is harmless because the dictionary is append-only and ids are never reused.
+ * entry, which is harmless because the dictionary is append-only and ids are never reused. Before, and
+ * not inside, the data transaction (issue #12807): nested in it, a batch carrying a value never seen
+ * before needed one more level of nesting than any other append, and a script's {@code BEGIN} under the
+ * HTTP command handler's transaction went past the limit of 3.
  * <p>
  * <b>Steady state is free.</b> After warm-up every value is already known, so an append does a
  * lookup pass and no transaction at all.
@@ -211,6 +215,8 @@ public class TimeSeriesTagDictionary extends PaginatedComponent {
     if (mutableFormatVersion < TimeSeriesBucket.VERSION_DICTIONARY_TAGS || !hasDictionaryColumns(columns))
       return null;
 
+    // the dictionary file is named after the type
+    LocalTimeSeriesType.checkValidName(typeName);
     final String name = typeName + NAME_SUFFIX;
     final LocalSchema schema = (LocalSchema) database.getSchema();
 
@@ -256,7 +262,7 @@ public class TimeSeriesTagDictionary extends PaginatedComponent {
       // The component was absent from the schema but its file already carries an initialised header.
       // Adopt what is there: writing a fresh header would silently reset the id space and orphan every
       // id already stored in a data page. The test is on the header itself and not on getTotalPages(),
-      // which under-reports for as long as the pages sit in the flush queue (issue #6198).
+      // which counts only the pages this instance has seen (issue #6198).
       dictionary.load(header);
     else {
       dictionary.initHeaderPage();
@@ -340,7 +346,7 @@ public class TimeSeriesTagDictionary extends PaginatedComponent {
     // A read transaction of our own, so this can be called from inside a scan. It must be the only one
     // rolled back at the end: load() is reachable from resolveMiss() mid-query, and discarding the
     // caller's transaction there would abort the very scan that asked for the value.
-    database.begin();
+    final OwnTransaction readTransaction = OwnTransaction.begin(database);
     try {
       final TransactionContext tx = database.getTransaction();
 
@@ -380,8 +386,7 @@ public class TimeSeriesTagDictionary extends PaginatedComponent {
       this.dataPageCount = pages;
       this.loaded = true;
     } finally {
-      if (database.isTransactionActive())
-        database.rollback();
+      readTransaction.rollbackIfMine();
     }
 
     // The file demonstrably holds these pages, whatever this instance's counter was seeded with. This
@@ -428,8 +433,11 @@ public class TimeSeriesTagDictionary extends PaginatedComponent {
     if (id >= 0 && id < values.length && values[id] != null)
       return values[id];
 
-    // An id inside what is already loaded is not a staleness miss, and reloading cannot conjure it.
-    if (id < 0 || id <= entryCount)
+    // Not "an id at or below entryCount is loaded already" (issue #10868): an id this instance's map has no value for is a miss
+    // wherever it falls, and only the header can say whether the pages hold it. A count kept beside the map is a claim about
+    // the map, and one interning over pages that grew from outside used to make it cover ids the map never received, which turned
+    // the self-heal off for good.
+    if (id < 0)
       return null;
 
     try {
@@ -460,11 +468,12 @@ public class TimeSeriesTagDictionary extends PaginatedComponent {
    * been stored here".
    * <p>
    * <b>The header page is the authority, not {@link #getTotalPages()}</b> (issue #6198). That counter is
-   * per-instance: it is seeded from the physical file size at construction and afterwards only the
-   * component <em>registered with the schema</em> gets it bumped at commit. So an instance built over a
-   * file whose committed pages are still in the flush queue reads zero pages for a file that holds
-   * several, and gating on it conflated "this instance has loaded nothing" with "the file holds
-   * nothing" - disabling the self-heal in {@link #resolveMiss} exactly in the state it exists for, and
+   * per-instance: it is seeded at construction, from the file and (since issue #12101) the flush queue,
+   * and afterwards only the component <em>registered with the schema</em> gets it bumped at commit. So an
+   * instance built before another one committed pages reads fewer pages than the file holds (before issue
+   * #12101, zero for a file whose pages were all still in the flush queue), and gating on it conflated
+   * "this instance has loaded nothing" with "the file holds nothing" - disabling the self-heal in
+   * {@link #resolveMiss} exactly in the state it exists for, and
    * letting {@link #openOrCreate} write a fresh header over a populated file. Reading page 0 has neither
    * blind spot: the read cache and the flush queue sit in front of the disk, so a committed page is
    * visible whether or not it has reached the file, and the magic tells an initialised header from a
@@ -517,16 +526,21 @@ public class TimeSeriesTagDictionary extends PaginatedComponent {
     internLock.lock();
     try {
       // Re-check under the lock: another shard may have interned these while we were queued.
-      final List<String> toAdd = new ArrayList<>();
-      final Set<String> pending = new HashSet<>();
-      for (final String value : values) {
-        if (value == null || value.isEmpty() || idByValue.containsKey(value))
-          continue;
-        if (pending.add(value))
-          toAdd.add(value);
-      }
+      List<String> toAdd = notYetInterned(values);
       if (toAdd.isEmpty())
         return;
+
+      // Pages that grew from outside this instance (issue #10868) - an HA follower receives them through the Raft WAL, and interns
+      // once it is promoted - hold values this instance's map does not: a value only they hold would be interned a SECOND time,
+      // under a new id, against the cardinality cap. The header says whether there are any, at the cost of one cached page read,
+      // paid only by a batch that carries a value this instance has never seen.
+      final StoredHeader header = readStoredHeader();
+      if (header != null && header.entryCount() > entryCount) {
+        load(header);
+        toAdd = notYetInterned(values);
+        if (toAdd.isEmpty())
+          return;
+      }
 
       if (entryCount + toAdd.size() > maxSize)
         throw new IllegalStateException(
@@ -548,9 +562,9 @@ public class TimeSeriesTagDictionary extends PaginatedComponent {
 
       // Route through the wrapped database so the pages are shipped to followers under HA.
       final DatabaseInternal db = database.getWrappedDatabaseInstance();
-      // See initHeaderPage(): roll back only our own transaction, never a caller's. This one usually IS nested -
-      // the ingest path calls it from inside the append transaction - which is exactly the case a failed commit
-      // used to charge to the caller (issue #7732).
+      // See initHeaderPage(): roll back only our own transaction, never a caller's. This one is nested whenever the append is
+      // reached from inside a transaction of the caller's - a script's BEGIN, the HTTP command handler's - which is exactly the
+      // case a failed commit used to charge to the caller (issue #7732).
       final OwnTransaction tx = OwnTransaction.begin(db);
       final int[] appended;
       try {
@@ -564,11 +578,29 @@ public class TimeSeriesTagDictionary extends PaginatedComponent {
       }
 
       // Publish to RAM only now: before the commit, disk is the single source of truth, so a failed
-      // commit leaves nothing to undo.
-      publish(appended[0], appended[1], toAdd);
+      // commit leaves nothing to undo. The new ids follow what this instance holds, unless entries landed from outside between the
+      // check above and the append (issue #10868): publishing then would leave the ids in between unmapped, so the mapping is
+      // rebuilt from the pages instead, which holds them and these alike.
+      if (appended[0] - 1 == entryCount)
+        publish(appended[0], appended[1], toAdd);
+      else
+        load();
     } finally {
       internLock.unlock();
     }
+  }
+
+  /** The values of {@code values} this instance holds no id for, each once, in the order they come. */
+  private List<String> notYetInterned(final Collection<String> values) {
+    final List<String> toAdd = new ArrayList<>();
+    final Set<String> pending = new HashSet<>();
+    for (final String value : values) {
+      if (value == null || value.isEmpty() || idByValue.containsKey(value))
+        continue;
+      if (pending.add(value))
+        toAdd.add(value);
+    }
+    return toAdd;
   }
 
   /**

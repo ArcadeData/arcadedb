@@ -157,13 +157,14 @@ class RemoteDatabaseTest {
   }
 
   @Test
-  void mapArgsWithSingleMap() {
+  void mapArgsWithSingleMapIsOnePositionalArgument() {
     final Map<String, Object> params = new HashMap<>();
     params.put("name", "test");
     params.put("value", 42);
 
     final Map<String, Object> result = database.mapArgs(new Object[]{params});
-    assertThat(result).isEqualTo(params);
+    assertThat(result).hasSize(1);
+    assertThat(result.get("0")).isEqualTo(params);
   }
 
   @Test
@@ -223,6 +224,31 @@ class RemoteDatabaseTest {
     database.setSessionId(null);
 
     assertThat(database.getUrl("command")).isEqualTo("http://localhost:2480/api/v1/command");
+    assertThat(database.isTransactionActive()).isFalse();
+  }
+
+  // Issue #13330: the pin of a remote transaction does not depend on the strategy
+
+  @Test
+  void roundRobinUrlUsesTheTransactionServerDuringActiveSession() {
+    database.setConnectionStrategy(RemoteHttpComponent.CONNECTION_STRATEGY.ROUND_ROBIN);
+    database.setStickyTransactionServer(new Pair<>("replica-pod", 2480));
+    database.setSessionId("test-session-id");
+
+    assertThat(database.getUrl("commit")).isEqualTo("http://replica-pod:2480/api/v1/commit");
+    assertThat(database.isTransactionActive()).isTrue();
+  }
+
+  @Test
+  void roundRobinSessionClearReleasesTheTransactionServer() {
+    database.setConnectionStrategy(RemoteHttpComponent.CONNECTION_STRATEGY.ROUND_ROBIN);
+    database.setStickyTransactionServer(new Pair<>("replica-pod", 2480));
+    database.setSessionId("test-session-id");
+    assertThat(database.getUrl("commit")).contains("replica-pod");
+
+    database.setSessionId(null);
+
+    assertThat(database.getUrl("commit")).isEqualTo("http://localhost:2480/api/v1/commit");
     assertThat(database.isTransactionActive()).isFalse();
   }
 
@@ -469,7 +495,7 @@ class RemoteDatabaseTest {
    * httpCommand() and must capture response headers on their own.
    */
   private void withHttpServer(final List<StubResponse> responses, final ServerAction action) throws Exception {
-    try (final ServerSocket serverSocket = new ServerSocket(0)) {
+    try (final ServerSocket serverSocket = LoopbackStubListener.bind()) {
       final int port = serverSocket.getLocalPort();
 
       final Thread serverThread = new Thread(() -> {

@@ -19,6 +19,8 @@
 package com.arcadedb.mcp.tools;
 
 import com.arcadedb.mcp.MCPConfiguration;
+import com.arcadedb.mcp.MCPRefusalException;
+import com.arcadedb.mcp.MCPToolArgumentException;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
@@ -33,6 +35,8 @@ public class ProfilerStartTool {
   public static JSONObject getDefinition() {
     return new JSONObject()
         .put("name", "profiler_start")
+        // Destructive: starting a session discards the results of the previous one
+        .put("annotations", MCPToolUtils.annotations("Start the query profiler", false, true, false, false))
         .put("description",
             """
             Start the query profiler to capture query execution data. \
@@ -55,7 +59,7 @@ public class ProfilerStartTool {
   public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
       final MCPConfiguration config) {
     if (!config.isAllowAdmin())
-      throw new SecurityException("Admin operations are not allowed by MCP configuration");
+      throw new MCPRefusalException("Admin operations are not allowed by MCP configuration");
 
     // allowAdmin is a deployment-wide switch, not an authorization decision: it says the MCP transport MAY expose
     // admin operations, never that THIS caller may invoke them. Without the per-caller check any allowed MCP user
@@ -63,11 +67,11 @@ public class ProfilerStartTool {
     MCPToolUtils.checkServerAdmin(user, "profiler_start");
 
     final ServerQueryProfiler profiler = server.getQueryProfiler();
-    final int timeout = args.getInt("timeoutSeconds", DEFAULT_TIMEOUT_SECONDS);
+    final int timeout = MCPToolUtils.intArgument(args, "timeoutSeconds", DEFAULT_TIMEOUT_SECONDS);
     // The declared schema range is advisory - the MCP client is the one that would enforce it - so re-check it
     // here, as every sibling tool does with its own window (issue #6762).
     if (timeout < 1 || timeout > MAX_TIMEOUT_SECONDS)
-      throw new IllegalArgumentException("'timeoutSeconds' must be between 1 and " + MAX_TIMEOUT_SECONDS);
+      throw new MCPToolArgumentException("'timeoutSeconds' must be between 1 and " + MAX_TIMEOUT_SECONDS);
 
     if (profiler.isRecording()) {
       final JSONObject result = new JSONObject();

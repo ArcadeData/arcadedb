@@ -25,6 +25,7 @@ import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.WhereClause;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.Iterator;
 import java.util.NoSuchElementException;
@@ -39,6 +40,11 @@ import java.util.logging.Level;
  * for it. This step used to carry a second "column projection push-down" phase that pre-extracted the SELECT-listed
  * columns into the row instead; it was unreachable by construction and has been removed - see issue #5756 and the note
  * on {@code SelectExecutionPlanner#handleTypeAsTarget}.
+ * <p>
+ * A candidate the WHERE clause rejects is pointed at the next record instead of being replaced (issue #10655), so an
+ * expression evaluated by the clause - a custom SQL function included - must not keep the row it is given (or
+ * {@code $current}) past its own evaluation: a row kept that way would answer a later record. Values read from it are
+ * unaffected.
  */
 public class ScanWithFilterStep extends AbstractExecutionStep {
 
@@ -53,6 +59,10 @@ public class ScanWithFilterStep extends AbstractExecutionStep {
   private       int         toPage        = -1;
 
   private Iterator<Record> iterator;
+  // #10655: the last candidate the WHERE clause rejected, which the next record reuses instead of a new ResultInternal.
+  // This relies on WHERE evaluation not keeping a reference to the row ($current) past its own evaluation: whatever
+  // kept one would see the next record once the row is re-pointed. Values read from the row are unaffected
+  private ResultInternal   rejectedCandidate;
 
   public ScanWithFilterStep(final int bucketId, final WhereClause whereClause, final CommandContext context) {
     super(context);
@@ -86,12 +96,10 @@ public class ScanWithFilterStep extends AbstractExecutionStep {
     final long begin = context.isProfiling() ? System.nanoTime() : 0;
     try {
       if (iterator == null) {
-        if (fromPage > -1)
-          iterator = ((LocalBucket) context.getDatabase().getSchema().getBucketById(bucketId)).iterator(fromPage, toPage);
-        else if (FetchFromClusterExecutionStep.ORDER_DESC == order)
-          iterator = context.getDatabase().getSchema().getBucketById(bucketId).inverseIterator();
-        else
-          iterator = context.getDatabase().getSchema().getBucketById(bucketId).iterator();
+        // The scan starts and ends at the pages the @rid bounds of the WHERE name (issue #14290)
+        iterator = RidPageRange.open(context.getDatabase().getSchema().getBucketById(bucketId),
+            RidPageRange.boundsOf(whereClause.getBaseExpression()), fromPage, toPage,
+            FetchFromClusterExecutionStep.ORDER_DESC == order, context);
       }
 
       return new ResultSet() {
@@ -105,8 +113,12 @@ public class ScanWithFilterStep extends AbstractExecutionStep {
             final Record record = iterator.next();
             totalFetched++;
 
-            // Evaluate WHERE on the document itself: every field access is lazily deserialized on demand
-            final ResultInternal candidate = new ResultInternal(record);
+            // Evaluate WHERE on the document itself: every field access is lazily deserialized on demand. A candidate the
+            // clause rejected is pointed at this record rather than replaced (#10655): only a match leaves the scan
+            ResultInternal candidate = rejectedCandidate;
+            if (candidate == null || !candidate.rewrapElement(record))
+              candidate = new ResultInternal(record);
+            rejectedCandidate = null;
 
             // Set $current before WHERE evaluation so method calls (e.g. split()) resolve correctly
             context.setVariable("current", candidate);
@@ -119,11 +131,14 @@ public class ScanWithFilterStep extends AbstractExecutionStep {
                 return;
               }
               totalFiltered++;
+              rejectedCandidate = candidate;
             } finally {
               if (context.isProfiling())
                 cost += System.nanoTime() - filterBegin;
             }
           }
+          // THE SCAN IS OVER: A FINISHED STEP DOES NOT KEEP THE LAST REJECTED RECORD REACHABLE
+          rejectedCandidate = null;
           warnIfRecordsSkipped();
         }
 
@@ -173,6 +188,13 @@ public class ScanWithFilterStep extends AbstractExecutionStep {
           "Scan of bucket %d skipped %d record(s) that could not be read (corrupted or a broken multi-page chain); "
               + "the result may be incomplete, run CHECK DATABASE to investigate", bucketId, skipped);
     }
+  }
+
+  @Override
+  public void close() {
+    // A SCAN STOPPED BEFORE ITS END (A LIMIT, A FAILURE) GIVES ITS READ-AHEAD BACK TO THE POOL NOW, NOT WHEN IT IS COLLECTED
+    ScanPressureReporter.release(iterator);
+    super.close();
   }
 
   @Override

@@ -18,6 +18,8 @@
  */
 package com.arcadedb.engine;
 
+import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.ConfigurationException;
@@ -40,7 +42,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 
 public class WALFile extends LockContext {
@@ -69,9 +73,26 @@ public class WALFile extends LockContext {
   private volatile FileLock         lock;
   private volatile boolean          active            = true;
   private volatile boolean          open;
+  // Writes appended without the flush their commit asked for, owed by a group commit (see markUnsynced)
+  private volatile boolean          unsynced;
+  // AtomicBoolean: a pass takes the request with ONE getAndSet, so a request raised meanwhile belongs either to this pass or
+  // to the next, never lost between a read and a separate clear
+  private final    AtomicBoolean    syncMetaData      = new AtomicBoolean();
   private final    AtomicInteger    pagesToFlush      = new AtomicInteger();
+  // Commits written here whose second columnar mark has not run yet: the file is not dropped meanwhile (see columnarMarksStarted)
+  private final    AtomicInteger    pendingColumnarMarks = new AtomicInteger();
+  // The retire epoch the transaction manager stamped when the file left the active pool (#11352): Long.MAX_VALUE until then
+  private volatile long             retireEpoch          = Long.MAX_VALUE;
   private          long             statsPagesWritten = 0;
   private          long             statsBytesWritten = 0;
+  /** Transactions whose record this file forced at commit, in their own write (issue #11746). */
+  private          long             statsForcedWrites = 0;
+  // #10234: WHEN THIS FILE WAS OPENED OR LAST WRITTEN, SO THE HOUSEKEEPING CAN RELEASE A FILE NOBODY WRITES ANY MORE
+  private volatile long             lastWriteTime     = System.currentTimeMillis();
+  /** Appends so far, raised after each one under the file's monitor; {@link #forced} is the value the last successful force covered. */
+  private volatile long             appends;
+  private final    AtomicLong       forced            = new AtomicLong();
+  private volatile boolean          forceFailed;
   // #8139: THROTTLES THE REOPEN DIAGNOSTIC, WHICH A RECOVERY SCAN ON AN INTERRUPTED THREAD HITS ONCE PER READ
   private final    ChannelReopenLog reopenLog         = new ChannelReopenLog();
 
@@ -90,9 +111,16 @@ public class WALFile extends LockContext {
     public int    pageNumber;
     public int    changesFrom;
     public int    changesTo;
+    /** The bytes of the delta. Can be a view of the entry it came with: read through {@link #writeTo}, not from its whole array. */
     public Binary currentContent;
     public int    currentPageVersion;
     public int    currentPageSize;
+
+    /** Writes the delta to the page it belongs to. */
+    public void writeTo(final MutablePage page) {
+      page.writeByteArray(changesFrom - BasePage.PAGE_HEADER_SIZE, currentContent.getContent(), currentContent.getContentBeginOffset(),
+          currentContent.size());
+    }
 
     @Override
     public String toString() {
@@ -106,6 +134,14 @@ public class WALFile extends LockContext {
     this.channel = file.getChannel();
     this.open = true;
     this.lock = acquireLock();
+    // round 3 Minor 1: content this process did not append (a replay input) was never forced by it: dirty for forceIfDirty
+    long size;
+    try {
+      size = channel.size();
+    } catch (final IOException e) {
+      size = 1;
+    }
+    this.appends = size > 0 ? 1 : 0;
   }
 
   /**
@@ -270,16 +306,116 @@ public class WALFile extends LockContext {
    */
   void force(final boolean metaData) throws IOException {
     try {
-      channel.force(metaData);
+      FileUtils.force(channel, metaData);
     } catch (final ClosedChannelException e) {
       retryAfterReopen(e, "force", () -> {
-        channel.force(metaData);
+        FileUtils.force(channel, metaData);
         return null;
       });
     }
   }
 
+  /**
+   * Records that a transaction was appended to this file without the flush its commit asks for, which a group commit owes
+   * it ({@link TransactionManager#awaitWALDurable(long)}). Only ever raised by that path.
+   */
+  void markUnsynced(final boolean metaData) {
+    // the metadata request is raised BEFORE the pending flag: see syncIfUnsynced for why that order makes lowering it safe
+    if (metaData)
+      syncMetaData.set(true);
+    unsynced = true;
+  }
+
+  /**
+   * Flushes the writes {@link #markUnsynced} recorded, if any. Both flags are lowered BEFORE the flush, the pending one first:
+   * a write marked after either was lowered raises it again for the next pass, and one marked before is covered by this
+   * flush, with its metadata when it asked for it (it raised the metadata request before the pending flag that this pass
+   * lowered). So nothing is lost, at worst flushed twice, and a file stops paying full flushes once its writes stop asking.
+   */
+  void syncIfUnsynced() throws IOException {
+    if (!unsynced)
+      return;
+    unsynced = false;
+    final boolean metaData = syncMetaData.getAndSet(false);
+    if (!open) {
+      // close() leaves the flags raised only when its own flush of them failed: these writes are NOT durable, and reporting
+      // the file flushed would let the pass acknowledge them
+      markUnsynced(metaData);
+      throw new IOException("WAL file '" + filePath + "' was closed with writes that could not be flushed");
+    }
+    try {
+      force(metaData);
+    } catch (final IOException | RuntimeException e) {
+      // still owed, with the metadata flush it asked for
+      markUnsynced(metaData);
+      throw e;
+    }
+  }
+
+  /**
+   * {@code fsync} of this file's data for {@link TransactionManager#forceWALFiles()}, skipped when nothing was appended since the last
+   * successful one. NOT under the file's monitor, so a commit appending meanwhile never waits for it: a concurrent {@code force} covers
+   * every append that completed before it started, which the append counter read first describes. A file closed meanwhile is skipped (a
+   * drop synced the data files first, a close happens with the database). A failure is remembered: after a failed {@code fsync} the
+   * kernel may have dropped the dirty pages and report the next one as a success, so this file is never reported durable again.
+   *
+   * @throws IOException when this or an earlier force of this file failed
+   */
+  void forceIfDirty() throws IOException {
+    if (forceFailed)
+      throw new IOException("WAL file '" + filePath + "' failed an earlier fsync: its writes may not be durable");
+    final long target = appends;
+    if (target == forced.get() || !open)
+      return;
+    try {
+      final Runnable hook = beforeForceForTesting;
+      if (hook != null)
+        hook.run();
+      try {
+        channel.force(false);
+      } catch (final ClosedChannelException e) {
+        if (!open)
+          return;
+        // a thread interrupt closed the channel: reopened and retried, as every other channel operation of this class
+        force(false);
+      }
+    } catch (final IOException | RuntimeException e) {
+      forceFailed = true;
+      throw e;
+    }
+    forced.accumulateAndGet(target, Math::max);
+  }
+
+  /** A force of this file failed before its {@code fsync} ran (a test hook): see {@link #forceIfDirty()}. */
+  void markForceFailed() {
+    forceFailed = true;
+  }
+
+  /** Test seam: runs right before the fsync of {@link TransactionManager#forceWALFiles()}; null outside tests. */
+  static volatile Runnable beforeForceForTesting;
+
   public synchronized void close() throws IOException {
+    // A group commit may still owe this file's last writes a flush: a closed file is never flushed again. A failed flush
+    // still closes the file below, and reaches the caller after it
+    // The flags are lowered only AFTER this flush completes, unlike a group-commit pass: a pass running meanwhile then either
+    // still sees them and flushes again (harmless), or sees them lowered only once the writes are on disk - never "nothing
+    // owed" while this flush is still running. No lock is shared with the pass: its flush may reopen the channel, which takes
+    // this file's monitor, held here
+    IOException syncFailure = null;
+    if (unsynced && open && channel != null && channel.isOpen())
+      try {
+        force(syncMetaData.get());
+        unsynced = false;
+        syncMetaData.set(false);
+      } catch (final IOException e) {
+        syncFailure = e;
+      }
+    closeFile();
+    if (syncFailure != null)
+      throw syncFailure;
+  }
+
+  private void closeFile() throws IOException {
     this.open = false;
     if (lock != null)
       try {
@@ -391,6 +527,27 @@ public class WALFile extends LockContext {
   }
 
   /**
+   * A commit written to this file that touches a projected bucket is between its two columnar marks (spec 6.2): the first one, before
+   * its pages are published, may be drained by an apply pass that still reads the previous page images, so until the second one ran
+   * the projection may miss the commit, and this file is its only record. {@code TransactionManager.cleanWALFiles} does not drop the
+   * file meanwhile. Called after the WAL write and before the pages are published: in between the file cannot be dropped anyway,
+   * since the commit's pages count in {@link #getPendingPagesToFlush()} until they are flushed, after their publication.
+   */
+  public void columnarMarksStarted() {
+    pendingColumnarMarks.incrementAndGet();
+  }
+
+  /** The second columnar mark of a commit of {@link #columnarMarksStarted()} ran, or the commit failed: called once, in a finally. */
+  public void columnarMarksEnded() {
+    pendingColumnarMarks.decrementAndGet();
+  }
+
+  /** Commits of {@link #columnarMarksStarted()} whose second mark has not run yet. */
+  public int getPendingColumnarMarks() {
+    return pendingColumnarMarks.get();
+  }
+
+  /**
    * If the WAL is still active, execute the callback. This avoids closing a file where a thread is still writing to it.
    *
    * @return true if acquired, otherwise false
@@ -399,6 +556,8 @@ public class WALFile extends LockContext {
     if (!active || !open)
       return false;
 
+    // #10234: A WRITE IN PROGRESS IS NOT IDLE, HOWEVER LONG ITS FSYNC TAKES: THE HOUSEKEEPING DOES NOT PICK THIS FILE TO RELEASE
+    lastWriteTime = System.currentTimeMillis();
     try {
       callable.call();
     } catch (final RuntimeException e) {
@@ -408,6 +567,15 @@ public class WALFile extends LockContext {
     }
 
     return true;
+  }
+
+  /** Stamped by the transaction manager before the file joins the inactive pool, see {@code TransactionManager.addToInactivePool}. */
+  void setRetireEpoch(final long retireEpoch) {
+    this.retireEpoch = retireEpoch;
+  }
+
+  long getRetireEpoch() {
+    return retireEpoch;
   }
 
   public synchronized void setActive(final boolean active) {
@@ -673,9 +841,10 @@ public class WALFile extends LockContext {
               "Invalid modified range for page " + newPage.getPageId() + " v" + newPage.version + ": deltaRange=[" + rangeFrom
                   + "," + rangeTo + "] deltaSize=" + deltaSize + " pageSize=" + newPage.getPhysicalSize());
 
-        LogManager.instance()
-            .log(WALFile.class, Level.FINE, "Writing page %s v%d range %d-%d into buffer (txId=%d threadId=%d)", null,
-                newPage.getPageId(), newPage.version + 1, rangeFrom, rangeTo, txId, Thread.currentThread().threadId());
+        if (LogManager.instance().isLoggable(WALFile.class, Level.FINE))
+          LogManager.instance()
+              .log(WALFile.class, Level.FINE, "Writing page %s v%d range %d-%d into buffer (txId=%d threadId=%d)", null,
+                  newPage.getPageId(), newPage.version + 1, rangeFrom, rangeTo, txId, Thread.currentThread().threadId());
 
         bufferChanges.putInt(newPage.getPageId().getFileId());
         bufferChanges.putInt(newPage.getPageId().getPageNumber());
@@ -704,35 +873,48 @@ public class WALFile extends LockContext {
   public void writeTransactionToFile(final DatabaseInternal database, final List<MutablePage> pages, final FlushType sync, final WALFile file, final long txId,
       final Binary buffer) throws IOException {
 
-    LogManager.instance()
-        .log(this, Level.FINE, "Appending WAL for txId=%d (size=%d file=%s threadId=%d)", null, txId, buffer.size(), filePath, Thread.currentThread().threadId());
+    if (LogManager.instance().isLoggable(this, Level.FINE))
+      LogManager.instance()
+          .log(this, Level.FINE, "Appending WAL for txId=%d (size=%d file=%s threadId=%d)", null, txId, buffer.size(), filePath, Thread.currentThread().threadId());
 
     file.append(buffer.getByteBuffer());
+    // after the append returned, under this file's monitor (the only writer): a force reading it covers the append
+    appends = appends + 1;
 
     // WRITE ALL PAGES SEGMENTS
     for (final MutablePage newPage : pages) {
-      // SET THE WAL FILE TO NOTIFY LATER WHEN THE PAGE HAS BEEN FLUSHED
-      newPage.setWALFile(file);
-
-      pagesToFlush.incrementAndGet();
+      // SET THE WAL FILE TO NOTIFY LATER WHEN THE PAGE HAS BEEN FLUSHED. NOT WHEN THE PAGE ALREADY HAS ONE (A GROUP COMMIT'S
+      // RECORD WRITTEN AGAIN AFTER A FAILURE) OR WAS ALREADY RELEASED (A GROUP COMMIT WRITES ITS RECORD AFTER PUBLISHING THE
+      // PAGE, #10509): NOTHING WOULD ACKNOWLEDGE IT
+      if (newPage.attachWALFile(file))
+        pagesToFlush.incrementAndGet();
       statsPagesWritten++;
     }
 
     statsBytesWritten += buffer.size();
+    lastWriteTime = System.currentTimeMillis();
 
     // This instance's own channel, exactly as the channel.force() calls these replaced: the `file`
     // parameter is this same object at the only call site (TransactionManager.tryWriteTransactionToWALFile
     // passes it twice), but the fsync has always been of `this` and this fix does not change that.
-    if (sync == FlushType.YES_NOMETADATA)
+    if (sync == FlushType.YES_NOMETADATA) {
       force(false);
-    else if (sync == FlushType.YES_FULL)
+      ++statsForcedWrites;
+    } else if (sync == FlushType.YES_FULL) {
       force(true);
+      ++statsForcedWrites;
+    }
 
     database.executeCallbacks(DatabaseInternal.CALLBACK_EVENT.TX_AFTER_WAL_WRITE);
   }
 
   public void notifyPageFlushed() {
     pagesToFlush.decrementAndGet();
+  }
+
+  /** When this file was opened or last written, in epoch milliseconds (issue #10234). */
+  long getLastWriteTime() {
+    return lastWriteTime;
   }
 
   public long getSize() throws IOException {
@@ -756,20 +938,43 @@ public class WALFile extends LockContext {
     final Map<String, Object> map = new HashMap<>();
     map.put("pagesWritten", statsPagesWritten);
     map.put("bytesWritten", statsBytesWritten);
+    map.put("forcedWrites", statsForcedWrites);
     return map;
   }
 
   public static FlushType getWALFlushType(final int txFlushType) {
-    switch (txFlushType) {
-    case 0:
-      return FlushType.NO;
-    case 1:
-      return FlushType.YES_NOMETADATA;
-    case 2:
-      return FlushType.YES_FULL;
-    default:
+    final FlushType flushType = flushTypeOf(txFlushType);
+    if (flushType == null)
       throw new ConfigurationException("Invalid TX_WAL_FLUSH setting " + txFlushType);
-    }
+    return flushType;
+  }
+
+  /**
+   * The flush mode a database's {@code configuration} sets through {@link GlobalConfiguration#TX_WAL_FLUSH}, read when a
+   * transaction context is built and again after the configuration changed (issue #15265). Every writer of external text refuses
+   * a value outside 0..2 before storing it, but
+   * {@link ContextConfiguration#setValue(GlobalConfiguration, Object)} stores what the API hands it: such a value falls back to the
+   * global one with a warning instead of failing every transaction of the database, its open and its drop included (issue #12817).
+   */
+  public static FlushType getWALFlushType(final ContextConfiguration configuration) {
+    final int configured = configuration.getValueAsInteger(GlobalConfiguration.TX_WAL_FLUSH);
+    final FlushType flushType = flushTypeOf(configured);
+    if (flushType != null)
+      return flushType;
+
+    final int fallback = GlobalConfiguration.TX_WAL_FLUSH.getValueAsInteger();
+    LogManager.instance().log(null, Level.WARNING, "Invalid value %d for setting '%s': the allowed values are 0, 1 and 2. Using %d",
+        configured, GlobalConfiguration.TX_WAL_FLUSH.getKey(), fallback);
+    return getWALFlushType(fallback);
+  }
+
+  private static FlushType flushTypeOf(final int txFlushType) {
+    return switch (txFlushType) {
+      case 0 -> FlushType.NO;
+      case 1 -> FlushType.YES_NOMETADATA;
+      case 2 -> FlushType.YES_FULL;
+      default -> null;
+    };
   }
 
   private long readLong(final long pos) throws IOException {
@@ -802,20 +1007,40 @@ public class WALFile extends LockContext {
     // channel's own size is the right place to start.
     long startPos = -1;
     try {
-      startPos = channel.size();
-      appendAt(buffer, startPos);
-    } catch (final ClosedChannelException e) {
-      // #7768: a thread interrupt closed the channel mid-append. Reopen it and write the record again from
-      // the offset the first attempt started at - NOT from the reopened channel's size(), which already
-      // counts however many bytes the interrupted write managed to put down. Restarting past them would
-      // leave that torn prefix in the log ahead of the complete record, which is exactly the corruption the
-      // #4508 gap detector reports. Rewriting over them is safe: these are positional writes into a region
-      // no committed record has ever claimed.
-      final long retryFrom = startPos;
-      retryAfterReopen(e, "append", () -> {
-        appendAt(buffer, retryFrom >= 0 ? retryFrom : channel.size());
-        return null;
-      });
+      try {
+        startPos = channel.size();
+        appendAt(buffer, startPos);
+      } catch (final ClosedChannelException e) {
+        // #7768: a thread interrupt closed the channel mid-append. Reopen it and write the record again from
+        // the offset the first attempt started at - NOT from the reopened channel's size(), which already
+        // counts however many bytes the interrupted write managed to put down. Restarting past them would
+        // leave that torn prefix in the log ahead of the complete record, which is exactly the corruption the
+        // #4508 gap detector reports. Rewriting over them is safe: these are positional writes into a region
+        // no committed record has ever claimed.
+        final long retryFrom = startPos;
+        retryAfterReopen(e, "append", () -> {
+          appendAt(buffer, retryFrom >= 0 ? retryFrom : channel.size());
+          return null;
+        });
+      }
+    } catch (final IOException e) {
+      // #10509 review: any other failure (a full disk) can come after part of the record was written. Cut it off, or the
+      // next append - a group commit writes the same record again on the next flush pass - lands behind a torn prefix
+      discardTornAppend(startPos, e);
+      throw e;
+    }
+  }
+
+  private void discardTornAppend(final long startPos, final IOException cause) {
+    if (startPos < 0)
+      // channel.size() failed before the first write, so this attempt wrote nothing. A retry after a reopen that started from
+      // the reopened size and failed too is not cut: where it started is not known, so cutting could remove committed records
+      return;
+    try {
+      if (channel.size() > startPos)
+        channel.truncate(startPos);
+    } catch (final IOException e) {
+      cause.addSuppressed(e);
     }
   }
 

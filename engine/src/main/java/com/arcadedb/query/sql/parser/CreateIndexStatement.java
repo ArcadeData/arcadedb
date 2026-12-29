@@ -22,8 +22,9 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
@@ -35,19 +36,24 @@ import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.IndexBuildMode;
 import com.arcadedb.schema.IndexBuilder;
 import com.arcadedb.schema.IndexMetadata;
+import com.arcadedb.schema.LSMVectorIndexMetadata;
+import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.TypeColumnarIndexBuilder;
 import com.arcadedb.schema.TypeFullTextIndexBuilder;
 import com.arcadedb.schema.TypeGeoIndexBuilder;
 import com.arcadedb.schema.TypeIndexBuilder;
 import com.arcadedb.schema.TypeLSMSparseVectorIndexBuilder;
 import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -64,9 +70,12 @@ public class CreateIndexStatement extends DDLStatement {
    * Only that one setting is mandatory: it is compared against the length of every candidate vector, so
    * an index built without it indexes nothing. The others all have defaults, which the previous wording
    * ("requires METADATA with dimensions, similarity, maxConnections, and beamWidth") did not say (#5607).
+   * An index that takes its dimensions from its first vector is the alternative, and the hint names it: the
+   * clause is accepted since issue #13027, as the Cypher path accepted it before.
    */
   private static final String LSM_VECTOR_METADATA_HINT =
-      "LSM_VECTOR index requires a METADATA clause with a positive 'dimensions', e.g. METADATA {\"dimensions\": 384}. "
+      "LSM_VECTOR index requires a METADATA clause with a positive 'dimensions', e.g. METADATA {\"dimensions\": 384}, "
+          + "or one that takes them from the first vector written, e.g. METADATA {\"sizeOnFirstVector\": true}. "
           + "Optional: similarity (default COSINE), maxConnections (default 32), beamWidth (default 100), "
           + "quantization (default NONE)";
 
@@ -80,7 +89,7 @@ public class CreateIndexStatement extends DDLStatement {
    * as one named set so a future "do X now" key on another index type has an obvious place to be declared instead of
    * being stripped at whichever site happens to notice (issue #5765 review).
    */
-  private static final Set<String> DIRECTIVE_METADATA_KEYS = Set.of("buildGraphNow");
+  private static final Set<String> DIRECTIVE_METADATA_KEYS = Set.of("buildGraphNow", "buildMode");
 
   public Identifier                         name;
   public Identifier                         typeName;
@@ -99,7 +108,8 @@ public class CreateIndexStatement extends DDLStatement {
   public void validate() throws CommandSQLParsingException {
     if (type == null)
       throw new CommandSQLParsingException(
-          "Index type is required (UNIQUE | NOTUNIQUE | FULL_TEXT | LSM_VECTOR | LSM_SPARSE_VECTOR | GEOSPATIAL | UNIQUE_HASH | NOTUNIQUE_HASH)");
+          "Index type is required (UNIQUE | NOTUNIQUE | FULL_TEXT | LSM_VECTOR | LSM_SPARSE_VECTOR | GEOSPATIAL | UNIQUE_HASH | NOTUNIQUE_HASH"
+              + " | COLUMNAR)");
     final String typeAsString = type.getStringValue().toUpperCase(Locale.ROOT);
     switch (typeAsString) {
     case "FULL_TEXT" -> {
@@ -118,6 +128,8 @@ public class CreateIndexStatement extends DDLStatement {
     }
     case "NOTUNIQUE_HASH" -> {
     }
+    case "COLUMNAR" -> {
+    }
     default -> throw new CommandSQLParsingException("Index type '" + typeAsString + "' is not supported");
     }
   }
@@ -131,6 +143,29 @@ public class CreateIndexStatement extends DDLStatement {
       return null;
 
     return stripDirectives(new JSONObject(metadata.toMap((Result) null, context)));
+  }
+
+  /**
+   * Reads the {@code buildMode} directive of the {@code METADATA} clause: {@code SORTED} populates an index over existing records with
+   * a bounded external sort and writes the ordered stream straight into compacted LSM pages, {@code DEFAULT} (also when absent) adds
+   * the records one at a time, or lets an index over a large populated type take the sorted build (see {@link IndexBuildMode#DEFAULT}).
+   * The sorted build is what a bulk build on a large type wants (issues #9291, #10334, #10267).
+   */
+  private IndexBuildMode readBuildMode(final CommandContext context, final Schema.INDEX_TYPE indexType) {
+    if (metadata == null)
+      return IndexBuildMode.DEFAULT;
+    final Object value = metadata.toMap((Result) null, context).get("buildMode");
+    if (value == null)
+      return IndexBuildMode.DEFAULT;
+    final IndexBuildMode mode;
+    try {
+      mode = IndexBuildMode.valueOf(value.toString().toUpperCase(Locale.ROOT));
+    } catch (final IllegalArgumentException e) {
+      throw new CommandSQLParsingException("Invalid METADATA buildMode '" + value + "': expected DEFAULT or SORTED");
+    }
+    if (mode == IndexBuildMode.SORTED && indexType != Schema.INDEX_TYPE.LSM_TREE)
+      throw new CommandSQLParsingException("METADATA buildMode SORTED is supported only by UNIQUE and NOTUNIQUE indexes");
+    return mode;
   }
 
   /** Removes the statement directives from a METADATA clause in place, and hands it back for chaining. */
@@ -189,44 +224,38 @@ public class CreateIndexStatement extends DDLStatement {
   }
 
   /**
-   * Runs the statement with its own {@code typeName} and {@code name} restored afterwards, whichever way
-   * {@link #executeDDLInternal} leaves.
+   * Runs the statement WITHOUT WRITING TO IT: the type a {@code $variable} resolves to and the index name derived for an
+   * unnamed statement live in locals for this execution only.
    * <p>
-   * Both fields are MUTATED during execution - a {@code $variable} type name is replaced by what it resolved to, and
-   * an unnamed statement has {@code name} backfilled with the auto-derived {@code typeName[properties]} form - and a
-   * parsed statement is a CACHED, SHARED object: {@link StatementCache#get} hands the same instance back for the same
-   * text, execution after execution. So a mutation that outlives one execution is read as the statement's own text by
-   * the next.
-   * <p>
-   * There used to be a single {@code typeName = prevName} at the end of the success path, which restored nothing for
-   * any of the {@code return}s and {@code throw}s before it - the {@code IF NOT EXISTS} shortcut chief among them.
-   * A statement whose type name is a variable and whose index already exists therefore kept the FIRST execution's
-   * resolved type, and every later execution silently indexed that type instead of the one the variable now names,
-   * with no error to say so.
+   * A parsed statement is a CACHED, SHARED object: {@link StatementCache#get} hands the same instance to every execution
+   * of the same text, concurrent ones included. Both values used to be written into {@code typeName} and {@code name}
+   * and restored in a {@code finally}, which kept a sequence of executions honest but not two overlapping ones: the
+   * first to finish nulled the derived name under one still building the index, which then failed with a
+   * NullPointerException on {@code name} (issue #9741), and an overlapping {@code $variable} execution could act on the
+   * type another one resolved.
    */
   @Override
   public ResultSet executeDDL(final CommandContext context) {
-    final Identifier declaredTypeName = typeName;
-    final Identifier declaredIndexName = name;
-    try {
-      return executeDDLInternal(context);
-    } finally {
-      typeName = declaredTypeName;
-      name = declaredIndexName;
-    }
-  }
-
-  private ResultSet executeDDLInternal(final CommandContext context) {
     final Database database = context.getDatabase();
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
 
-    if (typeName.getStringValue().startsWith("$")) {
-      String variable = (String) context.getVariable(typeName.getStringValue());
-      typeName = new Identifier(variable);
-      name = null;
-    }
+    // The grammar accepts CREATE INDEX `name` <index type> without an ON clause (the legacy shape), which names neither the type nor
+    // the properties to index: there is nothing to build, and it used to end in a NullPointerException on the missing type
+    if (this.typeName == null)
+      throw new CommandSQLParsingException(
+          "CREATE INDEX needs an ON clause naming the type and the properties to index: CREATE INDEX [<name>] ON <type> (<property>[, ...]) <index type>");
 
-    // Capture whether the user supplied a manual TypeIndex name in the statement before the
-    // existsIndex shortcut backfills {@code name} with the auto-derived form. Only the manual
+    final String typeName;
+    if (this.typeName.getStringValue().startsWith("$")) {
+      final Object resolved = context.getVariable(this.typeName.getStringValue());
+      if (resolved == null)
+        throw new CommandSemanticException("Variable '" + this.typeName.getStringValue() + "' naming the type to index is not defined");
+      typeName = resolved.toString();
+    } else
+      typeName = this.typeName.getStringValue();
+
+    // Whether the user supplied a manual TypeIndex name in the statement. Only the manual
     // case must reach the builder via {@link IndexBuilder#withIndexName} (issue #4139); for the
     // auto-derived case the resolution happens in {@link LocalDocumentType#addIndexInternal} so
     // both paths agree on the canonical {@code typeName + "[" + propertyNames + "]"} shape.
@@ -234,19 +263,13 @@ public class CreateIndexStatement extends DDLStatement {
 
     final String[] fields = calculateProperties(context);
 
-    if (name == null)
-      // GENERATE THE NAME AUTOMATICALLY (used only for the existsIndex shortcut below). It must match
-      // the canonical name derived in LocalDocumentType.addIndexInternal, including the BY KEY/VALUE/ITEM
-      // modifier (spaces stripped), otherwise the existsIndex check below never detects a pre-existing
-      // modifier index (issues #4879, #4881).
-      name = new Identifier(typeName.getStringValue() + Arrays.toString(fields).replace(" ", ""));
-
     final Schema.INDEX_TYPE indexType;
     boolean unique = false;
 
     if (type == null)
       throw new CommandSQLParsingException(
-          "Index type is required (UNIQUE | NOTUNIQUE | FULL_TEXT | LSM_VECTOR | LSM_SPARSE_VECTOR | GEOSPATIAL | UNIQUE_HASH | NOTUNIQUE_HASH)");
+          "Index type is required (UNIQUE | NOTUNIQUE | FULL_TEXT | LSM_VECTOR | LSM_SPARSE_VECTOR | GEOSPATIAL | UNIQUE_HASH | NOTUNIQUE_HASH"
+              + " | COLUMNAR)");
 
     final String typeAsString = type.getStringValue();
     if ("FULL_TEXT".equalsIgnoreCase(typeAsString))
@@ -271,8 +294,19 @@ public class CreateIndexStatement extends DDLStatement {
     } else if ("NOTUNIQUE_HASH".equalsIgnoreCase(typeAsString)) {
       indexType = Schema.INDEX_TYPE.HASH;
       unique = false;
+    } else if ("COLUMNAR".equalsIgnoreCase(typeAsString)) {
+      indexType = Schema.INDEX_TYPE.COLUMNAR;
+      unique = false;
     } else
       throw new CommandSQLParsingException("Index type '" + typeAsString + "' is not supported");
+
+    // Without a manual name, GENERATE IT (used only for the existsIndex shortcut below). It must match the canonical name derived
+    // in LocalDocumentType.addIndexInternal, including the BY KEY/VALUE/ITEM modifier (spaces stripped), otherwise the existsIndex
+    // check below never detects a pre-existing modifier index (issues #4879, #4881). A COLUMNAR index has a name of its own
+    // (Type[p]_columnar), so it can sit next to a key index on the same property.
+    final String indexName = userProvidedName ?
+        name.getValue() :
+        LocalDocumentType.defaultIndexName(database.getSchema(), typeName, List.of(fields), indexType);
 
     // Collation settings (e.g., CI for case-insensitive), normalised and validated by IndexMetadata.
     //
@@ -298,12 +332,22 @@ public class CreateIndexStatement extends DDLStatement {
       throw new CommandSQLParsingException("Invalid COLLATE in CREATE INDEX: " + e.getMessage(), e);
     }
 
-    if (database.getSchema().existsIndex(name.getValue())) {
+    // Validated before the existsIndex guard for the same reason as the collation above: a statement the engine cannot read is wrong
+    // whether or not the index it asks for already exists.
+    final IndexBuildMode buildMode = readBuildMode(context, indexType);
+
+    // The name of a logical index over several types (issue #11014) is taken, and by an index that is not the one asked for: answering
+    // "already exists" on IF NOT EXISTS would leave the requested index uncreated
+    if (!database.getSchema().existsIndex(indexName) && MultiTypeIndexes.find(database.getSchema(), indexName) != null)
+      throw new AlreadyExistsException(AlreadyExistsException.Kind.INDEX,
+          "Index '" + indexName + "' already exists as a multi-type index");
+
+    if (database.getSchema().existsIndex(indexName)) {
       if (ifNotExists) {
         // The name this matched on is derived from the indexed property set alone, so it says nothing about what the
         // index actually does. Answering "already exists" on the name only meant a NOTUNIQUE index reported success to
         // a request for a UNIQUE one, and the migration that asked for the constraint carried on without it (#5675).
-        final Index existing = database.getSchema().getIndexByName(name.getValue());
+        final Index existing = database.getSchema().getIndexByName(indexName);
         final List<String> requestedProperties = List.of(fields);
 
         // Reachable only through a manual index name: the auto-derived form above is built from the type name and the
@@ -319,15 +363,15 @@ public class CreateIndexStatement extends DDLStatement {
         // schema script that names its indexes non-idempotent the moment one of them moved up the hierarchy, which
         // is exactly what IF NOT EXISTS is written to prevent. The relation is checked in one direction only: an
         // index on a SUB type covers strictly fewer buckets than the request, so it does not satisfy it.
-        if (!coversRequestedType(database, existing, typeName.getStringValue())
+        if (!coversRequestedType(database, existing, typeName)
             || !existing.getPropertyNames().equals(requestedProperties))
           throw new IllegalArgumentException(
-              "Cannot create the index '" + name.getValue() + "' on type '" + typeName.getStringValue() + "' properties "
+              "Cannot create the index '" + indexName + "' on type '" + typeName + "' properties "
                   + requestedProperties + " because an index with that name already exists on type '" + existing.getTypeName()
                   + "' properties " + existing.getPropertyNames() + ". Drop it first or choose a different index name");
 
         if (!IndexBuilder.satisfiesRequest(existing, indexType, unique))
-          throw IndexBuilder.conflictWithExistingIndex(existing, indexType, unique, typeName.getStringValue(),
+          throw IndexBuilder.conflictWithExistingIndex(existing, indexType, unique, typeName,
               requestedProperties);
 
         // The existing index is of the right kind; now the settings this statement SPELLED OUT (issue #5765). Only
@@ -343,13 +387,13 @@ public class CreateIndexStatement extends DDLStatement {
           throw new CommandSQLParsingException("Invalid METADATA for " + indexType + " index: " + e.getMessage(), e);
         }
         if (!settingMismatches.isEmpty())
-          throw IndexBuilder.conflictWithExistingIndex(existing, indexType, unique, typeName.getStringValue(),
+          throw IndexBuilder.conflictWithExistingIndex(existing, indexType, unique, typeName,
               requestedProperties, settingMismatches);
 
         final InternalResultSet rs = new InternalResultSet();
         final ResultInternal result = new ResultInternal(context.getDatabase());
         result.setProperty("operation", "create index");
-        result.setProperty("name", name.getValue());
+        result.setProperty("name", indexName);
         result.setProperty("type", indexType);
         result.setProperty("created", false);
         result.setProperty("totalIndexed", 0);
@@ -357,25 +401,26 @@ public class CreateIndexStatement extends DDLStatement {
         rs.add(result);
         return rs;
       } else {
-        throw new CommandExecutionException("Index '" + name + "' already exists");
+        throw new AlreadyExistsException(AlreadyExistsException.Kind.INDEX, "Index '" + indexName + "' already exists");
       }
     }
 
     final AtomicLong total = new AtomicLong();
 
     // What create() answered with: the index this statement built, or - for a guarded request whose NAME did not
-    // exist but whose properties are already indexed - the existing index the builder decided satisfies it. The two
-    // are told apart by the name, see {@link #isNewlyCreated}.
+    // exist but whose properties are already indexed, or whose index a concurrent statement built first - the existing
+    // index the builder decided satisfies it. The builder that ran says which (TypeIndexBuilder.isBuilt()).
     final TypeIndex resultingIndex;
+    final TypeIndexBuilder creator;
 
     // Use unified buildTypeIndex() API for all index types
-    TypeIndexBuilder builder = database.getSchema().buildTypeIndex(typeName.getStringValue(), fields);
+    TypeIndexBuilder builder = database.getSchema().buildTypeIndex(typeName, fields);
     builder = builder.withType(indexType);  // This may return LSMVectorIndexBuilder for LSM_VECTOR
 
     // Only forward the manual TypeIndex name when the user actually wrote one, letting
     // addIndexInternal compute the canonical {@code typeName + "[..]"} shape for the auto-derived case.
-    if (userProvidedName && name != null)
-      builder.withIndexName(name.getValue());
+    if (userProvidedName)
+      builder.withIndexName(indexName);
 
     builder.withIgnoreIfExists(ifNotExists);
     builder.withUnique(unique);
@@ -385,13 +430,14 @@ public class CreateIndexStatement extends DDLStatement {
 
     // Already normalised and validated above, before the existsIndex guard could return.
     builder.withCollations(collations);
+    builder.withBuildMode(buildMode);
     builder.withCallback((document, totalIndexed) -> {
       total.incrementAndGet();
       // Progress goes to the log, not to stdout: this runs inside the server process, where a dot written to
       // System.out reaches nobody while still costing a flush on the build path (issue #5765).
       if (totalIndexed % 100000 == 0)
         LogManager.instance()
-            .log(this, Level.INFO, "Building index on type '%s': %d records indexed so far", typeName.getStringValue(),
+            .log(this, Level.INFO, "Building index on type '%s': %d records indexed so far", typeName,
                 totalIndexed);
     });
 
@@ -413,8 +459,17 @@ public class CreateIndexStatement extends DDLStatement {
         // An empty or dimension-less METADATA satisfied the null check above and then built an index with
         // dimensions=0, which accepts writes and indexes nothing. The builder refuses it too, but raising a
         // parsing exception here keeps a malformed statement a client error (HTTP 400) instead of a 500.
-        if (jsonMetadata.getInt("dimensions", 0) < 1)
-          throw new CommandSQLParsingException(LSM_VECTOR_METADATA_HINT);
+        // A clause that asks the index to take its dimensions from its first vector is the alternative the
+        // builder's own refusal names ("or the index must take them from its first vector: METADATA
+        // {\"sizeOnFirstVector\": true}"), and the Cypher path accepts it: the check below read the dimensions
+        // and nothing else, so it refused the very alternative it points at (issue #13027). The rule is the one the
+        // Cypher path applies, so the two languages refuse the same declarations.
+        try {
+          LSMVectorIndexMetadata.checkDimensionsDeclared(jsonMetadata.getInt("dimensions", 0),
+              jsonMetadata.getBoolean("sizeOnFirstVector", false));
+        } catch (final IllegalArgumentException e) {
+          throw new CommandSQLParsingException(LSM_VECTOR_METADATA_HINT, e);
+        }
 
         // Read the buildGraphNow directive (default true), then strip every directive before the clause reaches the
         // builder - which reads what is left as configuration and refuses anything it does not recognise.
@@ -436,11 +491,17 @@ public class CreateIndexStatement extends DDLStatement {
 
       final TypeIndex typeIndex = vectorBuilder.create();
       resultingIndex = typeIndex;
+      creator = vectorBuilder;
 
       // Build the HNSW graph immediately unless explicitly disabled - and only for an index this statement actually
       // created. When create() answered a guarded request with the index already on those properties (issue #5781),
       // rebuilding its graph is work nobody asked for on an index the statement was told to leave alone.
-      if (buildGraphNow && isNewlyCreated(typeIndex, name.getValue()))
+      //
+      // Nor for an index built inside the caller's transaction (issue #10438): its entries are still queued on that
+      // transaction, so the graph build would find none on the index pages, recover the bucket's records through its
+      // document-scan fallback under ids of its own, and the commit would then add every record a second time. The
+      // graph is built on first use after the commit instead, as for any other write.
+      if (buildGraphNow && vectorBuilder.isBuilt() && !vectorBuilder.isBuiltInCallerTransaction())
         for (final Index idx : typeIndex.getIndexesOnBuckets())
           if (idx instanceof LSMVectorIndex)
             ((LSMVectorIndex) idx).buildVectorGraphNow();
@@ -460,6 +521,7 @@ public class CreateIndexStatement extends DDLStatement {
         throw new CommandSQLParsingException("Invalid METADATA for FULL_TEXT index: " + e.getMessage(), e);
       }
       resultingIndex = ftBuilder.create();
+      creator = ftBuilder;
 
     } else if (indexType == Schema.INDEX_TYPE.LSM_SPARSE_VECTOR) {
       // Builder is already a TypeLSMSparseVectorIndexBuilder after the withType() above, exactly like the three
@@ -476,6 +538,7 @@ public class CreateIndexStatement extends DDLStatement {
         }
       }
       resultingIndex = sparseBuilder.create();
+      creator = sparseBuilder;
 
     } else if (indexType == Schema.INDEX_TYPE.GEOSPATIAL) {
       // Builder is already a TypeGeoIndexBuilder after withType(GEOSPATIAL)
@@ -495,14 +558,31 @@ public class CreateIndexStatement extends DDLStatement {
         }
       }
       resultingIndex = geoBuilder.create();
+      creator = geoBuilder;
+
+    } else if (indexType == Schema.INDEX_TYPE.COLUMNAR) {
+      // Builder is already a TypeColumnarIndexBuilder after withType(COLUMNAR)
+      final TypeColumnarIndexBuilder columnarBuilder = builder.withColumnarType();
+      if (metadata != null) {
+        final JSONObject jsonMetadata = readUserMetadata(context);
+        try {
+          columnarBuilder.withMetadata(jsonMetadata);
+          columnarBuilder.withUserMetadata(jsonMetadata);
+        } catch (final IndexException | IllegalArgumentException | JSONException e) {
+          throw new CommandSQLParsingException("Invalid METADATA for COLUMNAR index: " + e.getMessage(), e);
+        }
+      }
+      resultingIndex = columnarBuilder.create();
+      creator = columnarBuilder;
 
     } else {
       // Every index type whose settings live in METADATA is handled above. Reaching here with a METADATA clause means
       // the user configured something this index type cannot use: saying so beats dropping it on the floor (#5600).
-      if (metadata != null && !metadata.toMap((Result) null, context).isEmpty())
+      if (metadata != null && !readUserMetadata(context).isEmpty())
         throw new CommandSQLParsingException(
             "METADATA is not supported by index type '" + typeAsString + "'");
       resultingIndex = builder.create();
+      creator = builder;
     }
 
     // A guarded statement that named an index NOT yet in the schema gets past the existsIndex shortcut above and
@@ -510,31 +590,27 @@ public class CreateIndexStatement extends DDLStatement {
     // what was asked for (issue #5781). Nothing was created under the requested name, so reporting created=true
     // under that name told the caller its name is now on an index - leaving a later DROP INDEX <name> to fail on a
     // name that never existed. Report the index that actually satisfied the request, under its own name.
-    final boolean created = isNewlyCreated(resultingIndex, name.getValue());
+    final boolean created = creator.isBuilt();
 
     final InternalResultSet rs = new InternalResultSet();
     final ResultInternal result = new ResultInternal(context.getDatabase());
     result.setProperty("operation", "create index");
-    result.setProperty("name", created ? name.getValue() : resultingIndex.getName());
+    result.setProperty("name", created ? indexName : resultingIndex.getName());
     result.setProperty("type", indexType);
     result.setProperty("created", created);
     result.setProperty("totalIndexed", total.get());
+    // the records a vector index build left out, holding no vector of its dimensions: a build that did not index every
+    // record says so to the caller, not only in the server log (issue #10938)
+    if (created && indexType == Schema.INDEX_TYPE.LSM_VECTOR) {
+      long skipped = 0;
+      for (final Index idx : resultingIndex.getIndexesOnBuckets())
+        if (idx instanceof LSMVectorIndex vectorIndex)
+          skipped += vectorIndex.getLastBuildSkippedRecords();
+      result.setProperty("skipped", skipped);
+    }
 
     rs.add(result);
     return rs;
-  }
-
-  /**
-   * Whether {@code create()} built a new index, as opposed to answering a guarded request with the index already on
-   * those properties. The builder returns that existing index under ITS own name, and an index this statement created
-   * always carries the name the statement asked for - the manual one when written, otherwise the auto-derived
-   * {@code typeName[properties]} form both this method and {@code LocalDocumentType.addIndexInternal} derive.
-   * <p>
-   * A {@code null} answer counts as created: no builder returns one today, and treating an unexpected null as a no-op
-   * would turn a successful statement into a reported one.
-   */
-  private static boolean isNewlyCreated(final TypeIndex index, final String requestedName) {
-    return index == null || index.getName().equals(requestedName);
   }
 
   /**
@@ -590,8 +666,11 @@ public class CreateIndexStatement extends DDLStatement {
       }
       builder.append(")");
     }
-    builder.append(" ");
-    type.toString(params, builder);
+    // The index type is optional in the grammar and refused by validate(), which an EXPLAIN never reaches (issue #9650)
+    if (type != null) {
+      builder.append(" ");
+      type.toString(params, builder);
+    }
 
     // NULL_STRATEGY is only valid in the ON-clause form (typeName != null)
     if (typeName != null && nullStrategy != null) {

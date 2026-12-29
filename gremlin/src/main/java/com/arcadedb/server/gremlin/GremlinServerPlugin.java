@@ -19,6 +19,7 @@
 package com.arcadedb.server.gremlin;
 
 import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.gremlin.ArcadeGraph;
 import com.arcadedb.gremlin.io.ArcadeIoRegistry;
 import com.arcadedb.log.LogManager;
@@ -27,23 +28,39 @@ import com.arcadedb.server.ServerException;
 import com.arcadedb.server.ServerPlugin;
 import org.apache.tinkerpop.gremlin.server.GremlinServer;
 import org.apache.tinkerpop.gremlin.server.Settings;
+import org.apache.tinkerpop.gremlin.server.channel.WebSocketChannelizer;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.IOException;
 import java.lang.reflect.Field;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 
 public class GremlinServerPlugin implements ServerPlugin {
+  private static final long                 START_TIMEOUT_SECONDS      = 60;
   private static final String               CONFIG_GREMLIN_SERVER_YAML = "gremlin-server.yaml";
   private static final String               IO_REGISTRIES_KEY          = "ioRegistries";
   private static final String               ARCADE_IO_REGISTRY         = ArcadeIoRegistry.class.getName();
@@ -59,6 +76,9 @@ public class GremlinServerPlugin implements ServerPlugin {
   private              GremlinServer        gremlinServer;
   private              ExecutorService      gremlinExecutorService;
   private volatile     int                  boundPort;
+  // The configured channelizer when it cannot conceal engine error text, from the moment it is chosen until the Gremlin
+  // Server built with it has stopped; null otherwise. A runtime switch to production mode is refused while it is set
+  private volatile     String               nonConcealingChannelizer;
 
   @Override
   public void configure(final ArcadeDBServer arcadeDBServer, final ContextConfiguration configuration) {
@@ -92,11 +112,11 @@ public class GremlinServerPlugin implements ServerPlugin {
     // Use ArcadeDB's custom GraphManager for dynamic database registration
     settings.graphManager = ArcadeGraphManager.class.getName();
 
-    // Disable Gremlin sessions: SessionOpProcessor runs on a per-session executor that the principal
-    // binding does not cover, so the engine's per-database/per-type ACLs cannot be enforced for it
-    // (GHSA-c287-v325-j5jx). ArcadeDB does not use sessions and the processor is deprecated in TinkerPop.
+    // A session processor named in the settings is dropped. The one TinkerPop loads by itself stays in its processor table,
+    // and install() makes it serve the server administrator only (SessionRestrictingOpProcessor)
     if (settings.processors != null)
       settings.processors.removeIf(p -> p.className != null && p.className.toLowerCase(Locale.ENGLISH).contains("session"));
+    SessionRestrictingOpProcessor.install();
 
     // OVERWRITE AUTHENTICATION USING THE SERVER SECURITY
     settings.authentication = new Settings.AuthenticationSettings();
@@ -116,6 +136,16 @@ public class GremlinServerPlugin implements ServerPlugin {
       if (key.startsWith("gremlin."))
         applyServerSetting(settings, key.substring("gremlin.".length()), configuration.getValue(key, null));
 
+    // Production mode conceals the text of an engine failure on every surface (issues #9317, #9639)
+    settings.channelizer = resolveChannelizer(settings.channelizer, server.isProductionMode());
+    // Set before the server is built, so a switch to production mode is refused for as long as it could be serving with
+    // this channelizer (issue #9749). The plugin starts before the HTTP listener, so no runtime switch races the read above
+    nonConcealingChannelizer = ConcealingWebSocketChannelizer.class.getName().equals(settings.channelizer) ? null : settings.channelizer;
+
+    // GremlinServer cannot report an OS-chosen port, so a configured 0 becomes a concrete free port here
+    if (settings.port == 0)
+      settings.port = findFreePort(settings.host);
+
     // Ensure databases referenced in the graphs section of gremlin-server.yaml are created/opened.
     // This restores the pre-2026.2.1 behaviour where a static `graphs:` entry in gremlin-server.yaml
     // would cause ArcadeGraph to create the database on first access (issue #3661).
@@ -125,20 +155,201 @@ public class GremlinServerPlugin implements ServerPlugin {
     // ABSENT OR CUSTOM) gremlin-server.yaml, BY ENSURING ArcadeIoRegistry IS REGISTERED ON EVERY SERIALIZER (#5309).
     ensureArcadeIoRegistry(settings);
 
+    // THE VARIABLES OF A gremlin-lang SCRIPT RESOLVE TO THE VALUES OF THE REQUEST: THE GRAPHS AND TRAVERSAL SOURCES REGISTERED UNDER A DATABASE NAME ARE NOT VALUES
+    GremlinLangVariableResolverPlugin.registerIn(settings);
+
     // Supply the Gremlin execution pool ourselves so we can bind the authenticated principal into the
     // engine on the worker thread that actually runs each traversal (both bytecode and script paths use
     // this single pool). This is what makes ArcadeDB's per-user ACLs enforce for Gremlin (GHSA-c287).
     final int poolSize = settings.gremlinPool > 0 ? settings.gremlinPool : Runtime.getRuntime().availableProcessors();
-    gremlinExecutorService = new GremlinPrincipalPropagatingExecutorService(
-        Executors.newFixedThreadPool(poolSize, newGremlinThreadFactory()), server);
+    gremlinExecutorService = new GremlinPrincipalPropagatingExecutorService(newGremlinPool(poolSize, settings.maxWorkQueueSize),
+        server);
 
     gremlinServer = new GremlinServer(settings, gremlinExecutorService);
     try {
-      gremlinServer.start();
+      // start() only reports a failure of the bootstrap itself: the bind is asynchronous, and an address already in use
+      // arrives as an exceptional completion of the returned future. Waiting on it makes a failed bind fail the start
+      // like the Bolt, Postgres, Redis, MongoDB and HTTP listeners do, instead of leaving the plugin "started" and its
+      // port advertised with nothing listening on it (issue #9319).
+      within(gremlinServer::start);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      releaseAfterFailedStart();
+      throw new ServerException("Interrupted while starting the GremlinServer plugin", e);
+    } catch (final ExecutionException e) {
+      releaseAfterFailedStart();
+      final Throwable cause = e.getCause() != null ? e.getCause() : e;
+      throw new ServerException("Error on starting GremlinServer plugin on " + settings.host + ":" + settings.port + ": "
+          + cause.getMessage(), cause);
+    } catch (final TimeoutException e) {
+      releaseAfterFailedStart();
+      throw new ServerException("The GremlinServer plugin did not finish starting on " + settings.host + ":" + settings.port
+          + " within " + START_TIMEOUT_SECONDS + " seconds", e);
     } catch (final Exception e) {
+      releaseAfterFailedStart();
       throw new ServerException("Error on starting GremlinServer plugin", e);
     }
     boundPort = settings.port;
+
+    // SCRIPTS MUST SEE THE DATABASES CREATED AFTER THE START, NOT ONLY THE ONES THERE WHEN THE EXECUTOR WAS BUILT (#9147)
+    if (gremlinServer.getServerGremlinExecutor().getGraphManager() instanceof ArcadeGraphManager arcadeGraphManager) {
+      final Set<String> engineNames = new HashSet<>(Set.of("gremlin-groovy", "gremlin-lang"));
+      if (settings.scriptEngines != null)
+        engineNames.addAll(settings.scriptEngines.keySet());
+      arcadeGraphManager.bindScriptEnginesLive(gremlinServer.getServerGremlinExecutor().getGremlinExecutor(), engineNames);
+    }
+  }
+
+  /**
+   * A database was registered: the one the traversal source {@code g} resolves to may now be another, and the manager lets go of
+   * the {@code g} it handed to the executor's bindings, so the next request is given the one of the database it resolves to.
+   */
+  @Override
+  public void onDatabaseRegistered(final String databaseName) {
+    final GremlinServer server = gremlinServer;
+    if (server != null && server.getServerGremlinExecutor() != null
+        && server.getServerGremlinExecutor().getGraphManager() instanceof ArcadeGraphManager arcadeGraphManager)
+      arcadeGraphManager.onDatabaseRegistered(databaseName);
+  }
+
+  /**
+   * A database left the registry - closed for idleness (issue #11068), by {@code close database}, dropped: the graph manager lets
+   * go of its graph and traversal sources, so the next script opens the database again instead of running on the closed instance.
+   */
+  @Override
+  public void onDatabaseUnregistered(final String databaseName) {
+    final GremlinServer server = gremlinServer;
+    if (server != null && server.getServerGremlinExecutor() != null
+        && server.getServerGremlinExecutor().getGraphManager() instanceof ArcadeGraphManager arcadeGraphManager)
+      arcadeGraphManager.onDatabaseUnregistered(databaseName);
+  }
+
+  /**
+   * The channelizer the Gremlin Server is built with. The default WebSocket channelizer (or none) becomes
+   * {@link ConcealingWebSocketChannelizer}, which rewrites every server-failure answer in production mode.
+   * <p>
+   * A channelizer that is not a WebSocket one fails the start in every mode ({@link #requireWebSocketChannelizer}). A custom
+   * subclass of {@link WebSocketChannelizer} answers with {@code Throwable.getMessage()}, which for a duplicated key is the
+   * customer's stored key values: in production mode it fails the start, like an invalid {@code gremlin.*} setting does,
+   * instead of serving that text under a setting that promises otherwise (issue #9639). Outside production mode it is used as
+   * configured, with a WARNING that production mode will refuse it.
+   */
+  static String resolveChannelizer(final String configured, final boolean productionMode) {
+    final String channelizer = configured != null ? configured.trim() : "";
+    final String concealing = ConcealingWebSocketChannelizer.class.getName();
+    if (channelizer.isEmpty() || channelizer.equals(WebSocketChannelizer.class.getName()) || channelizer.equals(concealing))
+      return concealing;
+    requireWebSocketChannelizer(channelizer);
+    if (productionMode)
+      throw new ServerException("Gremlin Server channelizer '" + channelizer + "' (selected by 'channelizer' in gremlin-server.yaml"
+          + " or the 'gremlin.channelizer' setting) cannot conceal engine error messages, which 'arcadedb.server.mode=production'"
+          + " requires: use the default channelizer (" + WebSocketChannelizer.class.getName() + ") or run the server in another mode");
+    LogManager.instance().log(GremlinServerPlugin.class, Level.WARNING,
+        "Gremlin Server channelizer '%s' does not conceal engine error messages: the server will refuse to start with it in production mode, and to switch to production mode while it runs",
+        null, channelizer);
+    return channelizer;
+  }
+
+  /**
+   * The port of the Gremlin Server serves the WebSocket protocol only. The class is checked by what it extends rather than by
+   * its name: {@link WebSocketChannelizer} or a subclass of it. TinkerPop's {@code HttpChannelizer}, {@code WsAndHttpChannelizer} and
+   * {@code UnifiedChannelizer} (which answers HTTP requests through the same handler as the second one) are not, and neither is
+   * a custom channelizer built from scratch, whose protocol cannot be told from its class. Gremlin over HTTP is served by the
+   * HTTP server of ArcadeDB.
+   */
+  private static void requireWebSocketChannelizer(final String channelizer) {
+    final Class<?> type;
+    try {
+      // From the class loader the Gremlin Server loads it with, and without initializing it
+      type = Class.forName(channelizer, false, GremlinServer.class.getClassLoader());
+    } catch (final ClassNotFoundException | LinkageError e) {
+      throw new ServerException("Cannot load the Gremlin Server channelizer '" + channelizer
+          + "' (selected by 'channelizer' in gremlin-server.yaml or the 'gremlin.channelizer' setting): " + e, e);
+    }
+    if (!WebSocketChannelizer.class.isAssignableFrom(type))
+      throw new ServerException("Gremlin Server channelizer '" + channelizer + "' (selected by 'channelizer' in gremlin-server.yaml"
+          + " or the 'gremlin.channelizer' setting) is not supported: the Gremlin Server serves WebSocket only. Remove the setting to use"
+          + " the default channelizer (" + WebSocketChannelizer.class.getName() + "). To execute Gremlin over HTTP, use the HTTP API of the"
+          + " server: POST /api/v1/command/{database} with \"language\": \"gremlin\"");
+  }
+
+  /**
+   * A free port for a configured port of {@code 0}. GremlinServer never reports the port it bound when it was asked for
+   * an OS-chosen one (and offers no public way to read it), so the port is chosen here, before the server is built, and
+   * configured like any other: the advertised port is then the one the server listens on, and a port taken in the
+   * meantime fails the start loudly like any other bind failure.
+   */
+  private static int findFreePort(final String host) {
+    try (final ServerSocket probe = new ServerSocket(0, 1, host != null && !host.isBlank() ? InetAddress.getByName(host) : null)) {
+      return probe.getLocalPort();
+    } catch (final IOException e) {
+      throw new ServerException("Cannot find a free port for the Gremlin Server on '" + host + "': " + e.getMessage(), e);
+    }
+  }
+
+  /**
+   * Runs a lifecycle operation of the Gremlin Server and waits for its future, the whole of it under one deadline: in
+   * TinkerPop 3.8.2 {@code start()} and {@code stop()} run hooks and close processors before they return the future, so a
+   * deadline applied only to the future never starts counting if the call itself blocks.
+   */
+  private static <T> T within(final Callable<CompletableFuture<T>> operation)
+      throws InterruptedException, ExecutionException, TimeoutException {
+    final ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
+      final Thread thread = new Thread(runnable, "arcadedb-gremlin-lifecycle");
+      thread.setDaemon(true);
+      return thread;
+    });
+    try {
+      final Future<T> future = executor.submit(() -> operation.call().get());
+      try {
+        return future.get(START_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+      } catch (final TimeoutException e) {
+        future.cancel(true);
+        throw e;
+      } catch (final ExecutionException e) {
+        // the operation's own failure arrives wrapped once by each future
+        Throwable cause = e;
+        while (cause instanceof ExecutionException && cause.getCause() != null)
+          cause = cause.getCause();
+        throw new ExecutionException(cause);
+      }
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  /** The failed start leaves nothing running: the half-started server and its executor are stopped here, not left to the caller. */
+  private void releaseAfterFailedStart() {
+    try {
+      stopService();
+    } catch (final Exception e) {
+      // BEST EFFORT: THE START FAILURE IS WHAT THE CALLER MUST SEE
+      LogManager.instance().log(this, Level.WARNING, "Error releasing the Gremlin Server after a failed start: %s", null,
+          e.toString());
+    }
+  }
+
+  /**
+   * Refuses a runtime switch of {@code arcadedb.server.mode} to {@code production} while the Gremlin Server runs with a
+   * channelizer that cannot conceal engine error text (issue #9749). The channelizer is fixed once the server listens, so
+   * the switch would otherwise leave it answering with {@code Throwable.getMessage()} - stored duplicated-key values
+   * included - under a setting every other surface honours per request. The start refuses the same combination
+   * (issue #9639); the default channelizer conceals per message and accepts the switch.
+   */
+  @Override
+  public void checkServerSettingChange(final GlobalConfiguration setting, final Object value) {
+    final String channelizer = nonConcealingChannelizer;
+    if (channelizer != null && setting == GlobalConfiguration.SERVER_MODE && "production".equals(value))
+      throw new IllegalArgumentException("Cannot switch '" + GlobalConfiguration.SERVER_MODE.getKey()
+          + "' to production while the Gremlin Server runs with channelizer '" + channelizer
+          + "', which cannot conceal engine error messages: restart the server in production mode with the default channelizer ("
+          + WebSocketChannelizer.class.getName() + ")");
+  }
+
+  /** Active only while the Gremlin Server is listening, so a plugin whose bind failed is not reported as started. */
+  @Override
+  public boolean isActive() {
+    return boundPort > 0;
   }
 
   /**
@@ -210,6 +421,21 @@ public class GremlinServerPlugin implements ServerPlugin {
       return Boolean.valueOf(trimmed);
     }
     return value;
+  }
+
+  /**
+   * The Gremlin execution pool: {@code poolSize} threads and a work queue of at most {@code maxWorkQueueSize} tasks, the
+   * {@code maxWorkQueueSize} setting of the Gremlin Server. A task that finds every thread busy and the queue full is refused
+   * with a {@link RejectedExecutionException}, which TinkerPop answers with its "too many requests" status instead of keeping
+   * the request in memory. This is the pool TinkerPop builds itself when none is supplied, and the one this plugin replaces to
+   * bind the principal, so the same bound applies.
+   */
+  static ThreadPoolExecutor newGremlinPool(final int poolSize, final int maxWorkQueueSize) {
+    if (maxWorkQueueSize <= 0)
+      throw new ServerException("Invalid Gremlin Server setting 'maxWorkQueueSize' with value '" + maxWorkQueueSize
+          + "': it must be greater than zero");
+    return new ThreadPoolExecutor(poolSize, poolSize, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(maxWorkQueueSize),
+        newGremlinThreadFactory(), new ThreadPoolExecutor.AbortPolicy());
   }
 
   private static ThreadFactory newGremlinThreadFactory() {
@@ -332,8 +558,25 @@ public class GremlinServerPlugin implements ServerPlugin {
       if (graphManager instanceof ArcadeGraphManager) {
         ((ArcadeGraphManager) graphManager).closeAll();
       }
-      gremlinServer.stop().join();
+      boolean stopped = false;
+      try {
+        // Bounded like the start: a server whose bind failed must not be able to hang the shutdown
+        within(gremlinServer::stop);
+        stopped = true;
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      } catch (final ExecutionException | TimeoutException e) {
+        LogManager.instance().log(this, Level.SEVERE,
+            "Error or timeout stopping the Gremlin Server, which may still be running and holding its port: %s", null,
+            e.toString());
+      }
+      // A server that did not confirm its stop keeps its handle, so a later stopService() can try again
+      if (stopped)
+        gremlinServer = null;
     }
+    // Only a server that confirmed its stop no longer serves with the channelizer
+    if (gremlinServer == null)
+      nonConcealingChannelizer = null;
     if (gremlinExecutorService != null) {
       gremlinExecutorService.shutdownNow();
       gremlinExecutorService = null;

@@ -21,14 +21,20 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseConfigurationFile;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.WALFile;
 import com.arcadedb.exception.DatabaseNotAvailableException;
+import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.index.columnar.ColumnarStore;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.PeerRequest;
+import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.backup.BackupCoordinator;
 import com.arcadedb.utility.FileUtils;
 
@@ -42,29 +48,37 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.net.HttpURLConnection;
-import java.net.URI;
-import java.net.URISyntaxException;
+import java.nio.BufferUnderflowException;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.KeyStore;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.logging.Level;
+import java.util.stream.Stream;
 import java.util.zip.CRC32;
 import java.util.zip.CheckedOutputStream;
 import java.util.zip.ZipEntry;
@@ -103,13 +117,83 @@ public final class SnapshotInstaller {
 
   static final String SNAPSHOT_NEW_DIR       = ".snapshot-new";
   static final String SNAPSHOT_BACKUP_DIR    = ".snapshot-backup";
+  static final String SNAPSHOT_ORPHANS_DIR   = ".snapshot-orphans";
+  /**
+   * Written before a legacy rollback consumes the backup, and listing the live entries it found, so a crash before
+   * the quarantine of colliding snapshot files is resumed.
+   */
+  static final String SNAPSHOT_QUARANTINE_FILE = ".snapshot-quarantine";
   static final String SNAPSHOT_PENDING_FILE  = ArcadeDBServer.SNAPSHOT_PENDING_FILE;
   static final String SNAPSHOT_COMPLETE_FILE = ".snapshot-complete";
   static final String SNAPSHOT_SWAP_STATE_FILE = ".snapshot-swap-state";
   static final String SNAPSHOT_SWAP_STATE_TMP_FILE = SNAPSHOT_SWAP_STATE_FILE + ".tmp";
+  /**
+   * A VALIDATION_FAILED phase record written and fsynced before the swap starts, so that a failed validating reopen
+   * can publish its verdict with a rename rather than a fresh write (issue #8942). Never read as a phase on its own:
+   * only {@link #rollbackAfterFailedValidation} publishes it, and every swap-state cleanup deletes it.
+   */
+  static final String SNAPSHOT_VALIDATION_FAILED_FILE = SNAPSHOT_SWAP_STATE_FILE + ".validation-failed";
+  /**
+   * The account of the installed files (size and name, one per line) taken from the verified staging. It is written into
+   * {@code .snapshot-new} before the completion marker, so it is carried into the live directory by the swap itself, and
+   * crash recovery compares the live files with it before it deletes the retained backup (issue #11223). Deleted with the
+   * rest of the swap state.
+   */
+  static final String SNAPSHOT_MANIFEST_FILE = ".snapshot-manifest";
+  /**
+   * Every regular file the install writes into a database directory (the {@code SNAPSHOT_*_DIR} entries are
+   * directories). None of them is part of the database, so the cross-node checksum scan
+   * ({@code SnapshotManager.computeFileChecksums}) leaves them out: issue #9307 was the verdict record above, added
+   * without being added there. Exact names on purpose, not the {@code .snapshot} prefix: a bucket may legally be named
+   * {@code .snapshot...}, and its component files must stay in the answer. {@code SnapshotManagerTest} fails when a
+   * new {@code SNAPSHOT_*_FILE} constant is not listed here, so a new regular file the install writes into a database
+   * directory must be declared under that naming convention ({@code SNAPSHOT_*_DIR} for a directory): a marker named
+   * otherwise escapes the guard.
+   */
+  private static final Set<String> SNAPSHOT_MACHINERY_FILES = Set.of(SNAPSHOT_PENDING_FILE, SNAPSHOT_COMPLETE_FILE,
+      SNAPSHOT_QUARANTINE_FILE, SNAPSHOT_SWAP_STATE_FILE, SNAPSHOT_SWAP_STATE_TMP_FILE, SNAPSHOT_VALIDATION_FAILED_FILE,
+      SNAPSHOT_MANIFEST_FILE);
+  /**
+   * The directories the snapshot install keeps in a database directory: the staging, the retained backup and the
+   * orphans. With {@link #SNAPSHOT_MACHINERY_FILES} this is every entry the swap leaves in place (issue #9446), so a new
+   * {@code SNAPSHOT_*_DIR} must be listed here: an entry missing from both sets is treated as database data, backed up
+   * by the swap and cleared by a rollback. {@code SnapshotSwapCrashRecoveryTest} fails when one is not.
+   */
+  private static final Set<String> SNAPSHOT_MACHINERY_DIRS = Set.of(SNAPSHOT_NEW_DIR, SNAPSHOT_BACKUP_DIR, SNAPSHOT_ORPHANS_DIR);
+
+  /** Whether {@code name} is one of the files the snapshot install keeps in a database directory, see {@link #SNAPSHOT_MACHINERY_FILES}. */
+  static boolean isSnapshotMachineryFileName(final String name) {
+    return SNAPSHOT_MACHINERY_FILES.contains(name);
+  }
+
+  /**
+   * Whether {@code name} is an entry the snapshot install keeps in a database directory, file or directory, rather than
+   * part of the database. The swap, the rollback and the legacy recovery classification use it to leave the installer's
+   * own state where it is. Exact names, not the {@code .snapshot} prefix (issue #9446): a bucket may legally be named
+   * {@code .snapshot...}, and its component files are data the swap must back up, clear and restore like any other.
+   */
+  static boolean isSnapshotMachineryEntryName(final String name) {
+    return SNAPSHOT_MACHINERY_FILES.contains(name) || SNAPSHOT_MACHINERY_DIRS.contains(name);
+  }
+
+  /**
+   * The files that make a directory a database ({@link DatabaseFactory#exists()}), in the order {@link #restoreBackup}
+   * moves them back: the previous-generation file first, the final one last.
+   */
+  private static final String[] SCHEMA_FILES_RESTORED_LAST = { LocalSchema.SCHEMA_PREV_FILE_NAME, LocalSchema.SCHEMA_FILE_NAME };
+
+  private static boolean isSchemaFileName(final String name) {
+    return LocalSchema.SCHEMA_FILE_NAME.equals(name) || LocalSchema.SCHEMA_PREV_FILE_NAME.equals(name);
+  }
 
   private enum SwapPhase {
-    BACKING_UP, INSTALLING, INSTALLED, ROLLING_BACK, RESTORING
+    BACKING_UP, INSTALLING, INSTALLED,
+    /**
+     * The reopen that validates the installed snapshot returned a verdict - it failed - and the rollback it asks for
+     * has not yet published ROLLING_BACK. Recovery must finish that rollback, not roll the bad snapshot forward (#8305).
+     * Unknown to older nodes, which refuse it and keep every file.
+     */
+    VALIDATION_FAILED, ROLLING_BACK, RESTORING
   }
 
   /**
@@ -119,6 +203,26 @@ public final class SnapshotInstaller {
    * production.
    */
   static volatile Consumer<String> swapProgressForTesting = null;
+
+  /**
+   * Test-only hook that rewrites each listing {@link #listEntries} took of a directory before the swap, the rollback or
+   * the restore acts on it, given the directory and the listing. A test drops entries from it to model a network
+   * filesystem whose directory walk skips entries (issue #13618), or adds one to model a stale entry. {@code null} in
+   * production.
+   */
+  static volatile BiFunction<Path, List<Path>, List<Path>> directoryListingForTesting = null;
+
+  /**
+   * How many passes in a row {@link #drainDirectory} accepts that list entries and move or delete none of them (every
+   * entry listed was already gone: a stale listing) before it gives up rather than loop.
+   */
+  private static final int MAX_IDLE_DRAIN_PASSES = 5;
+
+  /** The most passes {@link #drainDirectory} makes over one directory, a guard against a directory that keeps filling. */
+  private static final int MAX_DRAIN_PASSES = 100;
+
+  /** How many mismatching names {@link #installedFileMismatches} describes before it summarizes the rest as a count. */
+  private static final int MAX_MISMATCHES_DESCRIBED = 20;
 
   // Reserved staging directory prefix for acquiring a database the node has NEVER seen (issue #4727).
   // A new-database acquire downloads into databases/.acquire-<name>/ and publishes with a single atomic
@@ -149,12 +253,6 @@ public final class SnapshotInstaller {
    * trigger a zip-bomb defense exception. Package-private for unit testing.
    */
   static final long MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES = 10L * 1024 * 1024 * 1024;
-
-  /**
-   * Logged at most once: warns that SSL is enabled but the snapshot is being downloaded over plain
-   * HTTP because no HTTPS endpoint could be resolved for the leader.
-   */
-  private static final AtomicBoolean PLAIN_HTTP_FALLBACK_WARNED = new AtomicBoolean(false);
 
   /**
    * The lowest Raft applied index a snapshot this thread downloads may be served at (issue #8454), or {@code -1}
@@ -309,6 +407,15 @@ public final class SnapshotInstaller {
    * refused while its files are being moved.
    */
   static volatile Runnable recoveryBarrierForTesting = null;
+
+  /**
+   * Test-only replacement for {@link #snapshotOpens}, the proof recovery asks for before it deletes the retained backup
+   * of a swap it rolls forward (issue #8950). {@code null} in production. The recovery fixtures stand in for a snapshot
+   * with placeholder files that no engine can open, so the tests about what recovery does with a snapshot that does
+   * open set it to {@code path -> true}, and the ones about a snapshot that does not set it to {@code path -> false}.
+   * Process-wide: tests that set it must not run concurrently.
+   */
+  static volatile Predicate<Path> snapshotOpensForTesting = null;
 
   /**
    * Test-only barrier invoked inside {@link #acquireNewDatabase}, right after the early
@@ -532,9 +639,15 @@ public final class SnapshotInstaller {
     try {
       downloadWithRetry(databaseName, snapshotNew, leaderHttpAddrSupplier, leaderHttpsAddrSupplier, clusterToken,
           maxRetries, retryBaseMs, server);
-    } catch (final IOException e) {
+    } catch (final IOException | RuntimeException e) {
       // Download failed: the live database has not been touched and is still open. Drop the staging
       // directory and rethrow so the caller (or Raft) can retry later without losing availability.
+      // An unchecked failure is cleaned up the same way (issue #11465): it used to escape with the staging
+      // directory and the pending marker still on disk, a state only the startup recovery ever cleared.
+      if (!(e instanceof IOException))
+        LogManager.instance().log(SnapshotInstaller.class, Level.WARNING,
+            "Snapshot download for '%s' failed with an unexpected error; dropping the staged files: %s", e, databaseName,
+            e.getMessage());
       deleteDirectoryIfExists(snapshotNew);
       if (keepMarkerIfDownloadFails)
         LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE,
@@ -546,6 +659,13 @@ public final class SnapshotInstaller {
       throw e;
     }
 
+    // The staging has just been verified against the leader's manifest, which is dropped after the download. Keep
+    // its account (name and size of every file) for the length of the install, so the files that end up live can be
+    // compared with it before the retained backup is deleted (issue #11200). It is also persisted, before the
+    // completion marker that vouches for the staging, so crash recovery has the same account to compare with (#11223).
+    final Map<String, Long> expectedFiles = expectedInstalledFiles(snapshotNew);
+    writeInstalledFilesManifest(snapshotNew, expectedFiles);
+
     // Mark download as complete. The extracted files were each fsynced as they were written
     // (see extractAndVerifySnapshot), so fsyncing this marker and the staging directory now
     // establishes the durability barrier: if this marker is on disk after a crash, every snapshot
@@ -556,26 +676,23 @@ public final class SnapshotInstaller {
     if (staged != null)
       staged.accept(databaseName);
 
-    // PHASE 2 - SWAP. Set the server-wide flag BEFORE closing the database so HTTP handlers return 503
-    // while the files are being moved.
-    server.setSnapshotInstallInProgress(true);
-    try {
-      swapAndReopen(databaseName, dbPath, snapshotNew, snapshotBackup, pendingMarker, server);
-    } finally {
-      server.setSnapshotInstallInProgress(false);
-    }
+    // PHASE 2 - SWAP. Closes the database first, then opens the server-wide 503 window for the file moves only.
+    swapAndReopen(databaseName, dbPath, snapshotNew, snapshotBackup, pendingMarker, server, expectedFiles);
   }
 
   /**
-   * Closes the live database, atomically swaps the staged snapshot into place, and reopens it - the whole
-   * sequence held under the server's database-registry lock ({@link ArcadeDBServer#getDatabasesLock()}).
+   * Closes the live database, atomically swaps the staged snapshot into place, and reopens it - the swap and the
+   * reopen held under the server's database-registry lock ({@link ArcadeDBServer#getDatabasesLock()}) and inside the
+   * node-wide 503 window. The close completes before both are taken, so they cover the file moves only (see
+   * {@link #closeLocalDatabaseIfOpen}).
    * <p>
    * The {@link #atomicSwap} itself moves files entry-by-entry, so for a brief window the on-disk directory holds
    * a mix of old-removed and new-installed files. The {@link ArcadeDBServer#setSnapshotInstallInProgress} flag
    * deflects HTTP clients with a clean 503 during that window, but the engine-internal open paths
    * (reconcile / apply / health-monitor threads calling {@link ArcadeDBServer#getDatabase}) do not consult that
    * flag, and the close here deregisters the database, so a concurrent open could otherwise re-register it from
-   * the half-swapped directory. Holding the registry lock across close -&gt; swap -&gt; reopen makes the swap
+   * the half-swapped directory. Between the close and the lock the {@code .snapshot-pending} marker refuses that
+   * open, and holding the registry lock across swap -&gt; reopen makes the swap
    * window invisible to <i>every</i> open path: a concurrent open blocks on the lock and, once it proceeds, sees
    * the fully installed snapshot (or, on failure, the restored previous copy) - never an intermediate mix
    * (issue #4832).
@@ -584,70 +701,226 @@ public final class SnapshotInstaller {
    * skipping the HA wrapper's replicated-close semantics: this is a local file swap, not a cluster-wide close).
    * On a swap or reopen failure the previous copy is restored and reopened so the node never stays closed; the
    * caller's {@code .snapshot-pending} marker remains the single startup-recovery hook.
+   * <p>
+   * The install is refused, with nothing moved, when the record of a failed validation cannot be prepared first. This
+   * trades availability on an almost full volume for never losing that verdict (issue #8942): do not relax it into a
+   * warning.
    */
   static void swapAndReopen(final String databaseName, final Path dbPath, final Path snapshotNew,
       final Path snapshotBackup, final Path pendingMarker, final ArcadeDBServer server) throws IOException {
+    swapAndReopen(databaseName, dbPath, snapshotNew, snapshotBackup, pendingMarker, server, null);
+  }
+
+  /**
+   * Same as above, and when {@code expectedFiles} is not null (see {@link #expectedInstalledFiles}) the installed
+   * files are compared with it right after the swap. A reopen that does not throw proves nothing about whether the
+   * files are the leader's: zero-length page files read as empty buckets and an unreadable {@code schema.json} falls
+   * back to {@code schema.prev.json}, and both open (issue #11200). A mismatch is treated like a failed reopen.
+   */
+  static void swapAndReopen(final String databaseName, final Path dbPath, final Path snapshotNew,
+      final Path snapshotBackup, final Path pendingMarker, final ArcadeDBServer server,
+      final Map<String, Long> expectedFiles) throws IOException {
+    // Prepared while nothing has moved, so a failed validation can record its verdict without free space (#8942).
+    // Outside the registry lock: the install's maintenance slot already excludes every other writer of this directory.
+    try {
+      prepareValidationFailedVerdict(dbPath);
+    } catch (final IOException e) {
+      throw new IOException("Refusing to install the snapshot for '" + databaseName + "': cannot prepare the record of "
+          + "a failed validation in " + dbPath + " (typically a full volume). The live database is untouched", e);
+    }
+
+    // Close + deregister the live database now that a complete snapshot is staged on disk. The DB must be closed
+    // before the file move so no open handles point at the directory being swapped. The registry lock and the 503
+    // window are node-wide, so they are taken only once this database is closed.
+    closeLocalDatabaseIfOpen(server, databaseName);
+
     synchronized (server.getDatabasesLock()) {
-      // Close + deregister the live database now that a complete snapshot is staged on disk. The DB
-      // must be closed before the file move so no open handles point at the directory being swapped.
+      // Nothing to do here unless the database was registered again since the close above.
       closeLocalDatabaseIfOpen(server, databaseName);
 
-      // Test seam: pause inside the critical section so a regression test can prove a concurrent open blocks
-      // on the registry lock rather than re-opening the half-swapped directory. No-op in production.
-      final Runnable barrier = swapBarrierForTesting;
-      if (barrier != null)
-        barrier.run();
-
-      // Swap: live -> backup, new -> live. atomicSwap restores the original live files on a failure in
-      // either phase (see its contract), so on an IOException here dbPath holds the previous copy.
+      server.setSnapshotInstallInProgress(true);
       try {
-        atomicSwap(dbPath, snapshotNew, snapshotBackup);
-      } catch (final IOException swapEx) {
-        // Reopen the restored previous database so the node keeps serving. Leave the pending marker in
-        // place: if atomicSwap's own restore was interrupted, recoverPendingSnapshotSwaps reconciles
-        // dbPath (and removes the leftover .snapshot-new) on the next startup.
-        reopenQuietly(server, databaseName);
-        throw swapEx;
+        swapAndReopenClosedDatabase(databaseName, dbPath, snapshotNew, snapshotBackup, server, expectedFiles);
+      } finally {
+        server.setSnapshotInstallInProgress(false);
       }
-
-      // Swap succeeded: live = new snapshot, .snapshot-backup = previous copy (retained until the new
-      // snapshot is confirmed to open). Cleanup then validate the install by reopening.
-      cleanupWalFiles(dbPath);
-      // Remove the completion marker from the now-live directory
-      Files.deleteIfExists(dbPath.resolve(SNAPSHOT_COMPLETE_FILE));
-
-      try {
-        // Re-open the database so the server registers it (also validates the snapshot is loadable). The pending
-        // marker is still on disk at this point - it is cleared only once this open succeeds - and it is what
-        // stops every other caller from opening the directory, so this one reopen has to say it owns the marker
-        // (issue #7129).
-        server.reopenDatabaseUnderSnapshotRecovery(databaseName);
-      } catch (final RuntimeException openEx) {
-        // The freshly installed snapshot will not open (corrupt/incompatible files). Roll back to the
-        // previous local copy and reopen it so the node is never left with a closed database.
-        // The pending marker is intentionally NOT cleared here: it is dropped only on the success path
-        // below. If rollbackToBackup succeeds, the recorded RESTORING phase tells the next recovery pass that
-        // only cleanup remains, and it clears the marker - so leaving it is harmless and keeps recovery logic
-        // in one place. If the rollback was instead interrupted, that same pass resumes it from the recorded
-        // phase. Either way the marker is the single recovery hook.
-        LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE,
-            "Installed snapshot for '%s' failed to open; rolling back to the previous local copy", openEx, databaseName);
-        rollbackToBackup(dbPath, snapshotBackup);
-        reopenQuietly(server, databaseName);
-        throw new IOException("Snapshot for '" + databaseName
-            + "' downloaded but failed to open; rolled back to the previous local copy", openEx);
-      }
-
-      // Success. Clear the pending marker FIRST, then drop the retained backup - the order matters because the
-      // marker is what every reconciliation path keys on. Deleting the backup first and failing (or crashing)
-      // before the marker leaves marker+backup, which reconcileRetainedBackup and startup recovery both read as
-      // "the swap was interrupted" and would answer by restoring the OLD database over the new one that is
-      // already correctly installed. Marker-first leaves at worst a stale backup directory with no marker, which
-      // every path ignores and the next install deletes as leftover.
-      completeSwapRecovery(dbPath);
-
-      HALog.log(SnapshotInstaller.class, HALog.BASIC, "Snapshot for '%s' installed successfully", databaseName);
     }
+  }
+
+  /**
+   * The part of {@link #swapAndReopen} that moves files. The caller has closed the database, holds the registry lock
+   * and has opened the node-wide 503 window.
+   */
+  private static void swapAndReopenClosedDatabase(final String databaseName, final Path dbPath, final Path snapshotNew,
+      final Path snapshotBackup, final ArcadeDBServer server, final Map<String, Long> expectedFiles) throws IOException {
+    // Test seam: pause inside the critical section so a regression test can prove a concurrent open blocks
+    // on the registry lock rather than re-opening the half-swapped directory. No-op in production.
+    final Runnable barrier = swapBarrierForTesting;
+    if (barrier != null)
+      barrier.run();
+
+    // Swap: live -> backup, new -> live. atomicSwap restores the original live files on a failure in
+    // either phase (see its contract), so on an IOException here dbPath holds the previous copy.
+    try {
+      atomicSwap(dbPath, snapshotNew, snapshotBackup);
+    } catch (final IOException swapEx) {
+      // Reopen the restored previous database so the node keeps serving. Leave the pending marker in
+      // place: if atomicSwap's own restore was interrupted, recoverPendingSnapshotSwaps reconciles
+      // dbPath (and removes the leftover .snapshot-new) on the next startup.
+      reopenQuietly(server, databaseName);
+      throw swapEx;
+    }
+
+    // Swap succeeded: live = new snapshot, .snapshot-backup = previous copy (retained until the new
+    // snapshot is confirmed to open). Cleanup then validate the install by reopening.
+    cleanupWalFiles(dbPath);
+    // Remove the completion marker from the now-live directory
+    Files.deleteIfExists(dbPath.resolve(SNAPSHOT_COMPLETE_FILE));
+
+    // Checked BEFORE the reopen: opening may legitimately rewrite files (the engine rewrites schema.json when it
+    // had to fall back to schema.prev.json), and what must be compared is what the swap installed.
+    final String mismatch = expectedFiles != null ? installedFileMismatches(expectedFiles, dbPath) : null;
+    if (mismatch != null) {
+      LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE,
+          "Installed snapshot for '%s' does not match what the leader sent (%s); rolling back to the previous local copy",
+          null, databaseName, mismatch);
+      rollbackAfterFailedValidation(dbPath, snapshotBackup);
+      reopenQuietly(server, databaseName);
+      throw new IOException("Snapshot for '" + databaseName + "' downloaded but the installed files do not match what the leader sent ("
+          + mismatch + "); rolled back to the previous local copy");
+    }
+
+    try {
+      // Re-open the database so the server registers it (also validates the snapshot is loadable). The pending
+      // marker is still on disk at this point - it is cleared only once this open succeeds - and it is what
+      // stops every other caller from opening the directory, so this one reopen has to say it owns the marker
+      // (issue #7129).
+      // Before it, the columnar projection is marked for a snapshot_install rebuild: a snapshot never carries one, and
+      // the projection of the replaced files must not be served over the new ones. atomicSwap already moved the old
+      // projection into the backup, so what this call adds is the REBUILD marker (the rebuild reason). A failure to write
+      // it still rolls the install back like a snapshot that does not open: a volume that cannot take a small file will
+      // not survive the reopen either, and the backup keeps a copy whose projection matches its files.
+      prepareColumnarProjection(dbPath);
+      final ServerDatabase reopened = server.reopenDatabaseUnderSnapshotRecovery(databaseName);
+      // A copy that opens can still be one the node must not serve (issue #11518): a unique index whose file has no header
+      // page, or a dictionary found empty while the schema declares types. Refused like a copy that does not open, so the
+      // previous copy is restored and the caller keeps any quarantine standing: every install path lifts it on success,
+      // and the database is not reopened through a path that would re-check it while it is being replaced.
+      final LocalCopyDamage damage = LocalCopyDamage.of(reopened);
+      if (damage != null) {
+        closeLocalDatabaseIfOpen(server, databaseName);
+        throw new DatabaseOperationException(
+            "the installed copy of database '" + databaseName + "' opened, but " + damage.describe());
+      }
+    } catch (final RuntimeException openEx) {
+      // The freshly installed snapshot will not open (corrupt/incompatible files). Roll back to the
+      // previous local copy and reopen it so the node is never left with a closed database.
+      // The pending marker is intentionally NOT cleared here: it is dropped only on the success path
+      // below. If rollbackToBackup succeeds, the recorded RESTORING phase tells the next recovery pass that
+      // only cleanup remains, and it clears the marker - so leaving it is harmless and keeps recovery logic
+      // in one place. If the rollback was instead interrupted, that same pass resumes it from the recorded
+      // phase. Either way the marker is the single recovery hook.
+      LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE,
+          "Installed snapshot for '%s' failed to open; rolling back to the previous local copy", openEx, databaseName);
+      rollbackAfterFailedValidation(dbPath, snapshotBackup);
+      reopenQuietly(server, databaseName);
+      throw new IOException("Snapshot for '" + databaseName
+          + "' downloaded but failed to open; rolled back to the previous local copy", openEx);
+    }
+
+    // Success. Clear the pending marker FIRST, then drop the retained backup - the order matters because the
+    // marker is what every reconciliation path keys on. Deleting the backup first and failing (or crashing)
+    // before the marker leaves marker+backup, which reconcileRetainedBackup and startup recovery both read as
+    // "the swap was interrupted" and would answer by restoring the OLD database over the new one that is
+    // already correctly installed. Marker-first leaves at worst a stale backup directory with no marker, which
+    // every path ignores and the next install deletes as leftover.
+    completeSwapRecovery(dbPath);
+
+    HALog.log(SnapshotInstaller.class, HALog.BASIC, "Snapshot for '%s' installed successfully", databaseName);
+  }
+
+  /**
+   * The account of what a verified staging directory holds: relative path (with {@code /}) to size, for every file
+   * except the install's own completion marker. Taken once the staging was verified against the leader's manifest.
+   */
+  static Map<String, Long> expectedInstalledFiles(final Path snapshotNew) throws IOException {
+    final Map<String, Long> expected = new HashMap<>();
+    try (final Stream<Path> files = Files.walk(snapshotNew)) {
+      final Iterator<Path> it = files.iterator();
+      while (it.hasNext()) {
+        final Path file = it.next();
+        if (!Files.isRegularFile(file))
+          continue;
+        final String name = snapshotNew.relativize(file).toString().replace('\\', '/');
+        if (SNAPSHOT_COMPLETE_FILE.equals(name) || SNAPSHOT_MANIFEST_FILE.equals(name))
+          continue;
+        expected.put(name, Files.size(file));
+      }
+    }
+    return expected;
+  }
+
+  /** Persists {@code expected} as {@link #SNAPSHOT_MANIFEST_FILE} in {@code directory}, durably (issue #11223). */
+  static void writeInstalledFilesManifest(final Path directory, final Map<String, Long> expected) throws IOException {
+    final StringBuilder content = new StringBuilder(expected.size() * 32);
+    for (final Map.Entry<String, Long> entry : expected.entrySet())
+      content.append(entry.getValue()).append('\t').append(entry.getKey()).append('\n');
+    writeFileForced(directory.resolve(SNAPSHOT_MANIFEST_FILE), content.toString());
+    fsyncDirectory(directory);
+  }
+
+  /** The account persisted by {@link #writeInstalledFilesManifest}, or null when {@code directory} holds none (an install that predates it). */
+  static Map<String, Long> readInstalledFilesManifest(final Path directory) throws IOException {
+    final Path file = directory.resolve(SNAPSHOT_MANIFEST_FILE);
+    if (!Files.isRegularFile(file))
+      return null;
+    final Map<String, Long> expected = new HashMap<>();
+    for (final String line : Files.readAllLines(file)) {
+      if (line.isEmpty())
+        continue;
+      final int tab = line.indexOf('\t');
+      if (tab <= 0)
+        throw new IOException("Malformed snapshot manifest line in " + file);
+      try {
+        expected.put(line.substring(tab + 1), Long.parseLong(line.substring(0, tab)));
+      } catch (final NumberFormatException e) {
+        throw new IOException("Malformed snapshot manifest line in " + file, e);
+      }
+    }
+    return expected;
+  }
+
+  /**
+   * The files of {@code expected} that are missing from {@code dbPath} or have another size, described; null when all
+   * match. Every mismatch is counted and the first {@link #MAX_MISMATCHES_DESCRIBED}, in name order, are named with the
+   * reason (the I/O error of a file that cannot be read, not only "missing"): a single name said nothing about whether one
+   * file or a whole page of a directory listing was lost (issue #13618).
+   */
+  static String installedFileMismatches(final Map<String, Long> expected, final Path dbPath) {
+    final List<String> described = new ArrayList<>();
+    int mismatches = 0;
+    for (final String name : new TreeSet<>(expected.keySet())) {
+      final long expectedSize = expected.get(name);
+      String problem;
+      try {
+        final long size = Files.size(dbPath.resolve(name));
+        problem = size != expectedSize ? "'" + name + "' is " + size + " bytes instead of " + expectedSize : null;
+      } catch (final NoSuchFileException e) {
+        problem = "'" + name + "' is missing";
+      } catch (final IOException e) {
+        problem = "'" + name + "' cannot be read (" + e.getClass().getSimpleName() + ": " + e.getMessage() + ")";
+      }
+      if (problem == null)
+        continue;
+      if (++mismatches <= MAX_MISMATCHES_DESCRIBED)
+        described.add(problem);
+    }
+    if (mismatches == 0)
+      return null;
+    if (mismatches == 1)
+      return described.getFirst();
+    return mismatches + " of " + expected.size() + " files do not match: " + String.join(", ", described)
+        + (mismatches > described.size() ? ", and " + (mismatches - described.size()) + " more" : "");
   }
 
   /**
@@ -684,7 +957,7 @@ public final class SnapshotInstaller {
 
     // Raced: the database already exists locally (created/registered concurrently). Refresh in place instead
     // of acquiring, so two creators never race on dbPath. install() manages its own in-flight guard.
-    if (server.existsDatabase(databaseName)) {
+    if (server.isDatabaseOpenOrIdle(databaseName)) {
       install(databaseName, dbPath.toString(), leaderHttpAddrSupplier, leaderHttpsAddrSupplier, clusterToken, server);
       return;
     }
@@ -725,7 +998,7 @@ public final class SnapshotInstaller {
       }
 
       // Re-check right before publishing: the database may have been created concurrently while we downloaded.
-      if (server.existsDatabase(databaseName)) {
+      if (server.isDatabaseOpenOrIdle(databaseName)) {
         deleteDirectoryIfExists(staging);
         // Release our guard before delegating so install()'s own guard does not see a spurious overlap, and
         // record that we no longer own it so the outer finally does not release it a second time.
@@ -756,6 +1029,20 @@ public final class SnapshotInstaller {
         throw validationEx;
       }
 
+      // A snapshot never carries the columnar projection: mark the staged copy for a snapshot_install rebuild, as install()
+      // does before its reopen, so the first open rebuilds every projection with that reason (plan 3 contract) rather than
+      // reading each one as missing. Written after the read-only validation and before the publish, so the marker moves
+      // with the atomic rename; a failure discards the staging like a failed download.
+      try {
+        ColumnarStore.prepareForSnapshotInstall(staging);
+      } catch (final IOException markerEx) {
+        LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE,
+            "Cannot mark the acquired snapshot for new database '%s' for its columnar rebuild; discarding it and leaving the "
+                + "database absent (it will be re-acquired on the next reconcile): %s", null, databaseName, markerEx.getMessage());
+        deleteDirectoryIfExists(staging);
+        throw markerEx;
+      }
+
       // A stale, unregistered databases/<name>/ (e.g. from a pre-upgrade crash) would block the rename. The
       // leader's copy is authoritative for an unseen database, so clear it before publishing.
       // Safety rests on Ratis applying the log single-threaded relative to this snapshot-install path: a
@@ -769,12 +1056,22 @@ public final class SnapshotInstaller {
       // (best effort) and leave the database absent rather than registered-but-broken.
       publishStaging(staging, dbPath);
       try {
-        server.getDatabase(databaseName);
+        final ServerDatabase opened = server.getDatabaseForOperator(databaseName);
+        // The read-only validation cannot see an emptied dictionary (only a writable open recreates its header page), and the
+        // open hook of a running node leaves a database being acquired to this path (issue #11518): a damaged copy is
+        // refused like one that does not open, so the database stays absent and the next reconcile acquires it again.
+        final LocalCopyDamage damage = LocalCopyDamage.of(opened);
+        if (damage != null) {
+          closeLocalDatabaseIfOpen(server, databaseName);
+          throw new DatabaseOperationException(
+              "the acquired copy of database '" + databaseName + "' opened, but " + damage.describe());
+        }
       } catch (final RuntimeException openEx) {
         LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE,
             "Acquired snapshot for new database '%s' was validated but failed to open after publish; removing it "
                 + "and leaving the database absent", openEx, databaseName);
-        server.removeDatabase(databaseName);
+        // As a dropped database: it is left absent, so a request that was tagged with its name leaves no series (issue #15083)
+        server.removeDroppedDatabase(databaseName);
         deleteDirectoryIfExists(dbPath);
         throw new IOException("Acquired snapshot for new database '" + databaseName + "' failed to open after publish", openEx);
       }
@@ -866,10 +1163,10 @@ public final class SnapshotInstaller {
         } catch (final IllegalArgumentException e) {
           continue; // getDatabase would refuse to open it under this name, so nothing serves it
         }
-        try (final DirectoryStream<Path> content = Files.newDirectoryStream(entry)) {
-          if (content.iterator().hasNext())
-            names.add(name);
-        }
+        // A database holds a schema file; a directory with an interrupted install's marker is one too (the boot scan
+        // deferred it). Anything else is not a database whatever it contains (issue #8805).
+        if (ArcadeDBServer.holdsDatabase(entry.toFile()) || Files.exists(entry.resolve(SNAPSHOT_PENDING_FILE)))
+          names.add(name);
       }
     }
     return names;
@@ -879,7 +1176,9 @@ public final class SnapshotInstaller {
    * Marks the copy of {@code databaseName} closed on this node as one a resync could not verify - the leader did not
    * hold it - so {@code ArcadeDBServer.getDatabase} refuses to reopen it while this node is a follower (issue #8589).
    * Durable, so a restart does not reopen it either. A no-op for a REGISTERED database - this node serves it, and what
-   * keeps it from serving it stale is the caller's own verdict - and for a name with no directory left.
+   * keeps it from serving it stale is the caller's own verdict - and for a name with no directory left. A no-op too for
+   * a database this node closed because nobody used it (issue #15621): it is in service like a registered one, and every
+   * entry for it since has reopened it, so it is no more behind than an open copy is.
    * <p>
    * The check and the write hold the registry lock, so no reopen can slip between them: a reopen that ran before sees
    * no marker and registers the copy (which the caller then finds registered), and one that runs after is refused.
@@ -892,7 +1191,7 @@ public final class SnapshotInstaller {
     // Lock-free early outs first, so a reconcile that reports the same databases LEADER_MISSING on every install does not
     // queue on the registry lock for each of them: a registered database is not marked, and an existing mark stays -
     // only an install or a drop removes it, and neither can run concurrently with the caller's install.
-    if (server.existsDatabase(databaseName))
+    if (server.isDatabaseOpenOrIdle(databaseName))
       return false;
     final Path dbDir = Path.of(server.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY),
         databaseName);
@@ -900,7 +1199,7 @@ public final class SnapshotInstaller {
     if (Files.exists(marker))
       return true;
     synchronized (server.getDatabasesLock()) {
-      if (server.existsDatabase(databaseName) || !Files.isDirectory(dbDir))
+      if (server.isDatabaseOpenOrIdle(databaseName) || !Files.isDirectory(dbDir))
         return false;
       // The marker itself is deliberately not re-checked: a concurrent caller that wrote it first makes this a second,
       // idempotent write of the same empty file, which is cheaper than another branch on a path this rare.
@@ -945,7 +1244,7 @@ public final class SnapshotInstaller {
     // phase (no data at risk) and getDatabase returns a valid path even if it has to reopen.
     if (server.existsDatabase(databaseName)) {
       try {
-        return ((DatabaseInternal) server.getDatabase(databaseName)).getDatabasePath();
+        return ((DatabaseInternal) server.getDatabaseForOperator(databaseName)).getDatabasePath();
       } catch (final DatabaseNotAvailableException e) {
         // Registered but not open, with the .snapshot-pending marker on disk: getDatabase refuses to open it, and
         // refusing here too failed every install driver before the install could reconcile that marker - the one
@@ -977,6 +1276,11 @@ public final class SnapshotInstaller {
    * installs could both pass the {@code existsDatabase} check and the second {@code close} would see an
    * already-closed instance.
    * <p>
+   * Called twice by each caller: first with neither the registry lock nor the node-wide 503 window held, because both
+   * concern every database of the node and the close concerns this one only, then again under the lock, where it
+   * normally finds nothing registered. In between, the {@code .snapshot-pending} marker keeps the closed database from
+   * being opened again.
+   * <p>
    * Both callers - {@link #swapAndReopen} and {@link #reconcileRetainedBackup} - run with the
    * {@code .snapshot-pending} marker on disk, which is the one state in which a registered entry that is
    * <i>not open</i> cannot be resolved at all: {@link ArcadeDBServer#getDatabase} throws
@@ -995,12 +1299,15 @@ public final class SnapshotInstaller {
    * Closes a resolved local instance and takes it out of the server registry - the mutating half of
    * {@link #closeLocalDatabaseIfOpen}, shared with {@link #closeRegisteredDatabaseForRepair}.
    * <p>
-   * Closes the embedded instance ({@code getEmbedded().close()}) rather than the wrapper: every caller is doing a
-   * local file swap or repair, which must not carry the HA wrapper's replicated-close semantics.
+   * Closes the embedded instance rather than the wrapper: every caller is doing a local file swap or repair, which must
+   * not carry the HA wrapper's replicated-close semantics. Closed FOR REOPEN, because every caller reopens the database
+   * under the same name once its files are in place: a request still holding this handle is refused with the retryable
+   * {@code DatabaseIsReopeningException}, which every wire protocol reports as such, and not with the permanent
+   * {@code DatabaseIsClosedException} a DROP or CLOSE DATABASE raises (issue #8199).
    */
   private static void closeAndDeregister(final ArcadeDBServer server, final DatabaseInternal db,
       final String databaseName) {
-    db.getEmbedded().close();
+    db.getEmbedded().closeForReopen();
     server.removeDatabase(databaseName);
   }
 
@@ -1061,17 +1368,18 @@ public final class SnapshotInstaller {
     // Same 503 window PHASE 2 opens around swapAndReopen: this moves files under the live database directory
     // too, and the engine-internal open paths do not consult the registry lock's meaning, only HTTP does.
     // Without it a client could be served from the directory mid-restore. Cleared in a finally so a failed
-    // reconciliation cannot leave the server wedged in "install in progress".
-    server.setSnapshotInstallInProgress(true);
-    try {
-      synchronized (server.getDatabasesLock()) {
-        closeLocalDatabaseIfOpen(server, databaseName);
+    // reconciliation cannot leave the server wedged in "install in progress". Opened once the database is closed.
+    closeLocalDatabaseIfOpen(server, databaseName);
+    synchronized (server.getDatabasesLock()) {
+      closeLocalDatabaseIfOpen(server, databaseName);
+      server.setSnapshotInstallInProgress(true);
+      try {
         recoverSingleDatabase(dbPath);
         if (!Files.exists(pendingMarker))
           reopenQuietly(server, databaseName);
+      } finally {
+        server.setSnapshotInstallInProgress(false);
       }
-    } finally {
-      server.setSnapshotInstallInProgress(false);
     }
 
     // recoverSingleDatabase reports its own failures and returns, so the caller has to read the outcome off the
@@ -1083,7 +1391,13 @@ public final class SnapshotInstaller {
       throw new IOException("Refusing to install a snapshot for '" + databaseName
           + "': a retained .snapshot-backup from a previous failed install could not be reconciled into "
           + dbPath + ". It is the only intact copy of this database on this node and will not be deleted; "
-          + "resolve the underlying problem (typically a full or read-only volume) and retry");
+          + "resolve the underlying problem (typically a full or read-only volume) and restart the node: startup "
+          + "recovery resumes the recorded swap phase and completes the restore from .snapshot-backup by itself, "
+          + "after which a new install can run. Until then delete nothing by hand, neither in .snapshot-backup nor in "
+          + "the database directory: the database directory can hold originals the failed install never moved into "
+          + "the backup, entries the failed restore already moved back and files of the failed snapshot, and a name "
+          + "does not tell which. If the node cannot complete it, copy the database directory and .snapshot-backup "
+          + "aside before touching either");
 
     if (Files.exists(pendingMarker))
       throw new IOException("Refusing to overwrite unresolved snapshot swap state for '" + databaseName + "'");
@@ -1092,6 +1406,79 @@ public final class SnapshotInstaller {
       throw new IOException("Refusing to install a snapshot for '" + databaseName + "': snapshot swap recovery "
           + "finished but " + dbPath + " still does not hold a loadable database. Its state is preserved as-is "
           + "for inspection rather than overwritten by a fresh download");
+  }
+
+  /**
+   * Records the verdict of the failed validation before acting on it, then rolls back. Without the record, the interval
+   * between the failed reopen and the published ROLLING_BACK would leave the phase at INSTALLED, which recovery reads as
+   * "roll forward" and answers by deleting the backup it was about to restore (#8305). Only worth recording when there
+   * is a backup to roll back to.
+   * <p>
+   * The record is the one {@link #prepareValidationFailedVerdict} wrote before the swap, published by a rename that
+   * needs no free space, so the verdict survives the full volume that typically makes the rollback fail too (#8942).
+   * Without a prepared record it is written afresh. A failure to record is logged and the rollback is still attempted.
+   */
+  static void rollbackAfterFailedValidation(final Path dbPath, final Path snapshotBackup) {
+    if (Files.isDirectory(snapshotBackup)) {
+      try {
+        publishValidationFailedVerdict(dbPath);
+      } catch (final IOException e) {
+        LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE,
+            "Failed to record that the installed snapshot for %s does not open: %s. Attempting the rollback anyway", e, dbPath,
+            e.getMessage());
+      }
+    }
+    rollbackToBackup(dbPath, snapshotBackup);
+  }
+
+  /**
+   * Writes a VALIDATION_FAILED phase record durably under a name recovery never reads as a phase, ready for
+   * {@link #publishValidationFailedVerdict} to rename over {@code .snapshot-swap-state} (issue #8942).
+   */
+  static void prepareValidationFailedVerdict(final Path dbPath) throws IOException {
+    final Path prepared = dbPath.resolve(SNAPSHOT_VALIDATION_FAILED_FILE);
+    try {
+      writeFileForced(prepared, SwapPhase.VALIDATION_FAILED.name());
+    } catch (final IOException e) {
+      // A full volume can create the file and fail the write: leave the directory as the refused install found it.
+      try {
+        Files.deleteIfExists(prepared);
+      } catch (final IOException cleanup) {
+        e.addSuppressed(cleanup);
+      }
+      throw e;
+    }
+    fsyncDirectory(dbPath);
+  }
+
+  /**
+   * Publishes VALIDATION_FAILED from the prepared record when there is one, by a fresh phase write otherwise. A record
+   * left behind by an earlier install that failed its swap is never published stale: {@link #swapAndReopen} rewrites
+   * it before every swap, and that is the only path that reaches here after a swap.
+   */
+  private static void publishValidationFailedVerdict(final Path dbPath) throws IOException {
+    final Path prepared = dbPath.resolve(SNAPSHOT_VALIDATION_FAILED_FILE);
+    if (!Files.isRegularFile(prepared)) {
+      writeSwapPhase(dbPath, SwapPhase.VALIDATION_FAILED);
+      return;
+    }
+    // A rename onto an existing entry of the same directory typically allocates no data block, unlike the write it
+    // replaces (a copy-on-write filesystem on an exhausted pool may still refuse it: #8950).
+    try {
+      Files.move(prepared, dbPath.resolve(SNAPSHOT_SWAP_STATE_FILE), StandardCopyOption.ATOMIC_MOVE,
+          StandardCopyOption.REPLACE_EXISTING);
+    } catch (final IOException renameFailure) {
+      // Never weaker than the fresh write this replaced: the rename may have failed for a reason the write survives.
+      try {
+        writeSwapPhase(dbPath, SwapPhase.VALIDATION_FAILED);
+        return;
+      } catch (final IOException writeFailure) {
+        writeFailure.addSuppressed(renameFailure);
+        throw writeFailure;
+      }
+    }
+    fsyncDirectory(dbPath);
+    snapshotSwapProgress(SwapPhase.VALIDATION_FAILED.name());
   }
 
   /**
@@ -1119,22 +1506,78 @@ public final class SnapshotInstaller {
   }
 
   /**
-   * Deletes every non-{@code .snapshot*} entry in the live database directory. Used before restoring
+   * Deletes every entry of the live database directory that is not snapshot machinery
+   * ({@link #isSnapshotMachineryEntryName}). Used before restoring
    * a backup so files that exist only in a failed snapshot are not left behind. Not transactional: a
    * crash partway leaves dbPath partially cleared, but the caller keeps the {@code .snapshot-pending}
    * marker on failure so {@link #recoverPendingSnapshotSwaps} restores the backup on the next startup.
+   * <p>
+   * Only an entry that is not of uncertain origin is deleted (issue #13618): one {@link #unbackedOriginal} accepts (the
+   * backup does not hold it, and the snapshot does not name it or still has it staged) may be an original that no listing
+   * of the swap showed. With {@code originalToKeep}, the swap's own rollback, nothing has opened the directory, so such an
+   * entry IS an original and is moved to {@code backupDir} to be restored. Without it (a rollback resumed by recovery, or
+   * one after the validation of the installed copy) an open may have written files that are neither the snapshot's nor
+   * originals, so the entry is preserved in {@link #SNAPSHOT_ORPHANS_DIR} instead, never deleted.
    */
-  private static void clearLiveDatabaseFiles(final Path dbPath) throws IOException {
-    try (final DirectoryStream<Path> stream = Files.newDirectoryStream(dbPath)) {
-      for (final Path entry : stream) {
-        if (entry.getFileName().toString().startsWith(".snapshot"))
-          continue;
-        if (Files.isDirectory(entry))
-          FileUtils.deleteRecursively(entry.toFile());
-        else
-          Files.delete(entry);
+  private static void clearLiveDatabaseFiles(final Path dbPath, final Predicate<Path> originalToKeep, final Path backupDir)
+      throws IOException {
+    final Predicate<Path> uncertain = originalToKeep != null ?
+        originalToKeep :
+        unbackedOriginal(dbPath, dbPath.resolve(SNAPSHOT_NEW_DIR), backupDir);
+    final List<String> orphaned = new ArrayList<>();
+    final boolean[] keptInBackup = { false };
+    final EntryAction clear = entry -> {
+      if (uncertain.test(entry)) {
+        if (originalToKeep != null) {
+          keptInBackup[0] = true;
+          Files.move(entry, backupDir.resolve(entry.getFileName().toString()));
+          LogManager.instance().log(SnapshotInstaller.class, Level.WARNING,
+              "Snapshot rollback of %s kept original '%s', which no earlier listing showed, by moving it to the backup", null,
+              dbPath, entry.getFileName());
+        } else {
+          moveToOrphans(dbPath, entry);
+          orphaned.add(entry.getFileName().toString());
+        }
+        snapshotSwapProgress("RESCUING:" + entry.getFileName());
+      } else if (Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS))
+        FileUtils.deleteRecursively(entry.toFile());
+      else
+        Files.delete(entry);
+    };
+    // Drained, not walked once (issue #13618): a snapshot file a single walk missed (a dictionary of another version,
+    // say) stayed live next to the restored originals, and the engine refused the directory as two files on one id.
+    drainDirectory(dbPath, SnapshotInstaller::isLiveDatabaseEntry, clear);
+    // An empty listing does not prove the snapshot's files are gone: every entry the manifest names is looked up directly,
+    // so none can stay live next to the originals the restore brings back (issue #13618).
+    final Set<String> snapshotEntries = snapshotEntryNames(dbPath, dbPath.resolve(SNAPSHOT_NEW_DIR));
+    if (snapshotEntries != null)
+      for (final String name : new TreeSet<>(snapshotEntries)) {
+        final Path entry = dbPath.resolve(name);
+        if (isLiveDatabaseEntry(entry) && Files.exists(entry, LinkOption.NOFOLLOW_LINKS))
+          clear.apply(entry);
       }
-    }
+    // The moves above may hold the only copy of an original: durable before the caller publishes RESTORING.
+    if (keptInBackup[0])
+      fsyncDirectory(backupDir);
+    if (!orphaned.isEmpty())
+      fsyncDirectory(dbPath.resolve(SNAPSHOT_ORPHANS_DIR));
+    if (!orphaned.isEmpty())
+      LogManager.instance().log(SnapshotInstaller.class, Level.WARNING,
+          "Snapshot rollback of %s found %d live entries the retained backup does not hold and the snapshot did not install: "
+              + "moved them to %s rather than deleting them, since any of them may be an original the swap did not see: %s. "
+              + "They are safe to delete once the database has been verified", null, dbPath, orphaned.size(),
+          SNAPSHOT_ORPHANS_DIR, orphaned);
+  }
+
+  /** Moves {@code entry} of {@code dbDir} into {@link #SNAPSHOT_ORPHANS_DIR}, under a suffixed name when that one is taken. */
+  private static void moveToOrphans(final Path dbDir, final Path entry) throws IOException {
+    final Path orphans = dbDir.resolve(SNAPSHOT_ORPHANS_DIR);
+    Files.createDirectories(orphans);
+    final String name = entry.getFileName().toString();
+    Path target = orphans.resolve(name);
+    for (int suffix = 1; Files.exists(target, LinkOption.NOFOLLOW_LINKS); suffix++)
+      target = orphans.resolve(name + "." + suffix);
+    Files.move(entry, target);
   }
 
   /**
@@ -1328,8 +1771,8 @@ public final class SnapshotInstaller {
 
   /**
    * Runs {@link #recoverSingleDatabase} with every reader of the database excluded from it, the way
-   * {@link #reconcileRetainedBackup} already runs the identical call: the node-wide 503 window open, the registry
-   * lock held, and any registered instance closed first (issue #7530).
+   * {@link #reconcileRetainedBackup} already runs the identical call: any registered instance closed first, then the
+   * registry lock held and the node-wide 503 window open (issue #7530).
    * <p>
    * The maintenance slot {@link #recoverSingleDatabaseHoldingMaintenanceSlot} takes around this excludes a
    * <i>backup</i>. It excludes nothing else, and the repair moves files into and out of the live database
@@ -1365,22 +1808,24 @@ public final class SnapshotInstaller {
       return;
     }
 
-    server.setSnapshotInstallInProgress(true);
-    try {
-      synchronized (server.getDatabasesLock()) {
-        final boolean closedByThisRepair = closeRegisteredDatabaseForRepair(server, databaseName);
+    // Closed before the lock and the window are taken, and checked again under the lock: see closeLocalDatabaseIfOpen.
+    final boolean closedAhead = closeRegisteredDatabaseForRepair(server, databaseName);
+    synchronized (server.getDatabasesLock()) {
+      final boolean closedByThisRepair = closeRegisteredDatabaseForRepair(server, databaseName) || closedAhead;
+      server.setSnapshotInstallInProgress(true);
+      try {
+        recoverSingleDatabase(dbDir);
+      } finally {
+        // In a finally so a RuntimeException escaping the repair cannot skip the decision below.
+        // recoverSingleDatabase reports its own IOExceptions and returns, so the outcome is read off the
+        // filesystem rather than from a return value - the same way reconcileRetainedBackup reads its own.
         try {
-          recoverSingleDatabase(dbDir);
-        } finally {
-          // In a finally so a RuntimeException escaping the repair cannot skip the decision below.
-          // recoverSingleDatabase reports its own IOExceptions and returns, so the outcome is read off the
-          // filesystem rather than from a return value - the same way reconcileRetainedBackup reads its own.
           if (closedByThisRepair)
             reopenIfReconciled(server, databaseName, dbDir);
+        } finally {
+          server.setSnapshotInstallInProgress(false);
         }
       }
-    } finally {
-      server.setSnapshotInstallInProgress(false);
     }
   }
 
@@ -1433,8 +1878,9 @@ public final class SnapshotInstaller {
    * this catch to the lookup alone. A registered, open entry is returned without the lookup ever consulting the
    * marker or the filesystem: by the lock-free fast path when the server is ONLINE, and otherwise by the locked
    * path, whose {@code db == null || !db.isOpen()} guard it fails. So a throwing lookup means the entry is not
-   * open, and an entry that is not open holds no handles in the directory about to be repaired. This call holds
-   * {@link ArcadeDBServer#getDatabasesLock()} throughout, so nothing can open it meanwhile, and
+   * open, and an entry that is not open holds no handles in the directory about to be repaired. The {@code .snapshot-pending}
+   * marker keeps it from being opened until the caller holds {@link ArcadeDBServer#getDatabasesLock()} for the swap or the
+   * repair and makes this call again under it, so nothing can open it meanwhile, and
    * {@code loadDatabases(true)} and the next {@code getDatabase} pick the stale entry up once the marker is gone.
    * <p>
    * Only {@code DatabaseNotAvailableException} is caught, not {@code Exception}: that is the one the reasoning
@@ -1457,7 +1903,7 @@ public final class SnapshotInstaller {
 
     final DatabaseInternal db;
     try {
-      db = (DatabaseInternal) server.getDatabase(databaseName);
+      db = (DatabaseInternal) server.getDatabaseForOperator(databaseName);
     } catch (final DatabaseNotAvailableException e) {
       LogManager.instance().log(SnapshotInstaller.class, Level.WARNING,
           "Database '%s' is registered but did not resolve before its directory is swapped or repaired: %s. Only "
@@ -1489,13 +1935,27 @@ public final class SnapshotInstaller {
           resumeRollback(dbDir, snapshotBackup);
           deleteDirectoryIfExists(snapshotNew);
         }
+        case VALIDATION_FAILED -> {
+          // The installed snapshot was already observed not to open, so the retained backup is the copy to keep (#8305).
+          if (Files.isDirectory(snapshotBackup)) {
+            writeSwapPhase(dbDir, SwapPhase.ROLLING_BACK);
+            resumeRollback(dbDir, snapshotBackup);
+            deleteDirectoryIfExists(snapshotNew);
+          } else
+            LogManager.instance().log(SnapshotInstaller.class, Level.WARNING,
+                "The installed snapshot in %s was recorded as failing validation but no backup is left to restore: keeping it",
+                null, dbDir);
+        }
         case INSTALLED -> {
           // Every snapshot file is live, but the reopen that validates it never completed (a completed one clears
-          // the marker before deleting anything). Roll forward: the leader's snapshot is authoritative, and
-          // restoring the backup here would only trigger another install.
+          // the marker before deleting anything), or a failed one published VALIDATION_FAILED, handled above (#8305).
+          // Roll forward: the leader's snapshot is authoritative, and restoring the backup here would only trigger
+          // another install.
         }
         default -> throw new IOException("Unhandled snapshot swap phase " + phase + " in " + dbDir);
         }
+        if (phase == SwapPhase.BACKING_UP || phase == SwapPhase.INSTALLING || phase == SwapPhase.INSTALLED)
+          rollBackUnlessSnapshotOpens(dbDir, snapshotNew, snapshotBackup);
         requireRecoveredDatabase(dbDir);
         completeSwapRecovery(dbDir);
         return;
@@ -1510,16 +1970,42 @@ public final class SnapshotInstaller {
         if (!hasStagedSnapshotFiles(snapshotNew)) {
           LogManager.instance().log(SnapshotInstaller.class, Level.INFO,
               "Cleaning up completed legacy snapshot swap for: %s", null, dbDir);
+          rollBackUnlessSnapshotOpens(dbDir, snapshotNew, snapshotBackup);
           requireRecoveredDatabase(dbDir);
           completeSwapRecovery(dbDir);
           return;
         }
-        // Otherwise a live file may be an un-moved original OR an already-installed snapshot file. Re-running
-        // phase 1 would destroy the latter (#7769); leave ambiguous layouts intact.
+        // A live file may be an un-moved original OR an installed snapshot file, so classify the layout (#8304).
         if (hasLiveDatabaseFiles(dbDir)) {
-          LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE,
-              "Cannot determine the phase of the legacy snapshot swap for %s. Preserving the live files, "
-                  + "staging, backup and pending marker for manual recovery", null, dbDir);
+          if (liveFilesShareANameWithTheBackup(dbDir, snapshotBackup)) {
+            // Phase 1 renames, so a name in both places can only be a snapshot file installed over an original:
+            // phase 2 (assuming nothing recreated a backed-up name in the live directory since). Roll forward like
+            // a recorded INSTALLING phase.
+            LogManager.instance().log(SnapshotInstaller.class, Level.INFO,
+                "Resuming the legacy snapshot swap for %s, which was interrupted while installing the snapshot",
+                null, dbDir);
+            writeSwapPhase(dbDir, SwapPhase.INSTALLING);
+            atomicSwap(dbDir, snapshotNew, snapshotBackup);
+            rollBackUnlessSnapshotOpens(dbDir, snapshotNew, snapshotBackup);
+          } else {
+            // Disjoint names: almost surely a phase-1 crash, so the backup restored over the live directory is the
+            // original database. A phase-2 crash that moved only snapshot-only names lands here too; the snapshot
+            // is dropped and the next install fetches a current one.
+            LogManager.instance().log(SnapshotInstaller.class, Level.WARNING,
+                "Rolling back the legacy snapshot swap for %s, which was interrupted while backing up the original "
+                    + "database, to the retained backup", null, dbDir);
+            // The marker goes first: deleting the staging can remove its completion marker, after which a later
+            // pass takes the generic restore branch and needs the marker to finish the quarantine.
+            writeFileForced(dbDir.resolve(SNAPSHOT_QUARANTINE_FILE), String.join("\n", liveEntryNames(dbDir)));
+            fsyncDirectory(dbDir);
+            snapshotSwapProgress("QUARANTINE_MARKED");
+            deleteDirectoryIfExists(snapshotNew);
+            restoreBackup(dbDir, snapshotBackup);
+            snapshotSwapProgress("RESTORED");
+            quarantineCollidingFiles(dbDir);
+          }
+          requireRecoveredDatabase(dbDir);
+          completeSwapRecovery(dbDir);
           return;
         }
         // No live files: phase 1 finished, so complete the swap from the staging, as recovery always has. (A legacy
@@ -1528,6 +2014,7 @@ public final class SnapshotInstaller {
         LogManager.instance().log(SnapshotInstaller.class, Level.INFO,
             "Completing interrupted snapshot swap for: %s", null, dbDir);
         atomicSwap(dbDir, snapshotNew, snapshotBackup);
+        rollBackUnlessSnapshotOpens(dbDir, snapshotNew, snapshotBackup);
         requireRecoveredDatabase(dbDir);
         completeSwapRecovery(dbDir);
         return;
@@ -1552,8 +2039,13 @@ public final class SnapshotInstaller {
         deleteDirectoryIfExists(snapshotNew);
         // Move backup contents back into dbDir
         restoreBackup(dbDir, snapshotBackup);
+        // Also where an interrupted legacy rollback (above) is finished by a later pass.
+        quarantineCollidingFiles(dbDir);
 
       } else {
+        // A legacy rollback that consumed its backup but crashed before the orphan quarantine: finish it first.
+        quarantineCollidingFiles(dbDir);
+
         // No completion marker and no backup. "The download was interrupted before the backup was created" is
         // only ONE way to reach this state, and it leaves dbDir intact. The other is "a backup was created, used
         // for a failed rollback, and is now gone", which leaves dbDir TORN - and this branch used to bless both,
@@ -1583,6 +2075,105 @@ public final class SnapshotInstaller {
     }
   }
 
+  /**
+   * Called on every path that rolls a swap FORWARD, just before {@link #completeSwapRecovery} deletes the retained backup
+   * (issue #8950). Rolling forward only proved that a schema file is present, so a snapshot that does not open - a crash
+   * during the validating reopen, a rollback that never published its phase, a verdict whose rename failed - was kept
+   * and the only copy that opens was deleted. The snapshot is opened once here, without a server; if it does not open
+   * and the backup is there, the verdict is the one a failed validating reopen records, and the backup is restored.
+   * With no backup there is nothing to fall back to, and the snapshot is kept as before.
+   * <p>
+   * First the columnar projection is marked for a {@code snapshot_install} rebuild (plan 3, Task 22), before anything opens
+   * the rolled-forward files; a restored backup brings its own projection back, the rollback clears the marker with every
+   * other live file. The old projection is already in the backup, so the call adds the marker; a failure to write it
+   * aborts this recovery pass (logged, the pending marker kept), as any other I/O failure of the roll-forward does.
+   */
+  private static void rollBackUnlessSnapshotOpens(final Path dbDir, final Path snapshotNew, final Path snapshotBackup)
+      throws IOException {
+    ColumnarStore.prepareForSnapshotInstall(dbDir);
+    if (!Files.isDirectory(snapshotBackup))
+      return;
+
+    // What the live files are compared with is the account taken from the verified staging (issue #11223): a snapshot
+    // that opens can still hold zero-length page files or a schema.json that fell back to schema.prev.json (#11200).
+    // An install that predates the manifest has nothing to compare with, and keeps the proof of the open alone.
+    // A staging that still holds a staged entry is an install that did not finish (issue #13618): the swap refused to
+    // delete it, so whatever it holds never went live, the manifest itself included. Never accepted, whatever opens.
+    final Map<String, Long> expected = readInstalledFilesManifest(dbDir);
+    final String mismatch = stagingStillHoldsFiles(dbDir, snapshotNew) ?
+        "'" + SNAPSHOT_NEW_DIR + "' still holds staged files" :
+        expected != null ? installedFileMismatches(expected, dbDir) : null;
+    if (mismatch == null && snapshotOpens(dbDir))
+      return;
+
+    if (mismatch != null)
+      LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE,
+          "The snapshot rolled forward in %s does not match what the leader sent (%s): restoring the retained backup instead of deleting it",
+          null, dbDir, mismatch);
+    else
+      LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE,
+          "The snapshot rolled forward in %s does not open: restoring the retained backup instead of deleting it", null, dbDir);
+    writeSwapPhase(dbDir, SwapPhase.ROLLING_BACK);
+    resumeRollback(dbDir, snapshotBackup);
+    deleteDirectoryIfExists(snapshotNew);
+  }
+
+  /**
+   * Opens the database in {@code dbDir} and closes it again, the way the server's own reopen would: a read-only open
+   * does not register every component file, so it accepts a snapshot the server then refuses.
+   * <p>
+   * The open is a real one, with its side effects: it replays the WAL and may rebuild indexes, exactly what the
+   * server's own reopen would do next.
+   * <p>
+   * The answer is only trusted when it is certain. A directory that another instance of this JVM already holds open
+   * proves nothing, so it is accepted, and a failure that points at the environment rather than at the files (an I/O
+   * error, a lock held elsewhere) is refused as inconclusive with an {@link IOException}: recovery then keeps the marker
+   * and BOTH copies for the next attempt instead of deleting either on a guess.
+   */
+  private static boolean snapshotOpens(final Path dbDir) throws IOException {
+    final Predicate<Path> override = snapshotOpensForTesting;
+    if (override != null) {
+      try {
+        return override.test(dbDir);
+      } catch (final UncheckedIOException e) {
+        throw new IOException(e.getMessage(), e);
+      }
+    }
+
+    final Path normalized = dbDir.toAbsolutePath().normalize();
+    for (final Database active : DatabaseFactory.getActiveDatabaseInstances())
+      if (Path.of(((DatabaseInternal) active).getDatabasePath()).toAbsolutePath().normalize().equals(normalized)) {
+        LogManager.instance().log(SnapshotInstaller.class, Level.WARNING,
+            "The snapshot in %s is held open by this JVM, so it cannot be proven to open here: accepting it", null, dbDir);
+        return true;
+      }
+
+    LogManager.instance().log(SnapshotInstaller.class, Level.INFO,
+        "Opening the rolled-forward snapshot in %s to prove it before the retained backup is deleted (can take long on a large database)",
+        null, dbDir);
+    final long start = System.currentTimeMillis();
+    // an HA node's copy: the open must not sweep away files a replicated change delivered ahead of its schema entry (#11240)
+    try (final DatabaseFactory factory = new DatabaseFactory(dbDir.toString()).setReplicatedNode(true)) {
+      factory.open().close();
+      LogManager.instance().log(SnapshotInstaller.class, Level.INFO, "The snapshot in %s opened in %dms", null, dbDir,
+          System.currentTimeMillis() - start);
+      return true;
+    } catch (final Exception e) {
+      // Only a failure that says the FILES are unusable proves the snapshot does not open: a component that cannot be
+      // registered, a malformed structure. Anything else (an I/O error, a lock, a missing plugin, a limit of this bare
+      // open) may be a limit of the proof rather than of the snapshot, and costs nothing to retry with both copies kept.
+      for (Throwable cause = e; cause != null; cause = cause.getCause())
+        if (cause instanceof IllegalArgumentException
+            || cause instanceof IndexOutOfBoundsException || cause instanceof BufferUnderflowException) {
+          LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE, "The snapshot in %s failed to open: %s", e, dbDir,
+              e.getMessage());
+          return false;
+        }
+      throw new IOException("Cannot tell whether the snapshot in " + dbDir + " opens (" + e.getMessage()
+          + "); retaining the pending marker and both copies", e);
+    }
+  }
+
   private static void requireRecoveredDatabase(final Path dbDir) throws IOException {
     if (!looksLikeADatabaseDirectory(dbDir))
       throw new IOException("Recovered snapshot has no loadable schema in " + dbDir
@@ -1601,6 +2192,8 @@ public final class SnapshotInstaller {
   private static void deleteSwapState(final Path dbDir) throws IOException {
     Files.deleteIfExists(dbDir.resolve(SNAPSHOT_SWAP_STATE_FILE));
     Files.deleteIfExists(dbDir.resolve(SNAPSHOT_SWAP_STATE_TMP_FILE));
+    Files.deleteIfExists(dbDir.resolve(SNAPSHOT_VALIDATION_FAILED_FILE));
+    Files.deleteIfExists(dbDir.resolve(SNAPSHOT_MANIFEST_FILE));
     fsyncDirectory(dbDir);
   }
 
@@ -1628,15 +2221,106 @@ public final class SnapshotInstaller {
   }
 
   private static boolean hasStagedSnapshotFiles(final Path snapshotNew) throws IOException {
-    try (final DirectoryStream<Path> staged = Files.newDirectoryStream(snapshotNew,
-        entry -> !entry.getFileName().toString().equals(SNAPSHOT_COMPLETE_FILE))) {
-      return staged.iterator().hasNext();
+    return !listEntries(snapshotNew, entry -> !entry.getFileName().toString().equals(SNAPSHOT_COMPLETE_FILE)).isEmpty();
+  }
+
+  /**
+   * Whether the staging of a swap that rolled forward still holds a staged entry, the sign of an install that did not
+   * finish (issue #13618). A listing that finds one is enough to say yes; one that finds none is not enough to say no, so
+   * when the swap recorded a phase the answer is the server's: the staging is removed with a non-recursive delete, which
+   * a directory still holding an entry refuses. Without a recorded phase (a legacy swap) the staging and its completion
+   * marker still classify the layout, so they are only listed.
+   */
+  private static boolean stagingStillHoldsFiles(final Path dbDir, final Path snapshotNew) throws IOException {
+    if (!Files.isDirectory(snapshotNew, LinkOption.NOFOLLOW_LINKS))
+      return false;
+    if (hasStagedSnapshotFiles(snapshotNew))
+      return true;
+    if (readSwapPhase(dbDir) == null)
+      return false;
+    try {
+      deleteDrainedDirectory(snapshotNew, SNAPSHOT_COMPLETE_FILE);
+      return false;
+    } catch (final IOException e) {
+      LogManager.instance().log(SnapshotInstaller.class, Level.WARNING, "%s", null, e.getMessage());
+      return true;
     }
   }
 
+  /** Whether an entry of the database directory belongs to the database, rather than to the snapshot machinery. */
+  private static boolean isLiveDatabaseEntry(final Path entry) {
+    return !isSnapshotMachineryEntryName(entry.getFileName().toString());
+  }
+
+  /**
+   * Finishes a legacy rollback: moves the live entries that {@link #SNAPSHOT_QUARANTINE_FILE} recorded from before
+   * the backup was restored, and whose component file id is also held by another live file, into
+   * {@link #SNAPSHOT_ORPHANS_DIR}, then removes the marker. A no-op without the marker.
+   * <p>
+   * Those entries are originals after a phase-1 crash, so nothing happens then. After a phase-2 crash that moved
+   * only snapshot-only names they are snapshot files, and one whose file id collides with a restored original makes
+   * the engine refuse to open the database (file ids are unique per database, the file manager refuses a second
+   * file on one id). Judging by the id, rather than by what the schema lists, leaves every
+   * file that does not collide (standalone and external buckets included) where it is. Moved, not deleted.
+   */
+  private static void quarantineCollidingFiles(final Path dbDir) throws IOException {
+    final Path marker = dbDir.resolve(SNAPSHOT_QUARANTINE_FILE);
+    if (!Files.isRegularFile(marker))
+      return;
+    final Map<String, Integer> filesPerId = new HashMap<>();
+    for (final String name : liveEntryNames(dbDir)) {
+      final String id = componentFileId(name);
+      if (id != null)
+        filesPerId.merge(id, 1, Integer::sum);
+    }
+    final List<String> moved = new ArrayList<>();
+    for (final String name : Files.readAllLines(marker)) {
+      final String id = componentFileId(name);
+      if (id == null || filesPerId.getOrDefault(id, 0) < 2 || !Files.exists(dbDir.resolve(name)))
+        continue;
+      Files.createDirectories(dbDir.resolve(SNAPSHOT_ORPHANS_DIR));
+      Path target = dbDir.resolve(SNAPSHOT_ORPHANS_DIR).resolve(name);
+      for (int suffix = 1; Files.exists(target); suffix++)
+        target = dbDir.resolve(SNAPSHOT_ORPHANS_DIR).resolve(name + "." + suffix);
+      Files.move(dbDir.resolve(name), target);
+      moved.add(name);
+    }
+    if (!moved.isEmpty()) {
+      LogManager.instance().log(SnapshotInstaller.class, Level.WARNING,
+          "Moved files of %s whose file id collides with a restored original to %s: %s. They are safe to delete "
+              + "once the database has been verified", null, dbDir, SNAPSHOT_ORPHANS_DIR, moved);
+    }
+    Files.deleteIfExists(marker);
+    fsyncDirectory(dbDir);
+  }
+
+  /** The file id of a component file named {@code <name>.<fileId>.<pageSize>.v<version>.<ext>} (see ComponentFile), or null. */
+  private static String componentFileId(final String fileName) {
+    final String[] parts = fileName.split("\\.");
+    return parts.length >= 5 && parts[parts.length - 2].startsWith("v") ? parts[parts.length - 4] : null;
+  }
+
+  private static List<String> liveEntryNames(final Path dbDir) throws IOException {
+    final List<String> names = new ArrayList<>();
+    try (final DirectoryStream<Path> live = Files.newDirectoryStream(dbDir, SnapshotInstaller::isLiveDatabaseEntry)) {
+      for (final Path entry : live)
+        names.add(entry.getFileName().toString());
+    }
+    return names;
+  }
+
+  /** Whether any live database entry has the name of an entry in the backup. */
+  private static boolean liveFilesShareANameWithTheBackup(final Path dbDir, final Path backupDir) throws IOException {
+    try (final DirectoryStream<Path> live = Files.newDirectoryStream(dbDir, SnapshotInstaller::isLiveDatabaseEntry)) {
+      for (final Path entry : live)
+        if (Files.exists(backupDir.resolve(entry.getFileName().toString())))
+          return true;
+    }
+    return false;
+  }
+
   private static boolean hasLiveDatabaseFiles(final Path dbDir) throws IOException {
-    try (final DirectoryStream<Path> live = Files.newDirectoryStream(dbDir,
-        entry -> !entry.getFileName().toString().startsWith(".snapshot"))) {
+    try (final DirectoryStream<Path> live = Files.newDirectoryStream(dbDir, SnapshotInstaller::isLiveDatabaseEntry)) {
       return live.iterator().hasNext();
     }
   }
@@ -1661,10 +2345,16 @@ public final class SnapshotInstaller {
 
   /** Once originals start moving back, retries must never clear the live directory again. */
   private static void resumeRollback(final Path dbDir, final Path backupDir) throws IOException {
+    resumeRollback(dbDir, backupDir, null);
+  }
+
+  /** Same as above, keeping the live entries {@code originalToKeep} accepts (see {@link #clearLiveDatabaseFiles(Path, Predicate, Path)}). */
+  private static void resumeRollback(final Path dbDir, final Path backupDir, final Predicate<Path> originalToKeep)
+      throws IOException {
     if (readSwapPhase(dbDir) == SwapPhase.ROLLING_BACK) {
       if (!Files.isDirectory(backupDir))
         throw new IOException("Cannot clear snapshot files without the retained backup in " + dbDir);
-      clearLiveDatabaseFiles(dbDir);
+      clearLiveDatabaseFiles(dbDir, originalToKeep, backupDir);
       fsyncDirectory(dbDir);
       writeSwapPhase(dbDir, SwapPhase.RESTORING);
     }
@@ -1736,15 +2426,9 @@ public final class SnapshotInstaller {
         if (endpoint != null)
           https = true;
       }
-      if (endpoint == null) {
+      // A plain endpoint under SSL is said once, by the latch every peer dial shares (PeerRequest, issue #9999)
+      if (endpoint == null)
         endpoint = leaderHttpAddrSupplier.get();
-        if (useSSL && endpoint != null && PLAIN_HTTP_FALLBACK_WARNED.compareAndSet(false, true))
-          LogManager.instance().log(SnapshotInstaller.class, Level.WARNING,
-              "SSL is enabled but no HTTPS endpoint is known for snapshot download of '%s'; falling back to plain HTTP on %s. "
-                  + "Declare an httpsPort (the optional 5th field 'host:raftPort:httpPort:priority:httpsPort') in '%s' to "
-                  + "transfer snapshots encrypted.",
-              null, databaseName, endpoint, GlobalConfiguration.HA_SERVER_LIST.getKey());
-      }
       if (endpoint == null) {
         lastException = new IOException("Leader HTTP address not yet known (Raft election in progress)");
         LogManager.instance().log(SnapshotInstaller.class, Level.WARNING,
@@ -1753,9 +2437,12 @@ public final class SnapshotInstaller {
         continue;
       }
 
-      final String snapshotUrl = (https ? "https://" : "http://") + endpoint + "/api/v1/ha/snapshot/" + databaseName;
+      // The name as one segment of the path (issue #15630): as it is, 'a#b' downloaded the files of the database 'a', which
+      // were then installed under the name 'a#b'.
+      final String snapshotUrl = (https ? "https://" : "http://") + endpoint + "/api/v1/ha/snapshot/"
+          + PeerRequest.pathSegment(databaseName);
       try {
-        downloadSnapshot(databaseName, snapshotNewDir, snapshotUrl, clusterToken, https, server);
+        downloadSnapshot(databaseName, snapshotNewDir, snapshotUrl, clusterToken, https, useSSL, server);
         return; // Success
       } catch (final IOException e) {
         lastException = e;
@@ -1775,16 +2462,15 @@ public final class SnapshotInstaller {
   }
 
   private static void downloadSnapshot(final String databaseName, final Path targetDir, final String snapshotUrl,
-      final String clusterToken, final boolean https, final ArcadeDBServer server) throws IOException {
+      final String clusterToken, final boolean https, final boolean sslEnabled, final ArcadeDBServer server)
+      throws IOException {
 
     HALog.log(SnapshotInstaller.class, HALog.BASIC, "Downloading snapshot from %s", snapshotUrl);
 
-    final HttpURLConnection connection;
-    try {
-      connection = (HttpURLConnection) new URI(snapshotUrl).toURL().openConnection();
-    } catch (final URISyntaxException e) {
-      throw new IOException("Invalid snapshot URL: " + snapshotUrl, e);
-    }
+    // The token with the principal it stands for, like every other peer dial: the snapshot handler authenticates the
+    // token alone, but a credential that is half a pair here is a credential some later handler reads wrong (issue #9999)
+    final HttpURLConnection connection = PeerRequest.openConnection(snapshotUrl, sslEnabled, SnapshotInstaller.class,
+        "downloading the snapshot of database '" + databaseName + "'", clusterToken, RaftHAServer.FORWARDED_ROOT_USER);
 
     if (connection instanceof HttpsURLConnection) {
       if (!https)
@@ -1798,9 +2484,6 @@ public final class SnapshotInstaller {
     connection.setReadTimeout(
         server != null ? server.getConfiguration().getValueAsInteger(GlobalConfiguration.HA_SNAPSHOT_DOWNLOAD_TIMEOUT)
             : 300_000);
-
-    if (clusterToken != null && !clusterToken.isEmpty())
-      connection.setRequestProperty("X-ArcadeDB-Cluster-Token", clusterToken);
 
     try {
       final int responseCode = connection.getResponseCode();
@@ -1973,12 +2656,24 @@ public final class SnapshotInstaller {
     final File volume = nearestExistingAncestor(targetDir.toAbsolutePath().toFile());
     if (volume == null)
       return;
-    final long usable = volume.getUsableSpace();
+    checkUsableSpace(volume.getAbsolutePath(), volume.getUsableSpace(), volume.getTotalSpace(), requiredBytes, databaseName);
+  }
+
+  /**
+   * The decision of {@link #checkUsableSpace(Path, long, String)} over the two numbers the volume answered. A volume
+   * that reports no total space (0 or negative) is a filesystem that does not implement {@code statfs} faithfully,
+   * a FUSE mount such as LazyFS answers 0 blocks for both: its "0 usable" is not "full", it is "unknown", and it
+   * never refuses (issue #11487). Package-private for tests.
+   */
+  static void checkUsableSpace(final String volumePath, final long usable, final long total, final long requiredBytes,
+      final String databaseName) throws IOException {
+    if (total <= 0)
+      return;
     final long needed = withAllocationReserve(requiredBytes);
     if (usable < needed)
       throw new IOException("Insufficient space to install the snapshot of '" + databaseName + "': it inflates to "
           + requiredBytes + " bytes (" + needed + " with the allocation reserve) but the volume of '"
-          + volume.getAbsolutePath() + "' has " + usable + " usable. Free space on the volume (the Raft log is purged "
+          + volumePath + "' has " + usable + " usable. Free space on the volume (the Raft log is purged "
           + "before an install when its volume is under pressure; see arcadedb.ha.snapshotInterval and "
           + "arcadedb.ha.raftStorageMinFreeSpacePerc) and the install is retried");
   }
@@ -2065,15 +2760,21 @@ public final class SnapshotInstaller {
           continue;
         }
 
+        // An entry is one plain file name: the leader ships every file of the database directory under its own
+        // name. Two dots INSIDE a name are legal (a type or bucket may be called "a..b" and its component files
+        // carry the name), so the check is the engine's name rule, shared with the restore: it refuses an empty
+        // name, a path separator and the names "." and "..".
+        try {
+          FileUtils.checkValidName(entryName);
+        } catch (final IOException e) {
+          throw new ReplicationException("Invalid file name in snapshot ZIP: " + entryName, e);
+        }
+
         final Path targetFile = targetDir.resolve(entryName).normalize();
 
         // Zip-slip protection: normalized path must remain inside targetDir
         if (!targetFile.startsWith(targetDir))
           throw new ReplicationException("Zip slip detected in snapshot: " + entryName);
-
-        // Reject suspicious path components before touching the filesystem
-        if (entryName.contains(".."))
-          throw new ReplicationException("Suspicious path in snapshot ZIP: " + entryName);
 
         // Create parent directories and perform real-path symlink-escape check
         Files.createDirectories(targetFile.getParent());
@@ -2085,6 +2786,11 @@ public final class SnapshotInstaller {
         // Reject symlinks at the target file path
         if (Files.isSymbolicLink(targetFile))
           throw new ReplicationException("Symlink detected at extraction target: " + targetFile);
+
+        // configuration.json may hold a secret: nobody else can open it until its content is known to hold none (issue #15541)
+        final boolean configurationFile = DatabaseConfigurationFile.isConfigurationFile(entryName);
+        if (configurationFile)
+          DatabaseConfigurationFile.createForExtraction(targetFile.toFile());
 
         final long compressedStart = rawCounter.getCount();
         final CRC32 crc = new CRC32();
@@ -2107,10 +2813,12 @@ public final class SnapshotInstaller {
           // after the swap (when the backup is already gone) would expose torn/partial files with no
           // way to roll back (issue #4830).
           cos.flush();
-          fos.getFD().sync();
+          FileUtils.sync(fos.getFD());
 
           extracted.put(entryName, new long[] { uncompressedBytes, crc.getValue() });
         }
+        if (configurationFile)
+          DatabaseConfigurationFile.shareExtractedFile(targetFile.toFile());
         zipIn.closeEntry();
       }
     }
@@ -2368,37 +3076,55 @@ public final class SnapshotInstaller {
     boolean liveMovedToBackup = phase == SwapPhase.INSTALLING;
     try {
       if (!liveMovedToBackup) {
-        // Only BACKING_UP may move originals. INSTALLING's live files belong to the new snapshot.
-        try (final DirectoryStream<Path> stream = Files.newDirectoryStream(dbDir)) {
-          for (final Path entry : stream) {
-            if (entry.getFileName().toString().startsWith(".snapshot"))
-              continue;
-            Files.move(entry, backupDir.resolve(entry.getFileName().toString()), StandardCopyOption.REPLACE_EXISTING);
-            snapshotSwapProgress("BACKING_UP:" + entry.getFileName());
-          }
-        }
+        // Only BACKING_UP may move originals. INSTALLING's live files belong to the new snapshot. Drained, not walked once:
+        // an original a single walk missed would stay live under the snapshot's files (issue #13618).
+        final int backedUp = drainDirectory(dbDir, SnapshotInstaller::isLiveDatabaseEntry, entry -> {
+          Files.move(entry, backupDir.resolve(entry.getFileName().toString()), StandardCopyOption.REPLACE_EXISTING);
+          snapshotSwapProgress("BACKING_UP:" + entry.getFileName());
+        });
+        HALog.log(SnapshotInstaller.class, HALog.BASIC, "Snapshot swap of %s: moved %d live entries to the backup", dbDir,
+            backedUp);
         fsyncDirectory(backupDir);
         fsyncDirectory(dbDir);
         writeSwapPhase(dbDir, SwapPhase.INSTALLING);
         liveMovedToBackup = true;
       }
 
-      // Phase 2: move new snapshot files to the live dir (skip the .snapshot-complete marker).
-      try (final DirectoryStream<Path> stream = Files.newDirectoryStream(newDir)) {
-        for (final Path entry : stream) {
-          final String name = entry.getFileName().toString();
-          if (SNAPSHOT_COMPLETE_FILE.equals(name))
-            continue;
-          Files.move(entry, dbDir.resolve(name), StandardCopyOption.REPLACE_EXISTING);
-          snapshotSwapProgress("INSTALLING:" + entry.getFileName());
-        }
-      }
+      // Phase 2: move new snapshot files to the live dir (skip the .snapshot-complete marker), until a fresh listing of
+      // the staging finds none left (issue #13618).
+      final int installed = drainDirectory(newDir, entry -> !SNAPSHOT_COMPLETE_FILE.equals(entry.getFileName().toString()),
+          entry -> {
+            final String name = entry.getFileName().toString();
+            final Path target = dbDir.resolve(name);
+            // A stale listing can name a staged entry an earlier pass already installed: its live target is then the
+            // snapshot's own file, which must not be taken for an original. Skipped as stale by drainDirectory.
+            if (!Files.exists(entry, LinkOption.NOFOLLOW_LINKS))
+              throw new NoSuchFileException(entry.toString());
+            // A live entry under a staged name that the backup does not hold is an original phase 1 did not see (its
+            // listing missed it, issue #13618): phase 1 renames, so an original it moved is gone from dbDir, and a staged
+            // name is installed once. It goes to the backup first rather than being overwritten.
+            if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)
+                && !Files.exists(backupDir.resolve(name), LinkOption.NOFOLLOW_LINKS)) {
+              Files.move(target, backupDir.resolve(name));
+              snapshotSwapProgress("RESCUING:" + name);
+            }
+            Files.move(entry, target, StandardCopyOption.REPLACE_EXISTING);
+            snapshotSwapProgress("INSTALLING:" + name);
+          });
+      HALog.log(SnapshotInstaller.class, HALog.BASIC, "Snapshot swap of %s: installed %d staged entries", dbDir, installed);
+      moveOriginalsLeftLiveToTheBackup(dbDir, unbackedOriginal(dbDir, newDir, backupDir), backupDir);
 
       // Make the rename directory entries durable before the caller deletes the retained backup. The
       // file data itself was already fsynced at extraction time; this fsync persists the directory
       // entries that now point at it, so a crash after the backup is gone cannot lose the swap (#4830).
       fsyncDirectory(dbDir);
       fsyncDirectory(newDir);
+      // Phase 2 and the sweep may have moved missed originals into the backup: their entries must be durable before
+      // INSTALLED, after which a crash may roll forward and a later validation failure restores from the backup.
+      fsyncDirectory(backupDir);
+      // The drain above is what lets INSTALLED mean "nothing is left in the staging". Whether the live files are exactly
+      // what the leader sent is then checked against the manifest by every caller (swapAndReopen,
+      // rollBackUnlessSnapshotOpens) before the retained backup can be deleted (#11200, #11223).
       writeSwapPhase(dbDir, SwapPhase.INSTALLED);
     } catch (final IOException e) {
       // Log the root cause FIRST, before any restore step can throw and mask it.
@@ -2408,8 +3134,15 @@ public final class SnapshotInstaller {
       // before restoring the originals; if phase 1 failed partway, the un-moved originals are still in
       // dbDir, so restoreBackup just moves the backed-up ones back to reconstruct the full set.
       try {
+        // The rollback below clears the live directory, so an original phase 1 missed must reach the backup first
+        // (issue #13618). Nothing has opened the directory yet, so a live entry the backup does not hold, that is not
+        // the snapshot's or whose staged copy is still in the staging, can only be an original.
+        // The clear itself keeps every such entry it sees too, so no single listing has to show them all.
+        final Predicate<Path> original = liveMovedToBackup ? unbackedOriginal(dbDir, newDir, backupDir) : null;
+        if (liveMovedToBackup)
+          moveOriginalsLeftLiveToTheBackup(dbDir, original, backupDir);
         writeSwapPhase(dbDir, liveMovedToBackup ? SwapPhase.ROLLING_BACK : SwapPhase.RESTORING);
-        resumeRollback(dbDir, backupDir);
+        resumeRollback(dbDir, backupDir, original);
       } catch (final IOException restoreEx) {
         // Catch-inside-a-catch: the restore itself failed. Attach the root cause so it is never lost,
         // then propagate. The originals are still safe in backupDir and the caller's .snapshot-pending
@@ -2420,24 +3153,120 @@ public final class SnapshotInstaller {
       throw new IOException("Snapshot swap failed for " + dbDir, e);
     }
 
-    // Remove the now-empty .snapshot-new directory
-    deleteDirectoryIfExists(newDir);
+    // Remove the now-empty .snapshot-new directory, never recursively (issue #13618). Every snapshot file is live and
+    // INSTALLED is published, so one left behind is not the swap's to fail on: the staging stays for the recovery that
+    // completes the install (completeSwapRecovery) once the installed copy has been validated.
+    try {
+      deleteDrainedDirectory(newDir, SNAPSHOT_COMPLETE_FILE);
+    } catch (final IOException e) {
+      LogManager.instance().log(SnapshotInstaller.class, Level.WARNING, "%s", null, e.getMessage());
+    }
   }
 
-  private static void restoreBackup(final Path dbDir, final Path backupDir) throws IOException {
-    try (final DirectoryStream<Path> stream = Files.newDirectoryStream(backupDir)) {
-      for (final Path entry : stream) {
-        // REPLACE_EXISTING is required for the phase-1 partial-failure path: some originals may never
-        // have left dbDir, so the backed-up copies must overwrite whatever partial state is there to
-        // reconstruct the exact original set without leaving stale files behind.
-        Files.move(entry, dbDir.resolve(entry.getFileName().toString()), StandardCopyOption.REPLACE_EXISTING);
-        snapshotSwapProgress("RESTORING:" + entry.getFileName());
-      }
+  /**
+   * Accepts each live entry that the backup does not hold and that is not an installed snapshot entry: one the
+   * snapshot's manifest does not name, or one whose staged copy is still in {@code newDir} (issue #13618). Such an entry
+   * can only be an original that phase 1's listing missed: left live, it would sit next to the snapshot's files (a
+   * dictionary of another version is enough for the engine to refuse the directory), and a rollback would delete it with
+   * the snapshot files instead of restoring it. Only before anything opens the directory (before INSTALLED is published,
+   * or in the swap's own rollback) does the answer prove the entry an original; afterwards it only says the origin is
+   * uncertain, see {@link #clearLiveDatabaseFiles}. A top-level name that is both an
+   * original and a snapshot directory counts as the snapshot's, the safe reading: phase 2 already rescued the original
+   * when it installed the snapshot's entry over it. Without a manifest (in {@code dbDir}, or still staged) only the second
+   * test applies.
+   */
+  private static Predicate<Path> unbackedOriginal(final Path dbDir, final Path newDir, final Path backupDir)
+      throws IOException {
+    final Set<String> snapshotEntries = snapshotEntryNames(dbDir, newDir);
+    return entry -> {
+      final String name = entry.getFileName().toString();
+      if (!isLiveDatabaseEntry(entry) || Files.exists(backupDir.resolve(name), LinkOption.NOFOLLOW_LINKS))
+        return false;
+      // The columnar projection is never shipped in a snapshot and is rebuilt from the data: the roll-forward writes its
+      // rebuild marker, and deleting it loses nothing.
+      if (ColumnarStore.ROOT_DIR.equals(name))
+        return false;
+      return (snapshotEntries != null && !snapshotEntries.contains(name))
+          || Files.exists(newDir.resolve(name), LinkOption.NOFOLLOW_LINKS);
+    };
+  }
+
+  /**
+   * The top-level names of the entries the snapshot holds, from its manifest (live in {@code dbDir}, or still staged in
+   * {@code newDir}), or null when there is none (an install that predates it).
+   */
+  private static Set<String> snapshotEntryNames(final Path dbDir, final Path newDir) throws IOException {
+    Map<String, Long> expected = readInstalledFilesManifest(dbDir);
+    if (expected == null && Files.isDirectory(newDir))
+      expected = readInstalledFilesManifest(newDir);
+    if (expected == null)
+      return null;
+    final Set<String> names = new HashSet<>();
+    for (final String path : expected.keySet()) {
+      final int slash = path.indexOf('/');
+      names.add(slash < 0 ? path : path.substring(0, slash));
     }
+    return names;
+  }
+
+  /** Moves every live entry {@code original} accepts (see {@link #unbackedOriginal}) to {@code backupDir} (issue #13618). */
+  private static void moveOriginalsLeftLiveToTheBackup(final Path dbDir, final Predicate<Path> original,
+      final Path backupDir) throws IOException {
+    final List<String> rescued = new ArrayList<>();
+    drainDirectory(dbDir, original::test, entry -> {
+      final String name = entry.getFileName().toString();
+      Files.move(entry, backupDir.resolve(name));
+      rescued.add(name);
+      snapshotSwapProgress("RESCUING:" + name);
+    });
+    if (!rescued.isEmpty()) {
+      fsyncDirectory(backupDir);
+      LogManager.instance().log(SnapshotInstaller.class, Level.WARNING,
+          "Snapshot swap of %s found %d original entries still live after the backup phase (the directory listing missed "
+              + "them) and moved them to the retained backup: %s", null, dbDir, rescued.size(), rescued);
+    }
+  }
+
+  /**
+   * Moves the retained backup back into {@code dbDir}, the schema files LAST (issue #10426). A directory listing is in
+   * whatever order the filesystem keeps (APFS sorts it, ext4, overlayfs and tmpfs do not), so a restore that follows it
+   * and fails part way moved {@code schema.json} out of the backup on one machine and left it there on another. The
+   * schema file is what makes a directory a database ({@link #looksLikeADatabaseDirectory}): moving it last means a
+   * restore that cannot finish never leaves a live directory that looks loadable while entries are still in the backup,
+   * and the backup that remains plainly still holds the thing that identifies the database.
+   */
+  private static void restoreBackup(final Path dbDir, final Path backupDir) throws IOException {
+    // Drained, not walked once (issue #13618): a backup entry a single walk missed used to be deleted with the backup.
+    final int restored = drainDirectory(backupDir, entry -> !isSchemaFileName(entry.getFileName().toString()),
+        entry -> moveBackToLiveDirectory(dbDir, entry));
+    for (final String schemaFile : SCHEMA_FILES_RESTORED_LAST) {
+      final Path entry = backupDir.resolve(schemaFile);
+      if (Files.exists(entry))
+        moveBackToLiveDirectory(dbDir, entry);
+    }
+    HALog.log(SnapshotInstaller.class, HALog.BASIC, "Snapshot rollback of %s: moved %d backup entries back", dbDir, restored);
     // Persist the restored directory entries before the backup is deleted so a crash during rollback
     // recovery cannot lose the originals we just moved back (issue #4830).
     fsyncDirectory(dbDir);
-    deleteDirectoryIfExists(backupDir);
+    // Never recursively: a backup that still holds an original is kept, with the swap state, for the next recovery.
+    deleteDrainedDirectory(backupDir);
+  }
+
+  /** {@link ColumnarStore#prepareForSnapshotInstall} for the live install path, whose failure handling expects an unchecked exception. */
+  private static void prepareColumnarProjection(final Path dbPath) {
+    try {
+      ColumnarStore.prepareForSnapshotInstall(dbPath);
+    } catch (final IOException e) {
+      throw new UncheckedIOException("Cannot drop the columnar projection of " + dbPath + " before the snapshot reopens", e);
+    }
+  }
+
+  private static void moveBackToLiveDirectory(final Path dbDir, final Path entry) throws IOException {
+    // REPLACE_EXISTING is required for the phase-1 partial-failure path: some originals may never
+    // have left dbDir, so the backed-up copies must overwrite whatever partial state is there to
+    // reconstruct the exact original set without leaving stale files behind.
+    Files.move(entry, dbDir.resolve(entry.getFileName().toString()), StandardCopyOption.REPLACE_EXISTING);
+    snapshotSwapProgress("RESTORING:" + entry.getFileName());
   }
 
   /**
@@ -2490,7 +3319,7 @@ public final class SnapshotInstaller {
   private static void writeFileForced(final Path file, final String content) throws IOException {
     Files.writeString(file, content);
     try (final FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
-      channel.force(true);
+      FileUtils.force(channel, true);
     }
   }
 
@@ -2506,7 +3335,7 @@ public final class SnapshotInstaller {
     if (dir == null)
       return;
     try (final FileChannel channel = FileChannel.open(dir, StandardOpenOption.READ)) {
-      channel.force(true);
+      FileUtils.force(channel, true);
     } catch (final IOException e) {
       LogManager.instance().log(SnapshotInstaller.class, Level.FINE,
           "Directory fsync not supported or failed for %s: %s", null, dir, e.getMessage());
@@ -2516,6 +3345,97 @@ public final class SnapshotInstaller {
   private static void deleteDirectoryIfExists(final Path dir) throws IOException {
     if (Files.isDirectory(dir))
       FileUtils.deleteRecursively(dir.toFile());
+  }
+
+  /** What {@link #drainDirectory} does to one entry: move it away or delete it. */
+  @FunctionalInterface
+  private interface EntryAction {
+    void apply(Path entry) throws IOException;
+  }
+
+  /**
+   * The entries of {@code dir} that {@code filter} accepts, fully collected, with the directory stream closed before the
+   * caller moves or deletes any of them (issue #13618). Renaming or deleting the entries of a directory while its stream
+   * is still being read is what a network filesystem cannot be trusted with: an NFS readdir resumes from a cookie, and an
+   * entry removed under the walk can make it skip entries that were never touched.
+   */
+  private static List<Path> listEntries(final Path dir, final DirectoryStream.Filter<Path> filter) throws IOException {
+    final List<Path> entries = new ArrayList<>();
+    try (final DirectoryStream<Path> stream = Files.newDirectoryStream(dir, filter)) {
+      for (final Path entry : stream)
+        entries.add(entry);
+    }
+    final BiFunction<Path, List<Path>, List<Path>> hook = directoryListingForTesting;
+    return hook != null ? hook.apply(dir, entries) : entries;
+  }
+
+  /**
+   * Applies {@code action} to every entry of {@code dir} that {@code filter} accepts, and lists the directory again after
+   * each pass until a fresh listing finds none (issue #13618). One pass over a listing is not proof that the directory
+   * is drained: on NFS a listing taken while entries move can miss some, and the swap used to treat the source as empty
+   * after one pass, then delete it recursively with the entries it had missed.
+   * <p>
+   * A listed entry that is gone by the time it is acted on (a stale listing) is skipped, never a failure: it was moved or
+   * deleted already. A pass that acts on nothing at all is allowed {@link #MAX_IDLE_DRAIN_PASSES} times in a row, and
+   * {@link #MAX_DRAIN_PASSES} passes in total, before the drain fails rather than loops.
+   *
+   * @return how many entries were moved or deleted
+   */
+  private static int drainDirectory(final Path dir, final DirectoryStream.Filter<Path> filter, final EntryAction action)
+      throws IOException {
+    int total = 0;
+    int idlePasses = 0;
+    for (int pass = 1; ; pass++) {
+      final List<Path> entries = listEntries(dir, filter);
+      if (entries.isEmpty())
+        return total;
+      if (pass > MAX_DRAIN_PASSES)
+        throw new IOException("Cannot drain " + dir + ": " + entries.size() + " entries still listed after " + MAX_DRAIN_PASSES
+            + " passes (first: '" + entries.getFirst().getFileName() + "')");
+
+      int acted = 0;
+      for (final Path entry : entries) {
+        try {
+          action.apply(entry);
+          acted++;
+        } catch (final NoSuchFileException e) {
+          // The source of a move or a delete is gone: the listing was stale. Anything else (a missing target directory) rethrows.
+          if (Files.exists(entry, LinkOption.NOFOLLOW_LINKS))
+            throw e;
+        }
+      }
+      total += acted;
+      if (acted > 0)
+        idlePasses = 0;
+      else if (++idlePasses >= MAX_IDLE_DRAIN_PASSES)
+        throw new IOException("Cannot drain " + dir + ": " + entries.size() + " listed entries no longer exist after "
+            + idlePasses + " fresh listings (first: '" + entries.getFirst().getFileName() + "')");
+      if (pass > 1 || entries.size() != acted)
+        LogManager.instance().log(SnapshotInstaller.class, Level.INFO,
+            "Pass %d over %s acted on %d of %d listed entries; listing it again until none is left", null, pass, dir, acted,
+            entries.size());
+    }
+  }
+
+  /**
+   * Removes a directory the swap or the restore has just drained: the {@code markers} it may still hold are deleted, then
+   * the directory itself with a non-recursive {@link Files#delete}, so a directory that still holds an entry the drain
+   * did not see is refused with an {@link IOException} instead of being deleted with that entry (issue #13618). The
+   * server, not a listing, decides whether a directory is empty. A no-op when {@code dir} does not exist.
+   */
+  private static void deleteDrainedDirectory(final Path dir, final String... markers) throws IOException {
+    if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS))
+      return;
+    for (final String marker : markers)
+      Files.deleteIfExists(dir.resolve(marker));
+    try {
+      Files.delete(dir);
+    } catch (final DirectoryNotEmptyException e) {
+      final List<Path> left = listEntries(dir, entry -> true);
+      throw new IOException("Refusing to delete " + dir + ": it still holds " + left.size() + " entries after it was drained "
+          + "(first: " + (left.isEmpty() ? "none listed" : "'" + left.getFirst().getFileName() + "'")
+          + "); keeping it and the swap state for the next recovery", e);
+    }
   }
 
   private static void deleteDirectoryContents(final Path dir) throws IOException {

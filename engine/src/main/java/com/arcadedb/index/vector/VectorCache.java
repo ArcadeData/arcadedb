@@ -26,8 +26,10 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
  * Fixed-capacity, lock-free cache of vectors keyed by the monotonic vector id assigned by
- * {@link VectorLocationIndex}. Used on the hottest path of the whole vector engine: every distance
- * evaluation of a beam search (and of a graph build) resolves its operand through here.
+ * {@link VectorLocationIndex}. Used on the hottest path of a graph build: every distance evaluation of the build that
+ * the build's own by-ordinal array does not answer resolves its operand through here. A search scores against the
+ * index-scoped {@link FlatVectorCache} instead, which holds no object per vector and scores the vectors where they lie
+ * (issue #11003): jvector's builder asks for the vectors themselves, a search only for their similarity to the query.
  * <p>
  * It is a 2-way set-associative cache backed by a single flat array, which buys three things over the
  * {@code ConcurrentHashMap<Integer, VectorFloat<?>>} it replaces (issue #5412):
@@ -38,11 +40,15 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  * <li>a hard bound on the retained footprint: capacity is allocated once and entries are evicted on
  * collision, instead of the previous "stop inserting when full" policy that froze the cache on whatever
  * happened to be loaded first;</li>
- * <li>one indirection per probe, so a hit costs two array reads at most.</li>
+ * <li>one indirection per probe: a hit costs two slot reads at most, each followed by the dereference of the
+ * {@code Entry} it returns (a build that holds the whole corpus bypasses all of this, see
+ * {@code ArcadePageVectorValues#forGraphBuild}, issue #9233).</li>
  * </ul>
  * Vector ids are dense and monotonic, so the identity mapping {@code id -&gt; bucket} spreads them
- * perfectly: with a capacity at least as large as the id range every vector stays resident with no
- * collisions at all. Hashing them would only add collisions.
+ * perfectly: with a capacity at least as large as the id range every vector stays resident and nothing is evicted.
+ * Ids at or above the bucket count (half the capacity) share a bucket with a lower id: the one put last is probed first
+ * and the other costs the extra probe, so the cost of a hit depends on insertion order, not on the id range. Hashing
+ * them would only add collisions.
  * <p>
  * Thread-safe. Entries are immutable and published through an {@link AtomicReferenceArray}, so a
  * concurrent {@code put} can only ever cost a later miss, never a mismatched vector.

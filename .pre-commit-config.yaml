@@ -8,53 +8,43 @@ repos:
     hooks:
       - id: fix-byte-order-marker
       - id: trailing-whitespace
+        # JavaCC writes its token tables with a space after each comma, and the build regenerates the GraphQL parser
+        # whenever graphql.jjt is newer than it, so every grammar change brought the whitespace back (#9224, #11451)
+        exclude: ^graphql/src/main/java/com/arcadedb/graphql/parser/GraphQLParser\w*\.java$
       - id: end-of-file-fixer
       - id: mixed-line-ending
       - id: detect-aws-credentials
         args:
           - --allow-missing-credentials
       - id: detect-private-key
+        # The support redactor's tests feed it PEM headers on purpose: they are the input it has to recognize, not keys
+        exclude: ^server/src/test/java/com/arcadedb/server/support/Support(LogCollector|Redactor)Test\.java$
       - id: check-case-conflict
       - id: check-yaml
         args:
           - --allow-multiple-documents
-        exclude: ^(k8s/|bindings/python/mkdocs\.yml$)
+        exclude: ^k8s/
       - id: check-json
       - id: check-xml
-  - repo: https://github.com/psf/black
-    rev: 26.5.1
+  # native-image.yml's publishing steps run only on a published release, so a shell bug in one of
+  # them is otherwise found by a release that silently fails to publish (#7282 shipped
+  # `[ a || b ]` in the Docker push gate). actionlint runs shellcheck over every `run:` block.
+  # Every workflow is linted: mvn-deploy.yml and bolt-nightly.yml never run on a pull request, so a
+  # schema error there surfaced only as deploy runs that failed to start (#10530). The shellcheck
+  # findings that predate the wider scope are ignored per file and rule in .github/actionlint.yaml.
+  - repo: https://github.com/rhysd/actionlint
+    rev: v1.7.12
     hooks:
-      - id: black
-        language_version: python3
-        files: ^bindings/python/.*\.py$
-  - repo: https://github.com/pycqa/isort
-    rev: 9.0.1
-    hooks:
-      - id: isort
-        args: ["--profile", "black"]
-        files: ^bindings/python/.*\.py$
-  - repo: https://github.com/macisamuele/language-formatters-pre-commit-hooks
-    rev: v2.16.0
-    hooks:
-      - id: pretty-format-yaml
-        args:
-          - --autofix
-          - --indent=2
-        files: ^bindings/python/.*\.ya?ml$
-  - repo: https://github.com/scop/pre-commit-shfmt
-    rev: v3.14.1-1
-    hooks:
-      - id: shfmt
-        args: ["-i", "4", "-ci", "-sr", "-w"]
-        files: ^bindings/python/.*\.sh$
+      - id: actionlint
+        files: ^\.github/workflows/.*\.ya?ml$
   - repo: https://github.com/rbubley/mirrors-prettier
-    rev: v3.9.9
+    rev: v3.10.3
     hooks:
       - id: prettier
         types: [ java, xml ]
         additional_dependencies:
-          - prettier@3.9.9
-          - prettier-plugin-java@2.10.4
+          - prettier@3.10.3
+          - prettier-plugin-java@2.12.0
           - prettier-plugin-xml
         args:
           - --write

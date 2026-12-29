@@ -22,6 +22,7 @@ import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.Component;
 import com.arcadedb.engine.Dictionary;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.FunctionLibraryDefinition;
 import com.arcadedb.index.Index;
@@ -500,9 +501,12 @@ public interface Schema {
   Schema registerFunctionLibrary(FunctionLibraryDefinition library);
 
   /**
-   * Unregister a function library previously defined.
+   * Unregister a function library previously defined. Removing a library that is stored in the schema (one created by
+   * {@code DEFINE FUNCTION}: js, sql, cypher) is a schema change: it is persisted and, under HA, replicated, so it must
+   * be issued on the leader like any other programmatic DDL. Removing a library backed by native Java code is local to
+   * this instance.
    *
-   * @param name Name of the function to unregister
+   * @param name Name of the function library to unregister
    *
    * @return The current schema instance
    */
@@ -525,9 +529,9 @@ public interface Schema {
    *
    * @param name Function library to search
    *
-   * @throws IllegalArgumentException if the library is not defined
+   * @throws UnknownFunctionException if the library is not defined (a statement calling a function nothing answers, issue #11633)
    */
-  FunctionLibraryDefinition getFunctionLibrary(String name) throws IllegalArgumentException;
+  FunctionLibraryDefinition getFunctionLibrary(String name);
 
   /**
    * Returns a function defined in a library.
@@ -537,9 +541,9 @@ public interface Schema {
    *
    * @return The function definition if found
    *
-   * @throws IllegalArgumentException if the library or the function is not defined
+   * @throws UnknownFunctionException if the library or the function is not defined
    */
-  FunctionDefinition getFunction(String libraryName, String functionName) throws IllegalArgumentException;
+  FunctionDefinition getFunction(String libraryName, String functionName);
 
   /**
    * Returns a defensive copy of a named schema extension (module-specific configuration stored in schema.json).
@@ -555,21 +559,49 @@ public interface Schema {
   void setExtension(String name, JSONObject value);
 
   enum INDEX_TYPE {
-    LSM_TREE, FULL_TEXT, LSM_VECTOR, LSM_SPARSE_VECTOR, GEOSPATIAL, HASH;
+    LSM_TREE, FULL_TEXT, LSM_VECTOR, LSM_SPARSE_VECTOR, GEOSPATIAL, HASH,
+    /**
+     * A node-local columnar projection of one property for faceting, maintained asynchronously after commit by the database's
+     * {@code ColumnarIndexManager} rather than by the transaction: see {@link #isMaintainedInTransaction()} and
+     * {@link #isPlannable()}.
+     */
+    COLUMNAR;
 
     /**
      * Whether a build of this index type may run INSIDE a transaction opened by whoever is writing, which is what
      * lets it index the records that transaction has written and not yet committed (issue #6324, item 1).
      * <p>
-     * True for every index whose build stages its entries on the transaction and whose reads go back through it -
-     * {@code LSM_TREE} and everything layered on it. False for the vector families: their build writes a graph, and
-     * for sparse its segments, as files of their own, and their SEARCH path reads those files through the page cache
-     * rather than through the transaction, so entries left uncommitted are written but not findable. Building them in
-     * a transaction of their own keeps that path whole, at the cost this issue is about - a vector index created in
-     * the same transaction as its inserts still needs those writes committed first - which is the lesser of the two.
+     * True for every family: each build stages its entries on the transaction it runs in, as a live write does, and
+     * the commit replay applies them. The vector families were excluded until issue #10438, and their nested-transaction
+     * build committed an empty index whenever the writes it should cover were still pending.
+     * <p>
+     * A shared build cannot commit in chunks, so every entry stays queued until the caller commits. For a vector index
+     * over a large bucket that is one heavy entry per record held in memory, which is why a build shares the caller's
+     * transaction only when that transaction has written to the buckets the build scans (issue #10450, see
+     * {@code IndexBuilder#buildSharesCallerTransaction}): a caller that wrote only elsewhere gets the chunked build of a
+     * transaction of its own.
+     * <p>
+     * False for COLUMNAR: its build stages nothing on any transaction (the projection is filled after commit), so there is nothing
+     * a caller's transaction could carry.
      */
     public boolean buildCanShareCallerTransaction() {
-      return this != LSM_VECTOR && this != LSM_SPARSE_VECTOR;
+      return this != COLUMNAR;
+    }
+
+    /**
+     * Whether a write stages entries for an index of this type in the writing transaction ({@code DocumentIndexer},
+     * {@code GraphBatch}). False for COLUMNAR, whose projection re-reads the pages a commit touched, after the commit.
+     */
+    public boolean isMaintainedInTransaction() {
+      return this != COLUMNAR;
+    }
+
+    /**
+     * Whether a query planner or a key lookup may read an index of this type. False for COLUMNAR, which answers facets only:
+     * {@link TypeIndex#isReadyForQueries()} is false for it.
+     */
+    public boolean isPlannable() {
+      return this != COLUMNAR;
     }
 
     /**

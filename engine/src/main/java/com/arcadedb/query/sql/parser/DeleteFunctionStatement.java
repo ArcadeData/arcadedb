@@ -4,6 +4,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.DDLExecutionPlan;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -32,7 +33,13 @@ public class DeleteFunctionStatement extends SimpleExecStatement {
 
     // Through the schema, which persists the removal so it survives a restart (issue #5121) and, under HA, replicates
     // it to every node (issue #8404).
-    ((LocalSchema) database.getSchema()).deleteFunction(libraryName.getStringValue(), functionName.getStringValue());
+    final long schemaChanges = DDLExecutionPlan.schemaChangesOf(database);
+    try {
+      ((LocalSchema) database.getSchema()).deleteFunction(libraryName.getStringValue(), functionName.getStringValue());
+    } finally {
+      // The removal is a schema save no rollback takes back, so a retry must not replay the block (issue #15233, as #14550)
+      DDLExecutionPlan.reportSchemaChangeSince(database, schemaChanges);
+    }
 
     return new InternalResultSet().add(new ResultInternal(database).setProperty("operation", "delete function").setProperty("libraryName", libraryName.getStringValue())
         .setProperty("functionName", functionName.getStringValue()));
@@ -74,5 +81,12 @@ public class DeleteFunctionStatement extends SimpleExecStatement {
     result = 31 * result + (functionName != null ? functionName.hashCode() : 0);
     return result;
   }
+
+  /** Deleting a function answers a row describing it, where PostgreSQL's DROP FUNCTION answers a bare tag (issue #11385). */
+  @Override
+  public boolean returnsAcknowledgementOnly() {
+    return true;
+  }
+
 }
 /* ParserGeneratorCC - OriginalChecksum=9adb6ad010d0e34d647466e36d295454 (do not edit this line) */

@@ -92,8 +92,8 @@ public class AlgoLongestPathDAG extends AbstractAlgoProcedure {
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
     validateArgs(args);
 
-    final String[] relTypes     = args.length > 0 ? extractRelTypes(args[0]) : null;
-    final String weightProperty = args.length > 1 ? extractString(args[1], "weightProperty") : null;
+    final String[] relTypes     = extractRelTypes(argOrDefault(args, 0, null), context);
+    final String weightProperty = extractString(argOrDefault(args, 1, null), "weightProperty");
 
     final Database db = context.getDatabase();
 
@@ -143,6 +143,9 @@ public class AlgoLongestPathDAG extends AbstractAlgoProcedure {
     for (int ti = 0; ti < n; ti++) {
       final int u = topoOrder[ti];
       final Vertex vu = graph.getVertex(u);
+      if (vu == null)
+        // deleted since the graph was loaded: no edges to relax
+        continue;
       for (final Edge edge : vu.getEdges(Vertex.DIRECTION.OUT)) {
         try {
           if (relTypes != null) {

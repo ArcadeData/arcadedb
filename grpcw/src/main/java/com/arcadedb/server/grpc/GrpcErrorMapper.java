@@ -18,13 +18,20 @@
  */
 package com.arcadedb.server.grpc;
 
+import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.CauseChain;
+import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.exception.DatabaseOperationInProgressException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ErrorConcealment;
 import com.arcadedb.server.HAServerPlugin;
 import io.grpc.Metadata;
 import io.grpc.Status;
@@ -65,6 +72,35 @@ public final class GrpcErrorMapper {
    */
   public static final Metadata.Key<String> DUP_KEYS_KEY         = Metadata.Key.of("arcadedb-dup-keys",
       Metadata.ASCII_STRING_MARSHALLER);
+  /**
+   * Trailer carrying the {@link AlreadyExistsException.Kind} of the schema object that holds a taken name (issue #10153), so the
+   * client rebuilds the exception with it. A {@link Enum#name()}, plain ASCII.
+   */
+  public static final Metadata.Key<String> ALREADY_EXISTS_KIND_KEY = Metadata.Key.of("arcadedb-already-exists-kind",
+      Metadata.ASCII_STRING_MARSHALLER);
+  /**
+   * Trailer the admin service names a taken user, API token or database name in, with the refusal's class name (issue
+   * #10143), so the client recognises one by what the server says rather than by the class-name trailer it leaves out. Not
+   * {@link #EXCEPTION_CLASS_KEY}: a client that predates this trailer reads only a trailer-less {@code ALREADY_EXISTS} as a
+   * taken name, and must keep doing so.
+   */
+  public static final Metadata.Key<String> NAME_TAKEN_KEY = Metadata.Key.of("arcadedb-name-taken",
+      Metadata.ASCII_STRING_MARSHALLER);
+  /**
+   * Trailer carrying the {@link DatabaseNotAvailableException.Reason} of a database the server has and does not serve now
+   * ({@link ErrorCategory#UNAVAILABLE}, issue #11049): what the HTTP body carries in {@code exceptionArgs}. A {@link Enum#name()},
+   * plain ASCII and bounded, so it survives production concealment. It is also what tells this {@code UNAVAILABLE} - a database
+   * an operator holds, which no retry of the transaction clears - from the admin service's {@code UNAVAILABLE}, which names a
+   * {@link NeedRetryException}: a client that does not know the class the trailer next to it names still reads the verdict.
+   */
+  public static final Metadata.Key<String> UNAVAILABLE_REASON_KEY = Metadata.Key.of("arcadedb-unavailable-reason",
+      Metadata.ASCII_STRING_MARSHALLER);
+  /**
+   * Trailer carrying the {@link ValidationException.Kind} of the constraint a refused value violates (issue #11314): what the HTTP
+   * body carries in {@code exceptionArgs}, so the client rebuilds the exception with it. A {@link Enum#name()}, plain ASCII.
+   */
+  public static final Metadata.Key<String> VALIDATION_KIND_KEY = Metadata.Key.of("arcadedb-validation-kind",
+      Metadata.ASCII_STRING_MARSHALLER);
 
   /**
    * The description a CONCEALED failure carries in place of the exception's own message, when the server runs in
@@ -72,6 +108,64 @@ public final class GrpcErrorMapper {
    * frames say the same thing rather than two things that merely mean the same (issue #7472).
    */
   static final String CONCEALED_DESCRIPTION = ArcadeDBServer.CONCEALED_ERROR_MESSAGE;
+
+  /**
+   * The most bytes the error description takes on the wire (issue #12567). It travels as the {@code grpc-message} entry,
+   * UTF-8 then percent-encoded, and a client refuses metadata over its limit (8 KB by default in grpc-java) with a transport
+   * failure instead of the error. 6 KB leaves room for the other trailers.
+   */
+  static final int MAX_ENCODED_DESCRIPTION = 6 * 1024;
+
+  /**
+   * The most bytes the two duplicated-key trailers take together, Base64-encoded (issue #13440): the index name and the
+   * key values are as long as the schema and the data make them, and they share the client's 8 KB with the description.
+   * 1 KB is what {@link #MAX_ENCODED_DESCRIPTION} leaves once the status, the class name and the trailers the interceptors
+   * add are counted.
+   */
+  static final int MAX_ENCODED_DUPLICATED_KEY_TRAILERS = 1024;
+
+  static final String TRUNCATED_MARK = "... (truncated)";
+
+  /**
+   * The description, cut at a whole code point so its encoded {@code grpc-message} fits {@link #MAX_ENCODED_DESCRIPTION},
+   * with the cut marked. The cut is at the end, so the exception's own words at the front survive.
+   */
+  static String boundDescription(final String description) {
+    // A char takes at most 9 encoded bytes (3 UTF-8 bytes, each escaped as %XX), so a short text needs no measuring
+    if (description == null || description.length() * 9 <= MAX_ENCODED_DESCRIPTION)
+      return description;
+
+    final int budget = MAX_ENCODED_DESCRIPTION - TRUNCATED_MARK.length();
+    final int length = description.length();
+    int size = 0;
+    int cut = -1;
+    for (int i = 0; i < length; ) {
+      final int codePoint = description.codePointAt(i);
+      final int cost = encodedSize(codePoint);
+      if (cut < 0 && size + cost > budget)
+        cut = i;
+      size += cost;
+      if (size > MAX_ENCODED_DESCRIPTION)
+        return description.substring(0, cut) + TRUNCATED_MARK;
+      i += Character.charCount(codePoint);
+    }
+    return description;
+  }
+
+  /**
+   * The bytes one code point takes in {@code grpc-message}: its UTF-8 bytes, each escaped as {@code %XX} unless it is
+   * printable ASCII other than {@code %} and {@code ~}, as grpc-java's status message marshaller does. A lone surrogate is
+   * counted as the widest 3-byte sequence, never less than what it is encoded to.
+   */
+  private static int encodedSize(final int codePoint) {
+    if (codePoint < 0x80)
+      return codePoint < ' ' || codePoint >= '~' || codePoint == '%' ? 3 : 1;
+    if (codePoint < 0x800)
+      return 6;
+    if (codePoint < 0x10000)
+      return 9;
+    return 12;
+  }
 
   private GrpcErrorMapper() {
   }
@@ -104,7 +198,8 @@ public final class GrpcErrorMapper {
    * An already-mapped gRPC status (e.g. the security status produced by {@code getDatabase}) is passed
    * through unchanged so it is never masked as {@code INTERNAL}.
    * <p>
-   * When the cause is a {@link ServerIsNotTheLeaderException} - whether raised by an explicit leadership check
+   * When the cause is a {@link ServerIsNotTheLeaderException}, or carries one anywhere along its cause chain (the
+   * engine wraps what it raises, issue #10089) - whether raised by an explicit leadership check
    * or by the replicated database refusing a schema change on a follower - the answer additionally names where
    * the caller should go, on the {@link LeaderRedirectProtocol} trailers (issue #6183), instead of only the one
    * RPC that happened to build the trailers by hand.
@@ -146,11 +241,14 @@ public final class GrpcErrorMapper {
    * "token name already issued"), which are bounded and carry nothing the caller did not send. The exceptions that
    * reach here carry ENGINE text: a {@link DuplicatedKeyException}'s message embeds the index name and the
    * offending key VALUE - actual stored data - and a {@link DatabaseOperationInProgressException}'s names a
-   * database. Classified is not the same as safe to echo, so do not "fix" one of these to match the other.
+   * database. Classified is not the same as safe to echo, so do not "fix" one of these to match the other. An engine
+   * exception no arm of the admin service names is answered by the admin service THROUGH this method (issue #12550), and
+   * is concealed here for the same reason: it is engine text there too.
    * <p>
    * What survives concealment is what a client can act on without reading prose: the status CODE, the
-   * {@link #EXCEPTION_CLASS_KEY} trailer, the duplicated-key trailers - which carry the same index and keys, but to
-   * a DRIVER rebuilding a typed exception rather than into a human-readable description - and the leader-redirect
+   * {@link #EXCEPTION_CLASS_KEY} trailer, the duplicated-key index trailer - which goes to a DRIVER rebuilding a typed
+   * exception rather than into a human-readable description; the KEYS trailer carries a placeholder because key
+   * values are stored data (issue #7760) - and the leader-redirect
    * address and sentence, which this server put there rather than an exception.
    *
    * @param conceal true when the server runs in production mode - see {@code ArcadeDBServer.isProductionMode()}
@@ -166,43 +264,100 @@ public final class GrpcErrorMapper {
       return new StatusRuntimeException(se.getStatus(), se.getTrailers());
 
     final Metadata trailers = new Metadata();
-    trailers.put(EXCEPTION_CLASS_KEY, cause.getClass().getName());
+    // Found anywhere along the cause chain, because the engine wraps what it raises (a commit failure, a record-event listener,
+    // a trigger), like every other transport does (issue #10089). A test of the head alone answered ABORTED with no leader
+    // address for a refusal one frame down, and the driver retried the same follower until its retries ran out
+    final ServerIsNotTheLeaderException refusal = ServerIsNotTheLeaderException.refusalIn(cause);
+    final ErrorCategory category = ErrorCategory.of(cause);
+    // Every classified failure is looked for along the whole chain, never with an instanceof on its head: the engine wraps
+    // what it raises, and a wrapper must not change the answer (issue #10158). The maintenance-slot conflict is not an
+    // ErrorCategory of its own, so it is found here, below the two verdicts that outrank everything else; the duplicated
+    // key where ErrorCategory ranks it. Neither type takes a cause, so for one raised as itself this is the answer it
+    // always had
+    final DatabaseOperationInProgressException inProgress =
+        refusal == null && category != ErrorCategory.TERMINATED ? CauseChain.find(cause, DatabaseOperationInProgressException.class) : null;
+    final DuplicatedKeyException dup =
+        inProgress == null && category == ErrorCategory.DUPLICATED_KEY ? CauseChain.find(cause, DuplicatedKeyException.class) : null;
+    // The failure is named by the frame that classified it, whatever wraps it, so the driver rebuilds the type it must act
+    // on: the one that tells it not to retry (#9689), the one that tells it where to go (#10089), and every other typed
+    // failure (#10158) - a SchemaException named by its wrapper is rebuilt from NOT_FOUND alone, as a missing record
+    final Throwable classified = refusal != null ? refusal : inProgress != null ? inProgress : ErrorCategory.classifiedCause(cause);
+    // A taken schema object name (#10153) is answered ALREADY_EXISTS and named as a SchemaException, its supertype: a client
+    // that predates #10153 does not know AlreadyExistsException, and for a class it does not know it falls back to the status,
+    // which it reads as a duplicate key. As a SchemaException it rebuilds what the SchemaException-raising refusals came back as
+    // before, and a current client tells it apart by the ALREADY_EXISTS status and the kind trailer
+    final AlreadyExistsException taken = refusal == null && inProgress == null && category == ErrorCategory.ALREADY_EXISTS ?
+        CauseChain.find(cause, AlreadyExistsException.class) :
+        null;
+    trailers.put(EXCEPTION_CLASS_KEY, category == ErrorCategory.TERMINATED ?
+        QueryTerminatedException.class.getName() :
+        taken != null ? SchemaException.class.getName() : (classified != null ? classified : cause).getClass().getName());
+    if (taken != null && taken.getKind() != null)
+      trailers.put(ALREADY_EXISTS_KIND_KEY, taken.getKind().name());
+    final ValidationException refused = refusal == null && inProgress == null && category == ErrorCategory.VALIDATION ?
+        CauseChain.find(cause, ValidationException.class) :
+        null;
+    if (refused != null && refused.getKind() != null)
+      trailers.put(VALIDATION_KIND_KEY, refused.getKind().name());
 
     final Status.Code code;
     String redirect = null;
-    if (cause instanceof ServerIsNotTheLeaderException notTheLeader) {
+    if (refusal != null) {
       // FAILED_PRECONDITION, not the ABORTED its NeedRetryException ancestry would earn: retrying this call
       // as it stands means asking the same follower again. It is the leader-only work that is impossible
       // here, not a conflict that another attempt could win - the same reading the HTTP protocol takes when
       // it answers 400 rather than 503. What makes it actionable is the address, not a retry.
       code = Status.Code.FAILED_PRECONDITION;
-      redirect = attachLeaderRedirect(trailers, ha, notTheLeader);
-    } else if (cause instanceof DuplicatedKeyException dup) {
-      code = Status.Code.ALREADY_EXISTS;
-      addDuplicatedKeyTrailers(trailers, dup);
-    } else if (cause instanceof DatabaseOperationInProgressException) {
+      redirect = attachLeaderRedirect(trailers, ha, refusal);
+    } else if (inProgress != null) {
       // A backup, restore or import of the same database already holds the per-database maintenance slot, so a
       // SQL 'BACKUP DATABASE' or 'IMPORT DATABASE' sent through ExecuteCommand was refused. ABORTED is what the
       // admin service already answers for the server's own trigger/restore/import RPCs, and HTTP's 409: the
       // request is well formed and authorized, and retrying once the other operation finishes is the fix
       // (issue #7443). Without this arm it would read as INTERNAL - a server fault the caller cannot act on.
       code = Status.Code.ABORTED;
+    } else if (dup != null) {
+      code = Status.Code.ALREADY_EXISTS;
+      addDuplicatedKeyTrailers(trailers, dup, conceal);
     } else {
-      code = statusCodeFor(cause);
+      code = statusCodeFor(category);
+      if (category == ErrorCategory.UNAVAILABLE)
+        trailers.put(UNAVAILABLE_REASON_KEY, unavailableReason(cause).name());
     }
 
     if (conceal)
       logConcealed(GrpcErrorMapper.class, contextPrefix, cause);
 
+    // A taken name keeps its label when concealed, as the HTTP body's 'error' field does: it names the kind, never the content.
+    // Otherwise the failure the status is classified from speaks, as a Bolt FAILURE does (#11973): a query engine wraps every
+    // failure of a statement ("Error executing Cypher command: <statement>"), and the wrapper only repeats the statement (#14528).
+    // The frame is the one Bolt picks (ErrorConcealment.reasonOf) and it is written with its own causes, as the HTTP 'detail' is:
+    // a parse failure under an engine's parsing wrapper is the innermost one, and a failure no rule classifies is the whole
+    // chain, since its head is the same wrapper. The two verdicts that outrank the category keep their own sentence
+    final Throwable reason = refusal != null ? refusal : inProgress != null ? inProgress : ErrorConcealment.reasonOf(cause);
     final String msg = conceal ?
-        CONCEALED_DESCRIPTION :
-        cause.getMessage() != null ? cause.getMessage() : cause.toString();
+        taken != null ? taken.getLabel() : CONCEALED_DESCRIPTION :
+        ErrorConcealment.detailChain(reason);
     final String prefixed = contextPrefix != null && !contextPrefix.isBlank() ? contextPrefix + ": " + msg : msg;
     // THE LEADER-REDIRECT SENTENCE SURVIVES CONCEALMENT: IT IS AN ADDRESS THIS SERVER PUT THERE, NOT INTERNAL
     // DETAIL FROM AN EXCEPTION, AND IT IS THE ONLY THING THAT MAKES A FOLLOWER'S REFUSAL ACTIONABLE
     final String description = redirect != null ? prefixed + ". " + redirect : prefixed;
 
-    return code.toStatus().withDescription(description).withCause(cause).asRuntimeException(trailers);
+    return code.toStatus().withDescription(boundDescription(description)).withCause(cause).asRuntimeException(trailers);
+  }
+
+  /**
+   * Same as {@link #toStatusRuntimeException(Throwable, String, HAServerPlugin, boolean)} for the failure of the statement
+   * {@code statement}, the text the RPC handed the engine: the refusal of that statement at compilation (it does not parse, or names a
+   * function, a procedure or a variable nothing answers) is answered in full in every mode (issue #15765). It is built from the
+   * client's own text, which is what it needs to fix it, and carries no stored data. A failure raised while the statement runs, or the
+   * one of a statement the engine compiled from a stored value, stays concealed: see {@link ErrorConcealment#isCompileRefusal}.
+   *
+   * @param statement the statement exactly as it was given to the engine; null when the RPC runs none
+   */
+  public static StatusRuntimeException toStatusRuntimeException(final Throwable t, final String contextPrefix,
+      final HAServerPlugin ha, final String statement, final boolean conceal) {
+    return toStatusRuntimeException(t, contextPrefix, ha, conceal && !ErrorConcealment.isCompileRefusal(t, statement));
   }
 
   /**
@@ -213,26 +368,49 @@ public final class GrpcErrorMapper {
    * "server broke, safe to retry" to a driver's retry policy - when none of the four will ever succeed on retry,
    * and none but the first is actually the server's fault.
    * <p>
-   * Package-visible (not just used by {@link #toStatusRuntimeException}) for the handlers - {@code graphBatchLoad}
-   * is the current example - that must attach their own trailers (a partial-commit summary) alongside the
-   * classified code rather than the trailer set this class builds for {@code EXCEPTION_CLASS_KEY}/dup-key details;
-   * they reach it through {@link #toStatusException}.
+   * Private on purpose (issue #10090). It used to be package-visible for the handlers that must attach their own
+   * trailers (a partial-commit summary), but a handler that took the code from here alone lost everything else the
+   * mapper does around it - the {@code EXCEPTION_CLASS_KEY} trailer, the termination rewrite, the leader redirect - and
+   * {@code toSearchStatus} did exactly that for three RPCs. Those handlers reach the classification through
+   * {@link #toStatusException}, which layers their trailers onto the full answer.
    */
-  static Status.Code statusCodeFor(final Throwable cause) {
-    return switch (ErrorCategory.of(cause)) {
+  private static Status.Code statusCodeFor(final ErrorCategory category) {
+    return switch (category) {
       case RETRY -> Status.Code.ABORTED;
       case ARITHMETIC -> Status.Code.OUT_OF_RANGE;
-      // Unreachable from toStatusRuntimeException/classifyAndAddTrailers, which both special-case
-      // DuplicatedKeyException before reaching here - but ArcadeDbGrpcService.toSearchStatus calls this
-      // method directly with no such pre-check, so this arm exists for that caller (and any future one),
-      // not just to keep the switch exhaustive over ErrorCategory.
+      // Unreachable from toStatusRuntimeException, which special-cases the duplicated key (it has trailers of its own to
+      // add) before reaching here: the arm only keeps the switch exhaustive over ErrorCategory.
       case DUPLICATED_KEY -> Status.Code.ALREADY_EXISTS;
+      // A taken schema object name (issue #10153): gRPC's own word for it. It used to be NOT_FOUND - the opposite of what
+      // happened - for the SchemaException ones and INTERNAL for the CommandExecutionException ones
+      case ALREADY_EXISTS -> Status.Code.ALREADY_EXISTS;
       case NOT_FOUND, SCHEMA -> Status.Code.NOT_FOUND;
       case SECURITY -> Status.Code.PERMISSION_DENIED;
       case VALIDATION, PARSING -> Status.Code.INVALID_ARGUMENT;
       case TIMEOUT -> Status.Code.DEADLINE_EXCEEDED;
+      // Stopped on request (issue #9689): gRPC's own word for an operation somebody cancelled, never retried by a client
+      case TERMINATED -> Status.Code.CANCELLED;
+      // A database the server HAS but does not serve now: a restore holds its name, a 'close database' closed it, it is being
+      // dropped (issues #10533, #10553). Raised where the name is resolved, before any work of the call, so nothing was applied. Not
+      // INTERNAL, which reads as a server fault and is logged with a stack trace for a refusal an operator asked for; not NOT_FOUND,
+      // which the client rebuilds as a missing record; not ABORTED, which means "retry the transaction"
+      case UNAVAILABLE -> Status.Code.UNAVAILABLE;
+      // A name that is no database (issue #10795): gRPC's own word for a requested entity that is not there. It used to be INTERNAL.
+      // The class-name trailer names the DatabaseNotFoundException, so the client rebuilds it rather than reading NOT_FOUND as a
+      // missing record, which is what a client that predates the type falls back to (still the caller's, unlike INTERNAL)
+      case DATABASE_NOT_FOUND -> Status.Code.NOT_FOUND;
       case SERVER -> Status.Code.INTERNAL;
     };
+  }
+
+  /**
+   * The state that keeps the database from serving the request, as the HTTP handler puts it in {@code exceptionArgs}: the
+   * reason of the {@link DatabaseNotAvailableException} along the chain, or {@link DatabaseNotAvailableException.Reason#UNAVAILABLE}
+   * for a handle closed under the request ({@code DatabaseIsClosedException}), which does not say by what.
+   */
+  private static DatabaseNotAvailableException.Reason unavailableReason(final Throwable cause) {
+    final DatabaseNotAvailableException notAvailable = CauseChain.find(cause, DatabaseNotAvailableException.class);
+    return notAvailable != null ? notAvailable.getReason() : DatabaseNotAvailableException.Reason.UNAVAILABLE;
   }
 
   /**
@@ -279,8 +457,8 @@ public final class GrpcErrorMapper {
       final boolean conceal) {
     if (!conceal)
       // THE CLASS NAME WHEN THERE IS NO MESSAGE, LIKE insertErrorMessage AND Importer.describe: A LINK THAT READS
-      // "null" NAMES THE FAILURE LESS WELL THAN ITS TYPE DOES
-      return prefix + ": " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+      // "null" NAMES THE FAILURE LESS WELL THAN ITS TYPE DOES. THE RULE LIVES IN ErrorConcealment (issue #10092)
+      return prefix + ": " + ErrorConcealment.describe(e);
 
     logConcealed(requester, prefix, e);
     return prefix + ": " + CONCEALED_DESCRIPTION;
@@ -302,11 +480,47 @@ public final class GrpcErrorMapper {
         context != null ? context : "gRPC");
   }
 
-  private static void addDuplicatedKeyTrailers(final Metadata trailers, final DuplicatedKeyException dup) {
-    if (dup.getIndexName() != null)
-      trailers.put(DUP_INDEX_KEY, encodeTrailer(dup.getIndexName()));
-    if (dup.getKeys() != null)
-      trailers.put(DUP_KEYS_KEY, encodeTrailer(dup.getKeys()));
+  /**
+   * The level a failed RPC is logged at: {@code SEVERE} only for a fault the SERVER is responsible for, {@code FINE} for
+   * everything the caller can act on - above all a retryable conflict ({@link ErrorCategory#RETRY}, answered {@code ABORTED}),
+   * which a concurrent write workload produces by the hundred and the client simply repeats (issue #10943). The same split
+   * {@link #logConcealed} draws.
+   */
+  static Level failureLevel(final Throwable cause) {
+    return ErrorCategory.of(unwrap(cause)) == ErrorCategory.SERVER ? Level.SEVERE : Level.FINE;
+  }
+
+  /**
+   * Logs a failed RPC once, at {@link #failureLevel}. A handler that rethrows to the one that answers the client must not log
+   * as well: each failure used to be written twice (issue #10943).
+   */
+  static void logFailure(final Object requester, final String context, final Throwable cause) {
+    final Throwable root = unwrap(cause);
+    LogManager.instance().log(requester, failureLevel(root), context, root);
+  }
+
+  /**
+   * The index name stays (schema metadata a driver needs to rebuild the typed exception); the KEY VALUES are stored
+   * data, so in production the trailer carries {@link ArcadeDBServer#CONCEALED_DUPLICATED_KEYS} instead, the same
+   * placeholder the HTTP {@code exceptionArgs} carries, so a client reads one value on either transport (issue #7760).
+   */
+  private static void addDuplicatedKeyTrailers(final Metadata trailers, final DuplicatedKeyException dup, final boolean conceal) {
+    // A trailer that does not fit is LEFT OUT, never cut (issue #13440): the client rebuilds the exception from the decoded
+    // value, and a cut Base64 text decodes to other keys, or to none. Without it the client falls back to what it does for a
+    // server that predates these trailers, and the description still carries the front of the key
+    int budget = MAX_ENCODED_DUPLICATED_KEY_TRAILERS;
+    if (dup.getIndexName() != null) {
+      final String index = encodeTrailer(dup.getIndexName());
+      if (index.length() <= budget) {
+        trailers.put(DUP_INDEX_KEY, index);
+        budget -= index.length();
+      }
+    }
+    if (dup.getKeys() != null) {
+      final String keys = encodeTrailer(conceal ? ArcadeDBServer.CONCEALED_DUPLICATED_KEYS : dup.getKeys());
+      if (keys.length() <= budget)
+        trailers.put(DUP_KEYS_KEY, keys);
+    }
   }
 
   /**
@@ -335,7 +549,7 @@ public final class GrpcErrorMapper {
       // leader the rest of the answer is about.
       final HAServerPlugin.RoutingTable routing = ha.getRoutingTable(HAServerPlugin.ROUTING_PROTOCOL.GRPC);
       grpcLeader = blankToNull(routing != null ? routing.writer() : null);
-      httpLeader = blankToNull(ha.getLeaderAddress());
+      httpLeader = blankToNull(ha.getLeaderForRefusal());
     }
     if (httpLeader == null)
       httpLeader = blankToNull(cause.getLeaderAddress());

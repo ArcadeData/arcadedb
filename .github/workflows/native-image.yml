@@ -9,15 +9,19 @@ on:
         default: false
       # Separates WHICH WORKFLOW runs from WHICH TREE it builds. The workflow definition always
       # comes from the ref the dispatch was fired on; this input is handed to `actions/checkout`
-      # instead, so a fixed workflow living on a feature branch can rebuild an already-published
-      # tag whose own tree still carries the bug that broke its release.
+      # instead, so the fixed workflow on `main` can rebuild an already-published tag whose own
+      # tree still carries the bug that broke its release.
       #
       # That is not hypothetical: it is the only way to recover from a broken publish step. The
       # `release` event checks out the TAG, so re-firing it re-runs the same broken workflow, and
       # the alternative - branching off the tag and cherry-picking the fix onto it - leaves a
-      # throwaway branch behind and puts workflow edits on two branches at once. Leave this empty
-      # and checkout behaves exactly as before, which is what `release` and `schedule` runs do
-      # (`inputs` is empty on both).
+      # throwaway branch behind and puts workflow edits on two branches at once. Recover by
+      # dispatching from `main` with `ref` naming the tag to build: the signatures and attestations
+      # carry the DISPATCHING ref as their signer identity, which consumers verify against
+      # `refs/heads/main` or a release tag, so a recovery dispatched from a feature branch fails
+      # before it builds anything (see the "Refuse to sign off main" steps). Merge the workflow fix
+      # first. Leave this empty and checkout behaves exactly as before, which is what `release` and
+      # `schedule` runs do (`inputs` is empty on both).
       #
       # Artifacts are named from the CHECKED-OUT tree's pom version, so `ref: 26.9.1` yields
       # arcadedb-26.9.1-<os>-<arch> even when dispatched from a branch whose pom says
@@ -27,15 +31,47 @@ on:
         description: "Git ref to BUILD - tag, branch or SHA (e.g. 26.9.1). Empty = the ref this run was dispatched on."
         type: string
         default: ""
+      # The default amd64 binary is built for x86-64-v3 (AVX2/BMI2/FMA) and refuses to start on older
+      # CPUs and on VMs that hide those features (QEMU's qemu64, Proxmox's x86-64-v2-AES, #11253).
+      # This adds a second linux/amd64 binary built with -march=compatibility, which starts on any
+      # x86-64 CPU. It is a release ARCHIVE only (`...-linux-x86_64-compat.tar.gz`), not a Docker
+      # image: the default image keeps its baseline. Always built on a published `release`; opt-in on
+      # a dispatch, and never on the nightly, so it costs no extra runner time on routine runs.
+      include_compat:
+        description: "Also build the linux/amd64 -march=compatibility variant (runs on CPUs below x86-64-v3). Always built on a published release; off by default on a dispatch."
+        type: boolean
+        default: false
       # A dispatch otherwise publishes NOTHING - every outward-facing step here is gated on
       # `github.event_name == 'release'`. That gate is why "Attach to release" shipped broken from
       # #5323 and was only discovered when it lost every native asset of the 26.9.1 release: no
       # dispatch, and no nightly run, could ever execute it. Ticking this runs that step for real,
       # which both recovers a broken release's assets and makes the step testable before it ships.
-      # Requires `ref` to name the release's tag; uploads are --clobber, so a mistaken run replaces
-      # an asset rather than leaving junk behind.
+      # It republishes the release's Docker images too - the per-arch tags and the multi-arch
+      # `-native` manifest - exactly as the `release` event does, so a recovery run leaves the same
+      # set behind a real release would, signed and attested like the release's own, and then
+      # re-runs release-assets.yml so the release's signed SHA256SUMS covers the
+      # replaced archives. Requires `ref` to name the release's tag and the dispatch to run from
+      # `main` (signer identity); uploads are --clobber and image tags are overwritten, so a
+      # mistaken run replaces rather than adds junk.
+      #
+      # A recovery run CANCELLED after it replaced an archive skips `refresh-release-assets`
+      # (`!cancelled()`), and release-assets.yml does not start on its own after a dispatch, so the
+      # release's SHA256SUMS no longer matches. To finish it: dispatch this workflow again from main
+      # with the same `ref` and attach_to_release (it redoes every upload, signature and attestation
+      # and then refreshes SHA256SUMS), or, when only the refresh is missing, dispatch
+      # release-assets.yml from main with `tag` set to the release.
       attach_to_release:
-        description: "Upload the built archives to the GitHub release named by `ref`. Off by default. PUBLISHES PUBLICLY."
+        description: "Upload the built archives to the GitHub release named by `ref` and push its native Docker images. Off by default. PUBLISHES PUBLICLY."
+        type: boolean
+        default: false
+      # Runs the nightly's publishing path from a dispatch. `schedule` fires only from the default
+      # branch, so without this the `latest-native` push could be exercised for the first time only
+      # by the first nightly after a merge - the same "untestable until it ships" trap that
+      # `attach_to_release` exists to close. Whatever tree the run builds becomes `latest-native`
+      # (and `<x.y.z-SNAPSHOT>-native`), so a dispatch from a feature branch publishes that branch;
+      # the next nightly overwrites it with main. `attach_to_release` wins if both are ticked.
+      publish_nightly:
+        description: "Push the Docker images as the nightly does (latest-native + <snapshot>-native). Off by default. PUBLISHES PUBLICLY."
         type: boolean
         default: false
   release:
@@ -48,11 +84,13 @@ on:
   # surfaced only when somebody dispatched it by hand. A nightly run turns "discovered at release
   # time" into "discovered the next morning".
   #
-  # A scheduled run is behaviourally identical to an ordinary dispatch: three free-runner legs
-  # (linux/amd64, linux/arm64, windows/amd64), no paid macOS leg, and every outward-facing step is
-  # gated on `github.event_name == 'release'` - no Docker Hub login, no image push (buildx runs
-  # --load, and the container is still smoke-tested locally), no release asset upload, and the
-  # `manifest` job does not run at all. So this costs free CI minutes and publishes nothing.
+  # A scheduled run builds like an ordinary dispatch - three free-runner legs (linux/amd64,
+  # linux/arm64, windows/amd64), no paid macOS leg, no release asset upload - with one outward-facing
+  # difference: once both Linux containers pass their smoke test it publishes main's nightly native
+  # image, the counterpart of the JVM image mvn-deploy.yml pushes as `latest` on every push to main.
+  # Tags: `latest-native` and `<x.y.z-SNAPSHOT>-native` (the multi-arch manifests), each over a
+  # `-amd64`/`-arm64` per-arch tag. Nightly rather than per push because a native build is far too
+  # slow to run on every merge. See the `docker` job for the push gating.
   #
   # 01:41 UTC is an otherwise empty slot: 00:00 already carries load-tests, ha-resilience-tests and
   # the Sunday benchmark, 03:00 bolt-nightly, 04:17 meterian. Off the hour on purpose - GitHub
@@ -61,11 +99,30 @@ on:
   schedule:
     - cron: "41 1 * * *"
 
-# Least privilege by default: only the build job's "Attach to release" step needs write, and it
-# scopes it below. The docker/manifest jobs authenticate to Docker Hub via secrets, not the
-# GITHUB_TOKEN, so they keep the read default.
+# Least privilege by default; each job that needs more scopes it below. `build` and
+# `sign-native-images` upload to the release (`contents: write`). Only the release-only signing jobs
+# (`attest-native-archives`, `sign-native-images`, `sign-native-manifest`) hold `id-token: write` /
+# `attestations: write`, and none of them runs code from the checked-out tree: see the comment above
+# `attest-native-archives`. `refresh-release-assets` dispatches a workflow (`actions: write`). The
+# pushes authenticate to Docker Hub via secrets, not the GITHUB_TOKEN.
 permissions:
   contents: read
+
+# Docker Hub namespace of every image this workflow pushes, pulls back or signs. Unset in ArcadeData/arcadedb, so
+# arcadedata; a fork rehearsing a release sets the repository variable to its own scratch namespace, so the release
+# event it fires pushes there and never needs credentials for arcadedata.
+env:
+  DOCKER_NAMESPACE: ${{ vars.DOCKER_NAMESPACE || 'arcadedata' }}
+
+# Two runs that publish the same release (the `release` event and a recovery dispatch, or two recovery
+# dispatches) must never overlap: the per-arch tags they push are mutable, so one run's manifest and
+# signing jobs, which read the digests back from the registry by tag, could stitch, sign and attest
+# the other run's images. Publishing runs of one tag therefore queue in one group (never cancelled:
+# a cancelled run leaves a half-replaced release); every other run, the nightly included, gets a
+# group of its own and runs exactly as before.
+concurrency:
+  group: ${{ (github.event_name == 'release' || inputs.attach_to_release) && format('native-release-{0}', github.event.release.tag_name || inputs.ref) || format('native-image-run-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 jobs:
   # The build matrix is computed here instead of written inline so the macOS arm64 leg can be added
@@ -95,7 +152,36 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set.outputs.matrix }}
+      sha: ${{ steps.commit.outputs.sha }}
     steps:
+      # Every job needs this one, so a recovery dispatched off main stops HERE, before `build` and
+      # `docker` publish a single archive or image. The signing jobs repeat the check (it is what
+      # stops them signing), but by the time they run, an unsigned recovery would already be public.
+      # A signature names the DISPATCHING ref as its signer identity and consumers accept only
+      # `refs/heads/main` or a release tag; `ref` still selects the tree to build.
+      - name: Refuse to sign off main
+        if: ${{ inputs.attach_to_release && github.ref != 'refs/heads/main' }}
+        shell: bash
+        run: |
+          echo "::error::attach_to_release must be dispatched from main (signer identity); ref still selects what to build"
+          exit 1
+
+      # One commit for every job: `build` and `docker` check out minutes apart, and a branch `ref` that moves in
+      # between would put a binary of one commit in an image labelled with another
+      - name: Resolve the commit to build
+        id: commit
+        shell: bash
+        env:
+          REF: ${{ inputs.ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -z "${REF}" ]; then
+            sha="${GITHUB_SHA}"
+          else
+            sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${REF}" --jq .sha)"
+          fi
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
       - name: Assemble matrix (add paid macOS leg only on release / opt-in dispatch)
         id: set
         shell: bash
@@ -106,6 +192,14 @@ jobs:
             {"runner":"ubuntu-24.04-arm","os_name":"linux","arch":"arm64","required":true,"linkmode":"mostly-static"},
             {"runner":"windows-latest","os_name":"windows","arch":"amd64","required":false,"linkmode":"dynamic"}
           ]'
+          if [ "${{ github.event_name }}" = "release" ] || [ "${{ inputs.include_compat }}" = "true" ]; then
+            # `suffix` names the artifact and the release archive so this leg cannot collide with the
+            # default linux/amd64 one; `march` is passed to native-image through -Dnative.march.
+            include="$(jq -c '. + [{"runner":"ubuntu-latest","os_name":"linux","arch":"amd64","required":false,"linkmode":"musl-static","suffix":"-compat","march":"compatibility"}]' <<<"$include")"
+            echo "linux/amd64 compatibility leg INCLUDED (event=${{ github.event_name }}, include_compat=${{ inputs.include_compat }})"
+          else
+            echo "linux/amd64 compatibility leg EXCLUDED (scheduled run or ordinary dispatch; tick include_compat or publish a release to build it)"
+          fi
           if [ "${{ github.event_name }}" = "release" ] || [ "${{ inputs.include_macos }}" = "true" ]; then
             include="$(jq -c '. + [{"runner":"macos-15-xlarge","os_name":"macos","arch":"arm64","required":false,"linkmode":"dynamic"}]' <<<"$include")"
             echo "macOS arm64 leg INCLUDED (event=${{ github.event_name }}, include_macos=${{ inputs.include_macos }})"
@@ -116,22 +210,28 @@ jobs:
           echo "matrix={\"include\":$include}" >> "$GITHUB_OUTPUT"
 
   build:
-    name: ${{ matrix.os_name }}-${{ matrix.arch }}
+    name: ${{ matrix.os_name }}-${{ matrix.arch }}${{ matrix.suffix }}
     needs: setup
     runs-on: ${{ matrix.runner }}
     continue-on-error: ${{ matrix.required == false }}
-    # Scoped write: the "Attach to release" step uploads assets via `gh release upload`.
+    # Scoped write: the "Attach to release" step uploads assets via `gh release upload`. No
+    # `id-token`: this job runs Maven plugins and test scripts, and on a run from main any of them
+    # could mint a certificate carrying the release signer identity. Provenance is recorded by
+    # `attest-native-archives`, which runs no build code.
     permissions:
       contents: write
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
     steps:
-      # `ref` is empty on `release` and `schedule`, which is checkout's "use the ref that triggered
-      # this run" - so those two behave exactly as they did before the input existed.
+      # `setup` resolved `inputs.ref` to a commit; an empty `ref` (`release`, `schedule`) resolves to the commit that
+      # triggered this run, so those two behave exactly as they did before the input existed.
+      # No later step uses git credentials ("Attach to release" authenticates `gh` by GH_TOKEN), so
+      # none are left in .git/config for the build code to read.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.setup.outputs.sha }}
+          persist-credentials: false
 
       # `java-version`, which fetches the `jdk-<version>` release and so reaches GraalVM's MAINLINE
       # builds only. That is deliberate and is the point of the pin: mainline is the line the OS
@@ -156,7 +256,7 @@ jobs:
       # see docs/native-image.md "Prerequisites". Move the two together or not at all;
       # .github/scripts/check-native-graalvm-pin.py fails the `lint` job if they disagree.
       - name: Set up GraalVM (Community 25.0.2)
-        uses: graalvm/setup-graalvm@0426e2e191540e8514dff98dc52a5f5146a2a276 # v1.6.1
+        uses: graalvm/setup-graalvm@aa9f8f0403ea5923f3136e7d965d41f98c28ac37 # v1.6.11
         with:
           java-version: "25.0.2"
           distribution: "graalvm-community"
@@ -231,18 +331,60 @@ jobs:
           "$MUSL_GCC" --version
           "$MUSL_GCC" -print-file-name=libz.a
 
+      # native-image takes 80% of RAM as heap (12.66GB on the free 16GB Linux runners) plus ~3GB for the process: peak
+      # RSS sat at 15.3-15.8GB, and with the runner's own 2GB of swap one more night of growth killed the linux-amd64
+      # VM mid-build with no OOM message, only "The runner has received a shutdown signal" (nightly run 39380825176,
+      # twice). Capping the heap is no way out: at -J-Xmx11g the build thrashed in GC and died with OutOfMemoryError
+      # (run 39398603373), its live set needs the default heap. So give the process room beyond RAM instead.
+      - name: Add swap (Linux)
+        if: ${{ matrix.os_name == 'linux' }}
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 8G /swapfile.native
+          sudo chmod 600 /swapfile.native
+          sudo mkswap /swapfile.native
+          sudo swapon /swapfile.native
+          free -h
+
+      # native/pom.xml says per architecture whether its -march baseline is GraalVM's own default or a
+      # deliberate departure from it. Nothing offline can check that claim (#10581 and #10715 both got it
+      # wrong), so ask the builder before spending an hour building on it (#11254). A matrix.march override
+      # (the compat leg) does not use the pom's baseline.
+      - name: Verify the pom's -march claim against the builder
+        if: ${{ matrix.march == '' }}
+        shell: bash
+        run: |
+          # Windows runners have python, not python3.
+          PY="$(command -v python3 || command -v python)"
+          "$PY" .github/scripts/check-native-march-builder-default.py
+
       - name: Build native image
         shell: bash
         run: |
           set -euo pipefail
-          ARGS=""
+          ARGS=()
           case "${{ matrix.linkmode }}" in
-            musl-static)   ARGS="-Dnative.static=true" ;;
-            mostly-static) ARGS="-Dnative.mostlystatic=true" ;;
-            dynamic)       ARGS="" ;;
+            musl-static)   ARGS+=("-Dnative.static=true") ;;
+            mostly-static) ARGS+=("-Dnative.mostlystatic=true") ;;
+            dynamic)       ;;
             *)              echo "::error::unknown matrix.linkmode '${{ matrix.linkmode }}'"; exit 1 ;;
           esac
-          mvn -B -ntp -Pnative -pl native -am -DskipTests $ARGS package
+          # An empty matrix.march leaves the baseline to native/pom.xml's per-arch default.
+          if [ -n "${{ matrix.march }}" ]; then
+            ARGS+=("-Dnative.march=${{ matrix.march }}")
+          fi
+          # The builder's default max heap on the 16GB Linux runners is 12.63GB ("75.6% of system memory, $CI set
+          # to 'true'"), and the build now peaks right at it: linux-arm64 died with "OutOfMemoryError: Java heap
+          # space" in [6/8] Compiling methods on the 26.12.1 release and on the nightly after it, while a passing
+          # night reached 12.19GB in [7/8]. Capping lower only thrashes (see "Add swap"); give it more instead. The
+          # swap added above covers the RSS beyond RAM. NATIVE_IMAGE_OPTIONS is appended to, not replaced:
+          # setup-graalvm puts -H:BuildOutputJSONFile there.
+          if [ "${{ matrix.os_name }}" = "linux" ]; then
+            export NATIVE_IMAGE_OPTIONS="${NATIVE_IMAGE_OPTIONS:-} -J-Xmx14g"
+          fi
+          # ${ARGS[@]+...}: the macOS runner's bash 3.2 treats an empty array as unbound under `set -u` and fails
+          # with "ARGS[@]: unbound variable" (the dynamic linkmode with no march adds nothing; 26.12.1 release).
+          ./mvnw -B -ntp -Pnative -pl native -am -DskipTests ${ARGS[@]+"${ARGS[@]}"} package
 
       # native-maven-plugin names the executable via os-maven-plugin's os.detected.name/arch
       # (e.g. osx-aarch_64, linux-x86_64, windows-x86_64), which does NOT match this matrix's
@@ -330,10 +472,29 @@ jobs:
             PLUGINS="$PLUGINS,MongoDB:com.arcadedb.mongo.MongoDBProtocolPlugin"
             PLUGINS="$PLUGINS,Bolt:com.arcadedb.bolt.BoltProtocolPlugin"
             PLUGINS="$PLUGINS,Grpc:com.arcadedb.server.grpc.GrpcServerPlugin"
-            WIRE_STRICT=1 native/src/test/scripts/smoke.sh "$BIN" -Dorg.jline.terminal.dumb=true "-Darcadedb.server.plugins=$PLUGINS"
+            # Prometheus is the only observability plugin that must be named; the OTLP metrics and
+            # tracing plugins activate from their enable flag alone (#7281). smoke.sh points both OTLP
+            # endpoints at its own stand-in collector (otlp_sink.py, #9425), and exercise.sh asserts a
+            # metrics push and a span batch reached it, so the export path runs inside the image.
+            PLUGINS="$PLUGINS,Prometheus:com.arcadedb.metrics.prometheus.PrometheusMetricsPlugin"
+            WIRE_STRICT=1 native/src/test/scripts/smoke.sh "$BIN" -Dorg.jline.terminal.dumb=true "-Darcadedb.server.plugins=$PLUGINS" \
+              -Darcadedb.serverMetrics.otlp.enabled=true \
+              -Darcadedb.serverMetrics.tracing.enabled=true -Darcadedb.serverMetrics.tracing.samplingRate=1.0
           else
             native/src/test/scripts/smoke.sh "$BIN" -Dorg.jline.terminal.dumb=true
           fi
+
+      # Three native nodes forming a Raft cluster on loopback, a write through the leader and a read
+      # of it from every node (#9407). Proves arcadedb-ha-raft works inside the image: Ratis builds
+      # its gRPC transport and state machine reflectively, so a binary that boots as a single node can
+      # still fail as soon as two peers talk. The two required Linux legs only, like the strict wire
+      # checks above: macOS/Windows are best-effort and have no musl/glibc static story to protect.
+      - name: HA smoke test
+        if: ${{ matrix.os_name == 'linux' }}
+        shell: bash
+        run: |
+          BIN="native/target/${{ steps.locate.outputs.bin_name }}"
+          native/src/test/scripts/ha-smoke.sh "$BIN" -Dorg.jline.terminal.dumb=true
 
       # Publishes the archive it created as a step output, because "Attach to release" below cannot
       # discover it with a glob: `gh release upload` expands each asset argument itself and treats a
@@ -353,7 +514,7 @@ jobs:
             7z a "$ARCHIVE" "$BIN"
             sha256sum "$ARCHIVE" > "$ARCHIVE.sha256" || shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
           else
-            ARCHIVE="$BIN.tar.gz"
+            ARCHIVE="$BIN${{ matrix.suffix }}.tar.gz"
             tar czf "$ARCHIVE" "$BIN"
             shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256" || sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
           fi
@@ -361,9 +522,9 @@ jobs:
           echo "[package] archive: $ARCHIVE (+ $ARCHIVE.sha256)"
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: arcadedb-native-${{ matrix.os_name }}-${{ matrix.arch }}
+          name: arcadedb-native-${{ matrix.os_name }}-${{ matrix.arch }}${{ matrix.suffix }}
           if-no-files-found: error
           path: |
             native/target/arcadedb-*.tar.gz
@@ -401,21 +562,32 @@ jobs:
   # by the `build` job above into minimal Docker images, one per arch, each built natively on a
   # runner of that architecture (no QEMU cross-emulation). See native/src/main/docker/
   # Dockerfile.native.scratch (amd64, FROM scratch) and Dockerfile.native.distroless (arm64,
-  # FROM gcr.io/distroless/base-debian12:nonroot) for why the two arches need different bases.
+  # FROM gcr.io/distroless/base-debian12) for why the two arches need different bases.
   #
-  # Push gating: this workflow has no `push:` trigger at all (only workflow_dispatch and
-  # release), so a plain branch push can never reach this job. Within that, a further gate keeps
-  # `workflow_dispatch` (a manual, human-triggered run - e.g. to validate this job from a feature
-  # branch during review) from publishing anything either: only github.event_name == 'release'
-  # logs into Docker Hub and passes --push to buildx. workflow_dispatch runs build with --load
-  # instead (loads the image into the runner's local Docker daemon, never touches the registry)
-  # and still runs the full smoke test against that locally-loaded image, so the Dockerfiles and
-  # build context are exercised end-to-end without publishing arcadedata/arcadedb:*-native-* to
-  # anyone. Only a published GitHub release pushes and feeds the `manifest` job below.
+  # Push gating: this workflow has no `push:` trigger at all (only workflow_dispatch, release and
+  # schedule), so a plain branch push can never reach this job. Every run builds with --load into
+  # the runner's local Docker daemon and smoke-tests THAT image; only afterwards, and only on a
+  # publishing run, are its tags pushed - so a broken image never reaches Docker Hub, which matters
+  # most for the nightly `latest-native` that nobody reviews before it ships. Publishing runs:
+  #   release                        - `<version>-native-<arch>`
+  #   dispatch + attach_to_release   - the same, for the release named by `ref` (recovery)
+  #   schedule (always main)         - `latest-native-<arch>` and `<x.y.z-SNAPSHOT>-native-<arch>`
+  #   dispatch + publish_nightly     - the same as schedule, for whatever tree the run built
+  # An ordinary dispatch (e.g. to validate this job from a feature branch during review) publishes
+  # nothing: it exercises the Dockerfiles and build context end-to-end and stops there.
   docker:
     name: docker-${{ matrix.arch }}
-    needs: build
+    needs: [setup, build]
     runs-on: ${{ matrix.runner }}
+    # The tag prefixes the per-arch images were pushed under ("26.9.1", or "latest 26.10.1-SNAPSHOT"
+    # on a nightly). Both legs derive it from the same event and the same pom-named tarball, so
+    # whichever leg writes it last, `manifest` stitches exactly what was pushed.
+    outputs:
+      channels: ${{ steps.build.outputs.channels }}
+      # The pom version the images are tagged with, for `sign-native-images` and `sign-native-manifest`.
+      version: ${{ steps.stage.outputs.version }}
+    # Keeps the read default on purpose: this job runs the e2e battery (Maven, Testcontainers), and
+    # signing is done by `sign-native-images`, which runs no build code. See `build`.
     strategy:
       fail-fast: false
       matrix:
@@ -425,12 +597,14 @@ jobs:
     steps:
       # Same ref as the `build` job: this job's build context and Dockerfiles must come from the
       # tree the binary was built from, not from whichever branch the run was dispatched on.
+      # `git rev-parse HEAD` below is the only git call and needs no credentials.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.setup.outputs.sha }}
+          persist-credentials: false
 
       - name: Download binary artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-native-linux-${{ matrix.arch }}
           path: dl
@@ -457,7 +631,10 @@ jobs:
           fi
           tar xzf "$TARBALL" -C ctx
           mv "ctx/$BIN_BASENAME" ctx/arcadedb
-          cp -r package/src/main/config/* ctx/config/
+          # The same include set as the JVM assemblies' config fileSet (package/src/main/assembly/full.xml):
+          # a wholesale copy shipped files the JVM distribution filters out (#10320).
+          cp package/src/main/config/*.yaml package/src/main/config/*.json \
+            package/src/main/config/*.groovy package/src/main/config/*.properties ctx/config/
           if [ "${{ matrix.arch }}" = "amd64" ]; then
             cp /etc/ssl/certs/ca-certificates.crt ctx/ca-certificates.crt
           fi
@@ -467,91 +644,462 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to Docker Hub
-        if: ${{ github.event_name == 'release' || inputs.attach_to_release }}
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        if: ${{ github.event_name == 'release' || github.event_name == 'schedule' || inputs.attach_to_release || inputs.publish_nightly }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Build (and push on release) per-arch image
+      # The push decision reads both values from env and compares each in its OWN test. #7282 wrote
+      # it as `[ "<event>" = "release" || <attach> ]`, which is not a test at all: `[` errors out on
+      # the missing `]` and the shell runs `<attach> ]` as a command. On a release `inputs` is empty,
+      # so that command is a bare `]` (not found) and every release silently built with --load - no
+      # per-arch tag reached Docker Hub and `manifest` failed - while a dispatch pushed only because
+      # `true ]` happens to exit 0. Lint's actionlint hook now rejects that shape in this file.
+      #
+      # A nightly pushes its version tag only for a -SNAPSHOT version: main carries a release version
+      # just for the moment mvn-release.yml tags it, and a nightly landing in that window must not
+      # overwrite the release's own `<version>-native-<arch>`. `latest` is pushed regardless.
+      - name: Build per-arch image
         id: build
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ATTACH_TO_RELEASE: ${{ inputs.attach_to_release }}
+          PUBLISH_NIGHTLY: ${{ inputs.publish_nightly }}
+          VERSION: ${{ steps.stage.outputs.version }}
         run: |
           set -euo pipefail
-          TAG="arcadedata/arcadedb:${{ steps.stage.outputs.version }}-native-${{ matrix.arch }}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          MODE="--load"
-          if [ "${{ github.event_name }}" = "release" || ${{ inputs.attach_to_release }} ]; then
-            MODE="--push"
+          CHANNELS=""
+          if [ "$EVENT_NAME" = "release" ] || [ "$ATTACH_TO_RELEASE" = "true" ]; then
+            CHANNELS="$VERSION"
+          elif [ "$EVENT_NAME" = "schedule" ] || [ "$PUBLISH_NIGHTLY" = "true" ]; then
+            CHANNELS="latest"
+            case "$VERSION" in
+              *-SNAPSHOT) CHANNELS="$CHANNELS $VERSION" ;;
+              *)          echo "::warning::nightly built non-SNAPSHOT version $VERSION - publishing latest-native only" ;;
+            esac
           fi
+          TAG="${DOCKER_NAMESPACE}/arcadedb:${VERSION}-native-${{ matrix.arch }}"
+          TAG_ARGS=(-t "$TAG")
+          for c in $CHANNELS; do
+            [ "$c" = "$VERSION" ] || TAG_ARGS+=(-t "${DOCKER_NAMESPACE}/arcadedb:${c}-native-${{ matrix.arch }}")
+          done
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "channels=$CHANNELS" >> "$GITHUB_OUTPUT"
+          echo "[docker] event=$EVENT_NAME attach_to_release=$ATTACH_TO_RELEASE publish_nightly=$PUBLISH_NIGHTLY channels='${CHANNELS:-none (local only)}'"
+          # HEAD of the checked-out tree, not github.sha: a workflow_dispatch can build another ref.
+          REVISION="$(git rev-parse HEAD)"
+          CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           docker buildx build --platform "linux/${{ matrix.arch }}" \
             -f "${{ matrix.dockerfile }}" \
-            -t "$TAG" \
-            $MODE ctx
+            "${TAG_ARGS[@]}" \
+            --label "org.opencontainers.image.revision=${REVISION}" \
+            --label "org.opencontainers.image.created=${CREATED}" \
+            --load ctx
 
-      - name: Smoke the container
+      # The container is validated with the same Java e2e battery mvn-test.yml runs against the JVM image (e2e module,
+      # Testcontainers): the image is its only parameter, so every protocol, query language and SQL feature the JVM image
+      # is held to - plus the native-specific regressions (reflective SQL paths, every Lucene analyzer, math_*, #9495) -
+      # is asserted against the packaged native image. The suite ends with ServerLogIT, which fails on a
+      # ClassNotFoundException / MissingReflectionRegistrationError / log-handler failure anywhere in the server log.
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: "temurin"
+          java-version: 21
+
+      - name: Restore Maven repository cache
+        # Read-only: only mvn-test.yml's build-and-package writes this cache, from main (see the comment there).
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
+
+      - name: E2E tests against the native image
+        shell: bash
+        env:
+          ARCADEDB_DOCKER_IMAGE: ${{ steps.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # the e2e module's client dependencies (network, grpc-client) come from this tree, not from a published snapshot
+          ./mvnw -B -q install -DskipTests -pl e2e -am
+          ./mvnw -B verify -Pintegration -pl e2e -Darcadedb.test.native=true
+
+      - name: Upload native E2E test reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-e2e-test-reports-${{ matrix.arch }}
+          path: e2e/target/failsafe-reports/
+          if-no-files-found: ignore
+
+      # Runs only after the e2e battery above passed against this exact local image. Pushes the per-arch
+      # tag of every channel the build step chose; an empty list (ordinary dispatch) skips the step.
+      - name: Push per-arch image
+        if: ${{ steps.build.outputs.channels != '' }}
+        shell: bash
+        env:
+          CHANNELS: ${{ steps.build.outputs.channels }}
+        run: |
+          set -euo pipefail
+          for c in $CHANNELS; do
+            image="${DOCKER_NAMESPACE}/arcadedb:${c}-native-${{ matrix.arch }}"
+            echo "[docker] pushing ${image}"
+            docker push "${image}"
+            # For audit: the digest this run pushed, to compare with what the signing jobs signed.
+            echo "- \`${image}\` pushed as \`$(docker image inspect --format '{{join .RepoDigests " "}}' "${image}" 2>/dev/null || echo unknown)\`" >> "${GITHUB_STEP_SUMMARY}"
+          done
+
+  # Stitches the per-arch tags pushed by the `docker` job above into one multi-arch manifest per
+  # channel: `<version>-native` on a release or a recovery dispatch, `latest-native` and
+  # `<x.y.z-SNAPSHOT>-native` on the nightly (or a `publish_nightly` dispatch). Guarded by the same
+  # cases as the `docker` job's push; every other run leaves nothing in the registry to stitch.
+  manifest:
+    needs: docker
+    if: ${{ github.event_name == 'release' || github.event_name == 'schedule' || inputs.attach_to_release || inputs.publish_nightly }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      # The channels come from the `docker` job, which parsed the version out of the artifact
+      # tarball name, not from github.event.release.tag_name. On a release the two agree (tags are
+      # plain Maven versions with no "v" prefix - see mvn-release.yml), but neither a dispatch nor
+      # the nightly has a release event, and a dispatch's `ref` may name a SHA or branch.
+      - name: Create multi-arch manifests
+        env:
+          CHANNELS: ${{ needs.docker.outputs.channels }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CHANNELS" ]; then
+            echo "::error::the docker job pushed no channel - nothing to stitch"
+            exit 1
+          fi
+          for c in $CHANNELS; do
+            echo "[manifest] ${DOCKER_NAMESPACE}/arcadedb:${c}-native"
+            docker buildx imagetools create -t "${DOCKER_NAMESPACE}/arcadedb:${c}-native" \
+              "${DOCKER_NAMESPACE}/arcadedb:${c}-native-amd64" \
+              "${DOCKER_NAMESPACE}/arcadedb:${c}-native-arm64"
+          done
+
+  # Signing and attesting live in the jobs below, never in `build` or `docker`: those run Maven
+  # plugins, native-image, smoke scripts and the e2e battery, and a job holding `id-token: write`
+  # lets any of that code mint a Fulcio certificate carrying this workflow's signer identity - on
+  # every nightly from main, not only on a release. These jobs run no code from the checked-out
+  # tree (they do not check it out at all) and run only on a release or its recovery dispatch: a
+  # nightly artifact carries no release identity and is never signed.
+  #
+  # Each starts by refusing a recovery dispatched off main. A signature or attestation names the
+  # ref the run was DISPATCHED from as its signer identity, and consumers accept only
+  # `refs/heads/main` or a release tag, so a branch dispatch would publish provenance no verifier
+  # accepts. `ref` still selects the tree to build.
+  #
+  # Provenance of every archive `build` attached to the release. The archives come from the
+  # workflow artifacts `build` uploaded, which hold the very files it attached, and
+  # `gh attestation verify` matches by digest. A best-effort leg that failed before its upload left
+  # no artifact and attached nothing, so it is simply absent here; a run with no archive at all fails.
+  attest-native-archives:
+    needs: build
+    if: ${{ github.event_name == 'release' || inputs.attach_to_release }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Refuse to sign off main
+        if: ${{ inputs.attach_to_release && github.ref != 'refs/heads/main' }}
+        shell: bash
+        run: |
+          echo "::error::attach_to_release must be dispatched from main (signer identity); ref still selects what to build"
+          exit 1
+
+      - name: Download the native archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: arcadedb-native-*
+          merge-multiple: true
+          path: dl
+
+      # An explicit list of what was downloaded rather than a glob handed to the action, so the log
+      # names every subject and an empty download fails here with a reason.
+      - name: List the archives
+        id: archives
         shell: bash
         run: |
           set -euo pipefail
-          docker run -d --name native-smoke -p 2480:2480 \
-            "${{ steps.build.outputs.tag }}" \
-            -Darcadedb.server.rootPassword=PlayWithData123!
-          # Validate the PACKAGED IMAGE end-to-end, not just first readiness: run the same
-          # exercise.sh hard-asserts (HTTP/Studio/SQL/Cypher/JS) against the running container so
-          # image-packaging regressions (missing /tmp, bad config copy, volume permissions) that
-          # still let the process reach "ready" are caught. exercise.sh waits for HTTP readiness
-          # itself. Wire protocols warn-skip here (their ports are not published and the default
-          # entrypoint enables no wire plugin); the build-job smoke already asserts them with
-          # WIRE_STRICT=1 on the two Linux legs.
-          rc=0
-          native/src/test/scripts/exercise.sh || rc=$?
-          LOGS="$(docker logs native-smoke 2>&1)"
-          echo "$LOGS"
-          docker rm -f native-smoke
-          if [ "$rc" -ne 0 ]; then
-            echo "::error::container exercise.sh failed (rc=$rc)"
+          ARCHIVES="$(find dl -maxdepth 1 -type f \( -name 'arcadedb-*.tar.gz' -o -name 'arcadedb-*.zip' \) | sort)"
+          if [ -z "$ARCHIVES" ]; then
+            echo "::error::no native archive was downloaded - nothing to attest"
+            ls -la dl || true
             exit 1
           fi
-          # exercise.sh can stay green through a NON-FATAL startup failure - e.g. a class that JUL
-          # loads reflectively from arcadedb-log.properties (FileHandler) being absent from the
-          # native image throws ClassNotFoundException at boot but only degrades logging. Scan the
-          # container's own startup output and fail on those, so a missing-reflection-metadata
-          # regression can't slip through behind a passing functional smoke.
-          if grep -qiE "ClassNotFoundException|Can't load log handler" <<<"$LOGS"; then
-            echo "::error::container startup logged a ClassNotFoundException / log-handler load failure"
-            exit 1
-          fi
+          echo "[attest] archives:"
+          echo "$ARCHIVES"
+          {
+            echo "paths<<EOF_ARCHIVES"
+            echo "$ARCHIVES"
+            echo "EOF_ARCHIVES"
+          } >> "$GITHUB_OUTPUT"
 
-  # Stitches the two per-arch tags pushed by the `docker` job above into one multi-arch manifest.
-  # Guarded the same way as the `docker` job's push: only a published release reaches here (the
-  # `docker` job only pushes per-arch tags to the registry on `release`, so a workflow_dispatch
-  # run has nothing in the registry for imagetools to stitch - deliberately, per the push-gating
-  # note on the `docker` job above).
-  manifest:
+      - name: Attest build provenance of the archives
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.archives.outputs.paths }}
+
+  # Signs and attests each per-arch image `docker` pushed, and attaches its SBOMs to the release.
+  # The arch list is the one `docker`'s matrix pushes and `manifest` stitches (amd64, arm64); keep
+  # the three in step. The digest is read back from the registry by tag, because the signature,
+  # the SBOM attestation and the provenance bind to what consumers pull; the workflow-level
+  # concurrency group keeps another publishing run of the same tag from moving it meanwhile.
+  sign-native-images:
+    name: sign-native-image-${{ matrix.arch }}
     needs: docker
-    if: ${{ github.event_name == 'release' }}
+    if: ${{ github.event_name == 'release' || inputs.attach_to_release }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Refuse to sign off main
+        if: ${{ inputs.attach_to_release && github.ref != 'refs/heads/main' }}
+        shell: bash
+        run: |
+          echo "::error::attach_to_release must be dispatched from main (signer identity); ref still selects what to build"
+          exit 1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # cosign writes the signature and the attestations to the registry with these credentials.
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      # The strict format check turns an empty or garbled lookup into a failure here instead of a
+      # `cosign` call on `@`.
+      - name: Resolve per-arch image digest
+        id: image
+        shell: bash
+        env:
+          VERSION: ${{ needs.docker.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          image="${DOCKER_NAMESPACE}/arcadedb:${VERSION}-native-${ARCH}"
+          digest=$(docker buildx imagetools inspect "${image}" --format '{{json .Manifest}}' | jq -r .digest)
+          if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::could not resolve the digest of ${image} (got '${digest}')" >&2
+            exit 1
+          fi
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Keyless, like the JVM image in mvn-release.yml. --recursive because a Docker Engine using the
+      # containerd image store pushes even a single-platform --load image as an index, and
+      # `manifest` then lists the manifest INSIDE it: signing only the index would leave the digest
+      # a multi-arch pull resolves to unsigned. On a plain manifest --recursive signs just that.
+      - name: Sign the per-arch image
+        run: cosign sign --yes --recursive "${DOCKER_NAMESPACE}/arcadedb@${DIGEST}"
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+
+      # Uploads switched off: the files go to the release below, and a dependency snapshot of a
+      # Docker image would replace the repository's Maven dependency graph.
+      - name: Generate the per-arch image SBOM (CycloneDX)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.DOCKER_NAMESPACE }}/arcadedb@${{ steps.image.outputs.digest }}
+          format: cyclonedx-json
+          output-file: arcadedb-image-${{ needs.docker.outputs.version }}-native-${{ matrix.arch }}.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+          dependency-snapshot: false
+
+      - name: Generate the per-arch image SBOM (SPDX)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.DOCKER_NAMESPACE }}/arcadedb@${{ steps.image.outputs.digest }}
+          format: spdx-json
+          output-file: arcadedb-image-${{ needs.docker.outputs.version }}-native-${{ matrix.arch }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+          dependency-snapshot: false
+
+      - name: Attest the per-arch image SBOM
+        run: cosign attest --yes --type cyclonedx --predicate "arcadedb-image-${VERSION}-native-${ARCH}.cdx.json" "${DOCKER_NAMESPACE}/arcadedb@${DIGEST}"
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          VERSION: ${{ needs.docker.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+
+      - name: Attest build provenance of the per-arch image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: index.docker.io/${{ env.DOCKER_NAMESPACE }}/arcadedb
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+          # A storage record needs `artifact-metadata: write`, which this job does not grant; without this the action
+          # warns on every release.
+          create-storage-record: false
+
+      # Named explicitly, never globbed (check-release-upload-assets.py). RELEASE_TAG is computed as
+      # in the build job's "Attach to release": the release's own tag, or `ref` on a recovery.
+      - name: Attach the per-arch image SBOMs to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.ref }}
+          VERSION: ${{ needs.docker.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_TAG" ]; then
+            echo "::error::attach_to_release is set but 'ref' is empty - there is no release to upload to. Dispatch again with ref set to the release's tag (e.g. 26.9.1)."
+            exit 1
+          fi
+          CDX="arcadedb-image-${VERSION}-native-${ARCH}.cdx.json"
+          SPDX="arcadedb-image-${VERSION}-native-${ARCH}.spdx.json"
+          echo "[attach] uploading $CDX and $SPDX to release $RELEASE_TAG"
+          gh release upload "$RELEASE_TAG" "$CDX" "$SPDX" --clobber
+
+  # Signs the release's `<version>-native` manifest list once `manifest` has created it. Its own
+  # job, not a step of the per-arch matrix above (which would sign it once per leg) nor of
+  # `manifest` (which also runs on the nightly, and should hold no `id-token`). Non-recursive: the
+  # per-arch manifests it lists were signed by `sign-native-images`.
+  sign-native-manifest:
+    needs: [docker, manifest]
+    if: ${{ github.event_name == 'release' || inputs.attach_to_release }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Refuse to sign off main
+        if: ${{ inputs.attach_to_release && github.ref != 'refs/heads/main' }}
+        shell: bash
+        run: |
+          echo "::error::attach_to_release must be dispatched from main (signer identity); ref still selects what to build"
+          exit 1
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to Docker Hub
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      # This repo's release tags are plain Maven version strings with no "v" prefix (see
-      # mvn-release.yml's `git tag ${{ github.event.inputs.releaseversion }}`, and
-      # `mvn versions:set -DnewVersion=...` run just before it against that same value), so
-      # github.event.release.tag_name already equals project.version - the same value the
-      # `docker` job parsed out of the artifact tarball name to build the per-arch tags below.
-      - name: Create multi-arch manifest
+      - name: Resolve the native manifest-list digest
+        id: image
+        shell: bash
+        env:
+          VERSION: ${{ needs.docker.outputs.version }}
         run: |
           set -euo pipefail
-          VERSION="${{ github.event.release.tag_name }}"
-          docker buildx imagetools create -t "arcadedata/arcadedb:${VERSION}-native" \
-            "arcadedata/arcadedb:${VERSION}-native-amd64" \
-            "arcadedata/arcadedb:${VERSION}-native-arm64"
+          image="${DOCKER_NAMESPACE}/arcadedb:${VERSION}-native"
+          digest=$(docker buildx imagetools inspect "${image}" --format '{{json .Manifest}}' | jq -r .digest)
+          if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::could not resolve the digest of ${image} (got '${digest}')" >&2
+            exit 1
+          fi
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the native manifest list
+        run: cosign sign --yes "${DOCKER_NAMESPACE}/arcadedb@${DIGEST}"
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+
+  # A recovery dispatch replaces archives and image SBOMs on the release, which invalidates the
+  # release's signed SHA256SUMS written by release-assets.yml. That workflow runs on its own after a
+  # real release, but not after a dispatch, so this re-runs it for the tag once the jobs above have
+  # finished. `!cancelled()` because a failed best-effort step upstream still replaced assets that
+  # the checksums must cover; release-assets.yml verifies the whole chain and fails loudly on what
+  # is missing. It is dispatched on the default branch, the identity its own signatures must carry.
+  refresh-release-assets:
+    # `setup` must have succeeded: `!cancelled()` alone would let this run after the off-main guard
+    # in `setup` failed (every other job then skipped), and re-sign a release nothing replaced.
+    needs: [setup, build, manifest, attest-native-archives, sign-native-images, sign-native-manifest]
+    if: ${{ !cancelled() && inputs.attach_to_release && needs.setup.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      # The release-assets run it starts signs SHA256SUMS; refuse here too, so this job never
+      # triggers signing from a branch dispatch even if `setup` changes.
+      - name: Refuse to sign off main
+        if: ${{ inputs.attach_to_release && github.ref != 'refs/heads/main' }}
+        shell: bash
+        run: |
+          echo "::error::attach_to_release must be dispatched from main (signer identity); ref still selects what to build"
+          exit 1
+
+      - name: Re-run release-assets for the tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REF: ${{ inputs.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${REF}" ]; then
+            echo "::error::attach_to_release is set but 'ref' is empty - there is no release to refresh"
+            exit 1
+          fi
+          gh workflow run release-assets.yml -f tag="${REF}"
+
+  # Starts the release benchmark in ArcadeData/arcadedb-perf-infra (#12431). That workflow runs the bench and LDBC
+  # against `arcadedata/arcadedb:<tag>` and `arcadedata/arcadedb:<tag>-native`, so it is dispatched only once both
+  # exist: the JVM image is pushed by mvn-release.yml before the tag, and the native manifest by the job above. A
+  # published release only, never a recovery dispatch (`attach_to_release`), which republishes images of a release
+  # whose benchmark already ran, and never a prerelease. The benchmark is not part of the release: a missing token
+  # or a refused dispatch is a warning, and the benchmark can still be started by hand from the infra repo
+  # (workflow_dispatch with `tag`).
+  perf-benchmark:
+    needs: manifest
+    if: ${{ github.event_name == 'release' && !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch the release benchmark
+        env:
+          # fine-grained token, Contents: read and write on ArcadeData/arcadedb-perf-infra only (repository_dispatch)
+          GH_TOKEN: ${{ secrets.PERF_DISPATCH_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::warning::PERF_DISPATCH_TOKEN is not set - the release benchmark of ${TAG} was not started"
+            exit 0
+          fi
+          payload="$(jq -n --arg tag "${TAG}" '{event_type: "arcadedb-release", client_payload: {tag: $tag}}')"
+          if gh api --method POST repos/ArcadeData/arcadedb-perf-infra/dispatches --input - <<< "${payload}"; then
+            echo "[perf] release benchmark of ${TAG} dispatched"
+          else
+            echo "::warning::the release benchmark of ${TAG} could not be dispatched - start it by hand from ArcadeData/arcadedb-perf-infra"
+          fi

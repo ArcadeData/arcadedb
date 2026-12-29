@@ -24,13 +24,17 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.Component;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.schema.IndexMetadata;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -84,12 +88,15 @@ public interface IndexInternal extends Index {
    *
    * @param database                the database whose build transaction is being chunked
    * @param processedRecords        how many records the build has indexed so far
-   * @param buildIndexBatchSize     records per chunk; non-positive means no chunking
+   * @param buildIndexBatchSize     records per chunk, fewer when the transaction gets large; non-positive means no chunking
    * @param sharesCallerTransaction when true the build owns nothing and commits nothing
    */
   static void commitBuildBatch(final DatabaseInternal database, final long processedRecords,
       final int buildIndexBatchSize, final boolean sharesCallerTransaction) {
-    if (sharesCallerTransaction || buildIndexBatchSize <= 0 || processedRecords % buildIndexBatchSize != 0)
+    if (sharesCallerTransaction || buildIndexBatchSize <= 0)
+      return;
+    // A record can queue thousands of entries (a full-text index), so the chunk also ends on what its transaction holds
+    if (processedRecords % buildIndexBatchSize != 0 && !database.getTransaction().isBatchLarge(TransactionContext.LOAD_BUDGET_PARTS))
       return;
     database.getWrappedDatabaseInstance().commit();
     database.getWrappedDatabaseInstance().begin();
@@ -128,6 +135,26 @@ public interface IndexInternal extends Index {
     return (Document) scanned;
   }
 
+  /**
+   * The refusal of a build over a record whose indexed value the declared key type cannot read, a STRING 'abc' under an INTEGER
+   * property (issue #15035): a refusal over the stored data, answered as the caller's request like the other DDL refusals of that
+   * kind (issue #12037), naming the record, not a raw NumberFormatException answered as a server fault.
+   * <p>
+   * One wording for every path of a build: the record-at-a-time scan of an LSM_TREE and of a HASH index, the sorted and the in-place
+   * bulk loader, the shadow file of a HASH rebuild and the records the caller's own transaction wrote. Only a build raises it: an
+   * ordinary write, a removal and a lookup keep the conversion they have.
+   *
+   * @param index the index being built
+   * @param rid   the record that holds the value
+   * @param e     what the key conversion raised
+   */
+  static ValidationException unreadableStoredKey(final IndexInternal index, final RID rid, final IllegalArgumentException e) {
+    return new ValidationException(ValidationException.Kind.TYPE,
+        "Cannot index record " + rid + " in '" + index.getTypeName() + index.getPropertyNames()
+            + "': a stored value cannot be read as the declared key type " + Arrays.toString(index.getKeyTypes()) + ", "
+            + e.getMessage() + ". Fix or delete the non-conforming records first", e);
+  }
+
   boolean compact() throws IOException, InterruptedException;
 
   IndexMetadata getMetadata();
@@ -139,6 +166,17 @@ public interface IndexInternal extends Index {
   boolean setStatus(INDEX_STATUS[] expectedStatuses, INDEX_STATUS newStatus);
 
   default void flush() {
+  }
+
+  /**
+   * The keys a lookup of {@code keys} reads, in this index's own form: narrowed to the declared key types and folded where
+   * the index folds (COLLATE ci), so two values that are one key here come back equal, and every key comes back comparable
+   * by this index's comparator. An index that keeps its keys as given returns them unchanged.
+   *
+   * @throws IllegalArgumentException when a declared key type cannot read a value: such a value is no key of this index
+   */
+  default Object[] convertLookupKeys(final Object[] keys) {
+    return keys;
   }
 
   /**
@@ -188,6 +226,33 @@ public interface IndexInternal extends Index {
    * retired instance's background work outlives both. Most indexes run nothing of the sort and this is a no-op.
    */
   default void onSuperseded() {
+  }
+
+  /**
+   * Whether the index can answer what it is for right now. True for every index that is maintained in transaction; a COLUMNAR
+   * index answers whether its projection holds a valid state (it can be rebuilding with nothing to serve).
+   */
+  default boolean isUsable() {
+    return true;
+  }
+
+  /**
+   * Whether this instance holds in-memory state that took work to build and that a freshly built successor would start
+   * without (issue #10021): for an LSM vector index, the resident graph. A schema reload replaces every instance, and this is
+   * how it tells the ones whose first search is about to become expensive from the ones that were never used. Most indexes
+   * hold nothing of the sort and answer {@code false}.
+   */
+  default boolean isWarm() {
+    return false;
+  }
+
+  /**
+   * Loads now what the first search of this instance would otherwise load on its own thread (issue #10021). Called in the
+   * background on the successor of an index that {@link #isWarm()} when a schema reload published it. Safe to call from any
+   * thread and concurrently with searches, and a no-op where there is nothing to load.
+   */
+  default void warmUp() {
+    // No-op: an index with nothing resident to load has nothing to warm.
   }
 
   /**
@@ -283,13 +348,74 @@ public interface IndexInternal extends Index {
 
   boolean isCompacting();
 
+  /**
+   * Whether this bucket index was created by a REBUILD INDEX for a bucket its type index lacked and has not been filled yet. Such a
+   * bucket index is not counted by its type index ({@link TypeIndex#isComplete()}), and its schema entry carries the flag, so a stop
+   * before the fill reopens without it. Only the kinds the rebuild in place creates bucket indexes for keep it.
+   */
+  default boolean isAwaitingFill() {
+    return false;
+  }
+
+  /**
+   * Whether the file of this bucket index lost the page that defines it (issue #16249), so it can answer nothing until it is rebuilt.
+   * Like one {@link #isAwaitingFill() awaiting its fill}, it does not cover its bucket and queries read the type instead; unlike it,
+   * writes are refused, because a unique constraint could not be checked. Only the HASH kind, whose damaged file stays in the schema.
+   */
+  default boolean isContentMissing() {
+    return false;
+  }
+
+  /**
+   * See {@link #isAwaitingFill()}. A kind that starts or stops keeping the flag must change
+   * {@code InPlaceRebuildStrategy.repairsMissingBucketIndexes()} with it (issue #13350).
+   */
+  default void setAwaitingFill(final boolean awaitingFill) {
+    if (awaitingFill)
+      throw new UnsupportedOperationException("Index '" + getName() + "' of kind " + getType() + " cannot await a fill");
+  }
+
   boolean isValid();
 
   boolean scheduleCompaction();
 
   String getMostRecentFileName();
 
+  /**
+   * The definition persisted into {@code schema.json} for this bucket index. It must serialize whatever state the index is
+   * in: a schema save serializes every index of every type, so one that throws takes down the save of an unrelated change.
+   * The bucket of an orphaned bucket index is resolved through {@link #bucketNameForJSON(Schema, int, String)}.
+   */
   JSONObject toJSON();
+
+  /**
+   * Best-effort bucket name for the {@code "bucket"} key of a persisted bucket-index definition. A healthy bucket index
+   * resolves by its associated bucket id. An orphan whose association was lost ({@code associatedBucketId == -1}: a bucket
+   * file deleted before its index, a failed reload, corrupt or imported metadata) is recovered from the
+   * {@code <bucketName>_<uniqueId>} naming convention of bucket-index files, so the schema still serializes and the loader
+   * can relink it. The empty string when nothing resolves: the loader then treats the entry as an orphan (bucket not found),
+   * which is exactly what it is (issues #11569 and earlier for the LSM tree).
+   *
+   * @param schema    schema of the database the index belongs to
+   * @param bucketId  the bucket id the index is associated with, -1 when none
+   * @param indexName the index file name, {@code <bucketName>_<uniqueId>} for a bucket index
+   */
+  static String bucketNameForJSON(final Schema schema, final int bucketId, final String indexName) {
+    if (bucketId >= 0) {
+      final Bucket bucket = schema.getBucketByIdIfExists(bucketId);
+      if (bucket != null)
+        return bucket.getName();
+    }
+    if (indexName != null) {
+      final int pos = indexName.lastIndexOf('_');
+      if (pos > 0) {
+        final String candidate = indexName.substring(0, pos);
+        if (schema.existsBucket(candidate))
+          return candidate;
+      }
+    }
+    return "";
+  }
 
   IndexInternal getAssociatedIndex();
 
@@ -337,6 +463,29 @@ public interface IndexInternal extends Index {
    */
   default boolean isTransactionKeyOrderRequired() {
     return true;
+  }
+
+  /**
+   * Whether the commit replays a transaction's changes of this index in one {@link #replayRemovalsAndBatch} call instead of one
+   * {@link #removeReplay} and {@link #putReplay} call per key. For an index that keeps a single live entry per record: the commit
+   * keeps only the last write of each RID, so an index holding several keys per record must leave this {@code false}.
+   * <p>
+   * Concerns the key-ordered lane only, see {@link #isTransactionKeyOrderRequired()}.
+   */
+  default boolean isReplayedAsBatch() {
+    return false;
+  }
+
+  /**
+   * Commit replay of one transaction's changes of this index, called only when {@link #isReplayedAsBatch()}. The removals go first,
+   * and a concurrent reader must see them and the additions as a single step (issue #13229).
+   *
+   * @param removedRids the RIDs whose entries the transaction retires, possibly repeated
+   * @param keysList    the keys to add, at most one per RID
+   * @param ridsList    the RIDs to add, parallel to {@code keysList}
+   */
+  default void replayRemovalsAndBatch(final List<RID> removedRids, final List<Object[]> keysList, final List<RID> ridsList) {
+    throw new UnsupportedOperationException("Index '" + getName() + "' does not replay its changes as a batch");
   }
 
   /**

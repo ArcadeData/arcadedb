@@ -40,19 +40,26 @@ public class SQLFunctionVectorIsNormalized extends SQLFunctionVectorAbstract {
   }
 
   @Override
+  public int getMinArgs() {
+    return 1;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 2;
+  }
+
+  @Override
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
       final CommandContext context) {
-    if (params == null || (params.length != 1 && params.length != 2))
-      throw new CommandSQLParsingException(getSyntax());
+    checkArity(params);
 
     final Object vectorObj = params[0];
     if (vectorObj == null)
       return null;
 
+    // An empty vector has norm 0, so it is not normalized, like any other zero vector (issue #11052)
     final float[] vector = toFloatArray(vectorObj);
-
-    if (vector.length == 0)
-      throw new CommandSQLParsingException("Vector cannot be empty");
 
     // Default tolerance: 0.001
     final float tolerance = params.length == 2 && params[1] != null
@@ -65,7 +72,7 @@ public class SQLFunctionVectorIsNormalized extends SQLFunctionVectorAbstract {
     // Calculate L2 norm
     double sumSquares = 0.0;
     for (final float value : vector) {
-      sumSquares += value * value;
+      sumSquares += (double) value * value;
     }
     final float norm = (float) Math.sqrt(sumSquares);
 

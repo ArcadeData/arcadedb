@@ -135,9 +135,9 @@ public class NodeByLabelDisjunctionIndexSeek extends AbstractPhysicalOperator {
   public String explain(final int depth) {
     final StringBuilder sb = new StringBuilder();
     final String indent = getIndent(depth);
-    sb.append(indent).append("+ NodeByLabelDisjunctionIndexSeek");
+    sb.append(indent).append("+ ").append(getOperatorType());
     sb.append("(").append(variable).append(")");
-    sb.append(" [roots=").append(perRootSeeks.size());
+    sb.append(" [").append(seekUnit()).append("=").append(perRootSeeks.size());
     sb.append(", cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);
     sb.append("]\n");
@@ -149,8 +149,19 @@ public class NodeByLabelDisjunctionIndexSeek extends AbstractPhysicalOperator {
     return sb.toString();
   }
 
+  /** What each seek of the union stands for, as EXPLAIN names it. */
+  protected String seekUnit() {
+    return "roots";
+  }
+
   public String getVariable() {
     return variable;
+  }
+
+  /** The seeks, so that a walk over the plan reaches each of them: one after the other, they read the index as one alone does. */
+  @Override
+  public List<PhysicalOperator> getInputs() {
+    return List.copyOf(perRootSeeks);
   }
 
   /**

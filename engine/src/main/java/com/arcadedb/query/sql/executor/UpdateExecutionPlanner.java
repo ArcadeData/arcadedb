@@ -19,19 +19,30 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.SchemaException;
+import com.arcadedb.index.Index;
 import com.arcadedb.query.sql.parser.Batch;
 import com.arcadedb.query.sql.parser.Bucket;
+import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.query.sql.parser.FromClause;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.query.sql.parser.Limit;
 import com.arcadedb.query.sql.parser.Projection;
-import com.arcadedb.query.sql.parser.SelectStatement;
+import com.arcadedb.query.sql.parser.Statement;
+import com.arcadedb.query.sql.parser.SubQueryCollector;
 import com.arcadedb.query.sql.parser.Timeout;
+import com.arcadedb.query.sql.parser.UpdateItem;
 import com.arcadedb.query.sql.parser.UpdateOperations;
 import com.arcadedb.query.sql.parser.UpdateStatement;
 import com.arcadedb.query.sql.parser.WhereClause;
+import com.arcadedb.schema.LocalTimeSeriesType;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -50,9 +61,13 @@ public class UpdateExecutionPlanner {
   public final    Limit                  limit;
   public final    Batch                  batch;
   public final    Timeout                timeout;
+  private final   DmlSourcePlanKey       sourcePlanKey;
+  private final   boolean                answerCappedAtProfiledQuota;
 
   public UpdateExecutionPlanner(final UpdateStatement oUpdateStatement) {
+    this.answerCappedAtProfiledQuota = oUpdateStatement.isAnswerCappedAtProfiledQuota();
 
+    this.sourcePlanKey = oUpdateStatement.getSourcePlanKey();
     this.target = oUpdateStatement.getTarget().copy();
     this.whereClause = oUpdateStatement.getWhereClause() == null ? null : oUpdateStatement.getWhereClause().copy();
     this.operations =
@@ -72,16 +87,33 @@ public class UpdateExecutionPlanner {
   }
 
   public UpdateExecutionPlan createExecutionPlan(final CommandContext context) {
-    final UpdateExecutionPlan result = new UpdateExecutionPlan(context,  limit != null ? limit.getValue(context):0);
+    refuseTimeSeriesTarget(target, context, "UPDATE");
+    if (upsert)
+      UpsertStep.refuseEdgeType(target, context);
+    final int limitValue = limit != null ? limit.getPlanningValue(context) : 0;
+    final UpdateExecutionPlan result = new UpdateExecutionPlan(context, limitValue);
+    // A statement of a script: the quota of the user caps the rows it answers, not the records it writes (issue #12888)
+    if (answerCappedAtProfiledQuota)
+      result.capAnswerAtQuota(context);
+    // RETURN BEFORE/AFTER answers a row per record, all of them held before the first one is served
+    if (returnBefore || returnAfter)
+      result.limitAnswer(context);
+    // Taken from the statement as written, before the source plan is built from it (issue #12593)
+    final SubquerySourceSelection sourceSelection = SubquerySourceSelection.of(target, whereClause, context);
 
-    handleTarget(result, context, this.target, this.whereClause, this.timeout);
+    liftSetSubQueries(result, context);
+    handleTarget(result, context, this.target, this.whereClause, this.timeout, limitValue);
 
-    handleUpsert(result, context, this.target, this.whereClause, this.upsert);
+    final UpsertStep upsertStep = handleUpsert(result, context, this.target, this.whereClause, this.upsert);
     handleTimeout(result, context, this.timeout);
-    convertToModifiableResult(result, context);
+    convertToModifiableResult(result, context, sourceSelection);
     handleLimit(result, context, this.limit);
     handleReturnBefore(result, context, this.returnBefore);
+    if (upsertStep != null)
+      result.chain(new UpsertStep.RememberKeyStep(upsertStep, context));
     handleOperations(result, context, this.operations);
+    if (upsertStep != null)
+      result.chain(new UpsertStep.KeepKeyStep(upsertStep, context));
     handleApplyDefaults(result, context, this.applyDefaults);
     handleSave(result, target.getItem().getBucket(), context);
     handleBatch(result, context, this.batch);
@@ -93,12 +125,18 @@ public class UpdateExecutionPlanner {
 
   /**
    * add a step that transforms a normal OResult in a specific object that under setProperty() updates the actual PIdentifiable
+   * <p>
+   * The step evaluates the WHERE again on a record a concurrent commit changed after the source read it (issue #11818). It gets its
+   * own copy: the source plan is built from this one.
    *
-   * @param plan    the execution plan
-   * @param context the execution context
+   * @param plan            the execution plan
+   * @param context         the execution context
+   * @param sourceSelection the predicates of a SELECT source, evaluated again on the record a row of it names (issue #12593), or
+   *                        null
    */
-  private void convertToModifiableResult(final UpdateExecutionPlan plan, final CommandContext context) {
-    plan.chain(new ConvertToUpdatableResultStep(context));
+  private void convertToModifiableResult(final UpdateExecutionPlan plan, final CommandContext context,
+      final SubquerySourceSelection sourceSelection) {
+    plan.chain(new ConvertToUpdatableResultStep(context, whereClause != null ? whereClause.copy() : null, upsert, sourceSelection));
   }
 
   private void handleResultForReturnCount(final UpdateExecutionPlan result, final CommandContext context,
@@ -132,10 +170,12 @@ public class UpdateExecutionPlanner {
 
   private void handleSave(final UpdateExecutionPlan result, final Bucket bucket, final CommandContext context) {
     if (bucket != null) {
-      final String bucketName =
-          bucket.getBucketName() != null ?
-              bucket.getBucketName() :
-              context.getDatabase().getSchema().getBucketById(bucket.getBucketNumber()).getName();
+      // a name, an id or an input parameter (bucket::name, bucket:?) is resolved as the read side of the statement resolves it (#12480)
+      String bucketName = bucket.resolveName(context.getInputParameters());
+      if (bucketName == null && bucket.getBucketNumber() != null)
+        bucketName = context.getDatabase().getSchema().getBucketById(bucket.getBucketNumber()).getName();
+      if (bucketName == null)
+        throw new SchemaException("Bucket '" + bucket + "' does not exist");
       result.chain(new SaveElementStep(context, new Identifier(bucketName), false));
     } else
       result.chain(new SaveElementStep(context, null, false));
@@ -163,18 +203,20 @@ public class UpdateExecutionPlanner {
       plan.chain(new BatchStep(batch, context));
   }
 
-  private void handleUpsert(final UpdateExecutionPlan plan, final CommandContext context, final FromClause target,
+  private UpsertStep handleUpsert(final UpdateExecutionPlan plan, final CommandContext context, final FromClause target,
       final WhereClause where,
       final boolean upsert) {
-    if (upsert) {
-      plan.chain(new UpsertStep(target, where, context));
-    }
+    if (!upsert)
+      return null;
+    final UpsertStep step = new UpsertStep(target, where, context);
+    plan.chain(step);
+    return step;
   }
 
   private void handleApplyDefaults(final UpdateExecutionPlan plan, final CommandContext context,
       final boolean applyDefaults) {
     if (applyDefaults) {
-      plan.chain(new ApplyDefaultsStep(context));
+      plan.chain(ApplyDefaultsStep.forUpdate(context));
     }
   }
 
@@ -183,7 +225,7 @@ public class UpdateExecutionPlanner {
       for (final UpdateOperations op : ops) {
         switch (op.getType()) {
         case UpdateOperations.TYPE_SET:
-          plan.chain(new UpdateSetStep(op.getUpdateItems(), context));
+          plan.chain(UpdateSetStep.forExistingRecord(op.getUpdateItems(), context));
           break;
         case UpdateOperations.TYPE_REMOVE:
           plan.chain(new UpdateRemoveStep(op.getUpdateRemoveItems(), context));
@@ -197,33 +239,156 @@ public class UpdateExecutionPlanner {
             throw new CommandExecutionException("Missing payload for UPDATE MERGE: " + op);
           break;
         case UpdateOperations.TYPE_CONTENT:
-          if (op.getJson() != null) {
-            plan.chain(new UpdateContentStep(op.getJson(), context));
-          } else if (op.getJsonArray() != null) {
-            plan.chain(new UpdateContentStep(op.getJsonArray(), context));
-          } else if (op.getInputParam() != null) {
-            plan.chain(new UpdateContentStep(op.getInputParam(), context));
-          }
+          plan.chain(UpdateContentStep.of(op, "UPDATE", context));
           break;
         case UpdateOperations.TYPE_PUT:
         case UpdateOperations.TYPE_INCREMENT:
         case UpdateOperations.TYPE_ADD:
-          throw new CommandExecutionException("Cannot execute with UPDATE PUT/ADD/INCREMENT new executor: " + op);
+          throw unsupportedOperation(op, "UPDATE");
         }
       }
     }
   }
 
-  private void handleTarget(final UpdateExecutionPlan result, final CommandContext context, final FromClause target,
-      final WhereClause whereClause, final Timeout timeout) {
-    final SelectStatement sourceStatement = new SelectStatement();
-    sourceStatement.setTarget(target);
-    sourceStatement.setWhereClause(whereClause);
-    if (timeout != null) {
-      sourceStatement.setTimeout(this.timeout.copy());
+  /**
+   * The refusal of {@code ADD}, {@code PUT} and {@code INCREMENT}, which the grammar accepts and no executor implements. The
+   * statement is well-formed and the engine refuses its form on purpose, so it is a semantic refusal (HTTP 400) naming the
+   * {@code SET} form that does the same (issue #12795, where it answered 500 as a {@link CommandExecutionException}).
+   *
+   * @param statement the statement name, for the message
+   */
+  static CommandSemanticException unsupportedOperation(final UpdateOperations op, final String statement) {
+    final String operation;
+    final String alternative;
+    switch (op.getType()) {
+    case UpdateOperations.TYPE_ADD -> {
+      operation = "ADD";
+      alternative = "append to a list with SET, for example `SET tags = tags || 'x'`";
     }
-    final SelectExecutionPlanner planner = new SelectExecutionPlanner(sourceStatement);
-    result.chain(
-        new SubQueryStep(planner.createExecutionPlan(context, false), context, context));
+    case UpdateOperations.TYPE_PUT -> {
+      operation = "PUT";
+      alternative = "set a map entry with SET, for example `SET m.k2 = 2`";
+    }
+    default -> {
+      operation = "INCREMENT";
+      alternative = "increment with SET, for example `SET n = n + 1`";
+    }
+    }
+    return new CommandSemanticException(statement + " ... " + operation + " is not supported (`" + op + "`): " + alternative);
+  }
+
+  /**
+   * Refuses a {@code DELETE} or {@code UPDATE} that names a TIMESERIES type (issue #10336). Its rows are samples read from the
+   * engine, not records, so the statement found nothing it could delete or save: DELETE counted every matching row as deleted, UPDATE
+   * reported 0, and both kept every sample.
+   */
+  static void refuseTimeSeriesTarget(final FromClause target, final CommandContext context, final String statement) {
+    final Identifier identifier = target != null && target.getItem() != null ? target.getItem().getIdentifier() : null;
+    if (identifier != null && context.getDatabase().getSchema()
+        .getTypeOrNull(identifier.getStringValue()) instanceof LocalTimeSeriesType tsType)
+      throw new InvalidArgumentException(tsType.immutableSamplesRefusal(statement));
+  }
+
+  private void handleTarget(final UpdateExecutionPlan result, final CommandContext context, final FromClause target,
+      final WhereClause whereClause, final Timeout timeout, final int limitValue) {
+    final InternalExecutionPlan sourcePlan = SelectExecutionPlanner.createSourcePlan(target, whereClause, timeout, sourcePlanKey, context);
+    result.chain(new SubQueryStep(sourcePlan, context, context));
+
+    // #8814 (Halloween problem): a statement that rewrites a key it walks must not read its own output, so the addresses
+    // are read first. An UPSERT is an equality lookup on a unique index, which cannot walk a range, and UpsertStep looks
+    // for that index in the step right before it.
+    // #14870: so must a WHERE whose $parent sub-query reads the target, or it sees the records the statement already wrote
+    if (!upsert && operations != null && !operations.isEmpty() && (readsIndex(sourcePlan, modifiedProperties())
+        || holdsCorrelatedSubQuery(whereClause)))
+      result.chain(new MaterializeRecordsStep(context, limitValue));
+  }
+
+  /**
+   * #14870: an uncorrelated sub-query of a SET item runs once, before the source is read and anything is written, as the one of
+   * the WHERE does (#13179). Every record is then set from the state before the statement, not from the records it already
+   * wrote, and n records no longer run it n times. An item holding a $parent sub-query is left as it is, evaluated per record.
+   */
+  private void liftSetSubQueries(final UpdateExecutionPlan plan, final CommandContext context) {
+    if (operations == null)
+      return;
+    // its own alias names: the source plan sets the ones of the WHERE on the same context
+    final SubQueryCollector collector = new SubQueryCollector("SET_");
+    for (final UpdateOperations op : operations) {
+      if (op.getType() != UpdateOperations.TYPE_SET || op.getUpdateItems() == null)
+        continue;
+      for (final UpdateItem item : op.getUpdateItems()) {
+        final Expression right = item.getRight().copy();
+        right.extractSubQueries(collector);
+        if (!anyRefersToParent(collector)) {
+          item.setRight(right);
+          for (final Map.Entry<Identifier, Statement> entry : collector.getSubQueries().entrySet())
+            plan.chain(new GlobalLetQueryStep(entry.getKey(), entry.getValue(), context, null));
+        }
+        collector.reset();
+      }
+    }
+  }
+
+  /**
+   * Whether the WHERE holds a sub-query the planner computes per record ($parent), which reads the target while the statement
+   * writes it. Probed on a copy: the planner lifts the sub-queries of its own copy.
+   */
+  static boolean holdsCorrelatedSubQuery(final WhereClause where) {
+    if (where == null)
+      return false;
+    final SubQueryCollector collector = new SubQueryCollector();
+    where.copy().extractSubQueries(collector);
+    return anyRefersToParent(collector);
+  }
+
+  private static boolean anyRefersToParent(final SubQueryCollector collector) {
+    for (final Statement query : collector.getSubQueries().values())
+      if (query.refersToParent())
+        return true;
+    return false;
+  }
+
+  /**
+   * @return the properties the operations set, or null when they can touch any (REMOVE, CONTENT, MERGE, SET on a path)
+   */
+  private Set<String> modifiedProperties() {
+    final Set<String> properties = new HashSet<>();
+    for (final UpdateOperations op : operations) {
+      if (op.getType() != UpdateOperations.TYPE_SET || op.getUpdateItems() == null)
+        return null;
+      for (final UpdateItem item : op.getUpdateItems()) {
+        if (item.getLeft() == null || item.getLeftModifier() != null)
+          return null;
+        properties.add(item.getLeft().getStringValue());
+      }
+    }
+    return properties;
+  }
+
+  private static boolean readsIndex(final ExecutionPlan plan, final Set<String> modified) {
+    for (final ExecutionStep step : plan.getSteps())
+      if (readsIndex(step, modified))
+        return true;
+    return false;
+  }
+
+  private static boolean readsIndex(final ExecutionStep step, final Set<String> modified) {
+    if (step instanceof final FetchFromIndexStep indexStep) {
+      if (modified == null)
+        return true;
+      for (final String property : indexStep.index.getPropertyNames())
+        if (modified.contains(Index.basePropertyName(property)))
+          return true;
+    } else if (step instanceof FetchFromIndexedFunctionStep)
+      return true;
+
+    for (final ExecutionStep subStep : step.getSubSteps())
+      if (readsIndex(subStep, modified))
+        return true;
+    if (step instanceof final ExecutionStepInternal internal)
+      for (final ExecutionPlan subPlan : internal.getSubExecutionPlans())
+        if (readsIndex(subPlan, modified))
+          return true;
+    return false;
   }
 }

@@ -21,7 +21,6 @@ package com.arcadedb.integration.importer;
 import com.arcadedb.Constants;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
-import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.graph.GraphBatch;
@@ -36,6 +35,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Callable;
+import com.arcadedb.utility.LongHashSet;
 import com.arcadedb.utility.Pair;
 
 import java.io.BufferedReader;
@@ -72,9 +72,10 @@ import java.util.zip.GZIPInputStream;
  * Uses {@link GraphBatch} for high-performance bulk import: vertices are created with pre-allocated edge segments,
  * and edges are buffered in flat primitive arrays then flushed sorted by vertex for sequential I/O.
  * <br>
- * ID mapping uses a primitive {@link LongLongMap} when Neo4j IDs are numeric (the common case with APOC exports),
- * falling back to a {@code HashMap<String, Long>} for non-numeric IDs. The primitive map uses ~24 bytes/entry
- * vs ~156 bytes/entry for a {@code HashMap<String, RID>}, saving ~85% RAM on large imports.
+ * ID mapping uses a primitive {@link LongLongMap} when Neo4j IDs are canonical decimal numbers (the common case with APOC
+ * exports), falling back to a {@link CompactStringLongMap} for any other ID, {@code "01"} included. The primitive map
+ * uses ~24 bytes/entry and the compact one ~30 bytes plus the characters of the id, vs ~156 bytes/entry for a
+ * {@code HashMap<String, RID>}.
  * <br>
  * Neo4j is a registered mark of Neo4j, Inc.
  *
@@ -101,6 +102,9 @@ public class Neo4jImporter {
   private              long                           beginTimeEdgesCreation;
   private              boolean                        error                    = false;
   private final        ImporterContext                context;
+  // THE LINES ALREADY COUNTED IN context.errors: THE FILE IS READ THREE TIMES, SO A BAD LINE IS MET IN EVERY PASS, AND ONE THAT ONLY A
+  // LATER PASS FAILS ON (A NODE WITH NO id IS READ BY THE VERTEX PASS ONLY) MUST STILL BE COUNTED
+  private final        LongHashSet                    errorLines               = new LongHashSet();
   private final        Map<String, Map<String, Type>> schemaProperties         = new HashMap<>();
   // Optional fractional seconds, zone offset and bracketed zone region id, so ISO-8601 values Neo4j
   // actually emits for LocalDateTime/OffsetDateTime/ZonedDateTime properties (e.g.
@@ -127,10 +131,17 @@ public class Neo4jImporter {
   // unlabelled nodes.
   private final static String                         ROOT_NODE_TYPE           = Labels.NO_LABEL_TYPE;
 
+  // The property every imported vertex carries its Neo4j id in, unique on ROOT_NODE_TYPE. A node of the export can have
+  // a property of that name of its own (a business key, a UUID): that value is kept under DISPLACED_ID_PROPERTY instead of
+  // being overwritten by the Neo4j id (issue #12045).
+  private static final String                         NEO4J_ID_PROPERTY        = "id";
+  private static final String                         DISPLACED_ID_PROPERTY    = "_id";
+  private              boolean                        displacedIdReported      = false;
+
   // Neo4j ID -> packed ArcadeDB RID mapping, populated during vertex pass.
   // Uses primitive LongLongMap for numeric IDs (common case), falls back to HashMap for non-numeric IDs.
   private              LongLongMap                    numericIdMap;
-  private              Map<String, Long>              stringIdMap;
+  private              CompactStringLongMap           stringIdMap;
   private              boolean                        useNumericIds            = true;
 
   public Neo4jImporter(final InputStream inputStream, final String... args) {
@@ -183,6 +194,7 @@ public class Neo4jImporter {
 
     try {
       context.startedOn = System.currentTimeMillis();
+      errorLines.clear();
 
       // PARSE THE FILE THE 1ST TIME TO CREATE THE SCHEMA AND CACHE EDGES IN RAM
       log("- Creation of the schema: types, properties and indexes");
@@ -201,8 +213,9 @@ public class Neo4jImporter {
       final long elapsed = (System.currentTimeMillis() - context.startedOn) / 1000;
 
       log("***************************************************************************************************");
-      log("Import of Neo4j database completed in %,d secs with %,d errors and %,d warnings.", elapsed, context.errors.get(),
-          context.warnings.get());
+      // THE EDGES DROPPED FOR A MISSING ENDPOINT OR LABEL ARE NO LONGER IN warnings: THEY ARE skippedEdges, SO THE SUMMARY SAYS SO (#12047)
+      log("Import of Neo4j database completed in %,d secs with %,d errors, %,d warnings and %,d skipped edges.", elapsed,
+          context.errors.get(), context.warnings.get(), context.skippedEdges.get());
       log("\nSUMMARY\n");
       log("- Vertices.............: %,d", totalVerticesParsed);
       for (final Map.Entry<String, Long> entry : totalVerticesByType.entrySet()) {
@@ -410,8 +423,8 @@ public class Neo4jImporter {
             ++totalVerticesParsed;
             if (context.parsed.get() > 0 && context.parsed.get() % 1_000_000 == 0) {
               final long elapsed = System.currentTimeMillis() - beginTimeVerticesCreation;
-              log("- Status update: created %,d vertices, skipped %,d edges (%,d vertices/sec)", context.createdVertices.get(),
-                  context.skippedEdges.get(), context.createdVertices.get() / elapsed * 1000);
+              log("- Status update: created %,d vertices (%,d vertices/sec)", context.createdVertices.get(),
+                  context.createdVertices.get() / elapsed * 1000);
             }
 
             final Pair<String, List<String>> type = typeNameFromLabels(json);
@@ -429,7 +442,9 @@ public class Neo4jImporter {
                 props = setProperties(json.getJSONObject("properties"), schemaProperties.get(typeName));
               else
                 props = new HashMap<>();
-              props.put("id", id);
+              final Object ownId = props.put(NEO4J_ID_PROPERTY, id);
+              if (ownId != null)
+                keepDisplacedId(props, ownId, id);
 
               final MutableVertex vertex = batch.createVertex(typeName, props);
               final long packedRID = packRID(vertex.getIdentity());
@@ -446,19 +461,12 @@ public class Neo4jImporter {
             // this method's to commit piecemeal, only to accumulate into and hand back to whoever owns it (issue
             // #8073), and gating on ownsTransaction alone would also skip this for a transaction the defensive
             // branch above pushed, which this method is nonetheless the only one able to commit or roll back.
-            if (pushedTransaction && context.createdVertices.get() > 0 && context.createdVertices.get() % batchSize == 0) {
-              // Cleared before the call, matching CSVImporterFormat.loadEdges()'s convention - but restored on
-              // failure: DatabaseContext#popIfNotLastTransaction() does not pop the outermost transaction, so a
-              // commit() that fails on this one (the common case here) can leave it still active rather than
-              // popped, and ownTransactionIsResolvable() below needs txOpen[0] true again to notice (issue #8116
-              // review: the same class of bug RDFImporterFormat.load()'s periodic/trailing commits were fixed for).
-              txOpen[0] = false;
-              try {
-                database.commit();
-              } catch (final RuntimeException | Error commitFailure) {
-                txOpen[0] = database.isTransactionActive();
-                throw commitFailure;
-              }
+            if (pushedTransaction && context.createdVertices.get() > 0 && (context.createdVertices.get() % batchSize == 0
+                || ImporterTransactions.isBatchLarge(ownTx[0]))) {
+              // Through the one commit protocol of this class, which restores the flag on failure (issues #8116,
+              // #11046). Gated like the trailing commit: a parsingCallback that resolved this transaction leaves a
+              // caller's on top, which is not this loop's to commit (issue #7328)
+              commitOwnTransaction(txOpen, ownTx[0]);
               committedVertices[0] = context.createdVertices.get();
               database.begin();
               txOpen[0] = true;
@@ -468,7 +476,8 @@ public class Neo4jImporter {
             break;
 
           case "relationship":
-            context.skippedEdges.incrementAndGet();
+            // READ IN THE EDGE PASS. NOT COUNTED AS SKIPPED: skippedEdges IS WHAT THE REPORT CALLS THE EDGES THE IMPORT
+            // DROPPED, AND COUNTING EVERY RELATIONSHIP HERE REPORTED ALL OF THEM, CREATED OR NOT (ISSUE #12047)
             break;
           }
 
@@ -483,18 +492,7 @@ public class Neo4jImporter {
         // one is the one this method pushed. Once that one is gone - a parsingCallback of the caller's that
         // resolved it, say - the ambient test sees the CALLER's outer transaction instead and commits that
         // (issue #7328, the same asymmetry #7272 fixed on the four other row loops).
-        if (ownTransactionIsResolvable(txOpen[0], ownTx[0])) {
-          // Restored on failure for the same reason the periodic commit above is: a commit() that fails without
-          // popping the outermost transaction must still leave ownTransactionIsResolvable() able to see it, so the
-          // finally block's rollback runs instead of leaking it.
-          txOpen[0] = false;
-          try {
-            database.commit();
-          } catch (final RuntimeException | Error commitFailure) {
-            txOpen[0] = database.isTransactionActive();
-            throw commitFailure;
-          }
-        }
+        commitOwnTransaction(txOpen, ownTx[0]);
         txOpen[0] = false;
         committedVertices[0] = context.createdVertices.get();
         completed = true;
@@ -534,8 +532,8 @@ public class Neo4jImporter {
 
     final long elapsedInSecs = (System.currentTimeMillis() - context.startedOn) / 1000;
 
-    log("- Creation of vertices completed: created %,d vertices, skipped %,d edges (%,d vertices/sec elapsed=%,d secs)",
-        context.createdVertices.get(), context.skippedEdges.get(),
+    log("- Creation of vertices completed: created %,d vertices (%,d vertices/sec elapsed=%,d secs)",
+        context.createdVertices.get(),
         elapsedInSecs > 0 ? (context.createdVertices.get() / elapsedInSecs) : 0, elapsedInSecs);
     log("- ID mapping mode: %s", useNumericIds ? "numeric (primitive long[])" : "string (HashMap)");
   }
@@ -613,7 +611,7 @@ public class Neo4jImporter {
           final String type = json.has("label") && !json.isNull("label") ? validateLabel(json.getString("label")) : null;
           if (type == null) {
             log("- found edge in line %d without labels. Skip it.", lineNumber.get());
-            context.warnings.incrementAndGet();
+            context.skippedEdges.incrementAndGet();
             return null;
           }
 
@@ -621,8 +619,9 @@ public class Neo4jImporter {
           final String startId = start.getString("id");
           final long fromPacked = getId(startId);
           if (fromPacked == LongLongMap.EMPTY) {
-            log("- cannot create relationship with id '%s'. Vertex id '%s' not found. Skip it.", json.getString("id"), startId);
-            context.warnings.incrementAndGet();
+            log("- cannot create relationship with id '%s' in line %d. Vertex id '%s' not found. Skip it.", json.getString("id", ""), lineNumber.get(), startId);
+            // THE EDGE IS DROPPED: skippedEdges, THE COUNTER THE CSV ROUTE REPORTS THE SAME CASE IN (ISSUE #12047)
+            context.skippedEdges.incrementAndGet();
             return null;
           }
 
@@ -630,8 +629,8 @@ public class Neo4jImporter {
           final String endId = end.getString("id");
           final long toPacked = getId(endId);
           if (toPacked == LongLongMap.EMPTY) {
-            log("- cannot create relationship with id '%s'. Vertex id '%s' not found. Skip it.", json.getString("id"), endId);
-            context.warnings.incrementAndGet();
+            log("- cannot create relationship with id '%s' in line %d. Vertex id '%s' not found. Skip it.", json.getString("id", ""), lineNumber.get(), endId);
+            context.skippedEdges.incrementAndGet();
             return null;
           }
 
@@ -678,24 +677,48 @@ public class Neo4jImporter {
         elapsedInSecs > 0 ? (context.createdEdges.get() / elapsedInSecs) : 0, elapsedInSecs);
   }
 
+  /**
+   * Keeps the node's own {@code id} property, which the Neo4j id has just replaced in {@code props}, under
+   * {@link #DISPLACED_ID_PROPERTY}, and says so once per import in the report. A node that already has a
+   * {@code DISPLACED_ID_PROPERTY} of its own has nowhere to keep it: the vertex is refused (counted as an error) rather than
+   * stored without one of the two values.
+   */
+  private void keepDisplacedId(final Map<String, Object> props, final Object ownId, final String neo4jId) {
+    if (props.containsKey(DISPLACED_ID_PROPERTY))
+      throw new ImportException(
+          "Node " + neo4jId + " has both an '" + NEO4J_ID_PROPERTY + "' and an '" + DISPLACED_ID_PROPERTY + "' property: '"
+              + NEO4J_ID_PROPERTY + "' holds the Neo4j id after the import, so its own value would be lost");
+
+    props.put(DISPLACED_ID_PROPERTY, ownId);
+    if (!displacedIdReported) {
+      displacedIdReported = true;
+      context.addWarning("Node properties named '" + NEO4J_ID_PROPERTY + "' (first on node " + neo4jId + ") are kept as '"
+          + DISPLACED_ID_PROPERTY + "': '" + NEO4J_ID_PROPERTY + "' holds the Neo4j id of every imported vertex");
+    }
+  }
+
   // ═══════════════════════════════════════════════════════════════════
   //  ID mapping: numeric (primitive) or string (HashMap) mode
   // ═══════════════════════════════════════════════════════════════════
 
   /**
-   * Stores a Neo4j ID -> packed RID mapping. Tries numeric mode first; on the first non-numeric ID,
-   * migrates all existing entries to the string HashMap and switches permanently.
+   * Stores a Neo4j ID -> packed RID mapping. Tries numeric mode first; on the first ID that is not the canonical decimal
+   * form of a long, migrates all existing entries to the string HashMap and switches permanently.
+   * <p>
+   * Canonical only: {@code "01"}, {@code "+1"} and {@code "-0"} parse to the same long as another id, so taking them on the
+   * numeric path made two nodes share one entry - the second replaced the first, and the relationships of the first were
+   * attached to the second - and the migration, which re-keys every entry with {@code Long.toString}, then lost the
+   * spelling the relationships use (issue #12046). {@link CanonicalNumber#parseLong} decides, and it also refuses
+   * {@code Long.MIN_VALUE}, the empty marker of {@link LongLongMap}, which could not be stored as a key.
    */
   private void putId(final String id, final long packedRID) {
     if (useNumericIds) {
-      try {
-        final long numericId = Long.parseLong(id);
+      final long numericId = CanonicalNumber.parseLong(id);
+      if (numericId != CanonicalNumber.NOT_CANONICAL_LONG) {
         numericIdMap.put(numericId, packedRID);
         return;
-      } catch (final NumberFormatException e) {
-        // Non-numeric ID detected, migrate to string mode
-        migrateToStringMode();
       }
+      migrateToStringMode();
     }
     stringIdMap.put(id, packedRID);
   }
@@ -705,52 +728,59 @@ public class Neo4jImporter {
    */
   private long getId(final String id) {
     if (useNumericIds) {
-      try {
-        return numericIdMap.get(Long.parseLong(id));
-      } catch (final NumberFormatException e) {
-        return LongLongMap.EMPTY;
-      }
+      // WHILE IN NUMERIC MODE EVERY STORED ID IS CANONICAL: ANY OTHER SPELLING NAMES A NODE THAT IS NOT THERE
+      final long numericId = CanonicalNumber.parseLong(id);
+      return numericId == CanonicalNumber.NOT_CANONICAL_LONG ? LongLongMap.EMPTY : numericIdMap.get(numericId);
     }
-    final Long packed = stringIdMap.get(id);
-    return packed != null ? packed : LongLongMap.EMPTY;
+    // CompactStringLongMap.MISSING IS LongLongMap.EMPTY: BOTH ARE Long.MIN_VALUE
+    return stringIdMap.get(id);
   }
 
   /**
-   * Migrates from primitive LongLongMap to HashMap when a non-numeric ID is encountered.
+   * Migrates from primitive LongLongMap to HashMap when an ID that is not the canonical decimal form of a long is
+   * encountered.
    */
   private void migrateToStringMode() {
-    log("- Non-numeric Neo4j ID detected, switching to string-based ID mapping");
+    log("- Neo4j ID that is not the canonical form of a number detected, switching to string-based ID mapping");
     useNumericIds = false;
-    stringIdMap = new HashMap<>(numericIdMap.size() * 2);
+    stringIdMap = new CompactStringLongMap(numericIdMap.size() * 2);
     numericIdMap.forEach((key, value) -> stringIdMap.put(Long.toString(key), value));
     numericIdMap = null;
   }
 
   // Bit layout for packing RID (bucketId, position) into a single long.
-  // Default: 10 bits for bucket (max 1,023) and 54 bits for position (max ~18 quadrillion).
+  // Default: 10 bits for bucket (max 1,023) and 53 bits for position (max ~9 quadrillion).
   // Adjustable via -bucketBits <n> to support databases with more buckets at the cost of position range.
+  // The sign bit is never used: a packed RID is never negative, so it can never be LongLongMap.EMPTY (Long.MIN_VALUE),
+  // which getId() answers for "not found". Using all 64 bits made the first record of bucket 512 pack to exactly that
+  // value, and every relationship of that vertex was skipped as "vertex not found" (found while working on #15210).
   private              int  bucketBits  = 10;
   private              int  maxBucketId;
   private              long posMask;
 
   private void initPackingConstants() {
     maxBucketId = (1 << bucketBits) - 1;
-    posMask = (1L << (64 - bucketBits)) - 1;
+    posMask = (1L << (63 - bucketBits)) - 1;
   }
 
-  /** Packs a RID (bucketId, position) into a single long. */
-  private long packRID(final RID rid) {
+  /** Packs a RID (bucketId, position) into a single non-negative long. */
+  long packRID(final RID rid) {
     final int bucketId = rid.getBucketId();
     if (bucketId > maxBucketId)
       throw new IllegalStateException(
           "Bucket ID " + bucketId + " exceeds the " + bucketBits + "-bit maximum (" + maxBucketId
               + "). Use -bucketBits <n> to increase (e.g. -bucketBits 16 supports up to 65,535 buckets).");
-    return ((long) bucketId << (64 - bucketBits)) | (rid.getPosition() & posMask);
+    // A POSITION PAST THE MASK USED TO BE TRUNCATED SILENTLY, AND THE RELATIONSHIPS OF THE VERTEX WENT TO ANOTHER RECORD
+    if (rid.getPosition() > posMask)
+      throw new IllegalStateException(
+          "Position " + rid.getPosition() + " of " + rid + " exceeds the " + (63 - bucketBits) + "-bit maximum (" + posMask
+              + "). Use -bucketBits <n> to decrease the bits of the bucket id.");
+    return ((long) bucketId << (63 - bucketBits)) | rid.getPosition();
   }
 
   /** Unpacks a long back into a RID. */
-  private RID unpackRID(final long packed) {
-    return new RID((int) (packed >>> (64 - bucketBits)), packed & posMask);
+  RID unpackRID(final long packed) {
+    return new RID((int) (packed >>> (63 - bucketBits)), packed & posMask);
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -811,56 +841,30 @@ public class Neo4jImporter {
    * Reads the JSONL file line by line, calling the callback for each valid JSON record.
    * Used by syncSchema (which only reads, no record creation) with its own transaction management.
    */
-  /**
-   * The transaction currently on top of this thread's stack, or {@code null} when there is none - and also when the
-   * {@link Database} implementation does not expose its stack at all (a remote database), which the guard below
-   * treats as "cannot tell" rather than as "not mine".
-   */
+  /** The transaction on top of this thread's stack, see {@link ImporterTransactions#currentTransaction}. */
   private TransactionContext currentTransaction() {
-    return database instanceof final DatabaseInternal internal ? internal.getTransactionIfExists() : null;
+    return ImporterTransactions.currentTransaction(database);
+  }
+
+  /** Whether the loop's own transaction is the live one, see {@link ImporterTransactions#isOwnTransactionLive}. */
+  private boolean ownTransactionIsResolvable(final boolean txOpen, final TransactionContext ownTransaction) {
+    return ImporterTransactions.isOwnTransactionLive(database, txOpen, ownTransaction);
   }
 
   /**
-   * Whether a commit or a rollback issued right now would resolve THIS import's transaction, and not somebody
-   * else's.
-   * <p>
-   * The flag is not enough on its own. {@code begin()} nests, so the stack can hold a caller's transaction under
-   * this import's, and everything that runs inside the row loop - {@code parsingCallback} above all, which belongs
-   * to the caller - can resolve this import's transaction without the flag ever hearing about it. A commit issued
-   * on that stale flag pops and commits the caller's work instead, silently, which is the defect #7272 fixed on
-   * the other row loops and this one kept (issue #7328).
-   * <p>
-   * Identity plus liveness is what settles it: a resolved nested transaction is off the stack, so the top is a
-   * different object; a resolved bottom transaction is still there but inactive; and a fresh {@code begin()} by
-   * the callback pushes a new object rather than reviving this one. The only case identity cannot separate is a
-   * bottom transaction resolved and re-begun, and a bottom transaction means there is no caller transaction
-   * underneath to protect.
-   *
-   * The contract this puts on {@code parsingCallback}, which is the one thing running in here that the caller
-   * writes: it must not return with an extra transaction of its own left open. A callback that resolves this
-   * import's transaction is handled - that is the case this guard exists for - but one that pushes a transaction
-   * on top of it and never resolves that leaves the import's own buried, and the guard will then correctly refuse
-   * to touch what is on top rather than resolving the wrong one. Nothing here unwinds a stack somebody else grew:
-   * popping transactions this importer did not push is precisely the defect being fixed.
-   *
-   * @param txOpen        this loop's own flag: false once the loop has resolved its transaction itself
-   * @param ownTransaction the transaction the loop's last {@code begin()} left current, or {@code null} when the
-   *                       implementation does not expose it - in which case the flag is all there is, as before
+   * Commits the loop's own transaction through the one commit protocol of the importers, which restores the flag when the
+   * commit fails without resolving it (issue #11046), see {@link ImporterTransactions#commitOwnTransaction}.
    */
-  private boolean ownTransactionIsResolvable(final boolean txOpen, final TransactionContext ownTransaction) {
-    if (!txOpen)
-      return false;
-    if (ownTransaction == null)
-      return database.isTransactionActive();
-    return ownTransaction.isActive() && currentTransaction() == ownTransaction;
+  private void commitOwnTransaction(final boolean[] txOpen, final TransactionContext ownTransaction) {
+    ImporterTransactions.commitOwnTransaction(database, txOpen, ownTransaction);
   }
 
   private void readFile(final Callable<Void, JSONObject> callback) throws IOException {
     database.begin();
-    // Whether the transaction just opened is still the current one - cleared right before the commit below so a
-    // rollback in the finally can never pop a transaction this method has already committed away, let alone the
-    // caller's own (issue #7272).
-    boolean txOpen = true;
+    // Whether the transaction just opened is still the current one - cleared by the commit below so a rollback in the
+    // finally can never pop a transaction this method has already committed away, let alone the caller's own (issue
+    // #7272), and restored when that commit fails without resolving it (issue #11046).
+    final boolean[] txOpen = { true };
     // The transaction this method pushed, so the commit and the rollback below can prove the live one is still it.
     // See the same pair in parseVertices(): begin() nests, and the callback can resolve this transaction from
     // under us (issue #7328).
@@ -881,11 +885,11 @@ public class Neo4jImporter {
                 callback.call(json);
               else {
                 log("Invalid 'type' content on line %d of the input JSONL file. The line will be ignored. JSON: %s", lineNumber, line);
-                context.errors.incrementAndGet();
+                countLineError(lineNumber);
               }
             } catch (final JSONException e) {
               log("Error on parsing json on line %d of the input JSONL file. The line will be ignored.", lineNumber);
-              context.errors.incrementAndGet();
+              countLineError(lineNumber);
             }
           }
         }
@@ -895,20 +899,12 @@ public class Neo4jImporter {
       // database.isTransactionActive(), for the reason spelled out at the same point in parseVertices(): begin()
       // nests, so ambient liveness is no evidence that the live transaction is the one this method pushed
       // (issue #7328).
-      //
-      // The flag is cleared BEFORE the commit, not after, and parseVertices() does the same: a commit that throws
-      // skips everything below it, so clearing afterwards would leave the flag set and hand the finally below a
-      // transaction this method no longer owns - which on a Database that does not expose its stack degrades to
-      // the ambient test and rolls back the CALLER's.
-      if (ownTransactionIsResolvable(txOpen, ownTx)) {
-        txOpen = false;
-        database.commit();
-      }
-      txOpen = false;
+      commitOwnTransaction(txOpen, ownTx);
+      txOpen[0] = false;
     } finally {
       // In the finally rather than in a catch so that an Error - an OutOfMemoryError is the one a large import
       // can realistically raise - resolves the transaction too.
-      if (ownTransactionIsResolvable(txOpen, ownTx)) {
+      if (ownTransactionIsResolvable(txOpen[0], ownTx)) {
         try {
           database.rollback();
         } catch (final Exception rollbackFailure) {
@@ -919,6 +915,12 @@ public class Neo4jImporter {
         }
       }
     }
+  }
+
+  /** Counts the bad line once, whichever pass meets it first. */
+  private void countLineError(final long lineNumber) {
+    if (errorLines.add(lineNumber))
+      context.errors.incrementAndGet();
   }
 
   /**
@@ -940,11 +942,11 @@ public class Neo4jImporter {
               callback.call(json);
             else {
               log("Invalid 'type' content on line %d of the input JSONL file. The line will be ignored. JSON: %s", lineNumber, line);
-              context.errors.incrementAndGet();
+              countLineError(lineNumber);
             }
           } catch (final JSONException e) {
             log("Error on parsing json on line %d of the input JSONL file. The line will be ignored.", lineNumber);
-            context.errors.incrementAndGet();
+            countLineError(lineNumber);
           }
         }
       }
@@ -983,7 +985,7 @@ public class Neo4jImporter {
    * fixed {@code .fileId.pageSize.vVersion.ext} tail, so dots, accents and colons round-trip. Only four classes of
    * label are refused, and each of them for a reason that cannot be encoded away.
    */
-  private static String validateLabel(final String label) {
+  static String validateLabel(final String label) {
     if (label == null)
       return null;
 
@@ -1122,6 +1124,27 @@ public class Neo4jImporter {
         size++;
       keys[i] = key;
       values[i] = value;
+    }
+
+    /**
+     * Stores {@code value} for {@code key} unless the map already holds the key.
+     *
+     * @return the value already held for {@code key}, or {@link #EMPTY} when this call stored it
+     */
+    long putIfAbsent(final long key, final long value) {
+      if (key == EMPTY)
+        throw new IllegalArgumentException("Key cannot be Long.MIN_VALUE (reserved as EMPTY sentinel)");
+      int i = index(key);
+      while (keys[i] != EMPTY) {
+        if (keys[i] == key)
+          return values[i];
+        i = (i + 1) & mask;
+      }
+      keys[i] = key;
+      values[i] = value;
+      if (++size >= threshold)
+        resize();
+      return EMPTY;
     }
 
     long get(final long key) {

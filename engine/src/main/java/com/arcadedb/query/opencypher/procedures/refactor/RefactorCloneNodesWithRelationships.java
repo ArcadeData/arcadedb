@@ -22,7 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Edge;
-import com.arcadedb.graph.MutableEdge;
+import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
@@ -35,6 +35,7 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -87,8 +88,7 @@ public class RefactorCloneNodesWithRelationships implements CypherProcedure {
 
   /**
    * One, not two: APOC declares the trailing {@code config} with a default, so a call that omits it is a call this
-   * procedure has to accept (issue #7427). {@link RefactorProcedureArgs#extractOptionalConfig} supplies the empty
-   * map in its place.
+   * procedure has to accept (issue #7427). {@link #optionalMapArg} supplies the empty map in its place.
    */
   @Override
   public int getMinArgs() {
@@ -120,7 +120,7 @@ public class RefactorCloneNodesWithRelationships implements CypherProcedure {
     validateArgs(args);
 
     final List<Vertex> nodes = RefactorProcedureArgs.extractVertices(getName(), args[0]);
-    final Map<String, Object> config = RefactorProcedureArgs.extractOptionalConfig(getName(), args);
+    final Map<String, Object> config = optionalMapArg(args, 1, "config");
     final Set<String> skipProperties = extractSkipProperties(config);
     final Database database = context.getDatabase();
 
@@ -153,7 +153,15 @@ public class RefactorCloneNodesWithRelationships implements CypherProcedure {
       // this node, on the row that reaches it. Appending rewrites the vertex record's edge-list head pointer,
       // so enumerating the row's own instance reads a pre-append snapshot and skips the edges earlier rows
       // added (issue #7177, the defect #7174 fixed in merge.relationship).
-      for (final Edge edge : CypherVertexReload.latest(database, original).getEdges()) {
+      //
+      // The edges are read through the query's lookup, which completes them with the incoming edges of the
+      // unidirectional types: those are stored on their source only, and a clone without them would lose them (issue
+      // #8629). Collected before the first copy is appended, so the walk never meets an edge this call created.
+      final List<Edge> edges = new ArrayList<>();
+      for (final Iterator<Edge> it = IncomingEdgeLookup.getEdges(context, CypherVertexReload.latest(database, original),
+          Vertex.DIRECTION.BOTH); it.hasNext(); )
+        edges.add(it.next());
+      for (final Edge edge : edges) {
         if (!processedEdges.add(edge.getIdentity()))
           continue;
         try {
@@ -174,7 +182,7 @@ public class RefactorCloneNodesWithRelationships implements CypherProcedure {
    * edge-list head while the map still holds the instance as it was when the clone was saved. Neither end is
    * re-read here all the same, and deliberately: the APPEND path already substitutes the transaction's own
    * written copy of a vertex by RID ({@code GraphEngine.getOrCreateEdgeList}), so a stale handle self-heals
-   * there. Verified both ways by the two single-call tests in {@code CypherRefactorProceduresStaleVertexIssue7177Test}
+   * there. Verified both ways by the two single-call tests in {@code RefactorProceduresStaleVertexTest}
    * - many edges out of one clone, and many edges into one clone - which stay green with no reload on either end.
    * <p>
    * What has no such safety net is READING a vertex's edge list, which is why the caller re-reads the node whose
@@ -188,11 +196,8 @@ public class RefactorCloneNodesWithRelationships implements CypherProcedure {
     final Vertex newOutVertex = cloneOf.containsKey(originalOut) ? cloneOf.get(originalOut) : originalOut.asVertex(true);
     final Identifiable newInTarget = cloneOf.containsKey(originalIn) ? cloneOf.get(originalIn) : originalIn;
 
-    final MutableEdge newEdge = newOutVertex.newEdge(edge.getTypeName(), newInTarget);
-    final Map<String, Object> properties = edge.propertiesAsMap();
-    if (!properties.isEmpty())
-      newEdge.set(properties);
-    newEdge.save();
+    // CREATED WITH ITS PROPERTIES IN ONE SAVE: A SAVE WITHOUT THEM REFUSED A MANDATORY ONE (issue #15443)
+    newOutVertex.newEdge(edge.getTypeName(), newInTarget, edge.propertiesAsMap());
   }
 
   private Result row(final Vertex input, final Vertex output, final String error) {

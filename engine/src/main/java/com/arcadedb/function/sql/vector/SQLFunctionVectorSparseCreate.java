@@ -29,7 +29,8 @@ import com.arcadedb.query.sql.executor.CommandContext;
  * - sparseVectorCreate(indices_array, values_array) - infers dimensions
  * - sparseVectorCreate(indices_array, values_array, dimensions) - explicit dimensions
  *
- * Example: sparseVectorCreate([0, 2, 5], [0.5, 0.3, 0.8]) → SparseVector
+ * Example: sparseVectorCreate([0, 2, 5], [0.5, 0.3, 0.8]) → {indices: [0, 2, 5], values: [0.5, 0.3, 0.8], dimensions: 6}
+ * (see SparseVector.toMap())
  *
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
  */
@@ -41,10 +42,19 @@ public class SQLFunctionVectorSparseCreate extends SQLFunctionVectorAbstract {
   }
 
   @Override
+  public int getMinArgs() {
+    return 2;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 3;
+  }
+
+  @Override
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
       final CommandContext context) {
-    if (params == null || params.length < 2 || params.length > 3)
-      throw new CommandSQLParsingException(getSyntax());
+    checkArity(params);
 
     final Object indicesObj = params[0];
     final Object valuesObj = params[1];
@@ -56,30 +66,41 @@ public class SQLFunctionVectorSparseCreate extends SQLFunctionVectorAbstract {
     try {
       indices = VectorUtils.toIntArray(indicesObj);
     } catch (final IllegalArgumentException e) {
-      throw new CommandSQLParsingException(e.getMessage(), e);
+      throw new CommandSQLParsingException(NAME + " indices: " + e.getMessage(), e);
     }
     final float[] values = toFloatArray(valuesObj);
 
     if (indices.length != values.length)
       throw new CommandSQLParsingException("Indices and values arrays must have same length");
 
+    for (final int index : indices)
+      if (index < 0)
+        throw new CommandSQLParsingException(NAME + " index must be non-negative, found: " + index);
+
     if (params.length == 2) {
-      // Infer dimensions from max index
-      return new SparseVector(indices, values);
-    } else {
-      // Explicit dimensions
-      final Object dimsObj = params[2];
-      if (dimsObj == null)
-        throw new CommandSQLParsingException("Dimensions cannot be null");
-
-      int dimensions;
-      if (dimsObj instanceof Number num) {
-        dimensions = num.intValue();
-      } else {
-        throw new CommandSQLParsingException("Dimensions must be a number, found: " + dimsObj.getClass().getSimpleName());
+      // Infer dimensions from max index. A map, not the SparseVector: the object has no representation outside the engine
+      try {
+        return new SparseVector(indices, values).toMap();
+      } catch (final IllegalArgumentException e) {
+        throw new CommandSQLParsingException(NAME + ": " + e.getMessage(), e);
       }
+    } else {
+      // Explicit dimensions. intValue() READ 2.9 AS 2 - A VECTOR OF A DIMENSION THE CALLER DID NOT ASK FOR, AND EVERY
+      // LATER sparseDot/sparseNeighbors COMPUTED ON IT - AND 3000000000 AS A NEGATIVE INT (issue #10699)
+      final Object dimsObj = params[2];
+      if (dimsObj != null && !(dimsObj instanceof Number))
+        throw new CommandSQLParsingException(NAME + " dimensions must be a number, found: " + dimsObj.getClass().getSimpleName());
 
-      return new SparseVector(indices, values, dimensions);
+      final int dimensions = parseInteger(dimsObj, "dimensions");
+      if (dimensions <= 0)
+        throw new CommandSQLParsingException(NAME + " dimensions must be positive, got " + dimensions);
+
+      for (final int index : indices)
+        if (index >= dimensions)
+          throw new CommandSQLParsingException(
+              NAME + " index " + index + " is out of bounds for dimensions " + dimensions + ": dimensions must be greater than the largest index");
+
+      return new SparseVector(indices, values, dimensions).toMap();
     }
   }
 

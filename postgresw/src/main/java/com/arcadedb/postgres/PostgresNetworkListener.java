@@ -22,6 +22,8 @@ import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerException;
+import com.arcadedb.server.network.AcceptFailureHandler;
+import com.arcadedb.server.network.MultiAddressServerSocket;
 import com.arcadedb.server.network.PreAuthConnectionGate;
 import com.arcadedb.server.network.ServerSocketFactory;
 
@@ -34,18 +36,21 @@ public class PostgresNetworkListener extends Thread {
   private final    ServerSocketFactory    socketFactory;
   /** Bounds how many accepted connections can sit un-authenticated at once (issue #6412). */
   private final    PreAuthConnectionGate  preAuthGate;
-  private volatile ServerSocket           serverSocket;
+  private final    AcceptFailureHandler   failureHandler = new AcceptFailureHandler("PSQL");
+  private volatile MultiAddressServerSocket serverSocket;
   private volatile boolean                active          = true;
-  private final    int                    protocolVersion = -1;
+  private final    PostgresSslHelper      sslHelper;
 
   public PostgresNetworkListener(final ArcadeDBServer server,
                                  final ServerSocketFactory iSocketFactory,
+                                 final PostgresSslHelper sslHelper,
                                  final String hostName,
                                  final String hostPortRange) {
     super(server.getServerName() + " PostgresW listening at " + hostName + ":" + hostPortRange);
 
     this.server = server;
     this.socketFactory = iSocketFactory;
+    this.sslHelper = sslHelper;
     // Built here rather than at field initialisation so the cap comes from THIS server's configuration; the
     // setting is SCOPE.SERVER and the GlobalConfiguration enum only ever carries a -D or an environment
     // variable (issue #7233).
@@ -60,13 +65,22 @@ public class PostgresNetworkListener extends Thread {
     try {
       while (active) {
         try {
-          final Socket socket = serverSocket.accept();
+          final Socket socket;
+          try {
+            socket = serverSocket.accept();
+          } catch (final Throwable e) {
+            // The socket itself failed, which it keeps doing at once on every call for as long as the cause lasts: retried at
+            // a bounded rate rather than in a hot loop
+            if (active)
+              failureHandler.handleAcceptFailure(this, "Error accepting client connections", e);
+            continue;
+          }
 
           // One thread and one file descriptor are committed here, before the client has proved anything: past
           // the cap the socket is closed straight away rather than being given either (issue #6412). The refusal
           // is a close and not an ErrorResponse because writing one would be an I/O the refused peer could stall,
           // on the accept thread, which is the one thing that must never be stallable.
-          final PreAuthConnectionGate.Ticket ticket = preAuthGate.accept();
+          final PreAuthConnectionGate.Ticket ticket = preAuthGate.accept(socket);
           if (ticket == null) {
             preAuthGate.logRefusal(this, socket.getRemoteSocketAddress());
             try {
@@ -82,51 +96,57 @@ public class PostgresNetworkListener extends Thread {
           try {
             // CREATE A NEW PROTOCOL INSTANCE
             // TODO: OPEN A DATABASE
-            final PostgresNetworkExecutor connection = new PostgresNetworkExecutor(server, socket, null, ticket);
-            connection.start();
-          } catch (final Exception e) {
-            // The executor never started, so nothing will hand the permit back for it.
-            ticket.release();
+            final PostgresNetworkExecutor connection = new PostgresNetworkExecutor(server, socket, null, ticket, sslHelper);
+            startConnection(connection);
+          } catch (final Throwable e) {
+            // The executor never started, so nothing will hand the permit back for it or close its socket.
+            ticket.abandon();
             throw e;
           }
 
-        } catch (final Exception e) {
+        } catch (final Throwable e) {
+          // An error is no more a reason to stop accepting than an exception is: nothing starts this thread again
           if (active)
-            LogManager.instance().log(this, Level.WARNING, "Error on client connection", e);
+            failureHandler.handle(this, "Error on client connection", e);
         }
       }
     } finally {
-      try {
-        if (serverSocket != null && !serverSocket.isClosed())
-          serverSocket.close();
-      } catch (final IOException ioe) {
-      }
+      if (serverSocket != null)
+        serverSocket.close();
     }
+  }
+
+  /**
+   * Starts the thread that serves an accepted connection.
+   */
+  void startConnection(final PostgresNetworkExecutor connection) {
+    connection.start();
   }
 
   public void close() {
     this.active = false;
 
     if (serverSocket != null)
-      try {
-        serverSocket.close();
-      } catch (final IOException e) {
-        // IGNORE IT
-      }
+      serverSocket.close();
   }
 
   /**
    * The local port the server socket is bound to, or -1 if it is not bound (never bound, or closed).
    */
   public int getPort() {
-    final ServerSocket socket = serverSocket;
-    return socket != null && socket.isBound() && !socket.isClosed() ? socket.getLocalPort() : -1;
+    final MultiAddressServerSocket socket = serverSocket;
+    return socket != null ? socket.getLocalPort() : -1;
   }
 
   @Override
   public String toString() {
-    final ServerSocket socket = serverSocket;
-    return socket != null ? String.valueOf(socket.getLocalSocketAddress()) : getName();
+    final MultiAddressServerSocket socket = serverSocket;
+    return socket != null ? String.valueOf(socket) : getName();
+  }
+
+  /** The wire protocol version the server speaks, as announced in the startup log (issue #13773). */
+  static String protocolVersionLabel() {
+    return PostgresNetworkExecutor.PG_PROTOCOL_MAJOR + "." + PostgresNetworkExecutor.PG_PROTOCOL_MINOR;
   }
 
   /**
@@ -138,15 +158,13 @@ public class PostgresNetworkListener extends Thread {
   private void listen(final String hostName, final String hostPortRange) {
 
     for (final int tryPort : getPorts(hostPortRange)) {
-      final InetSocketAddress inboundAddr = new InetSocketAddress(hostName, tryPort);
       try {
-        serverSocket = socketFactory.createServerSocket(tryPort, 0, InetAddress.getByName(hostName));
+        serverSocket = MultiAddressServerSocket.bind(socketFactory, hostName, tryPort);
 
-        if (serverSocket.isBound()) {
+        if (serverSocket.getLocalPort() > 0) {
           LogManager.instance().log(this, Level.INFO,
-              "Listening for incoming connections on $ANSI{green " + inboundAddr.getAddress().getHostAddress() + ":"
-                  + inboundAddr.getPort() + "} (protocol v."
-                  + protocolVersion + ")");
+              "Listening for incoming connections on $ANSI{green " + serverSocket + "} (protocol v."
+                  + protocolVersionLabel() + ", TLS: " + sslHelper.getTlsMode() + ")");
 
           return;
         }

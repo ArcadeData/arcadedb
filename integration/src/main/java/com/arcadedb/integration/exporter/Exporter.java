@@ -41,6 +41,14 @@ public class Exporter {
     settings.parseParameters(args);
   }
 
+  /**
+   * Exports a database the caller holds open, which is left open.
+   * <p>
+   * Call {@link #exportDatabase()} on a thread with no transaction open on that database: the export writes the database as
+   * committed and does not preserve a transaction of the calling thread (the JSONL format rolls it back, GraphML and GraphSON
+   * refuse to run inside one). The {@code EXPORT DATABASE} statement runs the export on a thread of its own for this reason
+   * (issue #14622).
+   */
   public Exporter(final Database database, final String file) {
     this.database = (DatabaseInternal) database;
     this.settings.file = file;
@@ -68,6 +76,23 @@ public class Exporter {
     return this;
   }
 
+  /** Deflate level of the export file, 0 (stored, no compression) to 9 (smallest). The default is 6. */
+  public Exporter setCompressionLevel(final int compressionLevel) {
+    settings.compressionLevel = ExporterSettings.checkIntSetting("compressionLevel", String.valueOf(compressionLevel),
+        compressionLevel, 0, 9);
+    return this;
+  }
+
+  /**
+   * Compression threads: -1 (the default) automatic, 0 the single-threaded {@code GZIPOutputStream}, N a pool of N. Every
+   * value writes one standard gzip member.
+   */
+  public Exporter setCompressionThreads(final int compressionThreads) {
+    settings.compressionThreads = ExporterSettings.checkIntSetting("compressionThreads", String.valueOf(compressionThreads),
+        compressionThreads, -1, ExporterSettings.MAX_COMPRESSION_THREADS);
+    return this;
+  }
+
   public Map<String, Object> exportDatabase() {
     try {
       startExporting();
@@ -75,6 +100,11 @@ public class Exporter {
       openDatabase();
 
       formatImplementation = createFormatImplementation();
+      if (!formatImplementation.supportsRecordFilters() && (settings.includeTypes != null || settings.excludeTypes != null
+          || settings.includeRecords != null))
+        throw new ExportException("The '" + formatImplementation.getName()
+            + "' format always exports the whole database: includeTypes, excludeTypes and includeRecords are supported by the '"
+            + JsonlExporterFormat.NAME + "' format only");
       formatImplementation.exportDatabase();
 
       long elapsedInSecs = (System.currentTimeMillis() - context.startedOn) / 1000;
@@ -116,6 +146,19 @@ public class Exporter {
       // export: this names which of them left partial rows in the file rather than none at all.
       if (context.partialTimeSeriesTypes.get() > 0)
         result.put("partialTimeSeriesTypes", context.partialTimeSeriesTypes.get());
+      // Reported, never fatal: the file holds every edge between the vertices it holds - see ExporterContext.skippedEdges (issue #14636)
+      if (context.skippedEdges.get() > 0) {
+        result.put("skippedEdges", context.skippedEdges.get());
+        logger.logLine(0,
+            "Database export left out %,d edge(s) with a vertex that is not in the file: created after the vertices were exported (the database was being written to), or left out by a type filter or by includeRecords",
+            context.skippedEdges.get());
+      }
+      if (context.linkedEdges.get() > 0) {
+        result.put("linkedEdges", context.linkedEdges.get());
+        logger.logLine(0,
+            "Database export left out %,d edge(s) into linked databases: an export holds one database. Back up the linked databases together to keep them",
+            context.linkedEdges.get());
+      }
       if (skippedRecords > 0)
         result.put("skippedRecords", skippedRecords);
 
@@ -124,8 +167,10 @@ public class Exporter {
       // until the missing records are needed. Symmetric to the importer's default "abort" outcome on a bad row.
       if (skippedRecords > 0)
         throw new ExportException(
-            "Database export completed with %,d record(s) skipped because they could not be serialized: the exported file is incomplete"
-                .formatted(skippedRecords));
+            "Database export completed with %,d record(s) skipped because they could not be serialized: %s"
+                .formatted(skippedRecords, context.previousExportKept ?
+                    "the new export was not published and the previous export was kept" :
+                    "the exported file is incomplete"));
 
       return result;
 

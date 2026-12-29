@@ -25,6 +25,7 @@ import com.arcadedb.remote.RemoteHttpComponent;
 import com.arcadedb.remote.RemoteServer;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.test.support.ContainersTestTemplate;
+import com.arcadedb.test.support.FacetSchema;
 import com.arcadedb.test.support.ServerWrapper;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.async.ResultCallback;
@@ -97,11 +98,12 @@ class HaChaosIT extends ContainersTestTemplate {
     final List<GenericContainer<?>> nodes = new ArrayList<>();
     for (int i = 0; i < config.nodes(); i++)
       nodes.add(createPersistentArcadeContainer("arcadedb-" + i, serverList.toString(), "majority", network,
-          // ARCADEDB_OPTS_MEMORY follows JAVA_OPTS on the server's command line, so chaos.serverOpts override defaults
+          // the JVM image's server.sh puts ARCADEDB_OPTS_MEMORY on the command line, the native binary takes these as
+          // arguments: either way chaos.serverOpts reach the server after the image's defaults and override them
           ("-Xms" + config.nodeHeap() + " -Xmx" + config.nodeHeap() + " " + config.serverOpts()).trim(),
           2 * config.nodeHeapBytes()));
-    // server.sh passes its own -Djava.util.logging.config.file after every user option, so a different logging
-    // configuration has to replace the file itself
+    // both images name their own -Djava.util.logging.config.file (server.sh after every user option, the native image in
+    // its entrypoint), so a different logging configuration has to replace the file itself
     if (!config.logConfig().isEmpty())
       for (final GenericContainer<?> node : nodes)
         node.withCopyFileToContainer(MountableFile.forHostPath(config.logConfig()), "/home/arcadedb/config/arcadedb-log.properties");
@@ -112,20 +114,36 @@ class HaChaosIT extends ContainersTestTemplate {
     waitForAllNodesKnowLeader(servers, 60);
 
     final DockerNodeControl control = new DockerNodeControl(nodes, raftProxies);
-    createDatabaseAndSchema(servers.get(leader), control);
+    final boolean withFacets = config.facetWriters() > 0;
+    createDatabaseAndSchema(servers.get(leader), control, withFacets);
 
     final Ledger ledger = new Ledger(config.writers());
     final InvariantChecker checker = new InvariantChecker(ledger);
     final Path reportDir = Path.of("target", "chaos", Long.toString(config.seed()));
     ChaosResult result;
     try (final ChaosReport report = new ChaosReport(reportDir, config);
-        final Workload workload = new Workload(config, ledger, control, ChaosSchema.DATABASE)) {
+        final Workload workload = new Workload(config, ledger, control, ChaosSchema.DATABASE);
+        final FacetWorkload facets = withFacets ?
+            new FacetWorkload(config.seed(), config.facetWriters(), control, ChaosSchema.DATABASE) : null) {
+      // the inherited ContainersTestTemplate.DATABASE is the template's database, never the chaos one
+      final FacetCheck facetCheck = facets == null ? null :
+          new FacetCheck(new HttpFacetReader(control, ChaosSchema.DATABASE), config.nodes(), config.convergenceTimeout(),
+              Duration.ofSeconds(1));
       final Checkpoint checkpoint = new Checkpoint(new HttpNodeReader(control, ChaosSchema.DATABASE), ledger, checker,
-          config.nodes(), config.convergenceTimeout(), Duration.ofSeconds(1));
+          config.nodes(), config.convergenceTimeout(), Duration.ofSeconds(1), facetCheck);
+      final LoadGenerator load = facets == null ? workload : new CombinedLoad(workload, facets);
       final ChaosRunner runner = new ChaosRunner(config, new ClusterState(config.nodes()), control,
-          new FaultPicker(config.faultWeights(), config.electionTimeout()), workload, ledger, checkpoint, checker, report,
+          new FaultPicker(config.faultWeights(), config.electionTimeout()), load, ledger, checkpoint, checker, report,
           control, duration -> Thread.sleep(duration.toMillis()));
       result = runner.run();
+      if (facets != null) {
+        // the runner has closed the load, so the counters are final; the summary is rewritten to carry them
+        final FacetWorkload.Stats stats = facets.stats();
+        logger.info("CHAOS facets: {}", stats);
+        report.facetStats(stats.toJSON());
+        report.facetWarnings(stats.warnings());
+        report.summary(result, ledger, checker.lateCommits());
+      }
 
       // the evidence must be what the servers flushed on a clean shutdown, not a SIGKILL snapshot
       stopNodesGracefully(nodes);
@@ -174,7 +192,11 @@ class HaChaosIT extends ContainersTestTemplate {
     }
   }
 
-  private void createDatabaseAndSchema(final ServerWrapper leader, final DockerNodeControl control) {
+  /**
+   * Creates the chaos database and its ledger schema, plus the facet schema when {@code withFacets}, then waits until every
+   * node answers on the new types (facets settled, so no projection is still building) before any workload starts.
+   */
+  private void createDatabaseAndSchema(final ServerWrapper leader, final DockerNodeControl control, final boolean withFacets) {
     final RemoteServer server = new RemoteServer(leader.host(), leader.httpPort(), "root", PASSWORD);
     server.setConnectionStrategy(RemoteHttpComponent.CONNECTION_STRATEGY.FIXED);
     Awaitility.await("database creation").atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofSeconds(2))
@@ -190,6 +212,9 @@ class HaChaosIT extends ContainersTestTemplate {
     try {
       for (final String ddl : ChaosSchema.DDL)
         database.command("sql", ddl);
+      if (withFacets)
+        for (final String ddl : FacetSchema.DDL)
+          database.command("sql", ddl);
     } finally {
       database.close();
     }
@@ -199,6 +224,14 @@ class HaChaosIT extends ContainersTestTemplate {
       final int node = i;
       Awaitility.await("schema on node " + node).atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofSeconds(1))
           .ignoreExceptions().until(() -> reader.counts(node)[0] == 0);
+    }
+    if (!withFacets)
+      return;
+    final HttpFacetReader facetReader = new HttpFacetReader(control, ChaosSchema.DATABASE);
+    for (int i = 0; i < control.size(); i++) {
+      final int node = i;
+      Awaitility.await("facet schema on node " + node).atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofSeconds(1))
+          .ignoreExceptions().until(() -> facetReader.facets(node, "").settled());
     }
   }
 
@@ -341,6 +374,67 @@ class HaChaosIT extends ContainersTestTemplate {
         }
       }
       return null;
+    }
+
+    /**
+     * Reads the node's in-place restart counts from {@code GET /api/v1/cluster} (issue #9429), rather than counting the
+     * restart's log line, which a rewording would have turned into a silent zero. A node that does not answer, or whose
+     * answer does not carry the counts, fails the step as a harness error: a missing count must never read as "no
+     * reformat". The counts restart from zero with the process; the runner reports a decrease as a harness error too.
+     */
+    @Override
+    public InPlaceRestarts inPlaceRestarts(final int node) {
+      final JSONObject cluster;
+      try {
+        cluster = clusterStatus(node, 10_000);
+      } catch (final Exception e) {
+        throw new ChaosFailure(ResultKind.HARNESS,
+            "Could not read the in-place restart counts of node " + node + ": " + e.getClass().getSimpleName() + ": "
+                + e.getMessage());
+      }
+      return ClusterStatusSummary.inPlaceRestarts(cluster, node);
+    }
+
+    /**
+     * Each node's applied and commit index and leader readiness from {@code GET /api/v1/cluster}; {@code null} where the node does not
+     * report its indexes.
+     */
+    @Override
+    public RaftPosition[] raftPositions() {
+      final RaftPosition[] positions = new RaftPosition[size()];
+      for (int node = 0; node < positions.length; node++)
+        try {
+          final JSONObject cluster = clusterStatus(node, 5_000);
+          // A negative index is the server's "no Raft division yet" (null server, or an in-place restart in progress)
+          final long applied = cluster.getLong("localAppliedIndex", -1);
+          final long commit = cluster.getLong("localCommitIndex", -1);
+          if (applied >= 0 && commit >= 0)
+            // From the same answer as the commit: a leader named by another read may not have led when this one was taken.
+            // A server too old to publish leaderReady is never ready, so the gate waits out its timeout: the safe direction
+            positions[node] = new RaftPosition(applied, commit, cluster.getBoolean("leaderReady", false));
+        } catch (final Exception e) {
+          // Left null: an unreadable node is never taken for caught up
+        }
+      return positions;
+    }
+
+    /** {@code GET /api/v1/cluster} on the node as root; throws on a non-200 answer. */
+    private JSONObject clusterStatus(final int node, final int timeoutMs) throws IOException {
+      final Endpoint endpoint = endpoint(node);
+      final HttpURLConnection connection = (HttpURLConnection) URI.create(
+          "http://" + endpoint.host() + ":" + endpoint.port() + "/api/v1/cluster").toURL().openConnection();
+      connection.setRequestProperty("Authorization",
+          "Basic " + Base64.getEncoder().encodeToString(("root:" + PASSWORD).getBytes(StandardCharsets.UTF_8)));
+      connection.setConnectTimeout(timeoutMs);
+      connection.setReadTimeout(timeoutMs);
+      try {
+        final int status = connection.getResponseCode();
+        if (status != 200)
+          throw new IOException("HTTP " + status);
+        return new JSONObject(new String(connection.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+      } finally {
+        connection.disconnect();
+      }
     }
 
     private static String describeExit(final int node, final InspectContainerResponse.ContainerState container,

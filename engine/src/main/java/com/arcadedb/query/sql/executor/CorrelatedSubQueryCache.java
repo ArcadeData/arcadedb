@@ -21,7 +21,9 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.parser.FunctionCall;
 import com.arcadedb.query.sql.parser.MethodCall;
 import com.arcadedb.query.sql.parser.SimpleNode;
@@ -79,9 +81,14 @@ public final class CorrelatedSubQueryCache {
    * Built-in functions whose answer can differ between two calls with the same arguments inside one execution, or
    * that evaluate a query string the static check cannot see into. Every other call must resolve to a built-in.
    * Every registered built-in is classified either here or in LetQueryStepCorrelatedResultCacheTest's reviewed list,
-   * which fails on a newly registered name until someone decides which side it belongs on.
+   * which fails on a newly registered name until someone decides which side it belongs on. {@code ensureLabelTypes}
+   * creates schema types and answers whether this call created them, so a second call answers differently.
    */
-  static final Set<String> NON_REPEATABLE_FUNCTIONS = Set.of("randomint", "math_random", "uuid", "sysdate", "eval", "promql");
+  static final Set<String> NON_REPEATABLE_FUNCTIONS = Set.of("randomint", "math_random", "uuid", "sysdate", "eval", "promql",
+      "ensurelabeltypes",
+      // runs a FACETS query of its own over the COLUMNAR projection, which the apply catches up asynchronously: with the database
+      // unchanged, a count it reports inexact ("exact": false) can still differ from one call to the next
+      "facet.searchvalues");
   /**
    * Built-in methods not trusted: {@code remove}/{@code removeAll} change a collection (today on a defensive copy, not
    * relied upon here), and {@code transform} resolves the methods it applies from its string arguments at run time,
@@ -141,33 +148,44 @@ public final class CorrelatedSubQueryCache {
     return cacheable;
   }
 
-  private static boolean isNodeCacheable(final SimpleNode node) {
+  static boolean isNodeCacheable(final SimpleNode node) {
     if (node instanceof Statement statement)
       return statement.isIdempotent();
 
     if (node instanceof FunctionCall call) {
-      if (call.getName() == null)
-        return false;
-      final String name = call.getName().getStringValue().toLowerCase(Locale.ENGLISH);
-      if (NON_REPEATABLE_FUNCTIONS.contains(name))
-        return false;
-      // date() WITHOUT ARGUMENTS READS THE CLOCK, date('2020-01-01', ...) PARSES ITS ARGUMENTS
-      if ("date".equals(name) && call.getParams().isEmpty())
+      if (call.getName() == null || isNonRepeatableBuiltInCall(call))
         return false;
       // A NAME THE ENGINE DID NOT REGISTER ITSELF IS A USER-DEFINED, LIBRARY OR APPLICATION FUNCTION: ITS BEHAVIOUR IS UNKNOWN
-      return DefaultSQLFunctionFactory.getInstance().isBuiltIn(name);
+      return DefaultSQLFunctionFactory.getInstance().isBuiltIn(call.getName().getStringValue().toLowerCase(Locale.ENGLISH));
     }
 
-    if (node instanceof MethodCall call) {
-      final String name = call.methodName == null ? null : call.methodName.getStringValue().toLowerCase(Locale.ENGLISH);
-      if (name == null)
-        return false;
-      // GRAPH TRAVERSAL METHODS (.out(), .inE(), ...) ARE NOT IN THE METHOD REGISTRY: THEY RESOLVE AS FUNCTIONS, AND
-      // isBuiltInMethod() ADMITS THEM. NOT READ FROM MethodCall.isCacheable(), WHICH ANSWERS PLAN-CACHEABILITY, NOT PURITY
-      return !UNTRUSTED_METHODS.contains(name) && SqlAstInspector.isBuiltInMethod(call);
-    }
+    if (node instanceof MethodCall call)
+      return isTrustedMethod(call);
 
     return true;
+  }
+
+  /**
+   * Whether {@code node} is a call of a built-in function that can answer differently between two calls with the same arguments
+   * inside one execution: one of {@link #NON_REPEATABLE_FUNCTIONS}, or {@code date()} without arguments, which reads the clock
+   * ({@code date('2020-01-01', ...)} parses its arguments). Also read by {@link SubquerySourceSelection}, which evaluates the
+   * predicates of a source again on the record (issue #12593).
+   */
+  static boolean isNonRepeatableBuiltInCall(final SimpleNode node) {
+    if (!(node instanceof FunctionCall call) || call.getName() == null)
+      return false;
+    final String name = call.getName().getStringValue().toLowerCase(Locale.ENGLISH);
+    return NON_REPEATABLE_FUNCTIONS.contains(name) || ("date".equals(name) && call.getParams().isEmpty());
+  }
+
+  /**
+   * Whether a method call is one the engine can vouch for: a built-in that is not in {@link #UNTRUSTED_METHODS}. Graph traversal
+   * methods (.out(), .inE(), ...) are not in the method registry, they resolve as functions, and isBuiltInMethod() admits them.
+   * Not read from MethodCall.isCacheable(), which answers plan-cacheability, not purity.
+   */
+  static boolean isTrustedMethod(final MethodCall call) {
+    final String name = call.methodName == null ? null : call.methodName.getStringValue().toLowerCase(Locale.ENGLISH);
+    return name != null && !UNTRUSTED_METHODS.contains(name) && SqlAstInspector.isBuiltInMethod(call);
   }
 
   /**
@@ -503,6 +521,42 @@ public final class CorrelatedSubQueryCache {
     @Override
     public QueryHeapTracker getQueryHeapTracker() {
       return outer.getQueryHeapTracker();
+    }
+
+    /** The outer query's registry entry, so the subquery stops when the statement is terminated (issue #9680). */
+    @Override
+    public RunningQuery getRunningQuery() {
+      return outer.getRunningQuery();
+    }
+
+    /** Decides which threads scan, not what the subquery answers, so it neither escapes nor is recorded (issue #15917). */
+    @Override
+    public boolean isUnderEnclosingRow() {
+      return outer.isUnderEnclosingRow();
+    }
+
+    /** As {@link #isUnderEnclosingRow()} (issue #15917). */
+    @Override
+    public boolean holdsEnclosingRow() {
+      return outer.holdsEnclosingRow();
+    }
+
+    /** The same for every row of the outer query, so it neither escapes nor is recorded. */
+    @Override
+    public boolean isReadOnly() {
+      return outer.isReadOnly();
+    }
+
+    /** The views the outer query pinned, the same for every row of it, so it neither escapes nor is recorded. */
+    @Override
+    public GraphViewPins getGraphViewPins() {
+      return outer.getGraphViewPins();
+    }
+
+    /** The same for every row of the outer query, so it neither escapes nor is recorded. */
+    @Override
+    public int getScriptCallerTransactionLevels() {
+      return outer.getScriptCallerTransactionLevels();
     }
 
     @Override

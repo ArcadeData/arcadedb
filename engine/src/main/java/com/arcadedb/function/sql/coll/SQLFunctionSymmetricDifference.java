@@ -19,11 +19,12 @@
 package com.arcadedb.function.sql.coll;
 
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.function.DistinctValueSet;
 import com.arcadedb.function.sql.SQLAggregatedCollectionFunction;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.MultiValue;
 
 import java.util.Collection;
-import java.util.HashSet;
 import java.util.Set;
 
 /**
@@ -67,13 +68,15 @@ public class SQLFunctionSymmetricDifference extends SQLAggregatedCollectionFunct
     if (params[0] == null)
       return null;
 
-    final Object value = params[0];
+    // a list stored as ARRAY_OF_LONGS / ARRAY_OF_DOUBLES is a primitive array: it is the list of its items, not one item (issue
+    // #12896). A byte[] is a BINARY value and stays one item
+    final Object value = asItems(params[0]);
 
     if (params.length == 1) {
       // AGGREGATION MODE (STATEFUL)
       if (context == null) {
-        context = new HashSet<Object>();
-        rejected = new HashSet<Object>();
+        context = new DistinctValueSet();
+        rejected = new DistinctValueSet();
       }
       if (value instanceof Collection<?>) {
         addItemsToResult((Collection<Object>) value, context, rejected);
@@ -84,10 +87,11 @@ public class SQLFunctionSymmetricDifference extends SQLAggregatedCollectionFunct
       return null;
     } else {
       // IN-LINE MODE (STATELESS)
-      final Set<Object> result = new HashSet<Object>();
-      final Set<Object> rejected = new HashSet<Object>();
+      final Set<Object> result = new DistinctValueSet();
+      final Set<Object> rejected = new DistinctValueSet();
 
-      for (final Object iParameter : params) {
+      for (final Object param : params) {
+        final Object iParameter = asItems(param);
         if (iParameter instanceof Collection<?>) {
           addItemsToResult((Collection<Object>) iParameter, result, rejected);
         } else {
@@ -99,7 +103,17 @@ public class SQLFunctionSymmetricDifference extends SQLAggregatedCollectionFunct
     }
   }
 
+  private static Object asItems(final Object value) {
+    return MultiValue.isSequenceArray(value) ? MultiValue.getMultiValueAsList(value) : value;
+  }
+
   public String getSyntax() {
     return "difference(<field>*)";
+  }
+
+  /** The values seen once so far and the ones seen more than once: both sets grow with the input (issue #9793). */
+  @Override
+  public long getHeldValues() {
+    return context == null ? 0L : context.size() + rejected.size();
   }
 }

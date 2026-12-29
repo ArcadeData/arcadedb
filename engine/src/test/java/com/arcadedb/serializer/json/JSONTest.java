@@ -111,8 +111,8 @@ class JSONTest extends TestHelper {
         .put("arrayNan", new JSONArray().put(0).put(Double.NaN).put(5));
 
     assertThat(json.isNull("nan")).isTrue();
-    assertThat(json.getJSONArray("arrayNan").get(0)).isEqualTo(0);
-    assertThat(json.getJSONArray("arrayNan").get(1)).isEqualTo(0);
+    assertThat(json.getJSONArray("arrayNan").get(0)).isEqualTo(0); // A GENUINE ZERO, NOT A CONVERTED NaN
+    assertThat(json.getJSONArray("arrayNan").isNull(1)).isTrue();
     assertThat(json.getJSONArray("arrayNan").get(2)).isEqualTo(5);
 
     final JSONObject json2 = new JSONObject(Map.of(
@@ -123,7 +123,7 @@ class JSONTest extends TestHelper {
 
     assertThat(json2.isNull("nan")).isTrue();
     assertThat(json2.getJSONArray("arrayNan").get(0)).isEqualTo(0);
-    assertThat(json2.getJSONArray("arrayNan").get(1)).isEqualTo(0);
+    assertThat(json2.getJSONArray("arrayNan").isNull(1)).isTrue();
     assertThat(json2.getJSONArray("arrayNan").get(2)).isEqualTo(5);
   }
 
@@ -628,4 +628,18 @@ class JSONTest extends TestHelper {
 //    }
 //    System.out.println("JSON long: " + (System.currentTimeMillis() - beginTime) + "ms");
 //  }
+
+  /**
+   * Issue #8871: the array counterpart of getBigDecimal(String) parses the JSON text, so no digit is lost through a double.
+   */
+  @Test
+  void arrayGetBigDecimalKeepsEveryDigit() {
+    final JSONArray array = new JSONArray("[12345678901234567890.123456789012345678, null, \"text\", 7]");
+
+    assertThat(array.getBigDecimal(0)).isEqualByComparingTo(new BigDecimal("12345678901234567890.123456789012345678"));
+    assertThat(array.getBigDecimal(3)).isEqualByComparingTo(BigDecimal.valueOf(7));
+    assertThatThrownBy(() -> array.getBigDecimal(1)).isInstanceOf(JSONException.class);
+    assertThatThrownBy(() -> array.getBigDecimal(2)).isInstanceOf(JSONException.class);
+    assertThatThrownBy(() -> array.getBigDecimal(10)).isInstanceOf(JSONException.class);
+  }
 }

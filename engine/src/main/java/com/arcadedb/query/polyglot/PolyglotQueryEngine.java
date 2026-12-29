@@ -20,17 +20,23 @@ package com.arcadedb.query.polyglot;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.CallerUser;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandScriptException;
+import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.function.polyglot.JavascriptFunctionDefinition;
 import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.security.SecurityDatabaseUser;
+import org.graalvm.polyglot.PolyglotException;
 import org.graalvm.polyglot.Value;
 
 import java.time.Duration;
@@ -125,6 +131,12 @@ public class PolyglotQueryEngine implements QueryEngine {
     return language;
   }
 
+  @Override
+  public boolean analysisEvaluatesQuery() {
+    // analyze() runs the script to learn what it does
+    return true;
+  }
+
   /**
    * Executing a polyglot script grants the caller arbitrary in-JVM capabilities (host method access and file I/O reachable
    * through the bound {@code database} object), so it must be gated behind database-administrator privileges. Without this
@@ -161,7 +173,8 @@ public class PolyglotQueryEngine implements QueryEngine {
           final Map<String, Value> displaced =
               parameters == null || parameters.isEmpty() ? null : engine.setAttributes(parameters);
           try {
-            final Value result = engine.eval(query);
+            // A terminate interrupts the guest program, which no WorkGuard check is ever reached by (issue #9689)
+            final Value result = engine.runTerminable(RunningQuery.current(), "the script", () -> engine.eval(query));
 
             if (result.isHostObject()) {
               final Object host = result.asHostObject();
@@ -194,14 +207,53 @@ public class PolyglotQueryEngine implements QueryEngine {
 
       }, running, timeout);
 
-    } catch (final CommandExecutionException e) {
+    } catch (final CommandExecutionException | QueryTerminatedException e) {
       throw e;
     } catch (final ExecutionException e) {
+      if (e.getCause() instanceof QueryTerminatedException terminated)
+        throw terminated;
       // USE THE UNDERLYING CAUSE BYPASSING THE NOT RELEVANT EXECUTION EXCEPTION
-      throw new CommandExecutionException("Error on executing user code", e.getCause());
+      throw userCodeFailure("Error on executing user code", e.getCause());
     } catch (final Exception e) {
-      throw new CommandExecutionException("Error on executing user code", e);
+      throw userCodeFailure("Error on executing user code", e);
     }
+  }
+
+  /**
+   * The exception that reports a failure of the caller's own script.
+   * <p>
+   * A script that does not compile, and a script that fails while it runs, are the caller's mistake: the same mistake in a
+   * SQL or an openCypher statement is answered 400 by every protocol. The polyglot engine wrapped them in a generic
+   * {@link CommandExecutionException} instead, and every protocol answered a server fault for what the caller wrote
+   * (issue #14073). The {@code /query} route, which has no read-only mode for a script, was already fixed for the same
+   * class of mistake (issue #12904), and the message it answers points the caller at this route.
+   * <p>
+   * Only a failure the <b>guest</b> raised is the script's own: a syntax error, a {@code throw}, a name it does not define.
+   * Everything else keeps the answer it had:
+   * <ul>
+   * <li>a <b>host</b> exception is a Java one, thrown by what the script called - the database API bound to it above all.
+   * A duplicated key, a conflict to retry, a refusal of the security, a page that cannot be read are what they are whoever
+   * issued the statement, and none of them is a mistake in the script. GraalVM does not chain the host exception as the
+   * cause of the polyglot one, so the wrapper carries it as its cause here, where every protocol's classification finds it
+   * (the polyglot exception, which holds the guest stack, rides along as suppressed);</li>
+   * <li>an <b>internal</b> error of the engine, a script that was cancelled or interrupted, and one that exhausted a
+   * resource stay a server fault: nothing the caller wrote is established as wrong, and a retry may well succeed.</li>
+   * </ul>
+   */
+  private static RuntimeException userCodeFailure(final String message, final Throwable cause) {
+    if (!(cause instanceof PolyglotException polyglot))
+      return new CommandExecutionException(message, cause);
+
+    if (polyglot.isHostException()) {
+      final CommandExecutionException failure = new CommandExecutionException(message, polyglot.asHostException());
+      failure.addSuppressed(polyglot);
+      return failure;
+    }
+
+    if (!GraalPolyglotEngine.isRaisedByGuest(polyglot))
+      return new CommandExecutionException(message, cause);
+
+    return new CommandScriptException(message, cause);
   }
 
   @Override
@@ -213,7 +265,7 @@ public class PolyglotQueryEngine implements QueryEngine {
       } catch (final CommandExecutionException e) {
         throw e;
       } catch (final Exception e) {
-        throw new CommandExecutionException("Error on executing user code", e);
+        throw userCodeFailure("Error on executing user code", e);
       }
     }
     return this;
@@ -244,34 +296,41 @@ public class PolyglotQueryEngine implements QueryEngine {
           final GraalPolyglotEngine engine = polyglotEngine;
           running.set(engine);
           try {
-            engine.eval(query);
+            engine.runTerminable(RunningQuery.current(), "the script", () -> engine.eval(query));
           } finally {
             running.compareAndSet(engine, null);
           }
         }
         return null;
       }, running, timeout);
-    } catch (final CommandExecutionException e) {
+    } catch (final CommandExecutionException | QueryTerminatedException e) {
       throw e;
     } catch (final ExecutionException e) {
+      if (e.getCause() instanceof QueryTerminatedException terminated)
+        throw terminated;
       // USE THE UNDERLYING CAUSE BYPASSING THE NOT RELEVANT EXECUTION EXCEPTION
-      throw new CommandExecutionException("Error on executing user code", e.getCause());
+      throw userCodeFailure("Error on executing user code", e.getCause());
     } catch (final Exception e) {
-      throw new CommandExecutionException("Error on analyzing user code", e);
+      throw userCodeFailure("Error on analyzing user code", e);
     }
 
     return ANALYZED_QUERY;
   }
 
+  /**
+   * A script is never provably read-only, so it has no query mode. Refused as the type a statement that writes is refused with
+   * by {@code query()}, which every protocol answers as the caller's mistake (issue #12904): it was an
+   * {@link UnsupportedOperationException}, which the HTTP layer answered 500.
+   */
   @Override
   public ResultSet query(final String query, ContextConfiguration configuration, final Map<String, Object> parameters) {
-    throw new UnsupportedOperationException(
+    throw new QueryNotIdempotentException(
         "Execution of a query (idempotent) is not supported for polyglot engine. Use command instead");
   }
 
   @Override
   public ResultSet query(final String query, ContextConfiguration configuration, final Object... parameters) {
-    throw new UnsupportedOperationException(
+    throw new QueryNotIdempotentException(
         "Execution of a query (idempotent) is not supported for polyglot engine. Use command instead");
   }
 
@@ -284,8 +343,19 @@ public class PolyglotQueryEngine implements QueryEngine {
 
   private ResultSet executeUserCode(final Callable task, final AtomicReference<GraalPolyglotEngine> running,
       final long executionTimeoutMs) throws Exception {
+    // The statement's entry travels with the script to the pool thread, so what the script runs there - its SQL, its
+    // commits - is stopped by a terminate as it would be on the request's own thread (issue #9689)
+    final RunningQuery runningQuery = RunningQuery.current();
+    final Callable bound = runningQuery == null ? task : () -> {
+      try (final RunningQuery.Binding ignored = runningQuery.bind()) {
+        return task.call();
+      }
+    };
+    // The same goes for the user: what the script does through the bound database is checked against the user who issued
+    // the command, not against a pool thread that has none
+    final Callable asCaller = CallerUser.bind(database, bound);
     // IF NOT INITIALIZED, EXECUTE AS SOON AS THE SERVICE STARTS
-    final Future future = userCodeExecutor.submit(task);
+    final Future future = userCodeExecutor.submit(asCaller);
     if (future == null)
       return null;
 

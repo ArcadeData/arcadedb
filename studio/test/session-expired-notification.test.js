@@ -20,7 +20,7 @@
  */
 
 // Regression test for issue #8231: the "Session Expired" toast is a Bootstrap "warning" toast, which
-// index.html deliberately never auto-hides (so the user has time to read it). Nothing ever dismissed it
+// the toast code (js/studio-notify.js) deliberately never auto-hides (so the user has time to read it). Nothing ever dismissed it
 // again, so once shown it stayed on screen even after the user logged back in and it was no longer true.
 //
 // The fix tags the toast ("session-expired") and adds dismissNotification(tag), which login() now calls
@@ -34,7 +34,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const STATIC_DIR = path.join(__dirname, "..", "src", "main", "resources", "static");
-const htmlSrc = fs.readFileSync(path.join(STATIC_DIR, "index.html"), "utf8");
+const notifySrc = fs.readFileSync(path.join(STATIC_DIR, "js", "studio-notify.js"), "utf8");
 const dbSrc = fs.readFileSync(path.join(STATIC_DIR, "js", "studio-database.js"), "utf8");
 
 // Pulls one top-level `function name(...) {...}` out of a Studio source file. See
@@ -65,7 +65,7 @@ function extractFn(src, name) {
   return source;
 }
 
-// --- minimal DOM/Bootstrap stand-ins for the toast machinery in index.html -------------------------
+// --- minimal DOM/Bootstrap stand-ins for the toast machinery in js/studio-notify.js -------------------------
 
 function makeToastEl() {
   const attrs = {};
@@ -130,10 +130,11 @@ function setupToastEnv() {
   var isToastReady = true;
   var notificationQueue = [];
 
-  eval(extractFn(htmlSrc, "processNotificationQueue"));
-  eval(extractFn(htmlSrc, "showNotification"));
-  eval(extractFn(htmlSrc, "globalNotify"));
-  eval(extractFn(htmlSrc, "dismissNotification"));
+  eval(extractFn(notifySrc, "processNotificationQueue"));
+  eval(notifySrc.match(/var ERROR_TOAST_DELAY_MS = \d+;/)[0]);
+  eval(extractFn(notifySrc, "showNotification"));
+  eval(extractFn(notifySrc, "globalNotify"));
+  eval(extractFn(notifySrc, "dismissNotification"));
 
   return { container, globalNotify, dismissNotification, get queue() { return notificationQueue; } };
 }
@@ -146,6 +147,27 @@ test("the Session Expired toast is tagged and does not auto-hide", () => {
   const toastEl = env.container.children[0];
   assert.equal(toastEl.getAttribute("data-notify-tag"), "session-expired");
   assert.equal(toastEl._toastInstance.options.autohide, false, "a warning toast must stay until dismissed");
+});
+
+// An error toast used to stay until the user closed it (issue: it never went away on its own). It now hides after 15
+// seconds and is removed from the page; a warning such as Session Expired still has to be dismissed.
+test("an error toast auto-hides after 15 seconds and is removed when it hides", () => {
+  const env = setupToastEnv();
+  env.globalNotify("Cannot execute command", "Error on execution of the command", "danger");
+
+  const toastEl = env.container.children[0];
+  assert.notEqual(toastEl._toastInstance.options.autohide, false, "an error toast must auto-hide");
+  assert.equal(toastEl._toastInstance.options.delay, 15000);
+
+  toastEl._toastInstance.hide();
+  assert.equal(env.container.children.length, 0, "the hidden toast must leave the page");
+});
+
+test("an error toast keeps the delay its caller asks for", () => {
+  const env = setupToastEnv();
+  env.globalNotify("Error", "...", "error", 60000);
+
+  assert.equal(env.container.children[0]._toastInstance.options.delay, 60000);
 });
 
 test("dismissNotification removes a visible tagged toast", () => {

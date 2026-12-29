@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexSearchInfo;
 import com.arcadedb.query.sql.executor.Result;
@@ -215,8 +216,65 @@ public abstract class BooleanExpression extends SimpleNode {
     return Boolean.TRUE.equals(value);
   }
 
+  /**
+   * Renders {@code operand} as an operand of AND (when {@code underNot} is false) or of NOT, bracketing it when its own rendering
+   * would otherwise bind differently: an OR under an AND, and an AND, an OR or another NOT under a NOT (issue #11299). The parser
+   * drops the brackets a condition was written with ({@code visitParenthesizedCondition} returns the inner condition, so the
+   * planner sees the {@code AndBlock}/{@code OrBlock} it branches on), so the renderer is where the grouping has to come back,
+   * from the shape of the tree. What prints nothing of its own is seen through: a pass-through {@link NotBlock} (no NOT) and an
+   * AND or OR of one operand.
+   */
+  protected static void toStringAsOperand(final BooleanExpression operand, final boolean underNot, final Map<String, Object> params,
+      final StringBuilder builder) {
+    BooleanExpression shape = operand;
+    while (true) {
+      if (shape instanceof NotBlock not && !not.negate && not.sub != null)
+        shape = not.sub;
+      else if (shape instanceof AndBlock and && and.subBlocks.size() == 1)
+        shape = and.subBlocks.getFirst();
+      else if (shape instanceof OrBlock or && or.subBlocks != null && or.subBlocks.size() == 1)
+        shape = or.subBlocks.getFirst();
+      else
+        break;
+    }
+
+    final boolean bracket = shape instanceof OrBlock or && or.subBlocks != null && or.subBlocks.size() > 1 ||//
+        underNot && (shape instanceof AndBlock and && and.subBlocks.size() > 1 || shape instanceof NotBlock);
+    if (bracket)
+      builder.append('(');
+    operand.toString(params, builder);
+    if (bracket)
+      builder.append(')');
+  }
+
   public List<BinaryCondition> getIndexedFunctionConditions(final DocumentType iSchemaClass, final CommandContext context) {
     return null;
+  }
+
+  /**
+   * Whether evaluating this condition on a record sets {@code $score} to the score the record matched with, as a full-text
+   * function condition does (see {@link BinaryCondition#indexedFunctionAnswersByScore}).
+   */
+  public boolean setsScore(final CommandContext context) {
+    return false;
+  }
+
+  /**
+   * Whether evaluating this condition on a record sets {@code $similarity} too, as a more-like-this function condition does
+   * (issue #11773). Implies {@link #setsScore}.
+   */
+  public boolean setsSimilarity(final CommandContext context) {
+    return false;
+  }
+
+  /**
+   * Whether this condition is cheap and safe to evaluate ahead of the conjuncts written before it in an {@link AndBlock} (issue
+   * #13962): it only reads properties of the record (no function, method, traversal, sub-query or context variable), it sets
+   * nothing and it cannot throw, so evaluating it earlier changes no answer, and a conjunct that was written as a guard for
+   * something else is never one of these. False unless a subclass proves it.
+   */
+  public boolean isCheapAndInfallible() {
+    return false;
   }
 
   public List<AndBlock> flatten() {
@@ -233,6 +291,53 @@ public abstract class BooleanExpression extends SimpleNode {
   }
 
   public abstract BooleanExpression copy();
+
+  /**
+   * Whether the condition reads an aggregate outside of a subquery, as {@code (count(*) = 3)} in a projection does (issue
+   * #14846). The operands are the ones {@link #getCacheableElements()} lists, the same walk {@link #isCacheable()} takes.
+   */
+  public boolean isAggregate(final CommandContext context) {
+    for (final SimpleNode element : getCacheableElements())
+      if (isAggregate(element, context))
+        return true;
+    return false;
+  }
+
+  /**
+   * The condition evaluated after the aggregation: a copy in which every operand that reads an aggregate is replaced by its
+   * split, so the aggregate is computed by the aggregation step and read back under its alias. This condition is left
+   * untouched, as it belongs to a parsed statement that is reused.
+   */
+  public BooleanExpression splitForAggregation(final AggregateProjectionSplit aggregateSplit, final CommandContext context) {
+    if (!isAggregate(context))
+      return this;
+    final BooleanExpression result = copy();
+    result.splitOperandsForAggregation(aggregateSplit, context);
+    return result;
+  }
+
+  /**
+   * Replaces, in place, every operand of this (copied) condition that reads an aggregate by its split. An operand of a kind
+   * it cannot replace in place is refused rather than left to be evaluated per record; a subclass holding one overrides this.
+   */
+  protected void splitOperandsForAggregation(final AggregateProjectionSplit aggregateSplit, final CommandContext context) {
+    for (final SimpleNode element : getCacheableElements()) {
+      if (!isAggregate(element, context))
+        continue;
+      if (element instanceof Expression expression)
+        expression.takeFieldsOf(expression.splitForAggregation(aggregateSplit, context));
+      else if (element instanceof BooleanExpression condition)
+        condition.splitOperandsForAggregation(aggregateSplit, context);
+      else
+        throw new CommandSemanticException("Aggregate functions are not supported in the condition " + this);
+    }
+  }
+
+  private static boolean isAggregate(final SimpleNode element, final CommandContext context) {
+    return element instanceof Expression expression && expression.isAggregate(context) ||//
+        element instanceof MathExpression math && math.isAggregate(context) ||//
+        element instanceof BooleanExpression condition && condition.isAggregate(context);
+  }
 
   public boolean isEmpty() {
     return false;
@@ -312,6 +417,14 @@ public abstract class BooleanExpression extends SimpleNode {
   }
 
   public boolean isIndexAware(final IndexSearchInfo info) {
+    return false;
+  }
+
+  /**
+   * True when the rows an index lookup returns for this condition are a superset of the rows it matches, so the planner keeps the
+   * condition as a filter on them instead of dropping it: a {@code CONTAINSALL} is looked up by one of its items (issue #10757).
+   */
+  public boolean needsRecheckAfterIndexLookup() {
     return false;
   }
 

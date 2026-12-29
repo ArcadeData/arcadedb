@@ -19,12 +19,17 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
+import com.arcadedb.function.DistinctNumericKey;
+import com.arcadedb.function.DistinctValueSet;
 import com.arcadedb.graph.IterableGraph;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.utility.Callable;
 import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.IterableObject;
 import com.arcadedb.utility.IterableObjectArray;
+import com.arcadedb.utility.LongRangeList;
 import com.arcadedb.utility.MultiIterator;
 import com.arcadedb.utility.ResettableIterator;
 
@@ -32,6 +37,7 @@ import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -554,7 +560,8 @@ public class MultiValue {
    * Utility function that remove a value from the main object. It takes care about collections/array and single values.
    *
    * @param iObject         MultiValue where to add value(s)
-   * @param iToRemove       Single value, array of values or collections of values. Map are not supported.
+   * @param iToRemove       Single value, array of values or collections of values. A Map is a single value: it is removed
+   *                        as one element of a collection (equal by content) and as one key of a map.
    * @param iAllOccurrences True if the all occurrences must be removed or false of only the first one (Like
    *                        java.util.Collection.remove())
    *
@@ -581,27 +588,15 @@ public class MultiValue {
         final Collection coll = (Collection) iObject;
 
         if (iToRemove instanceof Collection<?>) {
-          // COLLECTION - COLLECTION
-          for (final Object o : (Collection<Object>) iToRemove) {
-            if (isMultiValue(o))
-              remove(coll, o, iAllOccurrences);
-            else
-              removeFromCollection(iObject, coll, o, iAllOccurrences);
-          }
+          // COLLECTION - COLLECTION. The same collection on both sides (REMOVE tags = tags) is iterated as a snapshot: removing
+          // from the collection being iterated skipped elements or failed with a ConcurrentModificationException (issue #12794)
+          final boolean aliased = iToRemove == iObject; // NOPMD: by identity, only the same instance is mutated while iterated
+          final Collection<Object> toRemove = aliased ? new ArrayList<>(coll) : (Collection<Object>) iToRemove;
+          removeAllFromCollection(iObject, coll, toRemove, iAllOccurrences);
         } else if (iToRemove != null && iToRemove.getClass().isArray()) {
           // ARRAY - COLLECTION
-          for (int i = 0; i < Array.getLength(iToRemove); ++i) {
-            final Object o = Array.get(iToRemove, i);
-            if (isMultiValue(o))
-              remove(coll, o, iAllOccurrences);
-            else
-              removeFromCollection(iObject, coll, o, iAllOccurrences);
-          }
+          removeAllFromCollection(iObject, coll, new IterableObjectArray<>(iToRemove), iAllOccurrences);
 
-        } else if (iToRemove instanceof Map<?, ?>) {
-          // MAP
-          for (final Map.Entry<Object, Object> entry : ((Map<Object, Object>) iToRemove).entrySet())
-            coll.remove(entry.getKey());
         } else if (iToRemove instanceof Iterator<?>) {
           // ITERATOR
           if (iToRemove instanceof MultiIterator<?>)
@@ -619,25 +614,25 @@ public class MultiValue {
             }
           }
         } else
+          // A single value, a Map included: a map in a list of maps (or embedded documents) is one element of it, never the
+          // list of its keys, which is how a Map to remove was read before (issue #12085)
           removeFromCollection(iObject, coll, iToRemove, iAllOccurrences);
 
       } else if (iObject.getClass().isArray()) {
         // ARRAY - ?
 
         final Object[] copy;
-        if (iToRemove instanceof Collection<?>) {
-          // ARRAY - COLLECTION
+        if (iToRemove instanceof Collection<?> toRemoveItems) {
+          // ARRAY - COLLECTION. The copy is sized by what is kept, not by the source length minus the items asked for: an item
+          // the array does not hold, or holds twice, used to leave trailing nulls or overflow the copy
           final int sourceTot = Array.getLength(iObject);
-          final int tot = sourceTot - ((Collection<Object>) iToRemove).size();
-          copy = new Object[tot];
-
-          int k = 0;
+          final List<Object> kept = new ArrayList<>(sourceTot);
           for (int i = 0; i < sourceTot; ++i) {
             final Object o = Array.get(iObject, i);
             if (o != null) {
               boolean found = false;
-              for (final Object toRemove : (Collection<Object>) iToRemove) {
-                if (o.equals(toRemove)) {
+              for (final Object toRemove : toRemoveItems) {
+                if (sameItem(toRemove, o)) {
                   // SKIP
                   found = true;
                   break;
@@ -645,9 +640,10 @@ public class MultiValue {
               }
 
               if (!found)
-                copy[k++] = o;
+                kept.add(o);
             }
           }
+          copy = kept.toArray();
 
         } else if (iToRemove != null && iToRemove.getClass().isArray()) {
           throw new UnsupportedOperationException("Cannot execute remove() against an array");
@@ -666,19 +662,147 @@ public class MultiValue {
     return iObject;
   }
 
+  /**
+   * Removes every value of {@code toRemove} from {@code coll} as {@link #removeFromCollection} removes one, in one pass over
+   * {@code coll}: a pass per value made m values out of n items cost n * m membership keys (issue #14565). The key of each value is
+   * computed once, and the pass takes an item whose key is among them. Without {@code iAllOccurrences} each value takes one item
+   * away, the first of its key that the values before it left, so a key counts its values. A value that is itself a multi-value
+   * removes its own items, and a value {@link #hasHashableKey} does not vouch for is removed on its own, as before.
+   */
+  private static void removeAllFromCollection(final Object iObject, final Collection<Object> coll, final Iterable<?> toRemove,
+      final boolean iAllOccurrences) {
+    // A set that keys its items by the same membership key finds each value in O(1) already, and so does any set for a value that
+    // needs no key (a string, a boolean, null): one pass over the set would cost those n instead of 1
+    final boolean set = iObject instanceof Set;
+    final boolean distinctSet = coll instanceof DistinctValueSet;
+    HashMap<Object, int[]> counts = null;
+    int total = 0;
+    for (final Object o : toRemove) {
+      if (isMultiValue(o))
+        remove(coll, o, iAllOccurrences);
+      else if (distinctSet || !hasHashableKey(o) || set && !DistinctNumericKey.needsKey(o))
+        removeFromCollection(iObject, coll, o, iAllOccurrences);
+      else {
+        if (counts == null)
+          counts = new HashMap<>();
+        counts.computeIfAbsent(membershipKey(o), k -> new int[1])[0]++;
+        ++total;
+      }
+    }
+
+    if (counts == null || coll.isEmpty())
+      return;
+
+    final HashMap<Object, int[]> keys = counts;
+    if (iAllOccurrences || set)
+      // A set built by Java equals() can hold 1 and 1L both: both are the item asked for
+      coll.removeIf(element -> keys.containsKey(membershipKey(element)));
+    else {
+      // removeIf tests each item once, in order: the first items of a key are the ones taken, as one value at a time took them. Once
+      // every value has taken its item the rest is kept without computing its key, as the scan of one value stopped at its match
+      final int[] remaining = { total };
+      coll.removeIf(element -> {
+        if (remaining[0] == 0)
+          return false;
+        final int[] left = keys.get(membershipKey(element));
+        if (left == null || left[0] == 0)
+          return false;
+        left[0]--;
+        remaining[0]--;
+        return true;
+      });
+    }
+  }
+
+  /**
+   * The key {@link #sameItem} compares two items by: the {@link DistinctNumericKey} of a number, a record or a nested value, the item
+   * itself for anything else (a string, a boolean, null). The two kinds never meet, so one hash map holds both.
+   */
+  private static Object membershipKey(final Object item) {
+    return DistinctNumericKey.needsKey(item) ? DistinctNumericKey.canonicalize(item) : item;
+  }
+
+  /**
+   * Whether a hash map of membership keys finds exactly the items {@link #sameItem} finds for {@code value}: null, a string, a
+   * boolean, a character, a number (its key is a Long, a Double or a BigDecimal) and a stored record (its key is its RID), whose keys
+   * have an equals() and a hashCode() that agree, and whose same-class Java equals() never reaches past the key. Anything else keeps
+   * the scan of its own: a temporal (a stored openCypher local datetime equals one a query built, under another key), a lightweight
+   * edge (two twins share their RID), a record with no RID yet, and any other class, whose hashCode() the map would have to trust.
+   */
+  private static boolean hasHashableKey(final Object value) {
+    if (value == null || value instanceof String || value instanceof Number || value instanceof Boolean || value instanceof Character)
+      return true;
+    if (value instanceof Identifiable identifiable) {
+      final RID rid = identifiable.getIdentity();
+      return rid != null && !(rid instanceof LightEdgeRID);
+    }
+    return false;
+  }
+
   protected static void removeFromCollection(final Object iObject, final Collection<Object> coll, final Object iToRemove,
       final boolean iAllOccurrences) {
-    if (iAllOccurrences && !(iObject instanceof Set)) {
-      // BROWSE THE COLLECTION ONE BY ONE TO REMOVE ALL THE OCCURRENCES. Objects.equals and not iToRemove::equals:
-      // binding a method reference on a null receiver throws from Objects.requireNonNull before the first element is
-      // even looked at, so removeAll(null) used to be an NPE where remove(null) - which lands on the plain
-      // coll.remove(null) below - was always harmless (issue #7889). The ARGUMENT stays the receiver of the
-      // comparison, which is both what the method reference did and what Collection.remove(Object) specifies, so an
-      // asymmetric equals() keeps answering what it answered before.
-      coll.removeIf(element -> Objects.equals(iToRemove, element));
-    } else
-      coll.remove(iToRemove);
+    // An item is the one asked for under the membership key set() uses (DistinctNumericKey), not under Java equals(): a list written
+    // by openCypher holds Longs, one written by SQL holds Integers, and remove(2) has to find the 2 in both, as =, IN and CONTAINS
+    // do (issue #11774). The key unifies the number classes only, it converts nothing else, so remove('2') never takes a 2
+    if (!DistinctNumericKey.needsKey(iToRemove)) {
+      // A string, a boolean, null: Java equals() is the key. Objects.equals and not iToRemove::equals: binding a method reference
+      // on a null receiver throws before the first element is looked at, so removeAll(null) was an NPE (issue #7889)
+      if (iAllOccurrences && !(iObject instanceof Set))
+        coll.removeIf(element -> Objects.equals(iToRemove, element));
+      else
+        coll.remove(iToRemove);
+      return;
+    }
 
+    if (coll instanceof DistinctValueSet) {
+      coll.remove(iToRemove);
+      return;
+    }
+
+    final Object key = DistinctNumericKey.canonicalize(iToRemove);
+    if (iAllOccurrences || iObject instanceof Set)
+      // A set built by Java equals() can hold 1 and 1L both: both are the item asked for
+      coll.removeIf(element -> sameItemAsKey(key, iToRemove, element));
+    else
+      for (final Iterator<Object> it = coll.iterator(); it.hasNext(); )
+        if (sameItemAsKey(key, iToRemove, it.next())) {
+          it.remove();
+          break;
+        }
+  }
+
+  /**
+   * Whether two items of a collection are one item under the membership key of the SQL collection functions
+   * ({@link DistinctNumericKey}): numbers equal across their Java classes, records by identity, everything else by Java equals().
+   */
+  public static boolean sameItem(final Object item, final Object element) {
+    if (!DistinctNumericKey.needsKey(item))
+      return Objects.equals(item, element);
+    return sameItemAsKey(DistinctNumericKey.canonicalize(item), item, element);
+  }
+
+  private static boolean sameItemAsKey(final Object key, final Object item, final Object element) {
+    if (element == null)
+      return false;
+    // The commonest case, two numbers or two records of one class equal by equals(), needs no key of the element: two equal values
+    // always share their key. A list or a map that holds another one is left to its key, which reads a container held at several
+    // positions once
+    if (element.getClass() == item.getClass() && holdsNoContainer(item) && element.equals(item))
+      return true;
+    return DistinctNumericKey.needsKey(element) && key.equals(DistinctNumericKey.canonicalize(element));
+  }
+
+  /** Whether {@code item} is no list or map, or one whose items are none: its {@code equals()} reads each of them once. */
+  private static boolean holdsNoContainer(final Object item) {
+    if (item instanceof LongRangeList)
+      return true;
+    final Iterable<?> items = item instanceof Map<?, ?> map ? map.values() : item instanceof List<?> list ? list : null;
+    if (items == null)
+      return true;
+    for (final Object element : items)
+      if (element instanceof Collection || element instanceof Map || element instanceof Object[])
+        return false;
+    return true;
   }
 
   private static void batchRemove(final Collection<Object> coll, final Iterator<?> it) {

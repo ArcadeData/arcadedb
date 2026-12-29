@@ -23,11 +23,13 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.Bucket;
+import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.Map;
 
@@ -49,6 +51,8 @@ public class CreateBucketStatement extends DDLStatement {
 
   @Override
   public ResultSet executeDDL(final CommandContext context) {
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final Database db = context.getDatabase();
     final String bucketName = name.getStringValue();
     if (db.getSchema().existsBucket(bucketName)) {
@@ -56,7 +60,7 @@ public class CreateBucketStatement extends DDLStatement {
         // One row, exactly as the creating branch below, with created=false telling the two apart: a retry of
         // an IF NOT EXISTS statement must not answer a shape that reads as failure (issue #7143).
         return new InternalResultSet(describe(context, bucketName, db.getSchema().getBucketByName(bucketName), false));
-      throw new CommandExecutionException("Bucket '" + bucketName + "' already exists");
+      throw new AlreadyExistsException(AlreadyExistsException.Kind.BUCKET, "Bucket '" + bucketName + "' already exists");
     }
     final Bucket bucket = db.getSchema().createBucket(bucketName);
 

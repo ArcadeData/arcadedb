@@ -25,7 +25,7 @@
     <parent>
         <groupId>com.arcadedb</groupId>
         <artifactId>arcadedb-parent</artifactId>
-        <version>26.10.1-SNAPSHOT</version>
+        <version>27.1.1-SNAPSHOT</version>
         <relativePath>../pom.xml</relativePath>
     </parent>
 
@@ -37,16 +37,21 @@
         <!-- HaChaosIT runs only from ha-chaos-tests.yml, never in the nightly HA job.
              Override with -Dfailsafe.excludedGroups= to run it. -->
         <failsafe.excludedGroups>chaos</failsafe.excludedGroups>
+        <allowIncompleteProjects>true</allowIncompleteProjects>
     </properties>
 
     <build>
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-deploy-plugin</artifactId>
-                <configuration>
-                    <skip>true</skip>
-                </configuration>
+                <artifactId>maven-jar-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>test-jar</goal>
+                        </goals>
+                    </execution>
+                </executions>
             </plugin>
         </plugins>
     </build>

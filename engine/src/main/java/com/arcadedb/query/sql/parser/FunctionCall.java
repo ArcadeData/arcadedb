@@ -23,11 +23,14 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.function.sql.graph.SQLFunctionMove;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.AggregationContext;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.IndexedFunctionPushdown;
 import com.arcadedb.query.sql.executor.FunctionAggregationContext;
 import com.arcadedb.query.sql.executor.IndexableSQLFunction;
 import com.arcadedb.query.sql.executor.Result;
@@ -42,10 +45,18 @@ import java.util.stream.Collectors;
 
 public class FunctionCall extends SimpleNode {
   public Identifier       name;
-  public List<Expression> params = new ArrayList<>();
+  public List<Expression> params   = new ArrayList<>();
+  /** {@code count(DISTINCT x)}: the aggregate sees each distinct value of its arguments once (issue #8889) */
+  public boolean          distinct = false;
   private   SQLFunction      cachedFunction;
+  /** Memo of {@link #isAggregateCall()}, null until first asked. */
+  private   Boolean          aggregateCall;
 
   public FunctionCall() {
+  }
+
+  public boolean isDistinct() {
+    return distinct;
   }
 
   public boolean isStar() {
@@ -73,6 +84,8 @@ public class FunctionCall extends SimpleNode {
   public void toString(final Map<String, Object> params, final StringBuilder builder) {
     name.toString(params, builder);
     builder.append("(");
+    if (distinct)
+      builder.append("DISTINCT ");
     boolean first = true;
     for (final Expression expr : this.params) {
       if (!first) {
@@ -89,6 +102,9 @@ public class FunctionCall extends SimpleNode {
   }
 
   private Object execute(final Object targetObjects, final CommandContext context, final String name) {
+    if (distinct)
+      throw distinctNotAggregate();
+
     final List<Object> paramValues = new ArrayList<>();
 
     Object record;
@@ -103,7 +119,12 @@ public class FunctionCall extends SimpleNode {
       record = targetObjects;
     }
 
-    if (record == null) {
+    if (record == null && SuffixIdentifier.probesEveryRead(context)) {
+      // Asked what the call reads with no record: the implicit $current (in a sub-query, the row of the enclosing statement) is not
+      // the record, and a traversal reads the record it starts from (issue #13423)
+      if (isTraverseFunction(context))
+        throw SuffixIdentifier.needsARecord("traversal '" + name + "()'");
+    } else if (record == null) {
       final Object current = context == null ? null : context.getVariable("current");
       if (current != null) {
         if (current instanceof Identifiable) {
@@ -131,6 +152,15 @@ public class FunctionCall extends SimpleNode {
     if (function != null) {
       final Object[] functionParams = paramValues.toArray();
       function.checkArity(functionParams);
+      if (isAggregateCall()) {
+        // AN AGGREGATE REACHED HERE IS OUTSIDE ANY AGGREGATION (INSERT/UPDATE SET, LET, WHERE...): ITS PER-ROW STEP ONLY ACCUMULATES
+        // FOR median(), percentile(), variance()..., WHICH STORED NULL (ISSUE #15024). getFunction() HANDS OUT A FRESH INSTANCE, SO
+        // IT IS FED THIS ONE INPUT THROUGH THE SAME AGGREGATION CONTEXT SELECT WITHOUT FROM USES, AND ANSWERS WHAT THAT ANSWERS
+        final FunctionAggregationContext aggregation = new FunctionAggregationContext(function.config(params.toArray()), params, false);
+        aggregation.applyEvaluated(targetObjects instanceof Result result ? result : null, functionParams, context);
+        return aggregation.getFinalValue();
+      }
+
       if (record instanceof Identifiable identifiable) {
         return function.execute(targetObjects, identifiable, null, functionParams, context);
       } else if (record instanceof Result result) {
@@ -141,7 +171,7 @@ public class FunctionCall extends SimpleNode {
         throw new CommandExecutionException("Invalid value for $current: " + record);
       }
     } else {
-      throw new CommandExecutionException("Function not found: " + name);
+      throw new UnknownFunctionException(name, "Function not found: " + name);
     }
   }
 
@@ -157,14 +187,16 @@ public class FunctionCall extends SimpleNode {
    * @param context
    * @param operator
    * @param rightValue
+   * @param pushdown   the limit, the {@code @rid} conditions and the order the plan hands the function (see the
+   *                   {@link IndexedFunctionPushdown} variant of {@link IndexableSQLFunction}{@code .searchFromTarget()})
    *
    * @return
    */
   public Iterable<Record> executeIndexedFunction(final FromClause target, final CommandContext context, final BinaryCompareOperator operator,
-      final Object rightValue) {
+      final Object rightValue, final IndexedFunctionPushdown pushdown) {
     final SQLFunction function = getFunction(context);
     if (function instanceof IndexableSQLFunction lFunction)
-      return lFunction.searchFromTarget(target, operator, rightValue, context, this.getParams().toArray(new Expression[] {}));
+      return lFunction.searchFromTarget(target, operator, rightValue, context, this.getParams().toArray(new Expression[] {}), pushdown);
 
     return null;
   }
@@ -262,6 +294,8 @@ public class FunctionCall extends SimpleNode {
     if (isAggregateFunction(context)) {
       return true;
     }
+    if (distinct)
+      throw distinctNotAggregate();
 
     for (final Expression exp : params) {
       if (exp.isAggregate(context)) {
@@ -276,6 +310,7 @@ public class FunctionCall extends SimpleNode {
     if (isAggregate(context)) {
       final FunctionCall newFunct = new FunctionCall();
       newFunct.name = this.name;
+      newFunct.distinct = this.distinct;
       final Identifier functionResultAlias = aggregateProj.getNextAlias();
 
       if (isAggregateFunction(context)) {
@@ -285,9 +320,9 @@ public class FunctionCall extends SimpleNode {
           }
         } else {
           for (final Expression param : params) {
-            if (param.isAggregate(context)) {
-              throw new CommandExecutionException("Cannot calculate an aggregate function of another aggregate function " + this);
-            }
+            if (param.isAggregate(context))
+              // the statement's error, answered like any other refusal of its text (issue #11850)
+              throw new CommandSemanticException("Cannot calculate an aggregate function of another aggregate function " + this);
             final Identifier nextAlias = aggregateProj.getNextAlias();
             final ProjectionItem paramItem = new ProjectionItem();
             paramItem.alias = nextAlias;
@@ -361,19 +396,25 @@ public class FunctionCall extends SimpleNode {
   }
 
   public AggregationContext getAggregationContext(final CommandContext context) {
-    return new FunctionAggregationContext(getFunction(context), this.params);
+    return new FunctionAggregationContext(getFunction(context), this.params, distinct);
+  }
+
+  private CommandExecutionException distinctNotAggregate() {
+    return new CommandExecutionException("DISTINCT is supported only by an aggregate function (count, sum, avg, ...) evaluated in an aggregation, not by '"
+        + name.getStringValue() + "'");
   }
 
   public FunctionCall copy() {
     final FunctionCall result = new FunctionCall();
     result.name = name;
+    result.distinct = distinct;
     result.params = params.stream().map(x -> x.copy()).collect(Collectors.toList());
     return result;
   }
 
   @Override
   protected Object[] getIdentityElements() {
-    return new Object[] { name, params };
+    return new Object[] { name, params, distinct };
   }
 
   @Override
@@ -450,7 +491,67 @@ public class FunctionCall extends SimpleNode {
       if (!param.isFoldable())
         return false;
 
-    return true;
+    // a deterministic aggregate (count(1), sum(1)) is still an accumulator over the rows: evaluated once at plan time it would answer
+    // with the first row's state, not with a constant (issue #13059)
+    return !isAggregateCall();
+  }
+
+  /**
+   * Whether this is a call to a built-in, not an aggregate, whose every argument is a literal or a parameter: the shape a condition
+   * may evaluate once per execution, when the function says so for the values of that execution
+   * ({@link #isConstantForArguments(CommandContext)}, issue #13523). Decided from the shape and the built-in registry alone, as
+   * {@link #isFoldable()} is, so a node asks it once.
+   */
+  boolean isCallOverConstants() {
+    if (distinct || isGraphFunction())
+      return false;
+
+    for (final Expression param : params)
+      if (param == null || !param.isLiteral(true))
+        return false;
+
+    try {
+      if (DefaultSQLFunctionFactory.getInstance().getFunctionInstance(name.getStringValue().toLowerCase(Locale.ENGLISH)) == null)
+        return false;
+    } catch (final CommandExecutionException e) {
+      return false;
+    }
+    return !isAggregateCall();
+  }
+
+  /**
+   * Whether this call, with the values its arguments have in the execution {@code context} runs, answers the same value for every
+   * record of that execution ({@link SQLFunction#isConstantForArguments(Object[])}). Meant for a call
+   * {@link #isCallOverConstants() over constants}: it evaluates the arguments without a record.
+   */
+  boolean isConstantForArguments(final CommandContext context) {
+    final SQLFunction function = ((SQLQueryEngine) context.getDatabase().getQueryEngine("sql")).getFunction(name.getStringValue());
+    if (function == null)
+      return false;
+
+    final Object[] arguments = new Object[params.size()];
+    for (int i = 0; i < arguments.length; i++)
+      arguments[i] = params.get(i).execute((Result) null, context);
+    return function.isConstantForArguments(arguments);
+  }
+
+  /**
+   * Whether this call aggregates the rows it sees, as the function answers it for these arguments: {@code max(a)} does,
+   * {@code max(a, b)} does not. Memoized on the call site, which the statement cache shares across executions.
+   */
+  private boolean isAggregateCall() {
+    Boolean result = aggregateCall;
+    if (result == null) {
+      try {
+        final SQLFunction function = DefaultSQLFunctionFactory.getInstance().getFunctionInstance(name.getStringValue().toLowerCase(Locale.ENGLISH));
+        result = function != null && function.config(params.toArray()).aggregateResults();
+      } catch (final CommandExecutionException e) {
+        // not resolvable without a database: treated as an aggregate, the conservative answer for folding
+        result = Boolean.TRUE;
+      }
+      aggregateCall = result;
+    }
+    return result;
   }
 
   /**
@@ -506,6 +607,16 @@ public class FunctionCall extends SimpleNode {
       return true;
     else
       return "bothV".equalsIgnoreCase(string);
+  }
+
+  /** The function this call names as an {@link IndexableSQLFunction}, or null when it is not one. */
+  public IndexableSQLFunction getIndexableFunction(final CommandContext context) {
+    return getFunction(context) instanceof final IndexableSQLFunction function ? function : null;
+  }
+
+  /** The function this call invokes, configured with its parameters. */
+  public SQLFunction getSQLFunction(final CommandContext context) {
+    return getFunction(context);
   }
 
   private SQLFunction getFunction(final CommandContext context) {

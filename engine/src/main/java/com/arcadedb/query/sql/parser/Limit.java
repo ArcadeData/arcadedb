@@ -21,6 +21,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.utility.NumberUtils;
@@ -65,7 +66,7 @@ public class Limit extends SimpleNode {
       if (paramValue instanceof Number number)
         return NumberUtils.saturateToInt(number);
       else
-        throw new CommandExecutionException("Invalid value for LIMIT: " + paramValue);
+        throw new TypeMismatchException("Invalid value for LIMIT: " + paramValue + ". LIMIT takes a number");
     }
 
     if (expression != null) {
@@ -73,10 +74,24 @@ public class Limit extends SimpleNode {
       if (exprValue instanceof Number number)
         return NumberUtils.saturateToInt(number);
       else
-        throw new CommandExecutionException("Invalid value for LIMIT: " + exprValue);
+        throw new TypeMismatchException("Invalid value for LIMIT: " + exprValue + ". LIMIT takes a number");
     }
 
     throw new CommandExecutionException("No value for LIMIT");
+  }
+
+  /**
+   * The value of this LIMIT as a planner may use it as a hint: {@link #getValue(CommandContext)}, or 0 (no limit) when the value is
+   * not known yet. A script plans each statement before its LET statements run, so {@code LIMIT $y} reads null while the statement
+   * is planned (issue #14675). The {@code LimitExecutionStep} reads the value again when the statement runs, and refuses one that
+   * is still not a number then.
+   */
+  public int getPlanningValue(final CommandContext context) {
+    try {
+      return getValue(context);
+    } catch (final RuntimeException e) {
+      return 0;
+    }
   }
 
   /**

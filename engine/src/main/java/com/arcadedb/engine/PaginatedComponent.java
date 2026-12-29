@@ -22,11 +22,14 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.utility.FailPoints;
 
 import java.util.logging.Level;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -50,8 +53,13 @@ public abstract class PaginatedComponent extends Component {
    * Without this separation, two concurrent transactions could both compute the same "next page
    * number" and end up writing different chunks to the same physical page slot &mdash; a silent
    * data-corruption bug that the MVCC version check did not catch reliably.
+   * <p>
+   * Not final: a component that replaces this one on a schema reload ADOPTS this very counter (see
+   * {@link #carryOverFrom(PaginatedComponent)}, issue #9835), so the transactions still allocating through the retired
+   * instance and the ones allocating through its replacement draw from one sequence. It is written only before the
+   * replacement is published, and the publication is what makes it visible to everybody else.
    */
-  protected final     AtomicInteger          reservedPageCounter = new AtomicInteger();
+  protected           AtomicInteger          reservedPageCounter = new AtomicInteger();
 
   protected PaginatedComponent(final DatabaseInternal database, final String name, final String filePath, final String ext,
       final ComponentFile.MODE mode,
@@ -62,7 +70,19 @@ public abstract class PaginatedComponent extends Component {
   private PaginatedComponent(final DatabaseInternal database, final String name, final String filePath, final String ext,
       final int id,
       final ComponentFile.MODE mode, final int pageSize, final int version) throws IOException {
-    this(database, name, filePath + "." + id + "." + pageSize + ".v" + version + "." + ext, id, mode, pageSize, version);
+    this(database, name, refuseExistingFile(filePath + "." + id + "." + pageSize + ".v" + version + "." + ext, mode), id, mode,
+        pageSize, version);
+  }
+
+  /**
+   * A component created here gets a file id no registered file has, so a file already on disk at its path is not one of the
+   * database's: something left there, or put there, outside of it. Opening it would write the new component's pages over
+   * its content, so the creation is refused instead and the file is left as it is.
+   */
+  private static String refuseExistingFile(final String filePath, final ComponentFile.MODE mode) throws IOException {
+    if (mode == ComponentFile.MODE.READ_WRITE && new File(filePath).exists())
+      throw new FileAlreadyExistsException(filePath, null, "a file not belonging to the database already exists at this path");
+    return filePath;
   }
 
   protected PaginatedComponent(final DatabaseInternal database, final String name, final String filePath, final int id,
@@ -88,7 +108,9 @@ public abstract class PaginatedComponent extends Component {
     // TimeSeriesTagDictionary.openOrCreate() does.
     // The id newFileId() reserved for a construction that ends here is abandoned: nothing fills that slot and
     // nothing reclaims it. Deliberate - this is a programming error on a path that no legitimate caller takes,
-    // and one leaked slot in the file table costs far less than a reclaim protocol racing concurrent creations.
+    // and one leaked slot in the file table costs far less than a reclaim protocol racing concurrent creations. The same holds
+    // for a construction that fails before this point (the file cannot be opened, or one is already at its path): the slot
+    // stays reserved, and FileManager.getFiles() lists it as an empty slot, so no walk over the files meets it.
     if (file.getFileId() != fileId)
       throw new IllegalStateException(
           "Component '" + name + "' was built on file id " + fileId + " but the file registered under that name has id "
@@ -145,22 +167,92 @@ public abstract class PaginatedComponent extends Component {
               + "appended to this file",
           null, name, file.getFilePath(), fileSize, pageSize, tailBytes, pageCount.get());
 
+    // The file lags a commit until the flush thread writes the page, so a component built on a live database (a full schema
+    // reload builds one on every file) also counts the committed pages the flush pipeline still holds past the end of the file
+    // (issue #12101). Counted from the file alone, the mutable file of an LSM index created just before the reload had no page,
+    // was taken for the header-less leftover of a compaction (#10046) and left out of the schema, and its index with it.
+    pageCount.set(withPagesAwaitingFlush(pageCount.get()));
+
     reservedPageCounter.set(pageCount.get());
   }
 
+  /**
+   * {@code pagesOnDisk} raised by the committed pages that follow them in the flush pipeline (queued, deferred by a suspension,
+   * being written, or failed to write), probed one by one up to the first page the pipeline does not hold. The file is read
+   * again afterwards: a page leaves the pipeline only once its write reached the file, so a page written during the probe is
+   * counted by the second read. That read can land past pages the pipeline still holds (the flush wrote the first of several
+   * between the two), so the probe resumes from where the file now ends, until neither the pipeline nor the file moves: the
+   * count is then exact, with one probe and one file read when nothing was pending, which is the common case. A page number
+   * reserved by a transaction that did not commit leaves a gap the probe stops at; the pages past it are counted as they were
+   * before, from the file once written and, on a schema reload, from the instance this one replaces at publication
+   * ({@link #carryOverFrom(PaginatedComponent)}).
+   * <p>
+   * Goes through {@link PageManager#INSTANCE} and not through {@code database.getPageManager()}, which refuses a database that is
+   * not open (yet) or is fenced: a component is built by the schema load that opens the database.
+   */
+  private int withPagesAwaitingFlush(final int pagesOnDisk) throws IOException {
+    int pages = pagesOnDisk;
+    int probedFrom;
+    do {
+      probedFrom = pages;
+      while (PageManager.INSTANCE.getPendingVersionOfPage(new PageId(database, fileId, pages)) >= 0)
+        ++pages;
+      pages = Math.max(pages, (int) (file.getSize() / pageSize));
+    } while (pages > probedFrom);
+    return pages;
+  }
+
+  /** Renames the component and moves its file. A failure leaves both under the former name. */
   public void rename(final String newComponentName) throws IOException {
+    try {
+      moveComponentFile(database, file, componentName, newComponentName);
+    } catch (final IOException | RuntimeException e) {
+      // The former name, unless the file could not go back to it: the component follows its file either way (issue #15871)
+      componentName = file.getComponentName();
+      throw e;
+    }
+    componentName = newComponentName;
+  }
+
+  /**
+   * Moves a component file under another component name, as {@link #rename} does. To be called on its own only for a file no
+   * component is built on yet: one a replica created from an entry of a schema change still being delivered.
+   * <p>
+   * A failure after the move takes the file back (issue #15871). When it cannot go back, the file manager knows it by the name it has.
+   */
+  public static void moveComponentFile(final DatabaseInternal database, final PaginatedComponentFile file,
+      final String componentName, final String newComponentName) throws IOException {
     // #4928: the bounded wait can give up on a wedged flush. Renaming with pages still in flight would let
     // the flush thread write to the file under its old identity: abort loudly instead, the rename can be
     // retried once the flush recovers.
     if (!PageManager.INSTANCE.waitAllPagesOfDatabaseAreFlushed(database))
       throw new IOException("Cannot rename component '" + componentName
           + "': pages are still pending flush after the no-progress timeout (see arcadedb.flushAllPagesTimeout)");
+    final String formerFileName = file.getFileName();
+    // LISTED BEFORE IT MOVES (ISSUE #15775): THE SCHEMA ON DISK NAMES THE FILE BY ITS OLD NAME UNTIL THE RENAME IS SAVED, AND THE OPEN
+    // THAT FOLLOWS A CRASH IN BETWEEN MOVES IT BACK
+    final Path formerPath = Path.of(file.getFilePath());
+    database.getSchema().getEmbedded().journalFileRename(formerPath, formerPath.resolveSibling(file.fileNameOfComponent(newComponentName)));
     // The argument is the new component name, not a type name and not a file name: the file layer recomposes the
     // '.fileId.pageSize.vVersion.ext' tail itself, so nothing here has to locate where the name ends.
     file.renameComponent(newComponentName);
+    try {
+      FailPoints.hit(FailPoints.TYPE_RENAME_AFTER_FILE_MOVED);
+    } catch (final RuntimeException e) {
+      try {
+        file.renameComponent(componentName);
+      } catch (final IOException | RuntimeException moveBack) {
+        e.addSuppressed(moveBack);
+        database.getFileManager().renameFile(componentName, file.getComponentName());
+      }
+      throw e;
+    }
 
     database.getFileManager().renameFile(componentName, newComponentName);
-    componentName = newComponentName;
+
+    // Saved with the schema that names the file anew (issue #14585)
+    if (!formerFileName.equals(file.getFileName()))
+      database.getSchema().getEmbedded().addFormerFileName(file.getFileId(), formerFileName);
   }
 
   public PaginatedComponentFile getComponentFile() {
@@ -190,6 +282,34 @@ public abstract class PaginatedComponent extends Component {
   }
 
   /**
+   * Takes over, from the component this one replaces on a schema reload, the state that has to survive the swap
+   * (issue #9835). A reload builds a NEW instance for the same file while transactions that resolved the previous one
+   * keep running on it, so anything those transactions reserved lives in the previous instance only, and a fresh
+   * instance starting from the file would hand it out a second time.
+   * <p>
+   * The reservation counter is SHARED rather than copied: a copy is a snapshot, and a transaction allocating through
+   * the retired instance between the copy and the publication would take a number the replacement then reissues.
+   * Shared, both instances advance one sequence whatever the interleaving, and it is never lowered - the counter this
+   * instance seeded from the file size is folded in with the same monotone raise {@link #updatePageCount(int)} uses.
+   * The committed page count is raised the same way, as it always was on this path.
+   * <p>
+   * The knowledge of WHAT must survive lives here, next to the fields, rather than in the schema loader: a subclass
+   * that keeps allocator state of its own extends this method, and a field added later is not silently dropped by a
+   * loader that enumerates what to carry. Must be called before this instance is published; calling it with this
+   * very instance is a no-op.
+   */
+  public void carryOverFrom(final PaginatedComponent previous) {
+    if (previous == null || previous == this)
+      return;
+
+    final AtomicInteger shared = previous.reservedPageCounter;
+    shared.accumulateAndGet(reservedPageCounter.get(), Math::max);
+    reservedPageCounter = shared;
+
+    updatePageCount(previous.getCommittedPageCount());
+  }
+
+  /**
    * The committed page count, ignoring the calling thread's transaction-local counter that {@link #getTotalPages()}
    * answers with first. What a component replacing this one on a schema reload has to carry over.
    */
@@ -205,6 +325,24 @@ public abstract class PaginatedComponent extends Component {
         return txPageCounter;
     }
     return pageCount.get();
+  }
+
+  /**
+   * How many pages a READ in the calling thread's transaction may find: the committed ones, and the ones the transaction allocated
+   * past them. {@link #getTotalPages()} answers with the transaction's own counter once it allocated a page, and that counter stops
+   * at the last page the transaction allocated, while other transactions commit pages past it (page numbers are reserved for each
+   * transaction from one shared counter). A read bounded by it stopped short of their records (issue #11787). Allocation keeps
+   * asking {@link #getTotalPages()}.
+   */
+  public int getReadablePageCount() {
+    final int committed = pageCount.get();
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null) {
+      final Integer txPageCounter = tx.getPageCounter(fileId);
+      if (txPageCounter != null && txPageCounter > committed)
+        return txPageCounter;
+    }
+    return committed;
   }
 
   /**

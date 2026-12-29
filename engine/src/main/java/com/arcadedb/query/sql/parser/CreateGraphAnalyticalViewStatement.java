@@ -19,20 +19,15 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.CommandExecutionException;
-import com.arcadedb.graph.olap.GraphAnalyticalViewBuilder;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
-import com.arcadedb.graph.olap.GraphAnalyticalViewPersistence;
+import com.arcadedb.graph.olap.GraphAnalyticalViewCommands;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
-import com.arcadedb.security.SecurityDatabaseUser;
-import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.Arrays;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 public class CreateGraphAnalyticalViewStatement extends DDLStatement {
@@ -43,6 +38,7 @@ public class CreateGraphAnalyticalViewStatement extends DDLStatement {
   public Identifier[] edgeProperties;
   public String       updateModeStr;          // "OFF", "SYNCHRONOUS", "ASYNCHRONOUS"
   public int          compactionThreshold = -1; // -1 means not set (use default)
+  public Identifier[] cchWeights;               // weight properties to keep a contraction hierarchy for
   public boolean      ifNotExists  = false;
 
   public CreateGraphAnalyticalViewStatement() {
@@ -51,49 +47,21 @@ public class CreateGraphAnalyticalViewStatement extends DDLStatement {
   @Override
   public ResultSet executeDDL(final CommandContext context) {
     final DatabaseInternal database = context.getDatabase();
-    database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String viewName = name.getStringValue();
 
-    // Check if already exists
-    final JSONObject allGavs = database.getSchema().getExtension(GraphAnalyticalViewPersistence.EXTENSION_KEY);
-    if (allGavs != null && allGavs.has(viewName)) {
-      if (ifNotExists) {
-        final InternalResultSet result = new InternalResultSet();
-        final ResultInternal r = new ResultInternal();
-        r.setProperty("operation", "create graph analytical view");
-        r.setProperty("name", viewName);
-        r.setProperty("created", false);
-        result.add(r);
-        return result;
-      }
-      throw new CommandExecutionException("Graph Analytical View '" + viewName + "' already exists");
-    }
-
-    final String[] vtArray = toStringArray(vertexTypes);
-    final String[] etArray = toStringArray(edgeTypes);
-    final String[] propArray = toStringArray(properties);
-
-    // Build the view — the builder handles persistence via GraphAnalyticalViewPersistence.save()
-    final GraphAnalyticalViewBuilder builder = GraphAnalyticalView.builder(database).withName(viewName);
-    if (vtArray != null && vtArray.length > 0)
-      builder.withVertexTypes(vtArray);
-    if (etArray != null && etArray.length > 0)
-      builder.withEdgeTypes(etArray);
-    if (propArray != null && propArray.length > 0)
-      builder.withProperties(propArray);
-    final String[] edgePropArray = toStringArray(edgeProperties);
-    if (edgePropArray != null && edgePropArray.length > 0)
-      builder.withEdgeProperties(edgePropArray);
-    builder.withUpdateMode(resolveUpdateMode());
-    if (compactionThreshold >= 0)
-      builder.withCompactionThreshold(compactionThreshold);
-    builder.buildAsync();
+    // toStringArray() maps an empty array to null, so PROPERTIES () is kept explicitly: it copies no vertex properties
+    // while an omitted clause copies all (issue #9831)
+    final String[] propertyArray = properties == null ? null : properties.length == 0 ? new String[0] : toStringArray(properties);
+    final GraphAnalyticalViewCommands.Definition definition = new GraphAnalyticalViewCommands.Definition(viewName,
+        toStringArray(vertexTypes), toStringArray(edgeTypes), propertyArray, toStringArray(edgeProperties), resolveUpdateMode(),
+        compactionThreshold, toStringArray(cchWeights));
+    final boolean created = GraphAnalyticalViewCommands.create(database, definition, ifNotExists) != null;
 
     final InternalResultSet result = new InternalResultSet();
     final ResultInternal r = new ResultInternal();
     r.setProperty("operation", "create graph analytical view");
     r.setProperty("name", viewName);
-    r.setProperty("created", true);
+    r.setProperty("created", created);
     result.add(r);
     return result;
   }
@@ -124,7 +92,7 @@ public class CreateGraphAnalyticalViewStatement extends DDLStatement {
       appendIdentifiers(params, builder, edgeTypes);
       builder.append(')');
     }
-    if (properties != null && properties.length > 0) {
+    if (properties != null) {
       builder.append(" PROPERTIES (");
       appendIdentifiers(params, builder, properties);
       builder.append(')');
@@ -139,18 +107,15 @@ public class CreateGraphAnalyticalViewStatement extends DDLStatement {
       builder.append(" UPDATE MODE ").append(mode.name());
     if (compactionThreshold >= 0)
       builder.append(" COMPACTION THRESHOLD ").append(compactionThreshold);
+    if (cchWeights != null && cchWeights.length > 0) {
+      builder.append(" CCH (");
+      appendIdentifiers(params, builder, cchWeights);
+      builder.append(')');
+    }
   }
 
   private GraphAnalyticalView.UpdateMode resolveUpdateMode() {
-    if (updateModeStr != null) {
-      try {
-        return GraphAnalyticalView.UpdateMode.valueOf(updateModeStr.toUpperCase(Locale.ROOT));
-      } catch (final IllegalArgumentException e) {
-        throw new CommandExecutionException(
-            "Unknown update mode: '" + updateModeStr + "'. Valid values: OFF, SYNCHRONOUS, ASYNCHRONOUS");
-      }
-    }
-    return GraphAnalyticalView.UpdateMode.OFF;
+    return updateModeStr != null ? GraphAnalyticalViewCommands.parseUpdateMode(updateModeStr) : GraphAnalyticalView.UpdateMode.OFF;
   }
 
   private static void appendIdentifiers(final Map<String, Object> params, final StringBuilder builder, final Identifier[] ids) {
@@ -180,6 +145,7 @@ public class CreateGraphAnalyticalViewStatement extends DDLStatement {
     result.edgeProperties = copyIdentifiers(edgeProperties);
     result.updateModeStr = updateModeStr;
     result.compactionThreshold = compactionThreshold;
+    result.cchWeights = copyIdentifiers(cchWeights);
     result.ifNotExists = ifNotExists;
     return result;
   }
@@ -188,7 +154,8 @@ public class CreateGraphAnalyticalViewStatement extends DDLStatement {
    * The array fields are wrapped in {@code Arrays.asList()} rather than compared as-is: {@code Object[].equals()}
    * is reference identity, so two structurally-equal arrays from an original and its {@code copy()} would never
    * compare equal otherwise. {@code null} is normalized to an empty list so a never-set clause does not need special
-   * casing.
+   * casing, except for {@code properties}: there no clause copies every vertex property and {@code PROPERTIES ()}
+   * copies none, so the two must not compare equal (issue #9831).
    */
   @Override
   protected Object[] getIdentityElements() {
@@ -196,8 +163,9 @@ public class CreateGraphAnalyticalViewStatement extends DDLStatement {
         name,
         vertexTypes == null ? List.of() : Arrays.asList(vertexTypes),
         edgeTypes == null ? List.of() : Arrays.asList(edgeTypes),
-        properties == null ? List.of() : Arrays.asList(properties),
+        properties == null ? null : Arrays.asList(properties),
         edgeProperties == null ? List.of() : Arrays.asList(edgeProperties),
-        updateModeStr, compactionThreshold, ifNotExists };
+        updateModeStr, compactionThreshold, ifNotExists,
+        cchWeights == null ? List.of() : Arrays.asList(cchWeights) };
   }
 }

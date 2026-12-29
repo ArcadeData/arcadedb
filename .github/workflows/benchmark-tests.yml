@@ -8,6 +8,9 @@ on:
 jobs:
   setup:
     runs-on: ubuntu-latest
+    # A full lane takes about 2h15m. Fail well before GitHub's 6h default, so a hung or runaway benchmark ends with a
+    # clear timeout instead of a run that looks stuck for the whole afternoon.
+    timeout-minutes: 240
     permissions:
       contents: write
       packages: write
@@ -17,27 +20,30 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Ensure SHA pinned actions
-        uses: zgosalvez/github-actions-ensure-sha-pinned-actions@62574f011e0d1967d555a862bd28a7abba8684fe # v5.0.9
+        uses: zgosalvez/github-actions-ensure-sha-pinned-actions@b1c29001515a670b71d489c8165e7ce1c27fd27a # v5.0.12
       - name: Run pre-commit
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13.0"
+          python-version: "3.13"
           cache: "pip"
       - uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: 21
 
-      - name: Cache local Maven repository
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Maven repository cache
+        # Read-only: only mvn-test.yml's build-and-package writes this cache, from main (see the comment there).
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
           restore-keys: |
-            ${{ runner.os }}-maven-
+            ${{ runner.os }}-m2-
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -53,16 +59,24 @@ jobs:
       - name: Run Benchmark Unit Tests with Coverage
         # pom.xml now excludes @Tag("benchmark") by default (issue #5697); clear excludedGroups here
         # so -Dgroups=benchmark still selects the benchmark-tagged tests this lane exists to run.
-        run: ./mvnw verify --batch-mode --errors --fail-never --show-version -Dgroups=benchmark -DexcludedGroups= -Dsurefire.includes=**/*Benchmark.java
+        #
+        # -Dmaven.test.failure.ignore=true is NOT redundant with --fail-never (see the unit-tests lane in
+        # mvn-test.yml): --fail-never keeps the reactor going, but the failed module still halts at `test`
+        # and never packages its jar. One failing engine benchmark then left no engine jar in the reactor, and
+        # arcadedb-package added a second, unrelated-looking BUILD FAILURE on top of the real one: "Error adding
+        # file 'arcadedb-engine:jar' to archive: engine/target/classes isn't a file" (runs 41860688140,
+        # 42429450532, 43657847111), which reads as a broken build rather than as a failing benchmark. The
+        # Tests Reporter below reads the surefire XML and still fails the job on exactly the same failures.
+        run: ./mvnw verify --batch-mode --errors --fail-never --show-version -Dmaven.test.failure.ignore=true -Dgroups=benchmark -DexcludedGroups= -Dsurefire.includes=**/*Benchmark.java
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Tests Reporter
-        uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2 # v3.0.0
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         if: success() || failure()
         with:
-          name: IT Tests Report
-          path: "**/failsafe-reports/TEST*.xml"
+          name: Benchmark Tests Report
+          path: "**/surefire-reports/TEST*.xml"
           list-tests: "failed"
           list-suites: "failed"
           reporter: java-junit

@@ -21,10 +21,14 @@ package com.arcadedb.mcp;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.mcp.MCPDispatcher.MCPResponse;
+import com.arcadedb.server.http.handler.ResponseHeap;
+import com.arcadedb.server.security.ServerSecurity;
+import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.io.BufferedReader;
@@ -40,6 +44,13 @@ import java.util.logging.Level;
  * Owns the stdio envelope only; all protocol routing lives in {@link MCPDispatcher}.
  */
 public class MCPStdioServer {
+  // What "list queries" names as the client of a tool call: the process at the other end of the pipe has no address (issue #9962)
+  static final RunningQuery.Client STDIO_CLIENT = new RunningQuery.Client(null, "stdio");
+
+  static final String MISSING_ROOT_PASSWORD_MESSAGE =
+      GlobalConfiguration.SERVER_ROOT_PASSWORD.getKey() + " or " + GlobalConfiguration.SERVER_ROOT_PASSWORD_PATH.getKey()
+          + " must be set for MCP stdio mode";
+
   private final MCPDispatcher      dispatcher;
   private final ServerSecurityUser user;
   private final InputStream        input;
@@ -58,16 +69,46 @@ public class MCPStdioServer {
     final PrintStream mcpOut = System.out;
     System.setOut(System.err);
 
-    final String rootPassword = GlobalConfiguration.SERVER_ROOT_PASSWORD.getValueAsString();
-    if (rootPassword == null || rootPassword.isEmpty()) {
-      System.err.println("ERROR: arcadedb.server.rootPassword must be set for MCP stdio mode");
+    final ContextConfiguration configuration = new ContextConfiguration();
+    final String rootPassword;
+    try {
+      rootPassword = resolveRootPassword(configuration);
+    } catch (final ServerSecurityException e) {
+      System.err.println("ERROR: " + e.getMessage());
+      System.exit(1);
+      return;
+    }
+    if (rootPassword == null) {
+      System.err.println("ERROR: " + MISSING_ROOT_PASSWORD_MESSAGE);
       System.exit(1);
       return;
     }
 
-    final int status = startup(new ArcadeDBServer(new ContextConfiguration()), rootPassword, System.in, mcpOut);
+    final int status = startup(new ArcadeDBServer(configuration), rootPassword, System.in, mcpOut);
     if (status != 0)
       System.exit(status);
+  }
+
+  /**
+   * The root password this process authenticates with: {@code arcadedb.server.rootPassword}, or - when that is not set - the content of
+   * the file {@code arcadedb.server.rootPasswordPath} names, the way {@code ServerSecurity} reads it to create the root user (issue
+   * #10478). A server configured the recommended way keeps the password in a file (a mounted Secret) so that it never appears on a
+   * command line, and that server must be able to run in this mode too.
+   *
+   * @return the password, or {@code null} when neither setting holds one
+   *
+   * @throws ServerSecurityException if the file is named but cannot be read, or is empty
+   */
+  static String resolveRootPassword(final ContextConfiguration configuration) {
+    final String rootPassword = configuration.getValueAsString(GlobalConfiguration.SERVER_ROOT_PASSWORD);
+    if (rootPassword != null && !rootPassword.isEmpty())
+      return rootPassword;
+
+    // An empty path is "not set" here, where the server takes any non-null path as authoritative and fails on an empty one: a launcher
+    // that always passes -Darcadedb.server.rootPasswordPath= (a container entrypoint, a client config) gets the same message as one
+    // that sets neither setting, which names both, instead of an error about a file called ''
+    final String rootPasswordPath = configuration.getValueAsString(GlobalConfiguration.SERVER_ROOT_PASSWORD_PATH);
+    return rootPasswordPath != null && !rootPasswordPath.isEmpty() ? ServerSecurity.readRootPasswordFile(rootPasswordPath) : null;
   }
 
   /**
@@ -103,10 +144,9 @@ public class MCPStdioServer {
 
       final ServerSecurityUser user = server.getSecurity().authenticate("root", rootPassword, null);
 
-      new MCPStdioServer(server, config, user, in, out).run();
-      return 0;
+      return new MCPStdioServer(server, config, user, in, out).run() ? 0 : 1;
 
-    } catch (final Exception e) {
+    } catch (final Exception | StackOverflowError e) {
       System.err.println("ERROR: " + e.getMessage());
       e.printStackTrace(System.err);
       return 1;
@@ -115,7 +155,11 @@ public class MCPStdioServer {
     }
   }
 
-  public void run() {
+  /**
+   * @return {@code true} when the loop ended on EOF (stdin closed), {@code false} when it ended on an I/O failure, so
+   * the caller can report a transport that died mid-session differently from a clean shutdown (issue #8039).
+   */
+  public boolean run() {
     final BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
     try {
       String line;
@@ -123,8 +167,9 @@ public class MCPStdioServer {
         if (line.isBlank())
           continue;
 
-        try {
-          final String response = dispatch(line.trim());
+        // The heap the answer takes, charged to the budget the queries share until it has been written
+        try (final ResponseHeap heap = new ResponseHeap(MCPDispatcher.HEAP_OPERATION)) {
+          final String response = dispatch(line.trim(), heap);
           if (response != null) {
             output.println(response);
             output.flush();
@@ -134,29 +179,40 @@ public class MCPStdioServer {
           final String errorResponse = jsonRpcError(null, -32700, "Parse error: " + e.getMessage());
           output.println(errorResponse);
           output.flush();
+        } catch (final StackOverflowError e) {
+          // The line cannot be processed: it is answered, and the loop goes on with the next line
+          LogManager.instance().log(this, Level.WARNING, "MCP stdio error: %s", MCPDispatcher.NESTING_TOO_DEEP_MESSAGE);
+          output.println(jsonRpcError(null, -32603, "Internal error: " + MCPDispatcher.NESTING_TOO_DEEP_MESSAGE));
+          output.flush();
         }
       }
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "MCP stdio error: %s", e.getMessage());
+      return false;
     }
+    return true;
   }
 
   /**
    * Dispatches one newline-delimited message, which MCP 2025-03-26 allows to be either a single JSON-RPC
    * object or a batch array. Returns the line to write back, or null when there is nothing to answer.
    */
-  private String dispatch(final String line) {
+  private String dispatch(final String line, final ResponseHeap heap) {
     if (line.charAt(0) == '[') {
       final JSONArray batch = new JSONArray(line);
       if (batch.isEmpty())
         return jsonRpcError(null, -32600, "Invalid Request: empty batch");
 
-      final JSONArray responses = dispatcher.dispatchBatch(batch, user);
+      final MCPResponse refusal = dispatcher.refuseBatch(batch, user);
+      if (refusal != null)
+        return refusal.json().toString();
+
+      final JSONArray responses = dispatcher.dispatchBatch(batch, user, STDIO_CLIENT, heap);
       // A batch containing only notifications and/or responses produces no output.
       return responses.isEmpty() ? null : responses.toString();
     }
 
-    final MCPResponse response = dispatcher.dispatch(new JSONObject(line), user);
+    final MCPResponse response = dispatcher.dispatch(new JSONObject(line), user, STDIO_CLIENT, heap);
 
     // A null body is a one-way notification or response, which is written back as nothing at all.
     return response.json() == null ? null : response.json().toString();

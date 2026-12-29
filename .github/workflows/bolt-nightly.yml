@@ -22,18 +22,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: 21
 
-      - name: Cache local Maven repository
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Maven repository cache
+        # Read-only: only mvn-test.yml's build-and-package writes this cache, from main (see the comment there).
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
           restore-keys: |
-            ${{ runner.os }}-maven-
+            ${{ runner.os }}-m2-
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -46,6 +49,24 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # Every e2e container imports this database when it starts, and the server exits when the download fails: one of the
+      # many downloads of a run failing was enough to turn an e2e job red. Downloaded once, kept in the cache from then on,
+      # and handed to the e2e jobs with the image. A new version of the file needs a new checksum and a new cache key
+      - name: Restore the e2e dataset
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/OpenBeer.gz
+          key: e2e-dataset-openbeer-v1
+
+      # Never fails the build, which the jobs that do not need the file depend on too: without it, the e2e servers download
+      # it themselves
+      - name: Download the e2e dataset
+        run: |
+          verified() { echo "65dae3b7f1db115666e63b4855dd6224064c8be531ee034e301d201309cc8c53  /tmp/OpenBeer.gz" | sha256sum --check --status; }
+          verified || curl -fsSL --retry 8 --retry-all-errors --connect-timeout 20 --max-time 120 --retry-max-time 300 \
+            -o /tmp/OpenBeer.gz https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz || true
+          verified || { rm -f /tmp/OpenBeer.gz; echo "::warning::No verified copy of the e2e dataset: the e2e servers download it"; }
+
       - name: Save docker image
         run: docker save arcadedata/arcadedb:latest > /tmp/arcadedb-image.tar
 
@@ -53,10 +74,12 @@ jobs:
       # another one. The Actions cache is a fixed 10 GB per repository with LRU eviction, so a run-scoped
       # entry could be evicted before the consuming job restored it (#5672).
       - name: Upload docker image
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arcadedb-docker-image
-          path: /tmp/arcadedb-image.tar
+          path: |
+            /tmp/arcadedb-image.tar
+            /tmp/OpenBeer.gz
           retention-days: 1
           # Docker layers are already compressed; a second pass costs minutes and saves almost nothing.
           compression-level: 0
@@ -67,7 +90,7 @@ jobs:
         run: tar -czf /tmp/arcadedb-m2.tgz -C ~/.m2/repository com/arcadedb
 
       - name: Upload ArcadeDB Maven artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arcadedb-maven-artifacts
           path: /tmp/arcadedb-m2.tgz
@@ -94,13 +117,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up JDK 21
-        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: only mvn-test.yml's build-and-package writes this cache, from main (see the comment there).
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
+
       - name: Download ArcadeDB Maven artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-maven-artifacts
           path: /tmp
@@ -109,14 +143,16 @@ jobs:
           mkdir -p ~/.m2/repository
           tar -xzf /tmp/arcadedb-m2.tgz -C ~/.m2/repository
       - name: Download docker image
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-docker-image
           path: /tmp
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Run Bolt suite against pinned driver
@@ -138,7 +174,7 @@ jobs:
             -o "bolt-matrix-java-${{ matrix.version }}.json"
       - name: Upload cell result
         if: success() || failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bolt-matrix-java-${{ matrix.version }}
           path: bolt-matrix-java-*.json
@@ -154,18 +190,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
       - name: Download docker image
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-docker-image
           path: /tmp
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Run Bolt suite against pinned driver
@@ -193,7 +231,7 @@ jobs:
             -o "bolt-matrix-javascript-${{ matrix.driver-version }}.json"
       - name: Upload cell result
         if: success() || failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bolt-matrix-javascript-${{ matrix.driver-version }}
           path: bolt-matrix-javascript-*.json
@@ -209,18 +247,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13.0"
+          python-version: "3.13"
       - name: Setup UV package manager
         run: curl -LsSf https://astral.sh/uv/install.sh | sh
       - name: Download docker image
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-docker-image
           path: /tmp
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
       - name: Run Bolt suite against pinned driver
         working-directory: e2e-python
         run: |
@@ -241,7 +281,7 @@ jobs:
             -o "bolt-matrix-python-${{ matrix.driver-version }}.json"
       - name: Upload cell result
         if: success() || failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bolt-matrix-python-${{ matrix.driver-version }}
           path: bolt-matrix-python-*.json
@@ -257,18 +297,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "10.0"
       - name: Download docker image
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-docker-image
           path: /tmp
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Run Bolt suite against pinned driver
@@ -292,7 +334,7 @@ jobs:
             -o "bolt-matrix-csharp-${{ matrix.driver-version }}.json"
       - name: Upload cell result
         if: success() || failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bolt-matrix-csharp-${{ matrix.driver-version }}
           path: bolt-matrix-csharp-*.json
@@ -309,19 +351,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: "e2e-go/go.mod"
           cache-dependency-path: "e2e-go/go.sum"
       - name: Download docker image
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arcadedb-docker-image
           path: /tmp
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Verify keytool is available (required by TLS scenarios)
@@ -348,7 +392,7 @@ jobs:
             -o "bolt-matrix-go-${{ matrix.driver-version }}.json"
       - name: Upload cell result
         if: success() || failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bolt-matrix-go-${{ matrix.driver-version }}
           path: bolt-matrix-go-*.json
@@ -363,11 +407,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Download all cell artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: cells
           pattern: bolt-matrix-*
@@ -386,7 +430,7 @@ jobs:
           has_failures=$(python3 -c "import json; print(str(json.load(open('bolt-compat-matrix.json'))['has_failures']).lower())")
           echo "has-failures=${has_failures}" >> "$GITHUB_OUTPUT"
       - name: Upload compatibility matrix
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bolt-compat-matrix
           path: bolt-compat-matrix.json
@@ -403,7 +447,7 @@ jobs:
       issues: write
     steps:
       - name: Download compatibility matrix
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           name: bolt-compat-matrix
@@ -494,13 +538,13 @@ jobs:
           ref: main
           fetch-depth: 0
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install conformance tooling deps
         run: pip install -r bolt/conformance/requirements.txt
       - name: Download compatibility matrix
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           name: bolt-compat-matrix

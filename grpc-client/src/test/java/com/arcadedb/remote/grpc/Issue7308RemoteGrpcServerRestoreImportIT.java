@@ -26,6 +26,7 @@ import com.arcadedb.server.grpc.BackupInfo;
 import com.arcadedb.server.grpc.ImportProgress;
 import com.arcadedb.server.grpc.RestoreProgress;
 import com.arcadedb.utility.FileUtils;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -38,6 +39,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -113,7 +115,7 @@ class Issue7308RemoteGrpcServerRestoreImportIT extends BaseGrpcClientServerTest 
     for (final String database : databasesToDrop) {
       try {
         if (getServer(0).existsDatabase(database))
-          getServer(0).getDatabase(database).getEmbedded().drop();
+          getServer(0).getDatabaseForOperator(database).getEmbedded().drop();
       } catch (final Exception ignore) {
         // best-effort
       }
@@ -144,14 +146,14 @@ class Issue7308RemoteGrpcServerRestoreImportIT extends BaseGrpcClientServerTest 
     databasesToDrop.add(target);
 
     final String archive = triggerBackupAndGetFileName();
-    final long sourceCount = getServer(0).getDatabase(getDatabaseName()).countType(VERTEX1_TYPE_NAME, false);
+    final long sourceCount = getServer(0).getDatabaseForOperator(getDatabaseName()).countType(VERTEX1_TYPE_NAME, false);
 
     final List<RestoreProgress> events = new ArrayList<>();
     client.restoreBackup(getDatabaseName(), archive, target, false, events::add);
 
     assertThat(events).isNotEmpty();
     assertThat(events.getLast().getCompleted()).isTrue();
-    assertThat(getServer(0).getDatabase(target).countType(VERTEX1_TYPE_NAME, false)).isEqualTo(sourceCount);
+    assertThat(getServer(0).getDatabaseForOperator(target).countType(VERTEX1_TYPE_NAME, false)).isEqualTo(sourceCount);
   }
 
   @Test
@@ -160,7 +162,7 @@ class Issue7308RemoteGrpcServerRestoreImportIT extends BaseGrpcClientServerTest 
     databasesToDrop.add(target);
 
     final Path archive = backupPath(triggerBackupAndGetFileName());
-    final long sourceCount = getServer(0).getDatabase(getDatabaseName()).countType(VERTEX1_TYPE_NAME, false);
+    final long sourceCount = getServer(0).getDatabaseForOperator(getDatabaseName()).countType(VERTEX1_TYPE_NAME, false);
 
     final List<RestoreProgress> events = new ArrayList<>();
     client.restoreDatabase(target, "file://" + archive.toAbsolutePath(), events::add);
@@ -170,7 +172,7 @@ class Issue7308RemoteGrpcServerRestoreImportIT extends BaseGrpcClientServerTest 
     assertThat(events).hasSizeGreaterThan(1);
     assertThat(events.getFirst().getCompleted()).isFalse();
     assertThat(events.getLast().getCompleted()).isTrue();
-    assertThat(getServer(0).getDatabase(target).countType(VERTEX1_TYPE_NAME, false)).isEqualTo(sourceCount);
+    assertThat(getServer(0).getDatabaseForOperator(target).countType(VERTEX1_TYPE_NAME, false)).isEqualTo(sourceCount);
   }
 
   /**
@@ -231,6 +233,11 @@ class Issue7308RemoteGrpcServerRestoreImportIT extends BaseGrpcClientServerTest 
     assertThatThrownBy(() -> client.restoreDatabase(target, "file://" + archive.toAbsolutePath(), progress -> {
       throw new IllegalStateException("callback blew up");
     })).isInstanceOf(IllegalStateException.class).hasMessage("callback blew up");
+
+    // Abandoning the stream stops the reporting, not the restore, which runs to its end on the server. Left running, it is still
+    // creating its temporary database while this test is torn down and the next one starts (#16068). The target is registered last.
+    Awaitility.await("the abandoned restore ends on the server").atMost(60, TimeUnit.SECONDS)
+        .until(() -> getServer(0).existsDatabase(target));
   }
 
   /** The progress callback is optional: a caller that only wants the outcome passes null. */

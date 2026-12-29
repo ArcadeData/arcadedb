@@ -23,7 +23,9 @@ import com.arcadedb.function.FunctionArity;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
 
@@ -81,6 +83,11 @@ public interface Procedure {
    * Example: For merge.relationship, this would return ["rel"].
    * For algo.dijkstra, this would return ["path", "weight"].
    * </p>
+   * <p>
+   * An empty list (or {@code null}) declares a void procedure, as in Neo4j: Cypher's {@code CALL} step runs it once per input
+   * row, drains and closes its stream, discarding whatever rows it holds, and passes the input row on unchanged when another
+   * clause follows (issue #13537). A procedure whose rows matter must therefore declare the fields they carry.
+   * </p>
    *
    * @return list of yield field names
    */
@@ -104,6 +111,22 @@ public interface Procedure {
    * would then attempt its write after that auto-opened transaction had already closed. Every current write
    * procedure already satisfies this (e.g. by building a {@code List} and returning {@code list.stream()}, or
    * {@code Stream.of(result)} after the mutation completes).
+   * </p>
+   *
+   * <p>
+   * A read procedure whose stream knows its exact size ({@link java.util.Spliterator#SIZED}, as
+   * {@code IntStream.range(0, n).mapToObj(...)} or {@code list.stream()} do) may never be traversed: when the query
+   * only counts the rows ({@code CALL ... YIELD ... RETURN count(*)}), the {@code CALL} step takes the size and
+   * drops the stream (issue #9453). So a SIZED stream must hold exactly the rows the procedure means to yield, and
+   * must not rely on traversal for validation or side effects. Keep the size where the row count is cheap to know -
+   * build the stream from a precomputed array of ids rather than a {@code filter()}, which loses it.
+   * </p>
+   *
+   * <p>
+   * The caller closes the stream: Cypher's {@code CALL} step closes it when its rows run out or fail, and when the
+   * query's result set is closed with rows still unread (a {@code LIMIT}, a client that stops early; issue #10150). A
+   * procedure that holds something while its rows are read - heap charged to the query, a cursor, a lock - gives it
+   * back in {@link Stream#onClose(Runnable)}, which then runs whatever way the query ends.
    * </p>
    *
    * @param args     the procedure arguments (already evaluated)
@@ -179,6 +202,89 @@ public interface Procedure {
    */
   default void validateArgs(final Object[] args) {
     checkArity(args);
+  }
+
+  /**
+   * Returns the argument at {@code index}, or {@code defaultValue} when the caller passed {@code null} there or stopped
+   * short of it.
+   * <p>
+   * The reading half of the contract {@link #checkArity} checks: once the count is within bounds, a shorter array means
+   * the caller left out trailing arguments that are declared with a default - as APOC declares {@code config = {}} - so
+   * the slot carries that default rather than an index past the end of the array (issues #7427, #8102). An explicit
+   * {@code null} resolves to the same default as an absent argument: one rule for every procedure, where each procedure
+   * family used to keep a private helper of its own and they disagreed on it (issue #8124), and the rule under which a
+   * {@code null} in a defaulted slot can neither reach an unboxing nor a {@code toString()} as a
+   * {@code NullPointerException}.
+   *
+   * @param args         the arguments, already checked by {@link #validateArgs}
+   * @param index        the position of the argument
+   * @param defaultValue the value of an absent or {@code null} argument
+   */
+  default Object argOrDefault(final Object[] args, final int index, final Object defaultValue) {
+    final Object value = index < args.length ? args[index] : null;
+    return value != null ? value : defaultValue;
+  }
+
+  /**
+   * Returns the numeric argument at {@code index}, {@code defaultValue} when it is absent or {@code null} (see
+   * {@link #argOrDefault}), and refuses any other value naming the parameter, where a cast used to surface as a bare
+   * {@code ClassCastException} and a lenient read silently answered with the default.
+   *
+   * @param paramName the parameter name the error message reports
+   *
+   * @throws IllegalArgumentException when the argument is neither a number nor {@code null}
+   */
+  default Number optionalNumberArg(final Object[] args, final int index, final String paramName, final Number defaultValue) {
+    final Object value = argOrDefault(args, index, defaultValue);
+    if (value == null || value instanceof Number)
+      // null only when the declared default is null: the caller decides what an absent number means
+      return (Number) value;
+    throw new IllegalArgumentException(
+        getName() + "(): " + paramName + " must be a number, got " + value.getClass().getSimpleName());
+  }
+
+  /**
+   * Returns the numeric argument at {@code index}, which has no default, and refuses a {@code null} or any other value naming the
+   * parameter: an unchecked cast surfaced a non-number as a bare {@code ClassCastException} and a {@code null} as a
+   * {@code NullPointerException} at the first unboxing, both answered as server errors (issue #12847).
+   *
+   * @param paramName the parameter name the error message reports
+   *
+   * @throws IllegalArgumentException when the argument is {@code null}, absent or not a number
+   */
+  default Number requiredNumberArg(final Object[] args, final int index, final String paramName) {
+    final Number value = optionalNumberArg(args, index, paramName, null);
+    if (value == null)
+      throw new IllegalArgumentException(getName() + "(): " + paramName + " cannot be null");
+    return value;
+  }
+
+  /**
+   * Returns the map argument at {@code index}, the empty map when it is absent or {@code null} (see
+   * {@link #argOrDefault}), and refuses any other value naming the parameter.
+   *
+   * @param paramName the parameter name the error message reports
+   *
+   * @throws IllegalArgumentException when the argument is neither a map nor {@code null}
+   */
+  @SuppressWarnings("unchecked")
+  default Map<String, Object> optionalMapArg(final Object[] args, final int index, final String paramName) {
+    final Object value = argOrDefault(args, index, null);
+    if (value == null)
+      return Collections.emptyMap();
+    if (value instanceof Map<?, ?> map)
+      return (Map<String, Object>) map;
+    throw new IllegalArgumentException(
+        getName() + "(): " + paramName + " must be a map, got " + value.getClass().getSimpleName());
+  }
+
+  /**
+   * Whether the procedure commits transactions of its own while it runs, as {@code apoc.periodic.iterate} does a batch at a time (issue #14009). A statement that
+   * calls one runs once, in the implicit transaction of the call, as a {@code CALL { ... } IN TRANSACTIONS} statement does: a retry of the whole statement after a
+   * conflict would apply the committed batches twice, and the procedure needs the implicit transaction to commit what the statement wrote before it.
+   */
+  default boolean commitsInBatches() {
+    return false;
   }
 
   /**
