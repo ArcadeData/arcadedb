@@ -397,6 +397,9 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
       source.getSchema().createEdgeType("LocalHolds");
       source.getSchema().createVertexType("LinkedOwner");
       source.getSchema().createEdgeType("Owns");
+      // A NAME THE TWO DATABASES HAVE
+      target.getSchema().createEdgeType("Shares");
+      source.getSchema().createEdgeType("Shares");
       DatabaseLinks.create(source, TARGET);
 
       final RID[] records = new RID[4];
@@ -417,15 +420,20 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
           final MutableVertex owner = source.newVertex("LinkedOwner").set("name", owned.getString("name")).save();
           owner.newEdge("Owns", owned);
           owner.newEdge("Holds", owned);
+          owner.newEdge("Shares", owned);
         }
       });
-      target.transaction(() -> records[3] = target.lookupByRID(records[1], true).asVertex().modify()
-          .newEdge("SoldBy", DatabaseLinks.newRID(target, getDatabaseName(), records[2])).getIdentity());
+      target.transaction(() -> {
+        final MutableVertex prototype = target.lookupByRID(records[1], true).asVertex().modify();
+        final RID order = DatabaseLinks.newRID(target, getDatabaseName(), records[2]);
+        records[3] = prototype.newEdge("SoldBy", order).getIdentity();
+        prototype.newEdge("Shares", order);
+      });
 
       final JSONObject read = new JSONObject().put("access", new JSONArray().put("readRecord"));
       final JSONObject none = new JSONObject().put("access", new JSONArray());
       security.saveGroup(TARGET, GROUP, new JSONObject().put("access", new JSONArray())
-          .put("types", new JSONObject().put("*", read).put("SecretBike", none).put("SoldBy", none)));
+          .put("types", new JSONObject().put("*", read).put("SecretBike", none).put("SoldBy", none).put("Shares", none)));
       security.refreshAllDatabasePermissions();
       createUser("linkboth", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin")).put(TARGET, new JSONArray().put(GROUP)));
       createUser("linksource", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin")));
@@ -467,6 +475,36 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
       for (final String user : new String[] { "linkboth", "linksource" })
         assertThat(query(user, PASSWORD, "cypher", "MATCH (o:LinkedOrder) WHERE (o)<-[:SoldBy]-(:SecretBike) RETURN o.name AS name")).as(
             user).doesNotContain("\"order\"");
+
+      // A TYPE ONLY THE LINKED DATABASE HAS IS REFUSED BY ITS NAME, WHATEVER THE GRAPH HOLDS
+      for (final String order : new String[] { "order", "plain" }) {
+        final String anchor = "MATCH (o:LinkedOrder {name: '" + order + "'}) ";
+        final int incoming = order.equals("order") ? 1 : 0;
+        for (final String pattern : new String[] { "RETURN COUNT { (o)<-[:SoldBy]-() } AS c", "RETURN COUNT { (o)-[:SoldBy]-() } AS c",
+            "WHERE EXISTS { (o)<-[:SoldBy]-() } RETURN count(o) AS c", "WHERE (o)<-[:SoldBy]-() RETURN count(o) AS c",
+            "RETURN size([(o)<-[:SoldBy]-() | o]) AS c", "MATCH (o)<-[:SoldBy]-() RETURN count(*) AS c" }) {
+          assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, "cypher", anchor + pattern)).as(anchor + pattern).startsWith("200")
+              .contains("\"c\":" + incoming);
+          assertThat(query("linkboth", PASSWORD, "cypher", anchor + pattern)).as(anchor + pattern).startsWith("403");
+          // THE EDGES OF A DATABASE THE CALLER MAY NOT ACCESS ARE NOT THERE
+          assertThat(query("linksource", PASSWORD, "cypher", anchor + pattern)).as(anchor + pattern).startsWith("200").contains("\"c\":0");
+        }
+        for (final String pattern : new String[] { "WHERE NOT EXISTS { (o)<-[:SoldBy]-() } RETURN count(o) AS c",
+            "WHERE NOT EXISTS { (o)-[:Holds]->(:SecretBike) } RETURN count(o) AS c",
+            "WHERE NOT (o)-[:Holds]->(:SecretBike) RETURN count(o) AS c", "MATCH (o)-[:Holds]->(b:!SecretBike) RETURN count(b) AS c",
+            "MATCH (o)-[:Holds]->(b:Bike&!SecretBike) RETURN count(b) AS c", "UNWIND ['" + DatabaseLinks.newRID(source, TARGET, records[0])
+            + "'] AS rid MATCH (n:SecretBike) WHERE id(n) = rid RETURN count(n) AS c" })
+          assertThat(query("linkboth", PASSWORD, "cypher", anchor + pattern)).as(anchor + pattern).startsWith("403");
+
+        // A NAME THE TWO DATABASES HAVE IS REFUSED ONLY WHEN THE RECORDS OF THE LINKED ONE ARE MET
+        for (final String pattern : new String[] { "RETURN COUNT { (o)<-[:Shares]-() } AS c",
+            "WHERE EXISTS { (o)<-[:Shares]-() } RETURN count(o) AS c" }) {
+          assertThat(query("linkboth", PASSWORD, "cypher", anchor + pattern)).as(anchor + pattern).startsWith(incoming == 1 ? "403" : "200");
+          assertThat(query("linksource", PASSWORD, "cypher", anchor + pattern)).as(anchor + pattern).startsWith("200").contains("\"c\":1");
+        }
+        assertThat(query("linkboth", PASSWORD, "cypher",
+            "MATCH (o:LinkedOwner {name: '" + order + "'}) RETURN COUNT { (o)-[:Shares]->() } AS c")).startsWith("200").contains("\"c\":1");
+      }
 
       // A WALK OF ANY LENGTH LOADS WHAT IT GOES THROUGH, AND ASKS FOR THE LABEL OF ITS END EVEN WHEN NOTHING CARRIES IT
       for (final String order : new String[] { "order", "plain" })

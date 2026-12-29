@@ -47,6 +47,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 import java.util.function.IntPredicate;
 import java.util.function.Supplier;
@@ -784,6 +785,44 @@ public final class DatabaseLinks {
         if (edgeType != null && type.instanceOf(edgeType))
           return true;
     return false;
+  }
+
+  /**
+   * Asks for the grant to read the types {@code typeNames}, subtypes included, that only the linked databases have, as a type of this
+   * database is asked for: before anything is read, so the refusal does not depend on what is there. A name this database has too is left
+   * out, because a query that stays here needs no grant elsewhere: it is refused when a record of the linked one is met. A database that is
+   * not open, or the user may not access, is not asked.
+   *
+   * @throws SecurityException when the current user may not read one of the types
+   */
+  public static void checkReadableElsewhere(final DatabaseInternal source, final String[] typeNames) {
+    if (!hasLinks(source) || currentUser(source) == null)
+      return;
+    for (final String typeName : typeNames)
+      if (source.getSchema().getTypeOrNull(typeName) == null)
+        visitTypeInLinkedDatabases(source, typeName, SecurityHelper::checkReadOnTypeAndSubTypes);
+  }
+
+  /** Whether the current user may read the types {@code typeNames}, subtypes included, in every linked database it may access. */
+  public static boolean areReadableElsewhere(final DatabaseInternal source, final String[] typeNames) {
+    if (!hasLinks(source) || currentUser(source) == null)
+      return true;
+    final boolean[] readable = { true };
+    for (final String typeName : typeNames)
+      visitTypeInLinkedDatabases(source, typeName, (target, type) -> readable[0] &= SecurityHelper.isReadable(target, type));
+    return readable[0];
+  }
+
+  private static void visitTypeInLinkedDatabases(final DatabaseInternal source, final String typeName,
+      final BiConsumer<DatabaseInternal, DocumentType> visitor) {
+    for (final DatabaseLink link : list(source))
+      if (targetOrNull(source, link.database()) instanceof DatabaseInternal target && canCurrentUserAccess(source, target))
+        readAsCaller(source, target, () -> {
+          final DocumentType type = target.getSchema().getTypeOrNull(typeName);
+          if (type != null)
+            visitor.accept(target, type);
+          return null;
+        });
   }
 
   /** Whether the current user of {@code database}, that has links, can meet entries of a database that is hidden from it. */
