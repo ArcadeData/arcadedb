@@ -84,6 +84,9 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("insertReservationBuckets", MARKED);
     CLASSIFICATION.put("insertReservationPages", MARKED);
     CLASSIFICATION.put("insertReservationSlots", MARKED);
+    // The heap the transaction is accounted for: one count, cut back to what it was when the statement began. What a record is accounted
+    // for on its own is journaled with the record
+    CLASSIFICATION.put("heap", MARKED);
     CLASSIFICATION.put("immutableRecordsCache", REBUILT);
     CLASSIFICATION.put("newRecordRIDs", REBUILT);
     CLASSIFICATION.put("unidirectionalEdgeChanges", REBUILT);

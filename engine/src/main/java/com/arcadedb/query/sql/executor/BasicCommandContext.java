@@ -23,6 +23,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
@@ -577,9 +578,14 @@ public class BasicCommandContext implements CommandContext {
     }
     synchronized (this) {
       if (queryHeapTracker == null)
-        queryHeapTracker = new QueryHeapTracker();
+        queryHeapTracker = new QueryHeapTracker(this::getTransactionHeapTracker);
       return queryHeapTracker;
     }
+  }
+
+  private QueryHeapTracker getTransactionHeapTracker() {
+    final TransactionContext tx = database != null ? database.getTransactionIfExists() : null;
+    return tx != null && tx.isActive() ? tx.getHeapTracker() : null;
   }
 
   /**

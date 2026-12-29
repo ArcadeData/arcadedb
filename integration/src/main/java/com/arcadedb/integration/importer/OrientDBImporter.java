@@ -714,7 +714,8 @@ public class OrientDBImporter {
 
           context.updatedDocuments.incrementAndGet();
 
-          if (pushedTransaction && context.updatedDocuments.get() > 0 && context.updatedDocuments.get() % batchSize == 0) {
+          if (pushedTransaction && context.updatedDocuments.get() > 0 && (context.updatedDocuments.get() % batchSize == 0
+              || ImporterTransactions.isBatchLarge(ownTx[0]))) {
             // Restored on failure: DatabaseContext#popIfNotLastTransaction() does not pop the outermost
             // transaction, so a commit() that fails here can leave it still active rather than popped, and the
             // finally block below needs txOpen true again to roll it back instead of leaking it (issue #8116)

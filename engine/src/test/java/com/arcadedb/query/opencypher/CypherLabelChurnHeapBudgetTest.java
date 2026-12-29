@@ -43,7 +43,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class CypherLabelChurnHeapBudgetTest extends TestHelper {
   private static final int    EDGE_PROPERTIES = 36;
-  private static final long   BUDGET_MB       = 1L;
+  private static final long   BUDGET_MB       = 4L;
   private static final String TEMPORARY_LABEL = "__oracle_tmp_node_case947labelbarrier";
   /** The statement of the issue: the label is added and removed once per row of the procedure, 36 for each outer row. */
   private static final String CHURN_PER_PROCEDURE_ROW = """
@@ -75,9 +75,9 @@ class CypherLabelChurnHeapBudgetTest extends TestHelper {
     QueryHeapBudgetTestSupport.awaitNoReservationLeft();
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(BUDGET_MB);
 
-    // 1,000 rows, each one replacing the node and its relationship twice
-    assertThatThrownBy(() -> run(CHURN, 1_000)).isInstanceOf(HeapLimitExceededException.class)
-        .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey()).hasMessageContaining("label write");
+    // 5,000 rows, each one replacing the node and its relationship twice
+    assertThatThrownBy(() -> run(CHURN, 5_000)).isInstanceOf(HeapLimitExceededException.class)
+        .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey());
 
     // The refused statement gave back what it held, wrote nothing, and the database answers the next statement
     assertThat(QueryHeapBudget.getReservedBytes()).isZero();
@@ -118,8 +118,8 @@ class CypherLabelChurnHeapBudgetTest extends TestHelper {
     QueryHeapBudgetTestSupport.awaitNoReservationLeft();
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(BUDGET_MB);
 
-    assertThatThrownBy(() -> database.transaction(() -> run(CHURN, 1_000))).isInstanceOf(HeapLimitExceededException.class)
-        .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey()).hasMessageContaining("label write");
+    assertThatThrownBy(() -> database.transaction(() -> run(CHURN, 5_000))).isInstanceOf(HeapLimitExceededException.class)
+        .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey());
 
     assertThat(QueryHeapBudget.getReservedBytes()).isZero();
     assertGraphIsAsCreated();

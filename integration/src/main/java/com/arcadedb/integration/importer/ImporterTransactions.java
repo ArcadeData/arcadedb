@@ -75,6 +75,14 @@ public final class ImporterTransactions {
   }
 
   /**
+   * Whether the loop's own transaction has to be committed before the {@code -commitEvery} count is reached, because the records it
+   * wrote are large, or spread on many pages: a count of rows alone does not bound what the transaction holds in heap.
+   */
+  public static boolean isBatchLarge(final TransactionContext ownTransaction) {
+    return ownTransaction != null && ownTransaction.isBatchLarge(TransactionContext.LOAD_BUDGET_PARTS);
+  }
+
+  /**
    * Begins the loop's own transaction and records it: the flag set, and the transaction the {@code begin()} left current, which
    * is what {@link #isOwnTransactionLive} later proves the live one against.
    *

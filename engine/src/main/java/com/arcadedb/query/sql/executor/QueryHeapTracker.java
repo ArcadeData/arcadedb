@@ -27,6 +27,7 @@ import com.arcadedb.utility.FileUtils;
 import java.lang.ref.Cleaner;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * The heap the buffers of one query hold, and what it reserved for them from the {@link QueryHeapBudget} shared by
@@ -66,6 +67,11 @@ public final class QueryHeapTracker {
   private       Cleaner.Cleanable cleanable;
   // What the variables of a script hold charged, so that a new value of one takes the place of the previous one
   private       Map<String, Long> variables;
+  // The tracker of the transaction the query writes in, asked when the query reserves: null when it is not known
+  private final Supplier<QueryHeapTracker> transaction;
+  // What the other side of the same work holds: the transaction of this query, or the query that writes in this transaction. The
+  // reservation and not its tracker, so that an abandoned query is still found unreachable
+  private volatile Reservation    companion;
 
   /**
    * What the tracker holds reserved from the budget, kept apart from the tracker so the {@link Cleaner} can give it back
@@ -81,6 +87,18 @@ public final class QueryHeapTracker {
       if (reserved > 0)
         QueryHeapBudget.release(reserved);
     }
+  }
+
+  public QueryHeapTracker() {
+    this(null);
+  }
+
+  /**
+   * @param transaction answers the tracker of the transaction the calling thread writes in, or null. A query and its transaction are
+   *                    one work: when the two together need more than the whole budget, no other query can make room for them
+   */
+  QueryHeapTracker(final Supplier<QueryHeapTracker> transaction) {
+    this.transaction = transaction;
   }
 
   /**
@@ -177,6 +195,11 @@ public final class QueryHeapTracker {
   private void reserve(final long missing, final long bytes, final String operation) {
     final long limit = QueryHeapBudget.getLimitBytes();
     final long reserved = reservation.bytes;
+    final QueryHeapTracker writes = transaction != null ? transaction.get() : null;
+    if (writes != null) {
+      companion = writes.reservation;
+      writes.companion = reservation;
+    }
     final long chunk = Math.max(missing, Math.max(MIN_CHUNK_BYTES, reserved >> 4));
     long granted = chunk;
     if (!QueryHeapBudget.tryReserve(chunk, limit)) {
@@ -195,12 +218,13 @@ public final class QueryHeapTracker {
 
   private CommandExecutionException refusal(final long missing, final long reserved, final long limit, final String operation) {
     final String setting = GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey();
-    if (reserved + missing > limit)
+    final Reservation other = companion;
+    if (reserved + missing + (other != null ? other.bytes : 0L) > limit)
       // NOTHING THE OTHER QUERIES RELEASE CAN MAKE ROOM FOR THIS ONE: RETRYING IT IS POINTLESS. A LIMIT OF THE HEAP THE QUERY MAY
       // HOLD, AS THE ELEMENT CAP IS, SO NO CALLER READS IT AS AN ORDINARY FAILURE OF WHAT IT RAN (OPTIONAL CALL, #10160)
       return new HeapLimitExceededException(
           "Query heap budget exceeded: the in-heap " + operation + " needs " + FileUtils.getSizeAsString(missing)
-              + " more, and its query would hold more than the whole budget of " + FileUtils.getSizeAsString(limit)
+              + " more, and its query, with what its transaction holds, would take more than the whole budget of " + FileUtils.getSizeAsString(limit)
               + " the buffers of all the running queries share. Reduce what the query buffers in heap (a LIMIT, a more "
               + "selective filter, an index on the ORDER BY) or set " + setting + " to increase the budget");
 
