@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.LocalOnlyScope;
 import com.arcadedb.exception.ExternalResourceException;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.TimeoutException;
@@ -269,6 +270,7 @@ public class LoadCSVStep extends AbstractExecutionStep {
    * Supports file:/// URLs, http(s):// URLs, and bare file paths.
    */
   static InputStream openRawInputStream(final String url, final CommandContext context) throws IOException {
+    LocalOnlyScope.check("LOAD CSV");
     if (url.startsWith("http://") || url.startsWith("https://"))
       return openRemoteInputStream(url, context);
 

@@ -24,6 +24,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.LocalOnlyScope;
 import com.arcadedb.engine.MaintenanceCoordinator;
 import com.arcadedb.engine.MaintenanceCoordinator.Operation;
 import com.arcadedb.engine.MaintenanceCoordinator.Reservation;
@@ -82,6 +83,7 @@ public class ImportDatabaseStatement extends SimpleExecStatement {
 
   @Override
   public ResultSet executeSimple(final CommandContext context) {
+    LocalOnlyScope.check("IMPORT DATABASE");
     // IMPORT DATABASE can create schema, overwrite data and read local files / remote URLs (SSRF/LFI surface), so it is
     // restricted to administrative users. In embedded mode (no security configured) this check is a no-op.
     checkWholeDatabaseStatementAllowed(context, "IMPORT DATABASE", DATABASE_ACCESS.UPDATE_SECURITY);

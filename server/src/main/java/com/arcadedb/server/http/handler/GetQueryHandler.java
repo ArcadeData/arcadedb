@@ -19,6 +19,7 @@
 package com.arcadedb.server.http.handler;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.LocalOnlyScope;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -109,6 +110,8 @@ public class GetQueryHandler extends AbstractQueryHandler {
       final JSONObject response = new JSONObject();
 
       ResultSet qResult = null;
+      // A GET query answers from the database alone. The rows are pulled while they are serialized, so the scope covers that too
+      final boolean outerScope = LocalOnlyScope.enter();
       try {
         final long engineStart = System.nanoTime();
         describeRunningQuery(language, text);
@@ -167,8 +170,12 @@ public class GetQueryHandler extends AbstractQueryHandler {
         } finally {
           // Nested finally so that an unchecked exception from profile recording does not
           // skip the close and leak the ResultSet (caught in #4197 audit follow-up review).
-          if (qResult != null)
-            qResult.close();
+          try {
+            if (qResult != null)
+              qResult.close();
+          } finally {
+            LocalOnlyScope.exit(outerScope);
+          }
         }
       }
 
