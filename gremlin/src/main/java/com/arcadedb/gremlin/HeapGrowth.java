@@ -48,9 +48,6 @@ import java.util.Map;
  */
 interface HeapGrowth {
 
-  /** Accounts what merging {@code added} into {@code current}, null when nothing is held yet, makes {@code current} hold more. */
-  void account(Object current, Object added, Account account);
-
   /** A value that is not a collection the step builds (a count, a sum, whatever a {@code by()} answers): only its bytes are charged. */
   HeapGrowth VALUE = (current, added, account) -> {
     if (added == null || added instanceof Number || added == current)
@@ -89,6 +86,9 @@ interface HeapGrowth {
         accountEntries(current, tree, this, account);
     }
   };
+
+  /** Accounts what merging {@code added} into {@code current}, null when nothing is held yet, makes {@code current} hold more. */
+  void account(Object current, Object added, Account account);
 
   private static void accountEntries(final Object current, final Map<?, ?> added, final HeapGrowth values, final Account account) {
     final Map<?, ?> held = current instanceof Map<?, ?> map ? map : null;

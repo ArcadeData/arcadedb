@@ -210,7 +210,7 @@ final class ArcadeHeapLimitStep<S> extends AbstractStep<S, S> implements AutoClo
         null;
   }
 
-  private Account answers(final ArcadeHeapSideEffects heap) {
+  Account answers(final ArcadeHeapSideEffects heap) {
     if (answers == null)
       answers = heap.account(operation);
     return answers;
@@ -244,6 +244,11 @@ final class ArcadeHeapLimitStep<S> extends AbstractStep<S, S> implements AutoClo
     account.charge(sampledBytes / sampled);
   }
 
+  /** The last answer of the traversal this step ends. */
+  Object lastAnswer() {
+    return lastAnswer;
+  }
+
   /** What a {@code dedup()} remembers of a traverser: the answer of its {@code by()}, or the traverser's own value. */
   @SuppressWarnings("unchecked")
   private long bytesKept(final Traverser.Admin<S> traverser) {
@@ -260,7 +265,7 @@ final class ArcadeHeapLimitStep<S> extends AbstractStep<S, S> implements AutoClo
         return product.isProductive() ? HeapEstimator.estimate(product.get()) : 0L;
       }
       if ((Step<?, ?>) child.getEndStep() instanceof ArcadeHeapLimitStep<?> answer)
-        return HeapEstimator.estimate(answer.lastAnswer);
+        return HeapEstimator.estimate(answer.lastAnswer());
     }
     if (dedup.getScopeKeys().isEmpty())
       return HeapEstimator.estimate(traverser.get());

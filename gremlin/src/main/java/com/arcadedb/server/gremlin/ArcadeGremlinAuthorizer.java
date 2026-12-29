@@ -153,6 +153,7 @@ public class ArcadeGremlinAuthorizer implements Authorizer {
 
     checkTraversalSources(securityUser, msg.getArgs().get(Tokens.ARGS_ALIASES));
 
+    // THE DATABASE OF THE REQUEST IS NOT KNOWN YET: THIS READS THE GLOBAL LIMIT, AND THE ONE OF THE DATABASE APPLIES WHEN THE STEP RUNS
     if (GREMLIN_LANG.equals(language) && msg.getArgs().get(Tokens.ARGS_GREMLIN) instanceof String script)
       try {
         GremlinTailLimit.check(null, script, msg.getArgs().get(Tokens.ARGS_BINDINGS) instanceof Map<?, ?> bindings ? bindings : null);
