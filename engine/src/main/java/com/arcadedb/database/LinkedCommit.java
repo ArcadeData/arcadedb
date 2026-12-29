@@ -961,14 +961,14 @@ public final class LinkedCommit {
 
     // THE NEWEST NOTE OF AN EDGE SAYS WHICH OF THE TWO SIDES IS RIGHT
     noted.sort(Comparator.comparingLong(Noted::time));
-    final Map<CrossEdge, Boolean> edges = new LinkedHashMap<>();
+    final Map<CrossEdge, Noted> edges = new LinkedHashMap<>();
     for (final Noted note : noted)
-      edges.put(note.edge(), note.fromHolder());
+      edges.merge(note.edge(), note, LinkedCommit::lastOf);
     HiddenRecordException hidden = null;
     final Set<CrossEdge> unsettled = new HashSet<>();
-    for (final Map.Entry<CrossEdge, Boolean> entry : edges.entrySet())
+    for (final Map.Entry<CrossEdge, Noted> entry : edges.entrySet())
       try {
-        if (!settleEdge(entry.getKey(), entry.getValue()))
+        if (!settleEdge(entry.getKey(), entry.getValue().fromHolder()))
           unsettled.add(entry.getKey());
       } catch (final HiddenRecordException e) {
         // IT KEEPS NONE OF THE OTHERS FROM BEING SETTLED
@@ -983,6 +983,23 @@ public final class LinkedCommit {
     deleteNotes(other, database, notesThere, unsettled);
     LogManager.instance().log(LinkedCommit.class, Level.FINE, "Checked %d edge(s) between the linked databases '%s' and '%s'", null, edges.size(),
         database.getName(), other.getName());
+  }
+
+  /**
+   * The note of the later commit, of two notes of one edge sorted by time. Two commits within one millisecond have the same time: when one
+   * created the edge and the other deleted the vertex, the deletion was the last one if the vertex is not there.
+   */
+  private static Noted lastOf(final Noted previous, final Noted next) {
+    if (previous.time() != next.time() || previous.fromHolder() == next.fromHolder())
+      return next;
+    final CrossEdge edge = next.edge();
+    try {
+      final boolean vertexExists = inTransaction(edge.other(), () -> vertexOrNull(edge.other(), edge.vertex()) != null);
+      return next.fromHolder() == vertexExists ? next : previous;
+    } catch (final HiddenRecordException e) {
+      // settleEdge() MEETS IT AGAIN, AND LEAVES ONLY THIS EDGE AS IT IS
+      return next;
+    }
   }
 
   /**

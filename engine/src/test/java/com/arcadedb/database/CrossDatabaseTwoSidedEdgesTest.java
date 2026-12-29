@@ -48,6 +48,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.File;
@@ -1337,6 +1338,58 @@ class CrossDatabaseTwoSidedEdgesTest {
     try (final Reopened copy = new Reopened("orders")) {
       assertThat(copy.products.countType("Product", true)).isEqualTo(committed ? 0 : 1);
       assertThat(copy.orders.countType("Contains", true)).isEqualTo(committed ? 0 : 1);
+      assertThat(pendingNotes(copy.products)).isZero();
+    }
+  }
+
+  /**
+   * The edge is created and its vertex deleted within one millisecond, so the note of each commit has the same time: the deletion is still
+   * the last word, whichever of the two databases asks first.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "orders", "products" })
+  void aVertexDeletedInTheMillisecondItsEdgeWasCreatedTakesTheEdgeWithIt(final String first) throws Exception {
+    registerPropertyNames();
+    connect();
+    crashAt(FailPoints.COMMIT_AFTER_WAL, 1, () -> products.transaction(() -> bike.asVertex().delete()));
+    for (final String name : new String[] { "orders", "products" })
+      try (final Database database = new DatabaseFactory(ROOT + "/crash/" + name).open()) {
+        assertThat(pendingNotes(database)).as(name).isEqualTo(1);
+        database.transaction(() -> database.command("sql", "UPDATE " + LinkedCommit.PENDING_TYPE + " SET time = 1000").close());
+      }
+
+    try (final Reopened copy = new Reopened("orders")) {
+      // THE FIRST USE OF THE LINK SETTLES THE NOTES
+      (first.equals("orders") ? copy.orders : copy.products).command("sql", "CHECK DATABASE").close();
+      assertThat(copy.products.countType("Product", true)).isZero();
+      assertThat(copy.orders.countType("Contains", true)).isZero();
+      assertThat(pendingNotes(copy.orders)).isZero();
+      assertThat(pendingNotes(copy.products)).isZero();
+    }
+  }
+
+  /** The opposite order in the same millisecond: the vertex is there, with a record id used again, so the edge created last stays. */
+  @ParameterizedTest
+  @ValueSource(strings = { "orders", "products" })
+  void anEdgeCreatedInTheMillisecondOfADeletionStays(final String first) throws Exception {
+    registerPropertyNames();
+    crashAt(FailPoints.COMMIT_AFTER_WAL, 1, this::connect);
+    final String created;
+    try (final Database database = new DatabaseFactory(ROOT + "/crash/orders").open()) {
+      database.transaction(() -> database.command("sql", "UPDATE " + LinkedCommit.PENDING_TYPE + " SET time = 1000").close());
+      created = (String) values(database, "sql", "SELECT changes AS v FROM " + LinkedCommit.PENDING_TYPE).getFirst();
+    }
+    // ">edge>vertex>source" IS THE CREATION, "<edge>vertex>" THE DELETION
+    final String deleted = "<" + created.substring(1, created.lastIndexOf('>') + 1);
+    try (final Database database = new DatabaseFactory(ROOT + "/crash/products").open()) {
+      database.transaction(() -> database.newDocument(LinkedCommit.PENDING_TYPE).set("database", "orders").set("time", 1000L).set("changes", deleted).save());
+    }
+
+    try (final Reopened copy = new Reopened("orders")) {
+      (first.equals("orders") ? copy.orders : copy.products).command("sql", "CHECK DATABASE").close();
+      assertThat(copy.orders.countType("Contains", true)).isEqualTo(1);
+      assertThat(pointers(copy.products)).hasSize(1);
+      assertThat(pendingNotes(copy.orders)).isZero();
       assertThat(pendingNotes(copy.products)).isZero();
     }
   }
