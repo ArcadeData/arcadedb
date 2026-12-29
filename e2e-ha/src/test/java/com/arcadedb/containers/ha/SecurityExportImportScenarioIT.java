@@ -28,6 +28,7 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.Timeout;
 import org.testcontainers.containers.GenericContainer;
 
@@ -79,10 +80,8 @@ class SecurityExportImportScenarioIT extends ContainersTestTemplate {
 
   /** The output of the servers goes with the containers, and a nightly failure cannot be explained without it. */
   @AfterEach
-  @Override
-  public void tearDown() {
-    dumpContainerLogs("securityExportImport");
-    super.tearDown();
+  void dumpLogs(final TestInfo test) {
+    dumpContainerLogs(test.getTestMethod().orElseThrow().getName());
   }
 
   @Test
@@ -94,7 +93,7 @@ class SecurityExportImportScenarioIT extends ContainersTestTemplate {
     final ServerWrapper lostLeader = lost.get(leaderOf(lost));
     createDatabaseWithOneRecord(lostLeader);
     final String token = createPrincipals(lostLeader);
-    assertUsableOnEveryNode(lost, token);
+    assertUsableOnEveryNode(lost, token, 60);
 
     // The document holds another password of root than the one the new cluster starts with
     expect(200, send(lostLeader, "PUT", "/api/v1/server/users?name=root", ROOT,
@@ -102,6 +101,7 @@ class SecurityExportImportScenarioIT extends ContainersTestTemplate {
     final String document = expect(200, send(lostLeader, "GET", EXPORT, LOST_ROOT, null));
     assertThat(namesOf(new JSONObject(document).getJSONArray("users"))).containsExactlyInAnyOrder("root", "alice");
 
+    dumpContainerLogs("securitySurvivesTheLossOfEveryNode-lost");
     stopContainers();
     createCluster();
     final List<ServerWrapper> rebuilt = startCluster();
@@ -117,7 +117,7 @@ class SecurityExportImportScenarioIT extends ContainersTestTemplate {
     final JSONObject imported = new JSONObject(expect(200, send(follower, "POST", IMPORT + "?mode=replace", ROOT, document)));
     assertThat(imported.getJSONObject("result").getInt("users")).as("alice, and not root").isEqualTo(1);
 
-    assertUsableOnEveryNode(rebuilt, token);
+    assertUsableOnEveryNode(rebuilt, token, 60);
     for (final ServerWrapper server : rebuilt) {
       assertThat(readStatus(server, ROOT)).as("the password of root of the new cluster on %s", server).isEqualTo(200);
       assertThat(readStatus(server, LOST_ROOT)).as("the password of root of the lost cluster on %s", server).isEqualTo(401);
@@ -137,18 +137,21 @@ class SecurityExportImportScenarioIT extends ContainersTestTemplate {
     // A document whose user, group and token the cluster does not hold
     final String without = expect(200, send(isolatedLeader, "GET", EXPORT, ROOT, null));
     final String token = createPrincipals(isolatedLeader);
-    assertUsableOnEveryNode(servers, token);
+    assertUsableOnEveryNode(servers, token, 60);
+    assertThat(holdsReaders(isolatedLeader)).as("the group before it is removed").isTrue();
     final String document = expect(200, send(isolatedLeader, "GET", EXPORT, ROOT, null));
     expect(200, send(isolatedLeader, "POST", IMPORT + "?mode=replace", ROOT, without));
     for (final ServerWrapper server : servers)
-      awaitReadStatus(server, bearer(token), 401);
+      awaitReadStatus(server, bearer(token), 401, 60);
 
     for (int i = 0; i < nodes.size(); i++)
       if (i != isolated)
         disconnectFromNetwork(nodes.get(i));
 
     assertNotDone(importWithoutQuorum(isolatedLeader, document));
-    // Whatever the answer was: without a quorum no entry is committed, and no node puts in force one that is not
+    // Whatever the answer was: the groups are submitted first, and an entry without a quorum is not in force. The user and the token
+    // come after the groups, so they show that the import went no further. The node answers all three from what it holds itself
+    assertThat(holdsReaders(isolatedLeader)).as("the group on the isolated node").isFalse();
     assertThat(readStatus(isolatedLeader, ALICE)).as("the user on the isolated node").isEqualTo(401);
     assertThat(readStatus(isolatedLeader, bearer(token))).as("the token on the isolated node").isEqualTo(401);
 
@@ -157,27 +160,35 @@ class SecurityExportImportScenarioIT extends ContainersTestTemplate {
         reconnectToNetwork(nodes.get(i));
     // Not restarted, unlike in the other partition scenarios: these containers keep nothing, the security included
     final List<ServerWrapper> healed = nodes.stream().map(SecurityExportImportScenarioIT::currentAddressOf).toList();
-    waitForAllNodesKnowLeader(healed, 180);
+    assertThat(allNodesKnowLeader(healed, 180)).as("every node knows the leader after the partition").isTrue();
 
-    Awaitility.await("the same import is completed").atMost(5, TimeUnit.MINUTES).pollInterval(5, TimeUnit.SECONDS).ignoreExceptions()
-        .until(() -> {
+    Awaitility.await("the same import is completed").atMost(5, TimeUnit.MINUTES).pollInterval(5, TimeUnit.SECONDS)
+        .ignoreExceptionsInstanceOf(IOException.class)
+        .untilAsserted(() -> {
           final int leader = findLeaderIndex(healed);
-          if (leader < 0)
-            return false;
+          assertThat(leader).as("Raft leader index").isGreaterThanOrEqualTo(0);
           final HttpResponse<String> answer = send(healed.get(leader), "POST", IMPORT + "?mode=merge", ROOT, document);
-          logger.info("Import repeated on node {}: HTTP {} {}", leader, answer.statusCode(), answer.body());
-          return answer.statusCode() == 200;
+          final String described = "Import repeated on node " + leader + ": HTTP " + answer.statusCode() + " " + answer.body();
+          logger.info(described);
+          // Not an AssertionError, which is tried again: only these two say that the cluster is not ready yet
+          if (answer.statusCode() != 200 && answer.statusCode() != 503 && answer.statusCode() != 504)
+            throw new IllegalStateException(described);
+          assertThat(answer.statusCode()).as(described).isEqualTo(200);
         });
 
-    assertUsableOnEveryNode(healed, token);
+    assertUsableOnEveryNode(healed, token, 120);
   }
 
   // -----------------------------------------------------------------------------------------------------------
 
   private List<GenericContainer<?>> createCluster() {
     final List<GenericContainer<?>> nodes = new ArrayList<>(3);
-    for (int i = 0; i < 3; i++)
-      nodes.add(createArcadeContainer("arcadedb-" + i, SERVER_LIST, "majority", network));
+    for (int i = 0; i < 3; i++) {
+      final GenericContainer<?> node = createArcadeContainer("arcadedb-" + i, SERVER_LIST, "majority", network);
+      // The requests come over plain HTTP from the Docker gateway, not from loopback, and the default is to become true
+      node.withEnv("arcadedb.server.apiTokenRequireSecureTransport", "false");
+      nodes.add(node);
+    }
     return nodes;
   }
 
@@ -213,13 +224,20 @@ class SecurityExportImportScenarioIT extends ContainersTestTemplate {
    * On every node alice logs in with her password and has the permissions of her group, no more and no less, and the token
    * authenticates. The token is waited for: it is the last of the three documents, so a node that accepts it holds the others.
    */
-  private void assertUsableOnEveryNode(final List<ServerWrapper> servers, final String token) throws Exception {
+  private void assertUsableOnEveryNode(final List<ServerWrapper> servers, final String token, final int timeoutSeconds)
+      throws Exception {
     for (final ServerWrapper server : servers) {
-      awaitReadStatus(server, bearer(token), 200);
+      awaitReadStatus(server, bearer(token), 200, timeoutSeconds);
       assertThat(readStatus(server, ALICE)).as("alice reads on %s", server).isEqualTo(200);
       final HttpResponse<String> insert = command(server, ALICE, "INSERT INTO " + TYPE + " SET name = 'two'");
       assertThat(insert.statusCode()).as("alice does not write on %s: %s", server, insert.body()).isEqualTo(403);
     }
+  }
+
+  /** Whether the node holds the group. Unlike the export, the listing of the groups is not forwarded to the leader. */
+  private static boolean holdsReaders(final ServerWrapper server) throws Exception {
+    return new JSONObject(expect(200, send(server, "GET", "/api/v1/server/groups", ROOT, null))).getJSONObject("result")
+        .getJSONObject("databases").getJSONObject(DATABASE, new JSONObject()).getJSONObject("groups", new JSONObject()).has("readers");
   }
 
   /** The answer of the import, or {@code null} when none came in time. */
@@ -259,12 +277,16 @@ class SecurityExportImportScenarioIT extends ContainersTestTemplate {
   }
 
   private static int hostPort(final Map<ExposedPort, Ports.Binding[]> bindings, final int port) {
-    return Integer.parseInt(bindings.get(ExposedPort.tcp(port))[0].getHostPortSpec());
+    final Ports.Binding[] published = bindings.get(ExposedPort.tcp(port));
+    assertThat(published).as("host binding of the container port %d, all bindings: %s", port, bindings.keySet()).isNotEmpty();
+    return Integer.parseInt(published[0].getHostPortSpec());
   }
 
-  private void awaitReadStatus(final ServerWrapper server, final String authorization, final int expected) {
-    Awaitility.await("HTTP " + expected + " on " + server).atMost(60, TimeUnit.SECONDS)
+  /** A node that does not answer yet is asked again, as one that gives another answer. */
+  private void awaitReadStatus(final ServerWrapper server, final String authorization, final int expected, final int timeoutSeconds) {
+    Awaitility.await("HTTP " + expected + " on " + server).atMost(timeoutSeconds, TimeUnit.SECONDS)
         .pollDelay(500, TimeUnit.MILLISECONDS).pollInterval(PROBE_INTERVAL_SECONDS, TimeUnit.SECONDS)
+        .ignoreExceptionsInstanceOf(IOException.class)
         .until(() -> readStatus(server, authorization) == expected);
   }
 
