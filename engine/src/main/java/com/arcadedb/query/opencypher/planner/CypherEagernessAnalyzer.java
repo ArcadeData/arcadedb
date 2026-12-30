@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.planner;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.function.CypherFunctionRegistry;
+import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
@@ -80,6 +81,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * Decides where a query needs an eager read/write barrier: the openCypher rule that a query's reads must
@@ -123,7 +125,8 @@ import java.util.function.Consumer;
  * eager would hold every matched vertex in memory to buy nothing this issue can demonstrate. What it is weighed against is
  * the clause that comes after it (issue #14502): a read that starts after the DELETE ({@link #needsBarrierForDeletedReads}) must
  * not see the nodes the rows not pulled yet had not deleted, and a DELETE after a MERGE ({@link #needsBarrierAfterMerge(DeleteClause)})
- * must not remove what the MERGE of the next row looks up.
+ * must not remove what the MERGE of the next row looks up. The exception is a {@code CALL { ... }} body that deletes a node it found
+ * itself, which can be one the enumeration has not come to (issue #16290, see {@link #deletesNodeInFlight}).
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -135,6 +138,12 @@ public final class CypherEagernessAnalyzer {
   // The part of the above a scan can reach: a node that no label names and that starts its pattern (or is the whole of it). The end of
   // a relationship is met by walking an edge, so a node created with no relationship cannot be found through it
   private       boolean     scansAnyNodeLabel      = false;
+  // The same two for a deletion, which a read through a bound variable does not conflict with: the node of the row has been read, so
+  // the a of WHERE NOT (a)-[:R]->(:C) is no read of any node. The second one is a read that starts at such a node (issue #16290)
+  private       boolean     readsAnyOtherNode      = false;
+  private       boolean     scansAnyOtherNode      = false;
+  // The names bound ahead of the clause whose reads are being folded
+  private       Set<String> boundInReads           = Set.of();
   private       boolean     readsAnyRelationshipType = false;
   // The mirror image, for a read that comes AFTER a write: the property keys written so far that no barrier has drained.
   private final Set<String> writtenPropertyKeys    = new HashSet<>();
@@ -206,8 +215,6 @@ public final class CypherEagernessAnalyzer {
   // Whether observeClause() collects anything: what it collects is read only to weigh a property write against, and a statement
   // with no write clause has none, so for it the walk of every clause's expressions is pure planning cost (issue #11323)
   private final boolean             tracksPropertyReads;
-  // The collector of a clause that writes no pattern, which is most of them: created on the first walk and shared (issue #11463)
-  private       GraphReadCollector  patternReadCollector;
 
   // The functions that answer from the identity or the shape of the entity they are handed (its id, its type, the ends of a
   // relationship, the elements of a path) and never from the value of a property: a property write cannot change what they answer.
@@ -292,27 +299,50 @@ public final class CypherEagernessAnalyzer {
    * label ({@code (n:$(expr))}) is not known until the row is evaluated and counts the same way.
    */
   public void observeRead(final MatchClause matchClause) {
+    observeRead(matchClause, Set.of());
+  }
+
+  /**
+   * @param boundVariables the names bound before the clause runs, null when there are none
+   */
+  public void observeRead(final MatchClause matchClause, final Set<String> boundVariables) {
     if (matchClause == null)
       return;
+    boundInReads = boundVariables == null ? Set.of() : boundVariables;
     if (!tracksPropertyReads) {
       // a read-only statement asks no barrier question, so it skips the walk of the expressions below (issue #11323)
       for (final PathPattern pathPattern : matchClause.getPathPatterns())
-        observeReadPattern(pathPattern);
+        observeReadPattern(pathPattern, boundInReads::contains, false);
       return;
     }
     // The walk hands over the clause's own patterns and, besides them, what its WHERE and its inline predicates read through an
     // EXISTS / COUNT / COLLECT subquery or a pattern predicate (issue #11463)
     final GraphReadCollector reads = collectorFor(List.of());
+    // a node of several patterns has the label any one of them names
+    for (final PathPattern pathPattern : matchClause.getPathPatterns())
+      for (final NodePattern node : pathPattern.getNodes())
+        if (node.hasLabels() && !node.hasDynamicLabels())
+          reads.bind(node);
     for (final PathPattern pathPattern : matchClause.getPathPatterns())
       CypherExpressionWalker.walk(pathPattern, reads);
     if (matchClause.hasWhereClause() && matchClause.getWhereClause().getConditionExpression() != null)
       CypherExpressionWalker.walk(matchClause.getWhereClause().getConditionExpression(), reads);
   }
 
-  private void observeReadPattern(final PathPattern pathPattern) {
+  /**
+   * @param bound  tells the names that were bound, and their nodes read, before the pattern
+   * @param walked whether the pattern is repeated inside another one, so its nodes are reached by walking relationships
+   */
+  private void observeReadPattern(final PathPattern pathPattern, final Predicate<String> bound, final boolean walked) {
     anyRead = true;
     boolean first = true;
+    boolean anyOther = false;
+    boolean anchored = walked;
     for (final NodePattern node : pathPattern.getNodes()) {
+      if (node.getVariable() != null && bound.test(node.getVariable()) || node.hasLabels() && !node.hasDynamicLabels())
+        anchored = true;
+      else
+        anyOther = true;
       if (node.hasDynamicLabels() || !node.hasLabels()) {
         readsAnyNodeLabel = true;
         if (first)
@@ -321,12 +351,18 @@ public final class CypherEagernessAnalyzer {
         readNodeLabels.addAll(node.getLabels());
       first = false;
     }
+    readsAnyOtherNode |= anyOther;
+    scansAnyOtherNode |= anyOther && !anchored;
     for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
       if (relationship instanceof QuantifiedPathPattern group) {
         // the group is one untyped placeholder hop of its enclosing pattern: what it reads is the pattern it repeats
         if (group.getInnerPattern() != null)
-          observeReadPattern(group.getInnerPattern());
-      } else if (!relationship.hasTypes())
+          observeReadPattern(group.getInnerPattern(), bound, true);
+        continue;
+      }
+      // the nodes between the ends of a variable-length relationship can be any
+      readsAnyOtherNode |= relationship.isVariableLength();
+      if (!relationship.hasTypes())
         readsAnyRelationshipType = true;
       else
         readRelationshipTypes.addAll(relationship.getTypes());
@@ -351,12 +387,9 @@ public final class CypherEagernessAnalyzer {
       CypherExpressionWalker.walk(entry, collectorFor(ownWritePatterns(entry)));
   }
 
+  /** A new one for each walk: it keeps the names the patterns of that walk bind, which the next clause does not have. */
   private GraphReadCollector collectorFor(final List<PathPattern> writePatterns) {
-    if (!writePatterns.isEmpty())
-      return new GraphReadCollector(writePatterns);
-    if (patternReadCollector == null)
-      patternReadCollector = new GraphReadCollector(List.of());
-    return patternReadCollector;
+    return new GraphReadCollector(writePatterns, null);
   }
 
   /** The patterns a clause writes, as opposed to the patterns its expressions read. */
@@ -381,9 +414,24 @@ public final class CypherEagernessAnalyzer {
    */
   private final class GraphReadCollector implements CypherExpressionWalker.Visitor {
     private final List<PathPattern> writePatterns;
+    // The nodes the patterns walked so far have bound, besides boundInReads: null until there is one
+    private       Set<String>       bound;
 
-    private GraphReadCollector(final List<PathPattern> writePatterns) {
+    private GraphReadCollector(final List<PathPattern> writePatterns, final Set<String> bound) {
       this.writePatterns = writePatterns;
+      this.bound = bound;
+    }
+
+    private void bind(final NodePattern node) {
+      if (node.getVariable() == null)
+        return;
+      if (bound == null)
+        bound = new HashSet<>();
+      bound.add(node.getVariable());
+    }
+
+    private boolean isBound(final String name) {
+      return bound != null && bound.contains(name) || boundInReads.contains(name);
     }
 
     @Override
@@ -396,13 +444,30 @@ public final class CypherEagernessAnalyzer {
       for (final PathPattern written : writePatterns)
         if (written == pattern)
           return;
-      observeReadPattern(pattern);
+      observeReadPattern(pattern, this::isBound, false);
+      for (final NodePattern node : pattern.getNodes())
+        bind(node);
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
+      // what the nested statement binds is not bound behind it
+      return scoped();
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forPatternComprehension() {
+      return scoped();
+    }
+
+    private GraphReadCollector scoped() {
+      return new GraphReadCollector(writePatterns, bound == null ? null : new HashSet<>(bound));
     }
 
     @Override
     public CypherExpressionWalker.Visitor forClauseEntry(final ClauseEntry entry) {
       final List<PathPattern> written = ownWritePatterns(entry);
-      return written.isEmpty() && writePatterns.isEmpty() ? this : collectorFor(written);
+      return written.isEmpty() && writePatterns.isEmpty() ? this : new GraphReadCollector(written, bound);
     }
   }
 
@@ -452,6 +517,8 @@ public final class CypherEagernessAnalyzer {
     anyRead = false;
     readsAnyNodeLabel = false;
     scansAnyNodeLabel = false;
+    readsAnyOtherNode = false;
+    scansAnyOtherNode = false;
     readsAnyRelationshipType = false;
     writtenPropertyKeys.clear();
     writesAnyPropertyKey = false;
@@ -1512,6 +1579,35 @@ public final class CypherEagernessAnalyzer {
     return bodyNeedsBarrier(subqueryClause.getInnerStatement(), imported, shadowed);
   }
 
+  /**
+   * True when the body of a {@code CALL { ... }} deletes a node it found itself that a read in flight ahead of the subquery may not have
+   * come to (issue #16290): {@code MATCH (a:A) CALL (a) { MATCH (o:A {id: a.id + 150}) DETACH DELETE o }} ran for 150 of 250 nodes over
+   * an index range. A node found with labels that no type shares with a label being read is not in flight, and a relationship is no node.
+   * <p>
+   * A read of any node conflicts with every such deletion, but with a subquery IN TRANSACTIONS only when it starts at that node: see
+   * {@link SubqueryDeletionAnalyzer} for why a purge in batches is not made to hold its rows for a node of no known label.
+   *
+   * @param boundVariables the names bound before the subquery runs
+   */
+  public boolean deletesNodeInFlight(final SubqueryClause subqueryClause, final Set<String> boundVariables) {
+    if (!anyRead)
+      return false;
+    final boolean inBatches = subqueryClause.isInTransactions();
+    final boolean anyNode = inBatches ? scansAnyOtherNode : readsAnyOtherNode;
+    return new SubqueryDeletionAnalyzer(node -> anyNode || sharesNodesWithARead(node), inBatches).deletesNodeInFlight(subqueryClause,
+        boundVariables);
+  }
+
+  /** Whether a node of the labels of {@code node} can be one of a label a read in flight names. */
+  private boolean sharesNodesWithARead(final NodePattern node) {
+    for (final String read : readNodeLabels)
+      if (schema == null ?
+          node.getLabels().contains(read) :
+          !Labels.areDisjoint(schema, node.getLabels(), node.isLabelDisjunction(), List.of(read), false))
+        return true;
+    return false;
+  }
+
   private boolean bodyNeedsBarrier(final CypherStatement body, final Set<String> imported, final Set<String> enclosingShadowed) {
     if (body == null || body.isReadOnly())
       return false;
@@ -2242,6 +2338,7 @@ public final class CypherEagernessAnalyzer {
       }
     if (entry == null || !tracksPropertyReads)
       return;
+    boundInReads = boundVariables == null ? Set.of() : boundVariables;
     observeEmbeddedReads(entry);
     if (entry.getType() == ClauseEntry.ClauseType.MATCH)
       CypherExpressionWalker.walk(entry,

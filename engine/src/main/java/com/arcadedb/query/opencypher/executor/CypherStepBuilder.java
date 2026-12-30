@@ -358,7 +358,7 @@ final class CypherStepBuilder {
           // evaluated each predicate twice per row (issue #9202)
           final MatchClause matchClause = entry.getTypedClause();
           currentSegmentMatchClauses.add(matchClause);
-          eagerness.observeRead(matchClause);
+          eagerness.observeRead(matchClause, optimizerBoundVariables);
           eagerness.observeClause(entry, startsStatement, optimizerBoundVariables);
           EagerBarriers.collectPatternVariables(matchClause, optimizerBoundVariables);
           break;
@@ -943,7 +943,7 @@ final class CypherStepBuilder {
         // starts: the optimizer runs them as one, in an order of its own (#15593)
         if (currentStep != null && runNeedsBarrier(clausesInOrder, entryIndex, eagerness, boundVariables))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
-        eagerness.observeRead(matchClause);
+        eagerness.observeRead(matchClause, boundVariables);
         eagerness.observeClause(entry, currentStep == singleRowSource, boundVariables);
         if (matchClause.isOptional()) {
           // Try chained count optimization first (handles 2 consecutive OPTIONAL MATCH + count)
@@ -955,7 +955,7 @@ final class CypherStepBuilder {
             // The optimization swallows the next OPTIONAL MATCH whole, so its patterns are read without ever
             // reaching this switch: fold them into the read footprint before skipping past them.
             if (clausesInOrder.get(entryIndex + 1).getType() == ClauseEntry.ClauseType.MATCH)
-              eagerness.observeRead(clausesInOrder.get(entryIndex + 1).getTypedClause());
+              eagerness.observeRead(clausesInOrder.get(entryIndex + 1).getTypedClause(), boundVariables);
             entryIndex += 2; // skip both the next OPTIONAL MATCH and the WITH clause
             eagerness.observeClause(clausesInOrder.get(entryIndex - 1), false, boundVariables);
             eagerness.observeClause(clausesInOrder.get(entryIndex), false, boundVariables);
@@ -1303,7 +1303,9 @@ final class CypherStepBuilder {
             // a body that writes what a MERGE before it matches on runs after the MERGE of every row (issue #12520)
             || eagerness.needsBarrierAfterMerge(subqueryBody)
             // a body that adds what a read ahead of it matches, or writes a label, runs after that read of every row
-            || eagerness.needsBarrier(subqueryClause)))
+            || eagerness.needsBarrier(subqueryClause)
+            // a node it found itself can be one a read ahead of it has not come to (issue #16290)
+            || EagerBarriers.subqueryBodyDeletes(subqueryBody) && eagerness.deletesNodeInFlight(subqueryClause, boundVariables)))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         final SubqueryStep subqueryStep =
             new SubqueryStep(subqueryClause, context, database, parameters, expressionEvaluator,
