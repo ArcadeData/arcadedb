@@ -594,8 +594,13 @@ public class LocalDocumentType implements DocumentType {
     superseded = true;
   }
 
-  /** The type that has the buckets of this one now, {@code null} when there is none. Not by the name, which can have changed. */
-  private LocalDocumentType getSuccessor() {
+  /**
+   * The type a record that kept this instance belongs to now, {@code null} when there is none. Asked by the bucket and not by the name,
+   * which can have changed: the one of the record, or any of this type for a record that has none yet.
+   */
+  private LocalDocumentType getSuccessor(final RID rid) {
+    if (rid != null)
+      return schema.getTypeByBucketId(rid.getBucketId()) instanceof LocalDocumentType current ? current : null;
     for (final Integer bucketId : bucketIds)
       if (schema.getTypeByBucketId(bucketId) instanceof LocalDocumentType current)
         return current;
@@ -608,19 +613,19 @@ public class LocalDocumentType implements DocumentType {
    * answer is served only under the schema's types serial it was given at, read before asking as in {@link #getTriggerLineage()}.
    */
   public void applyDerivedProperties(final MutableDocument record) {
-    final DerivedProperties derived = getDerivedProperties();
+    final DerivedProperties derived = getDerivedProperties(record.getIdentity());
     if (derived != null)
       derived.apply(record);
   }
 
   /** Whether the records of this type hold derived properties, for a writer that does not go through a {@link MutableDocument}. */
   public boolean hasDerivedProperties() {
-    return getDerivedProperties() != null;
+    return getDerivedProperties(null) != null;
   }
 
   /** Whether one of {@code properties} is derived in the records of this type, see {@link DerivedProperties#derives}. */
   boolean derivesAnyOf(final List<String> properties) {
-    final DerivedProperties derived = getDerivedProperties();
+    final DerivedProperties derived = getDerivedProperties(null);
     if (derived != null)
       for (int i = 0; i < properties.size(); i++)
         if (derived.derives(properties.get(i)))
@@ -628,12 +633,12 @@ public class LocalDocumentType implements DocumentType {
     return false;
   }
 
-  private DerivedProperties getDerivedProperties() {
+  private DerivedProperties getDerivedProperties(final RID rid) {
     if (superseded) {
       // They are computed for the indexes the write feeds, see getPolymorphicBucketIndexMaintainedInTransaction
-      final LocalDocumentType current = getSuccessor();
+      final LocalDocumentType current = getSuccessor(rid);
       if (current != this)
-        return current != null ? current.getDerivedProperties() : null;
+        return current != null ? current.getDerivedProperties(rid) : null;
     }
 
     final DerivedProperties.Provider provider = schema != null ? schema.getDerivedPropertiesProvider() : null;

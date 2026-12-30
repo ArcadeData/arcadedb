@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -509,21 +510,29 @@ class IndexFromSchemaLoadDuringTransactionTest {
       assertIndexMatchesTheRecords("n");
   }
 
-  /** The index is on a property a module computes for it (issue #12592): the save has to compute it, or there is no key to index. */
-  @Test
-  void aRecordLoadedBeforeAnIndexOnADerivedPropertyIsIndexed() throws Exception {
+  /**
+   * The index is on a property a module computes for it (issue #12592): the save has to compute it, or there is no key to index. Computed
+   * for the type that has the bucket of the record, also when another bucket of the type went to another one.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void aRecordLoadedBeforeAnIndexOnADerivedPropertyIsIndexed(final boolean otherBucketMoved) throws Exception {
     startReplica();
     replica.getSchema().getEmbedded().setDerivedPropertiesProvider(
         type -> type.getIndexesByProperties("m").isEmpty() ? null : record -> record.set("m", record.getInteger("n") * 10));
     replica.begin();
-    final Document loaded = load(3);
+    final Bucket first = replica.getSchema().getType("T").getBuckets(false).getFirst();
+    final Document loaded = load(1).getIdentity().getBucketId() == first.getFileId() ? load(3) : load(1);
+    assertThat(loaded.getIdentity().getBucketId()).isNotEqualTo(first.getFileId());
+    if (otherBucketMoved)
+      onLeader("ALTER TYPE T BUCKET -" + first.getName(), "ALTER TYPE U BUCKET +" + first.getName());
     createIndex("m", "UNIQUE");
     apply(false);
 
     loaded.modify().set("n", 6).save();
-    assertIndexed("m", 60, 3);
+    assertIndexed("m", 60, loaded.getInteger("id"));
     replica.commit();
-    assertIndexed("m", 60, 3);
+    assertIndexed("m", 60, loaded.getInteger("id"));
     assertIndexMatchesTheRecords("m");
   }
 
