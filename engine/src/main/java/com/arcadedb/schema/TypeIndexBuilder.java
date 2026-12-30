@@ -790,8 +790,10 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
         // THE DEFINITION A TRUNCATE KEPT FOR THIS INDEX, OR FOR ONE OF ITS FAMILY ON THESE PROPERTIES, IS REPLACED BY IT: REMOVED IN THE
         // SAVE THAT PUBLISHES THE INDEX, SO NO schema.json HOLDS BOTH (issue #14339)
         final TypeIndex built = type.getIndexByProperties(metadata.propertyNames, indexType);
-        if (built != null)
+        if (built != null) {
           schema.pendingIndexCreated(built);
+          schema.unavailableIndexReplaced(built);
+        }
 
         return null;
       })), sortedBuild, () -> documentGrowth(schema, type, replacing ? existingTypeIndex : null));

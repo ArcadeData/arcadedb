@@ -129,6 +129,12 @@ public class LSMTreeIndexMutable extends LSMTreeIndexAbstract {
     onAfterLoad();
   }
 
+  /** Whether {@code headerPage}, the first of a mutable index file, was never written: a header declares at least one key column. */
+  public static boolean isBlankHeaderPage(final BasePage headerPage) {
+    return headerPage.readByte(INT_SERIALIZED_SIZE + INT_SERIALIZED_SIZE + BYTE_SERIALIZED_SIZE + INT_SERIALIZED_SIZE
+        + INT_SERIALIZED_SIZE) <= 0;
+  }
+
   @Override
   public void close() {
     if (subIndex != null)

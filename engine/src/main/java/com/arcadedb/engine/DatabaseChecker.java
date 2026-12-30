@@ -47,10 +47,12 @@ import com.arcadedb.schema.InPlaceIndexRebuild;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalEdgeType;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.LocalVertexType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.UnavailableIndex;
 import com.arcadedb.serializer.BinarySerializer;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
@@ -79,6 +81,8 @@ public class DatabaseChecker {
   private final DatabaseInternal    database;
   // the type indexes checkIndexes() found lacking the bucket index of some bucket of their type
   private final List<TypeIndex>     incompleteTypeIndexes = new ArrayList<>();
+  // Issue #16253: the indexes of which no bucket index is left, the first page of every file being lost: only definitions
+  private final List<UnavailableIndex> unavailableIndexes = new ArrayList<>();
   private       int                 verboseLevel = 1;
   private       boolean             fix          = false;
   private       boolean             compress     = false;
@@ -712,6 +716,7 @@ public class DatabaseChecker {
               + "). A UNIQUE index refused here holds a key two records share: remove the duplicate and run CHECK DATABASE FIX again");
         }
       repairIncompleteTypeIndexes(rebuildIndexes);
+      repairUnavailableIndexes(rebuildIndexes);
       stepComplete();
     }
 
@@ -787,6 +792,25 @@ public class DatabaseChecker {
         addWarning("index '" + typeIndex.getName() + "' lacks the bucket index of some buckets of its type and could not be repaired "
             + "(error: " + e.getMessage() + "). It stays reported as not valid: run CHECK DATABASE FIX again, or `REBUILD INDEX `"
             + typeIndex.getName() + "``");
+      }
+    }
+  }
+
+  /**
+   * Creates again, from the definitions the schema keeps, the indexes {@link #checkIndexes} found without any bucket index because the
+   * first page of every file of theirs is lost (issue #16253). One that cannot be created keeps its definition.
+   */
+  private void repairUnavailableIndexes(final Set<String> rebuildIndexes) {
+    final LocalSchema schema = database.getSchema().getEmbedded();
+    for (final UnavailableIndex unavailable : unavailableIndexes) {
+      try {
+        rebuildIndexes.add(
+            schema.rebuildUnavailableIndex(unavailable, builder -> builder.withMaxAttempts(LOCK_MAX_ATTEMPTS)).getName());
+      } catch (final RuntimeException e) {
+        addWarning("index '" + unavailable.name() + "' lost the first page of its file and could not be rebuilt (error: " + e.getMessage()
+            + "). Its definition is kept" + (unavailable.unique() ?
+            " and its UNIQUE constraint is NOT enforced: when a key two records share is the cause, remove the duplicate" :
+            "") + ". Run CHECK DATABASE FIX again, or `REBUILD INDEX `" + unavailable.name() + "``");
       }
     }
   }
@@ -1855,6 +1879,12 @@ public class DatabaseChecker {
       if (file.kind() != UnreferencedFiles.Kind.NO_SCHEMA_COMPONENT)
         continue;
 
+      final ComponentFile unreferencedFile = database.getFileManager().getFileIfExists(file.fileId());
+      if (unreferencedFile != null && database.getSchema().getEmbedded().isFileOfLostIndex(unreferencedFile.getComponentName()))
+        // Issue #16253: the schema names it, the file of an index whose first page is lost. With the file gone the next open would
+        // forget the index. The repair of the index, or its drop, removes it
+        continue;
+
       if (database.getSchema().getEmbedded().getFileByIdIfExists(file.fileId()) != null) {
         // A schema component now claims this file id - it stopped being reclaimable sometime after the scan. Skip
         // it rather than delete out from under whatever just attached it; the next CHECK DATABASE run reports its
@@ -2587,6 +2617,27 @@ public class DatabaseChecker {
             + ", the index is not valid and is not used by queries" + (fix ? "" : ". Run CHECK DATABASE FIX to repair it"));
       }
     }
+
+    // Issue #16253: an index whose first page is lost on every bucket is in no type and in no list of indexes
+    unavailableIndexes.clear();
+    final LocalSchema localSchema = database.getSchema().getEmbedded();
+    for (final UnavailableIndex unavailable : localSchema.getUnavailableIndexes()) {
+      if (types != null && !types.isEmpty() && !types.contains(unavailable.typeName()))
+        continue;
+      if (localSchema.servedPartOf(unavailable) != null)
+        // reported above with the buckets it lacks
+        continue;
+      unavailableIndexes.add(unavailable);
+      ((LinkedHashSet<String>) result.get("incompleteIndexes")).add(unavailable.name());
+      warnings.add("index '" + unavailable.name() + "' of type '" + unavailable.typeName() + "': the first page of its files "
+          + unavailable.definitionsByFile().keySet() + " is lost, the index is not served" + (unavailable.unique() ?
+          " and its UNIQUE constraint is not enforced" :
+          "") + (fix ? "" : ". Run CHECK DATABASE FIX to repair it"));
+    }
+    if (types == null || types.isEmpty())
+      for (final String manual : localSchema.getLostManualIndexNames())
+        warnings.add("manual index '" + manual + "': the first page of its file is lost and so are its entries, which no record can "
+            + "give back. Remove it with DROP INDEX `" + manual + "`, then create and populate it again");
 
     ((LinkedHashSet<String>) result.get("corruptedIndexes")).addAll(corruptedIndexNames);
     ((LinkedHashSet<String>) result.get("warnings")).addAll(warnings);

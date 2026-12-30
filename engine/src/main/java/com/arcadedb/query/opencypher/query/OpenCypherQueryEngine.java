@@ -2616,7 +2616,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
       stats.incIndexesRemoved();
       return;
     }
-    if (!schema.existsIndex(indexName)) {
+    if (!schema.existsIndex(indexName) && schema.getEmbedded().getUnavailableIndex(indexName) == null) {
       // The index a constraint enforces through is listed under the constraint's name (SHOW INDEXES), and refused like any index
       // a constraint owns, IF EXISTS or not, as Neo4j does (issue #13724)
       if (CypherConstraintRegistry.enforcesThroughIndex(schema, indexName))
