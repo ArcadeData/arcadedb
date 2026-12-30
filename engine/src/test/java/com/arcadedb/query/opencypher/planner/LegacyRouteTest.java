@@ -75,9 +75,9 @@ class LegacyRouteTest extends TestHelper {
         Arguments.of("MATCH (a:A) MATCH (b:B)-[r:KNOWS {since: a.x}]->(a) RETURN b", null),//
         Arguments.of("MATCH (a:A)-[:R]->(c) MATCH (b:B)-[r:KNOWS {since: a.x}]->(c) RETURN b",
             LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN),//
-        Arguments.of("MATCH (a:A)-[:R]->(b:$('B')) RETURN b", LegacyRoute.NODE_WHERE_OR_DYNAMIC_LABELS),//
+        Arguments.of("MATCH (a:A)-[:R]->(b:$('B')) RETURN b", null),//
         Arguments.of("MATCH (a:A:B) RETURN a", null),//
-        Arguments.of("MATCH (:A {x: 1}) RETURN 1", LegacyRoute.ANONYMOUS_NODE_PROPERTIES),//
+        Arguments.of("MATCH (:A {x: 1}) RETURN 1", null),//
         Arguments.of("MATCH (a:A) WITH a SET a.x = 1", LegacyRoute.WRITE_AFTER_ROW_SOURCE),//
         Arguments.of("MATCH (a:A) WITH a MATCH (a)-->(b) RETURN b", LegacyRoute.MATCH_AFTER_NON_MATCH),//
         Arguments.of("MATCH (a:A) CALL db.labels() YIELD label RETURN a, label", LegacyRoute.CALL_OR_FOREACH),//

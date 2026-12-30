@@ -90,7 +90,14 @@ class CypherIndexSeekAclTest {
       new Shape("MATCH (p:Secret)-[e:K]-(q) WHERE e.w = $v RETURN id(q) AS r", 13, 100),
       new Shape("MATCH (q:Open)-[e:K {w: $v}]-(p:Secret) RETURN id(q) AS r", 3, 100),
       // the range: read from the index by the optimizer's scan and, since issue #12664, by the step, behind the same permission
-      new Shape("MATCH (p:Secret) WHERE p.id < $v RETURN id(p) AS r", 100, -100));
+      new Shape("MATCH (p:Secret) WHERE p.id < $v RETURN id(p) AS r", 100, -100),
+      // a label written as an expression, known when the plan is made or told by the input row (#15593)
+      new Shape("MATCH (p:$('Secret') {id: $v}) RETURN id(p) AS r", 3, 100),
+      new Shape("MATCH (p:$any(['Open', 'Secret']) {id: $v}) RETURN id(p) AS r", 3, 100),
+      new Shape("MATCH (q:Open)-[:K]->(p:$('Secret') {id: $v}) RETURN id(q) AS r", 3, 100),
+      new Shape("UNWIND [1] AS x CALL (x) { MATCH (p:$('Secret') {id: $v}) RETURN count(p) AS c } RETURN c AS r", 3, 100),
+      new Shape("UNWIND ['Secret'] AS l MATCH (p:$(l) {id: $v}) RETURN id(p) AS r", 3, 100),
+      new Shape("UNWIND ['Secret'] AS l MATCH (p:$(l)) WHERE p.id IN [$v] RETURN id(p) AS r", 3, 100));
 
   private DatabaseFactory factory;
 

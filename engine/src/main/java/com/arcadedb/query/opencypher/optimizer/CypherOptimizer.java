@@ -106,6 +106,7 @@ import com.arcadedb.query.opencypher.optimizer.rules.OptimizationRule;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
 import com.arcadedb.query.opencypher.planner.CypherEagernessAnalyzer;
+import com.arcadedb.query.opencypher.planner.KnownLabels;
 import com.arcadedb.query.opencypher.planner.MatchSegment;
 import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
@@ -1615,8 +1616,9 @@ public class CypherOptimizer {
   private LogicalPlan buildLogicalPlan() {
     // Extract nodes, relationships, filters, and returns from AST
     final Set<String> unreadPaths = unreadPaths();
-    return segment == null ? LogicalPlan.fromAST(statement, unreadPaths) :
-        LogicalPlan.fromMatches(statement, segment.matches(), segment.firstClause(), unreadPaths);
+    final KnownLabels knownLabels = KnownLabels.of(database, statement, parameters);
+    return segment == null ? LogicalPlan.fromAST(statement, unreadPaths, knownLabels) :
+        LogicalPlan.fromMatches(statement, segment.matches(), segment.firstClause(), unreadPaths, knownLabels);
   }
 
   /**
