@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.planner;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.query.opencypher.LoadCSVRowContext;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
@@ -263,6 +264,7 @@ public class CypherExecutionPlanner {
    * checks the gate makes on a statement's patterns, and it names no path or variable-length relationship the input row holds. A
    * part of its pattern that holds no node of the input rows is joined onto them (#15778), unless it is bounded by a range or a
    * STARTS WITH the input row gives on a property an ordered index covers ({@link LegacyRoute#RANGE_FROM_THE_INPUT_ROW}).
+   * One that reads the line of a LOAD CSV stays too ({@link LegacyRoute#LINE_OF_A_CSV}).
    * What the statement writes keeps a segment on the steps in two cases only. Where a write after the segment, in a body too, can
    * change what the segment still reads, or one before it what it is about to read (#15593), the step builder has every row read, or
    * written, first, whoever plans the segment. The exceptions are a segment after a CALL { } IN TRANSACTIONS that writes ({@link
@@ -303,7 +305,16 @@ public class CypherExecutionPlanner {
     // index answers a range the input row bounds, which the steps read for each input row
     if (readsARangeFromTheInputRow(segment))
       return LegacyRoute.RANGE_FROM_THE_INPUT_ROW;
-    return null;
+    return readsTheLineOfACsv(segment) ? LegacyRoute.LINE_OF_A_CSV : null;
+  }
+
+  private boolean readsTheLineOfACsv(final MatchSegment segment) {
+    if (!segment.readsInputRows())
+      return false;
+    for (int i = segment.firstClause(); i <= segment.lastClause(); i++)
+      if (LoadCSVRowContext.isReadBy(statement.getClausesInOrder().get(i)))
+        return true;
+    return false;
   }
 
   private static boolean commitsBatches(final SubqueryClause subquery) {

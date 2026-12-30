@@ -22,6 +22,7 @@ import com.arcadedb.function.CypherBuiltinFunctions;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.query.OperationType;
+import com.arcadedb.query.opencypher.LoadCSVRowContext;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
@@ -204,7 +205,7 @@ public class SimpleCypherStatement implements CypherStatement {
   private static boolean hasRowIndependentLabels(final NodePattern node) {
     for (final Expression label : node.getDynamicLabels())
       if (!readsNoVariable(label) || !RowIndependentValues.isDeterministic(label) || callsUnresolvedFunction(label)
-          || readsTheClockOrTheLine(label))
+          || readsTheClock(label) || LoadCSVRowContext.isReadBy(label))
         return false;
     return true;
   }
@@ -228,23 +229,18 @@ public class SimpleCypherStatement implements CypherStatement {
 
   /**
    * Whether the expression may read the clock of the statement, which starts when the statement runs and not when it is planned. The
-   * temporal functions do when a part of the instant is not given, so a call of any of them counts. Or whether it reads the line of a LOAD
-   * CSV, which belongs to the row and has no variable.
+   * temporal functions do when a part of the instant is not given, so a call of any of them counts.
    */
-  private static boolean readsTheClockOrTheLine(final Expression expression) {
+  private static boolean readsTheClock(final Expression expression) {
     final boolean[] found = new boolean[1];
     CypherExpressionWalker.walk(expression, new CypherExpressionWalker.Visitor() {
       @Override
       public void visit(final Expression node) {
         if (node instanceof FunctionCallExpression call)
-          found[0] |= isTemporalFunction(call.getFunctionName()) || isFunctionOfTheLine(call.getFunctionName());
+          found[0] |= isTemporalFunction(call.getFunctionName());
       }
     });
     return found[0];
-  }
-
-  private static boolean isFunctionOfTheLine(final String functionName) {
-    return "linenumber".equalsIgnoreCase(functionName) || "file".equalsIgnoreCase(functionName);
   }
 
   private static boolean isTemporalFunction(final String functionName) {
