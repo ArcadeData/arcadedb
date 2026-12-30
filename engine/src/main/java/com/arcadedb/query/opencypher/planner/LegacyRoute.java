@@ -70,7 +70,10 @@ public enum LegacyRoute {
    * one with {@link #MATCH_AFTER_NON_MATCH} is.
    */
   CALL_OR_FOREACH,
-  /** More than one MERGE, or a MERGE together with a DELETE. */
+  /**
+   * More than one MERGE, or a MERGE together with a DELETE. The statement is planned by its runs of MATCH clauses instead (#15593), as
+   * one with {@link #MATCH_AFTER_NON_MATCH} is.
+   */
   SEVERAL_MERGES_OR_MERGE_WITH_DELETE,
   /**
    * A run of MATCH clauses after a CALL { } IN TRANSACTIONS that writes (#15593): each batch commits before the run reads for its
@@ -78,16 +81,15 @@ public enum LegacyRoute {
    */
   MATCH_AFTER_COMMITTED_BATCHES,
   /**
+   * A run of MATCH clauses that calls a user-defined function, or comes after a clause that does (#15593). The function may write, or
+   * answer another value at each call, and how often a plan calls it, and which rows it reads before the next call, are the plan's own.
+   */
+  FUNCTION_THAT_MAY_WRITE,
+  /**
    * A run of MATCH clauses after a CALL whose columns only the run knows (#15593): a {@code YIELD *}, or no YIELD, of a function or
    * of a procedure the engine does not know. A name of the pattern may be one of them.
    */
   UNKNOWN_COLUMNS_OF_A_CALL,
-  /**
-   * A run of MATCH clauses of a statement that writes in a body: a FOREACH or a CALL { } that writes after the run, or a function that
-   * may run a body of its own anywhere (#15799). No read/write barrier holds back every write of such a body, so the rows the steps
-   * read after it, a pull batch at a time, depend on what it wrote for the rows before.
-   */
-  WRITES_IN_A_BODY,
   /** A run of MATCH clauses whose pattern names a path or a variable-length relationship an earlier clause bound (#15769). */
   RELATIONSHIP_BOUND_BEFORE,
   /**
