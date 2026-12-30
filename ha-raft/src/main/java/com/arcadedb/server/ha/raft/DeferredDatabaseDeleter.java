@@ -146,6 +146,7 @@ class DeferredDatabaseDeleter implements AutoCloseable {
       // faulty filesystem, a permission problem), so whether the directory is gone is checked below.
       LogManager.instance().log(this, Level.WARNING,
           "Cannot stage database directory '%s' for deferred deletion: deleting it inline", databaseDirectory);
+      discardSnapshotFiles(databaseDirectory);
       FileUtils.deleteRecursively(databaseDirectory.toFile());
       // Only a path confirmed missing counts as deleted: one the filesystem cannot answer for may still be there
       if (!Files.notExists(databaseDirectory))
@@ -159,9 +160,24 @@ class DeferredDatabaseDeleter implements AutoCloseable {
   /** The rename of {@link #stageForDeletion(Path, List)} alone: {@code null}, with nothing changed, when it was not possible. */
   Path renameAside(final Path databaseDirectory, final List<File> externalFiles) {
     final Path staged = rename(databaseDirectory);
-    if (staged != null)
+    if (staged != null) {
       stageExternalFiles(staged, externalFiles);
+      discardSnapshotFiles(staged);
+    }
     return staged;
+  }
+
+  /**
+   * What a snapshot install left set aside on another path (issue #16279). Never in the background: a database created again under the
+   * name sets its own files aside in the same place, and they would be deleted instead.
+   */
+  private void discardSnapshotFiles(final Path directory) {
+    try {
+      SnapshotExternalFiles.discard(directory);
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Cannot delete the external bucket files a snapshot install set aside for dropped database directory '%s'", e, directory);
+    }
   }
 
   private void stageExternalFiles(final Path staged, final List<File> externalFiles) {
@@ -200,6 +216,7 @@ class DeferredDatabaseDeleter implements AutoCloseable {
       try {
         // HERE AND NOT IN THE BACKGROUND: NO DATABASE CAN BE CREATED UNDER THE FORMER NAME MEANWHILE
         ExternalBucketFiles.completeRename(orphan.toFile());
+        SnapshotExternalFiles.discard(orphan);
       } catch (final IOException e) {
         LogManager.instance().log(this, Level.WARNING,
             "Cannot stage the external buckets of dropped database directory '%s': it will be retried on the next restart", e, orphan);
@@ -320,8 +337,7 @@ class DeferredDatabaseDeleter implements AutoCloseable {
 
   static void delete(final Path staged) {
     try {
-      // First: the files in the directory say which these are, the ones an interrupted snapshot install set aside included
-      SnapshotExternalFiles.discard(staged);
+      // First: the files in the directory say which these are
       if (!ExternalBucketFiles.delete(staged.toFile()).isEmpty()) {
         LogManager.instance().log(DeferredDatabaseDeleter.class, Level.WARNING,
             "Dropped database directory '%s' is kept until its external buckets can be deleted: it will be retried on the next restart",

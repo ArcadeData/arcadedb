@@ -66,6 +66,8 @@ final class SnapshotExternalFiles {
     if (files == null) {
       if (!nothingMoved)
         return;
+      // A recovery comes here without the check of the install: without the volume the list would be empty
+      ExternalBucketFiles.checkReachable(dbDir.toFile());
       files = new ArrayList<>();
       for (final File file : ExternalBucketFiles.list(dbDir.toFile()))
         files.add(file.toPath().toAbsolutePath());

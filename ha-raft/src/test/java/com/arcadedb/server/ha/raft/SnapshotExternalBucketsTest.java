@@ -230,12 +230,42 @@ class SnapshotExternalBucketsTest {
     SnapshotInstaller.atomicSwap(db, staged, backup);
     assertThat(external.resolve(SnapshotInstaller.SNAPSHOT_BACKUP_DIR)).isNotEmptyDirectory();
 
-    crashAt("STALE_COPY_ASIDE", () -> deleteStaleCopy());
+    crashAt("EXTERNAL_DISCARDING", () -> deleteStaleCopy());
+    assertThat(db).doesNotExist();
     try (final DeferredDatabaseDeleter deleter = new DeferredDatabaseDeleter()) {
       deleter.sweepOrphanedStagingDirectories(databases);
       await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(databases).isEmptyDirectory());
     }
     assertThat(external.resolve(SnapshotInstaller.SNAPSHOT_BACKUP_DIR)).doesNotExist();
+  }
+
+  /** A database created again under the name sets its files aside in the same place, so the deletion in the background is too late. */
+  @Test
+  void whatAnEarlierInstallSetAsideIsGoneBeforeTheNameIsFree() throws IOException {
+    SnapshotInstaller.atomicSwap(db, staged, backup);
+
+    try (final DeferredDatabaseDeleter deleter = new DeferredDatabaseDeleter()) {
+      final Path dropped = deleter.stageForDeletion(db);
+      assertThat(dropped).isNotNull();
+      assertThat(external.resolve(SnapshotInstaller.SNAPSHOT_BACKUP_DIR)).doesNotExist();
+      assertThat(dropped.resolve(SnapshotInstaller.SNAPSHOT_EXTERNAL_FILE)).doesNotExist();
+    }
+  }
+
+  /** The list is not written yet, so nothing but the volume can say which files are to be set aside. */
+  @Test
+  void aSwapInterruptedBeforeTheListWaitsForTheVolume() throws IOException {
+    crashAt("BACKING_UP", () -> SnapshotInstaller.atomicSwap(db, staged, backup));
+    final Path unmounted = Files.move(external, root.resolve("unmounted"));
+
+    SnapshotInstaller.recoverPendingSnapshotSwaps(databases);
+    assertThat(db.resolve(SnapshotInstaller.SNAPSHOT_PENDING_FILE)).exists();
+    assertThat(db.resolve(ExternalBucketFiles.RECORD_FILE_NAME)).exists();
+
+    Files.move(unmounted, external);
+    SnapshotInstaller.recoverPendingSnapshotSwaps(databases);
+    assertNothingIsLeft();
+    assertValue("old");
   }
 
   @Test
