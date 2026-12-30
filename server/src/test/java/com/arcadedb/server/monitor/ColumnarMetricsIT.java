@@ -134,9 +134,13 @@ class ColumnarMetricsIT extends BaseGraphServerTest {
 
     eventually(() -> {
       // asked of the registry too: a reopen registers a new instance, and the one closed here stays closed (issue #16322)
+      // both read before either is asserted: a failure tells the two of them, whichever assertion it stops at
+      final boolean openInRegistry = openInRegistry();
+      final List<String> metersLeft = describe(metersOfDatabase());
       assertThat(closed.isOpen()).as("the instance closed by the test").isFalse();
-      assertThat(openInRegistry()).as("whether the registry of the server holds the database open").isFalse();
-      assertThat(describe(metersOfDatabase())).as("the meters left for the closed database").isEmpty();
+      assertThat(openInRegistry).as("whether the registry of the server holds the database open (meters left: %s)", metersLeft)
+          .isFalse();
+      assertThat(metersLeft).as("the meters left for the closed database (open in the registry: %s)", openInRegistry).isEmpty();
     });
     assertThatThrownBy(() -> server.getDatabase(getDatabaseName(), false, false)).isInstanceOf(RuntimeException.class);
 
