@@ -24,6 +24,7 @@ import com.arcadedb.utility.CoarseClock;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.ProcessMemory;
 import com.arcadedb.utility.WaitBound;
+import com.sun.management.HotSpotDiagnosticMXBean;
 
 import java.lang.management.ManagementFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -92,8 +93,7 @@ public final class MemoryPressure {
   private static final boolean ZGC            = ManagementFactory.getGarbageCollectorMXBeans().stream()
       .anyMatch(collector -> collector.getName().contains("ZGC"));
 
-  private static final boolean COLLECTION_DISABLED = ManagementFactory.getRuntimeMXBean().getInputArguments()
-      .contains("-XX:+DisableExplicitGC");
+  private static final boolean COLLECTION_DISABLED = isCollectionDisabled();
   // THE COLLECTORS THAT KEEP THE HEAP UNDER A SOFT LIMIT
   private static final boolean SOFT_LIMIT          = ZGC || ManagementFactory.getGarbageCollectorMXBeans().stream()
       .anyMatch(collector -> collector.getName().contains("Shenandoah"));
@@ -297,6 +297,17 @@ public final class MemoryPressure {
       nextCollection = roomInside ? 0L : end + Math.max(COLLECTION_EVERY_MS * 1_000_000L, (end - begin) * COLLECTION_IDLE_FACTOR);
     } finally {
       COLLECTION.unlock();
+    }
+  }
+
+  /** The value in effect: the option can be given more than once, and in more than one place. */
+  private static boolean isCollectionDisabled() {
+    try {
+      final HotSpotDiagnosticMXBean jvm = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class);
+      return jvm != null && Boolean.parseBoolean(jvm.getVMOption("DisableExplicitGC").getValue());
+    } catch (final RuntimeException | LinkageError e) {
+      // A JVM WITHOUT THE BEAN OR THE OPTION: IT IS ASKED ANYWAY
+      return false;
     }
   }
 

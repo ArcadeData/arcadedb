@@ -41,6 +41,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -92,15 +93,18 @@ class LargeScanMemoryTest {
 
   @Test
   void theCacheStaysAtItsCap() throws Exception {
-    final long limit = CACHE_MB * MB * 110 / 100;
+    // A TWENTIETH OVER THE CAP BEFORE THE EVICTION, PLUS THE PAGE EACH THREAD WAS BRINGING IN
+    final long limit = CACHE_MB * MB * 125 / 100;
     for (final boolean parallel : new boolean[] { false, true }) {
       GlobalConfiguration.QUERY_PARALLEL_SCAN.setValue(parallel);
       reopen();
       final AtomicLong highest = new AtomicLong();
       final AtomicBoolean stop = new AtomicBoolean();
       final Thread watcher = new Thread(() -> {
-        while (!stop.get())
+        while (!stop.get()) {
           highest.accumulateAndGet(PageManager.INSTANCE.getStats().readCacheRAM, Math::max);
+          LockSupport.parkNanos(100_000);
+        }
       });
       watcher.start();
       try {
@@ -111,7 +115,8 @@ class LargeScanMemoryTest {
         stop.set(true);
         watcher.join();
       }
-      assertThat(highest.get()).as("parallel=" + parallel).isBetween(CACHE_MB * MB / 2, limit);
+      assertThat(highest.get()).as("parallel=" + parallel).isLessThan(limit);
+      assertThat(PageManager.INSTANCE.getStats().readCacheRAM).as("the cache is in use, parallel=" + parallel).isGreaterThan(CACHE_MB * MB / 2);
     }
   }
 
