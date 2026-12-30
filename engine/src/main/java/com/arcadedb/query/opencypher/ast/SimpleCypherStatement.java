@@ -203,7 +203,8 @@ public class SimpleCypherStatement implements CypherStatement {
 
   private static boolean hasRowIndependentLabels(final NodePattern node) {
     for (final Expression label : node.getDynamicLabels())
-      if (!RowIndependentValues.isRowIndependent(label) || callsUnresolvedFunction(label) || readsTheClock(label))
+      if (!readsNoVariable(label) || !RowIndependentValues.isDeterministic(label) || callsUnresolvedFunction(label)
+          || readsTheClockOrTheLine(label))
         return false;
     return true;
   }
@@ -213,34 +214,37 @@ public class SimpleCypherStatement implements CypherStatement {
       if (matchClause.hasPathPatterns())
         for (final PathPattern path : matchClause.getPathPatterns())
           for (final NodePattern node : path.getNodes())
-            if (node.hasDynamicLabels() && !hasRowIndependentLabels(node) && readsNoVariable(node.getDynamicLabels()))
+            if (node.hasDynamicLabels() && !hasRowIndependentLabels(node) && node.getDynamicLabels().stream()
+                .allMatch(SimpleCypherStatement::readsNoVariable))
               return true;
     return false;
   }
 
-  private static boolean readsNoVariable(final List<Expression> expressions) {
-    for (final Expression expression : expressions) {
-      final CypherReferencedVariables read = CypherReferencedVariables.of(expression);
-      if (!read.isComplete() || !read.getNames().isEmpty())
-        return false;
-    }
-    return true;
+  /** Whether the expression reads no variable of the row: a name that a comprehension or a reduce() inside it binds is its own. */
+  private static boolean readsNoVariable(final Expression expression) {
+    final CypherReferencedVariables read = CypherReferencedVariables.freeOf(expression);
+    return read.isComplete() && read.getNames().isEmpty();
   }
 
   /**
    * Whether the expression may read the clock of the statement, which starts when the statement runs and not when it is planned. The
-   * temporal functions do when a part of the instant is not given, so a call of any of them counts.
+   * temporal functions do when a part of the instant is not given, so a call of any of them counts. Or whether it reads the line of a LOAD
+   * CSV, which belongs to the row and has no variable.
    */
-  private static boolean readsTheClock(final Expression expression) {
+  private static boolean readsTheClockOrTheLine(final Expression expression) {
     final boolean[] found = new boolean[1];
     CypherExpressionWalker.walk(expression, new CypherExpressionWalker.Visitor() {
       @Override
       public void visit(final Expression node) {
         if (node instanceof FunctionCallExpression call)
-          found[0] |= isTemporalFunction(call.getFunctionName());
+          found[0] |= isTemporalFunction(call.getFunctionName()) || isFunctionOfTheLine(call.getFunctionName());
       }
     });
     return found[0];
+  }
+
+  private static boolean isFunctionOfTheLine(final String functionName) {
+    return "linenumber".equalsIgnoreCase(functionName) || "file".equalsIgnoreCase(functionName);
   }
 
   private static boolean isTemporalFunction(final String functionName) {
