@@ -275,7 +275,8 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       try (final IndexCursor found = get(otherKey, -1)) {
         while (found.hasNext()) {
           final Identifiable next = found.next();
-          if (next != null && !next.getIdentity().equals(rid) && holdEqualNumbers(rid, stored, next.getIdentity(), otherKey))
+          if (next != null && !next.getIdentity().equals(rid) && EqualNumberKeys.holdEqualNumbersInOneCommit(
+              (DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, rid, stored, next.getIdentity(), otherKey))
             return next.getIdentity();
         }
       }

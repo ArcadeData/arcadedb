@@ -18,6 +18,7 @@
  */
 package com.arcadedb.index;
 
+import com.arcadedb.database.CommittedReadScope;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
@@ -183,8 +184,8 @@ public final class EqualNumberKeys {
    * Whether two records hold equal numbers under two keys of {@link #ofStored}: the values themselves are compared, wherever the two
    * keys differ, as both languages compare a LONG with a DOUBLE. False for a record that is gone or that no longer holds its key.
    * <p>
-   * The records are read one after the other, so a commit between the two reads could show the value one held before beside the one the
-   * other holds after. A match is therefore confirmed by reading the first one again: it held the number before and after the second read.
+   * The records are read one after the other. A commit that checks its keys holds the locks of the index, which keep both as they are; any
+   * other caller has a match confirmed by {@link #holdEqualNumbersInOneCommit}.
    */
   static boolean holdEqualNumbers(final DatabaseInternal database, final TypeIndex index, final RID rid1, final Object[] storedKey1,
       final RID rid2, final Object[] storedKey2) {
@@ -192,7 +193,22 @@ public final class EqualNumberKeys {
     if (values1.isEmpty())
       return false;
     final List<Object[]> values2 = numbersUnder(database, index, rid2, storedKey2, storedKey1);
-    return anyEqual(values1, values2) && anyEqual(numbersUnder(database, index, rid1, storedKey1, storedKey2), values2);
+    return anyEqual(values1, values2);
+  }
+
+  /**
+   * {@link #holdEqualNumbers} for a caller that holds no lock of the index, as the check of a rebuild: commits between the two reads could
+   * show the value one record held before beside the one the other holds after. A match, which is rare, is read again with the commits held
+   * off, and outside the transaction of the caller: under {@code REPEATABLE_READ} it goes on reading the pages it holds.
+   */
+  static boolean holdEqualNumbersInOneCommit(final DatabaseInternal database, final TypeIndex index, final RID rid1,
+      final Object[] storedKey1, final RID rid2, final Object[] storedKey2) {
+    if (!holdEqualNumbers(database, index, rid1, storedKey1, rid2, storedKey2))
+      return false;
+    try (final CommittedReadScope committedOnly = CommittedReadScope.open(database)) {
+      return ConsistentKeyLookup.readAgainstOneCommit(database,
+          () -> holdEqualNumbers(database, index, rid1, storedKey1, rid2, storedKey2), "Unique check of index '" + index.getName() + "'");
+    }
   }
 
   private static boolean anyEqual(final List<Object[]> values1, final List<Object[]> values2) {

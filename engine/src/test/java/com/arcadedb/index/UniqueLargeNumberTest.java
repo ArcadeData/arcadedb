@@ -20,9 +20,11 @@ package com.arcadedb.index;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
@@ -36,6 +38,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -210,6 +214,63 @@ class UniqueLargeNumberTest extends TestHelper {
       assertThat(index.holdEqualNumbers(rids[0], new Object[] { exact, "a", 1L }, rids[i], new Object[] { shortest, "a", 1L })).isFalse();
     assertThat(index.holdEqualNumbers(rids[0], new Object[] { exact, "a", 1L }, rids[2], new Object[] { shortest, "a", 2 })).isFalse();
     refused(() -> database.transaction(() -> database.newDocument("U").set("k", (double) TWO_60).set("s", "a").set("d", 1L).save()));
+  }
+
+  /** Each record held the number at some moment, never both in one committed state: no duplicate, whatever is read between two commits. */
+  @ParameterizedTest
+  @EnumSource(Database.TRANSACTION_ISOLATION_LEVEL.class)
+  void valuesOfDifferentCommitsAreNoDuplicate(final Database.TRANSACTION_ISOLATION_LEVEL isolation) {
+    createType(1);
+    createIndex(Schema.INDEX_TYPE.LSM_TREE, "k");
+    final RID[] rids = new RID[2];
+    database.transaction(() -> {
+      rids[0] = database.newDocument("U").set("k", TWO_60).save().getIdentity();
+      rids[1] = database.newDocument("U").set("k", TWO_60_TEXT).save().getIdentity();
+    });
+    final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName("U[k]");
+    final Thread reader = Thread.currentThread();
+    final AtomicInteger commits = new AtomicInteger();
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final AfterRecordReadListener listener = record -> {
+      if (Thread.currentThread() == reader) {
+        if (commits.get() == 0 && record.getIdentity().equals(rids[0]))
+          commitElsewhere(rids, 7, (double) TWO_60, commits, failure);
+        else if (commits.get() == 1 && record.getIdentity().equals(rids[1]))
+          commitElsewhere(rids, TWO_60, TWO_60_TEXT, commits, failure);
+      }
+      return record;
+    };
+    database.getEvents().registerListener(listener);
+    database.begin(isolation);
+    try {
+      assertThat(index.findHolderOfEqualNumber(rids[0], new Object[] { String.valueOf(TWO_60) })).isNull();
+    } finally {
+      database.rollback();
+      database.getEvents().unregisterListener(listener);
+    }
+    assertThat(failure.get()).isNull();
+    assertThat(commits.get()).isEqualTo(2);
+  }
+
+  private void commitElsewhere(final RID[] rids, final Object first, final Object second, final AtomicInteger commits,
+      final AtomicReference<Throwable> failure) {
+    final Thread writer = new Thread(() -> {
+      try {
+        database.transaction(() -> {
+          rids[0].asDocument(true).modify().set("k", first).save();
+          rids[1].asDocument(true).modify().set("k", second).save();
+        });
+      } catch (final Throwable e) {
+        failure.set(e);
+      }
+    });
+    writer.start();
+    try {
+      writer.join();
+    } catch (final InterruptedException e) {
+      failure.set(e);
+    }
+    commits.incrementAndGet();
   }
 
   @Test
