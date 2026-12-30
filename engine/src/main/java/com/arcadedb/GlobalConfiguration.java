@@ -30,8 +30,8 @@ import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Callable;
 import com.arcadedb.utility.FileUtils;
-import com.arcadedb.utility.ProcessMemory;
 import com.arcadedb.utility.IPAddressBlocklist;
+import com.arcadedb.utility.ProcessMemory;
 import com.arcadedb.utility.SystemVariableResolver;
 import com.arcadedb.utility.UrlRedaction;
 
@@ -191,12 +191,12 @@ public enum GlobalConfiguration {
             final long newValueMB = newValueBytes / 1024 / 1024;
             if (LogManager.instance() != null)
               LogManager.instance()
-                  .log(this, Level.WARNING, "Setting '%s=%s' is > than 80%% of maximum heap (%s). Decreasing it to %s",
+                  .log(this, Level.WARNING, "Setting '%s=%s' is > than 80%% of the maximum heap, or of the memory of the machine or container when that is lower (%s). Decreasing it to %s",
                       MAX_PAGE_RAM.key, FileUtils.getSizeAsString(maxRAM),
                       FileUtils.getSizeAsString(ProcessMemory.usableHeapBytes()), FileUtils.getSizeAsString(newValueBytes));
             else
               System.out.println(
-                  "Setting '%s=%s' is > than 80%% of maximum heap (%s). Decreasing it to %s".formatted(MAX_PAGE_RAM.key,
+                  "Setting '%s=%s' is > than 80%% of the maximum heap, or of the memory of the machine or container when that is lower (%s). Decreasing it to %s".formatted(MAX_PAGE_RAM.key,
                       FileUtils.getSizeAsString(maxRAM), FileUtils.getSizeAsString(ProcessMemory.usableHeapBytes()),
                       FileUtils.getSizeAsString(newValueBytes)));
 
@@ -1290,7 +1290,9 @@ public enum GlobalConfiguration {
       gives back three quarters, every scan waits for the collection and, unless \
       arcadedb.queryMaxConcurrent is 0, new requests wait in its queue. Below a quarter of it a scan waits up to one second \
       for the memory to come back, then its query fails with a QueryHeapBudgetExceededException, which is transient (HTTP answers it with \
-      503). A commit, a recovery and a replicated change are never refused. The memory available is known on Linux (where the limit of \
+      503). The collection is an explicit one: with a collector that is not concurrent it stops the JVM for its duration, and it is \
+      repeated only when it makes room, otherwise after 5 seconds and 20 times its duration at least; with \
+      -XX:+DisableExplicitGC it does not run and the rest applies. A commit, a recovery and a replicated change are never refused. The memory available is known on Linux (where the limit of \
       the container counts too, and the memory used to cache files is available) and on Windows, not on macOS. 0 disables it""",
       Integer.class, 30),
 

@@ -20,6 +20,7 @@ package com.arcadedb.engine;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.utility.CoarseClock;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.ProcessMemory;
@@ -109,7 +110,8 @@ public final class MemoryPressure {
       if (ZGC)
         // IT TAKES THE MEMORY WHEN IT COMMITS IT (AND MAPS IT THREE TIMES IN SOME VERSIONS, SO THE RESIDENT MEMORY SAYS NOTHING), BUT WHAT IS
         // FREE IN SMALL PAGES DOES NOT SERVE A LARGER BUFFER: IT THEN COMMITS MORE, A PAGE OF 32MB PER CORE IN A FEW MILLISECONDS
-        return Math.min(Runtime.getRuntime().freeMemory() / 2, ZGC_PAGE_BYTES * Runtime.getRuntime().availableProcessors());
+        return Math.min(Math.min(Runtime.getRuntime().freeMemory() / 2, ZGC_PAGE_BYTES * Runtime.getRuntime().availableProcessors()),
+            Runtime.getRuntime().maxMemory() - Runtime.getRuntime().totalMemory());
       final long resident = ProcessMemory.residentBytes();
       if (resident < 0)
         return 0L;
@@ -179,15 +181,17 @@ public final class MemoryPressure {
     final int threshold = GlobalConfiguration.QUERY_MEMORY_PRESSURE_THRESHOLD.getValueAsInteger();
     final long max = from.maxHeapBytes();
     final long committed = from.committedHeapBytes();
-    // A HEAP ALREADY AT ITS MAXIMUM TAKES NOTHING MORE FROM THE SYSTEM: NOTHING TO READ
-    final long available = threshold <= 0 || committed >= max ? -1L : from.availableBytes();
+    // WHAT THE HEAP CAN STILL TAKE FROM THE SYSTEM. NOT max - committed: WITH -Xms EQUAL TO -Xmx ALL OF IT IS COMMITTED BEFORE ANY OF IT IS WRITTEN
+    final long untouched = threshold <= 0 ? 0L : from.untouchedHeapBytes();
+    final long growth = max - committed + untouched;
+    // A HEAP THAT HAS ALL ITS MEMORY TAKES NOTHING MORE: NOTHING TO READ
+    final long available = threshold <= 0 || growth <= 0 ? -1L : from.availableBytes();
 
     int newLevel = NONE;
     long headroom = -1L;
     long free = Long.MAX_VALUE;
     boolean roomy = true;
-    if (available >= 0 && available < max - committed) {
-      final long untouched = from.untouchedHeapBytes();
+    if (available >= 0 && available < growth) {
       free = from.freeHeapBytes();
       final long reachable = committed - untouched + available;
       // WHAT THE HEAP CAN TAKE WHEN IT WRITES THE MEMORY IT NEVER WROTE FIRST, AND WHEN IT DOES SO LAST
@@ -274,17 +278,21 @@ public final class MemoryPressure {
   /**
    * Waits up to {@code maxWaitMs} for the level to leave {@link #CRITICAL}, after a collection.
    *
+   * @param guard the bound of the statement that waits, which ends the wait when its deadline passes or it is terminated
+   *
    * @return false when the pressure is still critical
    */
-  public static boolean awaitRelief(final long maxWaitMs) {
+  public static boolean awaitRelief(final long maxWaitMs, final WorkGuard guard) {
     final long deadline = System.nanoTime() + maxWaitMs * 1_000_000L;
     // THE THREADS THAT ARRIVE DURING A COLLECTION WAIT FOR IT, THEN LOOK AGAIN
     collectFor(CRITICAL);
     while (getLevel() >= CRITICAL) {
+      // FIRST: A STATEMENT OUT OF TIME IS ANSWERED AS SUCH, WITH ITS PARTIAL RESULTS WHEN IT ASKED FOR THEM
+      guard.check();
       if (System.nanoTime() - deadline >= 0)
         return false;
       try {
-        Thread.sleep(WINDOW_MS);
+        guard.sleep(WINDOW_MS);
       } catch (final InterruptedException e) {
         // THE CALLER GOES ON: WHOEVER INTERRUPTED THE THREAD IS ANSWERED BY THE NEXT INTERRUPTIBLE CALL
         Thread.currentThread().interrupt();
@@ -297,18 +305,19 @@ public final class MemoryPressure {
   /** Warns, once per JVM, when the heap is allowed to grow past what the machine or the container can give. */
   static void checkMaxHeap() {
     if (HEAP_CHECKED.compareAndSet(false, true)) {
-      final String warning = maxHeapWarning(source.maxHeapBytes(), source.committedHeapBytes(), source.availableBytes(),
-          ProcessMemory::totalBytes);
+      final String warning = maxHeapWarning(source.maxHeapBytes(), source.committedHeapBytes() - source.untouchedHeapBytes(),
+          source.availableBytes(), ProcessMemory::totalBytes);
       if (warning != null)
         LogManager.instance().log(MemoryPressure.class, Level.WARNING, "%s", null, warning);
     }
   }
 
-  static String maxHeapWarning(final long max, final long committed, final long available, final LongSupplier total) {
+  /** @param taken the part of the heap that already has memory of the system */
+  static String maxHeapWarning(final long max, final long taken, final long available, final LongSupplier total) {
     if (max == Long.MAX_VALUE)
       return null;
     // WHERE THE AVAILABLE MEMORY IS UNKNOWN THE WHOLE MEMORY OF THE MACHINE IS THE BEST BOUND THERE IS
-    final long reachable = available >= 0 ? committed + available : total.getAsLong();
+    final long reachable = available >= 0 ? taken + available : total.getAsLong();
     if (reachable <= 0 || max <= reachable)
       return null;
     return "The maximum heap (" + FileUtils.getSizeAsString(max) + ") is larger than the memory this process can have now ("

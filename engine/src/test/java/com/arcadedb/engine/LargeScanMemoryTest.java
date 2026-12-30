@@ -183,7 +183,7 @@ class LargeScanMemoryTest {
               ++expected;
           assertThat(kept).as(type + " " + where).hasSize(expected);
           for (final Result row : kept)
-            checkRecord(row.getProperty("id"), row.getProperty("text"));
+            checkRecord(type, row.getProperty("id"), row.getProperty("text"));
         }
       }
     }
@@ -201,7 +201,7 @@ class LargeScanMemoryTest {
           kept.add(iterator.next());
         assertThat(kept).hasSize(recordsOf(type));
         for (final Record record : kept)
-          checkRecord(record.asDocument().getInteger("id"), record.asDocument().getString("text"));
+          checkRecord(type, record.asDocument().getInteger("id"), record.asDocument().getString("text"));
       }
     }
   }
@@ -225,7 +225,58 @@ class LargeScanMemoryTest {
     }
     assertThat(seen).hasSize(LARGE_RECORDS + SMALL_RECORDS);
     for (final Document document : seen)
-      checkRecord(document.getInteger("id"), document.getString("text"));
+      checkRecord(document.getTypeName(), document.getInteger("id"), document.getString("text"));
+  }
+
+  /** The listener looks other records of the same type up while the scan reads its batch: those are kept too. */
+  @Test
+  void theRecordsLookedUpByAListenerDuringTheScanStayIntact() {
+    GlobalConfiguration.QUERY_PARALLEL_SCAN.setValue(false);
+    reopen();
+    final List<Document> kept = new ArrayList<>();
+    final AtomicBoolean nested = new AtomicBoolean();
+    for (final String type : List.of("Large", "Small")) {
+      final AfterRecordReadListener listener = record -> {
+        if (nested.compareAndSet(false, true))
+          try {
+            final long position = record.getIdentity().getPosition();
+            if (position % 7 == 0 && position > 0)
+              kept.add(database.iterateType(type, false).next().asDocument(true));
+            kept.add(database.lookupByRID(record.getIdentity(), true).asDocument(true));
+          } finally {
+            nested.set(false);
+          }
+        return record;
+      };
+      database.getEvents().registerListener(listener);
+      try {
+        assertThat(count("select from " + type + " where id < 0")).isZero();
+      } finally {
+        database.getEvents().unregisterListener(listener);
+      }
+    }
+    assertThat(kept).hasSizeGreaterThan(LARGE_RECORDS + SMALL_RECORDS);
+    for (final Document document : kept)
+      checkRecord(document.getTypeName(), document.getInteger("id"), document.getString("text"));
+  }
+
+  @Test
+  void aListenerThatUnregistersItselfKeepsItsRecord() {
+    GlobalConfiguration.QUERY_PARALLEL_SCAN.setValue(false);
+    for (final String type : List.of("Large", "Small", "Huge")) {
+      reopen();
+      final List<Document> kept = new ArrayList<>();
+      final AfterRecordReadListener[] listener = new AfterRecordReadListener[1];
+      listener[0] = record -> {
+        kept.add((Document) record);
+        database.getEvents().unregisterListener(listener[0]);
+        return record;
+      };
+      database.getEvents().registerListener(listener[0]);
+      assertThat(count("select from " + type + " where id < 0")).isZero();
+      assertThat(kept).hasSize(1);
+      checkRecord(type, kept.getFirst().getInteger("id"), kept.getFirst().getString("text"));
+    }
   }
 
   @Test
@@ -240,7 +291,7 @@ class LargeScanMemoryTest {
         }
         assertThat(kept).hasSize(LARGE_RECORDS / 10);
         for (final Result row : kept)
-          checkRecord(row.getProperty("id"), row.getProperty("text"));
+          checkRecord("Large", row.getProperty("id"), row.getProperty("text"));
       }
     });
     database.setTransactionIsolationLevel(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
@@ -278,7 +329,7 @@ class LargeScanMemoryTest {
             if (Character.isUpperCase(text.charAt(0)))
               assertThat(text.chars().allMatch(c -> c == text.charAt(0))).isTrue();
             else
-              checkRecord(row.getProperty("id"), text);
+              checkRecord("Large", row.getProperty("id"), text);
             ++rows;
           }
           assertThat(rows).isEqualTo(LARGE_RECORDS);
@@ -338,8 +389,13 @@ class LargeScanMemoryTest {
     return new String(text);
   }
 
-  private static void checkRecord(final int id, final String text) {
-    if (!text.equals(textOf(id, text.length())))
+  private static void checkRecord(final String type, final int id, final String text) {
+    final int size = switch (type) {
+      case "Small" -> SMALL_SIZE;
+      case "Large" -> LARGE_SIZE;
+      default -> HUGE_SIZE;
+    };
+    if (!text.equals(textOf(id, size)))
       throw new AssertionError("The content of record " + id + " was overwritten");
   }
 

@@ -22,9 +22,11 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.QueryAdmissionException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -206,6 +208,26 @@ class MemoryPressureTest extends TestHelper {
     }
   }
 
+  /** With -Xms equal to -Xmx the whole heap is committed from the start, and takes its memory only when it is written. */
+  @Test
+  void aHeapCommittedInFullIsWatchedToo() {
+    source.committed = source.max;
+    source.free = 15 * GB;
+    source.untouched = 15 * GB;
+    source.available = GB / 32;
+    assertLevel(MemoryPressure.CRITICAL);
+    source.untouched = 0;
+    assertLevel(MemoryPressure.NONE);
+  }
+
+  @Test
+  void theWaitForTheMemoryDoesNotOutliveTheDeadlineOfTheQuery() {
+    source.available = 0;
+    assertLevel(MemoryPressure.CRITICAL);
+    assertThatThrownBy(() -> MemoryPressure.awaitRelief(600_000, WorkGuard.forDeadline("the test", System.currentTimeMillis() + 50)))
+        .isInstanceOf(TimeoutException.class);
+  }
+
   @Test
   void aNewQueryWaitsForTheRunningOnesUnderAVeryHighPressure() {
     GlobalConfiguration.QUERY_QUEUE_TIMEOUT.setValue(100L);
@@ -238,6 +260,8 @@ class MemoryPressureTest extends TestHelper {
   void aHeapLargerThanTheMemoryIsReportedOnce() {
     assertThat(MemoryPressure.maxHeapWarning(16 * GB, GB, 7 * GB, () -> 64 * GB)).contains("-Xmx").contains("SoftMaxHeapSize");
     assertThat(MemoryPressure.maxHeapWarning(8 * GB, GB, 7 * GB, () -> 64 * GB)).isNull();
+    // -Xms EQUAL TO -Xmx: NOTHING WAS TAKEN YET
+    assertThat(MemoryPressure.maxHeapWarning(8 * GB, 0, GB, () -> 2 * GB)).isNotNull();
     // UNKNOWN AVAILABLE MEMORY: THE WHOLE MEMORY OF THE MACHINE IS THE BOUND
     assertThat(MemoryPressure.maxHeapWarning(16 * GB, GB, -1, () -> 64 * GB)).isNull();
     assertThat(MemoryPressure.maxHeapWarning(96 * GB, GB, -1, () -> 64 * GB)).isNotNull();

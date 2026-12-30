@@ -205,7 +205,7 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
 
         while (buffer.size() < n) {
           guard.check();
-          QueryHeapBudget.checkMemoryPressure();
+          QueryHeapBudget.checkMemoryPressure(guard);
           if (records == null || !records.hasNext()) {
             if (++typeIndex >= edgeTypes.size()) {
               finished = true;

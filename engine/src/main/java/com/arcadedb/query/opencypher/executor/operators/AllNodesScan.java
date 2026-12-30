@@ -107,7 +107,7 @@ public class AllNodesScan extends AbstractPhysicalOperator {
 
         while (buffer.size() < n && vertices.hasNext()) {
           guard.check();
-          QueryHeapBudget.checkMemoryPressure();
+          QueryHeapBudget.checkMemoryPressure(guard);
           final Result row = rows.map(vertices.next(), context);
           if (row != null)
             buffer.add(row);

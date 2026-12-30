@@ -33,6 +33,7 @@ import com.arcadedb.exception.SerializationException;
 import com.arcadedb.graph.ImmutableVertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -117,7 +118,7 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
   // #16310: THE MEMORY THE SCAN READS THROUGH, REUSED FROM A BATCH TO THE NEXT. NULL UNTIL THE FIRST BATCH AND ONCE THE SCAN IS OVER
   private       ScanBuffers buffers;
   private       boolean     recordsGivenBack;
-  private       boolean     refusable;
+  private       WorkGuard   refusalGuard;
 
   BucketIterator(final LocalBucket bucket, final boolean forwardDirection) {
     this(bucket, forwardDirection, 0, -1);
@@ -248,10 +249,10 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
 
   /**
    * The scan is the one of a query, which fails when the process has no memory left for it, see
-   * {@link QueryHeapBudget#checkMemoryPressure()}. Any other scan (an index build, a check) waits for the memory and goes on.
+   * {@link QueryHeapBudget#checkMemoryPressure(WorkGuard)}. Any other scan (an index build, a check) waits for the memory and goes on.
    */
-  public void stopWhenOutOfMemory() {
-    refusable = true;
+  public void stopWhenOutOfMemory(final WorkGuard guard) {
+    refusalGuard = guard;
   }
 
   /**
@@ -265,7 +266,7 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
   /**
    * Gives back a record this iterator returned: the caller, and whatever it called with the record, holds no reference to it nor to a
    * value that is a view of it, like an embedded document. Its content is then overwritten by a record read later. Records the
-   * scan did not read from a page, or that a read listener has seen, are left alone.
+   * scan did not read from a page, or that a read listener has seen (see {@link #readSlot()}), are left alone.
    */
   public void recycle(final Record record) {
     // NOTHING TO GIVE BACK FOR A SMALL RECORD OF A CACHED PAGE, WHICH IS WHAT MOST SCANS READ
@@ -274,7 +275,7 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
   }
 
   private void giveBack(final Record record) {
-    if (record instanceof ImmutableDocument document && !hasReadListeners()) {
+    if (record instanceof ImmutableDocument document) {
       final Binary content = document.getBuffer();
       if (content != null)
         buffers.recycle((int) (record.getIdentity().getPosition() / bucket.getMaxRecordsInPage()), content.getContent());
@@ -393,10 +394,15 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
       // THE RECORD IS BUILT HERE, FROM THE PAGE ALREADY IN HAND, NOT HANDED OUT AS A LAZY SHELL THAT RE-READ IT
       // THROUGH A SECOND PAGE LOOKUP ON ITS FIRST PROPERTY ACCESS (#8312). THE READ EVENTS FIRE NOW, ONCE, AS FOR
       // ANY LOADED RECORD: A RECORD THE AFTER-READ EVENTS FILTER AWAY IS SKIPPED, AS lookupByRID(rid, true) DOES
+      // A LISTENER MAY KEEP THE RECORD, AND UNREGISTER ITSELF BEFORE IT IS GIVEN BACK (#16310): LOOKED AT BEFORE ANY LISTENER RUNS, ONCE PER
+      // RECORD WHOSE MEMORY COULD BE USED AGAIN
+      final boolean seenByListeners = buffers != null && (!inPage || buffers.hasMemoryInUse()) && hasReadListeners();
       final Binary content;
       final long pageVersion;
       if (inPage) {
         content = slotPage.getImmutableView(recordPositionInPage + recordHeaderSize, (int) recordSize);
+        if (seenByListeners)
+          buffers.keep(nextPageNumber, content.getContent());
         if (!bucket.fireBeforeReadEvents(rid, content))
           return;
         // modify() CAN SKIP ITS RELOAD WHILE THIS PAGE VERSION IS STILL THE CURRENT ONE. A RECORD THE TRANSACTION'S OWN IMAGE HIDES IS NOT
@@ -456,13 +462,14 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
           // FILTERED BY A BEFORE-READ EVENT, OR GONE
           return;
         content = loaded;
+        if (seenByListeners)
+          buffers.keep(nextPageNumber, content.getContent());
         // THE CONTENT IS NOT (ONLY) ON THE RECORD'S OWN PAGE, WHICH IS THE ONE modify() PINS: ALWAYS RELOAD THERE
         pageVersion = -1;
       }
 
       final Record record = newRecord(rid, content, pageVersion, currentPageImage != null && !hiddenByOwnImage);
       if (inPage && buffers != null && buffers.hasMemoryInUse())
-        // A RECORD AN EVENT FILTERED AWAY COUNTS TOO: THE LISTENER MAY HAVE KEPT IT
         buffers.addUser(nextPageNumber, content.getContent());
       if (record != null) {
         nextBatch[writeIndex++] = record;
@@ -654,8 +661,8 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
     limitedByBudget = false;
     // #16310: BEFORE THE READ LOCK
     MemoryPressure.relieve();
-    if (refusable)
-      QueryHeapBudget.checkMemoryPressure();
+    if (refusalGuard != null)
+      QueryHeapBudget.checkMemoryPressure(refusalGuard);
     // READ ONCE FOR THE WHOLE BATCH, BEFORE ANY RECORD IS: THE METHOD OF THE SAME NAME ONLY COMPUTES IT
     final long batchLimit = batchByteLimit();
     final ScanBuffers scan = scanBuffers();

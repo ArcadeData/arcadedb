@@ -118,7 +118,7 @@ final class RidPageRange {
     else
       iterator = from == 0 && to < 0 ? bucket.iterator() : ((LocalBucket) bucket).iterator(from, to);
     if (iterator instanceof BucketIterator scan)
-      scan.stopWhenOutOfMemory();
+      scan.stopWhenOutOfMemory(WorkGuard.forCommandDeadline(context));
     return iterator;
   }
 

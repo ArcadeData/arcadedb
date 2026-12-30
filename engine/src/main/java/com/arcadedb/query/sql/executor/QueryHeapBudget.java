@@ -104,16 +104,18 @@ public final class QueryHeapBudget {
    * <p>
    * It belongs to the queries only: the scans of an index build, a check or a recovery are slowed down but never refused.
    *
+   * @param guard the bound of the statement: a wait does not outlive its deadline
+   *
    * @throws QueryHeapBudgetExceededException when the pressure stays critical. Transient, as any refusal of this budget
    */
-  public static void checkMemoryPressure() {
+  public static void checkMemoryPressure(final WorkGuard guard) {
     // SMALL ENOUGH TO BE INLINED IN THE LOOP OF A SCAN: THE REST IS IN A METHOD OF ITS OWN
     if (MemoryPressure.isCritical())
-      awaitMemory();
+      awaitMemory(guard);
   }
 
-  private static void awaitMemory() {
-    if (MemoryPressure.awaitRelief(MEMORY_PRESSURE_MAX_WAIT_MS))
+  private static void awaitMemory(final WorkGuard guard) {
+    if (MemoryPressure.awaitRelief(MEMORY_PRESSURE_MAX_WAIT_MS, guard))
       return;
     refused();
     throw new QueryHeapBudgetExceededException(

@@ -90,6 +90,7 @@ final class ScanBuffers {
   private final List<ScanPage> retired      = new ArrayList<>();
   private final List<byte[]>   freePages    = new ArrayList<>();
   private       int            reservedPages;
+  private volatile boolean     released;
   // THE PAGE THE SCAN IS AT: THE ONES PAST IT ARE STILL TO BE SCANNED
   private       int            scanPosition = -1;
   private       int            batch;
@@ -195,6 +196,12 @@ final class ScanBuffers {
   /** The scan starts a batch. The last record of the one before may still be on its way to the consumer. */
   void startBatch() {
     ++batch;
+    if (released) {
+      // THE SCAN GOES ON AFTER ITS READ-AHEAD WAS GIVEN BACK: THE RING IS STILL THERE, AND COUNTS AGAIN
+      released = false;
+      if (reservation != null && reservedPages > 0)
+        reservation.reserve((long) reservedPages * pageSize);
+    }
     if (lent.size() > 1)
       // THE OTHERS WERE HANDED OVER AND NOT GIVEN BACK: THE CONSUMER KEPT THEM
       lent.subList(0, lent.size() - 1).clear();
@@ -229,8 +236,13 @@ final class ScanBuffers {
       ++page.users;
   }
 
-  /** Somebody the scan does not know of holds a view of {@code array}, the content of the page {@code pageNumber}. */
+  /** Somebody the scan does not know of holds {@code array}: a multi-page record, or a view of the content of the page {@code pageNumber}. */
   void keep(final int pageNumber, final byte[] array) {
+    for (int i = lent.size() - 1; i >= 0; i--)
+      if (lent.get(i) == array) {
+        lent.remove(i);
+        return;
+      }
     final ScanPage page = find(pageNumber, array);
     if (page != null)
       page.keep();
@@ -263,7 +275,7 @@ final class ScanBuffers {
         array = freeRecords.remove(i);
     if (array == null)
       // SOME ROOM TO SPARE, SO THE NEXT RECORD FITS WHEN IT IS SLIGHTLY LARGER
-      array = new byte[(int) Math.min(size + (size >> 3), Integer.MAX_VALUE - 8L)];
+      array = new byte[(int) Math.min((long) size + (size >> 3), Integer.MAX_VALUE - 8L)];
     lent.add(array);
     return array;
   }
@@ -288,6 +300,7 @@ final class ScanBuffers {
    * than the one that scans, so nothing else is touched: the buffers go with the scan.
    */
   void release() {
+    released = true;
     if (reservation != null)
       reservation.release();
   }
