@@ -921,8 +921,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       return -1;
     long total = 0;
     for (final Object[][] seek : buildSeeks()) {
-      final Object[] from = lowerBoundPastNulls(seek[0], seek[1]);
-      final long entries = index.estimateRange(from, from == seek[0] && (Boolean) seek[2][0], seek[1], (Boolean) seek[2][1]);
+      final boolean pastNulls = startsPastNulls(seek[0], seek[1]);
+      final long entries = index.estimateRange(pastNulls ? pastNullsOf(seek[0]) : seek[0], !pastNulls && (Boolean) seek[2][0], seek[1],
+          (Boolean) seek[2][1]);
       if (entries < 0)
         return -1;
       total += entries;
@@ -1208,9 +1209,10 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       boolean toIncluded = (Boolean) seek[2][1];
       final IndexCursor cursor;
 
-      convertedFrom = lowerBoundPastNulls(convertedFrom, convertedTo);
-      if (convertedFrom != seek[0])
+      if (startsPastNulls(convertedFrom, convertedTo)) {
+        convertedFrom = pastNullsOf(convertedFrom);
         fromIncluded = false;
+      }
 
       if (resumeKey != null) {
         final int place = orderAsc ? placeOfSeek(convertedFrom, fromIncluded, convertedTo) :
@@ -1256,20 +1258,17 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   }
 
   /**
-   * The lower bound a seek is opened with. Null keys sort lowest: a range with no lower bound of its own starts past them, excluded, as
-   * a comparison with null is never true (issue #8833). A NULL_STRATEGY SKIP index holds them too when it is composite, as it drops a
-   * key only when every property is null (issue #8978).
-   *
-   * @return {@code from} itself when it is the bound, a new key to start after otherwise
+   * Whether a seek has no lower bound of its own on an index that holds null keys. They sort lowest: the seek starts past them, at
+   * {@link #pastNullsOf} excluded, as a comparison with null is never true (issue #8833). A NULL_STRATEGY SKIP index holds them too when
+   * it is composite, as it drops a key only when every property is null (issue #8978).
    */
-  private Object[] lowerBoundPastNulls(final Object[] from, final Object[] to) {
-    if (to == null || (from != null && to.length <= from.length) || !nullKeysAreOrdered())
-      return from;
-    final int prefix = from == null ? 0 : from.length;
-    final Object[] extended = new Object[prefix + 1];
-    if (prefix > 0)
-      System.arraycopy(from, 0, extended, 0, prefix);
-    return extended;
+  private boolean startsPastNulls(final Object[] from, final Object[] to) {
+    return to != null && (from == null || to.length > from.length) && nullKeysAreOrdered();
+  }
+
+  /** The key of the null entries under the prefix {@code from}, which can be null. */
+  private static Object[] pastNullsOf(final Object[] from) {
+    return from == null ? new Object[1] : Arrays.copyOf(from, from.length + 1);
   }
 
   /**
