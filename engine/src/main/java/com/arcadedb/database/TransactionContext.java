@@ -8230,8 +8230,8 @@ public class TransactionContext implements Transaction {
 
   /**
    * The declaration sequence every record of this transaction in the bucket was validated at, or after (issue #14770). The begin of the
-   * transaction once a reload of the schema declared something: a document read before it keeps its type as it was, and is validated
-   * against that one whenever it is saved.
+   * transaction once a reload of the schema declared something: a reload does not wait for the writes in progress, so a save can have
+   * taken the type as it was and be written after it.
    */
   long getValidatedSince(final int bucketId) {
     if (database.getTransactionManager().getLastReloadedDeclaration() > indexRegistrationSequenceAtBegin)

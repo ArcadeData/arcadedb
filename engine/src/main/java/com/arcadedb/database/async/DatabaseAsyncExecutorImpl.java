@@ -56,6 +56,7 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.RetryBackoff;
 import com.arcadedb.utility.StringUtils;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.VertexType;
@@ -2619,7 +2620,8 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
   @Override
   public void createRecord(final MutableDocument record, final NewRecordCallback newRecordCallback,
                            final ErrorCallback errorCallback) {
-    final DocumentType type = record.getType();
+    // the buckets, the partitioning and the defaults of now, as the create itself takes them (issue #16329)
+    final DocumentType type = record.getType() instanceof LocalDocumentType local ? local.getCurrent(null) : record.getType();
 
     if (record.getIdentity() == null) {
       // NEW

@@ -1837,6 +1837,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       throw new DatabaseIsReadOnlyException("Cannot create a new record");
     ReadOnlyScope.checkWrite("create a new record");
 
+    useCurrentTypeOf(record);
+
     // only the refresh of a materialized view or a continuous aggregate writes its backing type (issue #11020)
     if (record instanceof Document doc)
       schema.checkBackingTypeWrite(doc.getTypeName(), "insert into");
@@ -2113,6 +2115,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // nothing - a rollback with no modified page is a no-op.
       final boolean implicitTransaction = checkTransactionIsActive(autoTransaction);
       try {
+        useCurrentTypeOf(record);
+
         // Checked before the record's own constraints (#6127 review): aiming at a RID that is still live is the
         // likeliest mistake with this statement and used to be the only error it could return, so a
         // mandatory-property violation must not be what a caller sees first and goes off to fix. Advisory only -
@@ -2269,6 +2273,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (mode == ComponentFile.MODE.READ_ONLY)
       throw new DatabaseIsReadOnlyException("Cannot update a record");
     ReadOnlyScope.checkWrite("update a record");
+
+    useCurrentTypeOf(record);
 
     // only the refresh of a materialized view or a continuous aggregate writes its backing type (issue #11020)
     schema.checkBackingTypeWrite(record.getIdentity().getBucketId(), "update a record of");
@@ -2800,6 +2806,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (mode == ComponentFile.MODE.READ_ONLY)
       throw new DatabaseIsReadOnlyException("Cannot delete record " + record.getIdentity());
     ReadOnlyScope.checkWrite("delete record " + record.getIdentity());
+
+    useCurrentTypeOf(record);
 
     // only the refresh of a materialized view or a continuous aggregate writes its backing type (issue #11020)
     schema.checkBackingTypeWrite(record.getIdentity().getBucketId(), "delete from");
@@ -6285,6 +6293,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       throw new DatabaseOperationException(
           "Database '" + name + "' is fenced after a failure past the WAL commit point: close and reopen the database to run recovery ("
               + fenceReason + ")");
+  }
+
+  /** Every create, update, restore and delete starts with it: see {@link BaseDocument#useCurrentType()} (issue #16329). */
+  private static void useCurrentTypeOf(final Record record) {
+    if (record instanceof BaseDocument document)
+      document.useCurrentType();
   }
 
   private void setDefaultValues(final Record record) {

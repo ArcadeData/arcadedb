@@ -476,7 +476,7 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
     checkCommitIsRefused(ValidationException.Kind.MAX);
   }
 
-  /** A document read before the reload keeps the type as it was, and is validated against that one when it is saved after it. */
+  /** A document read before the reload is held by its save to what the type declares since, as where the statement ran (issue #16329). */
   @ParameterizedTest
   @ValueSource(booleans = { true, false })
   void aDocumentReadBeforeTheReloadIsSavedAfterIt(final boolean incremental) throws Exception {
@@ -492,14 +492,14 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
     reloadWith(incremental, new JSONObject().put("max", "10"));
 
     onTheOtherThread(() -> {
-      read[0].set("n", 50).save();
+      assertThatThrownBy(() -> read[0].set("n", 50).save()).isInstanceOf(ValidationException.class);
+      database.rollback();
       return null;
     });
-    checkCommitIsRefused(ValidationException.Kind.MAX);
     assertThat(stored[0].asDocument().getInteger("n")).isEqualTo(5);
   }
 
-  /** The reload comes in between the validation of an update and its write: validated again under the lock, it still has its old type. */
+  /** The reload comes in between the validation of an update and its write: validated again under the lock, against the new type. */
   @ParameterizedTest
   @ValueSource(booleans = { true, false })
   void theSchemaIsReloadedBetweenTheValidationAndTheWrite(final boolean incremental) {
@@ -512,8 +512,8 @@ class ConstraintDeclaredUnderOpenTransactionTest extends TestHelper {
       reloadWith(incremental, new JSONObject().put("max", "10"));
       return null;
     }));
-    update.set("n", 50).save();
-    assertThatThrownBy(database::commit).isInstanceOf(ValidationException.class);
+    assertThatThrownBy(() -> update.set("n", 50).save()).isInstanceOf(ValidationException.class);
+    database.rollback();
     assertThat(stored[0].asDocument().getInteger("n")).isEqualTo(5);
   }
 

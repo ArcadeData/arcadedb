@@ -1110,9 +1110,12 @@ public class BinarySerializer {
     }
     case BinaryTypes.TYPE_EMBEDDED: {
       final Document document = (Document) value;
-      final long schemaId = database.getSchema().getDictionary().getIdByName(document.getTypeName(), false);
+      // The name the type has now: the document can be older than a rename a follower got from its leader, and under the former name the
+      // value reads as null (issue #16329)
+      final String typeName = document.getType() instanceof LocalDocumentType local ? local.getCurrent(null).getName() : document.getTypeName();
+      final long schemaId = database.getSchema().getDictionary().getIdByName(typeName, false);
       if (schemaId == -1)
-        throw new SchemaException("Cannot find type '" + document.getTypeName() + "' declared in embedded document");
+        throw new SchemaException("Cannot find type '" + typeName + "' declared in embedded document");
       content.putUnsignedNumber(schemaId);
 
       final Binary header = new Binary(8192);

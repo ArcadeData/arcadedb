@@ -186,7 +186,8 @@ public class LocalDocumentType implements DocumentType {
   private final Set<List<String>>                   indexesWithDeferredUniqueCheck = ConcurrentHashMap.newKeySet();
   // Counted in the database's BEFORE READ listener total, so a read of a database nobody listens to skips finding the
   // registry of every record's type (issue #9997)
-  protected final RecordEventsRegistry              events;
+  // Not final for takeOverListeners() alone
+  protected volatile RecordEventsRegistry           events;
   // The triggers declared ON this type (issue #10207). Kept apart from the exact-type registry above because a trigger is
   // polymorphic and a Java type listener is not: a record fires the triggers of its own type and of every super type,
   // through the lineage below. Counted in the same BEFORE READ total as the registry above
@@ -300,7 +301,7 @@ public class LocalDocumentType implements DocumentType {
 
   @Override
   public MutableDocument newRecord() {
-    return schema.getDatabase().newDocument(name);
+    return schema.getDatabase().newDocument(getCurrent(null).name);
   }
 
   @Override
@@ -592,6 +593,30 @@ public class LocalDocumentType implements DocumentType {
    */
   void markSuperseded() {
     superseded = true;
+  }
+
+  /**
+   * The instance that answers for this type now, for a record of it with that identity, {@code null} for one that has none: this one, at
+   * the cost of a volatile read, until a schema load replaced it (issue #16329). A record whose bucket no type owns any more, and an
+   * embedded document, whose type can have no bucket, are of the type that has the name. Still this one when there is none, or when the
+   * other is of another kind, which the record cannot be.
+   */
+  public LocalDocumentType getCurrent(final RID rid) {
+    if (!superseded)
+      return this;
+    LocalDocumentType current = getSuccessor(rid);
+    if (current == null)
+      current = schema.getTypeOrNull(name);
+    return current != null && current.getClass() == getClass() ? current : this;
+  }
+
+  /**
+   * Called by a schema load on a type it is about to publish in the place of {@code replaced}. The listeners registered from Java are not
+   * in the schema document, so the load cannot restore them, and the type kept them where the DDL ran (issue #16329). The registry itself
+   * is taken over: the application unregisters through whichever instance it holds.
+   */
+  void takeOverListeners(final LocalDocumentType replaced) {
+    events = replaced.events;
   }
 
   /**

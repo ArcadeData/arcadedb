@@ -1175,6 +1175,7 @@ public class LocalSchema implements Schema {
     // getInvolvedTypeByBucketId() therefore cannot be caught answering from two different generations, and the
     // maps the load built are safely published rather than handed over through a plain field (PR #8001 review).
     final SchemaState previous = published;
+    final Set<RecordEventsRegistry> listenersKept = carryOverListeners(superseded, previous.bucketId2TypeMap(), publishedTypes);
     // Before the swap, so that no commit reads a changed declaration without its sequence...
     final boolean declarationsChanged = takeDeclarationSequences(superseded, publishedTypes);
     published = new SchemaState(publishedTypes,
@@ -1211,7 +1212,8 @@ public class LocalSchema implements Schema {
           continue;
 
         // ITS LISTENERS ARE NO LONGER REACHED BY ANY READ: THEY MUST NOT KEEP THE DATABASE ON THE DISPATCH PATH (#9997)
-        type.events.detachFromDatabase();
+        if (!listenersKept.contains(type.events))
+          type.events.detachFromDatabase();
         type.triggerEvents.detachFromDatabase();
 
         if (type instanceof final LocalTimeSeriesType tsType) {
@@ -1243,6 +1245,47 @@ public class LocalSchema implements Schema {
     // do it while this publication still holds the window open
     if (namesToWarm != null)
       requestWarmUpOf(namesToWarm, warmUpDelayMs);
+  }
+
+  /**
+   * Hands the listeners an application registered on a type to the instance the load publishes in its place, before it does. That is the
+   * type of the same name when they have a bucket in common, else, after a rename, the one that had the buckets, else the one of the same
+   * name: its buckets can all be new, or it can have none.
+   *
+   * @return the registries that stay in use, compared by identity
+   */
+  private static Set<RecordEventsRegistry> carryOverListeners(final Map<String, LocalDocumentType> previousTypes,
+      final Map<Integer, LocalDocumentType> previousOwners, final Map<String, LocalDocumentType> newTypes) {
+    if (previousTypes == null || previousTypes.isEmpty())
+      return Collections.emptySet();
+
+    final Set<RecordEventsRegistry> kept = Collections.newSetFromMap(new IdentityHashMap<>(newTypes.size()));
+    List<LocalDocumentType> others = null;
+    for (final LocalDocumentType type : newTypes.values()) {
+      final LocalDocumentType sameName = previousTypes.get(type.getName());
+      if (sameName != null && !Collections.disjoint(sameName.getBucketIds(false), type.getBucketIds(false)))
+        takeOverListeners(type, sameName, kept);
+      else {
+        if (others == null)
+          others = new ArrayList<>();
+        others.add(type);
+      }
+    }
+    if (others != null) {
+      for (final LocalDocumentType type : others)
+        for (final Integer bucketId : type.getBucketIds(false))
+          takeOverListeners(type, previousOwners.get(bucketId), kept);
+      for (final LocalDocumentType type : others)
+        takeOverListeners(type, previousTypes.get(type.getName()), kept);
+    }
+    return kept;
+  }
+
+  /** Once for each of the two: a type has one registry, and is met twice when it has an alias. */
+  private static void takeOverListeners(final LocalDocumentType type, final LocalDocumentType replaced,
+      final Set<RecordEventsRegistry> kept) {
+    if (replaced != null && replaced != type && !kept.contains(type.events) && kept.add(replaced.events))
+      type.takeOverListeners(replaced);
   }
 
   /**
