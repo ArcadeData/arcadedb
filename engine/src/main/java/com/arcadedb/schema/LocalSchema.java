@@ -2584,8 +2584,8 @@ public class LocalSchema implements Schema {
    *
    * @param replayCompleted whether the replay applied every transaction of the WAL
    *
-   * @return whether the load left a property name to the replay, and the schema has to be loaded again now that the replay
-   *     restored it, or to register what the WAL did not hold either
+   * @return whether the load left a property name to the replay, and the schema has to be loaded again: the replay restored it,
+   *     or the WAL did not hold it either and that load decides, see {@link #dictionaryIdOfPropertyName(String)}
    */
   public boolean endWalReplay(final boolean replayCompleted) throws IOException {
     walReplayPending = false;
@@ -2599,14 +2599,35 @@ public class LocalSchema implements Schema {
    * The dictionary id of a property's name, registered when the dictionary does not have it yet; within the WAL-replay window
    * of an open the name is not registered (see {@link #beginWalReplay()}) and -1 comes back for it until the reload that follows
    * the replay.
+   * <p>
+   * A schema READ on a node of an HA cluster never registers a name either (issue #16334). Its dictionary pages come from the
+   * replicated log, and a name that is not there was lost with a page a power loss dropped: the log still has the entry that wrote
+   * it. Registering it here commits a local transaction, so the replay of that entry skips the page as superseded, the names end up
+   * under other ids than the rest of the cluster's, and the copy counts transactions the cluster does not have, which the bootstrap
+   * verification took for fresher data. Without the entry, the first record that uses the name registers it, replicated.
    */
   int dictionaryIdOfPropertyName(final String name) {
-    if (!walReplayPending)
-      return getDictionary().getIdByName(name, true);
     final int id = getDictionary().getIdByName(name, false);
-    if (id < 0)
+    if (id >= 0)
+      return id;
+    if (walReplayPending) {
       namesLeftToTheReplay = true;
-    return id;
+      return id;
+    }
+    if (readingFromFile && isReplicatedNode())
+      return id;
+    return getDictionary().getIdByName(name, true);
+  }
+
+  /** The names of the declared properties the dictionary does not hold, see {@link #dictionaryIdOfPropertyName(String)}. */
+  public Set<String> getPropertyNamesMissingFromDictionary() {
+    final Dictionary current = getDictionary();
+    final Set<String> missing = new TreeSet<>();
+    for (final DocumentType type : getTypes())
+      for (final Property property : type.getProperties())
+        if (current.getIdByName(property.getName(), false) < 0)
+          missing.add(property.getName());
+    return missing;
   }
 
   /**
