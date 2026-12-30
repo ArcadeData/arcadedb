@@ -64,6 +64,7 @@ import com.arcadedb.query.opencypher.ast.CypherShowSchemaStatement;
 import com.arcadedb.query.opencypher.ast.CypherTypeName;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.IsTypedExpression;
+import com.arcadedb.query.opencypher.planner.KnownLabels;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.opencypher.ast.CypherSessionStatement;
@@ -919,7 +920,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
     // Nor is the cache used for a user a view is withheld from because the user may not read all it holds: a cached plan may carry
     // it, and a plan built now does not
     if (cacheable && (withoutViews || !GraphTraversalProviderRegistry.isWithheldFromCurrentUser(execDb))) {
-      final PhysicalPlan physicalPlan = withoutViews ? planCache.getWithoutViews(queryString) : planCache.get(queryString);
+      final KnownLabels labels = KnownLabels.of(execDb, statement, parameters);
+      final PhysicalPlan physicalPlan = planCache.get(queryString, withoutViews, labels);
       // A cached plan that reads a view no longer usable (gone stale, dropped), or that walks the records because a view was
       // not ready when it was planned and now is (issue #9587), is planned again, and the new plan replaces it in the cache. A
       // plan estimated over the vertex types a user may read is neither reused for nor cached from a user who may not read them all
@@ -940,10 +942,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
           // Cache the physical plan for future use, with the views it passed over so it is planned again once one is ready
           if (plan.getPhysicalPlan() != null && plan.getPhysicalPlan().isSharedWithCurrentUser(execDb)) {
             plan.getPhysicalPlan().setViewsPassedOver(passedOver.getViews());
-            if (withoutViews)
-              planCache.putWithoutViews(queryString, plan.getPhysicalPlan(), planningEpoch);
-            else
-              planCache.put(queryString, plan.getPhysicalPlan(), planningEpoch);
+            planCache.put(queryString, withoutViews, labels, plan.getPhysicalPlan(), planningEpoch);
           }
         }
       }

@@ -100,6 +100,8 @@ public class CypherExecutionPlanner {
     // A pattern naming a time-series type would match nothing and answer as if the series held no samples (issue #10440).
     // Walked once over the whole statement, UNION branches and subquery bodies included
     TimeSeriesPatternGuard.check(database.getSchema(), statement);
+    // As one a parameter names is refused, here and not as a failure of the optimizer
+    KnownLabels.of(database, statement, parameters);
     // The types the statement reads are asked for here, once for both paths, and not where each of them opens a scan
     final boolean userBound = SecurityHelper.currentUser(database) != null;
     final String[] readTypes = userBound ? ReadPatternTypes.of(statement) : null;
@@ -651,29 +653,8 @@ public class CypherExecutionPlanner {
             // runs it.
             if (relP instanceof QuantifiedPathPattern)
               return LegacyRoute.QUANTIFIED_PATH;
-            if (relP.getPropertiesParameterName() != null)
-              return LegacyRoute.RELATIONSHIP_PROPERTIES_PARAMETER;
             if (oneRun && readsAnotherNameOfThePattern(relP, path.getNode(ri), path.getNode(ri + 1), matches, boundNames))
               return LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN;
-          }
-
-          for (final NodePattern node : path.getNodes()) {
-            // Dynamic labels are row expressions. The physical scans and expansion target filter
-            // currently accept only static type names, so retain the traditional evaluator.
-            if (node.hasDynamicLabels() || node.hasWhereExpression())
-              return LegacyRoute.NODE_WHERE_OR_DYNAMIC_LABELS;
-
-            // An inline property map is an equality predicate, and LogicalPlan lowers it into one, so
-            // the optimizer plans it exactly like the same comparison written in WHERE. Two shapes
-            // still cannot be lowered:
-            //   - a property map given as a whole parameter, (n $props), which is not a set of
-            //     equality predicates known at planning time;
-            //   - a property map on an anonymous node that no relationship binds, which leaves no
-            //     variable for the predicate to reference.
-            if (node.getPropertiesParameterName() != null)
-              return LegacyRoute.NODE_PROPERTIES_PARAMETER;
-            if (node.hasProperties() && node.getVariable() == null && path.getRelationshipCount() == 0)
-              return LegacyRoute.ANONYMOUS_NODE_PROPERTIES;
           }
         }
       }

@@ -87,6 +87,8 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
   /** Bodies with a run of MATCH clauses the optimizer can plan. */
   static Stream<Pin> planned() {
     return Stream.of(//
+        new Pin("MATCH (a:A) CALL (a) { OPTIONAL MATCH (a)-[:L]->(t:$('T')) RETURN t.name AS x } RETURN a.id, x", "1-b", "2-c", "3-null",
+            "4-null"),
         // The four kinds, from a bound node
         new Pin("MATCH (a:A) CALL (a) { MATCH (a)-[:R]->(b) RETURN b.id AS x } RETURN a.id, x", "1-2", "1-3", "2-3", "3-1", "3-3"),
         new Pin("MATCH (a:A) WHERE EXISTS { MATCH (a)-[:R]->(b) WHERE b.id = 3 } RETURN a.id", "1", "2", "3"),
@@ -159,8 +161,6 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
   /** Bodies the gate keeps on the steps. */
   static Stream<Pin> onTheSteps() {
     return Stream.of(//
-        new Pin("MATCH (a:A) CALL (a) { OPTIONAL MATCH (a)-[:L]->(t:$('T')) RETURN t.name AS x } RETURN a.id, x", "1-b", "2-c", "3-null",
-            "4-null"),
         new Pin("MATCH (a:A) RETURN a.id, COLLECT { MATCH (t:T) WHERE t.id > a.id RETURN t.id } AS l", "1-[2, 3, 5]", "2-[3, 5]", "3-[5]",
             "4-[5]"));
   }
