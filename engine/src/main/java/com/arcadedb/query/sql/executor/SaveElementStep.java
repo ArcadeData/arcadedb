@@ -39,9 +39,11 @@ import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.schema.ContinuousAggregateRefresher;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -120,6 +122,10 @@ public class SaveElementStep extends AbstractExecutionStep {
       // resolved once per distinct type name seen rather than on every single row of a CONTENT [...] batch.
       private String          cachedTypeName;
       private List<TypeIndex> cachedUniqueIndexes;
+      // for each unique index, the properties of its key that have a default, null when it has none; and, for the record at hand,
+      // whether the index waits for the defaults. Both null when no unique key of the type can come from a default
+      private String[][]      cachedDefaultedKeys;
+      private boolean[]       awaitsDefaults;
 
       /**
        * @return the row to pass on, {@code null} when a listener vetoed the write
@@ -163,8 +169,23 @@ public class SaveElementStep extends AbstractExecutionStep {
             if (!docType.getName().equals(cachedTypeName)) {
               cachedTypeName = docType.getName();
               cachedUniqueIndexes = docType.getAllIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
+              cachedDefaultedKeys = defaultedKeysOf(docType, cachedUniqueIndexes);
+              awaitsDefaults = cachedDefaultedKeys == null ? null : new boolean[cachedDefaultedKeys.length];
             }
-            final DuplicateKeyConflict conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes);
+            // A key the save is going to complete from a default is asked about with the default in it (issue #16061). The indexes
+            // whose key the record holds already are asked first: a record that is a duplicate on one of them is skipped with no
+            // default evaluated, so a default with a side effect (a sequence) is not spent on a record that is not saved
+            final boolean keyFromDefault = modifiableDoc.getIdentity() == null && markIndexesAwaitingDefaults(modifiableDoc,
+                cachedDefaultedKeys, awaitsDefaults);
+            DuplicateKeyConflict conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes,
+                keyFromDefault ? awaitsDefaults : null, false);
+            if (conflict == null && keyFromDefault) {
+              // The grant to create is asked first, as the save asks it before it evaluates anything (issue #9305). The save then
+              // finds the values there and does not evaluate their defaults again, but for a default that evaluated to null
+              SecurityHelper.checkAccessOnType((DatabaseInternal) context.getDatabase(), docType, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+              docType.applyDefaultValues(modifiableDoc);
+              conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes, awaitsDefaults, true);
+            }
             if (conflict != null)
               return skippedResult(modifiableDoc, conflict);
           }
@@ -176,6 +197,62 @@ public class SaveElementStep extends AbstractExecutionStep {
         return result;
       }
     };
+  }
+
+  /**
+   * For each unique index, the properties of its key that have a default: the ones the save can complete the key with. Resolved once
+   * per type and statement, with the unique indexes, instead of once per record.
+   *
+   * @return {@code null} when no unique key of the type has a property with a default, which is the common case
+   */
+  private static String[][] defaultedKeysOf(final DocumentType type, final List<TypeIndex> uniqueIndexes) {
+    final Set<String> withDefault = type.getPolymorphicPropertiesWithDefaultDefined();
+    if (withDefault.isEmpty())
+      return null;
+
+    String[][] result = null;
+    for (int i = 0; i < uniqueIndexes.size(); i++) {
+      final List<String> keyProperties = uniqueIndexes.get(i).getPropertyNames();
+      int defaulted = 0;
+      for (int k = 0; k < keyProperties.size(); k++)
+        if (withDefault.contains(keyProperties.get(k)))
+          defaulted++;
+      if (defaulted == 0)
+        continue;
+
+      final String[] names = new String[defaulted];
+      for (int k = 0, n = 0; k < keyProperties.size(); k++)
+        if (withDefault.contains(keyProperties.get(k)))
+          names[n++] = keyProperties.get(k);
+      if (result == null)
+        result = new String[uniqueIndexes.size()][];
+      result[i] = names;
+    }
+    return result;
+  }
+
+  /**
+   * Marks the unique indexes whose key the save is going to complete from a default: a property of the key that has a default and
+   * that the record does not carry. A property set to NULL on purpose is carried, and keeps its NULL (issue #10194).
+   *
+   * @return whether any index is marked
+   */
+  private static boolean markIndexesAwaitingDefaults(final MutableDocument doc, final String[][] defaultedKeys,
+      final boolean[] awaitsDefaults) {
+    if (defaultedKeys == null)
+      return false;
+
+    boolean any = false;
+    for (int i = 0; i < defaultedKeys.length; i++) {
+      boolean missing = false;
+      final String[] names = defaultedKeys[i];
+      if (names != null)
+        for (int k = 0; k < names.length && !missing; k++)
+          missing = !doc.has(names[k]);
+      awaitsDefaults[i] = missing;
+      any |= missing;
+    }
+    return any;
   }
 
   /**
@@ -192,10 +269,20 @@ public class SaveElementStep extends AbstractExecutionStep {
    * whether a null key gets a physical index entry, not whether an all-null key is exempt from uniqueness. A
    * composite key with only SOME null components is not exempt: it is still a real key that must be probed.
    *
+   * @param awaitsDefaults the indexes whose key the save completes from a default (see {@link #markIndexesAwaitingDefaults}),
+   *                       {@code null} when there is none and every index is probed
+   * @param afterDefaults  with {@code awaitsDefaults}: {@code false} probes the indexes whose key the record holds already,
+   *                       {@code true} the other ones, once the defaults are set
+   *
    * @return the conflicting index/RID, or {@code null} if no unique index on this type is violated
    */
-  private static DuplicateKeyConflict findDuplicateKeyConflict(final MutableDocument doc, final List<TypeIndex> uniqueIndexes) {
-    for (final TypeIndex index : uniqueIndexes) {
+  private static DuplicateKeyConflict findDuplicateKeyConflict(final MutableDocument doc, final List<TypeIndex> uniqueIndexes,
+      final boolean[] awaitsDefaults, final boolean afterDefaults) {
+    for (int i = 0; i < uniqueIndexes.size(); i++) {
+      if (awaitsDefaults != null && awaitsDefaults[i] != afterDefaults)
+        continue;
+
+      final TypeIndex index = uniqueIndexes.get(i);
       // Created after this transaction wrote to the type (issue #14689): it cannot tell a key the transaction holds already, and a skipped
       // probe would turn the duplicate to skip into the failure of the commit
       index.requireVisibleToTransaction();
@@ -208,8 +295,8 @@ public class SaveElementStep extends AbstractExecutionStep {
       try {
         final List<String> keyProperties = index.getPropertyNames();
         final Object[] keyValues = new Object[keyProperties.size()];
-        for (int i = 0; i < keyProperties.size(); i++)
-          keyValues[i] = doc.get(keyProperties.get(i));
+        for (int k = 0; k < keyProperties.size(); k++)
+          keyValues[k] = doc.get(keyProperties.get(k));
 
         if (LSMTreeIndexAbstract.isKeyNull(keyValues))
           continue;
