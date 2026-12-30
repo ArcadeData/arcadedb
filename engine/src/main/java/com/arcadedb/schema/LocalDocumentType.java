@@ -195,6 +195,8 @@ public class LocalDocumentType implements DocumentType {
   private volatile TriggerLineage                   triggerLineage;
   // What computes the derived properties of the records of this type, stamped with the schema's types serial it was answered at
   private volatile DerivedPropertiesOfType          derivedProperties;
+  // #16316: whether a schema load replaced this instance. Read by every save, never set where the type is changed in place
+  private volatile boolean                          superseded;
   // This type and every type above it, each once, stamped with the schema's types serial it was computed at: see getLineage()
   private volatile Lineage                          lineage;
   // The declarations the records of this type are validated against, stamped with the schema's types serial: see
@@ -584,6 +586,23 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
+   * Called by a schema load that published another instance in the place of this one. A record loaded before keeps this instance for as
+   * long as the application holds it, in this transaction or in a later one, and a save must not maintain the indexes this instance knows
+   * (issue #16316).
+   */
+  void markSuperseded() {
+    superseded = true;
+  }
+
+  /** The type that has the buckets of this one now, {@code null} when there is none. Not by the name, which can have changed. */
+  private LocalDocumentType getSuccessor() {
+    for (final Integer bucketId : bucketIds)
+      if (schema.getTypeByBucketId(bucketId) instanceof LocalDocumentType current)
+        return current;
+    return null;
+  }
+
+  /**
    * Sets the properties of a record of this type that a module computes from the others (issue #12592), see {@link DerivedProperties}.
    * One volatile read when no module does. The provider is asked once per change of the types or of their indexes, not per record: its
    * answer is served only under the schema's types serial it was given at, read before asking as in {@link #getTriggerLineage()}.
@@ -610,6 +629,13 @@ public class LocalDocumentType implements DocumentType {
   }
 
   private DerivedProperties getDerivedProperties() {
+    if (superseded) {
+      // They are computed for the indexes the write feeds, see getPolymorphicBucketIndexMaintainedInTransaction
+      final LocalDocumentType current = getSuccessor();
+      if (current != this)
+        return current != null ? current.getDerivedProperties() : null;
+    }
+
     final DerivedProperties.Provider provider = schema != null ? schema.getDerivedPropertiesProvider() : null;
     if (provider == null)
       return null;
@@ -3436,9 +3462,19 @@ public class LocalDocumentType implements DocumentType {
     return result;
   }
 
-  /** Same lists as {@link #getPolymorphicBucketIndexByBucketId} with no filter, kept without the COLUMNAR indexes. */
+  /**
+   * Same lists as {@link #getPolymorphicBucketIndexByBucketId} with no filter, kept without the COLUMNAR indexes. The indexes a write has
+   * to feed are the ones of the schema as it is, so a type a schema load replaced answers with the ones of its successor (issue #16316).
+   */
   @Override
   public List<IndexInternal> getPolymorphicBucketIndexMaintainedInTransaction(final int bucketId) {
+    if (superseded) {
+      final DocumentType current = schema.getTypeByBucketId(bucketId);
+      if (current != this)
+        // null when no type has the bucket any more: the indexes of the type it left dropped their part of it
+        return current != null ? current.getPolymorphicBucketIndexMaintainedInTransaction(bucketId) : Collections.emptyList();
+    }
+
     final List<IndexInternal> r = maintainedIndexesByBucket.get(bucketId);
     if (superTypes.isEmpty())
       return r == null ? Collections.emptyList() : Collections.unmodifiableList(r);
