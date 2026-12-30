@@ -755,7 +755,9 @@ public class RemoteGrpcServer implements AutoCloseable {
   /**
    * Installs a document {@link #exportSecurity()} returned (root only, leader only, issue #15716). A document that cannot be
    * imported is refused with every reason, and changes nothing. An import the server could not complete raises a
-   * {@link NeedRetryException} whose message names what is in force: running the same import again is safe.
+   * {@link NeedRetryException} whose message names what is in force: running the same import again is safe. A merge that the
+   * server's own groups cannot take, because their entry of a database of the document is not a JSON object, raises a
+   * {@link RemoteException} instead: nothing was changed, and the message names the databases to correct on the server.
    * <p>
    * A document over 1 MiB is refused by the request limit of the gRPC admin service: {@code RemoteServer} imports it.
    *

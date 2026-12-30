@@ -21,9 +21,11 @@ package com.arcadedb.remote.grpc;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.remote.RemoteException;
+import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.grpc.UserInfo;
 import com.arcadedb.server.security.SecurityUserFileRepository;
+import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -157,6 +159,41 @@ class Issue7304RemoteGrpcServerControlPlaneIT extends BaseGrpcClientServerTest {
       FileUtils.deleteRecursively(usersFile);
     }
     server.importSecurity(document, "merge", false);
+  }
+
+  /**
+   * The server's own groups hold, for a database of the document, an entry that is not a JSON object. The answer was the
+   * UNAVAILABLE of an incomplete import, the type that says asking again is safe, and asking again failed in the same way.
+   */
+  // Regression: #16287 a merge the server's groups cannot take is not retryable and names the database
+  @Test
+  void aMergeTheGroupsOfTheServerCannotTakeIsNotRetryableAndNamesTheDatabase() {
+    final ServerSecurity security = getServer(0).getSecurity();
+    final String original = security.getGroupsJsonPayload();
+    final String user = "client16287user";
+    try {
+      server.createUser(user, "client16287password", Map.of(getDatabaseName(), List.of("admin")));
+      final JSONObject document = server.exportSecurity();
+      document.getJSONObject("groups").getJSONObject("databases")
+          .put("client16287db", new JSONObject().put("groups", new JSONObject()));
+      server.dropUser(user);
+      final JSONObject stored = new JSONObject(original);
+      stored.getJSONObject("databases").put("client16287db", new JSONArray());
+      security.applyReplicatedGroups(stored.toString());
+
+      assertThatThrownBy(() -> server.importSecurity(document, "merge", false))
+          .isInstanceOf(RemoteException.class).isNotInstanceOf(NeedRetryException.class)
+          .hasMessageContainingAll("nothing was changed", "server-groups.json", "database 'client16287db'");
+      assertThat(security.existsUser(user)).isFalse();
+
+      // A replace does not read the groups of the server
+      assertThat(server.importSecurity(document, "replace", false).getInt("users")).isEqualTo(1);
+      assertThat(security.existsUser(user)).isTrue();
+    } finally {
+      security.applyReplicatedGroups(original);
+      if (security.existsUser(user))
+        security.dropUser(user);
+    }
   }
 
   @Test

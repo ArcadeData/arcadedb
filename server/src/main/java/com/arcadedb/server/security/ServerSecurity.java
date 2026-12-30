@@ -2885,10 +2885,13 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * The cached permissions of the open databases are refreshed by the caller, as for {@link #saveGroupClusterWide}.
    *
    * @throws IllegalArgumentException           when the document cannot be imported, with every reason: nothing was changed
-   * @throws ClusterCapabilityNotReadyException when the cluster is not ready for the first document, as for a change of the groups
-   *                                            alone: nothing was changed
-   * @throws SecurityImportIncompleteException  when a document was not applied for any other reason, the first one included, or
-   *                                            the cluster is not ready for a later one
+   * @throws ClusterCapabilityNotReadyException  when the cluster is not ready for the first document, as for a change of the
+   *                                             groups alone: nothing was changed
+   * @throws SecurityGroupsNotMergeableException in a merge, when the groups in force on this server hold an entry the merge
+   *                                             cannot read: nothing was changed, and the same import fails again until
+   *                                             the entry is corrected (issue #16287)
+   * @throws SecurityImportIncompleteException   when a document was not applied for any other reason, the first one included,
+   *                                             or the cluster is not ready for a later one
    */
   public SecurityImportResult importSecurityClusterWide(final JSONObject document, final SecurityImportMode mode,
       final boolean includeRoot) {
@@ -2931,7 +2934,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   /**
    * Runs the changes in order, up to the first that fails: {@code null} when none did.
    *
-   * @throws ClusterCapabilityNotReadyException when it refused the first change
+   * @throws ClusterCapabilityNotReadyException  when it refused the first change
+   * @throws SecurityGroupsNotMergeableException when the first change, the groups, was refused by the groups in force
    */
   private static SecurityImportIncompleteException importDocuments(final Map<String, Runnable> changes) {
     final List<String> notApplied = new ArrayList<>(changes.keySet());
@@ -2947,6 +2951,9 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
       } catch (final RuntimeException e) {
         // Nothing was changed, so the caller gets the refusal itself, with the status it has for a change of the groups alone
         if (applied.isEmpty() && e instanceof ClusterCapabilityNotReadyException)
+          throw e;
+        // Nothing was changed either, and running the import again cannot complete it (issue #16287)
+        if (applied.isEmpty() && e instanceof SecurityGroupsNotMergeableException)
           throw e;
         return new SecurityImportIncompleteException(applied, List.of(), notApplied, e);
       }

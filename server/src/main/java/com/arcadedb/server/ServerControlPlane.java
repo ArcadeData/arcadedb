@@ -54,6 +54,7 @@ import com.arcadedb.server.http.HttpSessionManager;
 import com.arcadedb.server.monitor.ServerQueryProfiler;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.security.SecurityDefinitionCheck;
+import com.arcadedb.server.security.SecurityGroupsNotMergeableException;
 import com.arcadedb.server.security.SecurityImportIncompleteException;
 import com.arcadedb.server.security.SecurityImportMode;
 import com.arcadedb.server.security.SecurityImportResult;
@@ -2007,15 +2008,22 @@ public class ServerControlPlane {
    *
    * @throws IllegalArgumentException           when the mode is missing or unknown, or the document cannot be imported: nothing
    *                                            was changed
-   * @throws ClusterCapabilityNotReadyException when a peer has not proved it can decode the groups, the first document: nothing
-   *                                            was changed
-   * @throws SecurityImportIncompleteException  when some of the documents were not applied
+   * @throws ClusterCapabilityNotReadyException  when a peer has not proved it can decode the groups, the first document: nothing
+   *                                             was changed
+   * @throws SecurityGroupsNotMergeableException in a merge, when the groups in force on this server hold an entry the merge
+   *                                             cannot read: nothing was changed, and sending the import again does not help
+   *                                             (issue #16287)
+   * @throws SecurityImportIncompleteException   when some of the documents were not applied
    */
   public SecurityImportResult importSecurity(final JSONObject document, final String mode, final boolean includeRoot) {
     final SecurityImportMode importMode = SecurityImportMode.parse(mode);
     final SecurityImportResult result;
     try {
       result = server.getSecurity().importSecurityClusterWide(document, importMode, includeRoot);
+    } catch (final SecurityGroupsNotMergeableException e) {
+      // Here for the reason logIncompleteImport() gives. The message names databases of this server, nothing of the document
+      LogManager.instance().log(this, Level.WARNING, "%s", ErrorConcealment.singleLine(e.getMessage()));
+      throw e;
     } catch (final SecurityImportIncompleteException e) {
       // The groups may be in force all the same, and what the caller needs to know is what is missing
       if (!e.notApplied().contains("groups"))

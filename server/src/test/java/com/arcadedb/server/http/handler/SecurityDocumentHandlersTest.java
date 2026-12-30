@@ -28,6 +28,7 @@ import com.arcadedb.server.ClusterCapabilityNotReadyException;
 import com.arcadedb.server.LeaderForwardContext;
 import com.arcadedb.server.http.handler.ReplicaForwardedPrincipalHttpTest.ReplicaStub;
 import com.arcadedb.server.security.SecurityBackupDocument;
+import com.arcadedb.server.security.SecurityGroupsNotMergeableException;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.sun.net.httpserver.HttpServer;
@@ -278,6 +279,73 @@ class SecurityDocumentHandlersTest extends BaseGraphServerTest {
     assertThat(answer.headers().allValues("Cache-Control")).containsExactly("no-store");
     assertThat(lines).hasSize(1);
     assertThat(lines.getFirst()).startsWith("INFO Security import refused (cluster not ready): user 'root'").contains("mode merge");
+  }
+
+  /**
+   * The groups in force hold, for a database of the document, an entry the merge cannot read. It was a 503 "run the same import
+   * again", which failed again: now a 409 that names the database, and nothing is changed.
+   */
+  // Regression: #16287 a merge the groups in force cannot take is a 409 that names the database, not a retryable 503
+  @ParameterizedTest
+  @ValueSource(strings = { "[]", "{\"groups\":[]}" })
+  void aMergeTheGroupsInForceCannotTakeIsAConflictThatNamesTheDatabase(final String malformed) throws Exception {
+    getServer(0).setHA(null);
+    final String original = getServer(0).getSecurity().getGroupsJsonPayload();
+    final JSONObject document = getServer(0).getSecurity().exportSecurity();
+    document.getJSONObject("groups").getJSONObject("databases")
+        .put("graph", new JSONObject().put("groups", new JSONObject().put("editors",
+            document.getJSONObject("groups").getJSONObject("databases").getJSONObject("*").getJSONObject("groups")
+                .getJSONObject("admin").copy())));
+    document.getJSONArray("users").put(new JSONObject().put("name", "alice"));
+    final JSONObject stored = new JSONObject(original);
+    stored.getJSONObject("databases").put("graph", new JSONObject("{\"entry\":" + malformed + "}").get("entry"));
+
+    final List<String> lines = Collections.synchronizedList(new ArrayList<>());
+    final Logger previous = LogManager.instance().getLogger();
+    try {
+      getServer(0).getSecurity().applyReplicatedGroups(stored.toString());
+      final String before = getServer(0).getSecurity().exportSecurity().toString();
+      LogManager.instance().setLogger(new SecurityLines(lines));
+
+      final HttpResponse<String> answer = send("POST", IMPORT + "?mode=merge", document.toString());
+
+      LogManager.instance().setLogger(previous);
+      assertThat(answer.statusCode()).as(answer.body()).isEqualTo(409);
+      final JSONObject body = new JSONObject(answer.body());
+      assertThat(body.getString("exception")).isEqualTo(SecurityGroupsNotMergeableException.class.getName());
+      assertThat(body.getString("detail")).contains("nothing was changed", "server-groups.json", "database 'graph'",
+          "not in the imported document");
+      assertThat(body.has("applied")).as("not the body of an incomplete import").isFalse();
+      assertThat(answer.headers().allValues("Cache-Control")).containsExactly("no-store");
+      assertThat(lines).singleElement().asString()
+          .startsWith("INFO Security import refused (groups in force not mergeable): user 'root'").contains("mode merge");
+      assertThat(getServer(0).getSecurity().exportSecurity().toString()).isEqualTo(before);
+      assertThat(getServer(0).getSecurity().existsUser("alice")).isFalse();
+
+      // A replace does not read the groups in force
+      final HttpResponse<String> replaced = send("POST", IMPORT + "?mode=replace", document.toString());
+      assertThat(replaced.statusCode()).as(replaced.body()).isEqualTo(200);
+      assertThat(getServer(0).getSecurity().existsUser("alice")).isTrue();
+    } finally {
+      LogManager.instance().setLogger(previous);
+      getServer(0).getSecurity().applyReplicatedGroups(original);
+      if (getServer(0).getSecurity().existsUser("alice"))
+        getServer(0).getSecurity().dropUser("alice");
+    }
+  }
+
+  // Regression: #16287 a follower relays the refusal of the leader as it is, and does not send the import again
+  @Test
+  void aReplicaRelaysTheRefusalOfAMergeOnce() throws Exception {
+    leaderStatus = 409;
+    leaderAnswer = new JSONObject().put("error", "The groups in force on this server cannot be merged with the security document")
+        .put("exception", SecurityGroupsNotMergeableException.class.getName()).toString();
+
+    final HttpResponse<String> answer = send("POST", IMPORT + "?mode=merge", "{\"version\":1}");
+
+    assertThat(answer.statusCode()).isEqualTo(409);
+    assertThat(answer.body()).isEqualTo(leaderAnswer);
+    assertThat(relayed).as("sent to the leader once").hasSize(1);
   }
 
   /** The leader of a cluster with a peer that has not proved it can decode the group entry. */
