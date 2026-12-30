@@ -1176,6 +1176,17 @@ public class LocalSchema implements Schema {
     // maps the load built are safely published rather than handed over through a plain field (PR #8001 review).
     final SchemaState previous = published;
     final Set<RecordEventsRegistry> listenersKept = pairWithReplaced(superseded, previous.bucketId2TypeMap(), publishedTypes);
+    final Map<LocalDocumentType, Map<Integer, LocalDocumentType>> splitTypes = findSplitTypes(superseded, previous.bucketId2TypeMap(),
+        publishedTypes);
+    final Map<LocalDocumentType, LocalDocumentType> pairedWithSplit = new IdentityHashMap<>();
+    if (!splitTypes.isEmpty())
+      for (final LocalDocumentType type : publishedTypes.values())
+        for (final LocalDocumentType split : splitTypes.keySet())
+          if (type != split && type.isPairedWith(split)) {
+            pairedWithSplit.put(split, type);
+            type.startIncarnation();
+            break;
+          }
     // Before the swap, so that no commit reads a changed declaration without its sequence...
     final boolean declarationsChanged = takeDeclarationSequences(superseded, publishedTypes);
     published = new SchemaState(publishedTypes,
@@ -1186,6 +1197,8 @@ public class LocalSchema implements Schema {
     if (superseded != null) {
       for (final LocalDocumentType type : publishedTypes.values())
         type.markCurrent();
+      for (final Map.Entry<LocalDocumentType, Map<Integer, LocalDocumentType>> split : splitTypes.entrySet())
+        split.getKey().markSplit(split.getValue(), pairedWithSplit.get(split.getKey()));
       for (final LocalDocumentType type : superseded.values())
         if (publishedTypes.get(type.getName()) != type)
           type.markSuperseded();
@@ -1258,9 +1271,6 @@ public class LocalSchema implements Schema {
    * its buckets can all be new, or it can have none. Not when the buckets it had are gone, which is what a drop does and taking them from
    * the type does not: that is another type created under the name. A type that lost all its buckets and had them dropped in the same
    * change reads as that too, and its listeners end with it.
-   * <p>
-   * A type whose name is gone and whose buckets are not all with the type found is marked as split: it can have been renamed to another
-   * one, and its records follow their buckets (issue #16348).
    *
    * @return the registries that stay in use, compared by identity
    */
@@ -1285,14 +1295,8 @@ public class LocalSchema implements Schema {
       for (final LocalDocumentType type : others)
         for (final Integer bucketId : type.getBucketIds(false)) {
           final LocalDocumentType owner = previousOwners.get(bucketId);
-          if (owner == null)
-            continue;
-          final boolean hasAll = type.getBucketIds(false).containsAll(owner.getBucketIds(false));
-          final boolean nameIsGone = !newTypes.containsKey(owner.getName());
-          if (nameIsGone || hasAll)
+          if (owner != null && (!newTypes.containsKey(owner.getName()) || type.getBucketIds(false).containsAll(owner.getBucketIds(false))))
             replace(owner, type, kept);
-          if (nameIsGone && !hasAll)
-            owner.markSplit();
         }
       for (final LocalDocumentType type : others) {
         final LocalDocumentType sameName = previousTypes.get(type.getName());
@@ -1303,6 +1307,48 @@ public class LocalSchema implements Schema {
       }
     }
     return kept;
+  }
+
+  /**
+   * The types of the previous generation the load cannot tell what became of, each with the types that have its buckets now (issue
+   * #16348): no type has both its name and a bucket of it, and one that can be the renamed type has some of its buckets, not all.
+   * Called once the types are paired and before they are published.
+   */
+  private static Map<LocalDocumentType, Map<Integer, LocalDocumentType>> findSplitTypes(final Map<String, LocalDocumentType> previousTypes,
+      final Map<Integer, LocalDocumentType> previousOwners, final Map<String, LocalDocumentType> newTypes) {
+    if (previousTypes == null || previousTypes.isEmpty())
+      return Collections.emptyMap();
+
+    Map<LocalDocumentType, Map<Integer, LocalDocumentType>> splitTypes = null;
+    for (final LocalDocumentType type : newTypes.values()) {
+      if (isSameType(previousTypes.get(type.getName()), type))
+        continue;
+      for (final Integer bucketId : type.getBucketIds(false)) {
+        final LocalDocumentType owner = previousOwners.get(bucketId);
+        if (owner == null || type.getBucketIds(false).containsAll(owner.getBucketIds(false)) || isSameType(owner,
+            newTypes.get(owner.getName())))
+          continue;
+        if (splitTypes == null)
+          splitTypes = new IdentityHashMap<>();
+        splitTypes.put(owner, new HashMap<>());
+      }
+    }
+    if (splitTypes == null)
+      return Collections.emptyMap();
+
+    for (final LocalDocumentType type : newTypes.values())
+      for (final Integer bucketId : type.getBucketIds(false)) {
+        final Map<Integer, LocalDocumentType> byBucket = splitTypes.get(previousOwners.get(bucketId));
+        if (byBucket != null)
+          byBucket.put(bucketId, type);
+      }
+    return splitTypes;
+  }
+
+  /** Whether the two, either of which can be null, are of one name and have a bucket in common. */
+  private static boolean isSameType(final LocalDocumentType previous, final LocalDocumentType type) {
+    return previous != null && type != null && previous.getName().equals(type.getName()) && !Collections.disjoint(
+        previous.getBucketIds(false), type.getBucketIds(false));
   }
 
   private boolean hasAnyBucket(final List<Integer> bucketIds) {

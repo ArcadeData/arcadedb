@@ -590,13 +590,26 @@ public class LocalDocumentType implements DocumentType {
    * the current one through it without keeping the ones in between.
    */
   private static final class Incarnation {
+    private static final Integer NO_BUCKET = -1;
+
     // null once the type was dropped
     private volatile LocalDocumentType current;
-    // The load that renamed the type gave some of its buckets to others too, and could not tell which one it became
-    private volatile boolean           split;
+    // Set when a load could not tell which of several types this one became: by bucket, the one a record is of since, and under
+    // NO_BUCKET the one a record that has none is of. Each has an incarnation of its own, so what it goes through later is followed
+    private volatile Map<Integer, Incarnation> split;
 
     private Incarnation(final LocalDocumentType current) {
       this.current = current;
+    }
+
+    private LocalDocumentType resolve(final RID rid) {
+      Incarnation type = this;
+      for (Map<Integer, Incarnation> next = type.split; next != null; next = type.split) {
+        type = next.get(rid != null ? rid.getBucketId() : NO_BUCKET);
+        if (type == null)
+          return null;
+      }
+      return type.current;
     }
   }
 
@@ -631,8 +644,7 @@ public class LocalDocumentType implements DocumentType {
   public LocalDocumentType getCurrent(final RID rid) {
     if (!superseded)
       return this;
-    final Incarnation type = incarnation;
-    LocalDocumentType current = type.split ? null : type.current;
+    LocalDocumentType current = incarnation.resolve(rid);
     if (current == null)
       current = getSuccessor(rid);
     if (current == null)
@@ -640,12 +652,30 @@ public class LocalDocumentType implements DocumentType {
     return current != null && current.getClass() == getClass() ? current : this;
   }
 
+  /** Whether this instance took the place of {@code replaced}. */
+  boolean isPairedWith(final LocalDocumentType replaced) {
+    return incarnation == replaced.incarnation;
+  }
+
+  /** Called by a schema load on a type it is about to publish, when it cannot tell whether that is the one it replaces: see {@link #markSplit}. */
+  void startIncarnation() {
+    incarnation = new Incarnation(this);
+  }
+
   /**
-   * Called by a schema load that cannot tell which of several types this one was renamed to: the bucket of a record says which one it is
-   * of, see {@link #getCurrent}.
+   * Called by a schema load, once it published them, on a type it replaced and cannot tell which of several ones it became (issue #16348).
+   * What a record of it is of from now on is the type that got its bucket in this load, whatever happens to the bucket later.
+   *
+   * @param byBucket the types that have the buckets of this one
+   * @param paired   the type a record that has no bucket yet is of, {@code null} when there is none
    */
-  void markSplit() {
-    incarnation.split = true;
+  void markSplit(final Map<Integer, LocalDocumentType> byBucket, final LocalDocumentType paired) {
+    final Map<Integer, Incarnation> split = new HashMap<>();
+    for (final Map.Entry<Integer, LocalDocumentType> entry : byBucket.entrySet())
+      split.put(entry.getKey(), entry.getValue().incarnation);
+    if (paired != null)
+      split.put(Incarnation.NO_BUCKET, paired.incarnation);
+    incarnation.split = split;
   }
 
   /**
@@ -667,7 +697,7 @@ public class LocalDocumentType implements DocumentType {
   private LocalDocumentType getSuccessor(final RID rid) {
     if (rid != null)
       return schema.getTypeByBucketId(rid.getBucketId()) instanceof LocalDocumentType current ? current : null;
-    return incarnation.current;
+    return incarnation.resolve(null);
   }
 
   /**

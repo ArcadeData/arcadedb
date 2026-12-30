@@ -43,6 +43,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -805,8 +806,8 @@ class StaleRecordAfterSchemaLoadTest {
 
   /** In one change with the rename the schema does not say which type is the renamed one: what stayed in it is saved whichever it is. */
   @ParameterizedTest
-  @EnumSource(Change.class)
-  void aRecordOfATypeRenamedAndSplitAtOnceIsOfTheTypeOfItsBucket(final Change how) throws Exception {
+  @CsvSource({ "IN_PLACE,false", "INCREMENTAL_LOAD,false", "FULL_LOAD,false", "IN_PLACE,true", "INCREMENTAL_LOAD,true", "FULL_LOAD,true" })
+  void aRecordOfATypeRenamedAndSplitAtOnceIsOfTheTypeOfItsBucket(final Change how, final boolean nameUsedAgain) throws Exception {
     // several, as the order the types are met in is the one of their names in a map
     for (int i = 0; i < 8; i++)
       onLeader("CREATE DOCUMENT TYPE A" + i + " BUCKETS 0", "CREATE BUCKET left" + i, "CREATE BUCKET kept" + i,
@@ -817,17 +818,39 @@ class StaleRecordAfterSchemaLoadTest {
     });
     startReplica();
     final List<Document> kept = new ArrayList<>();
+    final List<MutableDocument> created = new ArrayList<>();
     final List<String> statements = new ArrayList<>();
     for (int i = 0; i < 8; i++) {
       kept.add(ofType("A" + i, 1));
       statements.addAll(List.of("ALTER TYPE A" + i + " NAME B" + i, "ALTER TYPE B" + i + " BUCKET -left" + i,
           "CREATE DOCUMENT TYPE C" + i + " BUCKET left" + i));
+      if (nameUsedAgain)
+        statements.add("CREATE DOCUMENT TYPE A" + i);
+      created.add(replica.newDocument("A" + i));
     }
     change(how, statements.toArray(String[]::new));
     for (int i = 0; i < 8; i++) {
       final Document record = kept.get(i);
       replica.transaction(() -> record.modify().set("m", 2).save(), false, 1);
       assertThat(ofType("B" + i, 1).getInteger("m")).isEqualTo(2);
+      // which type a record that has no bucket is of cannot be told, but it is one
+      replica.transaction(created.get(i)::save, false, 1);
+    }
+
+    // the split is over: a bucket that leaves the type later leaves its records behind, held since before the split or since after it
+    final List<String> moves = new ArrayList<>();
+    final List<Document> heldSince = new ArrayList<>();
+    for (int i = 0; i < 8; i++) {
+      heldSince.add(ofType("B" + i, 1));
+      moves.addAll(List.of("ALTER TYPE B" + i + " BUCKET +more" + i, "ALTER TYPE B" + i + " BUCKET -kept" + i,
+          "ALTER TYPE C" + i + " BUCKET +kept" + i));
+    }
+    change(how, moves.toArray(String[]::new));
+    for (int i = 0; i < 8; i++) {
+      final Document before = kept.get(i);
+      final Document since = heldSince.get(i);
+      assertOfTheWrongType(() -> before.modify().set("m", 3).save());
+      assertOfTheWrongType(() -> since.modify().set("m", 3).save());
     }
   }
 
