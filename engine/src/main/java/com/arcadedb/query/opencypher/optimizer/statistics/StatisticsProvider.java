@@ -214,6 +214,13 @@ public class StatisticsProvider {
         || itemType == Type.LONG;
   }
 
+  /** The declared type of a property of {@code typeName}, its supertypes' included, or null when it is not declared. */
+  public Type getPropertyType(final String typeName, final String propertyName) {
+    final DocumentType type = database != null && typeName != null ? database.getSchema().getTypeOrNull(typeName) : null;
+    final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
+    return property != null ? property.getType() : null;
+  }
+
   /**
    * Returns statistics for a specific type.
    *
