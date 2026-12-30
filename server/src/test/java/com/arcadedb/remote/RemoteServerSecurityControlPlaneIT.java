@@ -19,9 +19,11 @@
 package com.arcadedb.remote;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.server.security.ServerSecurity;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -336,6 +338,42 @@ class RemoteServerSecurityControlPlaneIT extends BaseGraphServerTest {
       assertThatThrownBy(() -> server.importSecurity(server.exportSecurity(), "overwrite", false))
           .hasMessageContaining("overwrite");
     } finally {
+      server.close();
+    }
+  }
+
+  /**
+   * The server's own groups hold, for a database of the document, an entry that is not a JSON object. The answer was a 503, which
+   * this client sends again until its attempts run out: every one of them failed in the same way.
+   */
+  // Regression: #16287 a merge the server's groups cannot take is refused once, with the database at fault
+  @Test
+  void aMergeTheGroupsOfTheServerCannotTakeIsNotSentAgainAndNamesTheDatabase() {
+    final RemoteServer server = server();
+    final ServerSecurity security = getServer(0).getSecurity();
+    final String original = security.getGroupsJsonPayload();
+    final String userName = "issue16287-user";
+    try {
+      server.createUser(userName, "exportedPassword1", Map.of(getDatabaseName(), "admin"));
+      final JSONObject document = server.exportSecurity();
+      document.getJSONObject("groups").getJSONObject("databases")
+          .put("issue16287db", new JSONObject().put("groups", new JSONObject()));
+      server.dropUser(userName);
+      final JSONObject stored = new JSONObject(original);
+      stored.getJSONObject("databases").put("issue16287db", new JSONObject().put("groups", new JSONArray()));
+      security.applyReplicatedGroups(stored.toString());
+
+      assertThatThrownBy(() -> server.importSecurity(document, "merge", false))
+          .isInstanceOf(RemoteException.class).isNotInstanceOf(NeedRetryException.class)
+          .hasMessageContainingAll("nothing was changed", "server-groups.json", "database 'issue16287db'");
+      assertThat(security.existsUser(userName)).isFalse();
+
+      // A replace does not read the groups of the server
+      assertThat(server.importSecurity(document, "replace", false).getInt("users")).isEqualTo(1);
+      assertThat(security.existsUser(userName)).isTrue();
+    } finally {
+      security.applyReplicatedGroups(original);
+      dropQuietly(server, userName);
       server.close();
     }
   }
