@@ -30,8 +30,13 @@ public enum OptimizerDecline {
    */
   NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART,
   /**
-   * The value of a dynamic label is no label, {@code (n:$(5))}: the steps say so to the first row that reaches the pattern, before they
-   * look for a vertex, and answer when no row does (#15593).
+   * The value of a dynamic label is no label, {@code (n:$(5))}, or its parameter is missing: the steps say so to the first row that
+   * reaches the pattern, before they look for a vertex, and answer when no row does (#15593).
    */
-  VALUE_THAT_IS_NO_LABEL
+  VALUE_THAT_IS_NO_LABEL,
+  /**
+   * A dynamic label reads the clock or a random value, {@code (n:$(toString(date())))}: only the run of the statement tells it. The steps
+   * resolve it then and read its type, where a plan would read every vertex (#15593).
+   */
+  LABEL_KNOWN_ONLY_AS_IT_RUNS
 }

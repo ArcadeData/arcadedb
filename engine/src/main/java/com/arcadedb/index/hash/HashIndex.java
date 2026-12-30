@@ -41,6 +41,7 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.IntegralKeyBound;
 import com.arcadedb.index.PendingIndexRemovals;
 import com.arcadedb.index.StaleIndexException;
+import com.arcadedb.index.SubMillisKeys;
 import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
@@ -54,11 +55,17 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.BinaryTypes;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.RWLockContext;
 
 import java.io.File;
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZonedDateTime;
+import java.time.temporal.ChronoField;
+import java.time.temporal.Temporal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -117,6 +124,8 @@ public class HashIndex implements IndexInternal {
   private volatile boolean                     canonicalKeysChangePending;
   // The warning that an index with legacy keys answers apart a number its canonical key would not was logged already
   private volatile boolean                     legacyKeysWarned;
+  // Whether the DATETIME_MICROS and DATETIME_NANOS keys keep every digit of the record (issue #16039)
+  private final SubMillisKeys                  subMillisKeys = new SubMillisKeys();
 
   // ─── FACTORY HANDLERS ────────────────────────────────────
 
@@ -309,7 +318,7 @@ public class HashIndex implements IndexInternal {
   @Override
   public void put(final Object[] keys, final RID[] rids) {
     checkIsValid();
-    putConverted(keys, convertKeys(keys), rids);
+    putConverted(keys, convertWrittenKeys(keys), rids);
   }
 
   private void putConverted(final Object[] keys, final Object[] convertedKeys, final RID[] rids) {
@@ -336,7 +345,7 @@ public class HashIndex implements IndexInternal {
   @Override
   public void remove(final Object[] keys) {
     checkIsValid();
-    final Object[] convertedKeys = convertKeys(keys);
+    final Object[] convertedKeys = convertWrittenKeys(keys);
 
     if (getDatabase().getTransaction().getStatus() == TransactionContext.STATUS.BEGUN)
       getDatabase().getTransaction()
@@ -363,7 +372,7 @@ public class HashIndex implements IndexInternal {
       return;
     }
 
-    final Object[] convertedKeys = convertKeys(keys);
+    final Object[] convertedKeys = convertWrittenKeys(keys);
 
     if (getDatabase().getTransaction().getStatus() == TransactionContext.STATUS.BEGUN)
       getDatabase().getTransaction()
@@ -472,7 +481,7 @@ public class HashIndex implements IndexInternal {
         final RID rid = record.getIdentity();
         db.getIndexer().forEachIndexKey(HashIndex.this, source, keys -> {
           checkIsValid();
-          putConverted(keys, convertStoredKeys(keys, canonicalKeys, rid), new RID[] { rid });
+          putConverted(keys, convertStoredKeys(keys, rid), new RID[] { rid });
         });
         total.incrementAndGet();
         IndexBuildTestHooks.recordIndexed(HashIndex.this, record.getIdentity());
@@ -549,6 +558,7 @@ public class HashIndex implements IndexInternal {
 
     // #14794: the entry an older build wrote has no marker, and its entries may still spell a key as that build did
     canonicalKeys = indexJSON.getBoolean(LSMTreeIndex.CANONICAL_KEYS, false);
+    subMillisKeys.load(indexJSON);
     updateCaseInsensitiveKeys();
   }
 
@@ -566,6 +576,12 @@ public class HashIndex implements IndexInternal {
    */
   public void markKeysCanonical() {
     canonicalKeys = true;
+    subMillisKeys.markComplete();
+  }
+
+  /** See {@link SubMillisKeys}. */
+  public SubMillisKeys getSubMillisKeys() {
+    return subMillisKeys;
   }
 
   /**
@@ -903,6 +919,7 @@ public class HashIndex implements IndexInternal {
       json.put("collations", metadata.collations);
     if (canonicalKeys)
       json.put(LSMTreeIndex.CANONICAL_KEYS, true);
+    subMillisKeys.save(json, getBinaryKeyTypes());
     return json;
   }
 
@@ -1013,9 +1030,10 @@ public class HashIndex implements IndexInternal {
         // continue (issue #8090, which made convert() itself strict). Every other mismatch still fails the build.
         // The same conversion as the LSM_TREE index: on a STRING key of a property whose values keep their own types, 2 and
         // 2.0 are one key (issue #14794)
-        convertedKeys[i] = BinaryComparator.canonicalizeForByteEquality(canonical ?
+        final Object converted = canonical ?
             LSMTreeIndexAbstract.convertKey(getDatabase(), keys[i], keyTypes[i], meta.typeName, meta.propertyNames, i) :
-            legacyConvertKey(keys[i], keyTypes[i], meta, i));
+            legacyConvertKey(keys[i], keyTypes[i], meta, i);
+        convertedKeys[i] = BinaryComparator.canonicalizeForByteEquality(subMillisKeys.toStoredKey(converted, keyTypes[i], this));
 
         // Fold CI-collated String components the same way LSMTreeIndexAbstract#convertKeysToDeclaredTypes does, so
         // writes and lookups agree on the same key: HashIndexBucket has no collation concept of its own (#7766).
@@ -1028,10 +1046,38 @@ public class HashIndex implements IndexInternal {
     return null;
   }
 
+  /**
+   * The keys of a put or a remove, date-times cut to what the key type stores. A manual index is given them uncut, and the commit
+   * looks them up to check uniqueness, where a finer value equals no key.
+   */
+  private Object[] convertWrittenKeys(final Object[] keys) {
+    return cutToKeyTypes(convertKeys(keys));
+  }
+
+  /** Cuts, in place, the date-times of converted keys to the unit in which the key types are stored. */
+  private Object[] cutToKeyTypes(final Object[] convertedKeys) {
+    final byte[] keyTypes = bucket.declaredKeyTypes;
+    if (convertedKeys != null)
+      for (int i = 0; i < convertedKeys.length && i < keyTypes.length; ++i)
+        if (isFinerThanKey(convertedKeys[i], keyTypes[i])) {
+          final int nanos = DateUtils.getNanos(convertedKeys[i]);
+          convertedKeys[i] = ((Temporal) convertedKeys[i]).with(ChronoField.NANO_OF_SECOND, nanos - nanos % unitInNanos(keyTypes[i]));
+        }
+    return convertedKeys;
+  }
+
+  /**
+   * The keys under which this index holds the stored record {@code rid}, to look them up. The values of a record written before its
+   * property was declared can be finer than the key type, and a lookup of those finds nothing.
+   */
+  public Object[] convertStoredKeys(final Object[] keys, final RID rid) {
+    return convertStoredKeys(keys, canonicalKeys, rid);
+  }
+
   /** The keys of the stored record {@code rid} as a build writes them: a value the key type cannot read is refused naming the record. */
   private Object[] convertStoredKeys(final Object[] keys, final boolean canonical, final RID rid) {
     try {
-      return convertKeys(keys, canonical);
+      return cutToKeyTypes(convertKeys(keys, canonical));
     } catch (final IllegalArgumentException e) {
       // the conversion to the key type (Type#convert) raises it for a value it cannot read and for nothing else
       throw IndexInternal.unreadableStoredKey(this, rid, e);
@@ -1048,7 +1094,7 @@ public class HashIndex implements IndexInternal {
    * warning says the index answers 2 and 2.0 apart until it is rebuilt; after that the check is not made again.
    */
   private Object legacyConvertKey(final Object key, final byte keyType, final IndexMetadata meta, final int keyIndex) {
-    final Object converted = Type.convertIndexKeyOrNull(getDatabase(), key, BinaryTypes.getClassFromType(keyType));
+    final Object converted = LSMTreeIndexAbstract.convertToKeyType(getDatabase(), key, keyType);
     if (!legacyKeysWarned && keyType == BinaryTypes.TYPE_STRING && (key instanceof Double || key instanceof Float
         || key instanceof BigDecimal || key instanceof Collection || key.getClass().isArray()) && !Objects.equals(converted,
         LSMTreeIndexAbstract.convertKey(getDatabase(), key, keyType, meta.typeName, meta.propertyNames, keyIndex))) {
@@ -1070,7 +1116,7 @@ public class HashIndex implements IndexInternal {
   /**
    * Whether every component of a lookup key, converted already by {@link #convertKeys}, was read as a key of the index (issue #10541);
    * a null component is not asked about. A number no integral key equals is no key either: the conversion truncated it, 5.9 read as 5
-   * (issue #14393).
+   * (issue #14393). Neither is a date-time finer than the key type, whose hash is that of the bytes, which cut it.
    */
   private boolean areReadAsKeys(final Object[] keys, final Object[] convertedKeys) {
     if (keys == null || convertedKeys == null)
@@ -1080,9 +1126,25 @@ public class HashIndex implements IndexInternal {
     if (IntegralKeyBound.hasInexactNumberItem(keyTypes, keys))
       return false;
     for (int i = 0; i < keys.length && i < convertedKeys.length && i < keyTypes.length; ++i)
-      if (!Type.isReadAsIndexKey(keys[i], convertedKeys[i], keyTypes[i]))
+      if (!Type.isReadAsIndexKey(keys[i], convertedKeys[i], keyTypes[i]) || isFinerThanKey(convertedKeys[i], keyTypes[i]))
         return false;
     return true;
+  }
+
+  /** Whether a converted key has digits below the unit in which a key of the type is stored, so no stored key equals it. */
+  private static boolean isFinerThanKey(final Object key, final byte keyType) {
+    if (!(key instanceof LocalDateTime || key instanceof ZonedDateTime || key instanceof Instant))
+      return false;
+    return DateUtils.getNanos(key) % unitInNanos(keyType) != 0;
+  }
+
+  private static int unitInNanos(final byte keyType) {
+    return switch (keyType) {
+      case BinaryTypes.TYPE_DATETIME_SECOND -> 1_000_000_000;
+      case BinaryTypes.TYPE_DATETIME -> 1_000_000;
+      case BinaryTypes.TYPE_DATETIME_MICROS -> 1_000;
+      default -> 1;
+    };
   }
 
   private void checkIsValid() {

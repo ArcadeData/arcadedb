@@ -325,7 +325,34 @@ public final class ExternalBucketFiles {
     Collections.sort(inTheWay);
     throw new IOException("Directory '" + directory + "', where '" + GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.getKey()
         + "' keeps the external buckets of database '" + target.getName() + "', holds files that do not belong to the database being replaced: "
-        + String.join(", ", inTheWay) + ". The restored database would not open with them: move them away and restore again");
+        + String.join(", ", inTheWay) + ". The new copy of the database would not open with them: move them away and try again");
+  }
+
+  /**
+   * Refuses to replace the database in {@code databaseDirectory} while a directory its external buckets were recorded in cannot be
+   * listed and one of them is found nowhere: its files would be left there, and the new copy would load them once the volume is back.
+   * A mount point can be there without its volume, so a missing directory is not taken for a deleted one.
+   *
+   * @throws IOException naming the directories
+   */
+  public static void checkReachable(final File databaseDirectory) throws IOException {
+    final Set<File> recorded = recordedDirectories(databaseDirectory);
+    if (recorded == null || recorded.isEmpty())
+      return;
+    final Set<String> notFound = declaredBuckets(databaseDirectory);
+    for (final File file : bucketFiles(databaseDirectory))
+      notFound.remove(componentName(file));
+    final List<String> unreachable = new ArrayList<>();
+    for (final File directory : recorded)
+      if (directory.list() == null)
+        unreachable.add(directory.getPath());
+      else
+        for (final File file : bucketFiles(directory))
+          notFound.remove(componentName(file));
+    if (!unreachable.isEmpty() && !notFound.isEmpty())
+      throw new IOException("The external buckets " + new TreeSet<>(notFound) + " of database '" + databaseDirectory.getName()
+          + "' are kept in " + unreachable + ", which cannot be read: make the volume available and try again. If it is lost, delete '"
+          + new File(databaseDirectory, RECORD_FILE_NAME) + "' to replace the database without it");
   }
 
   /** Whether {@code file} is in {@code directory}, or in a directory inside it. */

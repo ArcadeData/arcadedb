@@ -149,12 +149,15 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
 
   @Override
   public boolean isStillValid(final CommandContext context) {
-    if (typesWithoutOwnRecords == null)
-      return true;
-    final Database database = context.getDatabase();
-    for (final String typeName : typesWithoutOwnRecords)
-      // O(1) per bucket, and it counts the records of the current transaction too
-      if (!database.getSchema().existsType(typeName) || database.countType(typeName, false) > 0)
+    if (typesWithoutOwnRecords != null) {
+      final Database database = context.getDatabase();
+      for (final String typeName : typesWithoutOwnRecords)
+        // O(1) per bucket, and it counts the records of the current transaction too
+        if (!database.getSchema().existsType(typeName) || database.countType(typeName, false) > 0)
+          return false;
+    }
+    for (final ExecutionStepInternal step : steps)
+      if (!step.isStillValid(context))
         return false;
     return true;
   }

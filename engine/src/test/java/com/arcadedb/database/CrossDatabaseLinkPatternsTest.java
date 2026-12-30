@@ -234,7 +234,7 @@ class CrossDatabaseLinkPatternsTest {
 
   /**
    * The bike the order holds is in the linked database whether or not this one has a type Bike too, so a chain that ends in it is walked from
-   * the order. A path and a comprehension cannot be, and find at least what starts here.
+   * the order.
    */
   @Test
   void aChainThatCanEndInTheLinkedDatabaseIsWalkedFromItsMiddle() {
@@ -256,15 +256,63 @@ class CrossDatabaseLinkPatternsTest {
           "UNWIND [1] AS i MATCH (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) RETURN x.name AS n", //
           "MATCH (s:Shop) OPTIONAL MATCH (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) RETURN x.name AS n" })
         check(query, List.of("bike", "shop"), bikesHereToo, wrong);
-      for (final String query : new String[] { //
-          "MATCH p = (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) RETURN nodes(p)[0].name AS n", //
-          "MATCH (s:Shop) RETURN [(x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) | x.name] AS n" }) {
-        final List<String> names = names(query);
-        if (!names.contains("shop"))
-          wrong.add(query + " -> " + names + ", a type Bike here: " + bikesHereToo);
-      }
+      check("MATCH p = (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) RETURN nodes(p)[0].name AS n", List.of("bike", "shop"), bikesHereToo, wrong);
       // A LABEL ONLY THE LINKED DATABASE HAS
       check("MATCH (x:Product)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) RETURN x.name AS n", List.of("bike"), bikesHereToo, wrong);
+    }
+    assertThat(wrong).isEmpty();
+  }
+
+  /** Issue #16285: neither end of the chain is known to be here, so a comprehension is walked from the order too. */
+  @Test
+  void aComprehensionOverAChainIsWalkedFromItsMiddle() {
+    shareTheOrder(true);
+
+    final List<String> wrong = new ArrayList<>();
+    for (final boolean bikesHereToo : new boolean[] { false, true }) {
+      if (bikesHereToo)
+        orders.getSchema().createVertexType("Bike");
+      for (final String comprehension : new String[] { //
+          "[(x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) | x.name]", //
+          "[(x)-[:Shares]->(:Order)-[:Holds]->(:Bike) | x.name]", //
+          "[(x)-->(o:Order)-[:Holds]->(b:Bike) WHERE NOT x:Order | x.name]", //
+          "[(x)-[r:Shares]->(o:Order {name: 'order'})-[h:Holds]->(b:Bike) WHERE b.name = 'bike' | startNode(r).name]", //
+          "[(x)-[:Shares]->(o:Order WHERE o.name = 'order')-[:Holds]->(b:Bike) | x.name]", //
+          "[(x)-[:Shares]->(o:Order)-[:Holds]-(b:Bike) | x.name]", //
+          "[(x)-[:Shares]->(o:Order)-[:Holds]->(y:Order)-[:Holds]->(b:Bike) | x.name]", //
+          // A CHECK THAT READS A VARIABLE THE WALK FROM THE ORDER BINDS LATER
+          "[(x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike WHERE x.name <> 'order') | x.name]", //
+          "[(x)-[:Shares]->(o:Order WHERE x.name <> b.name OR b.name = 'bike')-[:Holds]->(b:Bike) | x.name]" })
+        // 'SHOP -OWNS-> ORDER' AND 'SHOP -HOLDS-> ORDER' MATCH THE UNTYPED HOP TOO
+        check("MATCH (s:Shop) UNWIND " + comprehension + " AS n RETURN DISTINCT n", List.of("bike", "shop"), bikesHereToo, wrong);
+
+      // THE PATH AND THE LISTS OF RELATIONSHIPS ARE IN THE ORDER WRITTEN
+      for (final String comprehension : new String[] { //
+          "[p = (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) | reduce(s = '', n IN nodes(p) | s + n.name + ' ')]", //
+          "[p = (x)-[:Shares*1..1]->(o:Order)-[:Holds*1..1]->(b:Bike) | reduce(s = '', n IN nodes(p) | s + n.name + ' ')]" })
+        check("MATCH (s:Shop) RETURN " + comprehension + " AS n", List.of("bike order bike ", "shop order bike "), bikesHereToo, wrong);
+      check("MATCH (s:Shop) RETURN [p = (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) | type(relationships(p)[0]) + type(relationships(p)[1])] AS n",
+          List.of("SharesHolds", "SharesHolds"), bikesHereToo, wrong);
+      // THE ORDER HOLDS ITSELF: THE LISTS OF TWO HOPS OF EACH SIDE
+      check("MATCH (s:Shop) RETURN [(x)-[r:Shares|Holds*2..2]->(o:Order)-[:Holds]->(b:Bike) | "
+          + "startNode(r[0]).name + ' ' + endNode(r[1]).name] AS n", List.of("bike order", "shop order", "shop order"), bikesHereToo, wrong);
+      check("MATCH (s:Shop) RETURN [(x)-[:Shares]->(o:Order)-[h:Holds*2..2]->(b:Bike) | x.name + ' ' + endNode(h[0]).name + ' ' + endNode(h[1]).name] AS n",
+          List.of("bike order bike", "shop order bike"), bikesHereToo, wrong);
+
+      // A NODE BETWEEN THE ENDS THE ROW HOLDS, WHATEVER THE PATTERN SAYS OF IT
+      for (final String comprehension : new String[] { //
+          "[(x)-[:Shares]->(o)-[:Holds]->(b:Bike) | x.name]", //
+          "[(x)-[:Shares]->(o)-[:Holds]->({name: 'bike'}) | x.name]", //
+          "[(x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) | x.name]" })
+        check("MATCH (o:Order) RETURN " + comprehension + " AS n", List.of("bike", "shop"), bikesHereToo, wrong);
+      check("MATCH (o:Shop) RETURN [(x)-[:Shares]->(o)-[:Holds]->(b) | x.name] AS n", List.of(), bikesHereToo, wrong);
+      check("OPTIONAL MATCH (o:Order {name: 'none'}) RETURN [(x)-[:Shares]->(o)-[:Holds]->(b:Bike) | x.name] AS n", List.of(), bikesHereToo, wrong);
+      // THE LAST NODE THE ROW HOLDS IS A LINKED ONE
+      check("MATCH (:Order)-[:Holds]->(b {name: 'bike'}) RETURN [(x)-[:Shares]->(o:Order)-[:Holds]->(b) | x.name] AS n", List.of("bike", "shop"),
+          bikesHereToo, wrong);
+      if (!bikesHereToo)
+        check("MATCH (s:Shop) RETURN [(x:Bike)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) | x.name] AS n", List.of("bike"), false, wrong);
+      check("MATCH (s:Shop) RETURN [(x:Product)-[:Shares]->(o:Order)-[:Holds]->(b:Bike) | x.name] AS n", List.of("bike"), bikesHereToo, wrong);
     }
     assertThat(wrong).isEmpty();
   }
