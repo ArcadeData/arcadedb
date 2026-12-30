@@ -524,15 +524,19 @@ class IndexFromSchemaLoadDuringTransactionTest {
     final Bucket first = replica.getSchema().getType("T").getBuckets(false).getFirst();
     final Document loaded = load(1).getIdentity().getBucketId() == first.getFileId() ? load(3) : load(1);
     assertThat(loaded.getIdentity().getBucketId()).isNotEqualTo(first.getFileId());
+    final MutableDocument created = replica.newVertex("T").set("id", 2).set("n", 5);
     if (otherBucketMoved)
       onLeader("ALTER TYPE T BUCKET -" + first.getName(), "ALTER TYPE U BUCKET +" + first.getName());
     createIndex("m", "UNIQUE");
     apply(false);
 
     loaded.modify().set("n", 6).save();
+    created.save(replica.getSchema().getBucketById(loaded.getIdentity().getBucketId()).getName());
     assertIndexed("m", 60, loaded.getInteger("id"));
+    assertIndexed("m", 50, 2);
     replica.commit();
     assertIndexed("m", 60, loaded.getInteger("id"));
+    assertIndexed("m", 50, 2);
     assertIndexMatchesTheRecords("m");
   }
 

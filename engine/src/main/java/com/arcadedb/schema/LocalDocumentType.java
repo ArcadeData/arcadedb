@@ -595,16 +595,22 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
-   * The type a record that kept this instance belongs to now, {@code null} when there is none. Asked by the bucket and not by the name,
-   * which can have changed: the one of the record, or any of this type for a record that has none yet.
+   * The type a record that kept this instance belongs to now, {@code null} when there is none: the one that has the bucket of the record.
+   * A record that has none yet is of the type that kept the name and a bucket of this one, or, after a rename, of the one that has its
+   * first bucket.
    */
   private LocalDocumentType getSuccessor(final RID rid) {
     if (rid != null)
       return schema.getTypeByBucketId(rid.getBucketId()) instanceof LocalDocumentType current ? current : null;
+    LocalDocumentType renamed = null;
     for (final Integer bucketId : bucketIds)
-      if (schema.getTypeByBucketId(bucketId) instanceof LocalDocumentType current)
-        return current;
-    return null;
+      if (schema.getTypeByBucketId(bucketId) instanceof LocalDocumentType current) {
+        if (current.getName().equals(name))
+          return current;
+        if (renamed == null)
+          renamed = current;
+      }
+    return renamed;
   }
 
   /**
@@ -621,6 +627,11 @@ public class LocalDocumentType implements DocumentType {
   /** Whether the records of this type hold derived properties, for a writer that does not go through a {@link MutableDocument}. */
   public boolean hasDerivedProperties() {
     return getDerivedProperties(null) != null;
+  }
+
+  /** Whether {@code record}, which can have kept this type from before a schema load, holds derived properties. */
+  public boolean hasDerivedProperties(final Document record) {
+    return getDerivedProperties(record.getIdentity()) != null;
   }
 
   /** Whether one of {@code properties} is derived in the records of this type, see {@link DerivedProperties#derives}. */
