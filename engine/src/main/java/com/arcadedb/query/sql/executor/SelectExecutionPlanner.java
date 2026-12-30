@@ -5372,8 +5372,7 @@ public class SelectExecutionPlanner {
             : findBestIndexFor(context, plannableIndexes(typez.getAllIndexes(true)), block, typez);
         if (bestIndex != null) {
 
-          final FetchFromIndexStep step = new FetchFromIndexStep(bestIndex.index, bestIndex.keyCondition,
-              bestIndex.additionalRangeCondition, true, context);
+          final FetchFromIndexStep step = FetchFromIndexStep.of(bestIndex, true, context);
 
           SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
               fetchLimitValue(context));
@@ -7098,9 +7097,7 @@ public class SelectExecutionPlanner {
 
       final Boolean orderAsc = getOrderDirection(info);
       result.add(
-          new FetchFromIndexStep((RangeIndex) desc.getIndex(), desc.keyCondition, desc.additionalRangeCondition,
-              !Boolean.FALSE.equals(orderAsc),
-              context));
+          FetchFromIndexStep.of(desc, !Boolean.FALSE.equals(orderAsc), context));
 
       List<Integer> filterClusterIds = null;
       if (filterClusters != null) {
@@ -7218,7 +7215,7 @@ public class SelectExecutionPlanner {
 
       final IndexSearchDescriptor best;
       try {
-        best = pickBestDescriptor(context, candidates);
+        best = pickBestDescriptors(context, candidates).getFirst();
       } catch (final IndexException e) {
         // dropped or rebuilt while it was ranked: the intersection keeps the indexes taken so far
         LogManager.instance().log(this, Level.FINE, "Index intersection stopped while planning: %s", e.getMessage());
@@ -7400,7 +7397,7 @@ public class SelectExecutionPlanner {
     for (final IndexSearchDescriptor desc : indexSearchDescriptors) {
       final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
           fetchLimitValue(context));
-      subPlan.chain(new FetchFromIndexStep(desc.index, desc.keyCondition, desc.additionalRangeCondition, context));
+      subPlan.chain(FetchFromIndexStep.of(desc, true, context));
       List<Integer> filterClusterIds = null;
       if (filterClusters != null)
         filterClusterIds = BucketIdSet.idsOf(filterClusters, context.getDatabase().getSchema());
@@ -7836,7 +7833,7 @@ public class SelectExecutionPlanner {
       if (descriptors.isEmpty())
         return null;
       try {
-        return pickBestDescriptor(context, descriptors);
+        return narrowestRange(context, pickBestDescriptors(context, descriptors));
       } catch (final IndexException e) {
         final List<IndexSearchDescriptor> stillValid = descriptors.stream().filter(d -> isPlannable(d.index)).toList();
         if (stillValid.size() == descriptors.size())
@@ -7846,7 +7843,23 @@ public class SelectExecutionPlanner {
     }
   }
 
-  private IndexSearchDescriptor pickBestDescriptor(final CommandContext context, List<IndexSearchDescriptor> descriptors) {
+  /**
+   * Of the searches the rules and the cost ranking could not tell apart, the range with the fewest entries (issue #16336). The first
+   * one the type listed is kept when the searches are lookups of keys, and when its index already returns the rows in the order the
+   * statement asks for: reading it spares the sort, and lets a LIMIT stop it early.
+   */
+  private IndexSearchDescriptor narrowestRange(final CommandContext context, final List<IndexSearchDescriptor> tied) {
+    final IndexSearchDescriptor first = tied.getFirst();
+    if (tied.size() == 1 || isKeyLookup(first) || isFullText(first.index))
+      return first;
+    if (info.orderBy != null && getOrderDirection(info) != null && first.keyCondition instanceof AndBlock key
+        && fullySorted(info, key, first.getIndex(), context))
+      return first;
+    return RangeChoice.narrowestOf(tied, context);
+  }
+
+  /** The searches that no rule and no cost tells apart, at least one, in the order the type lists their indexes. */
+  private List<IndexSearchDescriptor> pickBestDescriptors(final CommandContext context, List<IndexSearchDescriptor> descriptors) {
     // First, prefer indexes that cover more conditions (more subBlocks)
     // This ensures composite indexes are preferred over single-property indexes
     final int maxSubBlocks = descriptors.stream()
@@ -7927,8 +7940,7 @@ public class SelectExecutionPlanner {
           .toList();
     }
 
-    // Return the first descriptor (all remaining have same subBlocks size and cost)
-    return descriptors.getFirst();
+    return descriptors;
   }
 
   /** Whether {@code desc} looks up whole keys of a UNIQUE index: an equality or an IN list on every property of the index. */
@@ -8325,7 +8337,7 @@ public class SelectExecutionPlanner {
    * True when the expression is a bare input parameter ({@code ?} or {@code :name}), possibly wrapped in parentheses,
    * with no method or selector applied to it.
    */
-  private static boolean isBareInputParameter(final Expression expression) {
+  static boolean isBareInputParameter(final Expression expression) {
     MathExpression math = expression.getMathExpression();
     while (true) {
       if (math instanceof ParenthesisExpression parenthesis && parenthesis.expression != null)
@@ -8710,9 +8722,13 @@ public class SelectExecutionPlanner {
   private List<IndexSearchDescriptor> commonFactor(final List<IndexSearchDescriptor> indexSearchDescriptors) {
     //index, key condition, additional filter (to aggregate in OR)
     final Map<RangeIndex, Map<IndexCondPair, OrBlock>> aggregation = new HashMap<>();
+    // by the instance of the key condition: a merged search keeps the one of the first branch, and its choice
+    final Map<BooleanExpression, RangeChoice> rangeChoices = new IdentityHashMap<>();
     for (final IndexSearchDescriptor item : indexSearchDescriptors) {
       final Map<IndexCondPair, OrBlock> filtersForIndex = aggregation.computeIfAbsent(item.index, k -> new HashMap<>());
       final IndexCondPair extendedCond = new IndexCondPair((AndBlock) item.keyCondition, item.additionalRangeCondition);
+      if (item.rangeChoice != null)
+        rangeChoices.put(item.keyCondition, item.rangeChoice);
 
       OrBlock existingAdditionalConditions = filtersForIndex.get(extendedCond);
       if (existingAdditionalConditions == null) {
@@ -8724,8 +8740,10 @@ public class SelectExecutionPlanner {
     final List<IndexSearchDescriptor> result = new ArrayList<>();
     for (final Map.Entry<RangeIndex, Map<IndexCondPair, OrBlock>> item : aggregation.entrySet()) {
       for (final Map.Entry<IndexCondPair, OrBlock> filters : item.getValue().entrySet()) {
-        result.add(new IndexSearchDescriptor(item.getKey(), filters.getKey().mainCondition(), filters.getKey().additionalRange(),
-            filters.getValue()));
+        final IndexSearchDescriptor merged = new IndexSearchDescriptor(item.getKey(), filters.getKey().mainCondition(),
+            filters.getKey().additionalRange(), filters.getValue());
+        merged.rangeChoice = rangeChoices.get(merged.keyCondition);
+        result.add(merged);
       }
     }
     return result;
