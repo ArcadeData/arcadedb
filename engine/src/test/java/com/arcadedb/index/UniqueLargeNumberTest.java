@@ -22,7 +22,9 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DeferredReadEvents;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.DuplicatedKeyException;
@@ -31,6 +33,7 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeIndexBuilder;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -180,11 +183,7 @@ class UniqueLargeNumberTest extends TestHelper {
     createIndex(Schema.INDEX_TYPE.LSM_TREE, "k");
     insert(TWO_60);
     // the record alone, with no check of the other text, as that version made: the rebuild writes its entry
-    database.transaction(() -> {
-      final LocalBucket bucket = (LocalBucket) database.getSchema().getType("U").getBuckets(false).getFirst();
-      bucket.createRecord(database.newDocument("U").set("k", (double) TWO_60), false);
-      ((DatabaseInternal) database).getTransaction().updateBucketRecordDelta(bucket.getFileId(), +1);
-    });
+    addWithNoCheck((double) TWO_60);
     if (rebuild.endsWith("*"))
       // the sweep goes on and reports what failed
       try (final ResultSet rs = database.command("sql", rebuild)) {
@@ -235,6 +234,70 @@ class UniqueLargeNumberTest extends TestHelper {
     assertThat(database.countType("U", true)).isEqualTo(2);
   }
 
+  /** The other way round: a string stays a string for the index when a listener answers a number in its place. */
+  @Test
+  void aStringAListenerRewritesToANumberIsNoHolder() {
+    createType(1);
+    createIndex(Schema.INDEX_TYPE.LSM_TREE, "k");
+    insert(String.valueOf(TWO_60_TEXT));
+    final AfterRecordReadListener listener = record -> record.asDocument().modify().set("k", (double) TWO_60);
+    database.getSchema().getType("U").getEvents().registerListener(listener);
+    try {
+      // the transaction holds the record as the listener rewrote it
+      database.transaction(() -> {
+        database.iterateType("U", true).forEachRemaining(Record::getIdentity);
+        save(TWO_60);
+      });
+      database.command("sql", "REBUILD INDEX `U[k]`").close();
+    } finally {
+      database.getSchema().getType("U").getEvents().unregisterListener(listener);
+    }
+    assertThat(database.countType("U", true)).isEqualTo(2);
+  }
+
+  /** A listener that waits for the commit of another thread is not run while the check of a rebuild holds the commits off. */
+  @Test
+  @Timeout(120)
+  void aListenerThatWaitsForACommitDoesNotStopTheCheck() {
+    createType(1);
+    database.getSchema().createDocumentType("Other");
+    // not unique: the two numbers are in, as an earlier version let them in a unique one
+    final TypeIndexBuilder builder = database.getSchema().buildTypeIndex("U", new String[] { "k" });
+    builder.withDefaultKeyTypesForUndeclaredProperties(new Type[] { Type.STRING });
+    builder.withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(false).create();
+    final RID[] rids = new RID[2];
+    database.transaction(() -> {
+      rids[0] = database.newDocument("U").set("k", TWO_60).save().getIdentity();
+      rids[1] = database.newDocument("U").set("k", (double) TWO_60).save().getIdentity();
+    });
+    final AfterRecordReadListener listener = record -> {
+      final Thread writer = new Thread(() -> database.transaction(() -> database.newDocument("Other").save()));
+      writer.start();
+      try {
+        writer.join();
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      return record;
+    };
+    database.getSchema().getType("U").getEvents().registerListener(listener);
+    try {
+      final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName("U[k]");
+      assertThat(index.findHolderOfEqualNumber(rids[0], new Object[] { String.valueOf(TWO_60) })).isEqualTo(rids[1]);
+    } finally {
+      database.getSchema().getType("U").getEvents().unregisterListener(listener);
+    }
+  }
+
+  /** A record as a version before let it in, whose value nothing checks. */
+  private void addWithNoCheck(final Object value) {
+    database.transaction(() -> {
+      final LocalBucket bucket = (LocalBucket) database.getSchema().getType("U").getBuckets(false).getFirst();
+      bucket.createRecord(database.newDocument("U").set("k", value), false);
+      ((DatabaseInternal) database).getTransaction().updateBucketRecordDelta(bucket.getFileId(), +1);
+    });
+  }
+
   /** Each record held the number at some moment, never both in one committed state: no duplicate, whatever is read between two commits. */
   @ParameterizedTest
   @EnumSource(Database.TRANSACTION_ISOLATION_LEVEL.class)
@@ -250,21 +313,24 @@ class UniqueLargeNumberTest extends TestHelper {
     final Thread reader = Thread.currentThread();
     final AtomicInteger commits = new AtomicInteger();
     final AtomicReference<Throwable> failure = new AtomicReference<>();
-    final AfterRecordReadListener listener = record -> {
+    // the observer is told of the records whose read events are kept back, so there has to be a listener
+    final AfterRecordReadListener listener = record -> record;
+    database.getEvents().registerListener(listener);
+    // the first record is loaded, then the second one
+    DeferredReadEvents.setRecordLoadedObserver(() -> {
       if (Thread.currentThread() == reader) {
-        if (commits.get() == 0 && record.getIdentity().equals(rids[0]))
+        if (commits.get() == 0)
           commitElsewhere(rids, 7, (double) TWO_60, commits, failure);
-        else if (commits.get() == 1 && record.getIdentity().equals(rids[1]))
+        else if (commits.get() == 1)
           commitElsewhere(rids, TWO_60, TWO_60_TEXT, commits, failure);
       }
-      return record;
-    };
-    database.getEvents().registerListener(listener);
+    });
     database.begin(isolation);
     try {
       assertThat(index.findHolderOfEqualNumber(rids[0], new Object[] { String.valueOf(TWO_60) })).isNull();
     } finally {
       database.rollback();
+      DeferredReadEvents.setRecordLoadedObserver(null);
       database.getEvents().unregisterListener(listener);
     }
     assertThat(failure.get()).isNull();

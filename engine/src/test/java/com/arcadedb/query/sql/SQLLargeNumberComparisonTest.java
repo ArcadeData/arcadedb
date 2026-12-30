@@ -21,6 +21,7 @@ package com.arcadedb.query.sql;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.RID;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
@@ -121,6 +122,27 @@ class SQLLargeNumberComparisonTest extends TestHelper {
               bound.getClass().getSimpleName()).isEqualTo(ids("SELECT FROM " + name + "Scan WHERE " + condition, params));
         }
     }
+  }
+
+  /** The comparison of a record with the number looked up is no read of the application: its listeners run once for each row. */
+  @Test
+  void theReadEventsFireOncePerRow() {
+    database.getSchema().createDocumentType("E");
+    insert("E", 0, 0x1p60);
+    insert("E", 1, TWO_60_TEXT);
+    undeclaredIndex("E", Schema.INDEX_TYPE.LSM_TREE, false);
+    final List<Integer> read = new ArrayList<>();
+    final AfterRecordReadListener listener = record -> {
+      read.add(record.asDocument().getInteger("id"));
+      return record;
+    };
+    database.getSchema().getType("E").getEvents().registerListener(listener);
+    try {
+      assertThat(ids("SELECT FROM E WHERE k = :v", Map.of("v", TWO_60))).containsExactly(0);
+    } finally {
+      database.getSchema().getType("E").getEvents().unregisterListener(listener);
+    }
+    assertThat(read).containsExactly(0);
   }
 
   /** Two items with one text are not equal to the same records: neither takes the place of the other. */

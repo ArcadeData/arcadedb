@@ -20,6 +20,7 @@ package com.arcadedb.index;
 
 import com.arcadedb.database.CommittedReadScope;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DeferredReadEvents;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -185,15 +186,19 @@ public final class EqualNumberKeys {
    * keys differ, as both languages compare a LONG with a DOUBLE. False for a record that is gone or that no longer holds its key.
    * <p>
    * The records are read one after the other. A commit that checks its keys holds the locks of the index, which keep both as they are; any
-   * other caller has a match confirmed by {@link #holdEqualNumbersInOneCommit}.
+   * other caller has a match confirmed by {@link #holdEqualNumbersInOneCommit}. They are read for the index alone, so no read event fires
+   * for them: a listener could answer other values than the ones indexed, or wait for a commit this read holds off.
    */
   static boolean holdEqualNumbers(final DatabaseInternal database, final TypeIndex index, final RID rid1, final Object[] storedKey1,
       final RID rid2, final Object[] storedKey2) {
-    final List<Object[]> values1 = numbersUnder(database, index, rid1, storedKey1, storedKey2);
-    if (values1.isEmpty())
-      return false;
-    final List<Object[]> values2 = numbersUnder(database, index, rid2, storedKey2, storedKey1);
-    return anyEqual(values1, values2);
+    final DeferredReadEvents events = new DeferredReadEvents(database);
+    events.begin();
+    try {
+      final List<Object[]> values1 = numbersUnder(database, index, rid1, storedKey1, storedKey2);
+      return !values1.isEmpty() && anyEqual(values1, numbersUnder(database, index, rid2, storedKey2, storedKey1));
+    } finally {
+      events.end();
+    }
   }
 
   /**
@@ -252,8 +257,16 @@ public final class EqualNumberKeys {
    */
   static SoughtNumbers numbersOf(final DatabaseInternal database, final TypeIndex index, final RID rid, final Object[] key,
       final BiPredicate<Object, Object> equality) {
-    final Document document = load(database, rid);
     final Type[] keyTypes = index.getKeyTypes();
+    final Document document;
+    // the read events fire when the record is loaded to be served, once
+    final DeferredReadEvents events = new DeferredReadEvents(database);
+    events.begin();
+    try {
+      document = load(database, rid);
+    } finally {
+      events.end();
+    }
     if (document == null || keyTypes == null)
       return SoughtNumbers.NOT_UNDER_KEY;
     final SoughtNumbers[] result = { SoughtNumbers.NOT_UNDER_KEY };
@@ -304,9 +317,8 @@ public final class EqualNumberKeys {
   /**
    * The numbers the record holds under {@code storedKey} at the positions where {@code otherKey} differs, null at the others: one array
    * per key of the record, which has several when a list is indexed {@code BY ITEM}. A key of the record that differs from
-   * {@code storedKey} at any position is another one, which the record moved to since the entry was read. A record an after-read listener
-   * rewrites, or the transaction updated, is indexed under other values than it answers: those are the ones compared, and what it answers
-   * only when they are not under the key.
+   * {@code storedKey} at any position is another one, which the record moved to since the entry was read. A record the
+   * transaction updated, or holds as an after-read listener rewrote it, is indexed under other values than it answers: those are compared.
    */
   private static List<Object[]> numbersUnder(final DatabaseInternal database, final TypeIndex index, final RID rid,
       final Object[] storedKey, final Object[] otherKey) {
@@ -315,10 +327,7 @@ public final class EqualNumberKeys {
       return List.of();
     final List<Object[]> numbers = new ArrayList<>(1);
     final Document indexed = database.getIndexer().getIndexedStateIfDifferent(document);
-    if (indexed != null)
-      addNumbersUnder(database, index, indexed, storedKey, otherKey, numbers);
-    if (numbers.isEmpty())
-      addNumbersUnder(database, index, document, storedKey, otherKey, numbers);
+    addNumbersUnder(database, index, indexed != null ? indexed : document, storedKey, otherKey, numbers);
     return numbers;
   }
 
