@@ -81,8 +81,9 @@ public enum LegacyRoute {
    */
   MATCH_AFTER_COMMITTED_BATCHES,
   /**
-   * A run of MATCH clauses that calls a user-defined function, or comes after a clause that does (#15593). The function may write, or
-   * answer another value at each call, and how often a plan calls it, and which rows it reads before the next call, are the plan's own.
+   * A run of MATCH clauses of a statement that calls a user-defined function, in any clause (#15593). The function may write, or answer
+   * another value at each call, and how often a plan calls it, and which rows it reads before the next call, are the plan's own. A call
+   * after the run counts too: it can change what the run reads for the next row, and the steps read a batch of rows ahead of it.
    */
   FUNCTION_THAT_MAY_WRITE,
   /**
