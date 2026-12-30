@@ -478,7 +478,7 @@ public class HashIndex implements IndexInternal {
         final RID rid = record.getIdentity();
         db.getIndexer().forEachIndexKey(HashIndex.this, source, keys -> {
           checkIsValid();
-          putConverted(keys, convertStoredKeys(keys, canonicalKeys, rid), new RID[] { rid });
+          putConverted(keys, convertStoredKeys(keys, rid), new RID[] { rid });
         });
         total.incrementAndGet();
         IndexBuildTestHooks.recordIndexed(HashIndex.this, record.getIdentity());
@@ -1023,7 +1023,11 @@ public class HashIndex implements IndexInternal {
    * looks them up to check uniqueness, where a finer value equals no key.
    */
   private Object[] convertWrittenKeys(final Object[] keys) {
-    final Object[] convertedKeys = convertKeys(keys);
+    return cutToKeyTypes(convertKeys(keys));
+  }
+
+  /** Cuts, in place, the date-times of converted keys to the unit in which the key types are stored. */
+  private Object[] cutToKeyTypes(final Object[] convertedKeys) {
     final byte[] keyTypes = bucket.declaredKeyTypes;
     if (convertedKeys != null)
       for (int i = 0; i < convertedKeys.length && i < keyTypes.length; ++i)
@@ -1034,10 +1038,18 @@ public class HashIndex implements IndexInternal {
     return convertedKeys;
   }
 
+  /**
+   * The keys under which this index holds the stored record {@code rid}, to look them up. The values of a record written before its
+   * property was declared can be finer than the key type, and a lookup of those finds nothing.
+   */
+  public Object[] convertStoredKeys(final Object[] keys, final RID rid) {
+    return convertStoredKeys(keys, canonicalKeys, rid);
+  }
+
   /** The keys of the stored record {@code rid} as a build writes them: a value the key type cannot read is refused naming the record. */
   private Object[] convertStoredKeys(final Object[] keys, final boolean canonical, final RID rid) {
     try {
-      return convertKeys(keys, canonical);
+      return cutToKeyTypes(convertKeys(keys, canonical));
     } catch (final IllegalArgumentException e) {
       // the conversion to the key type (Type#convert) raises it for a value it cannot read and for nothing else
       throw IndexInternal.unreadableStoredKey(this, rid, e);

@@ -27,6 +27,7 @@ import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -35,6 +36,7 @@ import java.time.ZoneOffset;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
@@ -148,6 +150,60 @@ class HashIndexFinerDateTimeTest extends TestHelper {
     assertThat(index.get(stored).hasNext()).isTrue();
     database.transaction(() -> index.remove(finer));
     assertThat(index.get(stored).hasNext()).isFalse();
+  }
+
+  /** Records written before the property was declared keep all their digits, and the build of the index cuts them to one key. */
+  @ParameterizedTest(name = "one batch per record: {0}")
+  @ValueSource(booleans = { true, false })
+  void aBuildRefusesTwoRecordsOfOneKeyWrittenBeforeTheDeclaration(final boolean oneBatchPerRecord) {
+    createWithRecordsOfUndeclaredProperty();
+    assertThatThrownBy(() -> database.getSchema().buildTypeIndex("Late", new String[] { "v" }).withType(Schema.INDEX_TYPE.HASH)
+        .withUnique(true).withBatchSize(oneBatchPerRecord ? 1 : 1_000).create()).hasRootCauseInstanceOf(DuplicatedKeyException.class);
+    assertThat(database.getSchema().existsIndex("Late[v]")).isFalse();
+  }
+
+  /** A rebuild in place looks the keys of the records of a bucket up in the indexes of the others, where they are cut. */
+  @Test
+  void aRebuildRefusesARecordOfAnotherBucketWithTheSameKey() {
+    final RID[] records = createWithRecordsOfUndeclaredProperty();
+    database.transaction(() -> records[1].asDocument().delete());
+    database.command("sql", "CREATE INDEX ON Late (v) UNIQUE_HASH").close();
+
+    // the index loses the entry of the first record, so it takes a second one with the same key in the other bucket
+    final TypeIndex index = database.getSchema().getType("Late").getIndexesByProperties("v").getFirst();
+    final Object[] key = { LocalDateTime.parse("2026-01-01T10:00:00.123") };
+    assertThat(index.getIndexesOnBuckets()[0].getAssociatedBucketId()).isEqualTo(records[0].getBucketId());
+    database.transaction(() -> index.getIndexesOnBuckets()[0].remove(key, records[0]));
+    database.transaction(() -> database.newDocument("Late").set("v", key[0]).save("Late_1"));
+
+    assertThatThrownBy(() -> database.command("sql", "REBUILD INDEX `Late[v]`").close()).isInstanceOfSatisfying(Exception.class,
+        e -> assertThat(e).satisfiesAnyOf(error -> assertThat(error).isInstanceOf(DuplicatedKeyException.class),
+            error -> assertThat(error).hasRootCauseInstanceOf(DuplicatedKeyException.class)));
+  }
+
+  /** Two records of one millisecond in two buckets, whose property is declared a DATETIME after they are written. */
+  private RID[] createWithRecordsOfUndeclaredProperty() {
+    database.command("sql", "CREATE DOCUMENT TYPE Late BUCKETS 2").close();
+    final RID[] records = new RID[2];
+    database.transaction(() -> {
+      records[0] = database.newDocument("Late").set("v", LocalDateTime.parse("2026-01-01T10:00:00.123456")).save("Late_0").getIdentity();
+      records[1] = database.newDocument("Late").set("v", LocalDateTime.parse("2026-01-01T10:00:00.123999")).save("Late_1").getIdentity();
+    });
+    database.command("sql", "CREATE PROPERTY Late.v DATETIME").close();
+    assertThat(records[0].asDocument().get("v")).isEqualTo(LocalDateTime.parse("2026-01-01T10:00:00.123456"));
+    return records;
+  }
+
+  /** A row with a finer value is a duplicate for the probe of ON DUPLICATE KEY SKIP too. */
+  @Test
+  void anInsertThatSkipsDuplicatesSkipsTheSecondValueOfAMillisecond() {
+    create("DATETIME", "UNIQUE");
+    database.transaction(() -> insert(1, LocalDateTime.parse("2026-01-01T10:00:00.123456")));
+    for (final String name : List.of("Hash", "Tree")) {
+      database.transaction(() -> database.command("sql", "INSERT INTO " + name + " SET id = 2, v = ? ON DUPLICATE KEY SKIP",
+          LocalDateTime.parse("2026-01-01T10:00:00.123999")).close());
+      assertThat(count(name, "id > 0")).as(name).isEqualTo(1);
+    }
   }
 
   /** A record that lives, so the uniqueness check takes its entry for a real one. */
