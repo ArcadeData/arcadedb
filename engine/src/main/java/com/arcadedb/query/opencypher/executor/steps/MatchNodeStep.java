@@ -897,6 +897,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         if ((pattern.hasProperties() && !pattern.getProperties().isEmpty()) || whereFilter != null)
           requireReadable(type, label);
 
+        // The order the indexes are tried in below is the one plannedIndexOfType follows for EXPLAIN: change both together
         // OPTIMIZATION: Check if we can use an index for property lookup
         if (type != null && pattern.hasProperties() && !pattern.getProperties().isEmpty()) {
           // Try to find an index that matches the property constraints
@@ -1244,6 +1245,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
    */
   private Iterator<Identifiable> tryFindAndUseIndexAcrossTypes(final Result currentInputResult,
       final Map<String, Object> rowProperties, final List<String> labels) {
+    // plannedIndexesAcrossTypes makes the same choice for EXPLAIN: change both together
     if (pattern.hasDynamicLabels())
       return null; // the types are only known per row
 
