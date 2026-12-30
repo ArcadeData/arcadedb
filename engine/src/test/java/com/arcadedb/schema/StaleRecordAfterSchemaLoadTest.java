@@ -854,6 +854,23 @@ class StaleRecordAfterSchemaLoadTest {
     }
   }
 
+  /** The bucket left the type in the change that renamed it, and another type got it only later. */
+  @ParameterizedTest
+  @EnumSource(Change.class)
+  void aRecordWhoseBucketWasDetachedByTheRenameAndWentToAnotherTypeLaterIsRefused(final Change how) throws Exception {
+    onLeader("CREATE DOCUMENT TYPE A BUCKETS 0", "CREATE BUCKET left", "CREATE BUCKET kept", "ALTER TYPE A BUCKET +left",
+        "ALTER TYPE A BUCKET +kept", "CREATE DOCUMENT TYPE B BUCKETS 1");
+    leader.transaction(() -> onLeader("INSERT INTO BUCKET:left SET n = 1", "INSERT INTO BUCKET:kept SET n = 2"));
+    startReplica();
+    final Document left = ofType("A", 1);
+    final Document kept = ofType("A", 2);
+    change(how, "ALTER TYPE A NAME C", "ALTER TYPE C BUCKET -left");
+    change(how, "ALTER TYPE B BUCKET +left");
+    assertOfTheWrongType(() -> left.modify().set("m", 1).save());
+    replica.transaction(() -> kept.modify().set("m", 1).save(), false, 1);
+    assertThat(ofType("C", 2).getInteger("m")).isEqualTo(1);
+  }
+
   private Document ofType(final String type, final int n) {
     for (final var records = replica.iterateType(type, false); records.hasNext(); ) {
       final Document record = records.next().asDocument();

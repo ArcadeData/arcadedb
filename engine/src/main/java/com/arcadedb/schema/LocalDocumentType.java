@@ -595,7 +595,7 @@ public class LocalDocumentType implements DocumentType {
     // null once the type was dropped
     private volatile LocalDocumentType current;
     // Set when a load could not tell which of several types this one became: by bucket, the one a record is of since, and under
-    // NO_BUCKET the one a record that has none is of. Each has an incarnation of its own, so what it goes through later is followed
+    // NO_BUCKET the one a record is of that has none, or whose bucket no type got. Each has an incarnation of its own, so what it goes through later is followed
     private volatile Map<Integer, Incarnation> split;
 
     private Incarnation(final LocalDocumentType current) {
@@ -605,7 +605,9 @@ public class LocalDocumentType implements DocumentType {
     private LocalDocumentType resolve(final RID rid) {
       Incarnation type = this;
       for (Map<Integer, Incarnation> next = type.split; next != null; next = type.split) {
-        type = next.get(rid != null ? rid.getBucketId() : NO_BUCKET);
+        type = rid != null ? next.get(rid.getBucketId()) : null;
+        if (type == null)
+          type = next.get(NO_BUCKET);
         if (type == null)
           return null;
       }
@@ -667,7 +669,7 @@ public class LocalDocumentType implements DocumentType {
    * What a record of it is of from now on is the type that got its bucket in this load, whatever happens to the bucket later.
    *
    * @param byBucket the types that have the buckets of this one
-   * @param paired   the type a record that has no bucket yet is of, {@code null} when there is none
+   * @param paired   the type a record is of that has no bucket yet, or whose bucket no type has, {@code null} when there is none
    */
   void markSplit(final Map<Integer, LocalDocumentType> byBucket, final LocalDocumentType paired) {
     final Map<Integer, Incarnation> split = new HashMap<>();
