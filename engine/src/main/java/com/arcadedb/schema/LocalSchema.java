@@ -1258,6 +1258,9 @@ public class LocalSchema implements Schema {
    * its buckets can all be new, or it can have none. Not when the buckets it had are gone, which is what a drop does and taking them from
    * the type does not: that is another type created under the name. A type that lost all its buckets and had them dropped in the same
    * change reads as that too, and its listeners end with it.
+   * <p>
+   * A type whose name is gone and whose buckets are not all with the type found is marked as split: it can have been renamed to another
+   * one, and its records follow their buckets (issue #16348).
    *
    * @return the registries that stay in use, compared by identity
    */
@@ -1282,8 +1285,14 @@ public class LocalSchema implements Schema {
       for (final LocalDocumentType type : others)
         for (final Integer bucketId : type.getBucketIds(false)) {
           final LocalDocumentType owner = previousOwners.get(bucketId);
-          if (owner != null && (!newTypes.containsKey(owner.getName()) || type.getBucketIds(false).containsAll(owner.getBucketIds(false))))
+          if (owner == null)
+            continue;
+          final boolean hasAll = type.getBucketIds(false).containsAll(owner.getBucketIds(false));
+          final boolean nameIsGone = !newTypes.containsKey(owner.getName());
+          if (nameIsGone || hasAll)
             replace(owner, type, kept);
+          if (nameIsGone && !hasAll)
+            owner.markSplit();
         }
       for (final LocalDocumentType type : others) {
         final LocalDocumentType sameName = previousTypes.get(type.getName());
