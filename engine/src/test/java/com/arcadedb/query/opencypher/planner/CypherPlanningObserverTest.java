@@ -85,8 +85,8 @@ class CypherPlanningObserverTest extends TestHelper {
 
   @Test
   void hearsTheGateRoute() {
-    rows("MATCH (n:$('A'))-[:R]->() RETURN n");
-    assertThat(events).containsExactly("routed:NODE_WHERE_OR_DYNAMIC_LABELS:null:false");
+    rows("MATCH p = shortestPath((n:A)-[:R*]->(m:B)) RETURN n");
+    assertThat(events).containsExactly("routed:SHORTEST_PATH:null:false");
   }
 
   @Test

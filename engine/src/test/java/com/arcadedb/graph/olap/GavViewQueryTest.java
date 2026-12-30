@@ -39,6 +39,7 @@ import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.paths.LegacySteps;
+import com.arcadedb.query.opencypher.planner.KnownLabels;
 import com.arcadedb.query.opencypher.query.CypherPlanCache;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
@@ -1843,11 +1844,11 @@ class GavViewQueryTest {
       database.transaction(() -> {
         final MutableVertex added = database.newVertex("P").set("pid", 6).save();
         assertThat(write(query, 6)).isZero();
-        final PhysicalPlan cached = cache.getWithoutViews(query);
+        final PhysicalPlan cached = cache.get(query, true, KnownLabels.NONE);
         assertThat(cached).isNotNull();
         added.newEdge("K", database.query("sql", "SELECT FROM P WHERE pid = 0").next().getVertex().get());
         assertThat(write(query, 6)).isEqualTo(1L);
-        assertThat(cache.getWithoutViews(query)).isSameAs(cached);
+        assertThat(cache.get(query, true, KnownLabels.NONE)).isSameAs(cached);
         assertThat(cache.get(query)).isNull();
       });
     }
@@ -1921,7 +1922,7 @@ class GavViewQueryTest {
     }
 
     private PhysicalPlan cachedPlanWithoutViews() {
-      return ((DatabaseInternal) database).getCypherPlanCache().getWithoutViews(QUERY);
+      return ((DatabaseInternal) database).getCypherPlanCache().get(QUERY, true, KnownLabels.NONE);
     }
 
     @Test

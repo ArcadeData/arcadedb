@@ -247,8 +247,18 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
 
    This ends item 7. Still on the steps from it: a run after a `CALL { } IN TRANSACTIONS` that writes (`MATCH_AFTER_COMMITTED_BATCHES`), and one of a statement with a user-defined function (`FUNCTION_THAT_MAY_WRITE`).
 8. Inline node `WHERE` and dynamic labels (line 315).
+
+   **Done in step 5d:** dynamic labels, and a nameless node with a property map. Inline node `WHERE` was already moved into the clause's `WHERE` when the statement is parsed.
+
+   - A label the parameters or literals tell, `(n:$($label))`, is resolved when the plan is made (`KnownLabels`), so the node is found as if the label were written: by index, range or type scan. The plan cache keeps one plan per set of labels, for a statement and for a subquery body. A plan for a label that names no type is not kept, so made-up names do not fill the cache.
+   - A label the row tells, `(n:$(row.label))`, is resolved for each left row by `MultiTypeIndexNestedLoopJoin`, which seeks or walks the types of that label only. Where the rows do not hold what the label reads before the node is reached, the label is a filter.
+   - A node whose label another node tells is not what a pattern starts from when it can start elsewhere: finding it first reads, and asks the user for, every type.
+   - A value that is no label, `(n:$(5))`, keeps the statement on the steps (`VALUE_THAT_IS_NO_LABEL`), which say so to the first row that reaches it, before they look for a vertex.
+   - The types of a resolved label are refused as written ones are, whether a row reaches the pattern or not: time-series types, and types the user may not read. The steps refused them only once a row did.
+   - `NODE_WHERE_OR_DYNAMIC_LABELS` and `ANONYMOUS_NODE_PROPERTIES` are gone, and so are `NODE_PROPERTIES_PARAMETER` and `RELATIONSHIP_PROPERTIES_PARAMETER`, which nothing could reach: the parser refuses `(n $props)` and `[r $props]` in a `MATCH`.
 9. Quantified path patterns (line 303). Deletes `QuantifiedPathStep`.
 10. `shortestPath`/`allShortestPaths` (line 279). Deletes `ShortestPathStep`.
+11. The routes the items above left (step 5g): `DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE`, `RELATIONSHIP_FILTER_READS_THE_PATTERN`, `NAME_BOUND_BY_LATER_CLAUSE`, `FILTER_JOINS_ON_A_PATH`, `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `FUNCTION_THAT_MAY_WRITE`, `MATCH_AFTER_COMMITTED_BATCHES`, `UNKNOWN_COLUMNS_OF_A_CALL`.
 
 **Last step: delete the gate and the legacy `MATCH` machinery.** This removes `MatchNodeStep`, `MatchRelationshipStep` and `MatchStepBuilder`, and the optimizer-failure fallback to the legacy path goes with them. See "Open" below.
 

@@ -40,8 +40,6 @@ public enum LegacyRoute {
   SHORTEST_PATH,
   /** A quantified path pattern (#4531). */
   QUANTIFIED_PATH,
-  /** A relationship property map given as a whole parameter, -[r $props]->. */
-  RELATIONSHIP_PROPERTIES_PARAMETER,
   /** The property map or the WHERE of a relationship reads a name another part of the pattern binds (#15593). */
   RELATIONSHIP_FILTER_READS_THE_PATTERN,
   /**
@@ -49,12 +47,6 @@ public enum LegacyRoute {
    * plan reads the path above the product of the two, where the steps look the other nodes up for each path (#15593).
    */
   FILTER_JOINS_ON_A_PATH,
-  /** An inline node WHERE or dynamic labels. */
-  NODE_WHERE_OR_DYNAMIC_LABELS,
-  /** A node property map given as a whole parameter, (n $props). */
-  NODE_PROPERTIES_PARAMETER,
-  /** An inline property map on an anonymous node no relationship binds. */
-  ANONYMOUS_NODE_PROPERTIES,
   /**
    * A write after a clause that introduces or reshapes rows (WITH, UNWIND, LOAD CSV, ...). Planned by its runs of MATCH clauses, as
    * {@link #MATCH_AFTER_NON_MATCH} is (#15799).

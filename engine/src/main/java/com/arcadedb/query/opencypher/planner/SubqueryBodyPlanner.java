@@ -68,7 +68,8 @@ public class SubqueryBodyPlanner {
     if (WithoutKeyIndexes.isActive() || !withoutViews && GraphTraversalProviderRegistry.isWithheldFromCurrentUser(database))
       return planNow(database, body, parameters, seedNames, seedsGlobal, readsViews);
 
-    final PhysicalPlan cached = cache.getBody(body, seedNames, seedsGlobal, withoutViews);
+    final KnownLabels labels = KnownLabels.of(database, body, parameters);
+    final PhysicalPlan cached = cache.getBody(body, seedNames, seedsGlobal, withoutViews, labels);
     if (cached != null && !cached.readsAnUnavailableView() && !cached.passesOverAReadyView()
         && cached.isSharedWithCurrentUser(database))
       return cached;
@@ -77,7 +78,7 @@ public class SubqueryBodyPlanner {
       final PhysicalPlan plan = planNow(database, body, parameters, seedNames, seedsGlobal, readsViews);
       if (plan.isSharedWithCurrentUser(database)) {
         plan.setViewsPassedOver(passedOver.getViews());
-        cache.putBody(body, seedNames, seedsGlobal, withoutViews, plan, planningEpoch);
+        cache.putBody(body, seedNames, seedsGlobal, withoutViews, labels, plan, planningEpoch);
       }
       return plan;
     }
