@@ -252,6 +252,26 @@ class SnapshotExternalBucketsTest {
     }
   }
 
+  /** A dropped directory that kept its list after an I/O error names the same places as the install of a newer database of that name. */
+  @Test
+  void theSweepLeavesWhatANewerInstallSetAside() throws IOException {
+    final List<String> before = names(external);
+    SnapshotInstaller.atomicSwap(db, staged, backup);
+    final Path orphan = Files.createDirectory(databases.resolve(DeferredDatabaseDeleter.STAGING_PREFIX + "database-1-1"));
+    Files.copy(db.resolve(SnapshotInstaller.SNAPSHOT_EXTERNAL_FILE), orphan.resolve(SnapshotInstaller.SNAPSHOT_EXTERNAL_FILE));
+
+    try (final DeferredDatabaseDeleter deleter = new DeferredDatabaseDeleter()) {
+      deleter.sweepOrphanedStagingDirectories(databases);
+      SnapshotExternalFiles.putBack(db);
+      assertThat(names(external)).isEqualTo(before);
+      assertThat(orphan.resolve(SnapshotInstaller.SNAPSHOT_EXTERNAL_FILE)).exists();
+
+      deleter.sweepOrphanedStagingDirectories(databases);
+      await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(orphan).doesNotExist());
+    }
+    assertThat(names(external)).isEqualTo(before);
+  }
+
   /** The list is not written yet, so nothing but the volume can say which files are to be set aside. */
   @Test
   void aSwapInterruptedBeforeTheListWaitsForTheVolume() throws IOException {

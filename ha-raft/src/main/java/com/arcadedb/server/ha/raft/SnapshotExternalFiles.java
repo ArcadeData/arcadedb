@@ -149,6 +149,27 @@ final class SnapshotExternalFiles {
       discard(dbDir);
   }
 
+  /**
+   * {@link #discard} for the directory of a dropped database found by a sweep, unless a database created since under the same name has a
+   * list of its own: its files are set aside in the same places, and its rollback needs them.
+   *
+   * @return {@code false} when nothing was done, and the directory has to stay for a later sweep
+   */
+  static synchronized boolean discardOrphan(final Path orphan) throws IOException {
+    List<Path> files = null;
+    try {
+      files = readList(orphan);
+    } catch (final IOException e) {
+      // Reported by discard, which deletes no file then
+    }
+    if (files != null)
+      for (final Path directory : directoriesOf(files))
+        if (Files.exists(orphan.resolveSibling(directory.getFileName().toString()).resolve(SnapshotInstaller.SNAPSHOT_EXTERNAL_FILE)))
+          return false;
+    discard(orphan);
+    return true;
+  }
+
   private static Path asideOf(final Path file) {
     return file.resolveSibling(SnapshotInstaller.SNAPSHOT_BACKUP_DIR).resolve(file.getFileName().toString());
   }

@@ -216,7 +216,12 @@ class DeferredDatabaseDeleter implements AutoCloseable {
       try {
         // HERE AND NOT IN THE BACKGROUND: NO DATABASE CAN BE CREATED UNDER THE FORMER NAME MEANWHILE
         ExternalBucketFiles.completeRename(orphan.toFile());
-        SnapshotExternalFiles.discard(orphan);
+        if (!SnapshotExternalFiles.discardOrphan(orphan)) {
+          LogManager.instance().log(this, Level.INFO,
+              "Dropped database directory '%s' is kept while a snapshot install of a database with the same name is not over: it will be retried on the next restart",
+              orphan);
+          continue;
+        }
       } catch (final IOException e) {
         LogManager.instance().log(this, Level.WARNING,
             "Cannot stage the external buckets of dropped database directory '%s': it will be retried on the next restart", e, orphan);
