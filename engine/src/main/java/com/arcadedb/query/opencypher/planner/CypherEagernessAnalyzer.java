@@ -452,6 +452,15 @@ public final class CypherEagernessAnalyzer {
     @Override
     public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
       // what the nested statement binds is not bound behind it
+      return scoped();
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forPatternComprehension() {
+      return scoped();
+    }
+
+    private GraphReadCollector scoped() {
       return new GraphReadCollector(writePatterns, bound == null ? null : new HashSet<>(bound));
     }
 
