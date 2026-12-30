@@ -8105,9 +8105,15 @@ public class TransactionContext implements Transaction {
         + "what the transaction wrote (" + cause.getMessage() + "). Please retry the transaction", cause);
   }
 
-  /** Whether the commit made up entries for the index of that name, of a bucket or of a type. */
+  /**
+   * Whether the commit made up entries for the index of that name, of a bucket or of a type. A type index counts when they were for one of
+   * its bucket indexes only: a duplicate names the type index, and not the bucket index it was found for.
+   */
   private boolean isIndexReconciled(final String indexName) {
-    return database.getSchema().getEmbedded().isIndexRegisteredSince(indexName, indexRegistrationSequenceAtBegin, this::isIndexReconciled);
+    // An index reconciled while the schema load was still publishing it has got its number since, whatever its name is by now
+    final boolean whilePublished = isIndexReconciled(Long.MAX_VALUE);
+    return database.getSchema().getEmbedded().isIndexRegisteredSince(indexName, indexRegistrationSequenceAtBegin,
+        registration -> whilePublished || isIndexReconciled(registration));
   }
 
   /**
