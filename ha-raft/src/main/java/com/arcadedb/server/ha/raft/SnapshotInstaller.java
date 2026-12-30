@@ -1061,9 +1061,9 @@ public final class SnapshotInstaller {
       // Safety rests on Ratis applying the log single-threaded relative to this snapshot-install path: a
       // concurrent INSTALL_DATABASE_ENTRY replay that creates databases/<name>/ cannot interleave between the
       // re-check above and this delete+rename, so we never blow away a database being created by another path.
-      final List<File> staleExternalFiles = ExternalBucketFiles.list(dbPath.toFile());
-      ExternalBucketFiles.checkNoneInTheWay(staging.toFile(), dbPath.toFile(), staleExternalFiles);
-      deleteStaleCopy(dbPath, staleExternalFiles);
+      try (final DeferredDatabaseDeleter deleter = new DeferredDatabaseDeleter()) {
+        deleteStaleCopy(dbPath, staging, deleter);
+      }
 
       // PHASE 3 - PUBLISH the validated snapshot with a single atomic rename, then register it. The open here
       // re-opens files we just validated, so it is not expected to fail; if it somehow does, drop the directory
@@ -1107,21 +1107,25 @@ public final class SnapshotInstaller {
    * Deletes the stale copy of a database about to be acquired, with the external buckets it keeps on another path (issue #16279). The
    * directory is renamed aside first, as the one of a dropped database: a crash leaves the whole copy or none, never one that is served
    * without its external buckets, and the sweep of the next start deletes the rest.
+   *
+   * @throws IOException with the stale copy untouched, when its external buckets cannot be reached, files of another database are in the
+   *                     way of {@code newCopy}, or the directory cannot be renamed (the publish of the new copy is a rename too)
    */
-  static void deleteStaleCopy(final Path dbPath, final List<File> externalFiles) throws IOException {
+  static void deleteStaleCopy(final Path dbPath, final Path newCopy, final DeferredDatabaseDeleter deleter) throws IOException {
+    // Again: the volume can have gone during the download
+    ExternalBucketFiles.checkReachable(dbPath.toFile());
+    final List<File> externalFiles = ExternalBucketFiles.list(dbPath.toFile());
+    ExternalBucketFiles.checkNoneInTheWay(newCopy.toFile(), dbPath.toFile(), externalFiles);
     if (!Files.exists(dbPath))
       return;
-    try (final DeferredDatabaseDeleter deleter = new DeferredDatabaseDeleter()) {
-      final Path staged = deleter.stageForDeletion(dbPath, externalFiles);
-      snapshotSwapProgress("STALE_COPY_ASIDE");
-      if (staged != null) {
-        SnapshotExternalFiles.discard(staged);
-        // Here and not in the background: the disk space is needed by the copy that replaces it
-        DeferredDatabaseDeleter.delete(staged);
-      }
-    } catch (final UncheckedIOException e) {
-      throw e.getCause();
-    }
+
+    final Path aside = deleter.renameAside(dbPath, externalFiles);
+    if (aside == null)
+      throw new IOException("The stale copy of the database in '" + dbPath + "' cannot be renamed, so it is not replaced");
+    snapshotSwapProgress("STALE_COPY_ASIDE");
+    SnapshotExternalFiles.discard(aside);
+    // Here and not in the background: the disk space is needed by the copy that replaces it
+    DeferredDatabaseDeleter.delete(aside);
   }
 
   /**

@@ -167,7 +167,7 @@ class SnapshotExternalBucketsTest {
 
   @Test
   void aStaleCopyIsNeverLeftWithoutItsExternalFiles() throws IOException {
-    crashAt("STALE_COPY_ASIDE", () -> SnapshotInstaller.deleteStaleCopy(db, ExternalBucketFiles.list(db.toFile())));
+    crashAt("STALE_COPY_ASIDE", () -> deleteStaleCopy());
     assertThat(db).doesNotExist();
     assertThat(names(external)).isEmpty();
 
@@ -182,10 +182,43 @@ class SnapshotExternalBucketsTest {
 
   @Test
   void aStaleCopyIsDeletedWithItsExternalFiles() throws IOException {
-    SnapshotInstaller.deleteStaleCopy(db, ExternalBucketFiles.list(db.toFile()));
+    deleteStaleCopy();
 
     assertThat(databases).isEmptyDirectory();
     assertThat(root.resolve("tier")).isEmptyDirectory();
+  }
+
+  @Test
+  void aStaleCopyIsKeptWhenTheVolumeWentDuringTheDownload() throws IOException {
+    final List<String> before = names(db);
+    Files.move(external, root.resolve("unmounted"));
+
+    assertThatThrownBy(this::deleteStaleCopy).isInstanceOf(IOException.class).hasMessageContaining(external.toString());
+    assertThat(names(db)).isEqualTo(before);
+  }
+
+  @Test
+  void aStaleCopyThatCannotBeRenamedIsKeptWhole() throws IOException {
+    final List<String> before = names(db);
+    final List<String> externalBefore = names(external);
+
+    try (final DeferredDatabaseDeleter unrenamable = new DeferredDatabaseDeleter() {
+      @Override
+      Path rename(final Path databaseDirectory) {
+        return null;
+      }
+    }) {
+      assertThatThrownBy(() -> SnapshotInstaller.deleteStaleCopy(db, staged, unrenamable)).isInstanceOf(IOException.class)
+          .hasMessageContaining("cannot be renamed");
+    }
+    assertThat(names(db)).isEqualTo(before);
+    assertThat(names(external)).isEqualTo(externalBefore);
+  }
+
+  private void deleteStaleCopy() throws IOException {
+    try (final DeferredDatabaseDeleter deleter = new DeferredDatabaseDeleter()) {
+      SnapshotInstaller.deleteStaleCopy(db, staged, deleter);
+    }
   }
 
   /** Whether its mount point is there or not. A bucket whose directory can be read is lost, and does not stop the install that heals it. */

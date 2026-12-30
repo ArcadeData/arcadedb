@@ -139,7 +139,7 @@ class DeferredDatabaseDeleter implements AutoCloseable {
     if (!Files.exists(databaseDirectory))
       return null;
 
-    final Path staged = rename(databaseDirectory);
+    final Path staged = renameAside(databaseDirectory, externalFiles);
     if (staged == null) {
       // The rename is not available on this filesystem: fall back to deleting where we stand, which is the
       // behaviour that predates the deferral - slow, and it only logs what it could not delete (a read-only or
@@ -152,7 +152,14 @@ class DeferredDatabaseDeleter implements AutoCloseable {
         throw new UncheckedIOException(new IOException("Database directory '" + databaseDirectory
             + "' could be neither renamed aside nor deleted: its files are still on disk"));
       ExternalBucketFiles.delete(externalFiles);
-    } else
+    }
+    return staged;
+  }
+
+  /** The rename of {@link #stageForDeletion(Path, List)} alone: {@code null}, with nothing changed, when it was not possible. */
+  Path renameAside(final Path databaseDirectory, final List<File> externalFiles) {
+    final Path staged = rename(databaseDirectory);
+    if (staged != null)
       stageExternalFiles(staged, externalFiles);
     return staged;
   }
