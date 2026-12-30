@@ -21,6 +21,7 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -248,6 +249,38 @@ class NewIndexUnderFollowerTransactionIT extends BaseRaftHATest {
 
     followerDb.transaction(() -> updated.modify().set(property, 6).save());
     assertEveryServerFinds(property, 6, 3, property.equals("n") ? 2 : 1);
+  }
+
+  /**
+   * The type is found by its buckets when its name changed too: for a loaded record, and for one never saved, whose computed property (issue
+   * #12592) the new index is on.
+   */
+  @Test
+  @Timeout(240)
+  void aRecordLoadedBeforeItsTypeWasRenamedIsIndexed() throws Exception {
+    createRecords();
+    ((DatabaseInternal) followerDb).getSchema().getEmbedded().setDerivedPropertiesProvider(
+        type -> type.getIndexesByProperties("m").isEmpty() ? null : record -> record.set("m", record.getInteger("n") * 10));
+    final Document loaded = load(3);
+    final MutableDocument created = followerDb.newVertex(TYPE).set("id", 2).set("n", 5);
+    final String renamed = TYPE + "Renamed";
+    leaderDb.command("sql", "ALTER TYPE " + TYPE + " NAME " + renamed).close();
+    leaderDb.command("sql", "CREATE PROPERTY " + renamed + ".m INTEGER").close();
+    leaderDb.command("sql", "CREATE INDEX ON " + renamed + " (m) UNIQUE NULL_STRATEGY SKIP").close();
+    waitForReplicationIsCompleted(follower);
+
+    followerDb.transaction(() -> {
+      loaded.modify().set("n", 6).save();
+      created.save();
+    });
+    waitForReplicationIsCompleted(follower);
+    for (int i = 0; i < getServerCount(); i++) {
+      waitForReplicationIsCompleted(i);
+      final Database db = getServerDatabase(i, getDatabaseName());
+      assertThat(db.lookupByKey(renamed, "m", 60).next().asDocument().getInteger("id")).as("server %d", i).isEqualTo(3);
+      assertThat(db.lookupByKey(renamed, "m", 50).next().asDocument().getInteger("id")).as("server %d", i).isEqualTo(2);
+      assertThat(db.getSchema().getIndexByName(renamed + "[m]").countEntries()).as("server %d", i).isEqualTo(2);
+    }
   }
 
   /** Every other schema change binds the index again on the follower: it is the same index, and stays in use. */

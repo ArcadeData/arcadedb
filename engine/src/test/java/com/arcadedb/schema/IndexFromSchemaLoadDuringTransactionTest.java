@@ -540,6 +540,20 @@ class IndexFromSchemaLoadDuringTransactionTest {
     assertIndexMatchesTheRecords("m");
   }
 
+  /** The bucket left its type with the record: no index covers it, neither the new one nor the one the record was in. */
+  @Test
+  void aRecordWhoseBucketLeftTheTypeIsSavedWithoutAnIndex() throws Exception {
+    onLeader("CREATE INDEX ON T (n) NOTUNIQUE");
+    startReplica();
+    final Document loaded = load(3);
+    onLeader("ALTER TYPE T BUCKET -" + replica.getSchema().getBucketById(loaded.getIdentity().getBucketId()).getName());
+    apply(false);
+
+    replica.transaction(() -> loaded.modify().set("n", 1).save(), false, 1);
+    assertThat(ids("sql", "SELECT id FROM T WHERE n = 1")).containsExactly(1);
+    assertIndexMatchesTheRecords("n");
+  }
+
   /** On the node that runs the statement the type is changed in place, and the record sees the index. */
   @ParameterizedTest
   @CsvSource({ "n,NOTUNIQUE", "n,UNIQUE", "m,NOTUNIQUE", "m,UNIQUE" })
