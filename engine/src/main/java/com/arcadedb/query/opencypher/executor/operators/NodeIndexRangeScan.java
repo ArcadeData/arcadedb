@@ -28,6 +28,7 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IntegralKeyBound;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
@@ -889,16 +890,25 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
       return null;
 
     final List<Range> ranges = new ArrayList<>(alternatives.size() + 1);
+    final List<String> names = new ArrayList<>(alternatives.size() + 1);
     ranges.add(own);
+    names.add(indexName);
     for (final NodeIndexRangeScan alternative : alternatives) {
-      final Range range = alternative.resolveRange(context);
+      final Range range;
+      try {
+        range = alternative.resolveRange(context);
+      } catch (final IndexException e) {
+        // A concurrent DDL took this index away: the scan answers without it, only its own index can fail it
+        continue;
+      }
       if (range == null)
         return null;
       ranges.add(range);
+      names.add(alternative.indexName);
     }
 
     final int narrowest = Math.max(0, narrowestOf(context, ranges));
-    servedByIndex.set(narrowest == 0 ? indexName : alternatives.get(narrowest - 1).indexName);
+    servedByIndex.set(names.get(narrowest));
     return ranges.get(narrowest);
   }
 
@@ -907,7 +917,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    * bounds, and a plan is made once for a statement and run with other bounds, the literals of its text included: so this is asked
    * when the statement runs, for about what opening a cursor on each range costs.
    *
-   * @return the position of the narrowest range, the first one on a tie, or -1 when an index cannot tell
+   * @return the position of the narrowest range, the first one on a tie, or -1 when an index cannot tell or is being changed by a
+   * concurrent DDL: the caller then reads the range it prefers, and answers for its index
    */
   public static int narrowestOf(final CommandContext context, final List<Range> ranges) {
     // The pages read only to choose are not part of what a REPEATABLE_READ transaction read: they are released, and those its
@@ -929,6 +940,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         }
       }
       return narrowest;
+    } catch (final IndexException | IllegalArgumentException e) {
+      return -1;
     } finally {
       if (tx != null) {
         tx.releasePinsSince(mark);
@@ -1172,7 +1185,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    * <p>
    * The refusals of {@link #resolveRange} ("re-plan the query", an index the schema no longer offers), the stale-index refusal of
    * the guarded cursor (an index a DDL is changing, issue #14062) and a timeout are not caught: the plan was built from the schema
-   * this call reads, so a failure here is a statement racing a DDL, which the scan refuses with the same exception.
+   * this call reads, so a failure here is a statement racing a DDL, which the scan refuses with the same exception. The index of an
+   * alternative is the exception: the scan does without it, and so does this count.
    *
    * @return the entries of the range, of the one with the fewest when the scan has {@link #addAlternative alternatives}, or
    * {@code cap} when it reads that many or more
@@ -1180,7 +1194,11 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
   public long countEntries(final CommandContext context, final long cap) {
     long fewest = countOwnEntries(context, cap);
     for (final NodeIndexRangeScan alternative : alternatives)
-      fewest = alternative.countOwnEntries(context, fewest);
+      try {
+        fewest = alternative.countOwnEntries(context, fewest);
+      } catch (final IndexException e) {
+        // Taken away by a concurrent DDL: the scan does without it too
+      }
     return fewest;
   }
 

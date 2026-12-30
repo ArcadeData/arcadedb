@@ -1768,12 +1768,8 @@ public class MatchNodeStep extends AbstractExecutionStep {
       ranges.add(new NodeIndexRangeScan.Range(candidate.index(), false, bounds.lower(), bounds.lowerInclusive(), bounds.upper(),
           bounds.upperInclusive()));
     }
-    try {
-      final int narrowest = NodeIndexRangeScan.narrowestOf(context, ranges);
-      return narrowest < 0 ? null : candidates.get(narrowest);
-    } catch (final IndexException | IllegalArgumentException e) {
-      return null;
-    }
+    final int narrowest = NodeIndexRangeScan.narrowestOf(context, ranges);
+    return narrowest < 0 ? null : candidates.get(narrowest);
   }
 
   /** Whether a {@code CALL { } IN TRANSACTIONS} runs before this step, whose batches commit between two rows of it. */

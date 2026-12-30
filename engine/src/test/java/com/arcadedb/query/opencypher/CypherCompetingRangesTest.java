@@ -22,8 +22,11 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
+import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.query.CypherPlanCache;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -121,6 +124,32 @@ class CypherCompetingRangesTest extends TestHelper {
     assertThat(values(query, Map.of("lo", 11.5, "hi", 11.9, "from", 9990, "to", 2 * SIZE))).isEmpty();
     assertThat(cachedPlan(query)).isSameAs(cached);
     assertThat(cached.explain()).doesNotContain("narrowest range: N[");
+  }
+
+  @Test
+  void aPlanWhoseAlternativeIndexIsGoneReadsItsOwn() {
+    final String query = "MATCH (n:N) WHERE n.x >= $x AND n.y >= $y RETURN n.x AS v";
+    final Map<String, Object> narrowY = Map.of("x", 9900, "y", 9990);
+    assertThat(values(query, narrowY)).containsExactlyInAnyOrderElementsOf(expected(9900, SIZE, 9990, SIZE));
+    PhysicalOperator operator = cachedPlan(query).getRootOperator();
+    while (!(operator instanceof NodeIndexRangeScan))
+      operator = operator.getChild();
+    final NodeIndexRangeScan scan = (NodeIndexRangeScan) operator;
+
+    // the plan in hand outlives the index, as that of a statement running while a DDL drops it
+    database.getSchema().dropIndex("N[y]");
+
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    context.setInputParameters(narrowY);
+    database.transaction(() -> {
+      try (final ResultSet rs = scan.execute(context, 100)) {
+        // the scan reads the 100 entries of its own range, the filter above it checks y
+        assertThat(rs.stream().count()).isEqualTo(100L);
+      }
+      assertThat(scan.explain(0)).contains("narrowest range: N[x]");
+      assertThat(scan.countEntries(context, SIZE)).isEqualTo(100L);
+    });
   }
 
   @Test
