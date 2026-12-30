@@ -28,6 +28,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -285,6 +286,12 @@ class RecoveryDictionaryPagesNotFlushedTest {
           assertThat(row.<Long>getProperty("balance")).isEqualTo(100L);
           assertThat(rs.hasNext()).isFalse();
         }
+
+        // The property that learnt its id from the log is the one a later load reads with it
+        final Property recovered = schema.getType("Account").getProperty("acctId");
+        schema.load(ComponentFile.MODE.READ_WRITE, true);
+        assertThat(schema.getType("Account").getProperty("acctId")).isNotSameAs(recovered).isEqualTo(recovered)
+            .hasSameHashCodeAs(recovered);
       } finally {
         reopened.close();
       }
@@ -309,6 +316,9 @@ class RecoveryDictionaryPagesNotFlushedTest {
         try (final ResultSet rs = reopened.query("sql", "SELECT acctId, balance FROM Account WHERE acctId = 9")) {
           assertThat(rs.next().<Long>getProperty("balance")).isEqualTo(5L);
         }
+
+        // Only the names of a schema that is read are left out: a declaration registers its own
+        assertThat(reopened.getSchema().getType("Account").createProperty("owner", String.class).getId()).isNotNegative();
       } finally {
         reopened.close();
       }
