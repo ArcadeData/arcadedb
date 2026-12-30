@@ -1292,7 +1292,8 @@ public enum GlobalConfiguration {
       for the memory to come back, then its query fails with a QueryHeapBudgetExceededException, which is transient (HTTP answers it with \
       503). The collection is an explicit one: with a collector that is not concurrent it stops the JVM for its duration, and it is \
       repeated only when it makes room, otherwise after 5 seconds and 20 times its duration at least; with \
-      -XX:+DisableExplicitGC it does not run and the rest applies. A commit, a recovery and a replicated change are never refused. The memory available is known on Linux (where the limit of \
+      -XX:+DisableExplicitGC it does not run and the rest applies. A warning in the log reports these collections and what to change: they \
+      mean that -Xmx is too large for the memory available. A commit, a recovery and a replicated change are never refused. The memory available is known on Linux (where the limit of \
       the container counts too, and the memory used to cache files is available) and on Windows, not on macOS. 0 disables it""",
       Integer.class, 30),
 

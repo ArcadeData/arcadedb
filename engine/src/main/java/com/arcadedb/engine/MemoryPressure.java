@@ -67,6 +67,8 @@ public final class MemoryPressure {
   // NOR BEFORE THIS MANY TIMES THE TIME IT TOOK
   private static final long COLLECTION_IDLE_FACTOR = 20;
   private static final long LOG_EVERY_MS        = 30_000;
+  // THE COLLECTIONS IN BETWEEN ARE COUNTED IN THE NEXT LINE
+  private static final long LOG_COLLECTIONS_EVERY_MS = 5 * 60_000;
 
   /** What the JVM and the system answer. Replaced by the tests. */
   interface Source {
@@ -82,12 +84,19 @@ public final class MemoryPressure {
     /** -1 when unknown. */
     long availableBytes();
 
-    void collect();
+    /** @return false when the JVM was told to ignore the request (-XX:+DisableExplicitGC) */
+    boolean collect();
   }
 
   private static final long    ZGC_PAGE_BYTES = 32L * 1024 * 1024;
   private static final boolean ZGC            = ManagementFactory.getGarbageCollectorMXBeans().stream()
       .anyMatch(collector -> collector.getName().contains("ZGC"));
+
+  private static final boolean COLLECTION_DISABLED = ManagementFactory.getRuntimeMXBean().getInputArguments()
+      .contains("-XX:+DisableExplicitGC");
+  // THE COLLECTORS THAT KEEP THE HEAP UNDER A SOFT LIMIT
+  private static final boolean SOFT_LIMIT          = ZGC || ManagementFactory.getGarbageCollectorMXBeans().stream()
+      .anyMatch(collector -> collector.getName().contains("Shenandoah"));
 
   static final Source SYSTEM = new Source() {
     @Override
@@ -127,8 +136,11 @@ public final class MemoryPressure {
     }
 
     @Override
-    public void collect() {
+    public boolean collect() {
+      if (COLLECTION_DISABLED)
+        return false;
       System.gc();
+      return true;
     }
   };
 
@@ -146,6 +158,10 @@ public final class MemoryPressure {
   private static volatile long          nextCollection;
   private static volatile long          collectBelowFree = Long.MAX_VALUE;
   private static          long          lastLog;
+  // UNDER COLLECTION: WHAT THE COLLECTIONS SINCE THE LAST LINE IN THE LOG COST
+  private static          long          lastCollectionLog;
+  private static          int           collections;
+  private static          long          collectionNanos;
 
   private MemoryPressure() {
   }
@@ -265,11 +281,15 @@ public final class MemoryPressure {
     try {
       if (getLevel() < atLeast || !isCollectionDue())
         return;
+      final long usedBefore = usedHeapBytes();
+      final long availableBefore = Math.max(0L, source.availableBytes());
       final long begin = System.nanoTime();
-      source.collect();
+      final boolean collected = source.collect();
       final long end = System.nanoTime();
       nextSample = 0L;
       final boolean relieved = getLevel() == NONE;
+      if (collected)
+        logCollection(end - begin, usedBefore, availableBefore);
       // THE ROOM IS THERE BUT THE HEAP DID NOT GIVE IT BACK TO THE SYSTEM: THE LEVEL STAYS HIGH, AND SAYS NOTHING ABOUT THE NEXT ONE
       collectBelowFree = relieved || !roomInside ? Long.MAX_VALUE : lastFree / 2;
       // THE HEAP IS FULL OF WHAT IS IN USE: COLLECTING IT OVER AND OVER ONLY BURNS CPU, AND
@@ -278,6 +298,30 @@ public final class MemoryPressure {
     } finally {
       COLLECTION.unlock();
     }
+  }
+
+  private static long usedHeapBytes() {
+    return source.committedHeapBytes() - source.freeHeapBytes();
+  }
+
+  /**
+   * Under {@link #COLLECTION}. A collection asked for from here means that the JVM may use more memory than there is: it works, but whoever
+   * runs the server has to know, or the settings are never fixed.
+   */
+  private static void logCollection(final long nanos, final long usedBefore, final long availableBefore) {
+    ++collections;
+    collectionNanos += nanos;
+    final long now = System.currentTimeMillis();
+    if (now - lastCollectionLog < LOG_COLLECTIONS_EVERY_MS)
+      return;
+    LogManager.instance().log(MemoryPressure.class, Level.WARNING,
+        "The memory settings of this JVM need attention: a scan had to ask for a garbage collection (System.gc()), because the heap can grow up to %s and only %s of memory were left on the machine or container. The heap in use went from %s to %s in %d ms (since the last time this was logged: collections=%d, total time=%d ms). This keeps the operating system from killing the process, but it slows the server down. Lower -Xmx%s, or give the machine or container more memory",
+        null, FileUtils.getSizeAsString(source.maxHeapBytes()), FileUtils.getSizeAsString(availableBefore),
+        FileUtils.getSizeAsString(usedBefore), FileUtils.getSizeAsString(usedHeapBytes()), nanos / 1_000_000L, collections,
+        collectionNanos / 1_000_000L, SOFT_LIMIT ? ", set -XX:SoftMaxHeapSize below it" : "");
+    lastCollectionLog = now;
+    collections = 0;
+    collectionNanos = 0L;
   }
 
   /**
@@ -338,6 +382,9 @@ public final class MemoryPressure {
       nextCollection = 0L;
       collectBelowFree = Long.MAX_VALUE;
       nextSample = 0L;
+      lastCollectionLog = 0L;
+      collections = 0;
+      collectionNanos = 0L;
       if (newSource == null)
         level = NONE;
     } finally {

@@ -23,6 +23,8 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.exception.QueryAdmissionException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.log.Logger;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -30,8 +32,12 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -55,6 +61,7 @@ class MemoryPressureTest extends TestHelper {
     volatile int  collections;
     volatile long freedByACollection;
     volatile Runnable onCollect;
+    volatile boolean  collectionDisabled;
 
     @Override
     public long maxHeapBytes() {
@@ -82,11 +89,36 @@ class MemoryPressureTest extends TestHelper {
     }
 
     @Override
-    public void collect() {
+    public boolean collect() {
+      if (collectionDisabled)
+        return false;
       ++collections;
       if (onCollect != null)
         onCollect.run();
       free += freedByACollection;
+      return true;
+    }
+  }
+
+  private record WarningCollector(List<String> warnings) implements Logger {
+    @Override
+    public void log(final Object requester, final Level level, final String message, final Throwable exception, final String context,
+        final Object arg1, final Object arg2, final Object arg3, final Object arg4, final Object arg5, final Object arg6, final Object arg7,
+        final Object arg8, final Object arg9, final Object arg10, final Object arg11, final Object arg12, final Object arg13,
+        final Object arg14, final Object arg15, final Object arg16, final Object arg17) {
+      log(requester, level, message, exception, context,
+          new Object[] { arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16, arg17 });
+    }
+
+    @Override
+    public void log(final Object requester, final Level level, final String message, final Throwable exception, final String context,
+        final Object... args) {
+      if (level == Level.WARNING && requester == MemoryPressure.class && message.contains("System.gc()"))
+        warnings.add(message.formatted(args));
+    }
+
+    @Override
+    public void flush() {
     }
   }
 
@@ -200,6 +232,36 @@ class MemoryPressureTest extends TestHelper {
     assertThat(source.collections).isEqualTo(1);
   }
 
+  /** Whoever runs the server has to know that the memory settings are wrong, but not once per collection. */
+  @Test
+  void theCollectionsAreReportedInTheLogWithWhatToDo() {
+    final List<String> warnings = new CopyOnWriteArrayList<>();
+    final Logger previous = LogManager.instance().getLogger();
+    LogManager.instance().setLogger(new WarningCollector(warnings));
+    try {
+      source.available = GB;
+      source.freedByACollection = 3 * GB;
+      assertLevel(MemoryPressure.HIGH);
+      for (int round = 1; round <= 3; round++) {
+        MemoryPressure.relieve(null);
+        assertThat(source.collections).isEqualTo(round);
+        source.free = 0;
+        // THE LAST SAMPLE EXPIRES
+        await().atMost(Duration.ofMinutes(1)).until(() -> MemoryPressure.getLevel() == MemoryPressure.HIGH);
+      }
+      assertThat(warnings).hasSize(1);
+      assertThat(warnings.getFirst()).contains("System.gc()", "grow up to 16.00GB", "only 1024.00MB", "from 4.00GB to 1024.00MB", "Lower -Xmx");
+
+      warnings.clear();
+      source.collectionDisabled = true;
+      assertLevel(MemoryPressure.HIGH);
+      MemoryPressure.relieve(null);
+      assertThat(warnings).as("a collection the JVM ignores is not reported").isEmpty();
+    } finally {
+      LogManager.instance().setLogger(previous);
+    }
+  }
+
   @Test
   void theScansGoOnUnderAHighPressure() {
     for (final long available : new long[] { GB, GB / 2 }) {
@@ -251,8 +313,10 @@ class MemoryPressureTest extends TestHelper {
     other.start();
     try {
       collecting.await();
-      assertThatThrownBy(() -> MemoryPressure.relieve(WorkGuard.forDeadline("the test", System.currentTimeMillis() + 50)))
-          .isInstanceOf(TimeoutException.class);
+      // ON ANOTHER THREAD: A WAIT WITH NO BOUND MUST FAIL THE TEST, NOT HANG IT
+      final CompletableFuture<Void> waiting = CompletableFuture.runAsync(
+          () -> MemoryPressure.relieve(WorkGuard.forDeadline("the test", System.currentTimeMillis() + 50)));
+      assertThatThrownBy(() -> waiting.get(2, TimeUnit.MINUTES)).hasCauseInstanceOf(TimeoutException.class);
     } finally {
       finish.countDown();
       other.join();
