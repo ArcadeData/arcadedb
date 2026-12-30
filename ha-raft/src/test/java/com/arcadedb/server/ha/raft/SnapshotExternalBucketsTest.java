@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.ExternalBucketFiles;
 import com.arcadedb.schema.Type;
+import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.backup.BackupCoordinator;
 import org.junit.jupiter.api.AfterEach;
@@ -40,6 +41,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -163,6 +165,48 @@ class SnapshotExternalBucketsTest {
 
     SnapshotInstaller.recoverPendingSnapshotSwaps(databases, server);
     assertThat(db.resolve(SnapshotInstaller.SNAPSHOT_EXTERNAL_FILE)).doesNotExist();
+  }
+
+  /** An install that gave up waiting for the maintenance slot goes on without it, so the slot alone does not keep the two apart. */
+  @Test
+  void anInstallThatStartsDuringTheCleanupKeepsItsList() throws Exception {
+    // Without the marker of an unfinished install only the list is left to clean up
+    Files.delete(db.resolve(SnapshotInstaller.SNAPSHOT_PENDING_FILE));
+    final List<String> before = names(external);
+    Files.writeString(db.resolve(SnapshotInstaller.SNAPSHOT_EXTERNAL_FILE),
+        new JSONArray().put(external.resolve("old.bucket").toString()).toString());
+
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread install = new Thread(() -> {
+      SnapshotInstaller.markInstallInFlightForTesting(db);
+      try {
+        SnapshotExternalFiles.discard(db);
+        SnapshotExternalFiles.setAside(db, true);
+      } catch (final Throwable e) {
+        failure.set(e);
+      }
+    });
+    final AtomicBoolean started = new AtomicBoolean();
+    SnapshotInstaller.swapProgressForTesting = point -> {
+      if (point.equals("EXTERNAL_DISCARDING") && started.compareAndSet(false, true)) {
+        install.start();
+        await().atMost(Duration.ofSeconds(30))
+            .until(() -> install.getState() == Thread.State.BLOCKED || install.getState() == Thread.State.TERMINATED);
+      }
+    };
+    try {
+      SnapshotInstaller.recoverPendingSnapshotSwaps(databases, new ArcadeDBServer(new ContextConfiguration()));
+      install.join(30_000);
+    } finally {
+      SnapshotInstaller.clearInstallInFlightForTesting(db);
+    }
+
+    assertThat(started).isTrue();
+    assertThat(install.isAlive()).isFalse();
+    assertThat(failure.get()).isNull();
+    assertThat(names(external)).isEmpty();
+    SnapshotExternalFiles.putBack(db);
+    assertThat(names(external)).isEqualTo(before);
   }
 
   @Test

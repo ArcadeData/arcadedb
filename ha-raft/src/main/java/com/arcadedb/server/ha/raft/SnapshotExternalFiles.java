@@ -34,6 +34,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
 
 /**
@@ -56,11 +57,11 @@ final class SnapshotExternalFiles {
 
   /**
    * Sets aside the external files of the closed database in {@code dbDir}. Called again after a crash, it goes on from the list written
-   * the first time.
+   * the first time. Never while {@link #discardUnless} runs.
    *
    * @param nothingMoved whether every file of the database is still in {@code dbDir}: only then can the list be made
    */
-  static void setAside(final Path dbDir, final boolean nothingMoved) throws IOException {
+  static synchronized void setAside(final Path dbDir, final boolean nothingMoved) throws IOException {
     List<Path> files = readList(dbDir);
     if (files == null) {
       if (!nothingMoved)
@@ -125,6 +126,7 @@ final class SnapshotExternalFiles {
     }
     if (files == null)
       return;
+    SnapshotInstaller.snapshotSwapProgress("EXTERNAL_DISCARDING");
     for (final Path file : files)
       try {
         Files.deleteIfExists(asideOf(file));
@@ -134,6 +136,15 @@ final class SnapshotExternalFiles {
       }
     deleteAsideDirectories(files);
     deleteList(dbDir);
+  }
+
+  /**
+   * {@link #discard}, unless an install is in flight. One that registers after the question waits in {@link #setAside}, so its own list
+   * is never the one deleted, also when it runs without the maintenance slot.
+   */
+  static synchronized void discardUnless(final BooleanSupplier installInFlight, final Path dbDir) throws IOException {
+    if (!installInFlight.getAsBoolean())
+      discard(dbDir);
   }
 
   private static Path asideOf(final Path file) {

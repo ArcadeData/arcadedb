@@ -1138,8 +1138,7 @@ public final class SnapshotInstaller {
       return;
     try {
       // Asked with the slot held: an install registers before it waits for the slot
-      if (!INSTALLS_IN_FLIGHT.containsKey(resolvedInFlightKey(dbDir)))
-        SnapshotExternalFiles.discard(dbDir);
+      SnapshotExternalFiles.discardUnless(() -> INSTALLS_IN_FLIGHT.containsKey(resolvedInFlightKey(dbDir)), dbDir);
     } catch (final IOException e) {
       LogManager.instance().log(SnapshotInstaller.class, Level.WARNING,
           "Could not clean up the external bucket files replaced by a snapshot install of %s: %s", e, dbDir, e.getMessage());
