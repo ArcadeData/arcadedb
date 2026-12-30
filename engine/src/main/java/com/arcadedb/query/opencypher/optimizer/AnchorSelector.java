@@ -108,6 +108,7 @@ public class AnchorSelector {
     AnchorSelection bestScan = null;
     double lowestScanCost = Double.MAX_VALUE;
     AnchorSelection firstUnlabelledScan = null;
+    AnchorSelection firstOfRowLabels = null;
 
     // Evaluate each node as a potential anchor. An index-backed anchor (equality/IN-list seek or
     // range scan) is a bounded, selective seed and is always preferred over an unfiltered full scan
@@ -121,6 +122,14 @@ public class AnchorSelector {
       if (excludedVariables.contains(node.getVariable()))
         continue;
       final AnchorSelection candidate = evaluateNode(node, plan);
+
+      // Which types the labels of the row name is known once the others are bound: to find this node first is to read, and to ask the
+      // user for, every type (#15593)
+      if (node.getRowLabels() != null && node.getLabels().isEmpty()) {
+        if (firstOfRowLabels == null || candidate.useIndex() && !firstOfRowLabels.useIndex())
+          firstOfRowLabels = candidate;
+        continue;
+      }
 
       // A scan of every vertex reads whatever a scan of a label reads, so it starts the pattern only when nothing else can; of two,
       // the one written first does (#15730)
@@ -140,7 +149,9 @@ public class AnchorSelector {
 
     if (bestIndexed != null)
       return bestIndexed;
-    return bestScan != null ? bestScan : firstUnlabelledScan;
+    if (bestScan != null)
+      return bestScan;
+    return firstOfRowLabels != null && (firstUnlabelledScan == null || firstOfRowLabels.useIndex()) ? firstOfRowLabels : firstUnlabelledScan;
   }
 
   /**

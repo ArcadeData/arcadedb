@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.opencypher.executor.steps;
 
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.Expression;
@@ -26,6 +28,9 @@ import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -40,7 +45,7 @@ import java.util.List;
  * are those of {@code SET n:$(expr)} ({@link Labels#appendDynamicLabels}): a string is one label, a list of strings is that
  * many, anything else - {@code null} included - fails the statement (issue #13983).
  */
-final class DynamicNodeLabels {
+public final class DynamicNodeLabels {
   private DynamicNodeLabels() {
   }
 
@@ -81,7 +86,7 @@ final class DynamicNodeLabels {
    * @param evaluator the evaluator of the step
    * @param context   the command context
    */
-  static List<String> resolveForMatch(final NodePattern node, final Result row, final ExpressionEvaluator evaluator,
+  public static List<String> resolveForMatch(final NodePattern node, final Result row, final ExpressionEvaluator evaluator,
       final CommandContext context) {
     final List<String> staticLabels = node.getLabels();
     if (!node.areDynamicLabelsBoundIn(row))
@@ -96,6 +101,19 @@ final class DynamicNodeLabels {
       if (!Labels.appendDynamicMatchLabels(labels, evaluator.evaluate(dynamicLabel, row, context)))
         emptyDisjunct = true;
     return emptyDisjunct && node.isLabelDisjunction() ? List.of() : labels;
+  }
+
+  /**
+   * Refuses labels a MATCH pattern may not name, as they are refused when they are written in it: the ones of time-series types, and of
+   * types the user may not read.
+   */
+  public static void requireReadable(final Database database, final List<String> labels) {
+    final Schema schema = database.getSchema();
+    for (int i = 0; i < labels.size(); i++) {
+      final DocumentType type = schema.getTypeOrNull(labels.get(i));
+      Labels.requireNotTimeSeriesType(type, "label");
+      SecurityHelper.checkReadOnTypeAndSubTypes((DatabaseInternal) database, type);
+    }
   }
 
   /** {@link #resolve} for every node of a path; the path itself when none has a dynamic label. */

@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.opencypher.optimizer.plan;
 
+import com.arcadedb.query.opencypher.ast.NodePattern;
+
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +33,8 @@ public class LogicalNode {
   private final List<String> labels;
   private final Map<String, Object> properties;
   private final boolean labelDisjunction;
+  /** The occurrence whose dynamic labels only a row tells, null when the node has none: {@code (n:$(row.label))}. */
+  private final NodePattern rowLabels;
 
   public LogicalNode(final String variable, final List<String> labels, final Map<String, Object> properties) {
     this(variable, labels, properties, false);
@@ -38,10 +42,24 @@ public class LogicalNode {
 
   public LogicalNode(final String variable, final List<String> labels, final Map<String, Object> properties,
       final boolean labelDisjunction) {
+    this(variable, labels, properties, labelDisjunction, null);
+  }
+
+  public LogicalNode(final String variable, final List<String> labels, final Map<String, Object> properties,
+      final boolean labelDisjunction, final NodePattern rowLabels) {
     this.variable = variable;
     this.labels = labels != null ? labels : Collections.emptyList();
     this.properties = properties != null ? properties : Collections.emptyMap();
     this.labelDisjunction = labelDisjunction;
+    this.rowLabels = rowLabels;
+  }
+
+  /**
+   * The occurrence of the node whose dynamic labels are not known when the plan is made (#15593), null when there is none. They narrow
+   * what is read to find the node, for a row that holds what they read. The WHERE tests them on every row in any case.
+   */
+  public NodePattern getRowLabels() {
+    return rowLabels;
   }
 
   public String getVariable() {

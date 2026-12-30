@@ -494,13 +494,13 @@ class CypherMatchPlanningRegressionTest {
     // Regression: #13621
     @Test
     void aFirstNodeTheReversedChainCouldNotCheckOrALookupAnswersKeepsTheWrittenOrder() {
-      // dynamic labels on the first node are checked by its node step
+      // a label written as an expression is planned as the label is: the same rows, from either end
       final String dynamicLabel = """
           MATCH (p:Person {id: 3})
           WITH p
           MATCH (a:$('Person'))-[:KNOWS]->(b)-[:KNOWS]->(p)
           RETURN a.id AS a, b.id AS b""";
-      assertThat(profile(dynamicLabel)).contains("MATCH NODE (a");
+      assertThat(profile(dynamicLabel)).doesNotContain("MATCH NODE (a");
       assertThat(rows(dynamicLabel, "a", "b")).containsExactly("1:2");
 
       // an inline WHERE on the first node the planner lifts into a filter after the walk: reversed, same rows
