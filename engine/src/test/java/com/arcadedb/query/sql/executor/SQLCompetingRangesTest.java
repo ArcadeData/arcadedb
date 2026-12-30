@@ -21,6 +21,8 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.query.sql.parser.ExecutionPlanCache;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -203,8 +205,45 @@ class SQLCompetingRangesTest extends TestHelper {
     final String query = "SELECT x FROM (SELECT x FROM N WHERE x >= :x AND y >= :y)";
     assertThat(explain(query, Map.of("x", 9990, "y", 100))).contains("FETCH FROM INDEX N[x]");
     assertThat(explain(query, Map.of("x", 100, "y", 9990))).contains("FETCH FROM INDEX N[y]");
+    assertThat(executedPlan(query, Map.of("x", 9990, "y", 100))).contains("FETCH FROM INDEX N[x]");
+    assertThat(executedPlan(query, Map.of("x", 100, "y", 9990))).contains("FETCH FROM INDEX N[y]");
     assertThat(values(query, Map.of("x", 9990, "y", 100))).isEqualTo(expected(i -> i >= 9990 && y(i) >= 100));
     assertThat(values(query, Map.of("x", 100, "y", 9990))).isEqualTo(expected(i -> i >= 100 && y(i) >= 9990));
+  }
+
+  @Test
+  void theNullKeysARangeDoesNotReadAreNotCounted() {
+    // most records have no a and no b: a range with no lower bound starts past them, on a single and on a composite index
+    final VertexType type = database.getSchema().createVertexType("M");
+    for (final String property : List.of("x", "a", "b", "g"))
+      type.createProperty(property, Type.INTEGER);
+    for (final String[] properties : new String[][] { { "a" }, { "b" }, { "g", "a" }, { "g", "b" } })
+      type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, properties, LSMTreeIndexAbstract.DEF_PAGE_SIZE,
+          LSMTreeIndexAbstract.NULL_STRATEGY.INDEX, null);
+    database.transaction(() -> {
+      for (int i = 0; i < 5_000; i++) {
+        final MutableVertex v = database.newVertex("M").set("x", i).set("g", 1);
+        // a: 1,000 values and 4,000 nulls, b: 2,000 values and 3,000 nulls
+        if (i < 1_000)
+          v.set("a", i);
+        if (i < 2_000)
+          v.set("b", i);
+        v.save();
+      }
+    });
+    for (final String prefix : List.of("", "g = 1 AND ")) {
+      final String key = prefix.isEmpty() ? "" : "g,";
+      // 10 entries of a against 1,000 of b, then the other way round: counting the nulls would choose the other index
+      final String narrowA = "SELECT x FROM M WHERE " + prefix + "a < 10 AND b >= 1000";
+      final String wideA = "SELECT x FROM M WHERE " + prefix + "a < 10 AND b >= 0";
+      final String narrowB = "SELECT x FROM M WHERE " + prefix + "b < 10 AND a >= 0";
+      assertThat(explain(narrowA, Map.of())).contains("FETCH FROM INDEX M[" + key + "a]");
+      assertThat(values(narrowA, Map.of())).isEmpty();
+      assertThat(explain(wideA, Map.of())).contains("FETCH FROM INDEX M[" + key + "a]");
+      assertThat(values(wideA, Map.of())).isEqualTo(expected(i -> i < 10));
+      assertThat(explain(narrowB, Map.of())).contains("FETCH FROM INDEX M[" + key + "b]");
+      assertThat(values(narrowB, Map.of())).isEqualTo(expected(i -> i < 10));
+    }
   }
 
   @Test
@@ -222,7 +261,7 @@ class SQLCompetingRangesTest extends TestHelper {
       assertThat(explain("DELETE FROM N WHERE x >= 1000 AND y >= 29980", Map.of())).contains("FETCH FROM INDEX N[y]");
       assertThat(count(database.command("sql", "DELETE FROM N WHERE x >= 1000 AND y >= 29980"))).isEqualTo(matching);
     });
-    assertThat(database.countType("N", true)).isEqualTo(SIZE - matching);
+    assertThat(values("SELECT x FROM N", Map.of())).isEqualTo(expected(i -> !(i >= 1000 && y(i) >= 9980)));
   }
 
   @Test
@@ -270,6 +309,13 @@ class SQLCompetingRangesTest extends TestHelper {
 
   private String explain(final String query, final Map<String, Object> params) {
     try (final ResultSet rs = database.command("sql", "EXPLAIN " + query, new HashMap<>(params))) {
+      return rs.getExecutionPlan().get().prettyPrint(0, 2);
+    }
+  }
+
+  /** The plan of an execution that is not profiled, the only kind the plan cache serves. */
+  private String executedPlan(final String query, final Map<String, Object> params) {
+    try (final ResultSet rs = database.query("sql", query, new HashMap<>(params))) {
       return rs.getExecutionPlan().get().prettyPrint(0, 2);
     }
   }

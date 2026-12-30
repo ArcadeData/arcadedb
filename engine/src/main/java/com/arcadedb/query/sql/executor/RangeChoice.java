@@ -46,7 +46,7 @@ final class RangeChoice {
    * again would cost more than the entries it spares, and two ranges of about the same size would take turns.
    */
   private static final int  TOLERATED_FACTOR  = 2;
-  private static final long TOLERATED_ENTRIES = 128;
+  private static final long TOLERATED_ENTRIES = 256;
 
   private final IndexSearchDescriptor[] candidates;
   private final int                     chosen;
@@ -76,7 +76,7 @@ final class RangeChoice {
     return candidates[narrowest];
   }
 
-  /** Whether the index chosen is still worth reading for the bounds of this execution. */
+  /** Whether the index chosen is still worth reading for the bounds of this execution: at most twice the fewest entries, plus 256. */
   boolean holdsFor(final CommandContext context) {
     final long[] entries = estimate(candidates, context);
     if (entries == null)
@@ -84,7 +84,7 @@ final class RangeChoice {
     long fewest = Long.MAX_VALUE;
     for (final long count : entries)
       fewest = Math.min(fewest, count);
-    return entries[chosen] / TOLERATED_FACTOR - TOLERATED_ENTRIES <= fewest;
+    return entries[chosen] <= fewest * TOLERATED_FACTOR + TOLERATED_ENTRIES;
   }
 
   /** The indexes the choice was made among, for the plan. */
