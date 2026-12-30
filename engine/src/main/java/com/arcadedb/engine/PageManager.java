@@ -335,6 +335,12 @@ public class PageManager extends LockContext {
   private static volatile PageWriteFaultInjector pageWriteFaultInjector = null;
 
   /**
+   * Test-only hook, {@code null} otherwise: receives the page a flush decided to write, right after it looked at the state of the
+   * database, so that a test can fence the database in between (issue #16328). JVM-wide: clear it in a {@code finally}.
+   */
+  static volatile Consumer<PageId> flushStateCheckedHookForTesting;
+
+  /**
    * TEST-ONLY fault injection on the logical page-read funnel (#6282, item 4).
    * <p>
    * There was no way to make a specific page read fail on demand, and the paths whose WRONG ANSWER is the most
@@ -3043,15 +3049,17 @@ public class PageManager extends LockContext {
   }
 
   /**
-   * Whether the recovery of a fenced database can bring the page back, so that the flush can drop it: a WAL record describes
-   * it (its WAL file is attached), or it waits for a group-commit WAL write that may never become durable (its ticket), which
-   * the WAL rule forbids writing it before. Neither holds for the page of a transaction with no WAL (txWAL=false, a bulk load),
-   * including the one whose failed publication fenced the database (#10768): nothing can replay it, so dropping it lost a
-   * record the caller was told it holds, or the work of transactions that had committed, depending on whether this thread
-   * reached the page before the fence or after it.
+   * Whether the recovery of a fenced database can bring the page back, so that the flush can drop it: a WAL record of its own
+   * transaction describes it, already in a WAL file (which is attached to the page) or still queued by the group commit. That does
+   * not hold for the page of a transaction with no WAL (txWAL=false, a bulk load), including the one whose failed publication
+   * fenced the database (#10768): nothing can replay it, so dropping it lost a record the caller was told it holds, or the work of
+   * transactions that had committed, depending on whether this thread reached the page before the fence or after it.
+   * <p>
+   * The WAL sync ticket does not answer this (issue #16328): a page with no WAL record carries the ticket of whatever group commit
+   * was pending when it was published. It is written once that WAL is durable, as on a database that is not fenced.
    */
   private static boolean isReplayedByRecovery(final MutablePage page) {
-    return page.getWALSyncTicket() > 0 || page.getWALFile() != null;
+    return page.isDescribedByWAL() || page.getWALFile() != null;
   }
 
   /**
@@ -3069,13 +3077,16 @@ public class PageManager extends LockContext {
   private boolean flushPage(final MutablePage page, final PageManagerFlushThread recordSyncWriteIn) throws IOException {
     final DatabaseInternal database = (DatabaseInternal) page.getPageId().getDatabase();
 
-    if (!database.isOpen() || (database.isFencedForRecovery() && isReplayedByRecovery(page))) {
+    final boolean open = database.isOpen();
+    if (!open || (database.isFencedForRecovery() && isReplayedByRecovery(page))) {
       // A fenced database (#5053) is a "close and reopen to run recovery" state: isOpen() is still true, but
       // every page still queued here that a WAL record describes will be replayed from the WAL on the mandatory
       // reopen anyway, so writing it now through this async pipeline is moot - handled exactly like the
       // closed/dropped case below. A page NO record describes is written instead (see isReplayedByRecovery).
       LogManager.instance()
-          .log(this, Level.SEVERE, "Cannot flush page %s because the database is closed or fenced for recovery", page);
+          .log(this, Level.SEVERE,
+              "Cannot flush page %s because the database is %s (described by the WAL=%s, WAL file=%s, WAL sync ticket=%d)", null, page,
+              open ? "fenced for recovery" : "closed", page.isDescribedByWAL(), page.getWALFile(), page.getWALSyncTicket());
       // The page will never be flushed and its content is irrelevant (the database is closed, being dropped,
       // or fenced): release its WAL ack so the close-time ack gate (#4928) is not tripped by a pending count
       // that can never be satisfied - flushPage() is never called again for this page once the database is
@@ -3089,8 +3100,14 @@ public class PageManager extends LockContext {
       return false;
     }
 
-    // getFileManager() refuses a fenced database, and the page of one that gets here is a page recovery could not replay
-    final FileManager fileManager = database.isFencedForRecovery() && database.getEmbedded() instanceof LocalDatabase localDatabase ?
+    final Consumer<PageId> stateCheckedHook = flushStateCheckedHookForTesting;
+    if (stateCheckedHook != null)
+      stateCheckedHook.accept(page.pageId);
+
+    // The state of the database was decided on above, once. getFileManager() would ask again and refuse a database fenced in the
+    // meantime: the page was then left to a recovery that cannot replay it when no WAL record describes it (issue #16328). A page
+    // the WAL describes is written too, as if the fence had landed a moment later. A concurrent close is handled below, by file
+    final FileManager fileManager = database.getEmbedded() instanceof LocalDatabase localDatabase ?
         localDatabase.getFileManagerWhileFenced() :
         database.getFileManager();
     final int fileId = page.pageId.getFileId();

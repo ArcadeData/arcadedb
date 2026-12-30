@@ -6087,6 +6087,7 @@ public class TransactionContext implements Transaction {
       final long pageWALSyncTicket = Math.max(deferredWALSyncTicket, database.getTransactionManager().getPendingWALSyncTicket());
       for (final MutablePage page : pagesToPublish) {
         page.markPublished();
+        page.setDescribedByWAL(changes.result != null);
         if (pageWALSyncTicket > 0)
           page.setWALSyncTicket(pageWALSyncTicket);
       }
