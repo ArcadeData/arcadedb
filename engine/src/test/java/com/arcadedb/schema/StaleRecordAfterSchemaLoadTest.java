@@ -662,6 +662,27 @@ class StaleRecordAfterSchemaLoadTest {
     assertThat(creations.get()).isEqualTo(1);
   }
 
+  /** A name that was an alias is given to a new type: that one took the place of nothing. */
+  @ParameterizedTest
+  @EnumSource(Change.class)
+  void aTypeNamedAsAFormerAliasReplacesNothing(final Change how) throws Exception {
+    // no bucket to tell them by, and enough of them that the map of the types serves some new type before the old one
+    for (int i = 0; i < 16; i++)
+      onLeader("CREATE DOCUMENT TYPE Bare" + i + " BUCKETS 0", "ALTER TYPE Bare" + i + " ALIASES Former" + i);
+    startReplica();
+    final List<LocalDocumentType> held = new ArrayList<>();
+    for (int i = 0; i < 16; i++)
+      held.add((LocalDocumentType) replica.getSchema().getType("Bare" + i));
+    final List<String> statements = new ArrayList<>();
+    for (int i = 0; i < 16; i++) {
+      statements.add("ALTER TYPE Bare" + i + " ALIASES NULL");
+      statements.add("CREATE DOCUMENT TYPE Former" + i + " BUCKETS 0");
+    }
+    change(how, statements.toArray(String[]::new));
+    for (int i = 0; i < 16; i++)
+      assertThat(held.get(i).getCurrent(null).getName()).isEqualTo("Bare" + i);
+  }
+
   /** An instance the application holds reaches the current one without keeping the ones in between, and none once the type is dropped. */
   @ParameterizedTest
   @EnumSource(value = Change.class, names = "IN_PLACE", mode = EnumSource.Mode.EXCLUDE)

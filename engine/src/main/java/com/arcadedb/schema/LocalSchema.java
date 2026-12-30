@@ -1256,7 +1256,8 @@ public class LocalSchema implements Schema {
    * renamed. The pair is the type of the same name when they have a bucket in common. Else it is the one that has the buckets, all of them
    * when the former name is still in use, or a bucket given to another type would read as a rename. Else it is the one of the same name:
    * its buckets can all be new, or it can have none. Not when the buckets it had are gone, which is what a drop does and taking them from
-   * the type does not: that is another type created under the name.
+   * the type does not: that is another type created under the name. A type that lost all its buckets and had them dropped in the same
+   * change reads as that too, and its listeners end with it.
    *
    * @return the registries that stay in use, compared by identity
    */
@@ -1286,7 +1287,9 @@ public class LocalSchema implements Schema {
         }
       for (final LocalDocumentType type : others) {
         final LocalDocumentType sameName = previousTypes.get(type.getName());
-        if (sameName != null && (sameName.getBucketIds(false).isEmpty() || hasAnyBucket(sameName.getBucketIds(false))))
+        // found under an alias it is not of the same name
+        if (sameName != null && sameName.getName().equals(type.getName()) && (sameName.getBucketIds(false).isEmpty() || hasAnyBucket(
+            sameName.getBucketIds(false))))
           replace(sameName, type, kept);
       }
     }
