@@ -3150,6 +3150,25 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * {@link #getPageForAbsoluteReads} for a reader that keeps nothing of the page, nor a view of it, past the read it is part of: a scan
+   * may then use the memory of the page again (issue #16310).
+   */
+  public BasePage getPageForTransientReads(final PageId pageId, final int size) throws IOException {
+    if (isRepeatableRead())
+      return getPage(pageId, size);
+
+    final BasePage page = getPageHeldByTransaction(pageId);
+    return page != null ? page : database.getPageManager().getSharedPageForTransientReads(pageId, size);
+  }
+
+  /** {@link #getPageForTransientReads} for a page the caller knows the transaction does not hold, see {@link #getPinnedPage}. */
+  public BasePage getPageNotHeldForTransientReads(final PageId pageId, final int size) throws IOException {
+    return isRepeatableRead() ?
+        getPageNotHeldForAbsoluteReads(pageId, size) :
+        database.getPageManager().getSharedPageForTransientReads(pageId, size);
+  }
+
+  /**
    * {@link #getPageForAbsoluteReads} for a page that is NEVER pinned, whatever the isolation level: a page the transaction wrote
    * is answered as {@code getPageForAbsoluteReads} answers it, any other is the newest committed version of the page, and a
    * {@code REPEATABLE_READ} transaction keeps nothing of it (issue #13050).

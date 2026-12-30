@@ -31,6 +31,7 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Callable;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IPAddressBlocklist;
+import com.arcadedb.utility.ProcessMemory;
 import com.arcadedb.utility.SystemVariableResolver;
 import com.arcadedb.utility.UrlRedaction;
 
@@ -179,31 +180,31 @@ public enum GlobalConfiguration {
     return impl;
   }),
 
-  MAX_PAGE_RAM("arcadedb.maxPageRAM", SCOPE.DATABASE, "Maximum amount of pages (in MB) to keep in RAM. When unset it is a quarter of the maximum JVM heap. A value above 80% of the heap is reduced to half of it", Long.class, 4 * 1024, // 4GB
+  MAX_PAGE_RAM("arcadedb.maxPageRAM", SCOPE.DATABASE, "Maximum amount of pages (in MB) to keep in RAM. When unset it is a quarter of the maximum JVM heap, or of the memory of the machine or container when that is lower. A value above 80% of the heap is reduced to half of it", Long.class, 4 * 1024, // 4GB
       new Callable<>() {
         @Override
         public Object call(final Object value) {
           final long maxRAM = ((long) value) * 1024 * 1024; // VALUE IN MB
 
-          if (maxRAM > Runtime.getRuntime().maxMemory() * 80 / 100) {
-            final long newValueBytes = Runtime.getRuntime().maxMemory() / 2;
+          if (maxRAM > ProcessMemory.usableHeapBytes() * 80 / 100) {
+            final long newValueBytes = ProcessMemory.usableHeapBytes() / 2;
             final long newValueMB = newValueBytes / 1024 / 1024;
             if (LogManager.instance() != null)
               LogManager.instance()
-                  .log(this, Level.WARNING, "Setting '%s=%s' is > than 80%% of maximum heap (%s). Decreasing it to %s",
+                  .log(this, Level.WARNING, "Setting '%s=%s' is > than 80%% of the maximum heap, or of the memory of the machine or container when that is lower (%s). Decreasing it to %s",
                       MAX_PAGE_RAM.key, FileUtils.getSizeAsString(maxRAM),
-                      FileUtils.getSizeAsString(Runtime.getRuntime().maxMemory()), FileUtils.getSizeAsString(newValueBytes));
+                      FileUtils.getSizeAsString(ProcessMemory.usableHeapBytes()), FileUtils.getSizeAsString(newValueBytes));
             else
               System.out.println(
-                  "Setting '%s=%s' is > than 80%% of maximum heap (%s). Decreasing it to %s".formatted(MAX_PAGE_RAM.key,
-                      FileUtils.getSizeAsString(maxRAM), FileUtils.getSizeAsString(Runtime.getRuntime().maxMemory()),
+                  "Setting '%s=%s' is > than 80%% of the maximum heap, or of the memory of the machine or container when that is lower (%s). Decreasing it to %s".formatted(MAX_PAGE_RAM.key,
+                      FileUtils.getSizeAsString(maxRAM), FileUtils.getSizeAsString(ProcessMemory.usableHeapBytes()),
                       FileUtils.getSizeAsString(newValueBytes)));
 
             return newValueMB;
           }
           return value;
         }
-      }, value -> Runtime.getRuntime().maxMemory() / 4 / 1024 / 1024),
+      }, value -> ProcessMemory.usableHeapBytes() / 4 / 1024 / 1024),
 
   INITIAL_PAGE_CACHE_SIZE("arcadedb.initialPageCacheSize", SCOPE.DATABASE, "Initial number of entries for page cache",
       Integer.class, 65535),
@@ -338,7 +339,7 @@ public enum GlobalConfiguration {
       reaches the shards opened after the change and not those already open; reopen the database to apply it \
       everywhere.""",
       Long.class, 4L, null, value -> {
-        final long maxHeap = Runtime.getRuntime().maxMemory();
+        final long maxHeap = ProcessMemory.usableHeapBytes();
         if (maxHeap == Long.MAX_VALUE)
           // Heap is unbounded (no -Xmx): keep the floor rather than a budget derived from a number that means
           // "no limit".
@@ -355,7 +356,7 @@ public enum GlobalConfiguration {
       arcadedb.timeSeriesDecodedBlockCacheRAM.""",
       Long.class, 16L * 1024 * 1024, null, value -> {
         final long floor = 16L * 1024 * 1024;
-        final long maxHeap = Runtime.getRuntime().maxMemory();
+        final long maxHeap = ProcessMemory.usableHeapBytes();
         // Heap is unbounded (no -Xmx): keep the floor rather than a budget derived from a number that means "no limit".
         return maxHeap == Long.MAX_VALUE ? floor : Math.max(floor, maxHeap / 32);
       }),
@@ -368,7 +369,7 @@ public enum GlobalConfiguration {
       as two bytes per character plus 128 bytes. A database whose dictionary is already larger still opens. 0 or a negative \
       value disables the limit. When left at the default it auto-scales with the JVM max heap (heap/32, never below 8MB).""",
       Long.class, 8L, null, value -> {
-        final long maxHeap = Runtime.getRuntime().maxMemory();
+        final long maxHeap = ProcessMemory.usableHeapBytes();
         // Heap is unbounded (no -Xmx): keep the floor rather than a budget derived from a number that means "no limit".
         return maxHeap == Long.MAX_VALUE ? 8L : Math.max(8L, maxHeap / 32 / 1024 / 1024);
       }),
@@ -1248,7 +1249,7 @@ public enum GlobalConfiguration {
       arcadedb.queryMaxHeapRAM bounds what all the queries running at once hold together.""",
       Long.class, 500_000L, null, value -> {
         // Auto-scale the default with the JVM max heap: roughly one element every 2KB, never below the historical 500000 floor.
-        final long maxHeap = Runtime.getRuntime().maxMemory();
+        final long maxHeap = ProcessMemory.usableHeapBytes();
         if (maxHeap == Long.MAX_VALUE)
           // Heap is unbounded (no -Xmx): keep the conservative floor rather than an effectively unlimited cap.
           return 500_000L;
@@ -1271,13 +1272,30 @@ public enum GlobalConfiguration {
       CommandExecutionException instead, since no retry can help it. A transaction that alone needs more than the whole \
       budget fails the same way at the write that asked: it has to be rolled back and its work done again in smaller transactions (in OpenCypher, \
       CALL { ... } IN TRANSACTIONS); a commit, a recovery and a replicated change are never refused. The first 256KB a query buffers are not reserved, so \
-      small queries never contend on the budget. When left at the default it is half of the JVM max heap. 0 or a negative \
+      small queries never contend on the budget. When left at the default it is half of the JVM max heap, or of the memory of the machine or container when that is lower. 0 or a negative \
       value disables the budget""",
       Long.class, 0L, null, value -> {
         // Half of the JVM max heap. A JVM that reports no max heap has no half to take.
-        final long maxHeap = Runtime.getRuntime().maxMemory();
+        final long maxHeap = ProcessMemory.usableHeapBytes();
         return maxHeap == Long.MAX_VALUE ? 0L : maxHeap / 2 / 1024 / 1024;
       }),
+
+  QUERY_MEMORY_PRESSURE_THRESHOLD("arcadedb.queryMemoryPressureThreshold", SCOPE.JVM, """
+      Percentage of memory left under which the queries give way to protect the process (issue #16310). The other limits count what the \
+      queries hold; this one looks at what the heap can still take before the machine or the container runs out of memory, which can \
+      happen well before -Xmx when -Xmx is larger than the memory really available: the operating system then kills the process with \
+      no OutOfMemoryError. Nothing happens while the memory available covers everything the heap may still grow by. Below this \
+      percentage a scan asks for a garbage collection, which the JVM would not start before -Xmx, the page cache gives back half of \
+      its memory, the scans read the smallest batches and a parallel scan goes on with one worker. Below half of it the page cache \
+      gives back three quarters, every scan waits for the collection and, unless \
+      arcadedb.queryMaxConcurrent is 0, new requests wait in its queue. Below a quarter of it a scan waits up to one second \
+      for the memory to come back, then its query fails with a QueryHeapBudgetExceededException, which is transient (HTTP answers it with \
+      503). The collection is an explicit one: with a collector that is not concurrent it stops the JVM for its duration, and it is \
+      repeated only when it makes room, otherwise after 5 seconds and 20 times its duration at least; with \
+      -XX:+DisableExplicitGC it does not run and the rest applies. A warning in the log reports these collections and what to change: they \
+      mean that -Xmx is too large for the memory available. A commit, a recovery and a replicated change are never refused. The memory available is known on Linux (where the limit of \
+      the container counts too, and the memory used to cache files is available) and on Windows, not on macOS. 0 disables it""",
+      Integer.class, 30),
 
   QUERY_MAX_CONCURRENT("arcadedb.queryMaxConcurrent", SCOPE.JVM, """
       Maximum number of requests of remote clients (HTTP, Postgres, Bolt, Redis, gRPC, Gremlin Server, MCP, MongoDB) that \
@@ -1334,7 +1352,7 @@ public enum GlobalConfiguration {
         // reference that holds it) and rendering it in a JSON response costs about as much again, so heap/160 keeps
         // the worst case around a quarter of the heap. Never below the 1000000 floor, so the common
         // "UNWIND range(1, 1000000)" data-generation idiom keeps working on small footprints.
-        final long maxHeap = Runtime.getRuntime().maxMemory();
+        final long maxHeap = ProcessMemory.usableHeapBytes();
         if (maxHeap == Long.MAX_VALUE)
           // Heap is unbounded (no -Xmx): keep a conservative cap rather than an effectively unlimited one.
           return 10_000_000L;
@@ -1349,7 +1367,7 @@ public enum GlobalConfiguration {
       materialized view) and the commands of an import are not refused. When left at the default it scales with the JVM max \
       heap: the bytes of the heap divided by 2048, about 1000000 characters with a 2 GB heap. 0 or a negative value disables it""",
       Long.class, 1_000_000L, null, value -> {
-        final long maxHeap = Runtime.getRuntime().maxMemory();
+        final long maxHeap = ProcessMemory.usableHeapBytes();
         // Heap is unbounded (no -Xmx): the limit of a 2 GB heap rather than none
         return maxHeap == Long.MAX_VALUE ? 1_000_000L : Math.max(1L, maxHeap / 2048);
       }),
@@ -1422,7 +1440,7 @@ public enum GlobalConfiguration {
       may always queue one batch, so a full pool slows a parallel scan down without stopping it. A queued row is charged with \
       the whole page image it keeps in the heap, not with the size of its record (issue #15315). When left at the default it is \
       an eighth of the JVM max heap, never below 16 MB nor above 200 MB. 0 or a negative value disables the pool""",
-      Long.class, 200L, null, value -> Math.clamp(Runtime.getRuntime().maxMemory() / 8 / 1024 / 1024, 16L, 200L)),
+      Long.class, 200L, null, value -> Math.clamp(ProcessMemory.usableHeapBytes() / 8 / 1024 / 1024, 16L, 200L)),
 
   QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES("arcadedb.queryParallelScanMaxBatchBytes", SCOPE.DATABASE,
       """
