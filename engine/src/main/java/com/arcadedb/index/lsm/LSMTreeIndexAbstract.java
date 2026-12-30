@@ -729,6 +729,8 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
       // that would extend the same mercy to every other mismatch, silently indexing a non-numeric string under a
       // null LONG key where it has always failed the build.
       convertedKeys[i] = convertKey(database, keys[i], keyTypes[i], typeName, propertyNames, i);
+      if (main != null)
+        convertedKeys[i] = main.getSubMillisKeys().toStoredKey(convertedKeys[i], keyTypes[i], main);
 
       if (convertedKeys[i] instanceof String string && caseInsensitiveKeys != null && i < caseInsensitiveKeys.length
           && caseInsensitiveKeys[i])
@@ -886,6 +888,11 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
       if ((key instanceof Collection || key.getClass().isArray()) && isUndeclaredProperty(database, typeName, propertyNames, keyIndex))
         return Type.canonicalListKey(key);
     }
+    return convertToKeyType(database, key, keyType);
+  }
+
+  /** One key converted to the class of its key type and nothing more: what {@link #convertKey} does to any key but a STRING. */
+  public static Object convertToKeyType(final DatabaseInternal database, final Object key, final byte keyType) {
     final Object converted = Type.convertIndexKeyOrNull(database, key, BinaryTypes.getClassFromType(keyType));
     return switch (keyType) {
       case BinaryTypes.TYPE_DATETIME, BinaryTypes.TYPE_DATETIME_SECOND, BinaryTypes.TYPE_DATETIME_MICROS, BinaryTypes.TYPE_DATETIME_NANOS ->

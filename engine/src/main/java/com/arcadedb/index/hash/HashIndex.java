@@ -41,6 +41,7 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.IntegralKeyBound;
 import com.arcadedb.index.PendingIndexRemovals;
 import com.arcadedb.index.StaleIndexException;
+import com.arcadedb.index.SubMillisKeys;
 import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
@@ -117,6 +118,8 @@ public class HashIndex implements IndexInternal {
   private volatile boolean                     canonicalKeysChangePending;
   // The warning that an index with legacy keys answers apart a number its canonical key would not was logged already
   private volatile boolean                     legacyKeysWarned;
+  // Whether the DATETIME_MICROS and DATETIME_NANOS keys keep every digit of the record (issue #16039)
+  private final SubMillisKeys                  subMillisKeys = new SubMillisKeys();
 
   // ─── FACTORY HANDLERS ────────────────────────────────────
 
@@ -549,6 +552,7 @@ public class HashIndex implements IndexInternal {
 
     // #14794: the entry an older build wrote has no marker, and its entries may still spell a key as that build did
     canonicalKeys = indexJSON.getBoolean(LSMTreeIndex.CANONICAL_KEYS, false);
+    subMillisKeys.load(indexJSON);
     updateCaseInsensitiveKeys();
   }
 
@@ -566,6 +570,12 @@ public class HashIndex implements IndexInternal {
    */
   public void markKeysCanonical() {
     canonicalKeys = true;
+    subMillisKeys.markComplete();
+  }
+
+  /** See {@link SubMillisKeys}. */
+  public SubMillisKeys getSubMillisKeys() {
+    return subMillisKeys;
   }
 
   /**
@@ -903,6 +913,7 @@ public class HashIndex implements IndexInternal {
       json.put("collations", metadata.collations);
     if (canonicalKeys)
       json.put(LSMTreeIndex.CANONICAL_KEYS, true);
+    subMillisKeys.save(json, getBinaryKeyTypes());
     return json;
   }
 
@@ -1013,9 +1024,10 @@ public class HashIndex implements IndexInternal {
         // continue (issue #8090, which made convert() itself strict). Every other mismatch still fails the build.
         // The same conversion as the LSM_TREE index: on a STRING key of a property whose values keep their own types, 2 and
         // 2.0 are one key (issue #14794)
-        convertedKeys[i] = BinaryComparator.canonicalizeForByteEquality(canonical ?
+        final Object converted = canonical ?
             LSMTreeIndexAbstract.convertKey(getDatabase(), keys[i], keyTypes[i], meta.typeName, meta.propertyNames, i) :
-            legacyConvertKey(keys[i], keyTypes[i], meta, i));
+            legacyConvertKey(keys[i], keyTypes[i], meta, i);
+        convertedKeys[i] = BinaryComparator.canonicalizeForByteEquality(subMillisKeys.toStoredKey(converted, keyTypes[i], this));
 
         // Fold CI-collated String components the same way LSMTreeIndexAbstract#convertKeysToDeclaredTypes does, so
         // writes and lookups agree on the same key: HashIndexBucket has no collation concept of its own (#7766).
@@ -1048,7 +1060,7 @@ public class HashIndex implements IndexInternal {
    * warning says the index answers 2 and 2.0 apart until it is rebuilt; after that the check is not made again.
    */
   private Object legacyConvertKey(final Object key, final byte keyType, final IndexMetadata meta, final int keyIndex) {
-    final Object converted = Type.convertIndexKeyOrNull(getDatabase(), key, BinaryTypes.getClassFromType(keyType));
+    final Object converted = LSMTreeIndexAbstract.convertToKeyType(getDatabase(), key, keyType);
     if (!legacyKeysWarned && keyType == BinaryTypes.TYPE_STRING && (key instanceof Double || key instanceof Float
         || key instanceof BigDecimal || key instanceof Collection || key.getClass().isArray()) && !Objects.equals(converted,
         LSMTreeIndexAbstract.convertKey(getDatabase(), key, keyType, meta.typeName, meta.propertyNames, keyIndex))) {

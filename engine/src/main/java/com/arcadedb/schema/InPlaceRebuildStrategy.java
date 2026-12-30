@@ -30,6 +30,7 @@ import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.SubMillisKeys;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.index.geospatial.LSMTreeGeoIndex;
@@ -88,6 +89,16 @@ abstract class InPlaceRebuildStrategy {
    */
   String refusal(final IndexInternal index) {
     return null;
+  }
+
+  /**
+   * An index that cuts its keys to milliseconds (issue #16039) serves lookups and writes with cut keys until every bucket was swapped,
+   * so a rebuild in place would have to convert keys in two ways at once: it is created again, with complete keys from the start.
+   */
+  static String refusalOfCutKeys(final IndexInternal index, final SubMillisKeys keys) {
+    return keys.isCutting(index.getBinaryKeyTypes()) ?
+        "the keys of the index '" + index.getName() + "' are cut to milliseconds, which REBUILD INDEX ends by creating it again" :
+        null;
   }
 
   /**
@@ -186,6 +197,11 @@ abstract class InPlaceRebuildStrategy {
     }
 
     @Override
+    String refusal(final IndexInternal index) {
+      return refusalOfCutKeys(index, ((LSMTreeIndex) index).getSubMillisKeys());
+    }
+
+    @Override
     LSMTreeIndex lsmTreeOf(final IndexInternal index) {
       return (LSMTreeIndex) index;
     }
@@ -208,7 +224,7 @@ abstract class InPlaceRebuildStrategy {
     @Override
     void afterBucketIndexRebuilt(final DatabaseInternal database, final IndexInternal index) {
       final LSMTreeIndex lsmTree = (LSMTreeIndex) index;
-      if (!lsmTree.mayHoldLegacyKeys())
+      if (!lsmTree.mayHoldLegacyKeys() && !lsmTree.getSubMillisKeys().isUnmarked(lsmTree.getBinaryKeyTypes()))
         return;
       database.getSchema().getEmbedded().recordChange(lsmTree::markKeysCanonical);
     }
@@ -330,7 +346,9 @@ abstract class InPlaceRebuildStrategy {
     @Override
     String refusal(final IndexInternal index) {
       final List<String> problems = index.checkIntegrity();
-      return problems.isEmpty() ? null : "the file of the hash index '" + index.getName() + "' is damaged: " + problems.getFirst();
+      if (!problems.isEmpty())
+        return "the file of the hash index '" + index.getName() + "' is damaged: " + problems.getFirst();
+      return refusalOfCutKeys(index, ((HashIndex) index).getSubMillisKeys());
     }
 
     @Override
@@ -383,7 +401,7 @@ abstract class InPlaceRebuildStrategy {
     @Override
     void afterBucketIndexRebuilt(final DatabaseInternal database, final IndexInternal index) {
       final HashIndex hashIndex = (HashIndex) index;
-      if (hashIndex.takeCanonicalKeysChange())
+      if (hashIndex.takeCanonicalKeysChange() || hashIndex.getSubMillisKeys().isUnmarked(hashIndex.getBinaryKeyTypes()))
         database.getSchema().getEmbedded().recordChange(hashIndex::markKeysCanonical);
     }
 
