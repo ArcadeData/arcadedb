@@ -60,6 +60,7 @@ import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 
 public class TransactionManager {
@@ -134,6 +135,8 @@ public class TransactionManager {
   // transactions open across them
   private final AtomicLong                   indexRegistrationSequence = new AtomicLong();
   private final Map<String, Long>            indexRegisteredAt   = new ConcurrentHashMap<>();
+  // While a schema load publishes indexes it binds for the first time, see indexesBeingRegistered() (#16289)
+  private volatile boolean                   registeringIndexes;
   // The number the last change of the partitioning of a type took from the sequence above (#16118)
   private volatile long                      lastPartitioningChange;
   // #14770: the sequence of the last constraint declared on a property, see constraintDeclared()
@@ -483,6 +486,16 @@ public class TransactionManager {
   }
 
   /**
+   * {@link #getIndexRegistrationSequence()} for a transaction that begins. One that begins while a schema load publishes new indexes
+   * counts as older than them (issue #16289): it can write before they are published and read after.
+   */
+  public long getIndexRegistrationSequenceAtBegin() {
+    // The sequence first: read after the announcement moved it, the flag is still up or the end of the publication moves it again
+    final long sequence = indexRegistrationSequence.get();
+    return registeringIndexes ? sequence - 1 : sequence;
+  }
+
+  /**
    * Called once a bucket index is bound to its type and so staged by every write that follows, under the schema's write lock. AFTER
    * the binding and not before: a transaction that began between the two would otherwise hold the new sequence, save its record
    * without the index there to queue an entry, and never learn at its commit that it owes one.
@@ -493,6 +506,49 @@ public class TransactionManager {
    */
   public void indexRegistered(final String indexName) {
     indexRegisteredAt.put(indexName, indexRegistrationSequence.incrementAndGet());
+  }
+
+  /**
+   * Called by a schema load right BEFORE it publishes bucket indexes it binds to their type for the first time: the way a replica gets
+   * the indexes its leader creates (issue #16289). {@link #indexRegistered} is enough on the node that runs the {@code CREATE INDEX}
+   * because the database write lock keeps the readers out until it is done. A load publishes under the readers and the writers, so until
+   * {@link #indexesRegistered} every transaction that wrote to the bucket of one of these indexes counts as having written before it.
+   */
+  public void indexesBeingRegistered(final Collection<String> indexNames) {
+    registeringIndexes = true;
+    for (final String indexName : indexNames)
+      indexRegisteredAt.put(indexName, Long.MAX_VALUE);
+    indexRegistrationSequence.incrementAndGet();
+  }
+
+  /**
+   * Called once the indexes given to {@link #indexesBeingRegistered} are published, or are not going to be.
+   *
+   * @param published tells whether an index of that name is there now
+   */
+  public void indexesRegistered(final Collection<String> indexNames, final Predicate<String> published) {
+    for (final String indexName : indexNames)
+      if (published.test(indexName))
+        indexRegistered(indexName);
+      else
+        indexUnregistered(indexName);
+    registeringIndexes = false;
+  }
+
+  /**
+   * Called when a schema load finds an index under another name than the previous load did: the new name has the registration too, and
+   * the old one keeps it for the readers of the previous schema, until {@link #retainIndexRegistrations}.
+   */
+  public void indexRenamedByLoad(final String oldName, final String newName) {
+    final Long sequence = indexRegisteredAt.get(oldName);
+    if (sequence != null)
+      indexRegisteredAt.put(newName, sequence);
+  }
+
+  /** Called when a schema load replaced the schema: forgets the registrations of the indexes that are gone. */
+  public void retainIndexRegistrations(final Predicate<String> exists) {
+    if (!indexRegisteredAt.isEmpty())
+      indexRegisteredAt.keySet().removeIf(exists.negate());
   }
 
   /**

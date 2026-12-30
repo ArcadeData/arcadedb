@@ -144,6 +144,7 @@ import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.logging.Level;
@@ -325,6 +326,11 @@ public class LocalSchema implements Schema {
    * {@code readConfiguration()} used to do to types a concurrent reader could still be holding.
    */
   private             Map<String, LocalDocumentType>         supersededTypes;
+  /**
+   * The bucket indexes the load in flight has announced to the open transactions, see {@link #announceNewIndexes()}, and
+   * {@code null} otherwise. Only the staging thread touches it.
+   */
+  private             Set<String>                            announcedIndexes;
 
   /**
    * The bucket-id maps a load has derived from {@link #stagedTypes}, held back with it (PR #8001 review).
@@ -1043,6 +1049,9 @@ public class LocalSchema implements Schema {
     if (!isStagingPublication())
       return;
 
+    // Before anything of the new generation is reachable, and while what it replaces still is
+    announceNewIndexes();
+
     // The file-id slots first of all (issue #7962): a component resolvable by NAME whose file id still answers with
     // the previous generation - or with nothing - is the mismatch this ordering exists to rule out. Nothing
     // resolves the other way round, so no reader can be caught between the two.
@@ -1167,6 +1176,7 @@ public class LocalSchema implements Schema {
         stagedBucketId2TypeMap != null ? stagedBucketId2TypeMap : previous.bucketId2TypeMap(),
         stagedBucketId2InvolvedTypeMap != null ? stagedBucketId2InvolvedTypeMap : previous.bucketId2InvolvedTypeMap());
     publishedFromStaging = publishedTypes;
+    registerAnnouncedIndexes();
     // ...and after it, for the records saved in between, validated against the previous generation
     if (declarationsChanged)
       takeDeclarationSequences(superseded, publishedTypes);
@@ -1223,6 +1233,100 @@ public class LocalSchema implements Schema {
     // do it while this publication still holds the window open
     if (namesToWarm != null)
       requestWarmUpOf(namesToWarm, warmUpDelayMs);
+  }
+
+  /**
+   * Tells the open transactions of the bucket indexes this load is about to publish that were bound to no type so far (issue #16289).
+   * That is how a replica gets the indexes its leader creates, and what a transaction open here wrote to their buckets has no entry in
+   * them, exactly as on the leader when {@code createBucketIndex} binds one (issues #10588 and #14689).
+   * <p>
+   * Not the others: a load binds every index of the schema again, and an index taken for a new one is hidden from every transaction
+   * that wrote to its bucket. An index is the one the previous generation had when it has its name, or a file of it: a rename of its type
+   * changes the names of the files, a compaction the files, and with them the name of a vector index. Nor an index on a bucket the
+   * previous generation did not have, which no open transaction can have written to: a type created with its indexes, and the first load
+   * of a database, announce nothing.
+   */
+  private void announceNewIndexes() {
+    final Map<String, LocalDocumentType> previousTypes = supersededTypes;
+    if (previousTypes == null || previousTypes.isEmpty())
+      return;
+
+    final Map<Integer, LocalDocumentType> previousOwners = published.bucketId2TypeMap();
+    List<IndexInternal> candidates = null;
+    for (final LocalDocumentType type : stagedTypes.values())
+      for (final Map.Entry<Integer, List<IndexInternal>> onBucket : type.bucketIndexesByBucket.entrySet()) {
+        final int bucketId = onBucket.getKey();
+        if (files.get(bucketId) == null)
+          continue;
+        final LocalDocumentType previousOwner = previousOwners.get(bucketId);
+        final List<IndexInternal> previous = previousOwner != null ? previousOwner.bucketIndexesByBucket.get(bucketId) : null;
+        for (final IndexInternal index : onBucket.getValue())
+          if (previous == null || !containsIndexNamed(previous, index.getName())) {
+            if (candidates == null)
+              candidates = new ArrayList<>();
+            candidates.add(index);
+          }
+      }
+    if (candidates == null)
+      return;
+
+    // Rare from here on: the change created an index, renamed one, or moved a bucket to another type
+    final Set<String> previousNames = new HashSet<>();
+    final Map<Integer, String> previousNameByFile = new HashMap<>();
+    for (final LocalDocumentType type : previousTypes.values())
+      for (final List<IndexInternal> onBucket : type.bucketIndexesByBucket.values())
+        for (final IndexInternal index : onBucket) {
+          previousNames.add(index.getName());
+          for (final Integer fileId : index.getFileIds())
+            previousNameByFile.put(fileId, index.getName());
+        }
+    if (stagedMembers != null)
+      for (final Map.Entry<Integer, Integer> migration : stagedMembers.migratedFileIds.entrySet()) {
+        final String previousName = previousNameByFile.get(migration.getKey());
+        if (previousName != null)
+          previousNameByFile.putIfAbsent(migration.getValue(), previousName);
+      }
+
+    final TransactionManager transactionManager = database.getTransactionManager();
+    final Set<String> newIndexes = new HashSet<>();
+    for (final IndexInternal index : candidates) {
+      final String name = index.getName();
+      if (previousNames.contains(name))
+        continue;
+      String previousName = null;
+      for (final Integer fileId : index.getFileIds())
+        if (previousName == null)
+          previousName = previousNameByFile.get(fileId);
+      if (previousName != null)
+        transactionManager.indexRenamedByLoad(previousName, name);
+      else
+        newIndexes.add(name);
+    }
+
+    if (!newIndexes.isEmpty()) {
+      announcedIndexes = newIndexes;
+      transactionManager.indexesBeingRegistered(newIndexes);
+    }
+  }
+
+  private static boolean containsIndexNamed(final List<IndexInternal> indexes, final String name) {
+    for (final IndexInternal index : indexes)
+      if (index.getName().equals(name))
+        return true;
+    return false;
+  }
+
+  /**
+   * Registers the indexes {@link #announceNewIndexes()} announced, once every write queues its entry for them, and forgets the ones the
+   * new generation does not have.
+   */
+  private void registerAnnouncedIndexes() {
+    final TransactionManager transactionManager = database.getTransactionManager();
+    final Set<String> announced = announcedIndexes;
+    announcedIndexes = null;
+    if (announced != null)
+      transactionManager.indexesRegistered(announced, indexMap::containsKey);
+    transactionManager.retainIndexRegistrations(indexMap::containsKey);
   }
 
   /**
@@ -1346,6 +1450,10 @@ public class LocalSchema implements Schema {
   private void endStagedPublication() {
     if (!isStagingPublication())
       return;
+
+    // A publication that failed half way: whatever it left reachable is registered, and nothing stays announced
+    if (announcedIndexes != null)
+      registerAnnouncedIndexes();
 
     stagedBucketMap.clear();
     // Dropping the overlay IS the file-id rollback for the incremental path (issue #7962): nothing it built ever
@@ -5210,6 +5318,22 @@ public class LocalSchema implements Schema {
 
     for (final IndexInternal index : owed)
       IndexBuildCallerChanges.apply(database, tx, index, null, 0L);
+  }
+
+  /**
+   * Whether a bucket index bound after {@code sequence}, whose registration is one of {@code registrations}, has that name or belongs to
+   * the type index that has it: a duplicate names either.
+   */
+  public boolean isIndexRegisteredSince(final String indexName, final long sequence, final LongPredicate registrations) {
+    for (final Map.Entry<String, Long> registration : database.getTransactionManager().getIndexesRegisteredSince(sequence).entrySet())
+      if (registrations.test(registration.getValue())) {
+        if (registration.getKey().equals(indexName))
+          return true;
+        final IndexInternal index = lookupIndex(registration.getKey());
+        if (index != null && index.getTypeIndex() != null && index.getTypeIndex().getName().equals(indexName))
+          return true;
+      }
+    return false;
   }
 
   /** Whether one of the indexes bound after {@code sequence} is hidden from the transaction, see {@link TransactionContext#isIndexHidden}. */
