@@ -388,9 +388,9 @@ abstract class InPlaceRebuildStrategy {
     }
 
     /**
-     * A hash index has no order to walk, so each key of a record is looked up in the bucket indexes after the one of its record: a
-     * key another bucket also holds is confirmed against every bucket index before it is refused, since a commit can move a key
-     * between two records while the walk runs.
+     * A hash index has no order to walk, so each key of a record, as the index stores it, is looked up in the bucket indexes after
+     * the one of its record: a key another bucket also holds is confirmed against every bucket index before it is refused, since a
+     * commit can move a key between two records while the walk runs.
      */
     @Override
     void verifyUniqueAcrossBuckets(final DatabaseInternal database, final TypeIndex typeIndex, final int maxAttempts) {
@@ -401,13 +401,14 @@ abstract class InPlaceRebuildStrategy {
           final HashIndex hashIndex = (HashIndex) onBuckets[i];
           database.scanBucket(database.getSchema().getBucketById(hashIndex.getAssociatedBucketId()).getName(), record -> {
             final RID rid = record.getIdentity();
-            database.getIndexer().forEachIndexKey(hashIndex, (Document) record, keys -> {
+            database.getIndexer().forEachIndexKey(hashIndex, (Document) record, recordKeys -> {
+              final Object[] keys = hashIndex.convertStoredKeys(recordKeys, rid);
               if (LSMTreeIndexAbstract.isKeyNull(keys))
                 return;
               for (int j = from + 1; j < onBuckets.length; j++) {
                 final RID other = firstHolder(onBuckets[j], keys);
                 if (other != null && !other.equals(rid) && isHeldByMoreThanOneRecord(onBuckets, keys))
-                  throw new DuplicatedKeyException(typeIndex.getName(), Arrays.toString(keys), other);
+                  throw new DuplicatedKeyException(typeIndex.getName(), Arrays.toString(recordKeys), other);
               }
             });
             return true;
