@@ -18,9 +18,15 @@
  */
 package com.arcadedb.query.opencypher.planner;
 
+import com.arcadedb.query.opencypher.ast.ArithmeticExpression;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
+import com.arcadedb.query.opencypher.ast.BooleanWrapperExpression;
 import com.arcadedb.query.opencypher.ast.CallClause;
+import com.arcadedb.query.opencypher.ast.CaseAlternative;
+import com.arcadedb.query.opencypher.ast.CaseExpression;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
+import com.arcadedb.query.opencypher.ast.CollectExpression;
+import com.arcadedb.query.opencypher.ast.ComparisonExpressionWrapper;
 import com.arcadedb.query.opencypher.ast.CountExpression;
 import com.arcadedb.query.opencypher.ast.CreateClause;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
@@ -30,10 +36,19 @@ import com.arcadedb.query.opencypher.ast.ExistsExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.ForeachClause;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
+import com.arcadedb.query.opencypher.ast.ListComprehensionExpression;
+import com.arcadedb.query.opencypher.ast.ListExpression;
+import com.arcadedb.query.opencypher.ast.ListIndexExpression;
+import com.arcadedb.query.opencypher.ast.ListPredicateExpression;
+import com.arcadedb.query.opencypher.ast.ListSliceExpression;
+import com.arcadedb.query.opencypher.ast.LiteralExpression;
+import com.arcadedb.query.opencypher.ast.LoadCSVClause;
+import com.arcadedb.query.opencypher.ast.MapExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.MergeClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.PathPattern;
+import com.arcadedb.query.opencypher.ast.PatternComprehensionExpression;
 import com.arcadedb.query.opencypher.ast.PatternPredicateExpression;
 import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
@@ -46,6 +61,7 @@ import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -53,15 +69,16 @@ import java.util.Map;
 import java.util.function.Predicate;
 
 /**
- * Tells whether the body of a {@code CALL { ... }} can delete a node that a read ahead of the subquery has not come to (issue #16290).
- * It follows each name of the body from the pattern that finds a node to the DELETE, through the {@code WITH}, the lists and the
- * nested bodies in between.
+ * Tells whether a clause that deletes can delete a node that a read ahead of it has not come to: a {@code CALL { ... }} whose body does
+ * (issue #16290), a FOREACH or a DELETE (issue #16295). It follows each name from the pattern that finds a node to the DELETE, through
+ * the {@code WITH}, the lists and the nested bodies in between. The pattern can be a clause of the body, or be inside an expression of
+ * any clause up to the one that deletes: a pattern comprehension, a {@code COLLECT { ... }}.
  * <p>
- * What the body imports is taken for the row's own, which has been read: {@code CALL (n) { DETACH DELETE n }} streams. A node the
- * body finds is weighed by the labels it is found with, and one it finds with no label can be any node. The exception is a node it
- * reaches from the row in a subquery IN TRANSACTIONS: the barrier holds every row and fails past a limit, which would stop a purge in
- * batches ({@code MATCH (u:User) CALL (u) { MATCH (u)-[:POSTED]->(p) DETACH DELETE p, u } IN TRANSACTIONS}) for a conflict most of
- * them do not have.
+ * What a MATCH ahead of the clause binds is taken for the row's own, which has been read: {@code CALL (n) { DETACH DELETE n }} streams.
+ * Where that is not so, because the MATCH can bind the node again, {@code EagerBarriers} decides. A node found any other way is weighed
+ * by the labels it is found with, and one found with no label can be any node. The exception is a node reached from the row in a
+ * subquery IN TRANSACTIONS: the barrier holds every row and fails past a limit, which would stop a purge in batches ({@code MATCH
+ * (u:User) CALL (u) { MATCH (u)-[:POSTED]->(p) DETACH DELETE p, u } IN TRANSACTIONS}) for a conflict most of them do not have.
  */
 final class SubqueryDeletionAnalyzer {
   /** What a name can hold. */
@@ -75,7 +92,7 @@ final class SubqueryDeletionAnalyzer {
   }
 
   /**
-   * What a name of the body is bound to.
+   * What a name is bound to.
    *
    * @param holds      what it can hold
    * @param fromTheRow whether it was reached from the row, or came with it
@@ -86,26 +103,65 @@ final class SubqueryDeletionAnalyzer {
 
   private static final Binding OF_THE_ROW = new Binding(Holds.NOTHING_IN_FLIGHT, true, false);
 
+  private final Predicate<NodePattern> sharesNodesWithAMatch;
   private final Predicate<NodePattern> sharesNodesWithARead;
   private final boolean                inBatches;
+  // Whether the walk is still in the clauses ahead of the one that deletes
+  private       boolean                aheadOfTheDelete    = false;
   private       boolean                deletesNodeInFlight = false;
 
   /**
-   * @param sharesNodesWithARead whether a node of the labels of a pattern can be one a read in flight has not come to
-   * @param inBatches            whether the subquery runs IN TRANSACTIONS
+   * @param sharesNodesWithAMatch whether a node of the labels of a pattern can be one a MATCH in flight has not come to: what a node an
+   *                              expression ahead of the clause found is weighed with
+   * @param sharesNodesWithARead  the same for any read in flight, an expression among them: what a node the clause itself finds is
+   *                              weighed with
+   * @param inBatches             whether the clause is a subquery that runs IN TRANSACTIONS
    */
-  SubqueryDeletionAnalyzer(final Predicate<NodePattern> sharesNodesWithARead, final boolean inBatches) {
+  SubqueryDeletionAnalyzer(final Predicate<NodePattern> sharesNodesWithAMatch, final Predicate<NodePattern> sharesNodesWithARead,
+      final boolean inBatches) {
+    this.sharesNodesWithAMatch = sharesNodesWithAMatch;
     this.sharesNodesWithARead = sharesNodesWithARead;
     this.inBatches = inBatches;
   }
 
-  /** @param boundVariables the names bound ahead of the subquery */
-  boolean deletesNodeInFlight(final SubqueryClause subquery, final Iterable<String> boundVariables) {
-    final Map<String, Binding> outer = new HashMap<>();
-    for (final String name : boundVariables)
-      outer.put(name, OF_THE_ROW);
-    observeSubquery(subquery, outer);
+  /**
+   * @param clauses     the clauses of the statement
+   * @param index       the one among them that deletes
+   * @param seededNames the names bound ahead of the first clause, for the body of a subquery
+   */
+  boolean deletesNodeInFlight(final List<ClauseEntry> clauses, final int index, final Iterable<String> seededNames) {
+    final Map<String, Binding> scope = new HashMap<>();
+    bindToTheRow(seededNames, scope);
+    aheadOfTheDelete = true;
+    for (int i = 0; i < index; i++) {
+      final ClauseEntry entry = clauses.get(i);
+      if (entry.getType() == ClauseEntry.ClauseType.MATCH)
+        bindMatched(entry.getTypedClause(), scope);
+      else
+        observeClauses(List.of(entry), scope);
+      // a WITH that does not list a name seeded into a body leaves it readable
+      if (entry.getType() == ClauseEntry.ClauseType.WITH)
+        bindToTheRow(seededNames, scope);
+    }
+    aheadOfTheDelete = false;
+    // what an earlier clause deletes was weighed when that clause was planned
+    deletesNodeInFlight = false;
+    observeClauses(List.of(clauses.get(index)), scope);
     return deletesNodeInFlight;
+  }
+
+  private static void bindToTheRow(final Iterable<String> names, final Map<String, Binding> scope) {
+    for (final String name : names)
+      scope.putIfAbsent(name, OF_THE_ROW);
+  }
+
+  /** Binds the names of a MATCH ahead of the clause that deletes. One an expression bound before stays what it was, or takes the label. */
+  private void bindMatched(final MatchClause match, final Map<String, Binding> scope) {
+    bindToTheRow(MatchSegment.variablesOf(List.of(match)), scope);
+    bindFound(match.getPathPatterns(), scope);
+    for (final PathPattern pattern : match.getPathPatterns())
+      if (pattern.hasPathVariable())
+        scope.put(pattern.getPathVariable(), OF_THE_ROW);
   }
 
   /** Walks the body of a subquery and adds the names it returns to {@code outer}. */
@@ -119,14 +175,19 @@ final class SubqueryDeletionAnalyzer {
         else
           imported.put(name, outer.getOrDefault(name, OF_THE_ROW));
 
-    final CypherStatement body = subquery.getInnerStatement();
     final Map<String, Binding> returned = new HashMap<>();
+    if (subquery.getInnerStatement() != null)
+      observeBranches(subquery.getInnerStatement(), imports == null ? outer : null, imported, returned);
+    outer.putAll(returned);
+  }
+
+  private void observeBranches(final CypherStatement body, final Map<String, Binding> importable, final Map<String, Binding> imported,
+      final Map<String, Binding> returned) {
     if (body instanceof UnionStatement union)
       for (final CypherStatement branch : union.getLeafQueries())
-        observeBody(branch, imports == null ? outer : null, imported, returned);
-    else if (body != null)
-      observeBody(body, imports == null ? outer : null, imported, returned);
-    outer.putAll(returned);
+        observeBody(branch, importable, imported, returned);
+    else
+      observeBody(body, importable, imported, returned);
   }
 
   /** @param importable the names a WITH that opens the body imports, or null when the subquery lists what it imports */
@@ -165,6 +226,7 @@ final class SubqueryDeletionAnalyzer {
         scope.clear();
         scope.putAll(projected);
       }
+      case LOAD_CSV -> scope.put(entry.<LoadCSVClause>getTypedClause().getVariable(), OF_THE_ROW);
       case CALL -> {
         final CallClause call = entry.getTypedClause();
         if (call.isYieldAll())
@@ -208,11 +270,93 @@ final class SubqueryDeletionAnalyzer {
     return result;
   }
 
-  /** What an expression can answer: what the names it reads hold, and what the patterns in it find. */
+  /** What an expression can answer: what the names it answers hold, and what the patterns in it find. */
   private Binding of(final Expression expression, final Map<String, Binding> scope) {
-    if (expression instanceof VariableExpression variable)
-      return scope.getOrDefault(variable.getVariableName(), unknown());
+    return switch (expression) {
+      case VariableExpression variable -> scope.getOrDefault(variable.getVariableName(), unknown());
+      case PatternComprehensionExpression comprehension -> {
+        final Map<String, Binding> inner = new HashMap<>(scope);
+        final PathPattern pattern = comprehension.getPathPattern();
+        final boolean fromTheRow = startsFromTheRow(pattern, inner);
+        final Holds found = bindFound(pattern, fromTheRow, inner);
+        if (comprehension.getPathVariable() != null) {
+          Holds path = found;
+          for (final NodePattern node : pattern.getNodes())
+            if (node.getVariable() != null)
+              path = worse(path, inner.get(node.getVariable()).holds());
+          inner.put(comprehension.getPathVariable(), new Binding(path, fromTheRow, false));
+        }
+        yield of(comprehension.getMapExpression(), inner);
+      }
+      case CollectExpression collect when collect.getParsedSubquery() != null -> {
+        final Map<String, Binding> returned = new HashMap<>();
+        observeBranches(collect.getParsedSubquery(), null, scope, returned);
+        yield returned.isEmpty() ? unknown() : any(returned.values());
+      }
+      case CaseExpression choice -> {
+        Binding binding = choice.getElseExpression() != null ? of(choice.getElseExpression(), scope) : OF_THE_ROW;
+        for (final CaseAlternative alternative : choice.getAlternatives())
+          binding = either(binding, of(alternative.getThenExpression(), scope));
+        yield binding;
+      }
+      case ListExpression list -> anyOf(list.getElements(), scope);
+      case MapExpression map -> anyOf(map.getEntries().values(), scope);
+      case ListIndexExpression element -> of(element.getListExpression(), scope);
+      case ListSliceExpression slice -> of(slice.getListExpression(), scope);
+      case ArithmeticExpression sum -> either(of(sum.getLeft(), scope), of(sum.getRight(), scope));
+      case ListComprehensionExpression comprehension -> {
+        final Binding element = of(comprehension.getListExpression(), scope);
+        if (comprehension.getMapExpression() == null)
+          yield element;
+        final Map<String, Binding> inner = new HashMap<>(scope);
+        inner.put(comprehension.getVariable(), element);
+        yield of(comprehension.getMapExpression(), inner);
+      }
+      case FunctionCallExpression call -> of(call, scope);
+      // a condition or a count hands on no node, whatever it reads
+      case ExistsExpression exists -> OF_THE_ROW;
+      case CountExpression count -> OF_THE_ROW;
+      case BooleanWrapperExpression condition -> OF_THE_ROW;
+      case ComparisonExpressionWrapper comparison -> OF_THE_ROW;
+      case ListPredicateExpression predicate -> OF_THE_ROW;
+      case LiteralExpression literal -> OF_THE_ROW;
+      case null, default -> ofAnyOther(expression, scope);
+    };
+  }
 
+  private Binding of(final FunctionCallExpression call, final Map<String, Binding> scope) {
+    final String qualified = call.getFunctionName().toLowerCase(Locale.ROOT);
+    final Binding arguments = anyOf(call.getArguments(), scope);
+    // rel.endNode() and path.elements() are the functions of their last name
+    return switch (qualified.substring(qualified.lastIndexOf('.') + 1)) {
+      case "size", "length", "id", "elementid", "labels", "type", "count", "exists", "isempty" -> OF_THE_ROW;
+      case "startnode", "endnode", "nodes", "elements" ->
+        arguments.holds() == Holds.NOTHING_IN_FLIGHT ? arguments : new Binding(Holds.NODE_IN_FLIGHT, arguments.fromTheRow(), false);
+      // the relationships of a path with such a node are relationships
+      case "relationships" -> arguments.holds() == Holds.NODE_IN_FLIGHT ?
+          new Binding(Holds.RELATIONSHIP_TO_IT, arguments.fromTheRow(), false) : arguments;
+      default -> arguments;
+    };
+  }
+
+  private Binding anyOf(final Collection<Expression> expressions, final Map<String, Binding> scope) {
+    final List<Binding> bindings = new ArrayList<>(expressions.size());
+    for (final Expression expression : expressions)
+      bindings.add(of(expression, scope));
+    return any(bindings);
+  }
+
+  private static Binding any(final Collection<Binding> bindings) {
+    Binding binding = OF_THE_ROW;
+    for (final Binding other : bindings)
+      binding = either(binding, other);
+    return binding;
+  }
+
+  /** An expression {@link #of(Expression, Map)} does not take apart: it can answer all that the names in it hold and its patterns find. */
+  private Binding ofAnyOther(final Expression expression, final Map<String, Binding> scope) {
+    if (expression == null)
+      return unknown();
     final Finder finder = new Finder(scope);
     CypherExpressionWalker.walk(expression, finder);
     if (finder.found == Holds.NODE_IN_FLIGHT)
@@ -226,10 +370,6 @@ final class SubqueryDeletionAnalyzer {
         binding = either(binding, scope.get(name));
     if (binding.holds() == Holds.RELATIONSHIP_TO_IT && finder.readsEnds)
       return new Binding(Holds.NODE_IN_FLIGHT, binding.fromTheRow(), false);
-    // the relationships of a path with such a node are relationships
-    if (binding.holds() == Holds.NODE_IN_FLIGHT && expression instanceof FunctionCallExpression call
-        && "relationships".equalsIgnoreCase(call.getFunctionName()))
-      return new Binding(Holds.RELATIONSHIP_TO_IT, binding.fromTheRow(), false);
     return binding;
   }
 
@@ -262,7 +402,7 @@ final class SubqueryDeletionAnalyzer {
         nodes.add(bound.holds());
         continue;
       }
-      final Holds holds = !labelled ? unlabelled : sharesNodesWithARead.test(node) ? Holds.NODE_IN_FLIGHT : Holds.NOTHING_IN_FLIGHT;
+      final Holds holds = !labelled ? unlabelled : sharesNodes(node) ? Holds.NODE_IN_FLIGHT : Holds.NOTHING_IN_FLIGHT;
       found = worse(found, holds);
       nodes.add(holds);
       if (node.getVariable() != null)
@@ -318,13 +458,18 @@ final class SubqueryDeletionAnalyzer {
     }
   }
 
+  private boolean sharesNodes(final NodePattern node) {
+    return (aheadOfTheDelete ? sharesNodesWithAMatch : sharesNodesWithARead).test(node);
+  }
+
   /** What a name that says nothing of the node it holds is taken for. */
   private Binding unknown() {
     return new Binding(inBatches ? Holds.NOTHING_IN_FLIGHT : Holds.NODE_IN_FLIGHT, true, false);
   }
 
   private static Binding either(final Binding one, final Binding other) {
-    return new Binding(worse(one.holds(), other.holds()), one.fromTheRow() && other.fromTheRow(), false);
+    return new Binding(worse(one.holds(), other.holds()), one.fromTheRow() && other.fromTheRow(),
+        one.unlabelled() || other.unlabelled());
   }
 
   private static Holds worse(final Holds one, final Holds other) {

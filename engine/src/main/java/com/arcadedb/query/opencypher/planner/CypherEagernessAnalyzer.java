@@ -125,8 +125,9 @@ import java.util.function.Predicate;
  * eager would hold every matched vertex in memory to buy nothing this issue can demonstrate. What it is weighed against is
  * the clause that comes after it (issue #14502): a read that starts after the DELETE ({@link #needsBarrierForDeletedReads}) must
  * not see the nodes the rows not pulled yet had not deleted, and a DELETE after a MERGE ({@link #needsBarrierAfterMerge(DeleteClause)})
- * must not remove what the MERGE of the next row looks up. The exception is a {@code CALL { ... }} body that deletes a node it found
- * itself, which can be one the enumeration has not come to (issue #16290, see {@link #deletesNodeInFlight}).
+ * must not remove what the MERGE of the next row looks up. The exception is a node that something else than the
+ * enumeration found, which can be one it has not come to: a clause of a {@code CALL { ... }} body (issue #16290), or an expression such
+ * as a pattern comprehension (issue #16295). See {@link #deletesNodeInFlight}.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -142,6 +143,9 @@ public final class CypherEagernessAnalyzer {
   // the a of WHERE NOT (a)-[:R]->(:C) is no read of any node. The second one is a read that starts at such a node (issue #16290)
   private       boolean     readsAnyOtherNode      = false;
   private       boolean     scansAnyOtherNode      = false;
+  // The labels among readNodeLabels that a MATCH reads, as opposed to an expression of another clause (issue #16295)
+  private final Set<String> matchedNodeLabels      = new HashSet<>();
+  private       boolean     foldsAMatch            = false;
   // The names bound ahead of the clause whose reads are being folded
   private       Set<String> boundInReads           = Set.of();
   private       boolean     readsAnyRelationshipType = false;
@@ -309,6 +313,7 @@ public final class CypherEagernessAnalyzer {
     if (matchClause == null)
       return;
     boundInReads = boundVariables;
+    foldsAMatch = true;
     if (!tracksPropertyReads) {
       // a read-only statement asks no barrier question, so it skips the walk of the expressions below (issue #11323)
       for (final PathPattern pathPattern : matchClause.getPathPatterns())
@@ -347,8 +352,11 @@ public final class CypherEagernessAnalyzer {
         readsAnyNodeLabel = true;
         if (first)
           scansAnyNodeLabel = true;
-      } else
+      } else {
         readNodeLabels.addAll(node.getLabels());
+        if (foldsAMatch)
+          matchedNodeLabels.addAll(node.getLabels());
+      }
       first = false;
     }
     readsAnyOtherNode |= anyOther;
@@ -503,6 +511,7 @@ public final class CypherEagernessAnalyzer {
 
   private void clearReadFootprint() {
     readNodeLabels.clear();
+    matchedNodeLabels.clear();
     readRelationshipTypes.clear();
     anyRead = false;
     readsAnyNodeLabel = false;
@@ -1570,27 +1579,56 @@ public final class CypherEagernessAnalyzer {
   }
 
   /**
-   * True when the body of a {@code CALL { ... }} deletes a node it found itself that a read in flight ahead of the subquery may not have
-   * come to (issue #16290): {@code MATCH (a:A) CALL (a) { MATCH (o:A {id: a.id + 150}) DETACH DELETE o }} ran for 150 of 250 nodes over
-   * an index range. A node found with labels that no type shares with a label being read is not in flight, and a relationship is no node.
+   * True when the clause at {@code index} deletes a node that a read in flight ahead of it may not have come to: a {@code CALL { ... }}
+   * whose body found the node itself (issue #16290), or a {@code CALL { ... }}, a FOREACH or a DELETE of a node an expression found
+   * (issue #16295). {@code MATCH (a:A) CALL (a) { MATCH (o:A {id: a.id + 150}) DETACH DELETE o }} and {@code MATCH (a:A) FOREACH (z IN
+   * [(a)-[:NEXT]->(o:A) | o] | DETACH DELETE z)} ran for 150 of 250 nodes over an index range. A node found with labels that no type
+   * shares with a label being read is not in flight, and a relationship is no node.
    * <p>
    * A read of any node conflicts with every such deletion, but with a subquery IN TRANSACTIONS only when it starts at that node: see
-   * {@link SubqueryDeletionAnalyzer} for why a purge in batches is not made to hold its rows for a node of no known label.
+   * {@link SubqueryDeletionAnalyzer} for why a purge in batches is not made to hold its rows for a node of no known label. For the same
+   * reason the read of an expression ahead of such a subquery does not conflict with the deletion of what that expression found.
    *
-   * @param boundVariables the names bound before the subquery runs
+   * @param clauses     the clauses of the statement, those ahead of {@code index} observed already
+   * @param seededNames the names bound ahead of the first clause, for the body of a subquery
    */
-  public boolean deletesNodeInFlight(final SubqueryClause subqueryClause, final Set<String> boundVariables) {
+  public boolean deletesNodeInFlight(final List<ClauseEntry> clauses, final int index, final Set<String> seededNames) {
     if (!anyRead)
       return false;
-    final boolean inBatches = subqueryClause.isInTransactions();
+    final ClauseEntry entry = clauses.get(index);
+    if (entry.getType() == ClauseEntry.ClauseType.DELETE && deletesOnlyMatched(clauses, index))
+      return false;
+    final boolean inBatches =
+        entry.getType() == ClauseEntry.ClauseType.SUBQUERY && entry.<SubqueryClause>getTypedClause().isInTransactions();
     final boolean anyNode = inBatches ? scansAnyOtherNode : readsAnyOtherNode;
-    return new SubqueryDeletionAnalyzer(node -> anyNode || sharesNodesWithARead(node), inBatches).deletesNodeInFlight(subqueryClause,
-        boundVariables);
+    final Predicate<NodePattern> read = node -> anyNode || sharesNodesWithARead(node, readNodeLabels);
+    return new SubqueryDeletionAnalyzer(inBatches ? node -> anyNode || sharesNodesWithARead(node, matchedNodeLabels) : read, read,
+        inBatches).deletesNodeInFlight(clauses, index, seededNames);
   }
 
-  /** Whether a node of the labels of {@code node} can be one of a label a read in flight names. */
-  private boolean sharesNodesWithARead(final NodePattern node) {
-    for (final String read : readNodeLabels)
+  /** Whether a DELETE names variables only, and nothing ahead of it binds one but a MATCH or a CREATE: most of them, told cheaply. */
+  private static boolean deletesOnlyMatched(final List<ClauseEntry> clauses, final int index) {
+    final DeleteClause delete = clauses.get(index).getTypedClause();
+    if (delete.getExpressions() == null)
+      return false;
+    for (final Expression target : delete.getExpressions())
+      if (!(target instanceof VariableExpression))
+        return false;
+    for (int i = 0; i < index; i++)
+      switch (clauses.get(i).getType()) {
+      case MATCH, CREATE, SET, REMOVE, DELETE, FOREACH -> {
+        // binds no name, or one of the row
+      }
+      default -> {
+        return false;
+      }
+      }
+    return true;
+  }
+
+  /** Whether a node of the labels of {@code node} can be one of a label among {@code readLabels}. */
+  private boolean sharesNodesWithARead(final NodePattern node, final Set<String> readLabels) {
+    for (final String read : readLabels)
       if (schema == null ?
           node.getLabels().contains(read) :
           !Labels.areDisjoint(schema, node.getLabels(), node.isLabelDisjunction(), List.of(read), false))
@@ -2329,6 +2367,7 @@ public final class CypherEagernessAnalyzer {
     if (entry == null || !tracksPropertyReads)
       return;
     boundInReads = boundVariables == null ? Set.of() : boundVariables;
+    foldsAMatch = false;
     observeEmbeddedReads(entry);
     if (entry.getType() == ClauseEntry.ClauseType.MATCH)
       CypherExpressionWalker.walk(entry,
