@@ -26,22 +26,21 @@ import com.arcadedb.query.opencypher.ast.CaseAlternative;
 import com.arcadedb.query.opencypher.ast.CaseExpression;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.CollectExpression;
-import com.arcadedb.query.opencypher.ast.ComparisonExpressionWrapper;
 import com.arcadedb.query.opencypher.ast.CountExpression;
 import com.arcadedb.query.opencypher.ast.CreateClause;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.DeleteClause;
+import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.ExistsExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.ForeachClause;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
+import com.arcadedb.query.opencypher.ast.LabelCheckExpression;
 import com.arcadedb.query.opencypher.ast.ListComprehensionExpression;
 import com.arcadedb.query.opencypher.ast.ListExpression;
 import com.arcadedb.query.opencypher.ast.ListIndexExpression;
-import com.arcadedb.query.opencypher.ast.ListPredicateExpression;
 import com.arcadedb.query.opencypher.ast.ListSliceExpression;
-import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LoadCSVClause;
 import com.arcadedb.query.opencypher.ast.MapExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
@@ -57,11 +56,11 @@ import com.arcadedb.query.opencypher.ast.SubqueryClause;
 import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
+import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -85,8 +84,12 @@ final class SubqueryDeletionAnalyzer {
   private enum Holds {
     /** Nothing a read has still to come to: the row's own node, one of another type, a relationship, a value. */
     NOTHING_IN_FLIGHT,
-    /** A relationship with such a node at one of its ends: deleting it deletes no node, {@code endNode(r)} is one. */
+    /** A relationship that starts at such a node: deleting it deletes no node, {@code startNode(r)} is one, {@code endNode(r)} is not. */
+    RELATIONSHIP_FROM_IT,
+    /** A relationship that ends at such a node. */
     RELATIONSHIP_TO_IT,
+    /** A relationship that can have such a node at either end. */
+    RELATIONSHIP_OF_IT,
     /** A node a read may not have come to, or a list or a path with one. */
     NODE_IN_FLIGHT
   }
@@ -96,7 +99,7 @@ final class SubqueryDeletionAnalyzer {
    *
    * @param holds      what it can hold
    * @param fromTheRow whether it was reached from the row, or came with it
-   * @param unlabelled whether it is a node that no pattern named a label of so far
+   * @param unlabelled whether it can be, or have in it, a node that no pattern named a label of so far
    */
   private record Binding(Holds holds, boolean fromTheRow, boolean unlabelled) {
   }
@@ -158,7 +161,7 @@ final class SubqueryDeletionAnalyzer {
   /** Binds the names of a MATCH ahead of the clause that deletes. One an expression bound before stays what it was, or takes the label. */
   private void bindMatched(final MatchClause match, final Map<String, Binding> scope) {
     bindToTheRow(MatchSegment.variablesOf(List.of(match)), scope);
-    bindFound(match.getPathPatterns(), scope);
+    observeMatch(match, scope);
     for (final PathPattern pattern : match.getPathPatterns())
       if (pattern.hasPathVariable())
         scope.put(pattern.getPathVariable(), OF_THE_ROW);
@@ -175,22 +178,25 @@ final class SubqueryDeletionAnalyzer {
         else
           imported.put(name, outer.getOrDefault(name, OF_THE_ROW));
 
-    final Map<String, Binding> returned = new HashMap<>();
-    if (subquery.getInnerStatement() != null)
-      observeBranches(subquery.getInnerStatement(), imports == null ? outer : null, imported, returned);
-    outer.putAll(returned);
+    outer.putAll(returnedBy(subquery.getInnerStatement(), imports == null ? outer : null, imported));
   }
 
-  private void observeBranches(final CypherStatement body, final Map<String, Binding> importable, final Map<String, Binding> imported,
-      final Map<String, Binding> returned) {
+  /**
+   * Walks a body, each branch of a UNION on its own, and answers what the names it returns hold.
+   *
+   * @param importable the names a WITH that opens the body imports, or null when the subquery lists what it imports
+   */
+  private Map<String, Binding> returnedBy(final CypherStatement body, final Map<String, Binding> importable,
+      final Map<String, Binding> imported) {
+    final Map<String, Binding> returned = new HashMap<>();
     if (body instanceof UnionStatement union)
       for (final CypherStatement branch : union.getLeafQueries())
         observeBody(branch, importable, imported, returned);
-    else
+    else if (body != null)
       observeBody(body, importable, imported, returned);
+    return returned;
   }
 
-  /** @param importable the names a WITH that opens the body imports, or null when the subquery lists what it imports */
   private void observeBody(final CypherStatement body, final Map<String, Binding> importable, final Map<String, Binding> imported,
       final Map<String, Binding> returned) {
     final List<ClauseEntry> clauses = body.getClausesInOrder();
@@ -210,7 +216,7 @@ final class SubqueryDeletionAnalyzer {
   private void observeClauses(final List<ClauseEntry> clauses, final Map<String, Binding> scope) {
     for (final ClauseEntry entry : clauses)
       switch (entry.getType()) {
-      case MATCH -> bindFound(entry.<MatchClause>getTypedClause().getPathPatterns(), scope);
+      case MATCH -> observeMatch(entry.getTypedClause(), scope);
       case MERGE -> {
         final PathPattern merged = entry.<MergeClause>getTypedClause().getPathPattern();
         if (merged != null)
@@ -222,9 +228,11 @@ final class SubqueryDeletionAnalyzer {
         scope.put(unwind.getVariable(), of(unwind.getListExpression(), scope));
       }
       case WITH -> {
-        final Map<String, Binding> projected = projected(entry.<WithClause>getTypedClause().getItems(), scope);
+        final WithClause with = entry.getTypedClause();
+        final Map<String, Binding> projected = projected(with.getItems(), scope);
         scope.clear();
         scope.putAll(projected);
+        bindLabelsOf(with.getWhereClause(), scope);
       }
       case LOAD_CSV -> scope.put(entry.<LoadCSVClause>getTypedClause().getVariable(), OF_THE_ROW);
       case CALL -> {
@@ -246,6 +254,11 @@ final class SubqueryDeletionAnalyzer {
       default -> {
       }
       }
+  }
+
+  private void observeMatch(final MatchClause match, final Map<String, Binding> scope) {
+    bindFound(match.getPathPatterns(), scope);
+    bindLabelsOf(match.getWhereClause(), scope);
   }
 
   private void observeDelete(final DeleteClause delete, final Map<String, Binding> scope) {
@@ -270,107 +283,134 @@ final class SubqueryDeletionAnalyzer {
     return result;
   }
 
-  /** What an expression can answer: what the names it answers hold, and what the patterns in it find. */
+  /** What an expression can answer: what the names it reads hold, and what the patterns in it find. */
   private Binding of(final Expression expression, final Map<String, Binding> scope) {
-    return switch (expression) {
-      case VariableExpression variable -> scope.getOrDefault(variable.getVariableName(), unknown());
-      case PatternComprehensionExpression comprehension -> {
-        final Map<String, Binding> inner = new HashMap<>(scope);
-        final PathPattern pattern = comprehension.getPathPattern();
-        final boolean fromTheRow = startsFromTheRow(pattern, inner);
-        final Holds found = bindFound(pattern, fromTheRow, inner);
-        if (comprehension.getPathVariable() != null) {
-          Holds path = found;
-          for (final NodePattern node : pattern.getNodes())
-            if (node.getVariable() != null)
-              path = worse(path, inner.get(node.getVariable()).holds());
-          inner.put(comprehension.getPathVariable(), new Binding(path, fromTheRow, false));
-        }
-        yield of(comprehension.getMapExpression(), inner);
-      }
-      case CollectExpression collect when collect.getParsedSubquery() != null -> {
-        final Map<String, Binding> returned = new HashMap<>();
-        observeBranches(collect.getParsedSubquery(), null, scope, returned);
-        yield returned.isEmpty() ? unknown() : any(returned.values());
-      }
-      case CaseExpression choice -> {
-        Binding binding = choice.getElseExpression() != null ? of(choice.getElseExpression(), scope) : OF_THE_ROW;
-        for (final CaseAlternative alternative : choice.getAlternatives())
-          binding = either(binding, of(alternative.getThenExpression(), scope));
-        yield binding;
-      }
-      case ListExpression list -> anyOf(list.getElements(), scope);
-      case MapExpression map -> anyOf(map.getEntries().values(), scope);
-      case ListIndexExpression element -> of(element.getListExpression(), scope);
-      case ListSliceExpression slice -> of(slice.getListExpression(), scope);
-      case ArithmeticExpression sum -> either(of(sum.getLeft(), scope), of(sum.getRight(), scope));
-      case ListComprehensionExpression comprehension -> {
-        final Binding element = of(comprehension.getListExpression(), scope);
-        if (comprehension.getMapExpression() == null)
-          yield element;
-        final Map<String, Binding> inner = new HashMap<>(scope);
-        inner.put(comprehension.getVariable(), element);
-        yield of(comprehension.getMapExpression(), inner);
-      }
-      case FunctionCallExpression call -> of(call, scope);
-      // a condition or a count hands on no node, whatever it reads
-      case ExistsExpression exists -> OF_THE_ROW;
-      case CountExpression count -> OF_THE_ROW;
-      case BooleanWrapperExpression condition -> OF_THE_ROW;
-      case ComparisonExpressionWrapper comparison -> OF_THE_ROW;
-      case ListPredicateExpression predicate -> OF_THE_ROW;
-      case LiteralExpression literal -> OF_THE_ROW;
-      case null, default -> ofAnyOther(expression, scope);
-    };
-  }
+    if (expression instanceof VariableExpression variable)
+      return scope.getOrDefault(variable.getVariableName(), unknown());
+    // these hand on what they project, pick or are given, whatever else a pattern in them finds on the way
+    if (expression instanceof PatternComprehensionExpression comprehension)
+      return ofComprehension(comprehension, scope);
+    if (expression instanceof CollectExpression collect && collect.getParsedSubquery() != null)
+      return ofCollect(collect.getParsedSubquery(), scope);
+    if (expression instanceof ListIndexExpression element)
+      return of(element.getListExpression(), scope);
+    if (expression instanceof ListSliceExpression slice)
+      return of(slice.getListExpression(), scope);
+    if (expression instanceof FunctionCallExpression call)
+      return ofFunction(call, scope);
+    if (expression instanceof CaseExpression choice)
+      return ofCase(choice, scope);
+    if (expression instanceof ListExpression list)
+      return ofAny(list.getElements(), scope);
+    if (expression instanceof MapExpression map)
+      return ofAny(map.getEntries().values(), scope);
+    if (expression instanceof ArithmeticExpression sum)
+      return either(of(sum.getLeft(), scope), of(sum.getRight(), scope));
+    if (expression instanceof ListComprehensionExpression comprehension)
+      return ofComprehension(comprehension, scope);
 
-  private Binding of(final FunctionCallExpression call, final Map<String, Binding> scope) {
-    final String qualified = call.getFunctionName().toLowerCase(Locale.ROOT);
-    final Binding arguments = anyOf(call.getArguments(), scope);
-    // rel.endNode() and path.elements() are the functions of their last name
-    return switch (qualified.substring(qualified.lastIndexOf('.') + 1)) {
-      case "size", "length", "id", "elementid", "labels", "type", "count", "exists", "isempty" -> OF_THE_ROW;
-      case "startnode", "endnode", "nodes", "elements" ->
-        arguments.holds() == Holds.NOTHING_IN_FLIGHT ? arguments : new Binding(Holds.NODE_IN_FLIGHT, arguments.fromTheRow(), false);
-      // the relationships of a path with such a node are relationships
-      case "relationships" -> arguments.holds() == Holds.NODE_IN_FLIGHT ?
-          new Binding(Holds.RELATIONSHIP_TO_IT, arguments.fromTheRow(), false) : arguments;
-      default -> arguments;
-    };
-  }
-
-  private Binding anyOf(final Collection<Expression> expressions, final Map<String, Binding> scope) {
-    final List<Binding> bindings = new ArrayList<>(expressions.size());
-    for (final Expression expression : expressions)
-      bindings.add(of(expression, scope));
-    return any(bindings);
-  }
-
-  private static Binding any(final Collection<Binding> bindings) {
-    Binding binding = OF_THE_ROW;
-    for (final Binding other : bindings)
-      binding = either(binding, other);
-    return binding;
-  }
-
-  /** An expression {@link #of(Expression, Map)} does not take apart: it can answer all that the names in it hold and its patterns find. */
-  private Binding ofAnyOther(final Expression expression, final Map<String, Binding> scope) {
-    if (expression == null)
-      return unknown();
     final Finder finder = new Finder(scope);
     CypherExpressionWalker.walk(expression, finder);
     if (finder.found == Holds.NODE_IN_FLIGHT)
-      return new Binding(Holds.NODE_IN_FLIGHT, false, false);
+      return new Binding(Holds.NODE_IN_FLIGHT, false, true);
     final CypherReferencedVariables read = CypherReferencedVariables.of(expression);
     if (!read.isComplete())
       return unknown();
-    Binding binding = new Binding(finder.found, true, false);
+    Binding binding = new Binding(finder.found, true, finder.readsEnds || finder.findsNodes);
     for (final String name : read.getNames())
       if (scope.containsKey(name))
         binding = either(binding, scope.get(name));
-    if (binding.holds() == Holds.RELATIONSHIP_TO_IT && finder.readsEnds)
-      return new Binding(Holds.NODE_IN_FLIGHT, binding.fromTheRow(), false);
+    return finder.readsEnds && binding.holds() != Holds.NOTHING_IN_FLIGHT ?
+        new Binding(Holds.NODE_IN_FLIGHT, binding.fromTheRow(), true) :
+        binding;
+  }
+
+  private Binding ofComprehension(final PatternComprehensionExpression comprehension, final Map<String, Binding> scope) {
+    final Map<String, Binding> inner = new HashMap<>(scope);
+    final PathPattern pattern = comprehension.getPathPattern();
+    bindFound(pattern, comprehension.getPathVariable(), startsFromTheRow(pattern, scope), inner);
+    if (comprehension.getWhereExpression() instanceof BooleanWrapperExpression where)
+      bindLabelsOf(where.getBooleanExpression(), inner);
+    return of(comprehension.getMapExpression(), inner);
+  }
+
+  private Binding ofComprehension(final ListComprehensionExpression comprehension, final Map<String, Binding> scope) {
+    final Map<String, Binding> inner = new HashMap<>(scope);
+    inner.put(comprehension.getVariable(), of(comprehension.getListExpression(), scope));
+    if (comprehension.getWhereExpression() instanceof BooleanWrapperExpression where)
+      bindLabelsOf(where.getBooleanExpression(), inner);
+    return comprehension.getMapExpression() != null ?
+        of(comprehension.getMapExpression(), inner) :
+        inner.get(comprehension.getVariable());
+  }
+
+  /** A CASE hands on one of its results, and nothing its conditions read. */
+  private Binding ofCase(final CaseExpression choice, final Map<String, Binding> scope) {
+    Binding binding = choice.getElseExpression() != null ? of(choice.getElseExpression(), scope) : OF_THE_ROW;
+    for (final CaseAlternative alternative : choice.getAlternatives())
+      binding = either(binding, of(alternative.getThenExpression(), scope));
     return binding;
+  }
+
+  private Binding ofAny(final Iterable<Expression> expressions, final Map<String, Binding> scope) {
+    Binding binding = OF_THE_ROW;
+    for (final Expression expression : expressions)
+      binding = either(binding, of(expression, scope));
+    return binding;
+  }
+
+  private Binding ofCollect(final CypherStatement body, final Map<String, Binding> scope) {
+    final boolean deletesBefore = deletesNodeInFlight;
+    Binding binding = OF_THE_ROW;
+    for (final Binding returned : returnedBy(body, null, scope).values())
+      binding = either(binding, returned);
+    if (deletesNodeInFlight == deletesBefore)
+      return binding;
+    // the body cannot be followed: a COLLECT deletes nothing, but what it answers is not known
+    deletesNodeInFlight = deletesBefore;
+    return unknown();
+  }
+
+  /** A function answers what its arguments hold, except for those that go from a relationship or a path to its parts. */
+  private Binding ofFunction(final FunctionCallExpression call, final Map<String, Binding> scope) {
+    final Binding given = ofAny(call.getArguments(), scope);
+    final Holds holds = given.holds();
+    final String name = call.getFunctionName().toLowerCase(Locale.ROOT);
+    // rel.endNode() and path.elements() are the functions of their last name
+    return switch (name.substring(name.lastIndexOf('.') + 1)) {
+      case "startnode" -> nodeOf(given, holds != Holds.NOTHING_IN_FLIGHT && holds != Holds.RELATIONSHIP_TO_IT);
+      case "endnode" -> nodeOf(given, holds != Holds.NOTHING_IN_FLIGHT && holds != Holds.RELATIONSHIP_FROM_IT);
+      case "nodes", "elements" -> nodeOf(given, holds != Holds.NOTHING_IN_FLIGHT);
+      case "relationships" -> holds == Holds.NODE_IN_FLIGHT ? new Binding(Holds.RELATIONSHIP_OF_IT, given.fromTheRow(), false) : given;
+      default -> given;
+    };
+  }
+
+  /** A node of a relationship or of a path: the binding of those does not tell whether the node had a label. */
+  private static Binding nodeOf(final Binding given, final boolean inFlight) {
+    return new Binding(inFlight ? Holds.NODE_IN_FLIGHT : Holds.NOTHING_IN_FLIGHT, given.fromTheRow(), true);
+  }
+
+  private void bindLabelsOf(final WhereClause where, final Map<String, Binding> scope) {
+    if (where != null)
+      bindLabelsOf(where.getConditionExpression(), scope);
+  }
+
+  /** A condition can name the label of a node that the pattern left out: {@code WHERE o:A}. */
+  private void bindLabelsOf(final BooleanExpression condition, final Map<String, Binding> scope) {
+    for (final BooleanExpression conjunct : WhereClause.conjuncts(condition))
+      if (conjunct instanceof LabelCheckExpression check && !check.hasDynamicLabels() && !check.getLabels().isEmpty()
+          && check.getVariableExpression() instanceof VariableExpression variable) {
+        final Binding bound = scope.get(variable.getVariableName());
+        if (bound != null && bound.unlabelled())
+          scope.put(variable.getVariableName(), new Binding(ofLabels(
+              new NodePattern(variable.getVariableName(), check.getLabels(), null, Map.of(), null,
+                  check.getOperator() == LabelCheckExpression.LabelOperator.OR, null)), bound.fromTheRow(), false));
+      }
+  }
+
+  private Holds ofLabels(final NodePattern node) {
+    return (aheadOfTheDelete ? sharesNodesWithAMatch : sharesNodesWithARead).test(node) ? Holds.NODE_IN_FLIGHT : Holds.NOTHING_IN_FLIGHT;
   }
 
   /**
@@ -385,49 +425,71 @@ final class SubqueryDeletionAnalyzer {
       while (next < remaining.size() && !startsFromTheRow(remaining.get(next), scope))
         next++;
       final boolean fromTheRow = next < remaining.size();
-      found = worse(found, bindFound(remaining.remove(fromTheRow ? next : 0), fromTheRow, scope));
+      found = worse(found, bindFound(remaining.remove(fromTheRow ? next : 0), null, fromTheRow, scope));
     }
     return found;
   }
 
-  private Holds bindFound(final PathPattern pattern, final boolean fromTheRow, final Map<String, Binding> scope) {
+  /** @param pathVariable the name of the path when the pattern does not carry it, or null */
+  private Holds bindFound(final PathPattern pattern, final String pathVariable, final boolean fromTheRow,
+      final Map<String, Binding> scope) {
     final Holds unlabelled = fromTheRow ? unknown().holds() : Holds.NODE_IN_FLIGHT;
     final List<Holds> nodes = new ArrayList<>(pattern.getNodes().size());
     Holds found = Holds.NOTHING_IN_FLIGHT;
     for (final NodePattern node : pattern.getNodes()) {
-      final Binding bound = node.getVariable() != null ? scope.get(node.getVariable()) : null;
+      final String name = node.getVariable();
+      final Binding bound = name != null ? scope.get(name) : null;
       final boolean labelled = node.hasLabels() && !node.hasDynamicLabels();
       // a later pattern can name the label of a node that the one that found it left out
       if (bound != null && !(bound.unlabelled() && labelled)) {
-        nodes.add(bound.holds());
+        bindLabelsOf(node.getWhereExpression(), scope);
+        nodes.add(scope.get(name).holds());
         continue;
       }
-      final Holds holds = !labelled ? unlabelled : sharesNodes(node) ? Holds.NODE_IN_FLIGHT : Holds.NOTHING_IN_FLIGHT;
+      Holds holds = labelled ? ofLabels(node) : unlabelled;
+      if (name != null) {
+        scope.put(name, new Binding(holds, fromTheRow || bound != null && bound.fromTheRow(), !labelled));
+        bindLabelsOf(node.getWhereExpression(), scope);
+        holds = scope.get(name).holds();
+      }
       found = worse(found, holds);
       nodes.add(holds);
-      if (node.getVariable() != null)
-        scope.put(node.getVariable(), new Binding(holds, fromTheRow || bound != null && bound.fromTheRow(), !labelled));
     }
     for (int i = 0; i < pattern.getRelationships().size(); i++) {
       final RelationshipPattern relationship = pattern.getRelationships().get(i);
-      Holds ends = i + 1 < nodes.size() ? worse(nodes.get(i), nodes.get(i + 1)) : unlabelled;
+      final Holds left = nodes.get(i);
+      final Holds right = i + 1 < nodes.size() ? nodes.get(i + 1) : unlabelled;
+      Holds ends = worse(left, right);
       if (relationship instanceof QuantifiedPathPattern group) {
         if (group.getInnerPattern() != null)
-          found = worse(found, bindFound(group.getInnerPattern(), fromTheRow, scope));
+          found = worse(found, bindFound(group.getInnerPattern(), null, fromTheRow, scope));
       } else if (relationship.isVariableLength())
         ends = worse(ends, unlabelled);
       if (relationship.getVariable() != null)
         scope.putIfAbsent(relationship.getVariable(),
-            new Binding(ends == Holds.NODE_IN_FLIGHT ? Holds.RELATIONSHIP_TO_IT : ends, fromTheRow, false));
+            new Binding(ofRelationship(relationship, left, right, ends), fromTheRow, false));
       found = worse(found, ends);
     }
-    if (pattern.hasPathVariable()) {
-      Holds path = found;
+    final String pathName = pattern.hasPathVariable() ? pattern.getPathVariable() : pathVariable;
+    if (pathName != null) {
+      Holds holds = found;
       for (final Holds node : nodes)
-        path = worse(path, node);
-      scope.put(pattern.getPathVariable(), new Binding(path, fromTheRow, false));
+        holds = worse(holds, node);
+      scope.put(pathName, new Binding(holds, fromTheRow, false));
     }
     return found;
+  }
+
+  private static Holds ofRelationship(final RelationshipPattern relationship, final Holds left, final Holds right, final Holds any) {
+    if (any != Holds.NODE_IN_FLIGHT)
+      return any;
+    // written without a direction, or one of a chain, it can start at either
+    if (left == right || relationship.getDirection() == Direction.BOTH || relationship.isVariableLength()
+        || relationship instanceof QuantifiedPathPattern)
+      return Holds.RELATIONSHIP_OF_IT;
+    return (left == Holds.NODE_IN_FLIGHT) == (relationship.getDirection() == Direction.OUT) ?
+        Holds.RELATIONSHIP_FROM_IT :
+        Holds.RELATIONSHIP_TO_IT;
   }
 
   private static boolean startsFromTheRow(final PathPattern pattern, final Map<String, Binding> scope) {
@@ -458,13 +520,9 @@ final class SubqueryDeletionAnalyzer {
     }
   }
 
-  private boolean sharesNodes(final NodePattern node) {
-    return (aheadOfTheDelete ? sharesNodesWithAMatch : sharesNodesWithARead).test(node);
-  }
-
   /** What a name that says nothing of the node it holds is taken for. */
   private Binding unknown() {
-    return new Binding(inBatches ? Holds.NOTHING_IN_FLIGHT : Holds.NODE_IN_FLIGHT, true, false);
+    return new Binding(inBatches ? Holds.NOTHING_IN_FLIGHT : Holds.NODE_IN_FLIGHT, true, true);
   }
 
   private static Binding either(final Binding one, final Binding other) {
@@ -473,17 +531,22 @@ final class SubqueryDeletionAnalyzer {
   }
 
   private static Holds worse(final Holds one, final Holds other) {
+    if (one == Holds.RELATIONSHIP_FROM_IT && other == Holds.RELATIONSHIP_TO_IT
+        || one == Holds.RELATIONSHIP_TO_IT && other == Holds.RELATIONSHIP_FROM_IT)
+      return Holds.RELATIONSHIP_OF_IT;
     return one.compareTo(other) >= 0 ? one : other;
   }
 
   /**
-   * Collects what the patterns inside an expression find: a pattern comprehension, a {@code COLLECT { ... }}. A pattern that is only
-   * tested or counted (a predicate, an {@code EXISTS}, a {@code COUNT}) hands on no node.
+   * Collects what the patterns inside an expression find, for one that is not followed to what it hands on (a reduce). A pattern
+   * that is only tested or counted (a predicate, an {@code EXISTS}, a {@code COUNT}) hands on no node.
    */
   private final class Finder implements CypherExpressionWalker.Visitor {
     private final Map<String, Binding> scope;
     private       Holds                found         = Holds.NOTHING_IN_FLIGHT;
     private       boolean              readsEnds     = false;
+    // Whether a pattern in it finds nodes, whatever they are
+    private       boolean              findsNodes    = false;
     private       boolean              onlyTested    = false;
     private       PathPattern          testedPattern = null;
 
@@ -516,8 +579,10 @@ final class SubqueryDeletionAnalyzer {
 
     @Override
     public void visitPattern(final PathPattern pattern) {
-      if (pattern != testedPattern)
+      if (pattern != testedPattern) {
         found = worse(found, bindFound(List.of(pattern), scope));
+        findsNodes = true;
+      }
     }
   }
 }
