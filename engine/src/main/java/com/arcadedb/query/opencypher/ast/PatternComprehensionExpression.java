@@ -74,23 +74,26 @@ public class PatternComprehensionExpression implements Expression {
   // The index seek of an uncorrelated start whose property the predicates pin to values of the outer row, null when nothing
   // pins one (issue #13622)
   private final PatternStartSeek startSeek;
-  // Whether the pattern is the written one read from its last node, so a path or a list of relationships is handed back the other way round
-  private final boolean backwards;
-  // The inline checks of the written pattern that cannot be made while it is walked back, null when there are none
+  // The position in the written pattern of the node the walk starts from, 0 for the pattern as written. The first hops, as many as this, go
+  // back from it to the first node, so their part of a path or a list of relationships is handed back the other way round. The other hops go
+  // on from it to the last node
+  private final int startNode;
+  // The inline checks of the written pattern that cannot be made while it is walked in another order, null when there are none
   private final BooleanExpression deferredChecks;
-  // The same comprehension from the last node, for a pattern that starts in a linked database (issue #15819). Built the first time
-  private volatile PatternComprehensionExpression fromLastNode;
+  // The same comprehension walked from another node, by the position of the node, for a pattern that starts in a linked database (issues
+  // #15819, #16285). Each is built the first time, and is this one when the pattern can only be walked as written
+  private volatile PatternComprehensionExpression[] fromNode;
 
   public PatternComprehensionExpression(final String pathVariable, final PathPattern pathPattern,
       final Expression whereExpression, final Expression mapExpression, final String text) {
-    this(pathVariable, pathPattern, whereExpression, mapExpression, text, false, null);
+    this(pathVariable, pathPattern, whereExpression, mapExpression, text, 0, null);
   }
 
   private PatternComprehensionExpression(final String pathVariable, final PathPattern pathPattern,
-      final Expression whereExpression, final Expression mapExpression, final String text, final boolean backwards,
+      final Expression whereExpression, final Expression mapExpression, final String text, final int startNode,
       final BooleanExpression deferredChecks) {
     this.deferredChecks = deferredChecks;
-    this.backwards = backwards;
+    this.startNode = startNode;
     this.pathVariable = pathVariable;
     this.pathPattern = pathPattern;
     this.whereExpression = whereExpression;
@@ -127,6 +130,10 @@ public class PatternComprehensionExpression implements Expression {
     private final OperationHeapLimit limit;
     private final WorkGuard          guard;
     private       int                steps;
+    // The vertex the current walk started from, where the hops towards the last node leave from
+    private       Vertex             startVertex;
+    // How many elements of the current path go from there back to the first node, both included
+    private       int                elementsBack;
 
     private Collected(final OperationHeapLimit limit, final WorkGuard guard) {
       this.limit = limit;
@@ -146,16 +153,13 @@ public class PatternComprehensionExpression implements Expression {
 
   @Override
   public Object evaluate(final Result result, final CommandContext context) {
-    if (!backwards && startsInLinkedDatabase(result, context)) {
-      if (fromLastNode == null) {
-        // The checks that read a variable the walk back binds later wait for the whole pattern. When one cannot, the written walk stays
-        final AtomicInteger names = new AtomicInteger();
-        final DeferredPatternChecks checks = DeferredPatternChecks.of(pathPattern, () -> "  dfr" + names.getAndIncrement());
-        fromLastNode = checks == null ? this : new PatternComprehensionExpression(pathVariable, PatternGraph.reversed(checks.pattern()),
-            whereExpression, mapExpression, text, true, checks.predicate());
+    if (startNode == 0) {
+      final int start = nodeToStartFrom(result, context);
+      if (start > 0) {
+        final PatternComprehensionExpression walk = walkedFrom(start);
+        if (walk != this)
+          return walk.evaluate(result, context);
       }
-      if (fromLastNode != this)
-        return fromLastNode.evaluate(result, context);
     }
 
     // AN EXPRESSION'S LIST IS ITS VALUE: THE BYTES ARE HELD WHILE IT IS BUILT AND GIVEN BACK WHEN IT IS RETURNED, AS
@@ -177,29 +181,58 @@ public class PatternComprehensionExpression implements Expression {
     return resultList.values;
   }
 
+  private PatternComprehensionExpression walkedFrom(final int node) {
+    final PatternComprehensionExpression[] known = fromNode;
+    if (known != null && known[node] != null)
+      return known[node];
+    // The checks that read a variable this walk binds later wait for the whole pattern. When one cannot, the written walk stays
+    final AtomicInteger names = new AtomicInteger();
+    final DeferredPatternChecks checks = DeferredPatternChecks.of(pathPattern, () -> "  dfr" + names.getAndIncrement());
+    final PatternComprehensionExpression walk = checks == null ? this : new PatternComprehensionExpression(pathVariable,
+        PatternGraph.walkedFrom(checks.pattern(), node), whereExpression, mapExpression, text, node, checks.predicate());
+    // A copy, so the array is never seen half written. Two threads can lose the walk of one of them, which is then built again
+    final PatternComprehensionExpression[] updated = known != null ? known.clone() : new PatternComprehensionExpression[pathPattern.getNodeCount()];
+    updated[node] = walk;
+    fromNode = updated;
+    return walk;
+  }
+
   /**
-   * Whether the pattern has to be read from its last node (issue #15819): the first one is not bound, and is in a linked database or, when the
-   * last one is bound to a vertex, can be.
+   * The position of the node the pattern has to be walked from in a database with links (issue #15819), 0 for the walk as written. A node
+   * bound to a vertex leads to every match, whatever database the others are in. With none, the vertices of the first node can be in a linked
+   * database: the walk starts from the last one or, when that one can be linked too, from a node between them (issue #16285).
    */
-  private boolean startsInLinkedDatabase(final Result result, final CommandContext context) {
+  private int nodeToStartFrom(final Result result, final CommandContext context) {
     final Schema schema = context.getDatabase().getSchema();
     if (!DatabaseLinks.hasLinks(schema) || resolveVertex(pathPattern.getFirstNode(), result) != null
         || isBoundToNonNode(pathPattern.getFirstNode(), result))
-      return false;
+      return 0;
     for (final RelationshipPattern relationship : pathPattern.getRelationships())
       if (relationship instanceof QuantifiedPathPattern
           || relationship.isVariableLength() && GraphTraverser.isBoundRelationshipList(result, relationship.getVariable()))
-        return false;
-    return resolveVertex(pathPattern.getLastNode(), result) != null || LinkedPatterns.startsElsewhere(schema, pathPattern);
+        return 0;
+    final int last = pathPattern.getRelationshipCount();
+    for (int i = last; i > 0; i--)
+      if (resolveVertex(pathPattern.getNode(i), result) != null)
+        return i;
+    final int middle = LinkedPatterns.middleToStartFrom(schema, pathPattern);
+    if (middle > 0)
+      return middle;
+    return LinkedPatterns.startsElsewhere(schema, pathPattern) ? last : 0;
   }
 
-  private TraversalPath inWrittenOrder(final TraversalPath path) {
-    return backwards && path != null ? path.reversed() : path;
+  private List<?> inWrittenOrder(final List<?> pathElements, final int elementsBack) {
+    if (startNode == 0)
+      return pathElements;
+    final List<Object> written = new ArrayList<>(pathElements.size());
+    written.addAll(pathElements.subList(0, elementsBack).reversed());
+    written.addAll(pathElements.subList(elementsBack, pathElements.size()));
+    return written;
   }
 
-  private List<?> inWrittenOrder(final List<?> relationships) {
+  private List<?> relationshipsInWrittenOrder(final List<?> relationships, final int hopIndex) {
     // null when the relationship has no variable to bind the list to
-    return backwards && relationships != null ? new ArrayList<>(relationships).reversed() : relationships;
+    return hopIndex < startNode && relationships != null ? new ArrayList<>(relationships).reversed() : relationships;
   }
 
   /**
@@ -215,6 +248,8 @@ public class PatternComprehensionExpression implements Expression {
   private void traversePattern(final CommandContext context, final int hopIndex,
       final Result currentResult, final Collected resultList,
       final List<Object> pathElements, final EdgeIdentityMultiset usedEdges, final Vertex knownStartVertex) {
+    if (hopIndex == startNode)
+      resultList.elementsBack = pathElements.size();
     if (hopIndex >= pathPattern.getRelationshipCount()) {
       // All hops matched - apply WHERE filter and map expression
       if (deferredChecks != null && !deferredChecks.evaluate(currentResult, context))
@@ -227,7 +262,7 @@ public class PatternComprehensionExpression implements Expression {
       // Bind path variable if present (e.g., [p = (n)-->() | p]), over the row rather than on a copy of it (issue #12723)
       final Result evalResult = pathVariable != null && !pathVariable.isEmpty() ?
           // a TraversalPath, the value every other pattern binds, so the path functions read it (issue #9913)
-          new VariableOverlayResult(currentResult, pathVariable).bind(inWrittenOrder(TraversalPath.ofWalk(pathElements))) :
+          new VariableOverlayResult(currentResult, pathVariable).bind(TraversalPath.ofWalk(inWrittenOrder(pathElements, resultList.elementsBack))) :
           currentResult;
       resultList.add(OpenCypherQueryEngine.getExpressionEvaluator().evaluate(mapExpression, evalResult, context));
       return;
@@ -236,8 +271,10 @@ public class PatternComprehensionExpression implements Expression {
     final NodePattern startNodePattern = pathPattern.getNode(hopIndex);
     // For hops after the first, the start vertex is the end vertex of the previous hop and is
     // passed in directly. This keeps anonymous intermediate nodes working, since they have no
-    // variable to resolve from currentResult (issue #5007).
-    final Vertex startVertex = knownStartVertex != null ? knownStartVertex : resolveVertex(startNodePattern, currentResult);
+    // variable to resolve from currentResult (issue #5007). The first hop towards the last node leaves from where the walk
+    // started, not from the first node the previous hop reached.
+    final Vertex startVertex = hopIndex > 0 && hopIndex == startNode ? resultList.startVertex :
+        knownStartVertex != null ? knownStartVertex : resolveVertex(startNodePattern, currentResult);
 
     // First-hop start node is uncorrelated (no outer-bound variable, or the variable
     // is not bound to a vertex): iterate over candidate vertices in the graph
@@ -261,6 +298,9 @@ public class PatternComprehensionExpression implements Expression {
     // (issue #5095) - disagreed on the same pattern (issue #6374).
     if (hopIndex == 0 && knownStartVertex == null && !matchesStartNodePattern(startVertex, startNodePattern, currentResult, context))
       return;
+
+    if (hopIndex == 0)
+      resultList.startVertex = startVertex;
 
     // Add start vertex to path at first hop
     if (hopIndex == 0 && pathVariable != null)
@@ -459,7 +499,7 @@ public class PatternComprehensionExpression implements Expression {
         if (matchesEndPattern(nextVertex, endNodePattern, currentResult, nodeWhereEvalRow, relPattern, relationships,
             context)) {
           final Result hopResult = buildHopResult(currentResult, endNodePattern, nextVertex, relPattern,
-              inWrittenOrder(relationships));
+              relationshipsInWrittenOrder(relationships, hopIndex));
           traversePattern(context, hopIndex + 1, hopResult, resultList, pathElements, usedEdges, nextVertex);
         }
       }

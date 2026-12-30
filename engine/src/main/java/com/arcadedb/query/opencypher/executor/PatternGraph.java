@@ -280,6 +280,25 @@ public final class PatternGraph {
     return new PathPattern(chainNodes, chainRelationships);
   }
 
+  /**
+   * The chain walked from its node {@code start}: back to the first node, then from {@code start} again on to the last one. The hop that goes
+   * on, the one of index {@code start}, does not leave from the node before it in the answer. From the last node it is {@link #reversed}.
+   */
+  public static PathPattern walkedFrom(final PathPattern chain, final int start) {
+    final List<NodePattern> chainNodes = new ArrayList<>(chain.getNodeCount());
+    final List<RelationshipPattern> chainRelationships = new ArrayList<>(chain.getRelationshipCount());
+    chainNodes.add(chain.getNode(start));
+    for (int i = start - 1; i >= 0; i--) {
+      chainRelationships.add(flipped(chain.getRelationship(i)));
+      chainNodes.add(chain.getNode(i));
+    }
+    for (int i = start; i < chain.getRelationshipCount(); i++) {
+      chainRelationships.add(chain.getRelationship(i));
+      chainNodes.add(chain.getNode(i + 1));
+    }
+    return new PathPattern(chainNodes, chainRelationships);
+  }
+
   /** The same relationship read from its other end. */
   private static RelationshipPattern flipped(final RelationshipPattern relationship) {
     return new RelationshipPattern(relationship.getVariable(), relationship.getTypes(), relationship.getDirection().reverse(),
