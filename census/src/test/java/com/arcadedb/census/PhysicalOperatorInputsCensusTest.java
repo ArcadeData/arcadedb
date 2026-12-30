@@ -57,7 +57,9 @@ class PhysicalOperatorInputsCensusTest {
       "AbstractPhysicalOperator.child", "getInputs() reads it through getChild()",
       "SeekOrWalkExpand.walk", "a hop with no child, handed one input row at a time: it reads edge lists, no index",
       "SeekOrWalkExpand.seek", "a hop with no child, handed one input row at a time: it reads edge lists, no index",
-      "GAVFusedChainOperator.unfusedHops", "the hops it replaces: they read a view, no index");
+      "GAVFusedChainOperator.unfusedHops", "the hops it replaces: they read a view, no index",
+      "NodeIndexRangeScan.alternatives", "never executed, they name a range: the scan reads the chosen one itself, and is marked for a "
+          + "write to the key of any of them (getPropertiesOfEveryIndex)");
 
   @Test
   void everyOperatorNamesTheOperatorsItHolds() throws Exception {

@@ -193,16 +193,10 @@ public class IndexSelectionRule implements OptimizationRule {
 
     if (anchor.useIndex()) {
       if (anchor.isRangeScan()) {
-        return new NodeIndexRangeScan(
-            anchor.getVariable(),
-            labelToUse,
-            anchor.getPropertyName(),
-            anchor.getRangePredicates(),
-            anchor.getIndex().getIndexName(),
-            anchor.getIndex().getPropertyNames(),
-            anchor.getEstimatedCost(),
-            anchor.getEstimatedCardinality()
-        );
+        final NodeIndexRangeScan scan = createRangeScan(anchor, labelToUse);
+        for (final AnchorSelection alternative : anchor.getRangeAlternatives())
+          scan.addAlternative(createRangeScan(alternative, labelToUse));
+        return scan;
       } else {
         final Object propertyValue = anchor.getPropertyValue();
         return new NodeIndexSeek(
@@ -228,6 +222,11 @@ public class IndexSelectionRule implements OptimizationRule {
       scan.setPatternProperties(anchor.getNode().getProperties());
       return scan;
     }
+  }
+
+  private static NodeIndexRangeScan createRangeScan(final AnchorSelection range, final String label) {
+    return new NodeIndexRangeScan(range.getVariable(), label, range.getPropertyName(), range.getRangePredicates(),
+        range.getIndex().getIndexName(), range.getIndex().getPropertyNames(), range.getEstimatedCost(), range.getEstimatedCardinality());
   }
 
   /**

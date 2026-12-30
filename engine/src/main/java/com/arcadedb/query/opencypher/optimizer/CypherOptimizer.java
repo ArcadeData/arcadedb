@@ -302,7 +302,7 @@ public class CypherOptimizer {
   private static void readRangesFirstWhereWritten(final PhysicalOperator operator, final CypherEagernessAnalyzer writes) {
     if (operator == null)
       return;
-    if (operator instanceof NodeIndexRangeScan rangeScan && writes.writesAnyPropertyOf(rangeScan.getIndexProperties()))
+    if (operator instanceof NodeIndexRangeScan rangeScan && writes.writesAnyPropertyOf(rangeScan.getPropertiesOfEveryIndex()))
       rangeScan.setReadsEntriesFirst(true);
     else if (operator instanceof NodeIndexSeek seek && writes.writesAnyPropertyOf(seek.getIndexProperties()))
       seek.setStatementWritesKey(true);

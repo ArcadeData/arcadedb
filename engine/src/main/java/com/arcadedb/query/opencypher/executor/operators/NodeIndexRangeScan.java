@@ -18,15 +18,17 @@
  */
 package com.arcadedb.query.opencypher.executor.operators;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
-import com.arcadedb.engine.Bucket;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IntegralKeyBound;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
@@ -118,6 +120,13 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    * filtered {@link NodeByLabelScan} does, rather than handing every vertex of the label to a Filter on the calling thread.
    */
   private BooleanExpression whereFilter;
+  /**
+   * Ranges of other indexes the same WHERE bounds, any of which can serve the scan in place of its own (issue #16307): each execution
+   * reads the one with the fewest entries, see {@link #narrowestOf}. Only their range is used, never the rest of their state.
+   */
+  private List<NodeIndexRangeScan> alternatives = List.of();
+  /** The index the calling thread's last execution read, when there was a choice. Same lifetime as {@link #servedByScan}. */
+  private final ThreadLocal<String> servedByIndex = new ThreadLocal<>();
 
   /**
    * Create a range scan operator from range predicates.
@@ -162,6 +171,16 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
 
   public boolean isAdaptive() {
     return adaptive;
+  }
+
+  /**
+   * Adds the range of another index that holds every row this scan has to serve, for the scan to read instead when it has fewer
+   * entries (issue #16307). The whole WHERE is evaluated on the rows whichever range they come from.
+   */
+  public void addAlternative(final NodeIndexRangeScan alternative) {
+    if (alternatives.isEmpty())
+      alternatives = new ArrayList<>(2);
+    alternatives.add(alternative);
   }
 
   /**
@@ -295,6 +314,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     this.ascending = ascending;
     this.nullKeys = nullKeys;
     this.adaptive = false;
+    // The order is the one of this index
+    this.alternatives = List.of();
   }
 
   public boolean isIndexOrdered() {
@@ -411,7 +432,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         if (!opened) {
           opened = true;
           servedInParallel.set(false);
-          range = resolveRange(context);
+          range = chooseRange(context);
           if (range == null) {
             finished = true;
             return;
@@ -703,10 +724,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
        */
       private PhysicalOrderRidFetcher.Outcome readRangeToDecide() {
         // Read per execution, not at planning: the plan is cached, and buckets can be added to the type in between
-        final DocumentType type = context.getDatabase().getSchema().getType(label);
-        final List<Integer> bucketIds = new ArrayList<>();
-        for (final Bucket bucket : type.getBuckets(true))
-          bucketIds.add(bucket.getFileId());
+        final List<Integer> bucketIds = context.getDatabase().getSchema().getType(label).getBucketIds(true);
         final int scanWorkers = parallelFilter ? ParallelRecordScan.plannedWorkers(context, bucketIds) : 1;
         final long scanThreshold = PhysicalOrderRidFetcher.scanThreshold(context.getDatabase(), bucketIds, scanWorkers);
         if (scanThreshold < 0)
@@ -737,7 +755,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         servedInParallel.set(false);
         if (!parallelFilter)
           return null;
-        range = resolveRange(context);
+        range = chooseRange(context);
         if (range == null)
           return null;
         final PhysicalOrderRidFetcher.Outcome outcome = readRangeToDecide();
@@ -898,8 +916,86 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
   }
 
   /** The index a pass over the range reads and the bounds it reads between, with the parameters bound. */
-  private record Range(TypeIndex index, boolean inherited, Object lower, boolean lowerInclusive, Object upper,
+  public record Range(TypeIndex index, boolean inherited, Object lower, boolean lowerInclusive, Object upper,
                        boolean upperInclusive) {
+  }
+
+  /**
+   * The range this execution reads: its own, or the {@link #addAlternative alternative} with fewer entries between the bounds of
+   * this execution (issue #16307).
+   *
+   * @return null when no node can match: the predicates of every range are conjuncts of the WHERE, so one that no key satisfies
+   * leaves no row
+   */
+  private Range chooseRange(final CommandContext context) {
+    if (alternatives.isEmpty())
+      return resolveRange(context);
+
+    // Before anything returns: an execution that reads no range must not report the index of the one before
+    servedByIndex.remove();
+    final Range own = resolveRange(context);
+    if (own == null)
+      return null;
+
+    final List<Range> ranges = new ArrayList<>(alternatives.size() + 1);
+    final List<String> names = new ArrayList<>(alternatives.size() + 1);
+    ranges.add(own);
+    names.add(indexName);
+    for (final NodeIndexRangeScan alternative : alternatives) {
+      final Range range;
+      try {
+        range = alternative.resolveRange(context);
+      } catch (final IndexException e) {
+        // A concurrent DDL took this index away: the scan answers without it, only its own index can fail it
+        continue;
+      }
+      if (range == null)
+        return null;
+      ranges.add(range);
+      names.add(alternative.indexName);
+    }
+
+    final int narrowest = Math.max(0, narrowestOf(context, ranges));
+    servedByIndex.set(names.get(narrowest));
+    return ranges.get(narrowest);
+  }
+
+  /**
+   * Which of several ranges that all hold the answer has the fewest entries (issue #16307). How many a range holds depends on its
+   * bounds, and a plan is made once for a statement and run with other bounds, the literals of its text included: so this is asked
+   * when the statement runs, for about what opening a cursor on each range costs.
+   *
+   * @return the position of the narrowest range, the first one on a tie, or -1 when an index cannot tell or is being changed by a
+   * concurrent DDL: the caller then reads the range it prefers, and answers for its index
+   */
+  public static int narrowestOf(final CommandContext context, final List<Range> ranges) {
+    // The pages read only to choose are not part of what a REPEATABLE_READ transaction read: they are released, and those its
+    // statements pinned before are kept
+    final TransactionContext tx = ((DatabaseInternal) context.getDatabase()).getTransactionIfExists();
+    final int mark = tx != null ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
+    try {
+      int narrowest = -1;
+      long fewest = Long.MAX_VALUE;
+      for (int i = 0; i < ranges.size(); i++) {
+        final Range range = ranges.get(i);
+        final long entries = range.index().estimateRange(range.lower() != null ? new Object[] { range.lower() } : null,
+            range.lowerInclusive(), range.upper() != null ? new Object[] { range.upper() } : null, range.upperInclusive());
+        if (entries < 0)
+          return -1;
+        if (entries < fewest) {
+          fewest = entries;
+          narrowest = i;
+        }
+      }
+      return narrowest;
+    } catch (final IndexException | IllegalArgumentException e) {
+      return -1;
+    } finally {
+      if (tx != null) {
+        tx.releasePinsSince(mark);
+        tx.endPinRecording(mark);
+      }
+    }
   }
 
   /**
@@ -1150,11 +1246,24 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    * <p>
    * The refusals of {@link #resolveRange} ("re-plan the query", an index the schema no longer offers), the stale-index refusal of
    * the guarded cursor (an index a DDL is changing, issue #14062) and a timeout are not caught: the plan was built from the schema
-   * this call reads, so a failure here is a statement racing a DDL, which the scan refuses with the same exception.
+   * this call reads, so a failure here is a statement racing a DDL, which the scan refuses with the same exception. The index of an
+   * alternative is the exception: the scan does without it, and so does this count.
    *
-   * @return the entries of the range, or {@code cap} when it reads that many or more
+   * @return the entries of the range, of the one with the fewest when the scan has {@link #addAlternative alternatives}, or
+   * {@code cap} when it reads that many or more
    */
   public long countEntries(final CommandContext context, final long cap) {
+    long fewest = countOwnEntries(context, cap);
+    for (final NodeIndexRangeScan alternative : alternatives)
+      try {
+        fewest = alternative.countOwnEntries(context, fewest);
+      } catch (final IndexException e) {
+        // Taken away by a concurrent DDL: the scan does without it too
+      }
+    return fewest;
+  }
+
+  private long countOwnEntries(final CommandContext context, final long cap) {
     if (cap < 1L)
       return cap;
     final Range range = resolveRange(context);
@@ -1222,6 +1331,17 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         case PLACED_FROM_INDEX -> ", null keys from the index]";
         default -> "]";
       });
+    if (!alternatives.isEmpty()) {
+      final String served = servedByIndex.get();
+      if (served != null)
+        sb.append(" [narrowest range: ").append(served).append("]");
+      else {
+        sb.append(" [or the narrowest range of:");
+        for (final NodeIndexRangeScan alternative : alternatives)
+          sb.append(" ").append(alternative.indexName);
+        sb.append("]");
+      }
+    }
     if (readsEntriesFirst)
       sb.append(" [range read first: the statement writes its key]");
     else if (adaptive) {
@@ -1260,6 +1380,16 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
 
   public List<String> getIndexProperties() {
     return indexProperties;
+  }
+
+  /** Every property of every index an execution of the scan can read, its {@link #addAlternative alternatives} included. */
+  public List<String> getPropertiesOfEveryIndex() {
+    if (alternatives.isEmpty())
+      return indexProperties;
+    final List<String> properties = new ArrayList<>(indexProperties);
+    for (final NodeIndexRangeScan alternative : alternatives)
+      properties.addAll(alternative.indexProperties);
+    return properties;
   }
 
   /**
