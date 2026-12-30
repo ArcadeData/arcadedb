@@ -51,6 +51,7 @@ import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.exception.VertexNotFoundException;
 import com.arcadedb.graph.olap.NodeIdMapping;
+import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -1818,6 +1819,7 @@ public class GraphEngine {
       // Narrow on purpose: ONLY the endpoint vertex being absent. A RecordNotFoundException from anywhere else in
       // the read - a chunk of a list that does exist - is the #5670 case and must keep reaching the caller as the
       // retryable conflict getEdgeHeadChunkForWrite turned it into, or the back-reference outlives its edge again.
+      refuseIfEndpointWasBeingPublished(edge, direction, endpoint.getIdentity());
       LogManager.instance()
           .log(this, Level.FINE, "Cannot disconnect edge %s from its %s endpoint %s: the vertex no longer exists", e,
               edge.getIdentity(), direction, endpoint.getIdentity());
@@ -1834,6 +1836,9 @@ public class GraphEngine {
     if (direction == Vertex.DIRECTION.IN && edge.getType() instanceof EdgeType edgeType && !edgeType.isBidirectional())
       // A UNIDIRECTIONAL EDGE IS NEVER IN THE IN LIST: NOTHING WAS MISSED
       return false;
+
+    // #16313: THE COMMITTED LIST THE CHECKS BELOW READ CAN BE THE ONE A HALF PUBLISHED COMMIT IS ABOUT TO REPLACE, WITH THE ENTRY IN IT
+    awaitOpenPublication(edge);
 
     if (lightweight) {
       // A LIGHTWEIGHT EDGE HAS NO RECORD TO OUTLIVE ITS ENTRY OR TO REUSE ITS RID, AND ITS TWINS (SAME TYPE, SAME NEIGHBOUR)
@@ -2156,8 +2161,10 @@ public class GraphEngine {
       if (RID.linkOf(endpointRID.getBucketId()) > 0)
         // A VERTEX OF A LINKED DATABASE (ISSUE #15819), OF AN EDGE STORED ON THIS SIDE ONLY: disconnectEndpoint ANSWERED THE OTHERS
         return null;
-      if (!edge.getDatabase().existsRecord(endpointRID))
+      if (!edge.getDatabase().existsRecord(endpointRID)) {
+        refuseIfEndpointWasBeingPublished(edge, direction, endpointRID);
         return null;
+      }
       final Vertex endpoint = direction == Vertex.DIRECTION.OUT ? edge.getOutVertex() : edge.getInVertex();
       if (endpoint == null)
         return null;
@@ -2174,6 +2181,34 @@ public class GraphEngine {
               edge.getIdentity());
       return null;
     }
+  }
+
+  /**
+   * Refuses, with a retryable {@link ConcurrentModificationException}, the removal of an edge whose endpoint was not found only
+   * because the commit that created it was half published (#16313). The pages of a commit become visible one at a time: this
+   * transaction can have read the edge in the list of one endpoint before the page of the other endpoint was there. Taken for a
+   * vertex that is gone, that endpoint kept its entry while the edge was deleted. Once the publication is over the vertex is there;
+   * one that is still missing is gone for good (a dangling endpoint, or a vertex this transaction deleted), and is tolerated.
+   */
+  private void refuseIfEndpointWasBeingPublished(final Edge edge, final Vertex.DIRECTION direction, final RID endpointRID) {
+    if (database.getTransactionIfExists() instanceof TransactionContext tx && tx.isDeletedInTransaction(endpointRID))
+      return;
+    awaitOpenPublication(edge);
+    if (committedRecordContent(endpointRID) != null)
+      throw new ConcurrentModificationException(
+          "The " + direction + " vertex " + endpointRID + " of edge " + edge.getIdentity()
+              + " was not visible yet when the edge was being removed (concurrent commit in flight)");
+  }
+
+  /**
+   * Waits for the end of a commit being published, for a caller about to conclude from the committed pages that a record or an
+   * entry is not there (#16313). Reached only after a removal found nothing, and it costs a volatile read when no commit is being
+   * published. One that does not end in time leaves the question open, so the removal is refused with a retryable conflict.
+   */
+  private void awaitOpenPublication(final Edge edge) {
+    if ((database.getPageManager().awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS) & 1) != 0)
+      throw new ConcurrentModificationException(
+          "Edge " + edge.getIdentity() + " cannot be removed while a concurrent commit is being published");
   }
 
   /**
