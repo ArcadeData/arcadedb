@@ -110,6 +110,8 @@ public final class ColumnarMetrics implements AutoCloseable {
   private final List<Meter.Id>        shared   = new ArrayList<>();
   private final ScheduledExecutorService scheduler;
   private boolean                    closed;
+  // whether the last refresh failed; read and written by the one scheduler thread only
+  private boolean                    refreshFailing;
 
   public ColumnarMetrics(final ArcadeDBServer server) {
     this.server = server;
@@ -184,8 +186,14 @@ public final class ColumnarMetrics implements AutoCloseable {
     // a task that throws is cancelled for good by the scheduler and nothing says so: this must never throw
     try {
       refresh();
+      refreshFailing = false;
     } catch (final Throwable t) {
-      LogManager.instance().log(this, Level.FINE, "Failed to refresh the columnar metrics: %s", t.getMessage());
+      // The first failure of a run is said aloud, the ones after it are not: a refresh that fails on every pass keeps the
+      // meters of a closed database registered, and at FINE nothing told why (issue #16322)
+      final Level level = refreshFailing ? Level.FINE : Level.WARNING;
+      refreshFailing = true;
+      LogManager.instance().log(this, level, "Failed to refresh the columnar metrics, the meters keep the series of the last refresh "
+          + "that worked until one works again", t);
     }
   }
 
