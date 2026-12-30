@@ -18,6 +18,7 @@
  */
 package com.arcadedb.index.lsm;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
@@ -43,6 +44,8 @@ class LSMTreeIndexRangeEstimateTest extends TestHelper {
 
   @Test
   void theEstimateFollowsTheEntriesOfTheRange() throws Exception {
+    // the test decides when an index is compacted: the background compaction these small pages trigger would run between two steps
+    database.getConfiguration().setValue(GlobalConfiguration.INDEX_COMPACTION_MIN_PAGES_SCHEDULE, 0);
     final DocumentType type = database.getSchema().createDocumentType("D", 2);
     type.createProperty("u", Type.INTEGER);
     type.createProperty("dup", Type.INTEGER);
@@ -142,7 +145,7 @@ class LSMTreeIndexRangeEstimateTest extends TestHelper {
   private void compact(final List<TypeIndex> indexes) throws Exception {
     for (final TypeIndex index : indexes)
       for (final IndexInternal bucketIndex : index.getIndexesOnBuckets()) {
-        bucketIndex.scheduleCompaction();
+        assertThat(bucketIndex.scheduleCompaction()).isTrue();
         assertThat(bucketIndex.compact()).isTrue();
       }
   }
