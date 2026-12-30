@@ -253,7 +253,7 @@ class LineProtocolBoundedIngestTest {
     @Test
     void theNamesAreTheOnesTheParserReadsIncludingEscapes() {
       final String body = String.join("\n", "cpu,host=a usage=1 1", "# comment", "", "my\\ metric,t=1 f=1 2", "a\\,b,t=1 f=1 3",
-          "  padded f=1  ", "plain f=1", "back\\\\slash f=1 4");
+          "  padded f=1  ", "plain f=1", "back\\\\slash f=1 4", "lone\\slash f=1 5");
 
       final List<String> names = new ArrayList<>();
       LineProtocolParser.forEachMeasurement(body, names::add);
@@ -261,7 +261,7 @@ class LineProtocolBoundedIngestTest {
       final List<String> parsed = new ArrayList<>();
       LineProtocolParser.forEachSample(body, Precision.MILLISECONDS, sample -> parsed.add(sample.getMeasurement()));
 
-      assertThat(names).containsExactly("cpu", "my metric", "a,b", "padded", "plain", "back\\slash");
+      assertThat(names).containsExactly("cpu", "my metric", "a,b", "padded", "plain", "back\\slash", "lone\\slash");
       assertThat(names).isEqualTo(parsed);
     }
 

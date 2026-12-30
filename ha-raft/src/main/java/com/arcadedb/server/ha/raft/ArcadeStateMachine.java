@@ -49,6 +49,7 @@ import com.arcadedb.utility.DedicatedThreadPool.PoolStats;
 import org.apache.ratis.client.RaftClient;
 import org.apache.ratis.proto.RaftProtos;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
+import org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto;
 import org.apache.ratis.protocol.ClientId;
 import org.apache.ratis.protocol.Message;
 import org.apache.ratis.protocol.RaftClientRequest;
@@ -79,6 +80,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -394,7 +396,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
    */
   private volatile MembershipSecuritySeeder membershipSecuritySeeder = new MembershipSecuritySeeder(
       this::isLocalNodeRaftLeader, this::securitySeedRetryBudgetMs, this::seedSecurityStateClusterWide,
-      this::peersWithholdingSecurityEntries, this::securitySeedRefusal);
+      this::peersWithholdingSecurityEntries, this::securitySeedRefusal, this::securitySeedRefusalOnceReady);
 
   /**
    * Records whether this node was added to the Raft configuration while running, which is what arms the
@@ -625,8 +627,19 @@ public class ArcadeStateMachine extends BaseStateMachine {
     BUSY
   }
 
-  /** Per-database bootstrap baseline as it appears in the committed Raft log entry. */
-  public record BootstrapBaseline(String fingerprint, long lastTxId) {
+  /**
+   * Per-database bootstrap baseline as it appears in the committed Raft log entry, and the sample a node takes of its
+   * own copy to compare with it.
+   *
+   * @param settled only a sample can be unsettled (issue #15924): its fingerprint was computed over files that may miss
+   *                a committed page, see {@link BootstrapFingerprint.Sample}. It is then evidence of nothing, and no
+   *                reader concludes a match or a mismatch from it. Neither the Raft entry nor the persisted baseline
+   *                carries it: an unsettled sample is never committed, so a baseline is always settled
+   */
+  public record BootstrapBaseline(String fingerprint, long lastTxId, boolean settled) {
+    public BootstrapBaseline(final String fingerprint, final long lastTxId) {
+      this(fingerprint, lastTxId, true);
+    }
   }
 
   /**
@@ -823,6 +836,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
   final CriticalHaltHandler criticalHalt = new CriticalHaltHandler(this);
   final MaterializedViewRecovery viewRecovery = new MaterializedViewRecovery(this);
   final PendingIndexRebuildRecovery indexRecovery = new PendingIndexRebuildRecovery(this);
+  final LinkedCommitRecovery        linkedCommitRecovery = new LinkedCommitRecovery(this);
 
   public void setServer(final ArcadeDBServer server) {
     this.server = server;
@@ -1630,6 +1644,16 @@ public class ArcadeStateMachine extends BaseStateMachine {
     return Thread.currentThread() == applyThread;
   }
 
+  /**
+   * What tells a log entry from the one at the same index of any other log (issue #16213): Ratis stamps an entry with the random
+   * id of the client that submitted it, and replicates it unchanged to every node.
+   */
+  private static String identityOf(final LogEntryProto entry) {
+    final StateMachineLogEntryProto logged = entry.getStateMachineLogEntry();
+    return entry.getTerm() + ":" + entry.getIndex() + ":" + HexFormat.of().formatHex(logged.getClientId().toByteArray()) + ":"
+        + logged.getCallId();
+  }
+
   @Override
   public CompletableFuture<Message> applyTransaction(final TransactionContext trx) {
     final LogEntryProto entry = trx.getLogEntry();
@@ -1678,6 +1702,11 @@ public class ArcadeStateMachine extends BaseStateMachine {
         return CompletableFuture.failedFuture(new ReplicationException(
             "Unknown Raft log entry type at index " + index + "; node halted to prevent silent divergence"));
       }
+
+      // Before anything reads an applied position or a creation boundary: after the Raft storage was formatted, this entry
+      // tells whether the ones on record are of this log (issue #16213)
+      if (appliedIndexes.isLogToBeVerified())
+        appliedIndexes.verifyLogOfPositions(identityOf(entry));
 
       final boolean originatedLocally = context instanceof AppendedEntry appended ?
           appended.originatedLocally() :
@@ -2650,6 +2679,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
       // again by this leader once it is ready. On a thread of their own, not the lifecycleExecutor: a build is as long as the type
       // is large, and the snapshot downloads queued there would wait for it
       indexRecovery.recoverAsNewLeader(raftHA);
+      linkedCommitRecovery.recoverAsNewLeader();
     }
 
     if (needsSnapshotDownload.compareAndSet(true, false)) {
@@ -2858,14 +2888,76 @@ public class ArcadeStateMachine extends BaseStateMachine {
    * answers any request, a matching catch-up included (that answer confirms the caller's documents), with a 503 so the
    * caller retries.
    * <p>
-   * Today one condition: the documents have not been confirmed against a leader since the last snapshot install (see
-   * {@link SecurityCatchUp#isUnconfirmedSinceInstall}). The snapshot carries none of them, so until then they can be
-   * older than the cluster's, and a seed would replace the newer copies every other node holds. One volatile read.
+   * Two conditions, neither of which waits:
+   * <ul>
+   *   <li>the documents have not been confirmed against a leader since the last snapshot install (see
+   *       {@link SecurityCatchUp#isUnconfirmedSinceInstall}). The snapshot carries none of them, so until then they can
+   *       be older than the cluster's, and a seed would replace the newer copies every other node holds;</li>
+   *   <li>this node is not a leader ready to serve ({@link RaftHAServer#isLeaderReady()}). A node leads as soon as it
+   *       wins the election, before it has applied the entries committed in the earlier terms.</li>
+   * </ul>
+   * A state machine with no {@link RaftHAServer} wired to it has no readiness to read, and only the first one applies.
    */
   String securitySeedRefusal() {
-    return securityCatchUp.isUnconfirmedSinceInstall()
-        ? "this node's security documents are not confirmed against a leader since its last snapshot install; retry later"
-        : null;
+    if (securityCatchUp.isUnconfirmedSinceInstall())
+      return "this node's security documents are not confirmed against a leader since its last snapshot install; retry later";
+    final RaftHAServer raftHA = this.raftHAServer;
+    if (raftHA != null && !raftHA.isLeaderReady())
+      return "this node is not a leader ready to serve; retry later";
+    return null;
+  }
+
+  /**
+   * {@link #securitySeedRefusal()} for a caller that can wait: a leader that is not ready yet is given the quorum timeout
+   * to become so. A node that does not lead, or whose documents are not confirmed, is refused at once.
+   */
+  String securitySeedRefusalOnceReady() {
+    final RaftHAServer raftHA = this.raftHAServer;
+    if (raftHA == null || securityCatchUp.isUnconfirmedSinceInstall())
+      return securitySeedRefusal();
+    try {
+      raftHA.awaitApplied(() -> {
+        final RaftHAServer.LeadershipState leadership = raftHA.getLeadershipState();
+        return !leadership.leader() || leadership.leaderReady();
+      }, raftHA.getQuorumTimeout());
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return "interrupted while waiting for this node to be ready to serve";
+    }
+    return securitySeedRefusal();
+  }
+
+  /**
+   * {@link #securitySeedRefusal()} for a caller about to read the security documents: waits, for the quorum timeout at
+   * most, until this leader is ready and has applied everything committed when it was asked, so the documents read next
+   * include every change committed by then.
+   * <p>
+   * Readiness alone is not enough: a ready leader can still have committed entries to apply.
+   *
+   * @return why the documents must not be read for a seed now, {@code null} when they may
+   */
+  String awaitSecuritySeedAllowed() {
+    final RaftHAServer raftHA = this.raftHAServer;
+    if (raftHA == null)
+      return securitySeedRefusal();
+
+    final long deadline = System.currentTimeMillis() + raftHA.getQuorumTimeout();
+    final String refusal = securitySeedRefusalOnceReady();
+    if (refusal != null)
+      return refusal;
+    try {
+      final long committed = raftHA.getCommitIndex();
+      if (committed < 0 || !raftHA.awaitApplied(() -> raftHA.getTrustedAppliedIndex() >= committed,
+          deadline - System.currentTimeMillis()))
+        return "this node has not applied every committed entry yet (applied=" + raftHA.getTrustedAppliedIndex()
+            + ", committed=" + committed + "); retry later";
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return "interrupted while waiting for this node to apply the committed entries";
+    }
+    // Both conditions can change during the wait, and so can the state machine that holds the first one
+    final ArcadeStateMachine current = raftHA.getStateMachine();
+    return (current != null ? current : this).securitySeedRefusal();
   }
 
   /** Installs the detector {@link RaftHAServer} owns, so it outlives this state machine (issue #7819). */
@@ -3511,10 +3603,38 @@ public class ArcadeStateMachine extends BaseStateMachine {
     HALog.log(this, HALog.DETAILED, "Applying tx %d to database '%s' (pages=%d)",
         walTx.txId, decoded.databaseName(), walTx.pages.length);
 
+    // What it throws is what quarantines the database (see applyWithRetry)
+    refusePagesOfAFileNeverSeen(db, decoded.databaseName(), walTx, entryIndex);
+
     try {
       db.getTransactionManager().applyChanges(walTx, decoded.bucketRecordDelta(), decoded.corpusDeltas(), false);
     } catch (final WALVersionGapException e) {
       throw divergedOnWalVersionGap(decoded.databaseName(), walTx.txId, entryIndex, e);
+    }
+  }
+
+  /**
+   * Refuses a transaction with a page of a file this copy never had (issue #16213). A page of a missing file is skipped by the
+   * engine, because the file was dropped or compacted into another since. That leaves its id among the ones the file manager
+   * handed out, and the schema keeps it reserved across a reopen. An id past all of them is a file whose schema entry never
+   * reached this copy: skipping its pages is a silent divergence, so the database is quarantined and resynced instead. Not
+   * asked of an entry a previous session applied: a copy written before ids were reserved can have forgotten a dropped one.
+   */
+  private void refusePagesOfAFileNeverSeen(final DatabaseInternal db, final String databaseName,
+      final WALFile.WALTransaction walTx, final long entryIndex) {
+    int nextFileId = -1; // the bound costs a copy of the file table: read once, and only for a page of a missing file
+    for (final WALFile.WALPage page : walTx.pages) {
+      if (db.getFileManager().existsFile(page.fileId) || db.getSchema().getEmbedded().getMigratedFileId(page.fileId) != null)
+        continue;
+      if (nextFileId < 0) {
+        if (appliedIndexes.appliedByPreviousSession(databaseName, entryIndex))
+          return;
+        nextFileId = db.getFileManager().getFiles().size();
+      }
+      if (page.fileId >= nextFileId)
+        throw new IllegalStateException("Transaction " + walTx.txId + " at log index " + entryIndex + " writes to file " + page.fileId
+            + " of database '" + databaseName + "', which this node never received: the schema change that created it was not applied "
+            + "here, so the local copy has diverged");
     }
   }
 
@@ -4143,8 +4263,18 @@ public class ArcadeStateMachine extends BaseStateMachine {
 
   /** {@link #readLocalBootstrapState(String)} with an explicit flush-settle bound - see {@link BootstrapDivergenceCheck#settleBudget}. */
   BootstrapBaseline readLocalBootstrapState(final String dbName, final long maxSettleMillis) throws Exception {
+    return readLocalBootstrapState(dbName, maxSettleMillis, false);
+  }
+
+  /**
+   * {@link #readLocalBootstrapState(String, long)} for a caller that reads ONE database and decides on the answer at
+   * once: with {@code waitForFailedWrites} the retry of a page whose write failed gets what is left of the bound (issue
+   * #15924).
+   */
+  BootstrapBaseline readLocalBootstrapState(final String dbName, final long maxSettleMillis, final boolean waitForFailedWrites)
+      throws Exception {
     // Never reopens a closed database while the node is shutting down (issue #9568)
-    return localBootstrapState(serverDatabaseFor(dbName), maxSettleMillis);
+    return localBootstrapState(serverDatabaseFor(dbName), maxSettleMillis, waitForFailedWrites);
   }
 
   /**
@@ -4164,17 +4294,27 @@ public class ArcadeStateMachine extends BaseStateMachine {
    * {@code lastTxId} is read after the fingerprint, not atomically with it: a commit landing in between is counted by
    * the id and missing from the digest. Only a database under concurrent writes can see that, and its fingerprint
    * drifts with every commit anyway - the pair is meaningful at the cold-start boundary, where nothing is writing.
+   * <p>
+   * The answer says whether it is {@link BootstrapBaseline#settled() settled} (issue #15924): when the wait gave up, or
+   * the write of a page failed, the files that were hashed miss a committed page while {@code lastTxId} counts it. A
+   * sweep only checks for a failed write, it does not wait for its retry: a page the disk keeps refusing would spend
+   * the shared deadline for the databases that follow.
    */
   static BootstrapBaseline localBootstrapState(final ServerDatabase serverDb) {
     return localBootstrapState(serverDb, BootstrapFingerprint.SETTLE_MAX_WAIT_MILLIS);
   }
 
   static BootstrapBaseline localBootstrapState(final ServerDatabase serverDb, final long maxSettleMillis) {
+    return localBootstrapState(serverDb, maxSettleMillis, false);
+  }
+
+  static BootstrapBaseline localBootstrapState(final ServerDatabase serverDb, final long maxSettleMillis,
+      final boolean waitForFailedWrites) {
     final DatabaseInternal embedded = serverDb.getWrappedDatabaseInstance().getEmbedded();
     if (!(embedded instanceof LocalDatabase localDb))
       return null;
-    return new BootstrapBaseline(BootstrapFingerprint.computeSettled(localDb, maxSettleMillis),
-        localDb.getLastTransactionId());
+    final BootstrapFingerprint.Sample sample = BootstrapFingerprint.sample(localDb, maxSettleMillis, waitForFailedWrites);
+    return new BootstrapBaseline(sample.fingerprint(), localDb.getLastTransactionId(), sample.settled());
   }
 
   // BootstrapDivergenceCheck holds the implementation of these; they stay here for the callers outside this class.
@@ -4312,6 +4452,9 @@ public class ArcadeStateMachine extends BaseStateMachine {
   boolean hasNeverAppliedApplicationEntry() {
     if (lastAppliedIndex.get() >= 0)
       return false;
+    // The file is the one of the log a formatted Raft storage held (issue #16213): it says nothing about this one
+    if (appliedIndexes.arePositionsOfUnverifiedLog())
+      return true;
     final Path appliedIndexFile = appliedIndexes.getAppliedIndexFile();
     if (appliedIndexFile != null && Files.exists(appliedIndexFile))
       return false;
@@ -5109,6 +5252,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
     lifecycleExecutor.shutdownNow();
     snapshotInstallExecutor.shutdownNow();
     indexRecovery.shutdown();
+    linkedCommitRecovery.shutdown();
     seeder.close();
     securityCatchUp.close();
     deleter.close();
@@ -5119,8 +5263,8 @@ public class ArcadeStateMachine extends BaseStateMachine {
     // the same directory in production. The helpers' single workers are waited for too (issue #8364): the deleter
     // goes on removing entries under the database directory, the seeder on submitting security documents
     // cluster-wide and the catch-up on applying them locally, and the rebuild of the indexes a truncate dropped (issue #14339) on
-    // committing an index through the replicated schema. One deadline for all six, so the bound is the whole
-    // wait.
+    // committing an index through the replicated schema, and the one of the linked commits (issue #15819) on commits of its
+    // own. One deadline for all of them, so the bound is the whole wait.
     //
     // shutdownNow() also interrupts the caller when the caller is one of those workers (a task closing its own state
     // machine). That interrupt is taken off for the waits and put back only after the LAST one: left on, or restored
@@ -5137,6 +5281,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
     waitInterrupted |= !ExecutorTermination.await(this, snapshotInstallExecutor, snapshotInstallWorker,
         SNAPSHOT_INSTALL_THREAD_NAME, deadline, DATABASE_DIRECTORY_WRITES);
     waitInterrupted |= !indexRecovery.awaitTermination(deadline);
+    waitInterrupted |= !linkedCommitRecovery.awaitTermination(deadline);
     waitInterrupted |= !seeder.awaitTermination(deadline);
     waitInterrupted |= !securityCatchUp.awaitTermination(deadline);
     waitInterrupted |= !deleter.awaitTermination(deadline);

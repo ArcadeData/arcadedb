@@ -197,6 +197,59 @@ class HaMixedVersionThreeNodeIT extends BaseRaftHATest {
   }
 
   /**
+   * Issue #15977: a {@code backupDatabase} grant made while every node knew the permission does not stop the changes that add
+   * none once a node that does not know it is there. The documents are replicated whole, so the grant is in each of them:
+   * access is removed from another group, a token is revoked and the grant itself is removed, while a second grant is refused.
+   */
+  @Test
+  void anExistingBackupGrantDoesNotBlockUnrelatedChangesWhileANodeDoesNotKnowThePermission() throws InterruptedException {
+    final int leaderIndex = findLeaderIndex();
+    assertThat(leaderIndex).as("A Raft leader must be elected").isGreaterThanOrEqualTo(0);
+    final int laggingIndex = (leaderIndex + 1) % getServerCount();
+    final String laggingPeerId = peerIdForIndex(laggingIndex);
+    final JSONObject backupAccess = new JSONObject().put("database", new JSONArray().put("backupDatabase"));
+
+    // Every node knows the permission: a group and a token are granted it, next to a group and a token that are not
+    controlPlaneOn(leaderIndex).saveGroup("*", "operators", readerGroup().put("access", new JSONArray().put("backupDatabase")));
+    controlPlaneOn(leaderIndex).saveGroup("*", "writers", readerGroup().put("access", new JSONArray().put("updateSchema")));
+    controlPlaneOn(leaderIndex).createApiToken("nightly-backup", "*", 0, backupAccess);
+    final String leaked = controlPlaneOn(leaderIndex).createApiToken("leaked", "*", 0, new JSONObject()).getString("token");
+    final String leakedHash = tokenOn(leaderIndex, leaked).getString("tokenHash");
+
+    final Set<String> withoutThePermission = new HashSet<>(PeerCapabilities.LOCAL);
+    withoutThePermission.remove(PeerCapabilities.SECURITY_BACKUP_PERMISSION);
+    raftServerOf(laggingIndex).setAdvertisedCapabilities(withoutThePermission);
+    awaitObserved(leaderIndex, laggingPeerId,
+        capabilities -> capabilities != null && !capabilities.contains(PeerCapabilities.SECURITY_BACKUP_PERMISSION),
+        "the leader must be told peer '" + laggingPeerId + "' does not know the permission");
+
+    // Access removed from another group
+    controlPlaneOn(leaderIndex).saveGroup("*", "writers", readerGroup());
+    // A token revoked while another one holds the grant
+    controlPlaneOn(leaderIndex).deleteApiToken(leakedHash);
+    for (int i = 0; i < getServerCount(); i++) {
+      assertThat(groupsOn(i).getJSONObject("writers").getJSONArray("access").length()).as("node %d", i).isZero();
+      assertThat(tokenOn(i, leaked)).as("the revoked token on node %d", i).isNull();
+      assertThat(groupsOn(i).getJSONObject("operators").getJSONArray("access").getString(0)).as("node %d", i)
+          .isEqualTo("backupDatabase");
+    }
+
+    // A grant the documents do not hold yet still waits for the node
+    assertThatThrownBy(() -> controlPlaneOn(leaderIndex).saveGroup("*", "writers",
+        readerGroup().put("access", new JSONArray().put("backupDatabase"))))
+        .isInstanceOf(ClusterCapabilityNotReadyException.class).hasMessageContaining(laggingPeerId).hasMessageContaining("writers");
+    assertThatThrownBy(() -> controlPlaneOn(leaderIndex).createApiToken("second-backup", "*", 0, backupAccess))
+        .isInstanceOf(ClusterCapabilityNotReadyException.class).hasMessageContaining(laggingPeerId);
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(groupsOn(i).getJSONObject("writers").getJSONArray("access").length()).as("node %d", i).isZero();
+
+    // And the grant can be taken away
+    controlPlaneOn(leaderIndex).deleteGroup("*", "operators");
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(groupsOn(i).has("operators")).as("node %d", i).isFalse();
+  }
+
+  /**
    * Issue #13447: a security seed the capability gate refused during a rolling restart is run again once the peer it was
    * refused for advertises its capabilities, so the node that rejoined does not keep a revoked token.
    * <p>

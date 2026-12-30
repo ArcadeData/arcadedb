@@ -60,50 +60,70 @@ public class Json extends SimpleNode {
     } else {
       doc = context.getDatabase().newDocument(null);
     }
-    for (final JsonItem item : items) {
-      final String name = item.getLeftValue();
-      if (name == null) {
-        continue;
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final JsonItem item : items) {
+        final String name = item.getLeftValue();
+        if (name == null) {
+          continue;
+        }
+        final Object value;
+        if (item.right.value instanceof Json json) {
+          value = json.toDocument(source, context);
+        } else {
+          value = item.right.execute(source, context);
+        }
+        doc.set(name, value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "map literal", items.size(), doc, value);
       }
-      final Object value;
-      if (item.right.value instanceof Json json) {
-        value = json.toDocument(source, context);
-      } else {
-        value = item.right.execute(source, context);
-      }
-      doc.set(name, value);
+    } finally {
+      if (limit != null)
+        limit.release();
     }
-
     return doc;
   }
 
   public Map<String, Object> toMap(final Identifiable source, final CommandContext context) {
     final Map<String, Object> doc = new HashMap<String, Object>();
-    for (final JsonItem item : items) {
-      final String name = item.getLeftValue();
-      if (name == null) {
-        continue;
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final JsonItem item : items) {
+        final String name = item.getLeftValue();
+        if (name == null) {
+          continue;
+        }
+        final Object value = item.right.execute(source, context);
+        doc.put(name, value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "map literal", items.size(), doc, value);
       }
-      final Object value = item.right.execute(source, context);
-      doc.put(name, value);
+      if (limit != null)
+        limit.completeLiteral(doc);
+    } finally {
+      if (limit != null)
+        limit.release();
     }
-
-    ExpressionHeapLimit.checkLiteral(context, "map literal", doc.values());
     return doc;
   }
 
   public Map<String, Object> toMap(final Result source, final CommandContext context) {
     final Map<String, Object> doc = new HashMap<String, Object>();
-    for (final JsonItem item : items) {
-      final String name = item.getLeftValue();
-      if (name == null) {
-        continue;
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final JsonItem item : items) {
+        final String name = item.getLeftValue();
+        if (name == null) {
+          continue;
+        }
+        final Object value = item.right.execute(source, context);
+        doc.put(name, value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "map literal", items.size(), doc, value);
       }
-      final Object value = item.right.execute(source, context);
-      doc.put(name, value);
+      if (limit != null)
+        limit.completeLiteral(doc);
+    } finally {
+      if (limit != null)
+        limit.release();
     }
-
-    ExpressionHeapLimit.checkLiteral(context, "map literal", doc.values());
     return doc;
   }
 

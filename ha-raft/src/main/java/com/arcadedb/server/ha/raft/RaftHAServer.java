@@ -178,6 +178,8 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * (issue #8329). Assigned in the constructor before the first state machine is built and handed this instance.
    */
   private final    RuntimeJoinDetector     runtimeJoinDetector;
+  /** Whether this node may send requests to the other servers in the name of a user. */
+  private final    ForwardingEligibility   forwardingEligibility;
   /**
    * The drops this node's own verb is waiting on (issue #8035). Held here rather than by the state machine so a
    * Ratis restart that rebuilds the state machine mid-drop does not lose the registration.
@@ -587,6 +589,8 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     }
 
     this.runtimeJoinDetector = createRuntimeJoinDetector();
+    this.forwardingEligibility = new ForwardingEligibility(this::isRemovedFromConfiguration, runtimeJoinDetector,
+        () -> configuration.getValueAsLong(GlobalConfiguration.HA_SECURITY_CONVERGENCE_READINESS_TIMEOUT));
     this.stateMachine = createStateMachine();
 
     final long stalledResyncDurationMs = configuration.getValueAsLong(
@@ -624,6 +628,26 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    */
   public String getClusterToken() {
     return tokenProvider != null ? tokenProvider.getClusterToken() : null;
+  }
+
+  /** Whether this node accepts its own cluster token from a peer, see {@link ClusterTokenProvider#isTokenInForce()}. */
+  public boolean isClusterTokenInForce() {
+    final ClusterTokenProvider p = tokenProvider;
+    return p == null || p.isTokenInForce();
+  }
+
+  /**
+   * Tells the token provider what the last capability round learnt about {@link PeerCapabilities#DERIVED_TOKEN_CHECK}, and
+   * has it report a derived token that no longer matches the root user. Called after every scheduled round, in every role.
+   */
+  void reviewClusterToken() {
+    final ClusterTokenProvider p = tokenProvider;
+    if (p == null)
+      return;
+    final List<String> peerIds = otherConfiguredPeerIds();
+    final boolean here = advertisedCapabilities.contains(PeerCapabilities.DERIVED_TOKEN_CHECK);
+    p.review(here && peerCapabilities.peersMissingFramedSection(peerIds, PeerCapabilities.DERIVED_TOKEN_CHECK).isEmpty(),
+        !here || peerCapabilities.anyPeerKnownWithout(peerIds, PeerCapabilities.DERIVED_TOKEN_CHECK));
   }
 
   /**
@@ -1106,11 +1130,16 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     // Persistent mode (HA_RAFT_PERSIST_STORAGE=true) is used in tests that restart nodes
     // within a single test run, so the Raft log survives across stop/start calls.
     final boolean persistStorage = RaftStorageFiles.resolvePersistStorage(configuration);
+    // This start formats the storage (see startupOption below): the applied positions kept beside the databases may be of
+    // another log (issue #16213). Before the storage is discarded
+    if (!persistStorage || !storageFiles.hasExistingRaftStorage())
+      stateMachine.appliedIndexes.raftStorageFormatted();
     if (!persistStorage)
       RaftStorageFiles.discardNonPersistentRaftStorage(storageDir);
     RaftServerConfigKeys.setStorageDir(properties, Collections.singletonList(storageDir));
 
-    this.tokenProvider = new ClusterTokenProvider(configuration);
+    this.tokenProvider = new ClusterTokenProvider(configuration, arcadeServer::getSecurity,
+        persistStorage ? RaftStorageFiles.derivedTokenCheckFile(storageDir) : null);
     this.tokenProvider.initClusterToken();
     // A token derived from the root password, inline or from a file, is held to the one this node last ran with (issues
     // #10601, #10924): a password rotated in place would otherwise move this node to a token its peers do not hold,
@@ -3255,6 +3284,19 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       LogManager.instance().log(this, Level.FINE, "Cannot read the Raft configuration for the membership check; not refusing", e);
       return false;
     }
+  }
+
+  /**
+   * Why this node cannot send a request to another server in the name of a user, or {@code null} when it can: it is not a member of
+   * the cluster, or was added back and has not received the user list since. See {@link ForwardingEligibility}.
+   */
+  public String getForwardRefusal() {
+    return forwardingEligibility.refusal();
+  }
+
+  @Override
+  public void observeMembership() {
+    forwardingEligibility.refusal();
   }
 
   // PeerAdmission holds the implementation of these; they stay here for the callers outside this class.

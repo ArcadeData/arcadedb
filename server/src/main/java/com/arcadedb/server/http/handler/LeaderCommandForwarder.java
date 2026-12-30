@@ -20,6 +20,7 @@ package com.arcadedb.server.http.handler;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.serializer.json.JSONObject;
@@ -39,6 +40,7 @@ import io.undertow.util.HttpString;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpConnectTimeoutException;
@@ -187,6 +189,16 @@ public final class LeaderCommandForwarder {
   }
 
   /**
+   * As {@link #forwardIfReplica(HttpServerExchange, ServerSecurityUser, String, String)}, for a request whose {@code body} carries
+   * the secret of {@code operation}: when that operation requires a safe transport, the body is not sent to the leader
+   * over a connection that is not, and the refusal is the answer (issue #15716).
+   */
+  ExecutionResponse forwardSecretIfReplica(final HttpServerExchange exchange, final ServerSecurityUser user,
+      final String targetPath, final String body, final SecretOperation operation) throws IOException {
+    return forwardIfReplica(exchange, user, targetPath, body, false, false, operation);
+  }
+
+  /**
    * As {@link #forwardIfReplica(HttpServerExchange, ServerSecurityUser, String, String)}, choosing which of the
    * two response deadlines the forward is given.
    *
@@ -218,6 +230,13 @@ public final class LeaderCommandForwarder {
   public ExecutionResponse forwardIfReplica(final HttpServerExchange exchange, final ServerSecurityUser user,
       final String targetPath, final String body, final boolean longRunningCommand, final boolean relayEventStream)
       throws IOException {
+    return forwardIfReplica(exchange, user, targetPath, body, longRunningCommand, relayEventStream, null);
+  }
+
+  /** @param secretBody the operation whose secret {@code body} carries, or null when it carries none */
+  private ExecutionResponse forwardIfReplica(final HttpServerExchange exchange, final ServerSecurityUser user,
+      final String targetPath, final String body, final boolean longRunningCommand, final boolean relayEventStream,
+      final SecretOperation secretBody) throws IOException {
     final HAServerPlugin ha = httpServer.getServer().getHA();
     if (ha == null || ha.isLeader())
       return null;
@@ -331,6 +350,16 @@ public final class LeaderCommandForwarder {
           .toString());
     }
 
+    HttpClient client = dial.client();
+    if (secretBody != null && !dial.https()) {
+      if (leaderUri.getHost() != null && PostApiTokenHandler.isTransportSafeForSecrets(leaderUri.getScheme(),
+          new InetSocketAddress(leaderUri.getHost(), Math.max(0, leaderUri.getPort()))))
+        // Safe because the leader is on this machine, which a proxy of the JVM may not be
+        client = transport.directClient();
+      else if (secretBody.requiresSafeTransport(httpServer.getServer().getConfiguration()))
+        return PostApiTokenHandler.unsafeForwardRefusal(secretBody);
+    }
+
     // The secret cluster members authenticate to each other with, and the only thing that makes the one-hop
     // marker below believable on the far end. Resolved through the shared helper the receiving node uses, so
     // the two ends of the same hop cannot read different values - this used to read the raw
@@ -355,6 +384,11 @@ public final class LeaderCommandForwarder {
         sessionToken || exchange.getAttachment(AbstractServerHttpHandler.PRINCIPAL_NAMED_UNDER_CLUSTER_TOKEN) != null;
     final String namedUser = namedByThisNode && user != null ? user.getName() : null;
     final String principal = namedUser != null && !namedUser.isBlank() ? namedUser : null;
+    // Only for a user this node names: a credential relayed as it is, is checked by the leader
+    final String forwardRefusal = principal != null ? ha.getForwardRefusal() : null;
+    if (forwardRefusal != null)
+      throw new NeedRetryException("Cannot forward the server command to the leader: " + forwardRefusal);
+
     final boolean sslEnabled = httpServer.getServer().getConfiguration().getValueAsBoolean(GlobalConfiguration.NETWORK_USE_SSL);
     final HttpRequest.Builder start = principal != null ?
         PeerRequest.newRequest(leaderUri.toString(), sslEnabled, LeaderCommandForwarder.class,
@@ -398,6 +432,8 @@ public final class LeaderCommandForwarder {
     // The encoding the client negotiated, so the leader streams a restore's or an import's progress when it was
     // asked to rather than answering one buffered object at the end (issue #7603).
     relayHeader(exchange, builder, ACCEPT_HEADER);
+    // The answer goes to the client as the leader gives it, so the leader has to know what the client reads (issue #15819)
+    relayHeader(exchange, builder, DatabaseAbstractHandler.LINKED_RIDS_HEADER);
     // The label the client gave the work, so the leader lists the statement it runs under it too (issue #9680)
     relayHeader(exchange, builder, AbstractServerHttpHandler.QUERY_TAG_HEADER);
 
@@ -406,8 +442,8 @@ public final class LeaderCommandForwarder {
     // neither scheme can produce an unbounded forward (issues #7507 and #7508).
     final HttpRequest request = builder.build();
     final ExecutionResponse response = relayEventStream && isEventStreamRequested(exchange) ?
-        transport.stream(dial.client(), request, dial.address(), longRunningCommand, streamTargetFactory.apply(exchange)) :
-        transport.send(dial.client(), request, dial.address(), longRunningCommand);
+        transport.stream(client, request, dial.address(), longRunningCommand, streamTargetFactory.apply(exchange)) :
+        transport.send(client, request, dial.address(), longRunningCommand);
     final String holdLeaderId = LeaderForwardContext.holdLeaderId(intendedLeaderId, leaderIdBeforeDial, leaderIdAfterDial);
     return holdUnnamedNotTheLeaderRefusal(response, ha, holdLeaderId,
         httpServer.getServer().getConfiguration());
@@ -567,21 +603,40 @@ public final class LeaderCommandForwarder {
      */
     private final Set<GlobalConfiguration> clampWarned = ConcurrentHashMap.newKeySet();
     private final HttpClient               client;
+    /** See {@link #directClient()}: null until the first use. Guarded by this. */
+    private       HttpClient               directClient;
+    private       boolean                  closed;
 
     Transport(final ContextConfiguration configuration) {
       this.configuration = configuration;
       // An HttpClient's connect timeout is fixed at build time, so this one is read once. The response
       // deadlines below are read per request instead, so SET SERVER SETTING moves them without a restart.
-      this.client = HttpClient.newBuilder()
+      this.client = newClientBuilder().build();
+    }
+
+    private HttpClient.Builder newClientBuilder() {
+      return HttpClient.newBuilder()
           // HTTP/1.1, not the default HTTP/2: see LeaderDial.FORWARD_HTTP_VERSION (issue #12442)
           .version(LeaderDial.FORWARD_HTTP_VERSION)
           .connectTimeout(bounded(GlobalConfiguration.HA_PROXY_CONNECT_TIMEOUT,
-              configuration.getValueAsLong(GlobalConfiguration.HA_PROXY_CONNECT_TIMEOUT)))
-          .build();
+              configuration.getValueAsLong(GlobalConfiguration.HA_PROXY_CONNECT_TIMEOUT)));
     }
 
     HttpClient client() {
       return client;
+    }
+
+    /**
+     * As {@link #client()}, which follows the proxy settings of the JVM, but always connected to the address itself (issue
+     * #15716). Built on the first use: only a secret forwarded to a leader on this machine needs it.
+     */
+    synchronized HttpClient directClient() {
+      if (directClient == null) {
+        if (closed)
+          return client;
+        directClient = newClientBuilder().proxy(HttpClient.Builder.NO_PROXY).build();
+      }
+      return directClient;
     }
 
     /**
@@ -856,6 +911,13 @@ public final class LeaderCommandForwarder {
      */
     void close() {
       LeaderDial.releaseBounded(client);
+      final HttpClient direct;
+      synchronized (this) {
+        closed = true;
+        direct = directClient;
+      }
+      if (direct != null)
+        LeaderDial.releaseBounded(direct);
     }
 
     private static GlobalConfiguration deadlineSetting(final boolean longRunningCommand) {

@@ -41,6 +41,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.index.Index;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.database.DatabaseContext;
@@ -817,6 +818,22 @@ public class BoltNetworkExecutor extends Thread {
   }
 
   /**
+   * Takes a stream back for the PULL or the DISCARD that names it ({@link BoltQueryStream#resume()}). Answers the failure and false
+   * when it was closed while it waited for one.
+   */
+  private boolean useStream(final BoltQueryStream stream) throws IOException {
+    if (stream.resume())
+      return true;
+    final RuntimeException failure = stream.closedFailure(stream.materialized && (stream.commitsBatches || !explicitTransaction));
+    // The text of a stream closed for its room is this protocol's own: it names nothing a concealing server keeps to itself
+    sendExecutionFailure(classifyExecutionError(failure, BoltErrorCodes.DATABASE_ERROR),
+        stream.wasTerminated() ? clientMessage(failure.getMessage(), failure) : failure.getMessage(), failure);
+    closeStream(stream, "refused read");
+    state = State.FAILED;
+    return false;
+  }
+
+  /**
    * Registers a freshly executed query as an open stream and makes it the target of a qid-less PULL/DISCARD.
    */
   private void openStream(final BoltQueryStream stream) {
@@ -1004,6 +1021,17 @@ public class BoltNetworkExecutor extends Thread {
         remainingTransactionMillis() :
         txTimeoutMillis(message.getExtra());
 
+    // Asked before anything reads the text: the system queries below are answered without the engine
+    try {
+      StatementLengthLimit.checkCypher(database, query);
+    } catch (final CommandParsingException e) {
+      stream.close(this, "RUN failure");
+      sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR),
+          clientMessage(failureText(e, "Query parsing error"), e), e);
+      state = State.FAILED;
+      return;
+    }
+
     // Intercept known system queries (CALL dbms.components(), SHOW DATABASES, etc.)
     if (handleSystemQuery(query, stream)) {
       // The command's own YIELD/WHERE tail, applied to the table it produced. Parsed and then dropped before
@@ -1129,6 +1157,8 @@ public class BoltNetworkExecutor extends Thread {
       stream.materialized = typedStatement != null && !typedStatement.isReadOnly()
           && (!(typedStatement instanceof ConditionalStatement) || stream.resultSet.getStatistics().isPresent());
 
+      stream.commitsBatches = typedStatement != null && typedStatement.hasSubqueryInTransactions();
+
       // Capture the plan from the engine. EXPLAIN returns ExplainResultSet (one synthetic row
       // exposing getExecutionPlan()); PROFILE returns InternalResultSet with setPlan() set.
       if (explainMode || profileMode) {
@@ -1171,6 +1201,7 @@ public class BoltNetworkExecutor extends Thread {
       addQidMetadata(metadata, stream);
 
       admission.close();
+      stream.suspend();
       sendSuccess(metadata);
       state = explicitTransaction ? State.TX_STREAMING : State.STREAMING;
 
@@ -1471,7 +1502,7 @@ public class BoltNetworkExecutor extends Thread {
       return;
 
     final BoltQueryStream stream = resolveStream(message.getQid());
-    if (stream == null)
+    if (stream == null || !useStream(stream))
       return;
 
     // The statement's work goes on while its rows are pulled: its entry is this thread's meanwhile (issue #9689)
@@ -1495,6 +1526,7 @@ public class BoltNetworkExecutor extends Thread {
       } else
         metadata = pullAdmitted(stream, n);
 
+      stream.suspend();
       sendSuccess(metadata);
 
     } catch (final Exception e) {
@@ -1576,7 +1608,7 @@ public class BoltNetworkExecutor extends Thread {
       return;
 
     final BoltQueryStream stream = resolveStream(discardMessage.getQid());
-    if (stream == null)
+    if (stream == null || !useStream(stream))
       return;
 
     final long n = discardMessage.getN();
@@ -1620,6 +1652,7 @@ public class BoltNetworkExecutor extends Thread {
 
     final Map<String, Object> metadata = hasMore ? new LinkedHashMap<>() : completeStream(stream, "DISCARD");
     metadata.put("has_more", hasMore);
+    stream.suspend();
     sendSuccess(metadata);
   }
 
@@ -2646,7 +2679,7 @@ public class BoltNetworkExecutor extends Thread {
    */
   /** Whether the connection has not authenticated yet: what it sends is under the control of a peer that proved nothing. */
   private boolean isPreAuthentication() {
-    return preAuthTicket != null && !preAuthTicket.isReleased();
+    return preAuthTicket != null && preAuthTicket.isPreAuthentication();
   }
 
   /**

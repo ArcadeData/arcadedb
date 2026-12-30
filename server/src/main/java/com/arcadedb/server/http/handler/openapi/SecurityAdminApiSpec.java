@@ -22,15 +22,16 @@ import io.swagger.v3.oas.models.OpenAPI;
 import io.swagger.v3.oas.models.Operation;
 import io.swagger.v3.oas.models.PathItem;
 import io.swagger.v3.oas.models.media.Schema;
+import io.swagger.v3.oas.models.parameters.Parameter;
 import io.swagger.v3.oas.models.responses.ApiResponses;
 
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Documents the root-only administration of users, groups, and API tokens.
+ * Documents the root-only administration of users, groups, and API tokens, and their export and import as one document.
  * <p>
- * Every body on these three routes used to be an un-named {@code object} - no request schema, no response
+ * Every body on the first three routes used to be an un-named {@code object} - no request schema, no response
  * schema, nothing this contributor registered under {@code components} at all - so a generated client got an
  * untyped map for the one API where a wrong field name silently grants or fails to revoke access. Issues #7577
  * and #7578 are the sweep that ended that: the bodies below are read off the handlers and the control plane
@@ -38,12 +39,19 @@ import java.util.List;
  * {@code ServerControlPlane.saveGroup}), and every response says which of its fields is always there.
  */
 public class SecurityAdminApiSpec implements OpenApiContributor {
+  private static final String SECURITY_DOCUMENT_TRANSPORT_DESCRIPTION =
+      "Precondition failed - the transport is not confidential. The document carries the password hashes, so it is "
+          + "accepted and returned only over HTTPS, to a loopback client, or through a reverse proxy listed in "
+          + "arcadedb.server.apiTokenTrustedProxies that reports https. On an HA cluster the hop from a follower to the "
+          + "leader follows the same rule";
 
   @Override
   public void contribute(final OpenAPI openAPI) {
     openAPI.getPaths().addPathItem("/api/v1/server/users", createUsersPath());
     openAPI.getPaths().addPathItem("/api/v1/server/groups", createGroupsPath());
     openAPI.getPaths().addPathItem("/api/v1/server/api-tokens", createApiTokensPath());
+    openAPI.getPaths().addPathItem("/api/v1/server/security/export", createSecurityExportPath());
+    openAPI.getPaths().addPathItem("/api/v1/server/security/import", createSecurityImportPath());
 
     openAPI.getComponents().addSchemas("UserList", createUserListSchema());
     openAPI.getComponents().addSchemas("CreateUserRequest", createCreateUserRequestSchema());
@@ -55,6 +63,9 @@ public class SecurityAdminApiSpec implements OpenApiContributor {
     openAPI.getComponents().addSchemas("CreateApiTokenRequest", createCreateApiTokenRequestSchema());
     openAPI.getComponents().addSchemas("CreateApiTokenResponse", createCreateApiTokenResponseSchema());
     openAPI.getComponents().addSchemas("SecurityAdminResult", createAdminResultSchema());
+    openAPI.getComponents().addSchemas("SecurityDocument", createSecurityDocumentSchema());
+    openAPI.getComponents().addSchemas("SecurityImportResponse", createSecurityImportResponseSchema());
+    openAPI.getComponents().addSchemas("SecurityImportIncomplete", createSecurityImportIncompleteSchema());
   }
 
   /**
@@ -147,10 +158,14 @@ public class SecurityAdminApiSpec implements OpenApiContributor {
    * {@code groups} and no groups.
    */
   private Schema<Object> groupDocumentSchema() {
+    return groupDocumentSchema(SpecBuilders.ref("GroupDefinition"), true);
+  }
+
+  private Schema<Object> groupDocumentSchema(final Schema<?> group, final boolean groupsRequired) {
     final Schema<Object> databaseEntry = SpecBuilders.object("One database's groups");
-    databaseEntry.addProperty("groups", SpecBuilders.mapOf(SpecBuilders.ref("GroupDefinition"),
-        "The database's groups, keyed by group name"));
-    databaseEntry.setRequired(List.of("groups"));
+    databaseEntry.addProperty("groups", SpecBuilders.mapOf(group, "The database's groups, keyed by group name"));
+    if (groupsRequired)
+      databaseEntry.setRequired(List.of("groups"));
 
     final Schema<Object> schema = SpecBuilders.object("The group document as stored");
     schema.addProperty("databases", SpecBuilders.mapOf(databaseEntry,
@@ -261,6 +276,126 @@ public class SecurityAdminApiSpec implements OpenApiContributor {
         "What was done, e.g. \"User 'alice' created\""));
     schema.setRequired(List.of("result"));
     return schema;
+  }
+
+  /** The document of the export and the import (issue #15716): each section is what the server stores. */
+  private Schema<?> createSecurityDocumentSchema() {
+    final Schema<Object> user = SpecBuilders.object("One server user, as stored");
+    user.addProperty("name", SpecBuilders.string("User name"));
+    user.addProperty("password", SpecBuilders.string(
+        "The password hash. A plaintext password is refused by the import"));
+    user.addProperty("databases", userDatabasesSchema());
+    // Here and below: the import takes an entry without the members the server has a default for, and stores it as it is
+    user.setRequired(List.of("name"));
+
+    final Schema<Object> tokens = SpecBuilders.object("The API token document as stored");
+    tokens.addProperty("version", SpecBuilders.integer("Schema version of the API token document"));
+    final Schema<?> token = apiTokenSchema();
+    token.setRequired(List.of("name", "database", "permissions", "tokenHash"));
+    tokens.addProperty("tokens", SpecBuilders.arrayOf(token,
+        "The tokens, by their hash. A plaintext token is refused by the import"));
+    tokens.setRequired(List.of("tokens"));
+
+    final Schema<Object> schema = SpecBuilders.object("""
+        The users, groups and API tokens of a server, as the export returns them and the import takes them. It carries the \
+        password hashes: keep it like a password.""");
+    schema.addProperty("version", SpecBuilders.integer("Version of this document"));
+    schema.addProperty("users", SpecBuilders.arrayOf(user, "Every user, root included"));
+    final Schema<?> group = createGroupDefinitionSchema();
+    group.setDescription("One group's permissions on one database, as stored. A member that is absent has its default");
+    group.setRequired(null);
+    schema.addProperty("groups", groupDocumentSchema(group, false));
+    schema.addProperty("apiTokens", tokens);
+    // A missing section is refused: it is not an empty one
+    schema.setRequired(List.of("version", "users", "groups", "apiTokens"));
+    return schema;
+  }
+
+  private Schema<?> createSecurityImportResponseSchema() {
+    final Schema<Object> counts = SpecBuilders.object("How many entries of the document were imported");
+    counts.addProperty("users", SpecBuilders.integer("Imported users. root is counted only when it was imported"));
+    counts.addProperty("groups", SpecBuilders.integer("Imported groups"));
+    counts.addProperty("apiTokens", SpecBuilders.integer("Imported API tokens. Expired ones are not imported"));
+    counts.setRequired(List.of("users", "groups", "apiTokens"));
+
+    final Schema<Object> schema = SpecBuilders.object("Result of a completed import");
+    schema.addProperty("result", counts);
+    schema.setRequired(List.of("result"));
+    return schema;
+  }
+
+  private Schema<?> createSecurityImportIncompleteSchema() {
+    final Schema<Object> schema = SpecBuilders.object("""
+        An import that did not complete. The three lists name the documents, each one of 'groups', 'users' and 'API tokens'. \
+        They are absent when the request was refused before the import started.""");
+    schema.addProperty("error", SpecBuilders.string("What failed"));
+    schema.addProperty("detail", SpecBuilders.string("The lists below and the reason, as one sentence"));
+    schema.addProperty("exception", SpecBuilders.string("Class name of the server-side exception"));
+    schema.addProperty("applied", SpecBuilders.arrayOf(SpecBuilders.string("Document name"), "The documents in force"));
+    schema.addProperty("unconfirmed", SpecBuilders.arrayOf(SpecBuilders.string("Document name"),
+        "The documents whose replication got no answer, or whose file could not be saved: they may be applied, or be applied "
+            + "later"));
+    schema.addProperty("notApplied", SpecBuilders.arrayOf(SpecBuilders.string("Document name"),
+        "The documents that did not change"));
+    schema.setRequired(List.of("error"));
+    return schema;
+  }
+
+  private PathItem createSecurityExportPath() {
+    final Operation getOp = new Operation();
+    getOp.setSummary("Export users, groups and API tokens");
+    getOp.setDescription("Returns the users, groups and API tokens as one document for the import (root only). A database "
+        + "backup does not contain them. The document carries the password hashes, so it is a secret. On an HA cluster a "
+        + "follower checks the transport of the client connection, then forwards the request to the leader.");
+    getOp.setOperationId("exportSecurity");
+    getOp.addTagsItem("Security");
+    final ApiResponses responses = forwardedToLeaderResponses("The security document", "200", "SecurityDocument");
+    responses.addApiResponse("412", SpecBuilders.errorResponse(SECURITY_DOCUMENT_TRANSPORT_DESCRIPTION));
+    responses.addApiResponse("503", SpecBuilders.errorResponse(
+        "The server cannot make sure it has every committed security change, retry"));
+    getOp.setResponses(responses);
+
+    final PathItem pathItem = new PathItem();
+    pathItem.setGet(getOp);
+    return pathItem;
+  }
+
+  private PathItem createSecurityImportPath() {
+    final Operation postOp = new Operation();
+    postOp.setSummary("Import users, groups and API tokens");
+    postOp.setDescription("Installs a document the export returned (root only). The document is checked first: when it cannot be "
+        + "imported, the answer is a 400 that names every problem and nothing changes. root is never removed. The sessions of "
+        + "removed users, and of users whose password changed, are closed. On an HA cluster a follower checks the transport of "
+        + "the client connection, then forwards the request to the leader.");
+    postOp.setOperationId("importSecurity");
+    postOp.addTagsItem("Security");
+
+    final Schema<String> modes = SpecBuilders.string("Import mode");
+    modes.setEnum(List.of("merge", "replace"));
+    final Parameter mode = SpecBuilders.queryParam("mode", "merge: an imported entry wins over the one with the same name, the "
+        + "others stay. replace: only the imported entries stay, plus root", true);
+    mode.setSchema(modes);
+    postOp.addParametersItem(mode);
+    postOp.addParametersItem(SpecBuilders.queryParam("includeRoot",
+        "Whether root is imported too. Defaults to false, which leaves root and its password as they are", false, "boolean"));
+
+    postOp.setRequestBody(SpecBuilders.jsonBody("The document the export returned", "SecurityDocument", true));
+    final ApiResponses responses = forwardedToLeaderResponses("Security imported", "200", "SecurityImportResponse");
+    responses.addApiResponse("409", SpecBuilders.errorResponse(
+        "Conflict - nothing was changed, and the request itself is not at fault. Either a node of the HA cluster has not proved "
+            + "it can read the change, for example during a rolling upgrade: exceptionArgs names the missing capability and the "
+            + "nodes, send the import again once they are upgraded or reachable. Or, in merge mode, the groups in force on the "
+            + "server (server-groups.json) hold, for a database of the document, an entry or a 'groups' that is not a JSON "
+            + "object: detail names the databases, and the same import fails again until the entry is corrected. 'exception' "
+            + "tells the two apart"));
+    responses.addApiResponse("412", SpecBuilders.errorResponse(SECURITY_DOCUMENT_TRANSPORT_DESCRIPTION));
+    responses.addApiResponse("503", SpecBuilders.jsonResponse("The import did not complete. Run the same import again to complete it",
+        "SecurityImportIncomplete"));
+    postOp.setResponses(responses);
+
+    final PathItem pathItem = new PathItem();
+    pathItem.setPost(postOp);
+    return pathItem;
   }
 
   private PathItem createUsersPath() {
@@ -386,9 +521,9 @@ public class SecurityAdminApiSpec implements OpenApiContributor {
     postResponses.addApiResponse("412", SpecBuilders.errorResponse(
         "Precondition failed - the transport is not confidential. The token is returned in plaintext exactly "
             + "once, so it is not written back over a cleartext connection to a non-loopback client when "
-            + "arcadedb.server.apiTokenRequireSecureTransport is enabled. Reconnect over HTTPS, or have a reverse "
-            + "proxy listed in arcadedb.server.apiTokenTrustedProxies terminate TLS in front of the server and report "
-            + "https through X-Forwarded-Proto or the RFC 7239 Forwarded header. On an HA "
+            + "arcadedb.server.apiTokenRequireSecureTransport is enabled (the default). Reconnect over HTTPS, or "
+            + "have a reverse proxy listed in arcadedb.server.apiTokenTrustedProxies terminate TLS in front of the "
+            + "server and report https through X-Forwarded-Proto or the RFC 7239 Forwarded header. On an HA "
             + "cluster the leader applies the same check to the hop a follower forwarded the mint over"));
     postOp.setResponses(postResponses);
     pathItem.setPost(postOp);

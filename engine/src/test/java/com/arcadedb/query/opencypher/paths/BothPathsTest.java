@@ -95,7 +95,7 @@ class BothPathsTest extends TestHelper {
 
   @Test
   void reportsNotOptimized() {
-    assertThat(BothPaths.compare((DatabaseInternal) database, "OPTIONAL MATCH (n) RETURN n", Map.of()).verdict())
+    assertThat(BothPaths.compare((DatabaseInternal) database, "MATCH p = shortestPath((n:A)-[:R*]->(m:A)) RETURN n", Map.of()).verdict())
         .isEqualTo(Verdict.NOT_OPTIMIZED);
   }
 
@@ -138,6 +138,32 @@ class BothPathsTest extends TestHelper {
     assertThat(BothPaths.listsAreOrdered(new Cypher25AntlrParser().parse("MATCH (a:A) RETURN collect(a.id) AS c"))).isFalse();
     assertThat(BothPaths.listsAreOrdered(new Cypher25AntlrParser().parse("MATCH (a:A) WITH a ORDER BY a.id RETURN collect(a.id) AS c")))
         .isTrue();
+  }
+
+  /** The ORDER BY of a COLLECT body gives its list an order, though the statement has none: a list in the other order is no agreement. */
+  @Test
+  void theListOfACollectBodyComparesInTheOrderOfItsOrderBy() {
+    final String query = "OPTIONAL MATCH (o:Missing) RETURN COLLECT { MATCH (a:A) RETURN a.id ORDER BY a.id } AS l";
+    assertThat(BothPaths.compare((DatabaseInternal) database, query, Map.of()).verdict()).isEqualTo(Verdict.AGREE);
+    assertThat(compareWith(query, query.replace("ORDER BY a.id", "ORDER BY a.id DESC")).verdict()).isEqualTo(Verdict.MISMATCH);
+    // without an ORDER BY the order is free
+    final String unordered = query.replace(" ORDER BY a.id", "");
+    assertThat(compareWith(unordered, unordered).verdict()).isEqualTo(Verdict.AGREE);
+  }
+
+  /** The rows the steps give for a query, against those the optimizer gives for another one. */
+  private Outcome compareWith(final String query, final String ofOptimizer) {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    return BothPaths.compare(db, new Cypher25AntlrParser().parse(query), Map.of(), query,
+        new CypherExecutionPlanner(db, new Cypher25AntlrParser().parse(ofOptimizer), Map.of(), OpenCypherQueryEngine.getExpressionEvaluator(),
+            ofOptimizer));
+  }
+
+  @Test
+  void aCommentBeforeTheBraceOfABodyDoesNotHideIt() {
+    for (final String body : new String[] { "COLLECT /* note */ {", "CALL (a) // note\n {", "EXISTS{", "COUNT  {" })
+      assertThat(BothPaths.HAS_BODY.matcher("MATCH (a:A) " + body + " MATCH (b) }").find()).as(body).isTrue();
+    assertThat(BothPaths.HAS_BODY.matcher("MATCH (a:A) RETURN count(a), {x: 1}").find()).isFalse();
   }
 
   @Test
@@ -294,7 +320,7 @@ class BothPathsTest extends TestHelper {
 
   @Test
   void aWriteTheOptimizerDoesNotPlanIsNotOptimized() {
-    assertThat(BothPaths.compareWrites(BothPathsTest::pairs, "OPTIONAL MATCH (a:A) SET a.x = 1", Map.of()).verdict())
+    assertThat(BothPaths.compareWrites(BothPathsTest::pairs, "MATCH p = shortestPath((a:A)-[:R*]->(b:A)) SET a.x = 1", Map.of()).verdict())
         .isEqualTo(Verdict.NOT_OPTIMIZED);
   }
 

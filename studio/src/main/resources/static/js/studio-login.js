@@ -84,6 +84,8 @@
     if (!isRunning) return;
     var w = canvas.parentElement.offsetWidth;
     var h = canvas.parentElement.offsetHeight;
+    // Fonts can reflow the branding panel without a window resize.
+    if (canvas.clientWidth !== w || canvas.clientHeight !== h) resize();
     ctx.clearRect(0, 0, w, h);
 
     // Update positions

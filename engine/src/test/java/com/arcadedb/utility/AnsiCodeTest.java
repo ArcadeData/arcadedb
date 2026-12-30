@@ -128,4 +128,19 @@ class AnsiCodeTest {
     assertThat(AnsiCode.GREEN.toString()).contains("\u001B[");
     assertThat(AnsiCode.BLUE.toString()).contains("\u001B[");
   }
+
+  @Test
+  void anUnknownCodeLeavesTheTextAsItIs() {
+    assertThat(AnsiCode.format("a $ANSI{nocolor b} $ANSI{red c}", true)).isEqualTo("a $ANSI{nocolor b} " + AnsiCode.RED + "c" + AnsiCode.RESET);
+    assertThat(AnsiCode.format("$ANSI{red a} $ANSI{red:nocolor b}", true)).isEqualTo(
+        AnsiCode.RED + "a" + AnsiCode.RESET + " $ANSI{red:nocolor b}");
+  }
+
+  @Test
+  void aLongTextFullOfCodesIsFormatted() {
+    final int codes = 20_000;
+    assertThat(AnsiCode.format("$ANSI{red a}".repeat(codes), false)).isEqualTo("a".repeat(codes));
+    assertThat(AnsiCode.format("$ANSI{red a}".repeat(codes), true)).isEqualTo((AnsiCode.RED + "a" + AnsiCode.RESET).repeat(codes));
+    assertThat(AnsiCode.format("$ANSI{nocolor a}".repeat(codes), true)).isEqualTo("$ANSI{nocolor a}".repeat(codes));
+  }
 }

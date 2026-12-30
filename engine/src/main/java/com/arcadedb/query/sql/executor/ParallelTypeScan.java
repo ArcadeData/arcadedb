@@ -421,29 +421,41 @@ final class ParallelTypeScan {
     final RetainedArrays arrays = new RetainedArrays();
     batchBytes[0] = 0L;
     final boolean more = database.executeInReadLock(() -> {
-      ResultSet rs = cursor[0];
-      if (rs == null)
-        rs = cursor[0] = step.syncPull(workerContext, Integer.MAX_VALUE);
-      // THE BYTE BOUND NEVER BLOCKS PROGRESS: IT IS CHECKED BEFORE ADDING, SO A SINGLE RECORD LARGER THAN maxBatchBytes
-      // STILL GOES INTO ITS OWN BATCH. examined BOUNDS THE ROWS READ UNDER ONE LOCK ACQUISITION, NOT ONLY THE ROWS KEPT:
-      // A FILTER OR AN AFTER-READ LISTENER REJECTING MOST ROWS WOULD OTHERWISE HOLD THE LOCK FOR A WHOLE BUCKET
-      int examined = 0;
-      while (examined < SCAN_BATCH_SIZE && batch.size() < SCAN_BATCH_SIZE && batchBytes[0] < maxBatchBytes) {
-        if (!rs.hasNext()) {
-          rs = cursor[0] = step.syncPull(workerContext, Integer.MAX_VALUE);
-          if (!rs.hasNext())
-            return false;
-        }
-        final Result r = rs.next();
-        ++examined;
-        if (loadContent(r)) {
-          batch.add(r);
-          batchBytes[0] += retainedBytes(r, arrays);
-        }
+      // A TRIGGER FIRED BY A READ OF THIS THREAD STAYS WITHIN THE DEADLINE OF THE STATEMENT
+      final StatementDeadlineScope.Scope outer = StatementDeadlineScope.enter(workerContext);
+      try {
+        return fillBatch(step, workerContext, cursor, maxBatchBytes, batchBytes, batch, arrays);
+      } finally {
+        StatementDeadlineScope.exit(outer);
       }
-      return true;
     });
     return more || !batch.isEmpty() ? batch : null;
+  }
+
+  /** @return {@code false} when the unit has no row left */
+  private boolean fillBatch(final AbstractExecutionStep step, final CommandContext workerContext, final ResultSet[] cursor,
+      final long maxBatchBytes, final long[] batchBytes, final List<Result> batch, final RetainedArrays arrays) {
+    ResultSet rs = cursor[0];
+    if (rs == null)
+      rs = cursor[0] = step.syncPull(workerContext, Integer.MAX_VALUE);
+    // THE BYTE BOUND NEVER BLOCKS PROGRESS: IT IS CHECKED BEFORE ADDING, SO A SINGLE RECORD LARGER THAN maxBatchBytes
+    // STILL GOES INTO ITS OWN BATCH. examined BOUNDS THE ROWS READ UNDER ONE LOCK ACQUISITION, NOT ONLY THE ROWS KEPT:
+    // A FILTER OR AN AFTER-READ LISTENER REJECTING MOST ROWS WOULD OTHERWISE HOLD THE LOCK FOR A WHOLE BUCKET
+    int examined = 0;
+    while (examined < SCAN_BATCH_SIZE && batch.size() < SCAN_BATCH_SIZE && batchBytes[0] < maxBatchBytes) {
+      if (!rs.hasNext()) {
+        rs = cursor[0] = step.syncPull(workerContext, Integer.MAX_VALUE);
+        if (!rs.hasNext())
+          return false;
+      }
+      final Result r = rs.next();
+      ++examined;
+      if (loadContent(r)) {
+        batch.add(r);
+        batchBytes[0] += retainedBytes(r, arrays);
+      }
+    }
+    return true;
   }
 
   private long maxBatchBytes() {

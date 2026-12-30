@@ -52,6 +52,7 @@ public class AnchorSelection {
   private final TextSearch textSearch;  // For a search of a Cypher TEXT index (issue #13472)
   private final InListValues ids;  // For a lookup by id, elementId(n) = $id or IN $ids (issue #12134)
   private final MultiTypeSeek multiTypeSeek;  // For a node with no label sought in the indexes of every type (issue #15730)
+  private final List<AnchorSelection> rangeAlternatives;  // The other ranges a range scan can be served from (issue #16307)
   private final double estimatedCost;
   private final long estimatedCardinality;
 
@@ -149,20 +150,20 @@ public class AnchorSelection {
   // Constructor for a search of a TEXT index (issue #13472)
   public AnchorSelection(final String variable, final LogicalNode node, final IndexStatistics index, final String propertyName,
                         final TextSearch textSearch, final double estimatedCost, final long estimatedCardinality) {
-    this(variable, node, true, index, propertyName, null, null, null, null, null, textSearch, null, null, estimatedCost,
+    this(variable, node, true, index, propertyName, null, null, null, null, null, textSearch, null, null, null, estimatedCost,
         estimatedCardinality);
   }
 
   // Constructor for a lookup by id: the records are fetched by RID (issue #12134)
   public AnchorSelection(final String variable, final LogicalNode node, final InListValues ids,
                         final double estimatedCost, final long estimatedCardinality) {
-    this(variable, node, true, null, null, null, null, null, null, null, null, ids, null, estimatedCost, estimatedCardinality);
+    this(variable, node, true, null, null, null, null, null, null, null, null, ids, null, null, estimatedCost, estimatedCardinality);
   }
 
   // Constructor for a node with no label sought in the indexes of every type (issue #15730)
   public AnchorSelection(final String variable, final LogicalNode node, final MultiTypeSeek multiTypeSeek,
                         final double estimatedCost, final long estimatedCardinality) {
-    this(variable, node, true, null, null, null, null, null, null, null, null, null, multiTypeSeek, estimatedCost,
+    this(variable, node, true, null, null, null, null, null, null, null, null, null, multiTypeSeek, null, estimatedCost,
         estimatedCardinality);
   }
 
@@ -172,7 +173,17 @@ public class AnchorSelection {
                          final List<DisjunctionIndexSeek> disjunctionIndexSeeks, final List<UnionIndexSeek> unionIndexSeeks,
                          final double estimatedCost, final long estimatedCardinality) {
     this(variable, node, useIndex, index, propertyName, propertyValue, keyValues, rangePredicates, disjunctionIndexSeeks,
-        unionIndexSeeks, null, null, null, estimatedCost, estimatedCardinality);
+        unionIndexSeeks, null, null, null, null, estimatedCost, estimatedCardinality);
+  }
+
+  /**
+   * This range scan, which can also be served from {@code alternatives}: ranges of other indexes the same WHERE bounds, each of
+   * which holds every row of the answer. How many entries each one holds depends on the bounds of the execution, so the scan
+   * chooses when it runs (issue #16307).
+   */
+  public AnchorSelection withRangeAlternatives(final List<AnchorSelection> alternatives) {
+    return new AnchorSelection(variable, node, useIndex, index, propertyName, propertyValue, keyValues, rangePredicates,
+        disjunctionIndexSeeks, unionIndexSeeks, textSearch, ids, multiTypeSeek, alternatives, estimatedCost, estimatedCardinality);
   }
 
   // Main constructor
@@ -181,8 +192,10 @@ public class AnchorSelection {
                          final List<Object> keyValues, final List<RangePredicate> rangePredicates,
                          final List<DisjunctionIndexSeek> disjunctionIndexSeeks, final List<UnionIndexSeek> unionIndexSeeks,
                          final TextSearch textSearch, final InListValues ids, final MultiTypeSeek multiTypeSeek,
+                         final List<AnchorSelection> rangeAlternatives,
                          final double estimatedCost, final long estimatedCardinality) {
     this.multiTypeSeek = multiTypeSeek;
+    this.rangeAlternatives = rangeAlternatives == null ? List.of() : List.copyOf(rangeAlternatives);
     this.textSearch = textSearch;
     this.variable = variable;
     this.node = node;
@@ -266,6 +279,13 @@ public class AnchorSelection {
    */
   public List<RangePredicate> getRangePredicates() {
     return rangePredicates;
+  }
+
+  /**
+   * Returns the other ranges a range scan can be served from, empty when there is none.
+   */
+  public List<AnchorSelection> getRangeAlternatives() {
+    return rangeAlternatives;
   }
 
   /**

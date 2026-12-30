@@ -23,8 +23,9 @@ import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
 
 /**
  * Called on an asynchronous worker, inside its open batch. Usually that is the worker that created the edge; a bidirectional edge
- * between committed vertices routed to two different workers is reported by the worker of its destination, once it wired the incoming
- * side, while the edge record is still pending on the worker of the source.
+ * between committed vertices routed to two different workers is reported by the worker of its destination, once the edge is committed
+ * and in the lists of both vertices, hence after the batch that created it has ended (issue #15856). An edge that is rolled back with
+ * that batch is never reported.
  * <p>
  * A record the calling worker's batch created is not committed yet and is visible only to that worker until the batch commits: an
  * asynchronous operation the callback issues on such a record ({@code newEdge} with it as an endpoint, {@code updateRecord},

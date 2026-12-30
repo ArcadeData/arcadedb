@@ -23,12 +23,15 @@ package com.arcadedb.query.opencypher.optimizer;
  * (#15724). One constant per "no plan" exit: the PR that teaches the optimizer the shape deletes its constant (#15593).
  */
 public enum OptimizerDecline {
-  /** A variable's labels, merged over its occurrences, are a set no operator represents (#6322). */
-  UNREPRESENTABLE_LABEL_SET,
   /**
    * A predicate on a part of the pattern that holds no node of the input rows may answer differently each time it is evaluated
    * ({@code rand()}, the clock): the steps evaluate it once per candidate of each input row, where a join would buffer its right side
    * once for every input row, or evaluate a key a second time above the join (#15778).
    */
-  NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART
+  NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART,
+  /**
+   * The value of a dynamic label is no label, {@code (n:$(5))}: the steps say so to the first row that reaches the pattern, before they
+   * look for a vertex, and answer when no row does (#15593).
+   */
+  VALUE_THAT_IS_NO_LABEL
 }

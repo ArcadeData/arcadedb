@@ -228,6 +228,19 @@ public final class ErrorConcealment {
     return new String(chars);
   }
 
+  /** The text as it can stand between single quotes in a log line: without what ends the line or drives a terminal, and quotes escaped. */
+  public static String printable(final String text) {
+    final StringBuilder result = new StringBuilder(text.length() + 8);
+    for (int i = 0; i < text.length(); i++) {
+      final char c = text.charAt(i);
+      if (c == '\'' || c == '\\')
+        result.append('\\').append(c);
+      else
+        result.append(Character.isISOControl(c) || c == 0x2028 || c == 0x2029 ? '?' : c);
+    }
+    return result.toString();
+  }
+
   private static boolean isControl(final char c) {
     return Character.isISOControl(c) || c == ' ' || c == ' ';
   }

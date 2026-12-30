@@ -116,7 +116,9 @@ public class PostgresQuotedIdentifierRewriter {
    * literal, a quoted identifier, a back-tick name, a dollar-quoted literal, a comment, and an ArcadeDB JSON object or
    * collection literal, each read exactly as {@link #rewrite} and {@link #toEngineLiterals} read it, so the three passes
    * cannot disagree on where a token ends. A statement holding nothing but whitespace and comments is no statement, as in
-   * PostgreSQL, whose grammar drops the empty statement a trailing or doubled {@code ;} leaves.
+   * PostgreSQL, whose grammar drops the empty statement a trailing or doubled {@code ;} leaves. A statement that selects Cypher,
+   * Gremlin or the MongoDB language with its marker is read with the tokens of that language
+   * ({@link PostgresLanguageLiterals#endOfStatement}).
    *
    * @param sql                       the text as received on the wire
    * @param standardConformingStrings whether a backslash in a plain {@code '...'} literal is an ordinary character,
@@ -139,7 +141,8 @@ public class PostgresQuotedIdentifierRewriter {
     int statementStart = 0;
     int braceDepth = 0;
     int bracketDepth = 0;
-    int i = 0;
+    final int lastQuote = sql.lastIndexOf('\'');
+    int i = skipStatementOfAnotherLanguage(sql, 0, lastQuote, standardConformingStrings);
     while (i < len) {
       final char c = sql.charAt(i);
       switch (c) {
@@ -176,14 +179,31 @@ public class PostgresQuotedIdentifierRewriter {
         if (braceDepth == 0 && bracketDepth == 0) {
           statements = addStatement(sql, statementStart, i, statements);
           statementStart = i + 1;
-        }
-        i++;
+          i = skipStatementOfAnotherLanguage(sql, statementStart, lastQuote, standardConformingStrings);
+        } else
+          i++;
       }
       default -> i++;
       }
     }
     statements = addStatement(sql, statementStart, len, statements);
     return statements != null ? statements : List.of();
+  }
+
+  /**
+   * The end of the statement starting at {@code start} when its marker selects a language {@link PostgresLanguageLiterals} reads,
+   * otherwise {@code start}.
+   */
+  private static int skipStatementOfAnotherLanguage(final String sql, final int start, final int lastQuote,
+      final boolean standardConformingStrings) {
+    final int marker = PostgresQueryLanguages.firstTokenOffset(sql, start);
+    final int markerEnd = PostgresQueryLanguages.endOfMarker(sql, marker);
+    if (markerEnd < 0)
+      return start;
+    final String language = sql.substring(marker + 1, markerEnd);
+    return PostgresLanguageLiterals.handles(language) ?
+        PostgresLanguageLiterals.endOfStatement(language, sql, markerEnd + 1, lastQuote, standardConformingStrings) :
+        start;
   }
 
   private static List<String> addStatement(final String sql, final int start, final int end, List<String> statements) {
@@ -268,7 +288,7 @@ public class PostgresQuotedIdentifierRewriter {
    * Whether the quote at {@code quote} opens a PostgreSQL escape string: it follows an {@code E} that does not end a
    * longer word ({@code E'x'} and {@code (e'x'} are escape strings, {@code WHERE'x'} is not).
    */
-  private static boolean isEscapeStringPrefix(final String sql, final int quote) {
+  static boolean isEscapeStringPrefix(final String sql, final int quote) {
     if (quote == 0)
       return false;
     final char prefix = sql.charAt(quote - 1);
@@ -284,7 +304,7 @@ public class PostgresQuotedIdentifierRewriter {
    * unterminated. The doubling ({@code ''}) is honoured, and so is a backslash escape when the literal processes them
    * ({@code escapes}): an {@code E'...'} literal, or any literal with {@code standard_conforming_strings} off.
    */
-  private static int endOfStringLiteral(final String sql, final int start, final int len, final boolean escapes) {
+  static int endOfStringLiteral(final String sql, final int start, final int len, final boolean escapes) {
     int i = start + 1;
     while (i < len) {
       final char c = sql.charAt(i);
@@ -320,7 +340,7 @@ public class PostgresQuotedIdentifierRewriter {
    * @param escapes      whether the literal processes backslash escapes
    * @param escapeString whether it is an {@code E'...'} literal, whose {@code E} is already written and is dropped
    */
-  private static int translateStringLiteral(final String sql, final int start, final int len, final StringBuilder out,
+  static int translateStringLiteral(final String sql, final int start, final int len, final StringBuilder out,
       final boolean escapes, final boolean escapeString) {
     final int end = endOfStringLiteral(sql, start, len, escapes);
     if (end < 0) {

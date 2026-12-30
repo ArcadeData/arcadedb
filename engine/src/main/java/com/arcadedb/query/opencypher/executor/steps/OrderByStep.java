@@ -40,6 +40,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.HeapEstimator;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -306,8 +307,6 @@ public class OrderByStep extends AbstractExecutionStep {
         final List<Result> inParallel = topKInParallel(k, comparator);
         if (inParallel != null)
           return inParallel;
-        // The heap lets rows go one at a time: each row it keeps is estimated, so a row that leaves gives back what it held
-        heapLimit.estimateEachElement();
 
         // Priority queue with reversed comparator: worst elements bubble to top. Each entry carries the keys of its row,
         // evaluated once when the row was read: re-evaluated at every offer, ORDER BY rand() LIMIT k drew new keys for the
@@ -346,8 +345,7 @@ public class OrderByStep extends AbstractExecutionStep {
           rowCount += consumed;
 
         final List<Result> results = sortedRows(new ArrayList<>(topK), k, comparator);
-        // The rows kept past the first ones were charged a sampled size and adjusted per replacement, and every kept row its
-        // keys, which are gone now: charge exactly the rows held
+        // Every kept row was charged with its keys, which are gone now: charge exactly the rows held
         heapLimit.rechargeAll(results);
         return results;
       }
@@ -396,7 +394,7 @@ public class OrderByStep extends AbstractExecutionStep {
         try {
           final List<PartialTopK> partials = scan.aggregate(context, workerContext -> {
             final PartialTopK partial = new PartialTopK(k, comparator,
-                OperationHeapLimit.of(workerContext, "ORDER BY").estimateEachElement());
+                OperationHeapLimit.of(workerContext, "ORDER BY"));
             workerPartials.add(partial);
             return partial;
           }, (partial, row, position, workerContext) -> {
@@ -452,6 +450,7 @@ public class OrderByStep extends AbstractExecutionStep {
       private Keyed withKeys(final Result row, final CommandContext evaluationContext, final long arrival, final boolean charging) {
         final List<OrderByClause.OrderByItem> items = orderByClause.getItems();
         final Object[] keys = new Object[items.size()];
+        final QueryHeapTracker tracker = charging ? evaluationContext.getQueryHeapTracker() : null;
         long bytes = charging ? KEYED_BYTES + (long) keys.length * HeapEstimator.REFERENCE_BYTES : 0L;
         for (int i = 0; i < keys.length; i++) {
           final OrderByClause.OrderByItem item = items.get(i);
@@ -470,11 +469,11 @@ public class OrderByStep extends AbstractExecutionStep {
             keys[i] = convertFromStorage(stored);
             // the very value of the column is charged with the row; a converted one is the sort's own memory
             if (charging && keys[i] != stored)
-              bytes += HeapEstimator.estimate(keys[i]);
+              bytes += tracker.sizeOf(keys[i]);
           } else {
             keys[i] = evaluateKey(row, item, keyExpressions != null ? keyExpressions[i] : null, evaluationContext);
             if (charging && keys[i] != null)
-              bytes += HeapEstimator.estimate(keys[i]);
+              bytes += tracker.sizeOf(keys[i]);
           }
         }
         return new Keyed(row, keys, bytes, arrival);

@@ -102,9 +102,11 @@ public class DocumentValidator {
    * Suspends, on the calling thread until the returned scope is closed, the check that the record a {@code LINK OF T}, {@code LIST OF T}
    * or {@code MAP OF T} points at is a {@code T}. For a restore that writes the records in the order of a file and so meets a link
    * BEFORE the record it names: the link still holds the identity it had in the source database, which names - if anything - a record
-   * of another type in this one, and refusing the write for that would refuse every restore of such a schema (issue #10483). The caller
-   * owes the check back: it writes the record again once the link is resolved, and that write validates the whole record, this check
-   * included. Nothing else is relaxed - MANDATORY, NOTNULL, MIN, MAX, REGEXP and the rest are checked as always. Scopes nest.
+   * of another type in this one, and refusing the write for that would refuse every restore of such a schema (issue #10483). The
+   * REGEXP of a {@code LINK} is suspended with it: it describes the identity of the target, which the link does not hold yet (issue
+   * #15981). The caller owes the checks back: it writes the record again once the link is resolved, and that write validates the whole
+   * record, these checks included. Nothing else is relaxed - MANDATORY, NOTNULL, MIN, MAX, the REGEXP of any other type and the rest
+   * are checked as always. Scopes nest.
    * <p>
    * The scope belongs to the thread that opened it: close it on that thread, in the same try-with-resources. It relaxes the check for
    * every record that thread writes while it is open, a listener's or a trigger's included, so keep it as narrow as the one write that
@@ -327,6 +329,8 @@ public class DocumentValidator {
   }
 
   public static void validate(final MutableDocument document) throws ValidationException {
+    // An embedded document too: it is validated with its owner, and its type can be older than the one of the owner (issue #16329)
+    document.useCurrentType();
     document.checkForLazyLoadingProperties();
     // One shared deadline for every REGEXP-constrained property on this document (issue #5886 follow-up): each
     // property getting its own full regexTimeout budget would let a document with N such properties, each
@@ -1177,7 +1181,7 @@ public class DocumentValidator {
 
     if (fieldValue != null) {
       final Pattern regexp = regexpPatternOrRefuse(document, p);
-      if (regexp != null)
+      if (regexp != null && !(p.getType() == Type.LINK && linkTargetTypeCheckDeferred()))
         // REGEXP - bounded against catastrophic backtracking (issue #5886): this runs on every insert/update of
         // a validated property, reachable through any write path (REST, any wire protocol) with no query
         // privileges needed, so an admin-defined pattern with a vulnerable shape (classic email/URL validation
@@ -1681,7 +1685,7 @@ public class DocumentValidator {
             "has been declared as EMBEDDED but an incompatible type is used. Value: " + fieldValue);
 
       if (ofType != null) {
-        final DocumentType embSchemaType = ((EmbeddedDocument) fieldValue).getType();
+        final DocumentType embSchemaType = currentTypeOf((EmbeddedDocument) fieldValue);
         if (!embSchemaType.instanceOf(ofType))
           throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
               "has been declared as EMBEDDED of '" + ofType + "' but a document of type '" + embSchemaType
@@ -1735,6 +1739,13 @@ public class DocumentValidator {
     embeddedDocument.validate();
   }
 
+  /** The super types an embedded document is checked for are the ones its type has now (issue #16329). */
+  private static DocumentType currentTypeOf(final EmbeddedDocument embedded) {
+    if (embedded instanceof BaseDocument document)
+      document.useCurrentType();
+    return embedded.getType();
+  }
+
   private static String declaredAs(final boolean isMap, final String ofType) {
     return isMap ? "a MAP of <String,'" + ofType + "'>" : "LIST of '" + ofType + "'";
   }
@@ -1764,7 +1775,7 @@ public class DocumentValidator {
             "has been declared as " + declaredAs(isMap, ofType) + " but a value of type '" + Type.getTypeByValue(item) + "' is used. Value: "
                 + fieldValue);
     } else if (item instanceof EmbeddedDocument embeddedDocument) {
-      if (!embeddedDocument.getType().instanceOf(ofType))
+      if (!currentTypeOf(embeddedDocument).instanceOf(ofType))
         throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
             "has been declared as " + declaredAs(isMap, ofType) + " but an embedded document of type '" + embeddedDocument.getType().getName()
                 + "' is used. Value: " + fieldValue);

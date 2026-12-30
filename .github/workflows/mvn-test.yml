@@ -209,6 +209,24 @@ jobs:
         if: steps.m2-cache.outputs.cache-hit != 'true'
         run: ./mvnw test -Pcoverage -pl network -Dtest=HostUtilTest --batch-mode --errors --show-version
 
+      # Every e2e container imports this database when it starts, and the server exits when the download fails: one of the
+      # many downloads of a run failing was enough to turn an e2e job red. Downloaded once, kept in the cache from then on,
+      # and handed to the e2e jobs with the image. A new version of the file needs a new checksum and a new cache key
+      - name: Restore the e2e dataset
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/OpenBeer.gz
+          key: e2e-dataset-openbeer-v1
+
+      # Never fails the build, which the jobs that do not need the file depend on too: without it, the e2e servers download
+      # it themselves
+      - name: Download the e2e dataset
+        run: |
+          verified() { echo "65dae3b7f1db115666e63b4855dd6224064c8be531ee034e301d201309cc8c53  /tmp/OpenBeer.gz" | sha256sum --check --status; }
+          verified || curl -fsSL --retry 8 --retry-all-errors --connect-timeout 20 --max-time 120 --retry-max-time 300 \
+            -o /tmp/OpenBeer.gz https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz || true
+          verified || { rm -f /tmp/OpenBeer.gz; echo "::warning::No verified copy of the e2e dataset: the e2e servers download it"; }
+
       - name: Save docker image
         run: docker save arcadedata/arcadedb:latest > /tmp/arcadedb-image.tar
 
@@ -222,7 +240,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arcadedb-docker-image
-          path: /tmp/arcadedb-image.tar
+          path: |
+            /tmp/arcadedb-image.tar
+            /tmp/OpenBeer.gz
           retention-days: 1
           # Docker layers are already compressed; a second pass costs minutes and saves almost nothing.
           compression-level: 0
@@ -385,7 +405,7 @@ jobs:
       # nothing about the tests. The step below is what decides the job, so losing the annotations
       # no longer costs a false red - and cannot buy a false green either.
       - name: Unit Tests Reporter
-        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         continue-on-error: true
         if: success() || failure()
         with:
@@ -516,7 +536,7 @@ jobs:
       # a failure here could be overwritten by the other lane's green summary, and a reader had no way to
       # tell which lane a given report described.
       - name: Slow Unit Tests Reporter
-        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         continue-on-error: true
         if: success() || failure()
         with:
@@ -619,7 +639,7 @@ jobs:
 
       # See the unit-tests job: the reporter is allowed to fail, the check below is the verdict.
       - name: Vector Unit Tests Reporter
-        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         continue-on-error: true
         if: success() || failure()
         with:
@@ -722,7 +742,7 @@ jobs:
 
       # See the unit-tests job: the reporter is allowed to fail, the check below is the verdict.
       - name: openCypher TCK Reporter
-        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         continue-on-error: true
         if: success() || failure()
         with:
@@ -820,6 +840,9 @@ jobs:
           - shard: rest
             modules: '!e2e,!load-tests,!bench,!e2e-ha,!ha-raft,!integration,!postgresw,!bolt'
             extra-args: -Pfork-isolation -Dfailsafe.forkCount=2
+    # A hung test held a runner for GitHub's 6-hour default (issue #15911). A hang detector, not a duration
+    # target: the slowest of 14 green runs took 29 min.
+    timeout-minutes: 60
     permissions:
       contents: read
       checks: write
@@ -866,7 +889,7 @@ jobs:
 
       # See the unit-tests job: the reporter is allowed to fail, the check below is the verdict.
       - name: IT Tests Reporter
-        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         continue-on-error: true
         if: success() || failure()
         with:
@@ -995,7 +1018,9 @@ jobs:
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       # ReadOnlyVhdxIT attaches a VHDX image through the host's nbd driver from a privileged container, which has no
       # /lib/modules of its own. A runner without the module makes that test fail on CI, with its log.
@@ -1013,7 +1038,7 @@ jobs:
       # failing test and no check-test-results.py is needed. The reporter only publishes annotations,
       # so letting it fail removes the false red without ever hiding a real failure.
       - name: E2E Tests Reporter
-        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1065,7 +1090,9 @@ jobs:
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       - name: E2E Node.js Tests
         working-directory: e2e-js
@@ -1078,7 +1105,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: JS E2E Tests Reporter
-        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1214,7 +1241,9 @@ jobs:
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       - name: Install Playwright Browsers
         working-directory: e2e-studio
@@ -1232,7 +1261,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: Studio E2E Tests Reporter
-        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1280,7 +1309,9 @@ jobs:
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       - name: E2E Python Tests
         working-directory: e2e-python
@@ -1295,7 +1326,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: Python E2E Tests Reporter
-        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1336,7 +1367,9 @@ jobs:
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       - name: E2E C# Tests
         working-directory: e2e-csharp/ArcadeDB.E2ETests
@@ -1352,7 +1385,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: C# E2E Tests Reporter
-        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1395,7 +1428,9 @@ jobs:
           path: /tmp
 
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
 
       # The TLS scenarios (CONN-002/005) generate a keystore with keytool. It
       # ships with the JDK preinstalled on ubuntu-latest; fail loudly here if it
@@ -1420,7 +1455,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: Go E2E Tests Reporter
-        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1564,17 +1599,25 @@ jobs:
             integration-tests-rest=integration-coverage-rest
 
       # GitHub hands no secrets to a pull request from a fork or from Dependabot, and without the token this step fails, which
-      # turned `CI Status` red on every one of them. Skipped there only: anywhere else a missing token still fails the job.
+      # turned `CI Status` red on every one of them. Skipped there only: anywhere else a missing token leaves the warning.
+      # A failed upload does not fail the job, as with Codecov below: the action downloads its script on every run, and an error
+      # page in its place turned commits red that had passed every test. The step after it leaves a warning on the run.
       - name: Codacy coverage reporter
+        id: codacy
         if: github.event_name != 'pull_request' || env.HAS_CODACY_TOKEN == 'true'
+        continue-on-error: true
         uses: codacy/codacy-coverage-reporter-action@89d6c85cfafaec52c72b6c5e8b2878d33104c699 # v1.3.0
         with:
           language: java
           project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
           coverage-reports: ${{ steps.coverage-files-generator.outputs.COVERAGE_FILES }}
 
+      - name: Report a failed Codacy upload
+        if: steps.codacy.outcome == 'failure'
+        run: echo "::warning title=Codacy::The coverage was not uploaded to Codacy. If this repeats on every run, check CODACY_PROJECT_TOKEN"
+
       - name: Upload coverage reports to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           fail_ci_if_error: false
           disable_search: true

@@ -21,12 +21,14 @@ package com.arcadedb.mongo;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
-import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeIndexBuilder;
@@ -61,6 +63,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -277,20 +280,6 @@ class Issue12073MongoTypedKeysTest {
   void aDateIsOneKeyWhetherItIsADateOrAnInstant() {
     final Date date = new Date(1_700_000_000_123L);
     assertThat(MongoKeys.key(date.toInstant())).isEqualTo(MongoKeys.key(date));
-  }
-
-  @Test
-  void aRecordWrittenThroughSqlHasNoKeySoAnIdFilterDoesNotSeeIt() {
-    // the documented gap of MongoKeys: only the plugin writes the derived keys, and an _id filter selects through the key index
-    insert("Mixed", new Document("_id", 1).append("k", "mongo"));
-    database.transaction(() -> database.newDocument("Mixed").set("_id", 2).set("k", "sql").save());
-
-    assertThat(ks("Mixed", new Document())).containsExactlyInAnyOrder("mongo", "sql");
-    assertThat(ks("Mixed", new Document("_id", 1))).containsExactly("mongo");
-    assertThat(ks("Mixed", new Document("_id", 2))).isEmpty();
-    // nor is it checked for uniqueness
-    insert("Mixed", new Document("_id", 2).append("k", "mongo2"));
-    assertThat(ks("Mixed", new Document("_id", 2))).containsExactly("mongo2");
   }
 
   @Test
@@ -557,9 +546,9 @@ class Issue12073MongoTypedKeysTest {
     insert("Again", new Document("_id", 1).append("a", 1), new Document("_id", 2).append("a", 2), new Document("_id", 3).append("a", 3));
     createUniqueIndex("Again", new Document("a", 1));
 
-    final AtomicInteger updated = countUpdates("Again");
+    final LongSupplier updated = countUpdates();
     createUniqueIndex("Again", new Document("a", 1));
-    assertThat(updated.get()).isZero();
+    assertThat(updated.getAsLong()).isZero();
     assertThat(uniqueIndexProperties("Again")).containsExactlyInAnyOrder(A_INDEX, MongoKeys.ID_KEY);
     assertThatThrownBy(() -> insert("Again", new Document("_id", 4).append("a", 2.0))).isInstanceOf(DuplicatedKeyException.class);
   }
@@ -572,9 +561,9 @@ class Issue12073MongoTypedKeysTest {
     assertThat(uniqueIndexProperties("Retry")).containsExactly(MongoKeys.ID_KEY);
 
     command("delete", "Retry", new Document("deletes", List.of(new Document("q", new Document("_id", 2)).append("limit", 0))));
-    final AtomicInteger updated = countUpdates("Retry");
+    final LongSupplier updated = countUpdates();
     createUniqueIndex("Retry", new Document("a", 1));
-    assertThat(updated.get()).as("the keys the failed build wrote are not written again").isZero();
+    assertThat(updated.getAsLong()).as("the keys the failed build wrote are not written again").isZero();
     assertThat(uniqueIndexProperties("Retry")).containsExactlyInAnyOrder(A_INDEX, MongoKeys.ID_KEY);
     assertThatThrownBy(() -> insert("Retry", new Document("_id", 4).append("a", 1))).isInstanceOf(DuplicatedKeyException.class);
   }
@@ -665,7 +654,7 @@ class Issue12073MongoTypedKeysTest {
   }
 
   @Test
-  void anUpdateOfOtherFieldsLeavesTheKeysAsTheyAreAndOneOfTheirFieldsRewritesThem() {
+  void anUpdateKeepsTheKeysAtWhatTheFieldsGive() {
     createUniqueIndex("Skip", new Document("a", 1).append("b.c", 1));
     insert("Skip", new Document("_id", 1).append("a", 1).append("b", new Document("c", 2)).append("k", 0));
     final String[] paths = { "a", "b.c" };
@@ -673,33 +662,15 @@ class Issue12073MongoTypedKeysTest {
     final Object key = storedValue("Skip", 1, property);
     assertThat(key).isEqualTo(MongoKeys.keys(new Document("a", 1).append("b", new Document("c", 2)), paths));
 
-    // a key this test put there is a key the update did not compute
-    setSentinel("Skip", property);
+    // an update of another field, and one of a field next to the one of the key, leave the key it has
     command("update", "Skip", new Document("updates", List.of(new Document("q", new Document("_id", 1)).append("u", new Document("$set", new Document("k", 1))))));
-    assertThat(storedValue("Skip", 1, property)).isEqualTo(List.of("sentinel"));
-    // a field of the key, whether it is the first segment of a dotted one or not
+    assertThat(storedValue("Skip", 1, property)).isEqualTo(key);
     command("update", "Skip", new Document("updates", List.of(new Document("q", new Document("_id", 1)).append("u", new Document("$set", new Document("b.d", 1))))));
     assertThat(storedValue("Skip", 1, property)).isEqualTo(key);
 
-    setSentinel("Skip", property);
     command("update", "Skip", new Document("updates", List.of(new Document("q", new Document("_id", 1)).append("u", new Document("$inc", new Document("a", 1))))));
     assertThat(storedValue("Skip", 1, property)).isEqualTo(
         MongoKeys.keys(new Document("a", 2).append("b", new Document("c", 2).append("d", 1)), paths));
-
-    final List<MongoKeys.UniqueKey> unique = List.of(new MongoKeys.UniqueKey("p", new String[] { "a" }, true),
-        new MongoKeys.UniqueKey("q", new String[] { "x.y", "z" }, true));
-    assertThat(MongoKeys.affects(unique, new String[] { "k" })).isFalse();
-    assertThat(MongoKeys.affects(unique, new String[] {})).isFalse();
-    assertThat(MongoKeys.affects(unique, new String[] { "ab" })).as("a name that starts like a field is not the field").isFalse();
-    assertThat(MongoKeys.affects(unique, new String[] { "k", "a" })).isTrue();
-    assertThat(MongoKeys.affects(unique, new String[] { "x" })).as("the head of x.y").isTrue();
-    assertThat(MongoKeys.affects(unique, new String[] { "z" })).isTrue();
-  }
-
-  /** Writes a key on every record of a collection that no write of the plugin computes. */
-  private void setSentinel(final String collection, final String property) {
-    database.transaction(() -> database.iterateType(collection, true)
-        .forEachRemaining(record -> record.asDocument().modify().set(property, List.of("sentinel")).save()));
   }
 
   @Test
@@ -834,10 +805,10 @@ class Issue12073MongoTypedKeysTest {
     // a createIndexes unique goes over the same batches, and doing it again costs nothing
     createUniqueIndex("Big", new Document("a", 1));
     assertThat(keyedRecords("Big", A_KEYS)).isEqualTo(total + 2L);
-    final AtomicInteger updated = countUpdates("Big");
+    final LongSupplier updated = countUpdates();
     MongoDBCollectionWrapper.backfillKeys(database, "Big", A_KEYS, new String[] { "a" });
     MongoDBCollectionWrapper.backfillKeys(database, "Big", MongoKeys.ID_KEY, null);
-    assertThat(updated.get()).isZero();
+    assertThat(updated.getAsLong()).isZero();
   }
 
   @Tag("slow")
@@ -849,20 +820,24 @@ class Issue12073MongoTypedKeysTest {
       final int start = from;
       database.transaction(() -> {
         for (int i = start; i < Math.min(start + 5_000, total); i++)
-          database.newDocument("Half").set("_id", i).save();
+          database.newDocument("Half").set("_id", i).set("mark", 1).save();
       });
     }
 
     // the write of one record in the second batch fails: the first batch is committed, the second is not
-    final AtomicInteger writes = new AtomicInteger();
-    final BeforeRecordUpdateListener failing = record -> {
-      if (writes.incrementAndGet() == MongoDBCollectionWrapper.BACKFILL_BATCH + 5)
-        throw new IllegalStateException("the write failed");
-      return true;
-    };
-    database.getSchema().getType("Half").getEvents().registerListener(failing);
-    assertThatThrownBy(() -> insert("Half", new Document("_id", "new"))).isInstanceOf(RuntimeException.class);
-    database.getSchema().getType("Half").getEvents().unregisterListener(failing);
+    final Iterator<Record> scan = database.iterateType("Half", true);
+    for (int i = 0; i < MongoDBCollectionWrapper.BACKFILL_BATCH + 4; i++)
+      scan.next();
+    final RID invalid = scan.next().getIdentity();
+    database.transaction(() -> {
+      final MutableDocument record = invalid.asDocument().modify();
+      record.remove("mark");
+      record.save();
+    });
+    final Property mark = database.getSchema().getType("Half").createProperty("mark", Type.INTEGER);
+    mark.setMandatory(true);
+    assertThatThrownBy(() -> insert("Half", new Document("_id", "new").append("mark", 1))).isInstanceOf(RuntimeException.class);
+    mark.setMandatory(false);
 
     // no index yet, so nothing reads the keys that are there; the records are intact and the plugin still writes (by-hand check)
     assertThat(MongoKeys.hasIdKeyIndex(database.getSchema().getType("Half"))).isFalse();
@@ -870,9 +845,9 @@ class Issue12073MongoTypedKeysTest {
     assertThat(database.countType("Half", false)).isEqualTo(total);
 
     // the next insert finishes it: the committed batch is not written again
-    final AtomicInteger retried = countUpdates("Half");
+    final LongSupplier retried = countUpdates();
     insert("Half", new Document("_id", "new"));
-    assertThat(retried.get()).isEqualTo(total - MongoDBCollectionWrapper.BACKFILL_BATCH);
+    assertThat(retried.getAsLong()).isEqualTo(total - MongoDBCollectionWrapper.BACKFILL_BATCH);
     assertThat(keyedRecords("Half", MongoKeys.ID_KEY)).isEqualTo(total + 1L);
     assertThat(MongoKeys.hasIdKeyIndex(database.getSchema().getType("Half"))).isTrue();
     assertThatThrownBy(() -> insert("Half", new Document("_id", total - 1))).isInstanceOf(DuplicatedKeyException.class);
@@ -929,14 +904,14 @@ class Issue12073MongoTypedKeysTest {
     return properties;
   }
 
-  /** Counts the record updates of a collection from now on. */
-  private AtomicInteger countUpdates(final String collection) {
-    final AtomicInteger updated = new AtomicInteger();
-    database.getSchema().getType(collection).getEvents().registerListener((BeforeRecordUpdateListener) record -> {
-      updated.incrementAndGet();
-      return true;
-    });
-    return updated;
+  /** Counts the record updates of the database from now on: the ones of a key backfill fire no event. */
+  private LongSupplier countUpdates() {
+    final long before = updates();
+    return () -> updates() - before;
+  }
+
+  private long updates() {
+    return ((Number) ((DatabaseInternal) database).getStats().get("updateRecord")).longValue();
   }
 
   private long keyedRecords(final String collection, final String property) {

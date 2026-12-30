@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.antlr;
 
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.literal.LiteralScan;
 import com.arcadedb.query.sql.grammar.SQLLexer;
@@ -83,6 +84,11 @@ public class SQLLiteralParameterizer extends LiteralParameterizer<Statement> {
   public SQLLiteralParameterizer(final SQLAntlrParser parser, final int size) {
     super(size);
     this.parser = parser;
+  }
+
+  @Override
+  protected void checkLength(final String text) {
+    StatementLengthLimit.checkSql(parser.database(), text);
   }
 
   @Override

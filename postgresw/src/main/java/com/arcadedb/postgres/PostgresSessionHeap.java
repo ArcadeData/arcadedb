@@ -32,7 +32,9 @@ import com.arcadedb.query.sql.executor.QueryHeapTracker;
  * portal. Everything held is a {@link Charge}, given back by whoever lets it go; {@link #close()} gives back what is left when
  * the connection ends.
  * <p>
- * Not thread-safe: a connection is served by one thread.
+ * Not thread-safe: a connection is served by one thread. The one exception is the charge of the rows of a suspended portal, which the
+ * thread that closes the portal gives back ({@link PostgresPortal#suspend}): it touches that charge and the tracker, which is
+ * thread-safe, and nothing else of the session.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -73,7 +75,7 @@ final class PostgresSessionHeap implements AutoCloseable {
   static final class NoRoomException extends QueryHeapBudgetExceededException {
     static final String SQLSTATE = "53200";
 
-    private NoRoomException(final String message) {
+    NoRoomException(final String message) {
       super(message);
     }
   }
@@ -123,6 +125,11 @@ final class PostgresSessionHeap implements AutoCloseable {
       }
     }
 
+    /** What giving the bytes back would return to the budget, at most: a connection that holds little has reserved nothing. */
+    long getReservedBytes() {
+      return charged > 0 ? Math.min(charged, tracker.getReservedBytes()) : 0L;
+    }
+
     /** Charges what was added since the last batch: what is held for longer than a statement is counted however small it is. */
     void flush() {
       final long bytes = pending;
@@ -155,8 +162,10 @@ final class PostgresSessionHeap implements AutoCloseable {
     /** Gives the bytes back and starts over from nothing. */
     void clear() {
       pending = 0L;
-      control -= uncharged;
-      uncharged = 0L;
+      if (uncharged > 0) {
+        control -= uncharged;
+        uncharged = 0L;
+      }
       if (charged > 0) {
         final long bytes = charged;
         charged = 0L;

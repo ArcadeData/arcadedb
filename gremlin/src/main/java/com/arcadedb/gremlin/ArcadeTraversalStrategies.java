@@ -32,7 +32,8 @@ import java.util.List;
  * for a user whose security groups set a {@code resultSetLimit} (issue #13087), {@link ArcadeRegexStrategy}, the time limit
  * of the regular expressions (arcadedb.command.regexTimeout), and {@link ArcadeLoopGuardStrategy}, the check of the statement
  * (terminate, time limit) that the body of every {@code repeat()} makes on each pass, with {@link ArcadeRepeatUnrollLimitStrategy},
- * which limits how far a loop with a large count is unrolled.
+ * which limits how far a loop with a large count is unrolled, and {@link ArcadeHeapLimitStrategy}, the limits on what the steps of a
+ * traversal hold on the heap.
  * <p>
  * {@code withoutStrategies(...)} is a source instruction the CALLER controls: it is part of a bytecode request, of a
  * gremlin-lang string and of the fluent API alike, and every one of those routes ends in
@@ -77,6 +78,7 @@ public class ArcadeTraversalStrategies extends DefaultTraversalStrategies {
         || ArcadeResultSetLimitStrategy.class.isAssignableFrom(strategyClass)
         || ArcadeRegexStrategy.class.isAssignableFrom(strategyClass)
         || ArcadeLoopGuardStrategy.class.isAssignableFrom(strategyClass)
-        || ArcadeRepeatUnrollLimitStrategy.class.isAssignableFrom(strategyClass));
+        || ArcadeRepeatUnrollLimitStrategy.class.isAssignableFrom(strategyClass)
+        || ArcadeHeapLimitStrategy.class.isAssignableFrom(strategyClass));
   }
 }

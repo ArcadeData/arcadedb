@@ -19,6 +19,8 @@
 package com.arcadedb.index.fulltext;
 
 import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.TokenFilter;
+import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.queryparser.charstream.FastCharStream;
 import org.apache.lucene.queryparser.classic.MultiFieldQueryParser;
@@ -36,6 +38,7 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.TermRangeQuery;
 
+import java.io.IOException;
 import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.List;
@@ -72,45 +75,59 @@ final class FullTextQueryParsers {
    */
   static final int MAX_PARENTHESES_DEPTH = 64;
 
+  /**
+   * Lexical elements (words, operators, field names, parentheses, a quoted phrase being one) the text of a query may hold, checked
+   * before it is parsed, as the parser keeps every clause it reads until the whole text is read. No query within
+   * {@link #MAX_CLAUSES} comes close.
+   */
+  static final int MAX_LEXEMES = MAX_CLAUSES * 10;
+
+  /** Tokens the analyzer may make of all the clauses of one query, the words of its phrases included. */
+  static final int MAX_ANALYZED_TOKENS = MAX_CLAUSES * 10;
+
   private FullTextQueryParsers() {
   }
 
   /**
-   * Refuses a query whose parentheses nest deeper than {@link #MAX_PARENTHESES_DEPTH}, before it reaches the parser. Where the
-   * parentheses are is told by the parser's own lexer, which knows the ones inside a quoted phrase, a regexp, a range or after a
-   * backslash from the ones that open a group. A text that does not even split into tokens is left to the parser to refuse.
+   * Refuses a query whose parentheses nest deeper than {@link #MAX_PARENTHESES_DEPTH}, or that holds more than
+   * {@link #MAX_LEXEMES} lexical elements, before it reaches the parser. Both are told by the parser's own lexer, which knows the
+   * parentheses inside a quoted phrase, a regexp, a range or after a backslash from the ones that open a group. A text that does
+   * not even split into tokens is left to the parser to refuse.
    *
-   * @throws FullTextQueryParseException when the parentheses nest too deep
+   * @throws FullTextQueryParseException when the text is over one of the two limits
    */
   static void checkText(final String text) {
     if (text == null)
       return;
 
-    // The parentheses of a text cannot nest deeper than there are opening ones: the usual query is cleared by this pass alone
+    // The parentheses of a text cannot nest deeper than there are opening ones, and it cannot hold more lexical elements than
+    // characters: the usual query is cleared by this pass alone
     int opening = 0;
     for (int i = 0, length = text.length(); i < length && opening <= MAX_PARENTHESES_DEPTH; i++)
       if (text.charAt(i) == '(')
         opening++;
-    if (opening > MAX_PARENTHESES_DEPTH && nestsTooDeep(text))
-      throw new FullTextQueryParseException("Invalid search query: parentheses nest deeper than " + MAX_PARENTHESES_DEPTH + " levels");
+    if (opening > MAX_PARENTHESES_DEPTH || text.length() > MAX_LEXEMES)
+      checkLexemes(text);
   }
 
-  private static boolean nestsTooDeep(final String text) {
+  private static void checkLexemes(final String text) {
     final QueryParserTokenManager tokens = new QueryParserTokenManager(new FastCharStream(new StringReader(text)));
     int depth = 0;
+    int lexemes = 0;
     try {
       for (Token token = tokens.getNextToken(); token.kind != QueryParserConstants.EOF; token = tokens.getNextToken()) {
+        if (++lexemes > MAX_LEXEMES)
+          throw new FullTextQueryParseException("Invalid search query: more than " + MAX_LEXEMES + " words and operators");
         if (token.kind == QueryParserConstants.LPAREN) {
           if (++depth > MAX_PARENTHESES_DEPTH)
-            return true;
+            throw new FullTextQueryParseException(
+                "Invalid search query: parentheses nest deeper than " + MAX_PARENTHESES_DEPTH + " levels");
         } else if (token.kind == QueryParserConstants.RPAREN && depth > 0)
           depth--;
       }
     } catch (final TokenMgrError e) {
       // not a text the parser can read: it refuses it with the position of the fault
-      return false;
     }
-    return false;
   }
 
   /**
@@ -287,9 +304,36 @@ final class FullTextQueryParsers {
     return restrictedFields != null ? new RestrictedFieldsParser(restrictedFields, analyzer) : new SingleFieldParser(defaultField, analyzer);
   }
 
+  /** Passes the tokens of one clause through, counting them towards the {@link #MAX_ANALYZED_TOKENS} of its query. */
+  private static final class CountedTokens extends TokenFilter {
+    private final int[] count;
+
+    private CountedTokens(final TokenStream input, final int[] count) {
+      super(input);
+      this.count = count;
+    }
+
+    @Override
+    public boolean incrementToken() throws IOException {
+      if (!input.incrementToken())
+        return false;
+      if (++count[0] > MAX_ANALYZED_TOKENS)
+        throw new FullTextQueryParseException("Invalid search query: more than " + MAX_ANALYZED_TOKENS + " analyzed tokens");
+      return true;
+    }
+  }
+
   private static final class SingleFieldParser extends QueryParser {
+    private final int[] analyzedTokens = new int[1];
+
     private SingleFieldParser(final String defaultField, final Analyzer analyzer) {
       super(defaultField, analyzer);
+    }
+
+    @Override
+    protected Query createFieldQuery(final TokenStream source, final BooleanClause.Occur operator, final String field,
+        final boolean quoted, final int phraseSlop) {
+      return super.createFieldQuery(new CountedTokens(source, analyzedTokens), operator, field, quoted, phraseSlop);
     }
 
     /**
@@ -308,8 +352,16 @@ final class FullTextQueryParsers {
   }
 
   private static final class RestrictedFieldsParser extends MultiFieldQueryParser {
+    private final int[] analyzedTokens = new int[1];
+
     private RestrictedFieldsParser(final String[] fields, final Analyzer analyzer) {
       super(fields, analyzer);
+    }
+
+    @Override
+    protected Query createFieldQuery(final TokenStream source, final BooleanClause.Occur operator, final String field,
+        final boolean quoted, final int phraseSlop) {
+      return super.createFieldQuery(new CountedTokens(source, analyzedTokens), operator, field, quoted, phraseSlop);
     }
 
     /** Keeps the pattern as written, as the single-field parser does, once the clause is on one field. */

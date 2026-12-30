@@ -237,6 +237,9 @@ public class HashIndexBucket extends PaginatedComponent {
   // (dirStartPage, bucketsStartPage, bucketCount) on the metadata page is stable and computed once.
   private int metaTailOffset;
 
+  // True while page 0 was never written, see loadMetadata()
+  private volatile boolean metadataPageMissing;
+
   // First key column whose type the metadata page declares but a hash index cannot encode, or -1. Set at load only. With
   // unordered buckets a lookup parses just the entries whose tag matches the key, and a key encoded with a damaged type
   // matches nothing, so without this the damage would read as "no such key" instead of the actionable error (#352).
@@ -333,8 +336,12 @@ public class HashIndexBucket extends PaginatedComponent {
 
   @Override
   public void onAfterSchemaLoad() {
+    final boolean wasMissing = metadataPageMissing;
     try {
       loadMetadata();
+      // the type index stops counting the bucket of this index as not covered
+      if (wasMissing && !metadataPageMissing && mainIndex.getTypeIndex() != null)
+        mainIndex.getTypeIndex().refreshCompleteness();
     } catch (final IOException e) {
       throw new IndexException("Error loading hash index metadata for '" + getName() + "'", e);
     }
@@ -1066,12 +1073,53 @@ public class HashIndexBucket extends PaginatedComponent {
   }
 
   /**
+   * Whether the last load of the metadata found no metadata page (issue #16249): the file is empty, or its first page is blank. The
+   * index is kept in the schema, so that it can be checked, rebuilt and dropped, but it answers nothing: it has no key types.
+   */
+  boolean isMetadataPageMissing() {
+    return metadataPageMissing;
+  }
+
+  /** Whether the metadata page is there now, whatever the last load found. */
+  boolean isMetadataPageWritten() throws IOException {
+    return hasFirstPage() && declaresKeys(metaPage());
+  }
+
+  /** To ask before reading page 0: the read of an empty file would invent a zeroed page and cache it. */
+  private boolean hasFirstPage() throws IOException {
+    return getTotalPages() > 0 || file.getSize() > 0;
+  }
+
+  /** Every index has at least one key column, so a metadata page that declares none was never written. */
+  private static boolean declaresKeys(final BasePage metaPage) {
+    return metaPage.readByte(META_NUMBER_OF_KEYS) != 0;
+  }
+
+  /**
    * Loads the immutable part of the metadata (key types + null strategy) and computes the offset of the trailing
    * int triplet on the metadata page. The structural counters (global depth, directory start page, bucket count,
    * total entries) are intentionally NOT cached here: see the note on {@link #metaTailOffset}.
    */
   private void loadMetadata() throws IOException {
-    final BasePage metaPage = database.getTransaction().getPage(new PageId(database, fileId, 0), pageSize);
+    // Not metaPage(): a load must not build the shared view of the page, which is for the lookups (issue #10820)
+    final BasePage metaPage = hasFirstPage() ? database.getTransaction().getPage(new PageId(database, fileId, 0), pageSize) : null;
+    metadataPageMissing = metaPage == null || !declaresKeys(metaPage);
+    if (metadataPageMissing) {
+      // The schema of a crashed database is loaded before the WAL replay, which can still write the page: the schema is loaded again
+      // then (LocalSchema.hasUnavailableIndexCompletedSinceLoad). Nothing is read from a page that was never written: the null
+      // strategy the schema entry gave this index, in particular, is kept, or the next save of the schema would lose it (issue #16249)
+      keyTypes = new Type[0];
+      declaredKeyTypes = new byte[0];
+      binaryKeyTypes = new byte[0];
+      unsupportedKeyColumn = -1;
+      if (nullStrategy == null)
+        nullStrategy = LSMTreeIndexAbstract.NULL_STRATEGY.ERROR;
+      metaTailOffset = META_KEY_TYPES_START + 2 * Binary.BYTE_SERIALIZED_SIZE;
+      LogManager.instance().log(this, Level.SEVERE,
+          "Hash index '%s' (fileId=%d) has no metadata page, it cannot be used. If a WAL replay does not complete it, the index must "
+              + "be rebuilt (REBUILD INDEX, or DROP and recreate it)", null, getName(), fileId);
+      return;
+    }
 
     final int rawNumKeys = metaPage.readByte(META_NUMBER_OF_KEYS) & 0xFF;
 

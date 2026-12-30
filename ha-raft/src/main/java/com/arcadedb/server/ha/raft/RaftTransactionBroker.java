@@ -112,7 +112,7 @@ public class RaftTransactionBroker {
       final Map<Integer, Integer> bucketDeltas, final long preparedAtIndex,
       final List<FullTextCorpusDeltas.CorpusDelta> corpusDeltas) {
     final ByteString entry = RaftLogEntryCodec.encodeTxEntry(dbName, walData, bucketDeltas, preparedAtIndex, corpusDeltas);
-    return groupCommitter.submitAndWait(entry.toByteArray());
+    return groupCommitter.submitAndWait(entry);
   }
 
   /**
@@ -240,14 +240,14 @@ public class RaftTransactionBroker {
   }
 
   private void submitAndWait(final ByteString entry, final Runnable onEntryCommitted) {
-    submitEntry(entry.toByteArray());
+    submitEntry(entry);
     if (onEntryCommitted != null)
       onEntryCommitted.run();
   }
 
   /** Hands one encoded schema entry to the log and waits for its outcome. */
   // @VisibleForTesting
-  void submitEntry(final byte[] entry) {
+  void submitEntry(final ByteString entry) {
     groupCommitter.submitAndWait(entry);
   }
 
@@ -278,7 +278,7 @@ public class RaftTransactionBroker {
           appendBufferSize + 8 bytes.""",
           chunk.fileName(), dbName, chunk.offset(), entry.size(), cap));
 
-    groupCommitter.submitAndWait(entry.toByteArray());
+    groupCommitter.submitAndWait(entry);
   }
 
   /**
@@ -427,7 +427,12 @@ public class RaftTransactionBroker {
     final int lastHeaderSize = RaftLogEntryCodec.encodeSchemaEntry(dbName, schemaJson, Collections.emptyMap(),
         filesToRemove, Collections.emptyList(), Collections.emptyList(), sealedFileBlobs, moreAfterLast,
         sealedFileChunks, schemaDelta, filesToRename).size();
-    final long walBudget = cap - Math.max(firstHeaderSize, lastHeaderSize);
+    final long sharedWalBudget = cap - Math.max(firstHeaderSize, lastHeaderSize);
+    // A WAL entry too large to share an entry with the schema document leaves it an entry of its own, the last one. Not with sealed
+    // stores to install, which stay with the WAL they were compacted from
+    final boolean schemaAlone = walEntries != null && lastHeaderSize <= cap && (sealedFileBlobs == null || sealedFileBlobs.isEmpty())
+        && (sealedFileChunks == null || sealedFileChunks.isEmpty()) && !fitEach(walEntries, bucketDeltas, sharedWalBudget);
+    final long walBudget = schemaAlone ? cap - firstHeaderSize : sharedWalBudget;
 
     if (walEntries == null || walEntries.isEmpty() || walBudget <= 0)
       // Nothing splittable: the schema JSON, the file maps or the sealed blobs alone blow the cap.
@@ -457,9 +462,7 @@ public class RaftTransactionBroker {
       final Map<Integer, Integer> delta = bucketDeltas != null && i < bucketDeltas.size()
           ? bucketDeltas.get(i)
           : Collections.emptyMap();
-      // Per-WAL framing in the codec: uncompressed length(4) + compressed length(4) + delta count(4)
-      // + 8 bytes per delta pair.
-      final long cost = wal.length + 3L * Integer.BYTES + 2L * Integer.BYTES * delta.size();
+      final long cost = walCost(wal, delta);
       if (!currentWal.isEmpty() && currentBytes + cost > walBudget) {
         walGroups.add(currentWal);
         deltaGroups.add(currentDeltas);
@@ -473,6 +476,10 @@ public class RaftTransactionBroker {
     }
     walGroups.add(currentWal);
     deltaGroups.add(currentDeltas);
+    if (schemaAlone) {
+      walGroups.add(Collections.emptyList());
+      deltaGroups.add(Collections.emptyList());
+    }
 
     final int groups = walGroups.size();
     LogManager.instance().log(RaftTransactionBroker.class, Level.INFO,
@@ -511,6 +518,19 @@ public class RaftTransactionBroker {
     return chunks;
   }
 
+  private static boolean fitEach(final List<byte[]> walEntries, final List<Map<Integer, Integer>> bucketDeltas, final long budget) {
+    for (int i = 0; i < walEntries.size(); i++)
+      if (walCost(walEntries.get(i), bucketDeltas != null && i < bucketDeltas.size() ? bucketDeltas.get(i) : Collections.emptyMap())
+          > budget)
+        return false;
+    return true;
+  }
+
+  /** Per-WAL framing in the codec: uncompressed length(4) + compressed length(4) + delta count(4) + 8 bytes per delta pair. */
+  private static long walCost(final byte[] wal, final Map<Integer, Integer> bucketDelta) {
+    return wal.length + 3L * Integer.BYTES + 2L * Integer.BYTES * bucketDelta.size();
+  }
+
   /**
    * Maximum size of a single replicated Raft entry, for producers that can split their payload.
    */
@@ -547,7 +567,7 @@ public class RaftTransactionBroker {
    */
   public long replicateInstallDatabase(final String dbName, final boolean forceSnapshot, final long restoreFenceTerm) {
     final ByteString entry = RaftLogEntryCodec.encodeInstallDatabaseEntry(dbName, forceSnapshot, restoreFenceTerm);
-    return groupCommitter.submitAndWait(entry.toByteArray());
+    return groupCommitter.submitAndWait(entry);
   }
 
   /**
@@ -567,7 +587,7 @@ public class RaftTransactionBroker {
    */
   public long replicateDropDatabase(final String dbName, final long restoreFenceTerm) {
     final ByteString entry = RaftLogEntryCodec.encodeDropDatabaseEntry(dbName, restoreFenceTerm);
-    return groupCommitter.submitAndWait(entry.toByteArray());
+    return groupCommitter.submitAndWait(entry);
   }
 
   /**
@@ -579,7 +599,7 @@ public class RaftTransactionBroker {
    */
   public long replicateDatabaseConfiguration(final String dbName, final String changesJson) {
     final ByteString entry = RaftLogEntryCodec.encodeDatabaseConfigurationEntry(dbName, changesJson);
-    return groupCommitter.submitAndWait(entry.toByteArray());
+    return groupCommitter.submitAndWait(entry);
   }
 
   /**
@@ -588,7 +608,7 @@ public class RaftTransactionBroker {
    */
   public void replicateBootstrapFingerprint(final String dbName, final String fingerprint, final long lastTxId) {
     final ByteString entry = RaftLogEntryCodec.encodeBootstrapFingerprintEntry(dbName, fingerprint, lastTxId);
-    groupCommitter.submitAndWait(entry.toByteArray());
+    groupCommitter.submitAndWait(entry);
   }
 
   /**
@@ -601,7 +621,7 @@ public class RaftTransactionBroker {
    */
   public boolean replicateSecurityUsers(final String usersJson, final String expectedFingerprint) {
     final ByteString entry = RaftLogEntryCodec.encodeSecurityUsersEntry(usersJson, expectedFingerprint);
-    return wasApplied(groupCommitter.submitAndWaitForReply(entry.toByteArray()));
+    return wasApplied(groupCommitter.submitAndWaitForReply(entry));
   }
 
   /**
@@ -610,7 +630,7 @@ public class RaftTransactionBroker {
    */
   public boolean replicateSecurityGroups(final String groupsJson, final String expectedFingerprint) {
     final ByteString entry = RaftLogEntryCodec.encodeSecurityGroupsEntry(groupsJson, expectedFingerprint);
-    return wasApplied(groupCommitter.submitAndWaitForReply(entry.toByteArray()));
+    return wasApplied(groupCommitter.submitAndWaitForReply(entry));
   }
 
   /**
@@ -619,7 +639,7 @@ public class RaftTransactionBroker {
    */
   public boolean replicateSecurityApiTokens(final String apiTokensJson, final String expectedFingerprint) {
     final ByteString entry = RaftLogEntryCodec.encodeSecurityApiTokensEntry(apiTokensJson, expectedFingerprint);
-    return wasApplied(groupCommitter.submitAndWaitForReply(entry.toByteArray()));
+    return wasApplied(groupCommitter.submitAndWaitForReply(entry));
   }
 
   /**

@@ -64,6 +64,7 @@ import com.arcadedb.query.opencypher.ast.CypherShowSchemaStatement;
 import com.arcadedb.query.opencypher.ast.CypherTypeName;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.IsTypedExpression;
+import com.arcadedb.query.opencypher.planner.KnownLabels;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.opencypher.ast.CypherSessionStatement;
@@ -88,6 +89,7 @@ import com.arcadedb.query.sql.parser.ExplainResultSet;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
@@ -918,7 +920,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
     // Nor is the cache used for a user a view is withheld from because the user may not read all it holds: a cached plan may carry
     // it, and a plan built now does not
     if (cacheable && (withoutViews || !GraphTraversalProviderRegistry.isWithheldFromCurrentUser(execDb))) {
-      final PhysicalPlan physicalPlan = withoutViews ? planCache.getWithoutViews(queryString) : planCache.get(queryString);
+      final KnownLabels labels = KnownLabels.of(execDb, statement, parameters);
+      final PhysicalPlan physicalPlan = planCache.get(queryString, withoutViews, labels);
       // A cached plan that reads a view no longer usable (gone stale, dropped), or that walks the records because a view was
       // not ready when it was planned and now is (issue #9587), is planned again, and the new plan replaces it in the cache. A
       // plan estimated over the vertex types a user may read is neither reused for nor cached from a user who may not read them all
@@ -939,10 +942,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
           // Cache the physical plan for future use, with the views it passed over so it is planned again once one is ready
           if (plan.getPhysicalPlan() != null && plan.getPhysicalPlan().isSharedWithCurrentUser(execDb)) {
             plan.getPhysicalPlan().setViewsPassedOver(passedOver.getViews());
-            if (withoutViews)
-              planCache.putWithoutViews(queryString, plan.getPhysicalPlan(), planningEpoch);
-            else
-              planCache.put(queryString, plan.getPhysicalPlan(), planningEpoch);
+            planCache.put(queryString, withoutViews, labels, plan.getPhysicalPlan(), planningEpoch);
           }
         }
       }
@@ -1037,6 +1037,9 @@ public class OpenCypherQueryEngine implements QueryEngine {
    * Executes a DDL statement (constraint creation/deletion) directly against the schema.
    */
   private ResultSet executeDDL(final CypherDDLStatement statement, final Map<String, Object> parameters) {
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+
     // CREATE INDEX $name ...: the name is the value of the parameter, as in Neo4j (the statement is shared, so it is copied)
     final CypherDDLStatement ddl = statement.resolveName(parameters);
     final Schema schema = database.getSchema();
@@ -1196,6 +1199,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
         retyped.remove("of");
     }
 
+    if (existing instanceof final LocalProperty local)
+      local.requireValuesCanBeSetAgain();
     type.dropProperty(propName);
     try {
       // since #12040 the schema itself refuses a literal DEFAULT the new type cannot hold: that refusal is reported as the
@@ -1204,7 +1209,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
         if ("default".equals(attribute))
           throw refuseRetype(typeName, existing, newType, List.of(defaultNotCarried(existing.getDefaultValueDefinition(), newType)), e);
         throw e;
-      });
+      }, (p, value) -> setDefaultValueOf(existing, p, value));
       requireDefaultReadableAs(database, typeName, existing, created, newType);
       ExistingRecordsCheck.requireDeclaration(database, type, created);
     } catch (final Throwable e) {
@@ -1218,12 +1223,20 @@ public class OpenCypherQueryEngine implements QueryEngine {
         // record create of the type already.
         type.createProperty(propName, previous, (attribute, refusal) -> LogManager.instance().log(this, Level.WARNING,
             "The %s of property '%s.%s' was not put back after the refused change of its type, because the schema refuses it: %s",
-            attribute, typeName, propName, refusal.getMessage()));
+            attribute, typeName, propName, refusal.getMessage()), (p, value) -> setDefaultValueOf(existing, p, value));
       } catch (final Throwable restoreFailure) {
         e.addSuppressed(restoreFailure);
       }
       throw e;
     }
+  }
+
+  /** The default of the previous declaration keeps its creator: who changes the type of the property did not write it. */
+  private static void setDefaultValueOf(final Property existing, final Property created, final Object value) {
+    if (created instanceof final LocalProperty local)
+      local.setDefaultValueOf(existing, value);
+    else
+      created.setDefaultValue(value);
   }
 
   /**
@@ -1919,6 +1932,9 @@ public class OpenCypherQueryEngine implements QueryEngine {
   private void checkUserManagement() {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
 
+    // Before the check on the user: stored code never runs as the server administrator, whoever calls it
+    checkNotInUserCode();
+
     final SecurityDatabaseUser user = LocalSourceAccess.currentUser(database);
     if (user != null && !user.isServerAdministrator())
       throw new SecurityException("User '" + user.getName() + "' is not allowed to manage users: it takes the server administrator");
@@ -1926,8 +1942,6 @@ public class OpenCypherQueryEngine implements QueryEngine {
     // A callback of an asynchronous operation runs on a worker with no user bound, whoever submitted it
     if (user == null && Thread.currentThread() instanceof DatabaseAsyncExecutorImpl.AsyncThread)
       throw new SecurityException("Users cannot be managed from an asynchronous operation that has no user");
-
-    checkNotInUserCode();
   }
 
   /** A function or a trigger runs as whoever calls or fires it, who did not ask for a change of the users. */
@@ -2601,7 +2615,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
       stats.incIndexesRemoved();
       return;
     }
-    if (!schema.existsIndex(indexName)) {
+    if (!schema.existsIndex(indexName) && schema.getEmbedded().getUnavailableIndex(indexName) == null) {
       // The index a constraint enforces through is listed under the constraint's name (SHOW INDEXES), and refused like any index
       // a constraint owns, IF EXISTS or not, as Neo4j does (issue #13724)
       if (CypherConstraintRegistry.enforcesThroughIndex(schema, indexName))

@@ -864,7 +864,20 @@ public class HashIndex implements IndexInternal {
 
   @Override
   public boolean isValid() {
-    return valid;
+    return valid && !bucket.isMetadataPageMissing();
+  }
+
+  @Override
+  public boolean isContentMissing() {
+    return bucket.isMetadataPageMissing();
+  }
+
+  /**
+   * Whether the load found no metadata page in the file of this index and the page is there now: the WAL replay of a crashed database
+   * wrote it, and the schema has to be loaded again for the index to be served (issue #16249).
+   */
+  public boolean isMetadataPageCompletedSinceLoad() throws IOException {
+    return bucket.isMetadataPageMissing() && bucket.isMetadataPageWritten();
   }
 
   @Override
@@ -983,6 +996,9 @@ public class HashIndex implements IndexInternal {
 
   private Object[] convertKeys(final Object[] keys, final boolean canonical) {
     if (keys != null) {
+      if (bucket.isMetadataPageMissing())
+        throw new IndexException("Hash index '" + name + "' has no metadata page, it was lost in a crash: rebuild the index with "
+            + "'REBUILD INDEX', or drop it and create it again");
       final byte[] keyTypes = bucket.declaredKeyTypes;
       final IndexMetadata meta = metadata;
       final Object[] convertedKeys = new Object[keys.length];
