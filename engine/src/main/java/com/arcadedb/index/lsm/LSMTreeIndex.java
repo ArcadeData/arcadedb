@@ -203,7 +203,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     } catch (final LSMTreeIndexMutable.MissingHeaderException e) {
       LogManager.instance().log(LSMTreeIndex.class, Level.SEVERE,
           "Index file '%s' (fileId=%d) is not loaded: %s. It is the trace of an index compaction that did not complete; "
-              + "if an index needs it, run 'REBUILD INDEX' on that index", null, filePath, id, e.getMessage());
+              + "if an index needs it, run 'REBUILD INDEX' on that index or 'CHECK DATABASE FIX'", null, filePath, id, e.getMessage());
       return null;
     }
   }
