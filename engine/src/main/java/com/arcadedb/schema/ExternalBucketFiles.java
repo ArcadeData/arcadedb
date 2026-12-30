@@ -325,7 +325,7 @@ public final class ExternalBucketFiles {
     Collections.sort(inTheWay);
     throw new IOException("Directory '" + directory + "', where '" + GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.getKey()
         + "' keeps the external buckets of database '" + target.getName() + "', holds files that do not belong to the database being replaced: "
-        + String.join(", ", inTheWay) + ". The restored database would not open with them: move them away and restore again");
+        + String.join(", ", inTheWay) + ". The new copy of the database would not open with them: move them away and try again");
   }
 
   /** Whether {@code file} is in {@code directory}, or in a directory inside it. */
