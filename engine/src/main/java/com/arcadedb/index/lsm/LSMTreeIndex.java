@@ -51,6 +51,7 @@ import com.arcadedb.index.IntegralKeyBound.RangeBound;
 import com.arcadedb.index.PendingIndexRemovals;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.StaleIndexException;
+import com.arcadedb.index.SubMillisKeys;
 import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
@@ -114,6 +115,8 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    * again once {@code REBUILD INDEX} has written every entry under its canonical key.
    */
   private volatile     boolean                       mayHoldLegacyKeys;
+  /** Whether the DATETIME_MICROS and DATETIME_NANOS keys keep every digit of the record (issue #16039). */
+  private final        SubMillisKeys                 subMillisKeys = new SubMillisKeys();
   /**
    * The schema entry key of an LSM_TREE index whose entries are all under their canonical key, see {@link #mayHoldLegacyKeys}. A HASH
    * index carries it for the same reason (issue #14794).
@@ -452,6 +455,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     // spelled another way
     mayHoldLegacyKeys = Schema.INDEX_TYPE.LSM_TREE.name().equals(indexJSON.getString("type", Schema.INDEX_TYPE.LSM_TREE.name()))
         && !indexJSON.getBoolean(CANONICAL_KEYS, false);
+    subMillisKeys.load(indexJSON);
     updateCaseInsensitiveKeys();
   }
 
@@ -623,6 +627,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
       json.put("collations", metadata.collations);
     if (!mayHoldLegacyKeys)
       json.put(CANONICAL_KEYS, true);
+    subMillisKeys.save(json, mutable.binaryKeyTypes);
     return json;
   }
 
@@ -1044,6 +1049,12 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    */
   public void markKeysCanonical() {
     mayHoldLegacyKeys = false;
+    subMillisKeys.markComplete();
+  }
+
+  /** See {@link SubMillisKeys}. */
+  public SubMillisKeys getSubMillisKeys() {
+    return subMillisKeys;
   }
 
   /**
