@@ -1911,7 +1911,8 @@ final class CypherStepBuilder {
               final NodePattern nodePattern = pathPattern.getFirstNode();
               final String variable = nodePattern.getVariable() != null ? nodePattern.getVariable() :
                   ("  nd" + matchSteps.nextAnonymousId());
-              matchVariables.add(variable); // Track variable for OPTIONAL MATCH
+              // Track variable for OPTIONAL MATCH
+              final boolean variableAlreadyBound = !matchVariables.add(variable) || legacyBoundVariables.contains(variable);
 
               // A variable already bound in a previous MATCH clause needs no scan: with no label and no property to check,
               // the binding is the match as long as it is a node, and a null one an OPTIONAL MATCH left cannot match
@@ -1935,6 +1936,7 @@ final class CypherStepBuilder {
                   legacyBoundVariables, matchVariables, pushedConjuncts);
               final MatchNodeStep matchStep = FilterPushdown.takePushdown(new MatchNodeStep(variable, nodePattern, context, idFilter,
                   pushdownFilter), pushedConjuncts);
+              matchStep.setVariableAlreadyBound(variableAlreadyBound);
 
               if (isOptional) {
                 // For optional match, chain within the match steps only
@@ -1964,7 +1966,7 @@ final class CypherStepBuilder {
 
               if (!sourceAlreadyBound) {
                 // Only track the source variable if we're creating a new binding for it
-                matchVariables.add(sourceVar);
+                final boolean rowHoldsSource = !matchVariables.add(sourceVar) || legacyBoundVariables.contains(sourceVar);
 
                 // OPTIMIZATION: Extract ID filter from WHERE clause (if present) for pushdown
                 final WhereClause matchWhere = matchClause.hasWhereClause() ? matchClause.getWhereClause() :
@@ -1977,6 +1979,7 @@ final class CypherStepBuilder {
                 // Start with source node (or chain if we have previous patterns)
                 final MatchNodeStep sourceStep = FilterPushdown.takePushdown(new MatchNodeStep(sourceVar, sourceNode, context, sourceIdFilter,
                     sourcePushdown), pushedConjuncts);
+                sourceStep.setVariableAlreadyBound(rowHoldsSource);
 
                 if (isOptional) {
                   // For optional match, chain within the match steps only
