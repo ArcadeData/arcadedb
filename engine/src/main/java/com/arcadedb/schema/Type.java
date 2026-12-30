@@ -534,10 +534,7 @@ public enum Type {
    * {@code convertOrNull()} here instead would swallow those too, silently indexing a genuinely mismatched value
    * under a null key - a widening that has nothing to do with the date parsing this rule exists for.
    */
-  public static Object convertIndexKeyOrNull(final Database database, Object value, final Class<?> targetClass) {
-    if (value instanceof Float f && Math.abs(f) > EXACT_INTEGRAL_FLOAT && (targetClass == Long.class || targetClass == Integer.class))
-      // THE NUMBER A FLOAT IS COMPARED AS (widenFloat), WHICH PAST 2^24 IS NOT THE INTEGER ITS BITS HOLD: 33554448f READS AS 33554450
-      value = widenFloat(f);
+  public static Object convertIndexKeyOrNull(final Database database, final Object value, final Class<?> targetClass) {
     try {
       return convert(database, value, targetClass);
     } catch (final IllegalArgumentException e) {

@@ -45,6 +45,7 @@ import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.InExpression;
+import com.arcadedb.query.opencypher.ast.ListExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.executor.ReadFirstIndexCursor;
@@ -688,7 +689,7 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
         oneKeyEach = !inList.isWholeList(values.get(i));
       // One membership, looked up in a hash: a list of thousands of keys as a chain of OR is as many comparisons for each vertex
       if (oneKeyEach)
-        filter = new InExpression(property, values);
+        filter = new InExpression(property, List.of(new ListExpression(values, inList.toString())));
       else for (final Expression element : values) {
         final BooleanExpression match = inList.isWholeList(element) ?
             new InExpression(property, List.of(element)) :

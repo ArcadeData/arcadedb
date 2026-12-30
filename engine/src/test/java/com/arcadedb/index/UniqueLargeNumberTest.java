@@ -20,7 +20,11 @@ package com.arcadedb.index;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.RID;
+import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeIndexBuilder;
@@ -162,6 +166,50 @@ class UniqueLargeNumberTest extends TestHelper {
     insert(3);
     database.command("sql", "REBUILD INDEX `U[k]`").close();
     refused(() -> insert((double) TWO_60));
+  }
+
+  /** Two equal numbers a version before let in: every form of the rebuild reports them, of an index of one bucket too. */
+  @ParameterizedTest
+  @ValueSource(strings = { "REBUILD INDEX `U[k]`", "REBUILD INDEX *" })
+  void aRebuildReportsTheEqualNumbersAnEarlierVersionLetIn(final String rebuild) {
+    createType(1);
+    createIndex(Schema.INDEX_TYPE.LSM_TREE, "k");
+    insert(TWO_60);
+    // the record alone, with no check of the other text, as that version made: the rebuild writes its entry
+    database.transaction(() -> {
+      final LocalBucket bucket = (LocalBucket) database.getSchema().getType("U").getBuckets(false).getFirst();
+      bucket.createRecord(database.newDocument("U").set("k", (double) TWO_60), false);
+      ((DatabaseInternal) database).getTransaction().updateBucketRecordDelta(bucket.getFileId(), +1);
+    });
+    if (rebuild.endsWith("*"))
+      // the sweep goes on and reports what failed
+      try (final ResultSet rs = database.command("sql", rebuild)) {
+        assertThat(rs.next().<List<String>>getProperty("failedIndexes")).containsExactly("U[k]");
+      }
+    else
+      refused(() -> database.command("sql", rebuild).close());
+  }
+
+  /** The entry of a record that moved to another key since the index was read is no duplicate. */
+  @Test
+  void aHolderIsComparedOnEveryColumnOfItsKey() {
+    createType(1);
+    database.getSchema().getType("U").createProperty("s", Type.STRING);
+    database.getSchema().getType("U").createProperty("d", Type.LONG);
+    createIndex(Schema.INDEX_TYPE.LSM_TREE, "k", "s", "d");
+    final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName("U[k,s,d]");
+    final RID[] rids = new RID[3];
+    database.transaction(() -> {
+      rids[0] = database.newDocument("U").set("k", TWO_60).set("s", "a").set("d", 1L).save().getIdentity();
+      rids[1] = database.newDocument("U").set("k", (double) TWO_60).set("s", "z").set("d", 1L).save().getIdentity();
+      rids[2] = database.newDocument("U").set("k", (double) TWO_60).set("s", "a").set("d", 2L).save().getIdentity();
+    });
+    final String exact = String.valueOf(TWO_60);
+    final String shortest = String.valueOf(TWO_60_TEXT);
+    for (int i = 1; i < 3; i++)
+      assertThat(index.holdEqualNumbers(rids[0], new Object[] { exact, "a", 1L }, rids[i], new Object[] { shortest, "a", 1L })).isFalse();
+    assertThat(index.holdEqualNumbers(rids[0], new Object[] { exact, "a", 1L }, rids[2], new Object[] { shortest, "a", 2 })).isFalse();
+    refused(() -> database.transaction(() -> database.newDocument("U").set("k", (double) TWO_60).set("s", "a").set("d", 1L).save()));
   }
 
   @Test

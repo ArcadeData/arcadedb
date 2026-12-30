@@ -25,6 +25,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.schema.Type;
+import com.arcadedb.serializer.BinaryComparator;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -54,6 +55,8 @@ import java.util.function.BiPredicate;
 public final class EqualNumberKeys {
   private static final double LONG_RANGE_END = 0x1p63;
   private static final double EXACT_LIMIT    = 0x1p53;
+
+  private static final BinaryComparator COMPARATOR = new BinaryComparator();
 
   private EqualNumberKeys() {
   }
@@ -179,6 +182,9 @@ public final class EqualNumberKeys {
   /**
    * Whether two records hold equal numbers under two keys of {@link #ofStored}: the values themselves are compared, wherever the two
    * keys differ, as both languages compare a LONG with a DOUBLE. False for a record that is gone or that no longer holds its key.
+   * <p>
+   * The records are read one after the other, so a commit between the two reads could show the value one held before beside the one the
+   * other holds after. A match is therefore confirmed by reading the first one again: it held the number before and after the second read.
    */
   static boolean holdEqualNumbers(final DatabaseInternal database, final TypeIndex index, final RID rid1, final Object[] storedKey1,
       final RID rid2, final Object[] storedKey2) {
@@ -186,6 +192,10 @@ public final class EqualNumberKeys {
     if (values1.isEmpty())
       return false;
     final List<Object[]> values2 = numbersUnder(database, index, rid2, storedKey2, storedKey1);
+    return anyEqual(values1, values2) && anyEqual(numbersUnder(database, index, rid1, storedKey1, storedKey2), values2);
+  }
+
+  private static boolean anyEqual(final List<Object[]> values1, final List<Object[]> values2) {
     for (int i = 0; i < values1.size(); i++)
       for (int j = 0; j < values2.size(); j++)
         if (areEqualNumbers(values1.get(i), values2.get(j)))
@@ -210,18 +220,22 @@ public final class EqualNumberKeys {
   }
 
   /**
-   * Whether the record holds, under one key of the index, a value {@code equality} accepts for each large number of {@code key}: what
-   * tells an entry found under the text of one from the entry of another number. False for a record that is gone.
+   * Whether the record holds, under one key of the index, a value {@code equality} accepts for each large number of {@code key} a
+   * property nothing declares is looked up with: what tells an entry found under the text of one from the entry of another number. The
+   * other items were moved onto a bound of their key type, which the index compares. False for a record that is gone.
    */
   static boolean holdsNumbersOf(final DatabaseInternal database, final TypeIndex index, final RID rid, final Object[] key,
       final BiPredicate<Object, Object> equality) {
     final Document document = load(database, rid);
     if (document == null)
       return false;
+    final Type[] keyTypes = index.getKeyTypes();
+    if (keyTypes == null)
+      return true;
     final boolean[] holds = new boolean[1];
     database.getIndexer().forEachIndexKey(index, document, values -> {
       for (int i = 0; i < key.length; i++)
-        if (isLarge(key[i]) && !equality.test(values[i], key[i]))
+        if (isLarge(key[i]) && isUndeclared(database, index, keyTypes, i) && !equality.test(values[i], key[i]))
           return;
       holds[0] = true;
     });
@@ -246,7 +260,8 @@ public final class EqualNumberKeys {
 
   /**
    * The numbers the record holds under {@code storedKey} at the positions where {@code otherKey} differs, null at the others: one array
-   * per key of the record, which has several when a list is indexed {@code BY ITEM}.
+   * per key of the record, which has several when a list is indexed {@code BY ITEM}. A key of the record that differs from
+   * {@code storedKey} at any position is another one, which the record moved to since the entry was read.
    */
   private static List<Object[]> numbersUnder(final DatabaseInternal database, final TypeIndex index, final RID rid,
       final Object[] storedKey, final Object[] otherKey) {
@@ -254,17 +269,28 @@ public final class EqualNumberKeys {
     if (document == null)
       return List.of();
     final List<Object[]> numbers = new ArrayList<>(1);
+    final Object[] convertedKey = index.convertLookupKeys(storedKey);
+    final byte[] keyTypes = index.getBinaryKeyTypes();
     database.getIndexer().forEachIndexKey(index, document, values -> {
       final Object[] differing = new Object[storedKey.length];
+      final Object[] converted = storedKey.length > 1 ? index.convertLookupKeys(values) : null;
       for (int i = 0; i < storedKey.length; i++)
         if (!Objects.equals(storedKey[i], otherKey[i])) {
           if (!(values[i] instanceof Number number) || !storedKey[i].equals(textOf(number)))
             return;
           differing[i] = number;
-        }
+        } else if (converted != null && !isSameKeyItem(convertedKey[i], converted[i], keyTypes[i]))
+          return;
       numbers.add(differing);
     });
     return numbers;
+  }
+
+  /** Whether two converted items are one for the index, whose comparator has the last word. */
+  private static boolean isSameKeyItem(final Object item1, final Object item2, final byte keyType) {
+    if (item1 == null || item2 == null)
+      return item1 == item2;
+    return BinaryComparator.equals(item1, item2) || COMPARATOR.compare(item1, keyType, item2, keyType) == 0;
   }
 
   /** The text the index keys {@code number} under. */

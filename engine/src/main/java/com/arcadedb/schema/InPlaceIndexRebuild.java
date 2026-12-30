@@ -228,7 +228,7 @@ public final class InPlaceIndexRebuild {
   /**
    * What a rebuild of bucket indexes one by one (not through their type index) leaves to do for the type index they belong to,
    * once all of them are rebuilt: the work of the kind that is type-wide (the corpus statistics of a full-text index) and, for a
-   * UNIQUE index of more than one bucket, the check for a key two buckets share. {@code REBUILD INDEX *} and
+   * UNIQUE index of more than one bucket, or that can hold equal numbers under two keys, the check for the keys that are one. {@code REBUILD INDEX *} and
    * {@code CHECK DATABASE FIX} call it once per type index.
    */
   public static void completeBucketRebuilds(final DatabaseInternal database, final TypeIndex typeIndex, final int maxAttempts) {
@@ -241,7 +241,7 @@ public final class InPlaceIndexRebuild {
     try (final CommittedReadScope outsideCallerTransaction = CommittedReadScope.open(database)) {
       strategy.afterTypeIndexRebuilt(database, typeIndex, false);
     }
-    if (typeIndex.isUnique() && onBuckets.length > 1)
+    if (typeIndex.isUnique() && (onBuckets.length > 1 || typeIndex.mayHoldEqualNumbersApart()))
       verifyUniqueAcrossBuckets(database, typeIndex, maxAttempts);
   }
 

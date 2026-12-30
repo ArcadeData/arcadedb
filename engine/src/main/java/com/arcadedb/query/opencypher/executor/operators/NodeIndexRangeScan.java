@@ -1283,6 +1283,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
       upperBound = mapped;
       upperInclusive = true;
     }
+    lowerBound = IntegralKeyBound.asCompared(leadingKeyType, lowerBound);
+    upperBound = IntegralKeyBound.asCompared(leadingKeyType, upperBound);
     // A DOUBLE or FLOAT bound on a DECIMAL key is equal to every decimal that narrows to it (issue #14700), and a FLOAT bound on a
     // DOUBLE key to every double (issue #12664), which the index holds under keys of their own on both sides of the one the bound
     // converts to: the range reads the keys next to the bound too, inclusive, and the comparison of the query evaluated on each vertex

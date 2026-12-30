@@ -117,6 +117,78 @@ class SQLLargeNumberComparisonTest extends TestHelper {
     }
   }
 
+  /** Two items with one text are not equal to the same records: neither takes the place of the other. */
+  @Test
+  void anItemMoreInTheListLosesNoRecord() {
+    database.getSchema().createDocumentType("L");
+    insert("L", 0, 0x1p60);
+    insert("L", 1, TWO_60_TEXT);
+    undeclaredIndex("L", Schema.INDEX_TYPE.LSM_TREE, false);
+    final BigDecimal decimal = new BigDecimal(TWO_60_TEXT);
+    assertThat(ids("SELECT FROM L WHERE k IN :v", Map.of("v", List.of(decimal)))).containsExactly(0, 1);
+    assertThat(ids("SELECT FROM L WHERE k IN :v", Map.of("v", List.of(TWO_60_TEXT, decimal)))).containsExactly(0, 1);
+    assertThat(ids("SELECT FROM L WHERE k IN :v", Map.of("v", List.of(decimal, TWO_60_TEXT)))).containsExactly(0, 1);
+  }
+
+  /** A declared column beside the undeclared one is compared by the index, with the bound of its own type. */
+  @Test
+  void aDeclaredColumnBesideAnUndeclaredOneIsLeftToTheIndex() {
+    for (final Type declared : new Type[] { Type.DECIMAL, Type.DOUBLE, Type.FLOAT, Type.LONG }) {
+      for (final String name : new String[] { "C" + declared, "C" + declared + "Scan" }) {
+        database.getSchema().createDocumentType(name).createProperty("d", declared);
+        for (int i = 0; i < NUMBERS.length; i++)
+          if ((declared != Type.LONG || NUMBERS[i] instanceof Long) && (declared != Type.FLOAT || NUMBERS[i].doubleValue() != 1e300)) {
+            final int id = i;
+            database.transaction(() -> database.newDocument(name).set("id", id).set("k", TWO_60).set("d", NUMBERS[id]).save());
+          }
+      }
+      final TypeIndexBuilder builder = database.getSchema().buildTypeIndex("C" + declared, new String[] { "k", "d" });
+      builder.withDefaultKeyTypesForUndeclaredProperties(new Type[] { Type.STRING, Type.STRING });
+      builder.withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(false).create();
+      final List<Number> bounds = new ArrayList<>(List.of(NUMBERS));
+      bounds.add((float) TWO_60);
+      bounds.add(new BigDecimal(TWO_60_TEXT));
+      for (final Number bound : bounds)
+        for (final String operator : new String[] { "=", "<=", ">" }) {
+          final Map<String, Object> params = Map.of("k", (double) TWO_60, "d", bound);
+          assertThat(ids("SELECT FROM C" + declared + " WHERE k = :k AND d " + operator + " :d", params)).as("%s %s %s (%s)", declared, operator,
+              bound, bound.getClass().getSimpleName()).isEqualTo(ids("SELECT FROM C" + declared + "Scan WHERE k = :k AND d " + operator + " :d", params));
+        }
+    }
+  }
+
+  /** The conversion of a key is shared by the writes: the entries of an existing index stay where they are. */
+  @Test
+  void theKeyOfAFloatIsTheOneItHasAlwaysHad() {
+    assertThat(Type.convertIndexKeyOrNull(database, 0x1p60f, Long.class)).isEqualTo(TWO_60);
+    assertThat(Type.convertIndexKeyOrNull(database, 33554448f, Integer.class)).isEqualTo(33554448);
+  }
+
+  /** The same grid in openCypher, whose lookups read a FLOAT as they compare it. */
+  @Test
+  void anIndexChangesNoAnswerInOpenCypher() {
+    for (final String name : new String[] { "V", "VScan" }) {
+      database.getSchema().createVertexType(name).createProperty("k", Type.LONG);
+      database.transaction(() -> {
+        int id = 0;
+        for (final long k : new long[] { TWO_60, TWO_60_TEXT, 1152921500000000000L, 33554448L, 33554450L })
+          database.newVertex(name).set("id", id++).set("k", k).save();
+      });
+    }
+    database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "V", "k");
+    for (final Number bound : new Number[] { TWO_60, 0x1p60, 0x1p60f, 33554448f, 33554450d })
+      for (final String operator : new String[] { "=", "<", "<=", ">", ">=" })
+        assertThat(cypherIds("V", operator, bound)).as("k %s %s (%s)", operator, bound, bound.getClass().getSimpleName())
+            .isEqualTo(cypherIds("VScan", operator, bound));
+  }
+
+  private List<Integer> cypherIds(final String label, final String operator, final Number bound) {
+    try (final ResultSet rs = database.query("opencypher", "MATCH (n:" + label + ") WHERE n.k " + operator + " $v RETURN n.id AS id ORDER BY id",
+        Map.of("v", bound))) {
+      return rs.stream().map(r -> r.<Number>getProperty("id").intValue()).toList();
+    }
+  }
+
   @Test
   void equalNumbersAreOneGroup() {
     database.getSchema().createDocumentType("G");

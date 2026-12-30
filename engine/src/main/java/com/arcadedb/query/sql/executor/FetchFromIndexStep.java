@@ -28,6 +28,7 @@ import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
@@ -665,7 +666,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         while (cursor.hasNext()) {
           final Object value = cursor.next();
           final Object[] keys = cursor.getKeys();
-          if ((verifyKeys && !keysSatisfyCondition(keys)) || (bounds != null && !bounds.select(keys))
+          if ((verifyKeys && !keysSatisfyCondition(keys, sought, value)) || (bounds != null && !bounds.select(keys))
               || (sought != null && !holdsSoughtNumbers(sought, value))) {
             // no row of the step to check the deadline on: a seek can read any number of entries that are no match
             if (rejectedGuard == null)
@@ -1131,6 +1132,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
       if (!mapInexactIntegralBounds(seek, rangeKeySize))
         continue;
+      seek[0] = floatsAsCompared(seek[0]);
+      seek[1] = floatsAsCompared(seek[1]);
 
       // An infinity or NaN has no decimal form: on a DECIMAL key it bounds every key or none, as it does in a scan (#12694)
       if (!mapNonFiniteDecimalBounds(seek, rangeKeySize))
@@ -1233,6 +1236,26 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       cursor = nextCursors.removeFirst();
       fetchNextEntry();
     }
+  }
+
+  /** The bound with each item as {@link IntegralKeyBound#asCompared} reads it, the array itself when none changes. */
+  private Object[] floatsAsCompared(final Object[] bound) {
+    if (bound == null || !(index instanceof final IndexInternal internal))
+      return bound;
+    Object[] compared = bound;
+    byte[] keyTypes = null;
+    for (int i = 0; i < bound.length; i++)
+      if (bound[i] instanceof Float) {
+        if (keyTypes == null && (keyTypes = internal.getBinaryKeyTypes()) == null)
+          return bound;
+        final Object value = i < keyTypes.length ? IntegralKeyBound.asCompared(keyTypes[i], bound[i]) : bound[i];
+        if (value != bound[i]) {
+          if (compared == bound)
+            compared = bound.clone();
+          compared[i] = value;
+        }
+      }
+    return compared;
   }
 
   /**
@@ -1547,15 +1570,25 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   /**
    * Evaluates the condition of the step on the key of an entry, the way a scan evaluates it on the record that holds that key
    * (issue #8970). Only for the entries of a seek widened by {@link #widenLossyFloatingBounds}.
+   *
+   * @param sought not null when the key holds the text of a large number, which does not say what number the record holds: the
+   *               condition is evaluated on the values of the record then (issue #16338)
    */
-  private boolean keysSatisfyCondition(final Object[] keys) {
+  private boolean keysSatisfyCondition(final Object[] keys, final Object[] sought, final Object entry) {
+    Document record = null;
+    if (sought != null && entry instanceof final Identifiable identifiable)
+      try {
+        record = identifiable.asDocument(true);
+      } catch (final RecordNotFoundException e) {
+        return false;
+      }
     if (keyRow == null) {
       keyPropertyNames = index.getPropertyNames();
       keyRow = new ResultInternal(context.getDatabase());
     }
     // One row for the whole run: a key shorter than the index (a prefix) must not leave the values of the previous entry behind
     for (int i = 0; i < keyPropertyNames.size(); i++)
-      keyRow.setProperty(keyPropertyNames.get(i), i < keys.length ? keys[i] : null);
+      keyRow.setProperty(keyPropertyNames.get(i), i >= keys.length ? null : record != null ? record.get(keyPropertyNames.get(i)) : keys[i]);
     if (!Boolean.TRUE.equals(condition.evaluate((Result) keyRow, context)))
       return false;
     return additionalRangeCondition == null || Boolean.TRUE.equals(additionalRangeCondition.evaluate((Result) keyRow, context));
@@ -1903,6 +1936,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
   /** Two bounds next to each other can be widened to one range and still select different entries of it (#15882). */
   private static boolean selectSameKeys(final Object[][] a, final Object[][] b) {
+    // One text can be looked up for two values that are not equal to the same records (#16338)
+    if (!Arrays.equals(a[4], b[4]))
+      return false;
     if (a[3] == null || b[3] == null)
       return a[3] == null && b[3] == null;
     return ((SeekBounds) a[3][0]).sameAs((SeekBounds) b[3][0]);
