@@ -97,7 +97,7 @@ class OrderedIndexRangeTest extends TestHelper {
 
   private OrderedIndexRange range(final int trackedRids, final int maxResumes) {
     final TypeIndex index = database.getSchema().getType("Item").getIndexByProperties("n");
-    return new OrderedIndexRange((DatabaseInternal) database, index, null, false, null, false, true,
+    return new OrderedIndexRange((DatabaseInternal) database, index, OrderedIndexRange.Bounds.NONE, true,
         OrderedIndexRange.NullKeys.SKIPPED, null, WorkGuard.forCommandDeadline(new BasicCommandContext()), trackedRids, maxResumes);
   }
 

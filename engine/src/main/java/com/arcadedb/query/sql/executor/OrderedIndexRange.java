@@ -57,6 +57,12 @@ public final class OrderedIndexRange implements Iterator<Document>, AutoCloseabl
     ABOVE_VALUES
   }
 
+  /** The bounds of the leading property: null for a side that has none. */
+  public record Bounds(Object lower, boolean lowerInclusive, Object upper, boolean upperInclusive) {
+    /** The whole index. */
+    public static final Bounds NONE = new Bounds(null, false, null, false);
+  }
+
   private static final BinaryComparator COMPARATOR = new BinaryComparator();
   private static final Object[]         NULL_KEY   = { null };
 
@@ -91,27 +97,23 @@ public final class OrderedIndexRange implements Iterator<Document>, AutoCloseabl
   private IndexEntrySkip skipJudge;
 
   /**
-   * @param lower    the lower bound of the leading property, null for none
-   * @param upper    the upper bound of the leading property, null for none
    * @param typeName the type a record must be of to be loaded, when the index holds records of others too; null for all of them
    */
-  public OrderedIndexRange(final DatabaseInternal database, final TypeIndex index, final Object lower, final boolean lowerInclusive,
-      final Object upper, final boolean upperInclusive, final boolean ascending, final NullKeys nullKeys, final String typeName,
-      final WorkGuard guard) {
-    this(database, index, lower, lowerInclusive, upper, upperInclusive, ascending, nullKeys, typeName, guard,
-        IndexEntryStream.MAX_TRACKED_RIDS_PER_KEY, IndexEntryStream.MAX_RESUMES);
+  public OrderedIndexRange(final DatabaseInternal database, final TypeIndex index, final Bounds bounds, final boolean ascending,
+      final NullKeys nullKeys, final String typeName, final WorkGuard guard) {
+    this(database, index, bounds, ascending, nullKeys, typeName, guard, IndexEntryStream.MAX_TRACKED_RIDS_PER_KEY,
+        IndexEntryStream.MAX_RESUMES);
   }
 
   /** For tests, which lower the bounds of {@link IndexEntryStream}. */
-  OrderedIndexRange(final DatabaseInternal database, final TypeIndex index, final Object lower, final boolean lowerInclusive,
-      final Object upper, final boolean upperInclusive, final boolean ascending, final NullKeys nullKeys, final String typeName,
-      final WorkGuard guard, final int trackedRids, final int maxResumes) {
+  OrderedIndexRange(final DatabaseInternal database, final TypeIndex index, final Bounds bounds, final boolean ascending,
+      final NullKeys nullKeys, final String typeName, final WorkGuard guard, final int trackedRids, final int maxResumes) {
     this.database = database;
     this.index = index;
-    this.lower = lower == null ? null : new Object[] { lower };
-    this.lowerInclusive = lowerInclusive;
-    this.upper = upper == null ? null : new Object[] { upper };
-    this.upperInclusive = upperInclusive;
+    this.lower = bounds.lower() == null ? null : new Object[] { bounds.lower() };
+    this.lowerInclusive = bounds.lowerInclusive();
+    this.upper = bounds.upper() == null ? null : new Object[] { bounds.upper() };
+    this.upperInclusive = bounds.upperInclusive();
     this.ascending = ascending;
     this.nullKeys = nullKeys;
     this.typeName = typeName;
@@ -297,28 +299,22 @@ public final class OrderedIndexRange implements Iterator<Document>, AutoCloseabl
     open();
     if (!ascending && readNullEntry())
       return true;
-    while (!valuesDone) {
-      if (!values.hasNext()) {
-        valuesDone = true;
-        break;
-      }
+    while (!valuesDone && values.hasNext()) {
       guard.check();
       final Identifiable found = values.next();
-      // at the tail of a range whose last keys are all deleted
-      if (found == null)
-        continue;
-      final Object[] key = values.getKeys();
-      if (nullKeys != NullKeys.AS_INDEXED && isNullKey(key)) {
-        if (ascending)
-          continue;
-        // descending the null keys trail the values
-        valuesDone = true;
-        break;
+      // null at the tail of a range whose last keys are all deleted
+      if (found != null) {
+        final Object[] key = values.getKeys();
+        if (nullKeys == NullKeys.AS_INDEXED || !isNullKey(key)) {
+          entry = found.getIdentity();
+          entryKey = key;
+          return true;
+        }
+        // ascending the null keys lead the values, descending they trail them
+        valuesDone = !ascending;
       }
-      entry = found.getIdentity();
-      entryKey = key;
-      return true;
     }
+    valuesDone = true;
     return ascending && readNullEntry();
   }
 
@@ -331,14 +327,14 @@ public final class OrderedIndexRange implements Iterator<Document>, AutoCloseabl
     while (nulls.hasNext()) {
       guard.check();
       final Identifiable found = nulls.next();
-      if (found == null)
-        continue;
-      final Object[] key = nulls.getKeys();
-      if (!isNullKey(key))
-        break;
-      entry = found.getIdentity();
-      entryKey = key;
-      return true;
+      if (found != null) {
+        final Object[] key = nulls.getKeys();
+        if (!isNullKey(key))
+          break;
+        entry = found.getIdentity();
+        entryKey = key;
+        return true;
+      }
     }
     nulls.close();
     nulls = null;

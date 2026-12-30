@@ -1129,8 +1129,9 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
 
   /** Opens the range for a read whose order answers the ORDER BY of the statement (issue #16288). */
   private OrderedIndexRange openOrdered(final Range range, final CommandContext context, final WorkGuard guard) {
-    final OrderedIndexRange ordered = new OrderedIndexRange(context.getDatabase(), range.index(), range.lower(), range.lowerInclusive(),
-        range.upper(), range.upperInclusive(), ascending, switch (nullKeys) {
+    final OrderedIndexRange ordered = new OrderedIndexRange(context.getDatabase(), range.index(),
+        new OrderedIndexRange.Bounds(range.lower(), range.lowerInclusive(), range.upper(), range.upperInclusive()),
+        ascending, switch (nullKeys) {
           case NONE, LAST_FROM_LABEL, FIRST_FROM_LABEL -> OrderedIndexRange.NullKeys.AS_INDEXED;
           case SKIPPED_IN_INDEX -> OrderedIndexRange.NullKeys.SKIPPED;
           case PLACED_FROM_INDEX -> OrderedIndexRange.NullKeys.ABOVE_VALUES;

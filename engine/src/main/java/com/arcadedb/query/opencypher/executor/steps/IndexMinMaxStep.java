@@ -150,7 +150,7 @@ public final class IndexMinMaxStep extends AbstractExecutionStep {
     // The first entry from the end is the answer, so the stream is never read to its end: the guarded cursor refuses an index a
     // concurrent DDL is changing instead of answering from the sub-indexes it still has (issue #14062). Read in order, it is the value
     // of the record at that end: one a commit moved away from it is not (issue #16288)
-    try (final OrderedIndexRange records = new OrderedIndexRange(context.getDatabase(), index, null, false, null, false, !max,
+    try (final OrderedIndexRange records = new OrderedIndexRange(context.getDatabase(), index, OrderedIndexRange.Bounds.NONE, !max,
         OrderedIndexRange.NullKeys.SKIPPED, null, WorkGuard.forCommandDeadline(context))) {
       while (records.hasNext()) {
         // read as every other openCypher property read: a native temporal is its Cypher temporal (issue #14730)

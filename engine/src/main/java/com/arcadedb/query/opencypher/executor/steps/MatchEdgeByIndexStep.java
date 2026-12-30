@@ -337,8 +337,9 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
         }
         if (range != null && seek.rangeOrder() != EdgeIndexSeedPlanner.RangeOrder.ANY) {
           final TypeIndex ordered = orderedIndexOf(seek, index);
-          orderedRange = new OrderedIndexRange(context.getDatabase(), ordered, range.lower(), range.lowerInclusive(), range.upper(),
-              range.upperInclusive(), seek.rangeOrder() == EdgeIndexSeedPlanner.RangeOrder.ASCENDING, OrderedIndexRange.NullKeys.SKIPPED,
+          orderedRange = new OrderedIndexRange(context.getDatabase(), ordered,
+              new OrderedIndexRange.Bounds(range.lower(), range.lowerInclusive(), range.upper(), range.upperInclusive()),
+              seek.rangeOrder() == EdgeIndexSeedPlanner.RangeOrder.ASCENDING, OrderedIndexRange.NullKeys.SKIPPED,
               Labels.isInheritedIndex(ordered, seek.edgeType()) ? seek.edgeType() : null, guard);
           range = null;
           source = orderedRange;
