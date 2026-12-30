@@ -178,6 +178,22 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     }
   }
 
+  /** The sum of what the index of each bucket estimates, or -1 when one of them cannot tell. */
+  @Override
+  public long estimateRange(final Object[] lowerKeys, final boolean lowerInclusive, final Object[] upperKeys,
+      final boolean upperInclusive) {
+    checkIsReadable();
+    long total = 0L;
+    for (final Index index : subIndexesToRead()) {
+      final long entries = index instanceof RangeIndex rangeIndex ?
+          rangeIndex.estimateRange(lowerKeys, lowerInclusive, upperKeys, upperInclusive) : -1L;
+      if (entries < 0)
+        return -1L;
+      total += entries;
+    }
+    return total;
+  }
+
   /**
    * {@link #get(Object[])} for a reader that answers a client with what it finds - a protocol's key lookup, a query - rather
    * than for index maintenance (issue #9811). It answers only a lookup that read the whole index, and raises the

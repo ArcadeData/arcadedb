@@ -71,6 +71,8 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
   public enum NULL_STRATEGY {ERROR, SKIP, INDEX}
 
   public static final int DEF_PAGE_SIZE = 262_144;
+  /** The entries of a page read to learn how many values an entry of it holds, see {@link #estimateRangeInPage} */
+  private static final int RANGE_ESTIMATE_SAMPLES = 4;
   public final        RID REMOVED_ENTRY_RID;
 
   protected static final LSMTreeIndexCompacted.LookupResult LOWER     = new LSMTreeIndexCompacted.LookupResult(false, true, 0,
@@ -895,6 +897,53 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
       return false;
     final DocumentType type = database.getSchema().getTypeOrNull(typeName);
     return type != null && type.getPolymorphicPropertyIfExists(propertyNames.get(keyIndex)) == null;
+  }
+
+  /** The bounds of a range as a page is probed with them, null for an open side. */
+  record ProbeRange(Object[] lower, boolean lowerInclusive, Object[] upper, boolean upperInclusive) {
+  }
+
+  ProbeRange probeRange(final Object[] lowerKeys, final boolean lowerInclusive, final Object[] upperKeys, final boolean upperInclusive) {
+    return new ProbeRange(encodeKeysForPageProbe(convertKeysToDeclaredTypes(lowerKeys, binaryKeyTypes)), lowerInclusive,
+        encodeKeysForPageProbe(convertKeysToDeclaredTypes(upperKeys, binaryKeyTypes)), upperInclusive);
+  }
+
+  /**
+   * How many of the first {@code count} entries of a page come before a bound: those lower than {@code keys}, and those equal to it
+   * too when {@code afterEqual}.
+   */
+  protected int entriesBefore(final int pageNumber, final int count, final Binary pageBuffer, final Object[] keys,
+      final boolean afterEqual) {
+    // purpose 2 lands on the first entry not lower than the key, purpose 3 on the last one not higher
+    final LookupResult result = lookupInPage(pageNumber, count, pageBuffer, keys, afterEqual ? 3 : 2);
+    if (afterEqual)
+      return result.outside ? 0 : result.keyIndex + 1;
+    return result.outside ? count : result.keyIndex;
+  }
+
+  /** The values the entries of {@code page} in {@code range} hold, by the average of a few of them. */
+  protected long estimateRangeInPage(final BasePage page, final ProbeRange range) {
+    final int count = getCount(page);
+    if (count < 1)
+      return 0L;
+    final int pageNumber = page.getPageId().getPageNumber();
+    final Binary buffer = new Binary(page.slice());
+    final int from = range.lower() != null ? entriesBefore(pageNumber, count, buffer, range.lower(), !range.lowerInclusive()) : 0;
+    final int to = range.upper() != null ? entriesBefore(pageNumber, count, buffer, range.upper(), range.upperInclusive()) : count;
+    final int entries = to - from;
+    if (entries < 1)
+      return 0L;
+    if (unique)
+      return entries;
+
+    final int samples = Math.min(entries, RANGE_ESTIMATE_SAMPLES);
+    long values = 0L;
+    for (int i = 0; i < samples; i++) {
+      getKeyInPagePosition(pageNumber, buffer, from + (int) ((long) i * entries / samples));
+      // the key leaves the buffer on the number of values of its entry
+      values += (int) serializer.deserializeValue(database, buffer, BinaryTypes.TYPE_INT, null);
+    }
+    return values * entries / samples;
   }
 
   protected Object[] getPageKeyRange(final BasePage currentPage) {

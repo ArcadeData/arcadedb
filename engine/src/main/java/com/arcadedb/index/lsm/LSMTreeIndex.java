@@ -867,6 +867,23 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   }
 
   /**
+   * Finds both bounds on every mutable page and in every compacted series, as opening a cursor does for one of them, and counts the
+   * entries between the two positions: exact on a page, by the average of the leaves for the whole ones between two of a series.
+   */
+  @Override
+  public long estimateRange(final Object[] lowerKeys, final boolean lowerInclusive, final Object[] upperKeys,
+      final boolean upperInclusive) {
+    checkIsValid();
+    if (!canReadAsKeys(lowerKeys) || !canReadAsKeys(upperKeys))
+      return 0L;
+    return readLive(() -> {
+      final LSMTreeIndexAbstract.ProbeRange range = mutable.probeRange(lowerKeys, lowerInclusive, upperKeys, upperInclusive);
+      final LSMTreeIndexCompacted compacted = mutable.getSubIndex();
+      return mutable.estimateRange(range) + (compacted != null ? compacted.estimateRange(range) : 0L);
+    });
+  }
+
+  /**
    * Whether every component of a lookup key or a range bound can be read as a key of the index (issue #10541). A {@code null} key or
    * component is the lookup of the null key, which is not asked about.
    */

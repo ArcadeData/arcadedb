@@ -309,6 +309,7 @@ public class AnchorSelector {
     // IN-list, list membership, range, OR of seeks - each in the order the query writes them, and only a strictly cheaper one
     // replaces the best so far, so a tie is decided by that order.
     AnchorSelection best = null;
+    final List<AnchorSelection> ranges = new ArrayList<>(rangePredicates.size());
 
     if (!allPredicates.isEmpty() || !inListPredicates.isEmpty() || !rangePredicates.isEmpty() || !textPredicates.isEmpty()
         || !membershipPredicates.isEmpty()) {
@@ -396,8 +397,12 @@ public class AnchorSelector {
             Collections.singletonList(value), cost, estimatedRows));
       }
 
-      for (final Map.Entry<String, List<RangePredicate>> rangeEntry : rangePredicates.entrySet())
-        best = cheaper(best, tryRangeScan(node, label, typeCount, indexes, rangeEntry.getKey(), rangeEntry.getValue()));
+      for (final Map.Entry<String, List<RangePredicate>> rangeEntry : rangePredicates.entrySet()) {
+        final AnchorSelection range = tryRangeScan(node, label, typeCount, indexes, rangeEntry.getKey(), rangeEntry.getValue());
+        if (range != null)
+          ranges.add(range);
+        best = cheaper(best, range);
+      }
 
       // after the range: a prefix both can answer is cheaper in key order, and a tie keeps the earlier candidate
       for (final Map.Entry<String, AnchorSelection.TextSearch> textEntry : textPredicates.entrySet())
@@ -409,8 +414,15 @@ public class AnchorSelector {
           trySingleOrSeek(node, label, typeCount, orBranches, allPredicates) :
           tryUnionIndexSeek(node, label, typeCount, orBranches));
 
-    if (best != null)
+    if (best != null) {
+      // The cost of a range is a fixed share of the label whatever its bounds, so it does not tell two ranges apart: the plan is
+      // kept for other bounds. The scan is given them all, and reads the one with the fewest entries when it runs (issue #16307)
+      if (best.isRangeScan() && ranges.size() > 1) {
+        ranges.remove(best);
+        return best.withRangeAlternatives(ranges);
+      }
       return best;
+    }
 
     if (!allPredicates.isEmpty()) {
       // FILTERED SCAN - ACCEPTABLE (no index available)
