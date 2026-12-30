@@ -63,6 +63,7 @@ public class SimpleCypherStatement implements CypherStatement {
   private final boolean            readOnly;
   private final boolean            hasVariableLengthPath;
   private final List<NodePattern> nodesWithRowIndependentLabels;
+  private final boolean labelsOfTheRun;
   private final boolean            hasUnwindBeforeMatch;
   private final boolean            hasWithBeforeMatch;
   private final boolean            hasSubquery;
@@ -177,6 +178,7 @@ public class SimpleCypherStatement implements CypherStatement {
     // Pre-compute flags used by CypherExecutionPlan.execute() to avoid repeated clause scanning
     this.hasVariableLengthPath = computeHasVariableLengthPath();
     this.nodesWithRowIndependentLabels = computeNodesWithRowIndependentLabels();
+    this.labelsOfTheRun = computeHasLabelsOfTheRun();
     this.hasUnwindBeforeMatch = computeHasClauseBeforeMatch(ClauseEntry.ClauseType.UNWIND);
     this.hasWithBeforeMatch = computeHasClauseBeforeMatch(ClauseEntry.ClauseType.WITH);
     this.hasSubquery = computeHasSubquery();
@@ -201,9 +203,59 @@ public class SimpleCypherStatement implements CypherStatement {
 
   private static boolean hasRowIndependentLabels(final NodePattern node) {
     for (final Expression label : node.getDynamicLabels())
-      if (!RowIndependentValues.isRowIndependent(label) || callsUnresolvedFunction(label))
+      if (!RowIndependentValues.isRowIndependent(label) || callsUnresolvedFunction(label) || readsTheClock(label))
         return false;
     return true;
+  }
+
+  private boolean computeHasLabelsOfTheRun() {
+    for (final MatchClause matchClause : matchClauses)
+      if (matchClause.hasPathPatterns())
+        for (final PathPattern path : matchClause.getPathPatterns())
+          for (final NodePattern node : path.getNodes())
+            if (node.hasDynamicLabels() && !hasRowIndependentLabels(node) && readsNoVariable(node.getDynamicLabels()))
+              return true;
+    return false;
+  }
+
+  private static boolean readsNoVariable(final List<Expression> expressions) {
+    for (final Expression expression : expressions) {
+      final CypherReferencedVariables read = CypherReferencedVariables.of(expression);
+      if (!read.isComplete() || !read.getNames().isEmpty())
+        return false;
+    }
+    return true;
+  }
+
+  /**
+   * Whether the expression may read the clock of the statement, which starts when the statement runs and not when it is planned. The
+   * temporal functions do when a part of the instant is not given, so a call of any of them counts.
+   */
+  private static boolean readsTheClock(final Expression expression) {
+    final boolean[] found = new boolean[1];
+    CypherExpressionWalker.walk(expression, new CypherExpressionWalker.Visitor() {
+      @Override
+      public void visit(final Expression node) {
+        if (node instanceof FunctionCallExpression call)
+          found[0] |= isTemporalFunction(call.getFunctionName());
+      }
+    });
+    return found[0];
+  }
+
+  private static boolean isTemporalFunction(final String functionName) {
+    final String name = functionName.toLowerCase(Locale.ROOT);
+    final int dot = name.indexOf('.');
+    return switch (dot < 0 ? name : name.substring(0, dot)) {
+      case "date", "time", "zoned_time", "localtime", "local_time", "datetime", "zoned_datetime", "localdatetime", "local_datetime",
+          "timestamp" -> true;
+      default -> false;
+    };
+  }
+
+  @Override
+  public boolean hasLabelsOfTheRun() {
+    return labelsOfTheRun;
   }
 
   @Override

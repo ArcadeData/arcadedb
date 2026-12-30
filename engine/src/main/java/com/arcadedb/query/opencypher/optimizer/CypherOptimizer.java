@@ -328,8 +328,8 @@ public class CypherOptimizer {
     // 1. Build logical plan from AST
     namedPaths = List.of();
     final KnownLabels knownLabels = KnownLabels.of(database, statement, parameters);
-    if (knownLabels.holdsNoLabel())
-      return decline(OptimizerDecline.VALUE_THAT_IS_NO_LABEL);
+    if (knownLabels.getDecline() != null)
+      return decline(knownLabels.getDecline());
     final LogicalPlan logicalPlan = buildLogicalPlan(knownLabels);
     namedPaths = logicalPlan.getNamedPaths();
 

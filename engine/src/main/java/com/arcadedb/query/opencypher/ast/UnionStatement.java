@@ -97,6 +97,14 @@ public class UnionStatement implements CypherStatement {
     return found;
   }
 
+  @Override
+  public boolean hasLabelsOfTheRun() {
+    for (final CypherStatement query : queries)
+      if (query.hasLabelsOfTheRun())
+        return true;
+    return false;
+  }
+
   private void collectLeafQueries(final List<CypherStatement> leaves) {
     for (final CypherStatement query : queries)
       if (query instanceof UnionStatement nested)

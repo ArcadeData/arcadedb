@@ -106,7 +106,7 @@ class CypherMatchDynamicLabelTest extends TestHelper {
   /** Labels that read no row, with every filter and tail: planned as if they were written. */
   @ParameterizedTest
   @ValueSource(strings = { "$($a)", "$('S')", "$($none)", "$($ls)", "$any($ls)", "$all($ls)", "$($e)", "$any($e)", "A|$($b)", "A&$($b)",
-      "A:$($b)", "C|$($none)", "!$($a)", "$($a)|$($b)", "$(toUpper('b'))", "A&$($a)" })
+      "A:$($b)", "C|$($none)", "!$($a)", "$($a)|$($b)", "$(toUpper('b'))", "$(CASE WHEN toUpper('b') IS NULL THEN 'A' ELSE 'B' END)", "A&$($a)" })
   void aLabelKnownBeforeTheStatementReads(final String label) {
     final List<String> queries = new ArrayList<>();
     for (final String[] filter : new String[][] { { "", "" }, { " {id: $k}", "" }, { "", " WHERE n.id > 5" },
@@ -290,6 +290,51 @@ class CypherMatchDynamicLabelTest extends TestHelper {
         assertThatThrownBy(() -> count(query, label)).as(query).hasStackTraceContaining("TypeError");
     assertThat(count("MATCH (a:A) WHERE a.id < 0 MATCH (n:$($l)) RETURN count(n) AS c", 5)).isZero();
     assertThatThrownBy(() -> run(database, "MATCH (n:$($missing)) RETURN n")).hasStackTraceContaining("missing");
+  }
+
+  /** Nodes that tell each other's labels: none of them can wait for the others. */
+  @Test
+  void labelsThatReadEachOther() {
+    final List<String> queries = new ArrayList<>();
+    for (final String input : List.of("", "UNWIND [1, 2] AS k ", "MATCH (z:A {id: 3}) WITH z.id AS k "))
+      for (final String query : List.of("MATCH (n:$(m.lab))-[:R]->(m:$(n.lab)) RETURN n.id AS i, m.id AS j",
+          "MATCH (n:$(m.lab)), (m:$(n.lab)) WHERE n.id = 3 RETURN n.id AS i, m.id AS j",
+          "MATCH (n:$(m.lab) {id: 3})-[:R]->(m:$(n.lab))-[:R]->(o:$(m.lab)) RETURN n.id AS i, m.id AS j, o.id AS l",
+          "MATCH (n:$(o.lab))-[:R]->(m:$(n.lab))-[:R]->(o:$(m.lab)) RETURN n.id AS i, m.id AS j, o.id AS l"))
+        queries.add(input + query);
+    queries.add("MATCH (a:A {id: 3}) OPTIONAL MATCH (n:$(m.lab))-[:R]->(m:$(n.lab)) WHERE n.id = a.id RETURN n.id AS i, m.id AS j");
+    queries.add("MATCH (a:A) CALL (a) { MATCH (n:$(m.lab))-[:R]->(m:$(n.lab)) WHERE n.id = a.id RETURN count(*) AS c } RETURN a.id AS i, c");
+    assertAgree(queries);
+  }
+
+  /** The label of the row is resolved before its record id is looked up, whatever the id is. */
+  @Test
+  void aLabelOfTheRowWithARecordId() {
+    final List<String> queries = new ArrayList<>();
+    for (final String label : List.of("$(r.l)", "C|$(r.l)", "A&$(r.l)", "$any([r.l, 'C'])", "$([])"))
+      queries.add("MATCH (x:V) WITH elementId(x) AS e UNWIND ['A', 'B', 'S', 'Nope'] AS l WITH {l: l, e: e} AS r MATCH (n:" + label
+          + ") WHERE elementId(n) = r.e RETURN r.l AS l, n.id AS i, n.x AS x");
+    assertRowsAgree(queries);
+
+    for (final String id : List.of("'bad-id'", "'#1:999999'", "e"))
+      for (final String label : List.of("5", "null"))
+        assertThatThrownBy(() -> count("MATCH (x:A {id: 4}) WITH elementId(x) AS e LIMIT 1 UNWIND [{l: " + label + ", id: " + id
+            + "}] AS r MATCH (n:$(r.l)) WHERE elementId(n) = r.id RETURN count(n) AS c", "")).as(id + " " + label)
+            .hasStackTraceContaining("TypeError");
+    assertThat(count("UNWIND [{l: 5, id: null}] AS r MATCH (n:$(r.l)) WHERE elementId(n) = r.id RETURN count(n) AS c", "")).isZero();
+  }
+
+  /** The clock the plan is made by is not the one the statement runs by: the label is told as the statement runs. */
+  @ParameterizedTest
+  @ValueSource(strings = { "date()", "datetime()", "localdatetime()", "time()", "localtime()", "date.truncate('day', date())", "toString(date())", "timestamp()",
+      "date.transaction()", "rand()", "date({timezone: 'Europe/Rome'})" })
+  void aLabelReadFromTheClock(final String clock) {
+    final String label = "$(CASE WHEN " + clock + " IS NULL THEN 'B' ELSE 'A' END)";
+    for (final String query : List.of("MATCH (n:%s) RETURN count(n) AS c", "UNWIND [1] AS k MATCH (n:%s) RETURN count(n) AS c")) {
+      final String statement = query.formatted(label);
+      assertThat(count(statement, "")).as(statement).isEqualTo(count(query.formatted("A"), ""));
+      assertThat(plan(statement)).as(statement).contains("MATCH NODE");
+    }
   }
 
   @ParameterizedTest

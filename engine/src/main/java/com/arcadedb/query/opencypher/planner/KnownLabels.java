@@ -22,9 +22,13 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.NodePattern;
+import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.steps.DynamicNodeLabels;
+import com.arcadedb.query.opencypher.optimizer.OptimizerDecline;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.schema.Schema;
 
 import java.util.ArrayList;
@@ -43,19 +47,22 @@ import java.util.Map;
  */
 public final class KnownLabels {
   /** Of a statement with no such label. */
-  public static final KnownLabels NONE = new KnownLabels(Map.of(), null, true, false);
+  public static final KnownLabels NONE = new KnownLabels(Map.of(), null, true, null);
+
+  /** The row labels that read none are evaluated against. */
+  private static final Result NO_ROW = new ResultInternal(Map.of());
 
   private final Map<NodePattern, NodePattern> resolved;
   private final List<List<String>>            cacheId;
   private final boolean                       cacheable;
-  private final boolean                       holdsNoLabel;
+  private final OptimizerDecline              decline;
 
   private KnownLabels(final Map<NodePattern, NodePattern> resolved, final List<List<String>> cacheId, final boolean cacheable,
-      final boolean holdsNoLabel) {
+      final OptimizerDecline decline) {
     this.resolved = resolved;
     this.cacheId = cacheId;
     this.cacheable = cacheable;
-    this.holdsNoLabel = holdsNoLabel;
+    this.decline = decline;
   }
 
   /**
@@ -65,16 +72,18 @@ public final class KnownLabels {
    */
   public static KnownLabels of(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters) {
     final List<NodePattern> nodes = statement.getNodesWithRowIndependentLabels();
-    if (nodes.isEmpty())
+    if (nodes.isEmpty() && !statement.hasLabelsOfTheRun())
       return NONE;
 
     final BasicCommandContext context = new BasicCommandContext();
     context.setDatabase(database);
     context.setInputParameters(parameters);
+    // As a run of the statement has it: a condition inside a label resolves its functions through the context
+    CypherExecutionPlan.installFunctionResolver(context, OpenCypherQueryEngine.getExpressionEvaluator().getFunctionFactory());
     final Schema schema = database.getSchema();
     // A label can name a type of a linked database alone
     boolean cacheable = true;
-    boolean holdsNoLabel = false;
+    OptimizerDecline decline = statement.hasLabelsOfTheRun() ? OptimizerDecline.LABEL_KNOWN_ONLY_AS_IT_RUNS : null;
     final boolean linked = DatabaseLinks.hasLinks(schema);
     final Map<NodePattern, NodePattern> resolved = new IdentityHashMap<>();
     final List<List<String>> cacheId = new ArrayList<>(nodes.size());
@@ -82,20 +91,20 @@ public final class KnownLabels {
       final List<String> labels = labelsOf(node, context);
       cacheId.add(labels);
       if (labels == null) {
-        holdsNoLabel = true;
+        decline = OptimizerDecline.VALUE_THAT_IS_NO_LABEL;
         continue;
       }
       resolved.put(node, node.withResolvedLabels(labels));
       for (int i = 0; i < labels.size() && cacheable && !linked; i++)
         cacheable = schema.existsType(labels.get(i));
     }
-    return new KnownLabels(resolved, cacheId, cacheable, holdsNoLabel);
+    return new KnownLabels(resolved, cacheId, cacheable, decline);
   }
 
   private static List<String> labelsOf(final NodePattern node, final BasicCommandContext context) {
     final List<String> labels;
     try {
-      labels = DynamicNodeLabels.resolveForMatch(node, null, OpenCypherQueryEngine.getExpressionEvaluator(), context);
+      labels = DynamicNodeLabels.resolveForMatch(node, NO_ROW, OpenCypherQueryEngine.getExpressionEvaluator(), context);
     } catch (final RuntimeException e) {
       return null;
     }
@@ -118,8 +127,8 @@ public final class KnownLabels {
     return cacheable;
   }
 
-  /** Whether one of the values is no label, or its parameter is missing: an error of the first row that reaches the pattern. */
-  public boolean holdsNoLabel() {
-    return holdsNoLabel;
+  /** Why these labels leave the statement on the steps, or null when they do not. */
+  public OptimizerDecline getDecline() {
+    return decline;
   }
 }
