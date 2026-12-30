@@ -160,6 +160,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    * only the cursors that read more keys than their bounds select are here (null for every run with none, issue #15882).
    */
   private         Map<IndexCursor, SeekBounds>                   seekBounds;
+  /** The key looked up by each cursor whose entries can be of other numbers with the same text, see {@link #holdsSoughtNumbers}. */
+  private         Map<IndexCursor, Object[]>                     soughtNumbers;
   /** The deadline of the statement, checked on the entries read and not handed on, and how many of them there were. */
   private         WorkGuard                                      rejectedGuard;
   private         int                                            rejectedEntries;
@@ -659,10 +661,12 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       }
       try {
         final SeekBounds bounds = seekBounds != null ? seekBounds.get(cursor) : null;
+        final Object[] sought = soughtNumbers != null ? soughtNumbers.get(cursor) : null;
         while (cursor.hasNext()) {
           final Object value = cursor.next();
           final Object[] keys = cursor.getKeys();
-          if ((verifyKeys && !keysSatisfyCondition(keys)) || (bounds != null && !bounds.select(keys))) {
+          if ((verifyKeys && !keysSatisfyCondition(keys)) || (bounds != null && !bounds.select(keys))
+              || (sought != null && !holdsSoughtNumbers(sought, value))) {
             // no row of the step to check the deadline on: a seek can read any number of entries that are no match
             if (rejectedGuard == null)
               rejectedGuard = WorkGuard.forCommandDeadline(context);
@@ -1116,8 +1120,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
       // A bound no integral key equals (12.5, 1e19) is moved onto the key that bounds the same keys, or matches none (#9021).
       // First: the conversion check below refuses a bound past the range of the key type, which this maps into it
-      // The last slot holds the SeekBounds of a seek whose entries are checked against them, see below
-      final Object[][] seek = { convertedFrom, convertedTo, { fromKeyIncluded, toKeyIncluded }, null };
+      // The fourth slot holds the SeekBounds of a seek whose entries are checked against them, the last one the values of a seek whose
+      // records are compared with them, see addSeeksOfEqualNumbers()
+      final Object[][] seek = { convertedFrom, convertedTo, { fromKeyIncluded, toKeyIncluded }, null, null };
       boolean checkEntries = false;
       // A numeric string bound of a DATETIME key is the epoch count the scan's comparison reads it as (#12936), not a bound no key
       // can be compared with. Checked again on every entry, as the scan would: the key holds a coarser precision than the bound can
@@ -1153,7 +1158,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
               isRangeCondition() ? rangeKeySize - 1 : -1) };
       }
 
-      seeks.add(seek);
+      if (addSeeksOfEqualNumbers(seeks, seek))
+        ++widenedSeeks; // two values of the list can name the same key
     }
 
     if (seeks.size() > 1) {
@@ -1216,12 +1222,47 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
           seekBounds = new IdentityHashMap<>();
         seekBounds.put(cursor, (SeekBounds) seek[3][0]);
       }
+      if (seek[4] != null) {
+        if (soughtNumbers == null)
+          soughtNumbers = new IdentityHashMap<>();
+        soughtNumbers.put(cursor, seek[4]);
+      }
     }
 
     if (nextCursors.size() > 0) {
       cursor = nextCursors.removeFirst();
       fetchNextEntry();
     }
+  }
+
+  /**
+   * Adds the seek and, for a number past 2^53 looked up in a property nothing declares, one per other text the index can hold an equal
+   * number under (issue #16338, {@link TypeIndex#equalNumberKeys}): 2^60 is keyed {@code 1152921504606846976} as a LONG and
+   * {@code 1152921504606847000} as a DOUBLE. Such a property is never the range slot of a seek, so the two sides hold the same numbers.
+   * One text can stand for two numbers as well, so the records found are compared with the value, see {@link #holdsSoughtNumbers}.
+   *
+   * @return true when another seek can find the same record
+   */
+  private boolean addSeeksOfEqualNumbers(final List<Object[][]> seeks, final Object[][] seek) {
+    if (!(index instanceof final TypeIndex typeIndex) || seek[1] == null || !typeIndex.mayFindOtherNumbers(seek[0])) {
+      seeks.add(seek);
+      return false;
+    }
+    seek[4] = seek[0];
+    final List<Object[]> from = typeIndex.equalNumberKeys(seek[0]);
+    final List<Object[]> to = typeIndex.equalNumberKeys(seek[1]);
+    if (from == null || to == null || from.size() != to.size())
+      seeks.add(seek);
+    else
+      for (int i = 0; i < from.size(); i++)
+        seeks.add(new Object[][] { from.get(i), to.get(i), seek[2].clone(), seek[3], seek[4] });
+    return true;
+  }
+
+  /** Whether the record an entry names holds the numbers its seek looks up, not others with the same text, as {@code =} compares them. */
+  private boolean holdsSoughtNumbers(final Object[] sought, final Object entry) {
+    return !(entry instanceof Identifiable identifiable) || ((TypeIndex) index).holdsNumbersOf(identifiable.getIdentity(), sought,
+        (stored, number) -> QueryOperatorEquals.equals(stored, number));
   }
 
   /**
@@ -2365,6 +2406,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     verifyKeys = false;
     floatingKeys = FLOATING_KEYS_UNKNOWN;
     widenedEntries = null;
+    soughtNumbers = null;
     seekBounds = null;
     rejectedGuard = null;
     rejectedEntries = 0;

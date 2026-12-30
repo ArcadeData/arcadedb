@@ -302,6 +302,34 @@ class CypherComputedRangeBoundTest extends TestHelper {
     assertAnswersAsWithoutTheIndex(null, 0);
   }
 
+  /** A cached plan keeps calling the function it resolved, after the application took it away again. */
+  @Test
+  void aFunctionUnregisteredAfterThePlanResolvedItIsLeftToTheFilter() {
+    createTypes("NOTUNIQUE");
+    for (final String type : new String[] { "N_INTEGER", "I_INTEGER" }) {
+      final String statement = "MATCH (n:" + type + ") WHERE n.p > coalesce(null, toIntegerOrNull($digits)) RETURN n.id AS id ORDER BY id LIMIT 2";
+      // past every key at first, below them from the fourth call: the first statement makes the first three
+      final CountingFunction function = new CountingFunction("tointegerornull", null, 0);
+      CypherFunctionRegistry.register(function);
+      try {
+        run(statement);
+      } finally {
+        CypherFunctionRegistry.unregister(function.getName());
+        FunctionRegistry.unregister(function.getName());
+      }
+      assertThat(function.calls).as(type).isPositive();
+      function.calls = 0;
+      assertThat(run(statement)).as(type).isEqualTo("rows [2, 3]");
+      assertThat(function.calls).as("the plan calls the function it resolved").isGreaterThan(1);
+    }
+  }
+
+  @Test
+  void aBoundThatSleepsIsLeftToTheFilter() {
+    createTypes("NOTUNIQUE");
+    assertThat(explain("MATCH (n:I_INTEGER) WHERE n.p > coalesce(util.sleep(1), 5) RETURN n.id AS id")).doesNotContain("NodeIndexRangeScan");
+  }
+
   /** The replaced function is called by the filter alone, so both types answer the same, call by call. */
   private void assertAnswersAsWithoutTheIndex(final Integer first, final long step) {
     for (final String type : new String[] { "N_INTEGER", "I_INTEGER" }) {

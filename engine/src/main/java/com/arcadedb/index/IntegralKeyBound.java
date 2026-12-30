@@ -324,7 +324,7 @@ public final class IntegralKeyBound {
     if (number instanceof BigInteger integer)
       return new BigDecimal(integer);
     if (number instanceof Double || number instanceof Float)
-      // the decimal reading the scan compares (BinaryComparator, Type.castComparableNumber)
+      // the number the scan compares (BinaryComparator, Type.castComparableNumber)
       return Type.floatingToBigDecimal(number);
     if (number instanceof Byte || number instanceof Short || number instanceof Integer || number instanceof Long)
       return BigDecimal.valueOf(number.longValue());

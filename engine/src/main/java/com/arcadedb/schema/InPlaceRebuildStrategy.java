@@ -118,7 +118,10 @@ abstract class InPlaceRebuildStrategy {
   void afterTypeIndexRebuilt(final DatabaseInternal database, final TypeIndex typeIndex, final boolean bucketIndexesFilled) {
   }
 
-  /** Refuses a key two records of different buckets share, for a UNIQUE type index of more than one bucket. */
+  /**
+   * Refuses a key two records of different buckets share, for a UNIQUE type index of more than one bucket, and two records that hold one
+   * number under two keys ({@link TypeIndex#mayHoldEqualNumbersApart}), of one bucket too.
+   */
   void verifyUniqueAcrossBuckets(final DatabaseInternal database, final TypeIndex typeIndex, final int maxAttempts) {
     TypeIndexBuilder.verifyUniqueKeys(database, typeIndex, maxAttempts, true);
   }
@@ -396,7 +399,9 @@ abstract class InPlaceRebuildStrategy {
     void verifyUniqueAcrossBuckets(final DatabaseInternal database, final TypeIndex typeIndex, final int maxAttempts) {
       final IndexInternal[] onBuckets = typeIndex.getIndexesOnBuckets();
       database.transaction(() -> {
-        for (int i = 0; i < onBuckets.length - 1; i++) {
+        // an integer past 2^53 and the FLOAT holding the same number can be under two keys of one bucket index too (issue #16337)
+        final boolean equalNumbersApart = typeIndex.mayHoldEqualNumbersApart();
+        for (int i = 0; i < (equalNumbersApart ? onBuckets.length : onBuckets.length - 1); i++) {
           final int from = i;
           final HashIndex hashIndex = (HashIndex) onBuckets[i];
           database.scanBucket(database.getSchema().getBucketById(hashIndex.getAssociatedBucketId()).getName(), record -> {
@@ -404,6 +409,11 @@ abstract class InPlaceRebuildStrategy {
             database.getIndexer().forEachIndexKey(hashIndex, (Document) record, keys -> {
               if (LSMTreeIndexAbstract.isKeyNull(keys))
                 return;
+              if (equalNumbersApart) {
+                final RID holder = typeIndex.findHolderOfEqualNumber(rid, keys);
+                if (holder != null)
+                  throw new DuplicatedKeyException(typeIndex.getName(), Arrays.toString(keys), holder);
+              }
               for (int j = from + 1; j < onBuckets.length; j++) {
                 final RID other = firstHolder(onBuckets[j], keys);
                 if (other != null && !other.equals(rid) && isHeldByMoreThanOneRecord(onBuckets, keys))

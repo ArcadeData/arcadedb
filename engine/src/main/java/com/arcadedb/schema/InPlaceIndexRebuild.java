@@ -221,7 +221,7 @@ public final class InPlaceIndexRebuild {
       database.getSchema().getEmbedded().unavailableIndexReplaced(typeIndex);
     if (toRebuild > 0)
       strategy.afterTypeIndexRebuilt(database, typeIndex, filledMissing);
-    if (typeIndex.isUnique() && onBuckets.length > 1 && toRebuild > 0)
+    if (typeIndex.isUnique() && toRebuild > 0 && (onBuckets.length > 1 || typeIndex.mayHoldEqualNumbersApart()))
       verifyUniqueAcrossBuckets(database, typeIndex, maxAttempts);
   }
 

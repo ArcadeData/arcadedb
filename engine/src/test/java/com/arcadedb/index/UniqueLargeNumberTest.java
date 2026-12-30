@@ -1,0 +1,205 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.index;
+
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.TestHelper;
+import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
+import com.arcadedb.schema.TypeIndexBuilder;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Issue #16337: an index on a property nothing declares keys an integer past 2^53 by its digits and the FLOAT holding the same number by
+ * its shortest decimal, so a UNIQUE index let both in, although both languages call them equal.
+ *
+ * @author Luca Garulli (l.garulli@arcadedata.com)
+ */
+class UniqueLargeNumberTest extends TestHelper {
+  private static final long TWO_60      = 1L << 60;
+  /** Another number, whose digits are the text the FLOAT 2^60 is keyed under. */
+  private static final long TWO_60_TEXT = 1152921504606847000L;
+
+  @Test
+  void theStatementsOfTheReport() {
+    database.command("opencypher", "CREATE CONSTRAINT FOR (n:U) REQUIRE n.k IS UNIQUE").close();
+    cypher("CREATE (:U {k: 1152921504606846976})");
+    assertThatThrownBy(() -> cypher("CREATE (:U {k: 1152921504606846976.0})")).hasStackTraceContaining("DuplicatedKeyException");
+    assertThat(database.countType("U", true)).isEqualTo(1);
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = Schema.INDEX_TYPE.class, names = { "LSM_TREE", "HASH" })
+  void anEqualNumberIsRefusedWhateverItIsWrittenWith(final Schema.INDEX_TYPE indexType) {
+    createType(2);
+    createIndex(indexType, "k");
+    for (final long number : new long[] { TWO_60, Long.MIN_VALUE, -TWO_60, 1L << 62 }) {
+      insert(number);
+      refused(() -> insert((double) number));
+      database.transaction(() -> database.command("sql", "DELETE FROM U").close());
+      insert((double) number);
+      refused(() -> insert(number));
+    }
+  }
+
+  @Test
+  void differentValuesAreAccepted() {
+    createType(1);
+    createIndex(Schema.INDEX_TYPE.LSM_TREE, "k");
+    insert(TWO_60);
+    // the text of the FLOAT 2^60, but not that number
+    insert(TWO_60_TEXT);
+    insert(TWO_60 + 1);
+    insert((double) (TWO_60 + 256));
+    // strings are no numbers
+    insert(String.valueOf(1L << 61));
+    insert(Double.valueOf(1L << 61));
+    assertThat(database.countType("U", true)).isEqualTo(6);
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = Schema.INDEX_TYPE.class, names = { "LSM_TREE", "HASH" })
+  void twoEqualNumbersInOneTransaction(final Schema.INDEX_TYPE indexType) {
+    createType(2);
+    createIndex(indexType, "k");
+    refused(() -> database.transaction(() -> {
+      save(TWO_60);
+      save((double) TWO_60);
+    }));
+    assertThat(database.countType("U", true)).isZero();
+  }
+
+  @Test
+  void aNumberTheTransactionFreesCanBeTaken() {
+    createType(2);
+    createIndex(Schema.INDEX_TYPE.LSM_TREE, "k");
+    insert(TWO_60);
+    database.transaction(() -> {
+      database.command("sql", "DELETE FROM U").close();
+      save((double) TWO_60);
+    });
+    database.transaction(() -> {
+      database.command("sql", "UPDATE U SET k = 1").close();
+      save(TWO_60);
+    });
+    // a record that changes only the class of its own number
+    database.transaction(() -> database.command("sql", "UPDATE U SET k = :v WHERE k = :v", Map.of("v", (double) TWO_60)).close());
+    assertThat(database.countType("U", true)).isEqualTo(2);
+    refused(() -> insert(TWO_60));
+  }
+
+  @Test
+  void aCompositeKeyComparesEveryNumber() {
+    createType(1);
+    createIndex(Schema.INDEX_TYPE.LSM_TREE, "k", "g");
+    database.transaction(() -> database.newDocument("U").set("k", TWO_60).set("g", Long.MIN_VALUE).save());
+    database.transaction(() -> database.newDocument("U").set("k", (double) TWO_60).set("g", 1).save());
+    refused(() -> database.transaction(() -> database.newDocument("U").set("k", (double) TWO_60).set("g", (double) Long.MIN_VALUE).save()));
+    refused(() -> database.transaction(() -> database.newDocument("U").set("k", (double) TWO_60).set("g", Long.MIN_VALUE).save()));
+  }
+
+  @Test
+  void theItemsOfAListAreCheckedToo() {
+    createType(1);
+    database.getSchema().getType("U").createProperty("k", Type.LIST);
+    createIndex(Schema.INDEX_TYPE.LSM_TREE, "k by item");
+    database.transaction(() -> database.newDocument("U").set("k", List.of(5L, TWO_60, (double) TWO_60)).save());
+    refused(() -> database.transaction(() -> database.newDocument("U").set("k", List.of((double) TWO_60)).save()));
+  }
+
+  /** The check of each batch, the sorted build, and the check left to the end of a build. */
+  @ParameterizedTest
+  @ValueSource(longs = { 0, 1 })
+  void aBuildRefusesThem(final long sortedFrom) {
+    database.getConfiguration().setValue(GlobalConfiguration.INDEX_BUILD_SORTED_UNIQUE_MIN_RECORDS, sortedFrom);
+    createType(2);
+    insert(TWO_60);
+    insert(TWO_60_TEXT);
+    for (int i = 0; i < 10; i++)
+      insert(i);
+    createIndex(Schema.INDEX_TYPE.LSM_TREE, "k");
+    database.getSchema().dropIndex("U[k]");
+    insert((double) TWO_60 * 2);
+    insert(TWO_60 * 2);
+    refused(() -> createIndex(Schema.INDEX_TYPE.LSM_TREE, "k"));
+    assertThat(database.getSchema().getType("U").getAllIndexes(false)).isEmpty();
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = Schema.INDEX_TYPE.class, names = { "LSM_TREE", "HASH" })
+  void aRebuildOfAValidIndexIsAccepted(final Schema.INDEX_TYPE indexType) {
+    createType(1);
+    createIndex(indexType, "k");
+    insert(TWO_60);
+    insert(TWO_60_TEXT);
+    insert(3);
+    database.command("sql", "REBUILD INDEX `U[k]`").close();
+    refused(() -> insert((double) TWO_60));
+  }
+
+  @Test
+  void theTextUnderWhichAnEqualNumberIsKept() {
+    assertThat(EqualNumberKeys.equalTextOf("1152921504606846976")).isEqualTo("1152921504606847000");
+    assertThat(EqualNumberKeys.equalTextOf("1152921504606847000")).isEqualTo("1152921504606846976");
+    assertThat(EqualNumberKeys.equalTextOf("-9223372036854775808")).isEqualTo("-9223372036854776000");
+    for (final String text : new String[] { "1152921504606846977", "1000000000000000000", "9007199254740994", "123", "1234567890123456",
+        "115292150460684697a", "1152921504606846976.5", "" })
+      assertThat(EqualNumberKeys.equalTextOf(text)).as(text).isNull();
+  }
+
+  private void createType(final int buckets) {
+    database.getSchema().buildDocumentType().withName("U").withTotalBuckets(buckets).create();
+  }
+
+  private void createIndex(final Schema.INDEX_TYPE indexType, final String... properties) {
+    final TypeIndexBuilder builder = database.getSchema().buildTypeIndex("U", properties);
+    final Type[] keyTypes = new Type[properties.length];
+    Arrays.fill(keyTypes, Type.STRING);
+    builder.withDefaultKeyTypesForUndeclaredProperties(keyTypes);
+    builder.withType(indexType).withUnique(true).create();
+  }
+
+  private void insert(final Object value) {
+    database.transaction(() -> save(value));
+  }
+
+  private void save(final Object value) {
+    database.newDocument("U").set("k", value).save();
+  }
+
+  private void cypher(final String command) {
+    database.transaction(() -> database.command("opencypher", command).close());
+  }
+
+  private static void refused(final Runnable write) {
+    assertThatThrownBy(write::run).isInstanceOfAny(DuplicatedKeyException.class, IndexException.class).hasStackTraceContaining(
+        "DuplicatedKeyException");
+  }
+}

@@ -77,6 +77,8 @@ public final class RowIndependentValues {
   private static final Set<String> TEMPORAL_FUNCTIONS      = Set.of("date.truncate", "localdatetime.truncate", "datetime.truncate",
       "datetime.fromepoch", "datetime.fromepochmillis");
 
+  private static final Set<String> SLEEP_FUNCTIONS         = Set.of("util.sleep", "apoc.util.sleep");
+
   private RowIndependentValues() {
   }
 
@@ -118,7 +120,7 @@ public final class RowIndependentValues {
    * Wider than what an equality takes, because the comparison is evaluated again on every node the range reads: the range only has to
    * hold every node the comparison accepts, so the key conversion never decides an answer. The range and the comparison evaluate the
    * value separately, so only functions known to answer the same for the same arguments are taken, not one registered at run time and
-   * not a read of the clock ({@code datetime()}).
+   * not a read of the clock ({@code datetime()}). {@code util.sleep} is left to the comparison too: a range would wait once more.
    */
   public static boolean isRangeBound(final Expression expression) {
     if (isParameterDerived(expression))
@@ -139,6 +141,12 @@ public final class RowIndependentValues {
   private static boolean isVaryingOrClock(final FunctionCallExpression call) {
     final String name = call.getFunctionName().toLowerCase(Locale.ROOT);
     if (call.getArguments().isEmpty() && CLOCK_WITHOUT_ARGUMENTS.contains(name))
+      return true;
+    if (SLEEP_FUNCTIONS.contains(name))
+      return true;
+    // A call keeps the function it resolved first, also when an application has unregistered its own since: that one runs, not the
+    // built-in the name answers for now
+    if (CypherFunctionRegistry.isUserFunction(call.getCachedFunction()))
       return true;
     if (TEMPORAL_FUNCTIONS.contains(name))
       return !CypherFunctionRegistry.isBuiltInOrUnregistered(name);

@@ -311,6 +311,8 @@ public class AnchorSelector {
     // replaces the best so far, so a tie is decided by that order.
     AnchorSelection best = null;
     final List<AnchorSelection> ranges = new ArrayList<>(rangePredicates.size());
+    // The cheapest equality or IN-list
+    AnchorSelection bestSeek = null;
 
     if (!allPredicates.isEmpty() || !inListPredicates.isEmpty() || !rangePredicates.isEmpty() || !textPredicates.isEmpty()
         || !membershipPredicates.isEmpty()) {
@@ -380,6 +382,8 @@ public class AnchorSelector {
         ));
       }
 
+      bestSeek = best;
+
       // List membership over a BY ITEM index: the value is one item key, so one seek of it finds the records that hold the item. The
       // WHERE stays above the anchor and runs on each record the seek yields (issue #13115)
       for (final Map.Entry<String, Object> membership : membershipPredicates.entrySet()) {
@@ -410,17 +414,28 @@ public class AnchorSelector {
         best = cheaper(best, tryTextSearch(node, label, typeCount, textEntry.getKey(), textEntry.getValue()));
     }
 
-    if (orBranches != null)
-      best = cheaper(best, orBranches.size() == 1 ?
-          trySingleOrSeek(node, label, typeCount, orBranches, allPredicates) :
-          tryUnionIndexSeek(node, label, typeCount, orBranches));
+    if (orBranches != null && orBranches.size() == 1) {
+      // An IN-list as any other once it is a seek
+      final AnchorSelection orSeek = trySingleOrSeek(node, label, typeCount, orBranches, allPredicates);
+      bestSeek = cheaper(bestSeek, orSeek);
+      best = cheaper(best, orSeek);
+    } else if (orBranches != null)
+      best = cheaper(best, tryUnionIndexSeek(node, label, typeCount, orBranches));
 
     if (best != null) {
-      // The cost of a range is a fixed share of the label whatever its bounds, so it does not tell two ranges apart: the plan is
-      // kept for other bounds. The scan is given them all, and reads the one with the fewest entries when it runs (issue #16307)
-      if (best.isRangeScan() && ranges.size() > 1) {
+      // The cost of a range is a fixed share of the label whatever its bounds, and that of an equality an average over the keys, so they
+      // do not tell which finds the fewest rows: the plan is kept for other values. The operator is given them all, and reads the
+      // one with the fewest entries when it runs (issues #16307 and #16308). One row of a unique key is not to be improved on
+      if (best.isRangeScan()) {
         ranges.remove(best);
-        return best.withRangeAlternatives(ranges);
+        if (bestSeek != null)
+          ranges.add(bestSeek);
+        return ranges.isEmpty() ? best : best.withAlternatives(ranges);
+      }
+      if (best == bestSeek && (best.getPropertyValue() instanceof InListValues || !resolvesOneRow(best.getIndex(), best.getKeyValues().size()))) {
+        // n.p IS NOT NULL is the whole index
+        ranges.removeIf(range -> range.getRangePredicates().isEmpty());
+        return ranges.isEmpty() ? best : best.withAlternatives(ranges);
       }
       return best;
     }

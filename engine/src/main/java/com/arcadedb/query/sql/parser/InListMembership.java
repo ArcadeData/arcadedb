@@ -56,15 +56,9 @@ import java.util.Set;
  * pre-existing semantics; the fallback is the definition, the hash set is an accelerator for the two shapes
  * that cover essentially every real {@code IN} list.
  * <p>
- * Two deliberate, strictly-more-correct divergences from the linear path remain inside the fast path, both
- * beyond any value a query realistically carries:
- * <ul>
- * <li>numbers are keyed as exact {@link BigDecimal}, where the linear path widens both sides to a common type
- * first ({@code Type.castComparableNumber}) and so reports the {@code long} {@code 9007199254740993} as equal
- * to the {@code double} {@code 9007199254740992.0}; past 2^53 the exact answer is the right one.</li>
- * <li>strings are keyed by {@link String#equals}, where the linear path compares their UTF-8 encodings, which
- * differ only for two distinct unpaired surrogates - both encode to the same replacement byte.</li>
- * </ul>
+ * Numbers are keyed by the decimal the linear path compares them as ({@link Type#floatingToBigDecimal}). One deliberate divergence
+ * remains, beyond any value a query realistically carries: strings are keyed by {@link String#equals}, where the linear path compares
+ * their UTF-8 encodings, which differ only for two distinct unpaired surrogates - both encode to the same replacement byte.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -345,7 +339,7 @@ public final class InListMembership {
       if (Double.isNaN(d) || Double.isInfinite(d))
         // Not representable as a BigDecimal at all; the linear path answers these from Double.equals.
         return null;
-      return BigDecimal.valueOf(d).stripTrailingZeros();
+      return Type.floatingToBigDecimal(d).stripTrailingZeros();
     }
     // stripTrailingZeros() on this branch too, or the integral 100 and the double 100.0 - which the linear
     // path reports equal, having widened both to double - would land on BigDecimals differing only in scale.

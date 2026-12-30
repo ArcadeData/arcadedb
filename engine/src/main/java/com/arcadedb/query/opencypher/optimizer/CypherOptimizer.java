@@ -304,9 +304,14 @@ public class CypherOptimizer {
       return;
     if (operator instanceof NodeIndexRangeScan rangeScan && writes.writesAnyPropertyOf(rangeScan.getPropertiesOfEveryIndex()))
       rangeScan.setReadsEntriesFirst(true);
-    else if (operator instanceof NodeIndexSeek seek && writes.writesAnyPropertyOf(seek.getIndexProperties()))
-      seek.setStatementWritesKey(true);
-    else if (operator instanceof IndexNestedLoopJoin join && writes.writesAnyPropertyOf(join.getIndexProperties()))
+    else if (operator instanceof NodeIndexSeek seek) {
+      if (writes.writesAnyPropertyOf(seek.getIndexProperties()))
+        seek.setStatementWritesKey(true);
+      // A range that serves in place of the seek walks an index of its own
+      for (final NodeIndexRangeScan range : seek.getRangeAlternatives())
+        if (writes.writesAnyPropertyOf(range.getIndexProperties()))
+          range.setReadsEntriesFirst(true);
+    } else if (operator instanceof IndexNestedLoopJoin join && writes.writesAnyPropertyOf(join.getIndexProperties()))
       join.setStatementWritesKey(true);
     for (final PhysicalOperator input : operator.getInputs())
       readRangesFirstWhereWritten(input, writes);
@@ -2184,6 +2189,9 @@ public class CypherOptimizer {
     // order, where the order its rows come in cannot show in the output (issue #8333)
     if (operator instanceof NodeIndexRangeScan rangeScan)
       rangeScan.setAdaptive(segment == null && rowOrderIsInvisible(statement));
+    else if (operator instanceof NodeIndexSeek seek)
+      for (final NodeIndexRangeScan range : seek.getRangeAlternatives())
+        range.setAdaptive(segment == null && rowOrderIsInvisible(statement));
     return operator;
   }
 
