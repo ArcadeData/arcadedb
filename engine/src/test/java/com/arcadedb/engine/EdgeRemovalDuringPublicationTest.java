@@ -30,6 +30,8 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -53,6 +55,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 class EdgeRemovalDuringPublicationTest extends TestHelper {
   private static final int  ROUNDS = 60;
   private static final long WAIT_S = 30;
+  // the id property of the vertex the held commit creates, and of the vertices the others are connected to beforehand
+  private static final int  NEW_ID   = 1_000;
+  private static final int  OTHER_ID = -2;
 
   private final ExecutorService executor = Executors.newSingleThreadExecutor();
 
@@ -67,41 +72,49 @@ class EdgeRemovalDuringPublicationTest extends TestHelper {
     void run(Vertex hub, Edge edge);
   }
 
+  /** Which relationships are left once the retry has gone through. */
+  private enum Outcome {
+    EVERY_EDGE, ALL_BUT_THE_EDGE, NONE_OF_THE_HUB
+  }
+
   @Test
   void deletingAVertexWhoseNewNeighbourIsNotVisibleYet() throws Exception {
-    newNeighbour((hub, edge) -> hub.delete());
+    newNeighbour(Outcome.NONE_OF_THE_HUB, (hub, edge) -> hub.delete());
   }
 
   @Test
   void deletingAnEdgeWhoseNewEndpointIsNotVisibleYet() throws Exception {
-    newNeighbour((hub, edge) -> edge.delete());
+    newNeighbour(Outcome.ALL_BUT_THE_EDGE, (hub, edge) -> edge.delete());
   }
 
   @Test
   void movingAVertexWhoseNewNeighbourIsNotVisibleYet() throws Exception {
     // MOVE VERTEX creates the new vertex after it read the edges of the old one: the held commit is released there
-    newNeighbour((hub, edge) -> database.command("sql", "MOVE VERTEX " + hub.getIdentity() + " TO TYPE:Moved").close());
+    newNeighbour(Outcome.EVERY_EDGE,
+        (hub, edge) -> database.command("sql", "MOVE VERTEX " + hub.getIdentity() + " TO TYPE:Moved").close());
+    assertThat(count("MATCH (n:Moved) WHERE n.id >= 0 RETURN count(n) AS c")).isEqualTo(1);
   }
 
   @Test
   void writingTheLabelOfAVertexWhoseNewNeighbourIsNotVisibleYet() throws Exception {
-    newNeighbour((hub, edge) -> database.command("opencypher", "MATCH (n:Hub {id: $id}) SET n:Extra",
+    newNeighbour(Outcome.EVERY_EDGE, (hub, edge) -> database.command("opencypher", "MATCH (n:Hub {id: $id}) SET n:Extra",
         Map.of("id", hub.getInteger("id"))).close());
+    assertThat(count("MATCH (n:Hub:Extra) WHERE n.id >= 0 RETURN count(n) AS c")).isEqualTo(1);
   }
 
   @Test
   void deletingAVertexWhoseEntryInTheListOfAnExistingNeighbourIsNotVisibleYet() throws Exception {
-    existingNeighbour((hub, edge) -> hub.delete());
+    existingNeighbour(Outcome.NONE_OF_THE_HUB, (hub, edge) -> hub.delete());
   }
 
   @Test
   void deletingAnEdgeWhoseEntryInTheListOfAnExistingEndpointIsNotVisibleYet() throws Exception {
-    existingNeighbour((hub, edge) -> edge.delete());
+    existingNeighbour(Outcome.ALL_BUT_THE_EDGE, (hub, edge) -> edge.delete());
   }
 
   @Test
   void deletingALightweightEdgeWhoseEntryInTheListOfAnExistingEndpointIsNotVisibleYet() throws Exception {
-    run(true, false, (hub, edge) -> edge.delete());
+    run(true, false, Outcome.ALL_BUT_THE_EDGE, (hub, edge) -> edge.delete());
   }
 
   /** An edge whose endpoint has been gone for long is removed as before: nothing is published meanwhile, there is nothing to wait for. */
@@ -130,21 +143,22 @@ class EdgeRemovalDuringPublicationTest extends TestHelper {
     });
   }
 
-  private void newNeighbour(final Removal removal) throws Exception {
-    run(false, true, removal);
+  private void newNeighbour(final Outcome outcome, final Removal removal) throws Exception {
+    run(false, true, outcome, removal);
   }
 
-  private void existingNeighbour(final Removal removal) throws Exception {
-    run(false, false, removal);
+  private void existingNeighbour(final Outcome outcome, final Removal removal) throws Exception {
+    run(false, false, outcome, removal);
   }
 
   private void schema() {
-    database.getSchema().createVertexType("Hub", 1);
-    database.getSchema().createVertexType("Moved", 1);
+    database.getSchema().createVertexType("V", 1);
+    database.getSchema().createVertexType("Hub", 1).addSuperType("V");
+    database.getSchema().createVertexType("Moved", 1).addSuperType("V");
     database.getSchema().createEdgeType("R", 1);
   }
 
-  private void run(final boolean lightweight, final boolean newNeighbour, final Removal removal) throws Exception {
+  private void run(final boolean lightweight, final boolean newNeighbour, final Outcome outcome, final Removal removal) throws Exception {
     schema();
     // The composite type of a label write exists already: creating it needs a lock the held commit has
     database.transaction(() -> {
@@ -164,7 +178,7 @@ class EdgeRemovalDuringPublicationTest extends TestHelper {
     boolean reached = false;
     try {
       for (int round = 0; round < ROUNDS && !reached; round++)
-        reached = round(round, lightweight, newNeighbour, removal, release, held);
+        reached = round(round, lightweight, newNeighbour, outcome, removal, release, held);
     } finally {
       database.getEvents().unregisterListener(releaseBeforeTheCopy);
     }
@@ -172,17 +186,17 @@ class EdgeRemovalDuringPublicationTest extends TestHelper {
   }
 
   /** @return whether the commit was held in the state the test is about */
-  private boolean round(final int round, final boolean lightweight, final boolean newNeighbour, final Removal removal,
-      final AtomicReference<CountDownLatch> release, final AtomicReference<Future<?>> held) throws Exception {
+  private boolean round(final int round, final boolean lightweight, final boolean newNeighbour, final Outcome outcome,
+      final Removal removal, final AtomicReference<CountDownLatch> release, final AtomicReference<Future<?>> held) throws Exception {
     // Types of its own, so files of its own, with a record on every page the commit writes: a new page is published before the others
     final String farType = "Far" + round;
-    database.getSchema().createVertexType(farType, 1);
+    database.getSchema().createVertexType(farType, 1).addSuperType("V");
     final RID[] rids = new RID[2];
     database.transaction(() -> {
       final Vertex hub = database.newVertex("Hub").set("id", round).save();
       final Vertex far = database.newVertex(farType).set("id", round).save();
       // Both have a list in both directions, and no edge with each other: removing one would conflict with the held commit by itself
-      final Vertex other = database.newVertex("Hub").set("id", -2).save();
+      final Vertex other = database.newVertex("Hub").set("id", OTHER_ID).save();
       for (final Vertex vertex : new Vertex[] { hub, far }) {
         vertex.newEdge("R", other);
         other.newEdge("R", vertex);
@@ -205,7 +219,7 @@ class EdgeRemovalDuringPublicationTest extends TestHelper {
     final Future<?> commit = executor.submit(() -> {
       database.begin();
       final Vertex hub = rids[0].asVertex();
-      final Vertex far = newNeighbour ? database.newVertex(farType).set("id", round).save() : rids[1].asVertex();
+      final Vertex far = newNeighbour ? database.newVertex(farType).set("id", NEW_ID).save() : rids[1].asVertex();
       neighbour.set(far.getIdentity());
       edge.set((lightweight ? hub.newLightEdge("R", far) : hub.newEdge("R", far)).getIdentity());
       writer.set(Thread.currentThread());
@@ -246,13 +260,47 @@ class EdgeRemovalDuringPublicationTest extends TestHelper {
     assertConsistent();
     assertThat(conflict).as("the removal read half of a commit").isNotNull();
 
-    // The retry, with the commit visible as a whole, does what was asked
+    // The retry, with the commit visible as a whole, does what was asked, and nothing else to the relationships
+    final List<String> expected = relationships();
+    final String far = farType + ":" + (newNeighbour ? NEW_ID : round);
+    final String hub = "hub:" + round;
+    assertThat(expected).contains(hub + "->" + far, hub + "->hub:" + OTHER_ID, "hub:" + OTHER_ID + "->" + hub);
+    if (outcome == Outcome.ALL_BUT_THE_EDGE)
+      expected.remove(hub + "->" + far);
+    else if (outcome == Outcome.NONE_OF_THE_HUB)
+      expected.removeIf(relationship -> relationship.startsWith(hub + "->") || relationship.endsWith("->" + hub));
     database.transaction(() -> {
-      final Vertex hub = rids[0].asVertex();
-      removal.run(hub, edgeOf(hub, Vertex.DIRECTION.OUT, neighbour.get(), edge.get(), lightweight));
+      final Vertex vertex = rids[0].asVertex();
+      removal.run(vertex, edgeOf(vertex, Vertex.DIRECTION.OUT, neighbour.get(), edge.get(), lightweight));
     });
     assertConsistent();
+    assertThat(relationships()).containsExactlyInAnyOrderElementsOf(expected);
     return true;
+  }
+
+  /** Every relationship as {@code source->destination}, named by what a move or a label write keeps. */
+  private List<String> relationships() {
+    final List<String> result = new ArrayList<>();
+    database.transaction(() -> {
+      try (final ResultSet vertices = database.query("sql", "SELECT FROM V")) {
+        while (vertices.hasNext()) {
+          final Vertex vertex = vertices.next().getVertex().orElseThrow();
+          for (final Vertex neighbour : vertex.getVertices(Vertex.DIRECTION.OUT, "R"))
+            result.add(name(vertex) + "->" + name(neighbour));
+        }
+      }
+    }, false);
+    return result;
+  }
+
+  private static String name(final Vertex vertex) {
+    return (vertex.getTypeName().startsWith("Far") ? vertex.getTypeName() : "hub") + ":" + vertex.getInteger("id");
+  }
+
+  private long count(final String cypher) {
+    try (final ResultSet result = database.query("opencypher", cypher)) {
+      return result.next().<Number>getProperty("c").longValue();
+    }
   }
 
   private static Edge edgeOf(final Vertex vertex, final Vertex.DIRECTION direction, final RID neighbour, final RID rid,
