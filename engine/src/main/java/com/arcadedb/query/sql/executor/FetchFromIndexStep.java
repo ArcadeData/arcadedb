@@ -318,6 +318,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     guard.check();
     try {
       final List<RID> rids = new ArrayList<>();
+      final boolean compareNumbers = soughtNumbers != null && !isKeyOfPlainSeek(keys);
       // A prefix of a composite key is a range of keys, which a get() of the prefix does not read
       final List<String> properties = index.getPropertyNames();
       final IndexCursor again = properties != null && keys.length < properties.size() ?
@@ -327,7 +328,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         while (again.hasNext()) {
           guard.checkPeriodically(rids.size());
           final RID rid = again.next().getIdentity();
-          if (mayHoldNumbersOfAnySeek(rid))
+          if (!compareNumbers || mayHoldNumbersOfAnySeek(rid))
             rids.add(rid);
         }
       } finally {
@@ -1309,10 +1310,34 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     return ((TypeIndex) index).numbersOf(rid, sought, (stored, number) -> QueryOperatorEquals.equals(stored, number));
   }
 
+  /**
+   * Whether a seek that looks up no large number, as the string of an IN that spells one, reads the entries of {@code key}: it returns every
+   * one of them, whatever they hold.
+   */
+  private boolean isKeyOfPlainSeek(final Object[] key) {
+    if (listedSeeks == null)
+      return false;
+    final IndexInternal internal = (IndexInternal) index;
+    final Object[] converted = internal.convertLookupKeys(key);
+    for (final Object[][] seek : listedSeeks) {
+      if (seek[4] != null)
+        continue;
+      if (seek[0] == null || seek[1] == null)
+        return true;
+      final Object[] from = internal.convertLookupKeys(seek[0]);
+      final Object[] to = internal.convertLookupKeys(seek[1]);
+      boolean matches = true;
+      for (int i = 0; i < from.length && i < to.length && i < converted.length && matches; i++)
+        // the slot of a range is left out: the key was read by a seek, so it is in the range
+        matches = !BinaryComparator.equals(from[i], to[i]) || BinaryComparator.equals(from[i], converted[i]);
+      if (matches)
+        return true;
+    }
+    return false;
+  }
+
   /** {@link #mayHoldSoughtNumbers} for an entry of a key read again, which any seek of the step can have found. */
   private boolean mayHoldNumbersOfAnySeek(final RID rid) {
-    if (soughtNumbers == null)
-      return true;
     boolean others = false;
     for (final Object[] sought : soughtNumbers.values()) {
       final SoughtNumbers numbers = soughtNumbersOf(sought, rid);

@@ -217,16 +217,18 @@ class UniqueLargeNumberTest extends TestHelper {
   }
 
   /** The index holds what is stored, whatever a listener answers in its place. */
-  @Test
-  void aHolderAListenerRewritesIsStillTheHolder() {
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aHolderAListenerRewritesIsStillTheHolder(final boolean toANumberOfTheSameText) {
     createType(1);
     createIndex(Schema.INDEX_TYPE.LSM_TREE, "k");
-    insert(TWO_60);
-    final AfterRecordReadListener listener = record -> record.asDocument().modify().set("k", "hidden");
+    insert((double) TWO_60);
+    final Object rewritten = toANumberOfTheSameText ? (Object) TWO_60_TEXT : "hidden";
+    final AfterRecordReadListener listener = record -> record.asDocument().modify().set("k", rewritten);
     database.getSchema().getType("U").getEvents().registerListener(listener);
     try {
-      refused(() -> insert((double) TWO_60));
-      insert(TWO_60_TEXT);
+      refused(() -> insert(TWO_60));
+      insert(3);
     } finally {
       database.getSchema().getType("U").getEvents().unregisterListener(listener);
     }

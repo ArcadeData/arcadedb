@@ -305,8 +305,8 @@ public final class EqualNumberKeys {
    * The numbers the record holds under {@code storedKey} at the positions where {@code otherKey} differs, null at the others: one array
    * per key of the record, which has several when a list is indexed {@code BY ITEM}. A key of the record that differs from
    * {@code storedKey} at any position is another one, which the record moved to since the entry was read. A record an after-read listener
-   * rewrites, or the transaction updated, is indexed under other values than it answers: those are looked at too, as {@link IndexKeyCheck}
-   * does.
+   * rewrites, or the transaction updated, is indexed under other values than it answers: those are the ones compared, and what it answers
+   * only when they are not under the key.
    */
   private static List<Object[]> numbersUnder(final DatabaseInternal database, final TypeIndex index, final RID rid,
       final Object[] storedKey, final Object[] otherKey) {
@@ -314,12 +314,11 @@ public final class EqualNumberKeys {
     if (document == null)
       return List.of();
     final List<Object[]> numbers = new ArrayList<>(1);
-    addNumbersUnder(database, index, document, storedKey, otherKey, numbers);
-    if (numbers.isEmpty()) {
-      final Document indexed = database.getIndexer().getIndexedStateIfDifferent(document);
-      if (indexed != null)
-        addNumbersUnder(database, index, indexed, storedKey, otherKey, numbers);
-    }
+    final Document indexed = database.getIndexer().getIndexedStateIfDifferent(document);
+    if (indexed != null)
+      addNumbersUnder(database, index, indexed, storedKey, otherKey, numbers);
+    if (numbers.isEmpty())
+      addNumbersUnder(database, index, document, storedKey, otherKey, numbers);
     return numbers;
   }
 
