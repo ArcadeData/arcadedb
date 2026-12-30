@@ -293,6 +293,8 @@ public class PageManager extends LockContext {
   private static final ThreadLocal<byte[]> PRE_IMAGE_BUFFER = ThreadLocal.withInitial(() -> new byte[0]);
   // The bulk scan open on the thread (issue #11011), see beginBulkScan()
   private static final ThreadLocal<BulkScan> BULK_SCAN = new ThreadLocal<>();
+  // The buffers of the bucket scan reading a batch on the thread (issue #16310), see enterScan()
+  private static final ThreadLocal<ScanBuffers> SCAN_BUFFERS = new ThreadLocal<>();
 
   /**
    * Hard wall-clock budget for EVERYTHING the t0 barrier does with the JVM-wide page-manager lock held (#6125): the
@@ -315,6 +317,14 @@ public class PageManager extends LockContext {
 
   /** One eviction pass per window while the read cache is over its RAM cap. Read from the coarse clock, see {@link #checkForPageDisposal()}. */
   private static final long EVICTION_THROTTLE_MS = 100;
+  /**
+   * How far over its cap the read cache goes before the eviction stops waiting for its window (issue #16310): a twentieth. A pass frees
+   * at least what is over the cap, so its cost is spread over that many page loads at least, and a thread that finds one running waits for
+   * it, which is what keeps the pages of many readers from getting in faster than they go out.
+   */
+  private static final int  EVICTION_OVERSHOOT_DIVISOR = 20;
+  /** A bucket larger than this fraction of the read cache is scanned without evicting anything for it (issue #16310). */
+  private static final int  LARGE_SCAN_CACHE_DIVISOR = 4;
 
   /**
    * Fraction of the space still usable on the spill volume that the automatically sized shadow cap may claim
@@ -601,6 +611,8 @@ public class PageManager extends LockContext {
     if (this.maxRAM < 0)
       throw new ConfigurationException(
           GlobalConfiguration.MAX_PAGE_RAM.getKey() + " configuration is invalid (" + (maxRAM / (1024 * 1024)) + " MB)");
+
+    MemoryPressure.checkMaxHeap();
 
     flushThread = new PageManagerFlushThread(this, configuration);
     flushThread.start();
@@ -2011,6 +2023,55 @@ public class PageManager extends LockContext {
     return page != null ? page.getSharedImmutableView() : null;
   }
 
+  /**
+   * {@link #getSharedImmutablePage} for a reader that keeps nothing of the page, nor a view of it, past the read it is part of: the only
+   * readers a scan may take the array of a page back from (issue #16310). Any other reader of a page of the scan's ring keeps the page.
+   */
+  public ImmutablePage getSharedPageForTransientReads(final PageId pageId, final int pageSize) throws IOException {
+    final CachedPage page = getCachedPage(pageId, pageSize, false, true, true);
+    return page != null ? page.getSharedImmutableView() : null;
+  }
+
+  /**
+   * Makes the page reads of the calling thread go through the buffers of a scan until {@link #exitScan}, which must run in a finally.
+   *
+   * @return the buffers that were in use, to give to {@link #exitScan}
+   */
+  static ScanBuffers enterScan(final ScanBuffers buffers) {
+    final ScanBuffers previous = SCAN_BUFFERS.get();
+    SCAN_BUFFERS.set(buffers);
+    return previous;
+  }
+
+  static void exitScan(final ScanBuffers previous) {
+    if (previous == null)
+      SCAN_BUFFERS.remove();
+    else
+      SCAN_BUFFERS.set(previous);
+  }
+
+  /** The buffers of the scan reading a batch on the calling thread, when it is a scan of that file, or null. */
+  static ScanBuffers currentScanOf(final PageId pageId) {
+    final ScanBuffers buffers = SCAN_BUFFERS.get();
+    return buffers != null && buffers.isOf(pageId) ? buffers : null;
+  }
+
+  /** Whether a bucket of {@code bytes} is too large to be worth evicting other pages for when it is scanned (issue #16310). */
+  boolean isLargeScan(final long bytes) {
+    return bytes > maxRAM / LARGE_SCAN_CACHE_DIVISOR;
+  }
+
+  /** The cap of the read cache: the configured one, or a part of it while the process is short of memory (issue #16310). */
+  private long readCacheCap() {
+    if (MemoryPressure.lastLevel() == MemoryPressure.NONE)
+      return maxRAM;
+    return switch (MemoryPressure.getLevel()) {
+      case MemoryPressure.NONE -> maxRAM;
+      case MemoryPressure.HIGH -> maxRAM / 2;
+      default -> maxRAM / 4;
+    };
+  }
+
   public MutablePage getMutablePage(final PageId pageId, final int pageSize, final boolean isNew, final boolean createIfNotExists)
       throws IOException {
     return getMutablePage(pageId, pageSize, isNew, createIfNotExists, null);
@@ -3269,7 +3330,7 @@ public class PageManager extends LockContext {
   private CachedPage loadPage(final PageId pageId, final int size, final boolean createIfNotExists, final boolean cache)
       throws IOException {
     if (!cache)
-      return readPageImage(pageId, size, createIfNotExists, false);
+      return readPageImage(pageId, size, createIfNotExists, false, null);
 
     // An image that came from the queue or the file is offered to the read cache only if no publication of a version of this
     // page's stripe started after the first look (see publicationsStarted). Otherwise the image may already be superseded by a
@@ -3279,7 +3340,7 @@ public class PageManager extends LockContext {
       final int finishedBefore = publicationsFinished.get(stripe);
       final boolean quiet = publicationsStarted.get(stripe) == finishedBefore;
 
-      final CachedPage page = readPageImage(pageId, size, createIfNotExists, true);
+      final CachedPage page = readPageImage(pageId, size, createIfNotExists, true, null);
 
       final Consumer<PageId> hook = TEST_LOADED_IMAGE_HOOK;
       if (hook != null)
@@ -3323,7 +3384,7 @@ public class PageManager extends LockContext {
     for (int spins = 0; ; spins++) {
       final int finishedBefore = publicationsFinished.get(stripe);
       if (publicationsStarted.get(stripe) == finishedBefore) {
-        final CachedPage page = readPageImage(pageId, size, createIfNotExists, true);
+        final CachedPage page = readPageImage(pageId, size, createIfNotExists, true, null);
         // served only if no publication started during the read either: one that did (a replay detaching the newer queued copy
         // before the read looked at the queue) can have left the read nothing but the superseded file image, so look again
         if (page == null) {
@@ -3355,9 +3416,47 @@ public class PageManager extends LockContext {
     }
   }
 
-  /** The newest image of the page the flush queue or the file holds. Nothing is cached here. */
-  private CachedPage readPageImage(final PageId pageId, final int size, final boolean createIfNotExists, final boolean cache)
-      throws IOException {
+  /**
+   * Reads the page for the scan running on this thread, without offering it to the read cache, which is full (issue #16310). The image is
+   * served under the rule of {@link #loadPage}: only if no publication of the page's stripe was open, nor started, since the look at the
+   * flush queue and the file. That count is kept with the page, so the ring answers with it for as long as it holds.
+   *
+   * @return null when the page does not exist, or when no quiet look came in a few attempts: the ordinary load then decides
+   */
+  private ScanBuffers.ScanPage loadPageForScan(final PageId pageId, final int size, final boolean createIfNotExists,
+      final ScanBuffers scan) throws IOException {
+    final int stripe = publicationStripe(pageId);
+    for (int attempt = 1; attempt <= LOAD_ATTEMPTS; attempt++) {
+      final int finishedBefore = publicationsFinished.get(stripe);
+      if (publicationsStarted.get(stripe) == finishedBefore) {
+        final byte[] buffer = scan.takePageBuffer(size);
+        final CachedPage page = readPageImage(pageId, size, createIfNotExists, false, buffer);
+
+        final Consumer<PageId> hook = TEST_LOADED_IMAGE_HOOK;
+        if (hook != null)
+          hook.accept(pageId);
+
+        final boolean inBuffer = page != null && page.getByteBuffer().array() == buffer;
+        final boolean quiet = publicationsStarted.get(stripe) == finishedBefore;
+        if (!inBuffer || !quiet)
+          scan.returnPageBuffer(buffer);
+        if (page == null)
+          return null;
+        if (quiet)
+          return scan.put(page, finishedBefore, inBuffer);
+      }
+      Thread.yield();
+    }
+    return null;
+  }
+
+  /**
+   * The newest image of the page the flush queue or the file holds. Nothing is cached here.
+   *
+   * @param buffer where to read the page of the file, or null for a new array. A page of the queue, or a new one, is not in it
+   */
+  private CachedPage readPageImage(final PageId pageId, final int size, final boolean createIfNotExists, final boolean cache,
+      final byte[] buffer) throws IOException {
     final DatabaseInternal database = (DatabaseInternal) pageId.getDatabase();
 
     // ASSURE THE PAGE IS NOT IN THE FLUSHING QUEUE. A single read with no null check: the page belongs to an OPEN
@@ -3376,7 +3475,7 @@ public class PageManager extends LockContext {
 
       checkForPageDisposal();
 
-      page = new CachedPage(this, pageId, size);
+      page = buffer != null && !isNewPage ? new CachedPage(pageId, buffer) : new CachedPage(this, pageId, size);
 
       if (!isNewPage) {
         // ACQUIRE A LOCK ON THE I/O OPERATION TO AVOID PARTIAL READS/WRITES
@@ -3464,13 +3563,29 @@ public class PageManager extends LockContext {
 
   private void checkForPageDisposal() {
     // Runs on every page access, so no clock is read below the cap (#12971). Above it the coarse clock is enough for the 100 ms window
-    if (totalReadCacheRAM.get() < maxRAM)
+    final long totalRAM = totalReadCacheRAM.get();
+    final long cap = readCacheCap();
+    if (totalRAM < cap || !isEvictionDue(totalRAM, cap))
       return;
 
-    if (CoarseClock.currentTimeMillis() - lastCheckForRAM < EVICTION_THROTTLE_MS)
+    // #16310: a scan of a large bucket finds the cache full all the time, because it fills it and then reads past it. It needs no room
+    if (!isOverHardCap(totalRAM, cap) && isScanningPastTheCache())
       return;
 
     evictIfStillDue();
+  }
+
+  private static boolean isScanningPastTheCache() {
+    final ScanBuffers scan = SCAN_BUFFERS.get();
+    return scan != null && scan.isBypassingCache();
+  }
+
+  private static boolean isOverHardCap(final long totalRAM, final long cap) {
+    return totalRAM > cap + cap / EVICTION_OVERSHOOT_DIVISOR;
+  }
+
+  private boolean isEvictionDue(final long totalRAM, final long cap) {
+    return isOverHardCap(totalRAM, cap) || CoarseClock.currentTimeMillis() - lastCheckForRAM >= EVICTION_THROTTLE_MS;
   }
 
   /**
@@ -3482,10 +3597,12 @@ public class PageManager extends LockContext {
    */
   private synchronized void evictIfStillDue() {
     final long totalRAM = totalReadCacheRAM.get();
-    if (totalRAM < maxRAM || CoarseClock.currentTimeMillis() - lastCheckForRAM < EVICTION_THROTTLE_MS)
+    final long cap = readCacheCap();
+    if (totalRAM < cap || !isEvictionDue(totalRAM, cap))
       return;
 
-    evictOldestPages(totalRAM * freePageRAM / 100, totalRAM);
+    // NEVER LESS THAN WHAT IS OVER THE CAP (#16310)
+    evictOldestPages(Math.max(totalRAM * freePageRAM / 100, totalRAM - cap), totalRAM);
   }
 
   /** A cached page with the eviction keys it had when an eviction run read them. */
@@ -3689,6 +3806,12 @@ public class PageManager extends LockContext {
    */
   private CachedPage getCachedPage(final PageId pageId, final int pageSize, final boolean isNew, final boolean createIfNotExists)
       throws IOException {
+    return getCachedPage(pageId, pageSize, isNew, createIfNotExists, false);
+  }
+
+  /** @param transientRead whether the caller keeps nothing of the page past the read it is part of, see {@link #getSharedPageForTransientReads} */
+  private CachedPage getCachedPage(final PageId pageId, final int pageSize, final boolean isNew, final boolean createIfNotExists,
+      final boolean transientRead) throws IOException {
     // #6282, item 4: the ONE place a logical page read can be made to fail on demand. See PageReadFaultInjector for
     // why it is here and not at the physical read, and for what it costs when nothing is installed (a null field).
     final PageReadFaultInjector faultInjector = pageReadFaultInjector;
@@ -3699,6 +3822,13 @@ public class PageManager extends LockContext {
 
     CachedPage page = readCache.get(pageId);
     if (page == null) {
+      final ScanBuffers scan = SCAN_BUFFERS.get();
+      if (scan != null && scan.isBypassingCache(pageId)) {
+        final CachedPage scanned = getPageOfScan(pageId, pageSize, createIfNotExists, transientRead, scan);
+        if (scanned != null)
+          return scanned;
+      }
+
       // #4958: count the miss BEFORE returning the freshly loaded page. The counter used to be bumped
       // only on the page-not-found fall-through below, so cacheMiss stayed at ~0 forever and the
       // hit/miss ratio in the stats was meaningless.
@@ -3725,5 +3855,29 @@ public class PageManager extends LockContext {
           "Page id '" + pageId + "' does not exist (threadId=" + Thread.currentThread().threadId() + ")");
 
     return page;
+  }
+
+  /**
+   * The page a scan of a large bucket asks for and the read cache does not have: from the ring of the scan, or read into it when the
+   * cache has no room (issue #16310). While the cache has room its pages go there, as those of any other reader.
+   *
+   * @return null when the ordinary load has to answer
+   */
+  private CachedPage getPageOfScan(final PageId pageId, final int pageSize, final boolean createIfNotExists,
+      final boolean transientRead, final ScanBuffers scan) throws IOException {
+    ScanBuffers.ScanPage page = scan.get(pageId);
+    if (page != null && publicationsStarted.get(publicationStripe(pageId)) == page.publications)
+      cacheHits.increment();
+    else {
+      if (totalReadCacheRAM.get() + pageSize < readCacheCap())
+        return null;
+      page = loadPageForScan(pageId, pageSize, createIfNotExists, scan);
+      if (page == null)
+        return null;
+      cacheMiss.increment();
+    }
+    if (!transientRead)
+      page.keep();
+    return page.page;
   }
 }

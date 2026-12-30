@@ -64,6 +64,7 @@ import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ExecutionStepInternal;
 import com.arcadedb.query.sql.executor.PhysicalOrderRidFetcher;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.QueryHelper;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -380,6 +381,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
           // Process input results and add our matched nodes
           while (buffer.size() < n) {
             guard.check();
+            QueryHeapBudget.checkMemoryPressure();
             // If we've exhausted nodes for current input, get next input
             if (iterator == null || !iterator.hasNext()) {
               if (!prevResults.hasNext()) {
@@ -468,6 +470,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
           // Fetch up to n vertices
           while (buffer.size() < n && iterator.hasNext()) {
             guard.check();
+            QueryHeapBudget.checkMemoryPressure();
             final long begin = context.isProfiling() ? System.nanoTime() : 0;
             try {
               if (context.isProfiling())

@@ -204,6 +204,15 @@ A whole-value LIST or MAP key (`CREATE INDEX ON P (tags)`, no `BY ITEM`/`BY KEY`
 
 An openCypher `IN` whose right side is one value (`x IN $ids`) has to be a list on both paths: `InExpression.listOperand` is the single definition, and `NodeIndexSeek` calls it for the elements `InListValues.isWholeList` marks (the planner knows `IN $ids` from `IN [$a, $b]`, whose items are one key each whatever they resolve to).
 
+## A large scan reads through memory it uses again (#16310)
+
+A bucket larger than a quarter of the page cache is scanned through the cache while the cache has room, and past its cap through a ring of pages owned by the `BucketIterator` (`ScanBuffers`). The array of a page of the ring is written again as soon as no record is a view of it, so who reads such a page matters:
+- `PageManager.getSharedPageForTransientReads` / `TransactionContext.getPageForTransientReads` are for a reader that keeps neither the page nor a view of it past the read it is part of. Every other method that answers a page marks it as kept, and its array goes to the garbage collector. So a new reader that uses the ordinary methods is always correct, and costs an allocation per page. One that takes a transient page and hands out a view of it returns the content of ANOTHER page later, with no error: `LocalBucket.getRecordInternal` calls `ScanBuffers.keep` for that reason;
+- a consumer that gives records back (`BucketIterator.expectRecycledRecords` / `recycle`) must hold no reference to the record nor to a value of it. `ScanWithFilterStep` does it only for a record the WHERE rejected, and only when `BooleanExpression.keepsNoReferenceToTheRow()` proves the condition keeps nothing. A new kind of condition answers `false` by default: leave it so unless it only compares properties with constants;
+- under `REPEATABLE_READ` there is no ring: the transaction keeps the pages it reads.
+
+`MemoryPressure` looks at the whole heap against what the machine or the container can still give, which `-Xmx` says nothing about. Only the scan of a query is ever refused (`BucketIterator.stopWhenOutOfMemory`, `QueryHeapBudget.checkMemoryPressure`): a commit, a recovery, a replicated change or an index build must not be.
+
 ## WAL: `currentPageSize` is the content marker, not the physical size
 
 `WALFile` writes `newPage.getContentSize()` into the field read back as `currentPageSize`, while the modified range is validated against `getPhysicalSize()` in `MutablePage.updateModifiedRange`. A valid WAL entry can therefore legitimately have `changesTo >= currentPageSize`, for example when an append extends past the current content marker.

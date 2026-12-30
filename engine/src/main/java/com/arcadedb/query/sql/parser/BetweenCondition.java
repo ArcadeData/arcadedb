@@ -69,6 +69,11 @@ public class BetweenCondition extends BooleanExpression {
         boundOperand(false).execute(currentRecord, context), context);
   }
 
+  @Override
+  public boolean keepsNoReferenceToTheRow() {
+    return first != null && second != null && third != null && first.isCheapOperand() && second.isCheapOperand() && third.isCheapOperand();
+  }
+
   /**
    * The operand a bound is evaluated through: once per execution when it is a call over constants (issue #13523).
    *

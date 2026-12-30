@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseRID;
 import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.RecordEventsRegistry;
 import com.arcadedb.exception.BrokenChunkChainException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -33,6 +34,7 @@ import com.arcadedb.graph.ImmutableVertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.ScanPressureReporter;
 
@@ -112,6 +114,10 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
   // per batch, not per iterator: an iterator kept across commit() and begin() reads its next batch in the new
   // transaction, and a record read there must be checked there
   private       long   readInTransaction = -1;
+  // #16310: THE MEMORY THE SCAN READS THROUGH, REUSED FROM A BATCH TO THE NEXT. NULL UNTIL THE FIRST BATCH AND ONCE THE SCAN IS OVER
+  private       ScanBuffers buffers;
+  private       boolean     recordsGivenBack;
+  private       boolean     refusable;
 
   BucketIterator(final LocalBucket bucket, final boolean forwardDirection) {
     this(bucket, forwardDirection, 0, -1);
@@ -238,6 +244,64 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
     if (fromOwnImage && record instanceof ImmutableVertex vertex)
       vertex.markReadFromOwnImage();
     return database.invokeAfterReadEvents(record);
+  }
+
+  /**
+   * The scan is the one of a query, which fails when the process has no memory left for it, see
+   * {@link QueryHeapBudget#checkMemoryPressure()}. Any other scan (an index build, a check) waits for the memory and goes on.
+   */
+  public void stopWhenOutOfMemory() {
+    refusable = true;
+  }
+
+  /**
+   * Tells the scan that the consumer gives back with {@link #recycle} the records it does not keep, so that their memory is used for the
+   * next ones (issue #16310). To call before the first read.
+   */
+  public void expectRecycledRecords() {
+    recordsGivenBack = true;
+  }
+
+  /**
+   * Gives back a record this iterator returned: the caller, and whatever it called with the record, holds no reference to it nor to a
+   * value that is a view of it, like an embedded document. Its content is then overwritten by a record read later. Records the
+   * scan did not read from a page, or that a read listener has seen, are left alone.
+   */
+  public void recycle(final Record record) {
+    // NOTHING TO GIVE BACK FOR A SMALL RECORD OF A CACHED PAGE, WHICH IS WHAT MOST SCANS READ
+    if (buffers != null && buffers.hasMemoryInUse())
+      giveBack(record);
+  }
+
+  private void giveBack(final Record record) {
+    if (record instanceof ImmutableDocument document && !hasReadListeners()) {
+      final Binary content = document.getBuffer();
+      if (content != null)
+        buffers.recycle((int) (record.getIdentity().getPosition() / bucket.getMaxRecordsInPage()), content.getContent());
+    }
+  }
+
+  private boolean hasReadListeners() {
+    final RecordEventsRegistry events = (RecordEventsRegistry) database.getEvents();
+    return events.hasAfterReadListeners() || events.hasBeforeReadListenersInDatabase()
+        || type instanceof LocalDocumentType local && local.hasAfterReadListeners();
+  }
+
+  /**
+   * The buffers of the scan, or null when it has no use for them: a transaction that keeps the pages it reads leaves nothing to reuse,
+   * and an index range reads the pages it needs, not the bucket.
+   */
+  private ScanBuffers scanBuffers() {
+    if (positions != null || database.getTransaction().isRepeatableRead())
+      return null;
+    if (buffers == null) {
+      final boolean large = database.getPageManager().isLargeScan((long) bucket.getTotalPages() * bucket.pageSize);
+      if (!large && !recordsGivenBack)
+        return null;
+      buffers = new ScanBuffers(this, database, bucket.fileId, bucket.pageSize, large, recordsGivenBack);
+    }
+    buffers.startBatch();
+    return buffers;
   }
 
   @Override
@@ -397,6 +461,9 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
       }
 
       final Record record = newRecord(rid, content, pageVersion, currentPageImage != null && !hiddenByOwnImage);
+      if (inPage && buffers != null && buffers.hasMemoryInUse())
+        // A RECORD AN EVENT FILTERED AWAY COUNTS TOO: THE LISTENER MAY HAVE KEPT IT
+        buffers.addUser(nextPageNumber, content.getContent());
       if (record != null) {
         nextBatch[writeIndex++] = record;
         // A RECORD THE TRANSACTION ALREADY HOLDS IS ANSWERED FROM IT ABOVE AND COUNTS FOR NOTHING
@@ -478,6 +545,11 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
    * running takes its share of what is left, so the read-ahead of many scans together is bounded by the budget only roughly.
    */
   private long batchByteLimit() {
+    if (MemoryPressure.getLevel() >= MemoryPressure.HIGH) {
+      // THE PROCESS IS SHORT OF MEMORY (#16310): THE SMALLEST BATCH THERE IS
+      limitedByBudget = true;
+      return 0L;
+    }
     if (maxBatchBytes <= 0)
       return Long.MAX_VALUE;
     final long budgetShare = Math.min(QueryHeapBudget.getAvailableBytes() / BUDGET_SHARE,
@@ -495,6 +567,14 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
 
   @Override
   public void releaseReadAhead() {
+    releaseBatch();
+    // THE CALLER CAN BE ANOTHER THREAD THAN THE ONE THAT SCANS, WHICH IS THE ONLY ONE TO SET THE FIELD
+    final ScanBuffers current = buffers;
+    if (current != null)
+      current.release();
+  }
+
+  private void releaseBatch() {
     if (readAhead != null)
       readAhead.release();
   }
@@ -560,7 +640,7 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
     database.checkPermissionsOnFile(bucket.fileId, SecurityDatabaseUser.ACCESS.READ_RECORD);
 
     // THE BATCH BEFORE IS HANDED OVER: ITS BYTES GO BACK TO THE POOL, SO THAT THIS BATCH SEES WHAT IS REALLY LEFT
-    releaseReadAhead();
+    releaseBatch();
 
     // One lookup per batch: every record of the batch is read now, in this transaction
     readInTransaction = database.getTransaction().getBeginSequence();
@@ -572,8 +652,14 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
     countedArray = null;
     endedAtPage = false;
     limitedByBudget = false;
+    // #16310: BEFORE THE READ LOCK
+    MemoryPressure.relieve();
+    if (refusable)
+      QueryHeapBudget.checkMemoryPressure();
     // READ ONCE FOR THE WHOLE BATCH, BEFORE ANY RECORD IS: THE METHOD OF THE SAME NAME ONLY COMPUTES IT
     final long batchLimit = batchByteLimit();
+    final ScanBuffers scan = scanBuffers();
+    final ScanBuffers outerScan = PageManager.enterScan(scan);
     try {
       database.executeInReadLock(() -> {
         prefetchIndex = 0;
@@ -603,8 +689,11 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
             if (endsBeforeNextPage(batchLimit))
               return null;
 
+            if (scan != null)
+              scan.moveTo(nextPageNumber);
+            // THE RECORDS OF THE PAGE THAT ARE VIEWS OF IT ARE COUNTED (addUser), SO IT IS A TRANSIENT READ FOR EVERYTHING ELSE
             currentPage = database.getTransaction()
-                .getPageForAbsoluteReads(new PageId(database, bucket.file.getFileId(), nextPageNumber), bucket.pageSize);
+                .getPageForTransientReads(new PageId(database, bucket.file.getFileId(), nextPageNumber), bucket.pageSize);
             // #11590: see setPosition
             bindCurrentPageImage(readInTransaction);
             database.getTransaction().trackScanOfPage(currentPageImage);
@@ -644,6 +733,12 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
         return null;
       });
     } finally {
+      PageManager.exitScan(outerScan);
+      if (writeIndex == 0 && scan != null && currentPage == null) {
+        // NOTHING LEFT TO READ
+        scan.release();
+        buffers = null;
+      }
       if (recordsRead > 0)
         database.countRecordsRead(recordsRead);
       countedArray = null;
