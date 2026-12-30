@@ -47,7 +47,7 @@ The two in bold are measured again first: fixed if they are real, or listed in t
 ## Left as it is
 - A run after a `CALL { } IN TRANSACTIONS` that writes keeps the steps (`MATCH_AFTER_COMMITTED_BATCHES`).
 - A user-defined function that writes what an open `MATCH` before it still reads: `MATCH (a:A) MATCH (b:B {id: a.id}) WITH a, my.mk(a.id + 1) AS z RETURN count(*)` answers 252 instead of 250 on `main`, on the optimizer already. A barrier there would make every statement that calls a user-defined function hold all its rows.
-- `MATCH (a:A) WHERE a.x > 0 CALL (a) { MATCH (o:A {id: a.id + 1}) DETACH DELETE o }` on an indexed `x` leaves another graph than when every row is read first, on both paths. It is looked at in step 2, and gets an issue of its own if it is a bug.
+- `MATCH (a:A) WHERE a.x > 0 CALL (a) { MATCH (o:A {id: a.id + 1}) DETACH DELETE o }` on an indexed `x` left another graph than when every row is read first, on both paths. It was a bug of its own, #16290, fixed on `main` before this step.
 
 ## Commits, one PR
 1. This plan.
