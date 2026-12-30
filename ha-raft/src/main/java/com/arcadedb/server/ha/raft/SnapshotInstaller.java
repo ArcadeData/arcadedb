@@ -605,6 +605,9 @@ public final class SnapshotInstaller {
     // reconciliation cannot complete.
     reconcileRetainedBackup(databaseName, dbPath, snapshotBackup, pendingMarker, server);
 
+    // Before the download, which would be repeated for nothing (issue #16279)
+    ExternalBucketFiles.checkReachable(dbPath.toFile());
+
     // A marker that survives reconciliation over a directory that is not a loadable database is the torn state
     // recovery refuses to bless (#7139): nothing to reconcile from, so a fresh snapshot is the only cure and the
     // install proceeds. But if its download fails, the marker is the one thing stopping the torn directory from
@@ -767,6 +770,7 @@ public final class SnapshotInstaller {
     // Swap: live -> backup, new -> live. atomicSwap restores the original live files on a failure in
     // either phase (see its contract), so on an IOException here dbPath holds the previous copy.
     try {
+      ExternalBucketFiles.checkReachable(dbPath.toFile());
       // Refused with nothing moved: the installed copy would not open with the external files of another database (issue #16279)
       ExternalBucketFiles.checkNoneInTheWay(snapshotNew.toFile(), dbPath.toFile(), ExternalBucketFiles.list(dbPath.toFile()));
       atomicSwap(dbPath, snapshotNew, snapshotBackup);
@@ -988,6 +992,8 @@ public final class SnapshotInstaller {
     boolean ownsRegistration = true;
 
     try {
+      ExternalBucketFiles.checkReachable(dbPath.toFile());
+
       // Clean any leftover staging from a previous failed attempt, then create a fresh reserved staging dir.
       deleteDirectoryIfExists(staging);
       Files.createDirectories(staging);
@@ -1057,12 +1063,7 @@ public final class SnapshotInstaller {
       // re-check above and this delete+rename, so we never blow away a database being created by another path.
       final List<File> staleExternalFiles = ExternalBucketFiles.list(dbPath.toFile());
       ExternalBucketFiles.checkNoneInTheWay(staging.toFile(), dbPath.toFile(), staleExternalFiles);
-      if (Files.exists(dbPath)) {
-        // The external files go first: the directory is what tells which they are (issue #16279)
-        SnapshotExternalFiles.discard(dbPath);
-        ExternalBucketFiles.delete(staleExternalFiles);
-        deleteDirectoryIfExists(dbPath);
-      }
+      deleteStaleCopy(dbPath, staleExternalFiles);
 
       // PHASE 3 - PUBLISH the validated snapshot with a single atomic rename, then register it. The open here
       // re-opens files we just validated, so it is not expected to fail; if it somehow does, drop the directory
@@ -1099,6 +1100,49 @@ public final class SnapshotInstaller {
       // Defensive: on success the staging dir was renamed away; on failure it was deleted. This is a no-op
       // in both cases but guarantees no reserved staging dir is ever leaked.
       deleteDirectoryIfExists(staging);
+    }
+  }
+
+  /**
+   * Deletes the stale copy of a database about to be acquired, with the external buckets it keeps on another path (issue #16279). The
+   * directory is renamed aside first, as the one of a dropped database: a crash leaves the whole copy or none, never one that is served
+   * without its external buckets, and the sweep of the next start deletes the rest.
+   */
+  static void deleteStaleCopy(final Path dbPath, final List<File> externalFiles) throws IOException {
+    if (!Files.exists(dbPath))
+      return;
+    try (final DeferredDatabaseDeleter deleter = new DeferredDatabaseDeleter()) {
+      final Path staged = deleter.stageForDeletion(dbPath, externalFiles);
+      snapshotSwapProgress("STALE_COPY_ASIDE");
+      if (staged != null) {
+        SnapshotExternalFiles.discard(staged);
+        // Here and not in the background: the disk space is needed by the copy that replaces it
+        DeferredDatabaseDeleter.delete(staged);
+      }
+    } catch (final UncheckedIOException e) {
+      throw e.getCause();
+    }
+  }
+
+  /**
+   * Finishes the cleanup of an install that was complete: what it set aside on another path is found from the database directory only.
+   * Holding the maintenance slot, so an install that starts meanwhile does not have its own list deleted; busy, it is left to the next
+   * start or install.
+   */
+  private static void discardReplacedExternalFiles(final String databaseName, final Path dbDir, final ArcadeDBServer server) {
+    final BackupCoordinator coordinator = server == null ? null : server.getBackupCoordinator();
+    if (coordinator != null && coordinator.begin(databaseName, BackupCoordinator.Operation.RESTORE) != null)
+      return;
+    try {
+      // Asked with the slot held: an install registers before it waits for the slot
+      if (!INSTALLS_IN_FLIGHT.containsKey(resolvedInFlightKey(dbDir)))
+        SnapshotExternalFiles.discard(dbDir);
+    } catch (final IOException e) {
+      LogManager.instance().log(SnapshotInstaller.class, Level.WARNING,
+          "Could not clean up the external bucket files replaced by a snapshot install of %s: %s", e, dbDir, e.getMessage());
+    } finally {
+      if (coordinator != null)
+        coordinator.end(databaseName, BackupCoordinator.Operation.RESTORE);
     }
   }
 
@@ -1683,14 +1727,8 @@ public final class SnapshotInstaller {
 
         final Path pendingMarker = dbDir.resolve(SNAPSHOT_PENDING_FILE);
         if (!Files.exists(pendingMarker)) {
-          // The install was complete and only its cleanup was interrupted: what it set aside on another path is found from here only
-          if (Files.exists(dbDir.resolve(SNAPSHOT_EXTERNAL_FILE)) && !INSTALLS_IN_FLIGHT.containsKey(resolvedInFlightKey(dbDir)))
-            try {
-              SnapshotExternalFiles.discard(dbDir);
-            } catch (final IOException e) {
-              LogManager.instance().log(SnapshotInstaller.class, Level.WARNING,
-                  "Could not clean up the external bucket files replaced by a snapshot install of %s: %s", e, dbDir, e.getMessage());
-            }
+          if (Files.exists(dbDir.resolve(SNAPSHOT_EXTERNAL_FILE)))
+            discardReplacedExternalFiles(dirName, dbDir, server);
           continue;
         }
 

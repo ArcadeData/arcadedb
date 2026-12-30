@@ -26,6 +26,7 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -38,6 +39,8 @@ import java.util.List;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #16279: a follower that keeps its external buckets in {@code arcadedb.externalPropertyBucketPath} takes a snapshot of the leader.
@@ -91,10 +94,19 @@ class SnapshotInstallExternalBucketsIT extends BaseRaftHATest {
 
     final String leaderAddress = "localhost:" + getServer(leader).getHttpServer().getPort();
     final String token = getRaftPlugin(follower).getRaftHAServer().getClusterToken();
-    if (registered)
-      SnapshotInstaller.install(name, directory.toString(), leaderAddress, null, token, server);
-    else
-      SnapshotInstaller.acquireNewDatabase(name, () -> leaderAddress, () -> null, token, server);
+    final ThrowingCallable take = () -> {
+      if (registered)
+        SnapshotInstaller.install(name, directory.toString(), leaderAddress, null, token, server);
+      else
+        SnapshotInstaller.acquireNewDatabase(name, () -> leaderAddress, () -> null, token, server);
+    };
+
+    // THE VOLUME IS NOT THERE: REFUSED, AND NOTHING HAS CHANGED WHEN IT IS BACK
+    Files.move(tier.resolve(name), tier.resolve("unmounted"));
+    assertThatThrownBy(take).isInstanceOf(IOException.class).hasMessageContaining(tier.resolve(name).toString());
+    Files.move(tier.resolve("unmounted"), tier.resolve(name));
+
+    assertThatCode(take).doesNotThrowAnyException();
 
     assertThat(blobs(getServerDatabase(follower, name))).containsExactly("first");
     assertThat(bucketsIn(tier.resolve(name))).as("replaced by the bucket of the snapshot").isEmpty();

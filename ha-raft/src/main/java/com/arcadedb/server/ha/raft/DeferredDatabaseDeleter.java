@@ -308,7 +308,7 @@ class DeferredDatabaseDeleter implements AutoCloseable {
     delete(staged);
   }
 
-  private static void delete(final Path staged) {
+  static void delete(final Path staged) {
     try {
       // First: the files in the directory say which these are
       if (!ExternalBucketFiles.delete(staged.toFile()).isEmpty()) {

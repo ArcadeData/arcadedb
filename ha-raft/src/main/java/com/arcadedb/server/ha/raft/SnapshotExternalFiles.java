@@ -77,7 +77,8 @@ final class SnapshotExternalFiles {
       final Path aside = asideOf(file);
       if (Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
         Files.createDirectories(aside.getParent());
-        // One already there was left by an install that could not delete it: this one is the original
+        // A rename on one volume, never a copy. A file already there was left by an install that could not delete it: this one is the
+        // original
         Files.move(file, aside, StandardCopyOption.REPLACE_EXISTING);
         SnapshotInstaller.snapshotSwapProgress("EXTERNAL_ASIDE:" + file.getFileName());
       } else

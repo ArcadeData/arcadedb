@@ -18,12 +18,15 @@
  */
 package com.arcadedb.server.ha.raft;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.ExternalBucketFiles;
 import com.arcadedb.schema.Type;
+import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.backup.BackupCoordinator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -34,12 +37,14 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Issue #16279: the external buckets a node keeps in {@code arcadedb.externalPropertyBucketPath} follow the swap of a snapshot install,
@@ -134,6 +139,70 @@ class SnapshotExternalBucketsTest {
     assertThat(external.resolve(SnapshotInstaller.SNAPSHOT_BACKUP_DIR)).doesNotExist();
     assertThat(db.resolve(SnapshotInstaller.SNAPSHOT_EXTERNAL_FILE)).doesNotExist();
     assertValue("new");
+  }
+
+  /** The list of an install that starts meanwhile must not be deleted: its rollback needs it. */
+  @Test
+  void theCleanupAtTheNextStartLeavesADatabaseInUseAlone() throws IOException {
+    SnapshotInstaller.atomicSwap(db, staged, backup);
+    Files.delete(db.resolve(SnapshotInstaller.SNAPSHOT_PENDING_FILE));
+    final ArcadeDBServer server = new ArcadeDBServer(new ContextConfiguration());
+
+    assertThat(server.getBackupCoordinator().begin("database", BackupCoordinator.Operation.RESTORE)).isNull();
+    SnapshotInstaller.recoverPendingSnapshotSwaps(databases, server);
+    assertThat(db.resolve(SnapshotInstaller.SNAPSHOT_EXTERNAL_FILE)).exists();
+    server.getBackupCoordinator().end("database", BackupCoordinator.Operation.RESTORE);
+
+    SnapshotInstaller.markInstallInFlightForTesting(db);
+    try {
+      SnapshotInstaller.recoverPendingSnapshotSwaps(databases, server);
+      assertThat(db.resolve(SnapshotInstaller.SNAPSHOT_EXTERNAL_FILE)).exists();
+    } finally {
+      SnapshotInstaller.clearInstallInFlightForTesting(db);
+    }
+
+    SnapshotInstaller.recoverPendingSnapshotSwaps(databases, server);
+    assertThat(db.resolve(SnapshotInstaller.SNAPSHOT_EXTERNAL_FILE)).doesNotExist();
+  }
+
+  @Test
+  void aStaleCopyIsNeverLeftWithoutItsExternalFiles() throws IOException {
+    crashAt("STALE_COPY_ASIDE", () -> SnapshotInstaller.deleteStaleCopy(db, ExternalBucketFiles.list(db.toFile())));
+    assertThat(db).doesNotExist();
+    assertThat(names(external)).isEmpty();
+
+    try (final DeferredDatabaseDeleter deleter = new DeferredDatabaseDeleter()) {
+      deleter.sweepOrphanedStagingDirectories(databases);
+      await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+        assertThat(databases).isEmptyDirectory();
+        assertThat(root.resolve("tier")).isEmptyDirectory();
+      });
+    }
+  }
+
+  @Test
+  void aStaleCopyIsDeletedWithItsExternalFiles() throws IOException {
+    SnapshotInstaller.deleteStaleCopy(db, ExternalBucketFiles.list(db.toFile()));
+
+    assertThat(databases).isEmptyDirectory();
+    assertThat(root.resolve("tier")).isEmptyDirectory();
+  }
+
+  /** Whether its mount point is there or not. A bucket whose directory can be read is lost, and does not stop the install that heals it. */
+  @Test
+  void aDatabaseIsNotReplacedWhileTheVolumeOfItsExternalFilesIsNotThere() throws IOException {
+    ExternalBucketFiles.checkReachable(db.toFile());
+
+    final Path unmounted = Files.move(root.resolve("tier"), root.resolve("unmounted"));
+    assertThatThrownBy(() -> ExternalBucketFiles.checkReachable(db.toFile())).isInstanceOf(IOException.class)
+        .hasMessageContaining(external.toString());
+    Files.createDirectory(root.resolve("tier"));
+    assertThatThrownBy(() -> ExternalBucketFiles.checkReachable(db.toFile())).isInstanceOf(IOException.class)
+        .hasMessageContaining(external.toString());
+
+    Files.createDirectory(external);
+    ExternalBucketFiles.checkReachable(db.toFile());
+    assertThat(unmounted).exists();
   }
 
   /** Completing the rollback without them would leave the database with no external values, and nothing that says where they are. */
