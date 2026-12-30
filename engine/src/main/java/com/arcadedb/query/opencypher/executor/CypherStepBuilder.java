@@ -1269,6 +1269,8 @@ final class CypherStepBuilder {
             database.getConfiguration().getValueAsBoolean(GlobalConfiguration.OPENCYPHER_FOREACH_EAGER_READ);
         if (currentStep != null && (eagerness.needsBarrier(foreachClause, boundVariables)
             || eagerness.needsBarrierAfterMerge(foreachClause) || eagerness.needsBarrierForPropertyWrites(foreachClause)
+            // a MERGE of the body is weighed against the MERGE before it as a MERGE outside a body is (issue #16298)
+            || eagerness.needsBarrierForCreatedReads(foreachClause, boundVariables)
             // a node an expression found can be one a read ahead of it has not come to (issue #16295)
             || !foreachEagerMaterialize && foreachClause.containsDelete()
             && eagerness.deletesNodeInFlight(clausesInOrder, entryIndex, seedVariableNames)))
@@ -1311,6 +1313,8 @@ final class CypherStepBuilder {
             || eagerness.needsBarrierForPropertyWrites(subqueryBody)
             // a body that writes what a MERGE before it matches on runs after the MERGE of every row (issue #12520)
             || eagerness.needsBarrierAfterMerge(subqueryBody)
+            // a MERGE of the body is weighed against the MERGE before it as a MERGE outside a body is (issue #16298)
+            || eagerness.needsBarrierForCreatedReads(subqueryClause, boundVariables)
             // a body that adds what a read ahead of it matches, or writes a label, runs after that read of every row
             || eagerness.needsBarrier(subqueryClause)
             // a node it, or an expression ahead of it, found can be one a read ahead of it has not come to (issues #16290, #16295)
