@@ -252,7 +252,7 @@ final class MatchStepBuilder {
         final NodePattern nodePattern = pathPattern.getFirstNode();
         final String variable = nodePattern.getVariable() != null ? nodePattern.getVariable() :
             ("  nd" + nextAnonymousId());
-        matchVariables.add(variable);
+        final boolean variableAlreadyBound = !matchVariables.add(variable) || boundVariables.contains(variable);
 
         // Optimization: when the variable is already bound from a previous clause AND
         // the new node pattern carries no additional constraints (no labels, no inline
@@ -292,6 +292,7 @@ final class MatchStepBuilder {
             boundVariables, matchVariables, pushedConjuncts);
         final MatchNodeStep matchStep = FilterPushdown.takePushdown(new MatchNodeStep(variable, nodePattern, context, idFilter,
             pushdownFilter), pushedConjuncts);
+        matchStep.setVariableAlreadyBound(variableAlreadyBound);
 
         if (isOptional) {
           if (matchChainStart == null) {
@@ -526,6 +527,8 @@ final class MatchStepBuilder {
           }
         }
 
+        final boolean rowHoldsSource = sourceAlreadyBound || seedRelationshipVar != null || boundVariables.contains(sourceVar)
+            || matchVariables.contains(sourceVar);
         if (!sourceAlreadyBound) {
           matchVariables.add(sourceVar);
         }
@@ -555,9 +558,12 @@ final class MatchStepBuilder {
               anchor.getPropertyName(), anchor.getPropertyValue(), anchor.getIndex().getIndexName(),
               anchor.getIndex().getPropertyNames(),
               anchor.getEstimatedCost(), anchor.getEstimatedCardinality(), context);
-        } else
-          sourceStep = FilterPushdown.takePushdown(new MatchNodeStep(sourceVar, sourceNode, context, sourceIdFilter, sourcePushdown),
-              pushedConjuncts);
+        } else {
+          final MatchNodeStep nodeStep = FilterPushdown.takePushdown(new MatchNodeStep(sourceVar, sourceNode, context, sourceIdFilter,
+              sourcePushdown), pushedConjuncts);
+          nodeStep.setVariableAlreadyBound(rowHoldsSource);
+          sourceStep = nodeStep;
+        }
 
         if (isOptional) {
           if (matchChainStart == null) {

@@ -166,7 +166,7 @@ public final class MultiTypeNodeLookup implements AutoCloseable {
         // a concurrent DDL took the index away, or it cannot answer the value: the buckets it answered for are walked instead
         return walkBucketsOf(part);
 
-      recordIndexUsed(index.getTypeName() + "[" + String.join(", ", propertyNames) + "]");
+      recordIndexUsed(part.seekName());
       // an index covers the buckets of its sub types too, and a bucket another index answers for must not be answered twice
       return part.wholeIndex() ? seek : MultiTypeNodeIndexPlan.onlyBuckets(seek, part.buckets());
     }
