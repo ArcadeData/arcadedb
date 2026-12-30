@@ -129,11 +129,14 @@ public class MutablePage extends BasePage implements TrackableContent {
   // published (#10509), and a page released before that must not be attached to the file the record lands in
   private final        AtomicReference<Object> walFile = new AtomicReference<>();
   private static final Object  WAL_ACK_TAKEN              = new Object();
-  // The group-commit ticket of the WAL write that describes this page, 0 when that write was flushed before the page was
-  // published (arcadedb.txWalGroupCommit): the page is not written to its data file before the WAL is durable up to it. Set
-  // before the page is published, and the publication hands it to the flush thread through the flush queue, which is
-  // the happens-before edge the flush thread's read relies on
+  // The ticket of the last group-commit WAL write that was pending when this page was published, its own transaction's or one it
+  // may have read, 0 when there was none (arcadedb.txWalGroupCommit): the page is not written to its data file before the WAL is
+  // durable up to it. Set before the page is published, and the publication hands it to the flush thread through the flush
+  // queue, which is the happens-before edge the flush thread's read relies on
   private              long    walSyncTicket              = 0;
+  // Whether the page's own transaction has a WAL record, written or queued, which the ticket does not tell: a txWAL=false commit
+  // has none and carries the ticket of another (issue #16328). Set and handed over as the ticket is
+  private              boolean describedByWAL             = false;
   // #10346: set while a statement of the caller's transaction journals what it writes to this page, to take it back if the statement
   // fails. Every write passes through updateModifiedRange(), which is where the bytes are logged, before they change
   private              PageUndoLog undoLog;
@@ -881,7 +884,16 @@ public class MutablePage extends BasePage implements TrackableContent {
     return walFile.getAndSet(WAL_ACK_TAKEN) instanceof WALFile file ? file : null;
   }
 
-  /** See {@link TransactionManager#awaitWALDurable(long)}: 0 when the WAL write that describes this page was already flushed. */
+  /** Whether a WAL record of the transaction that published this page describes it, so that recovery can replay it. */
+  public boolean isDescribedByWAL() {
+    return describedByWAL;
+  }
+
+  public void setDescribedByWAL(final boolean describedByWAL) {
+    this.describedByWAL = describedByWAL;
+  }
+
+  /** See {@link TransactionManager#awaitWALDurable(long)}: 0 when no WAL write this page depends on was pending at its publication. */
   public long getWALSyncTicket() {
     return walSyncTicket;
   }
