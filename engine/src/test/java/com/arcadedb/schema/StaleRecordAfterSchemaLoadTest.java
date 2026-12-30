@@ -635,6 +635,53 @@ class StaleRecordAfterSchemaLoadTest {
     assertThat(replica.getEvents()).extracting("databaseBeforeReadListeners").hasToString("0");
   }
 
+  /** Dropped and created again in one change of the schema, it is another type, and has no listener of the first. */
+  @ParameterizedTest
+  @EnumSource(Change.class)
+  void aTypeCreatedAgainInTheSameChangeHasNoListenerOfTheDroppedOne(final Change how) throws Exception {
+    startReplica();
+    final AtomicInteger creations = new AtomicInteger();
+    replica.getSchema().getType("Other").getEvents().registerListener((AfterRecordCreateListener) record -> creations.incrementAndGet());
+    change(how, "DROP TYPE Other", "CREATE DOCUMENT TYPE Other");
+    replica.transaction(() -> replica.newDocument("Other").save(), false, 1);
+    assertThat(creations.get()).isZero();
+    assertThat(count("Other")).isEqualTo(1);
+  }
+
+  /** A type that survives with none of the buckets it had keeps them. */
+  @ParameterizedTest
+  @EnumSource(Change.class)
+  void aTypeWithOnlyNewBucketsKeepsItsListeners(final Change how) throws Exception {
+    onLeader("CREATE DOCUMENT TYPE A BUCKETS 1");
+    startReplica();
+    final String bucket = replica.getSchema().getType("A").getBuckets(false).getFirst().getName();
+    final AtomicInteger creations = new AtomicInteger();
+    replica.getSchema().getType("A").getEvents().registerListener((AfterRecordCreateListener) record -> creations.incrementAndGet());
+    change(how, "ALTER TYPE A BUCKET +A_more", "ALTER TYPE A BUCKET -" + bucket);
+    replica.transaction(() -> replica.newDocument("A").save(), false, 1);
+    assertThat(creations.get()).isEqualTo(1);
+  }
+
+  /** An instance the application holds reaches the current one without keeping the ones in between, and none once the type is dropped. */
+  @ParameterizedTest
+  @EnumSource(value = Change.class, names = "IN_PLACE", mode = EnumSource.Mode.EXCLUDE)
+  void aHeldInstanceReachesTheCurrentOneAtOnce(final Change how) throws Exception {
+    startReplica();
+    final LocalDocumentType held = (LocalDocumentType) replica.getSchema().getType("Other");
+    change(how, "ALTER TYPE Other NAME Second");
+    final LocalDocumentType between = (LocalDocumentType) replica.getSchema().getType("Second");
+    change(how, "ALTER TYPE Second NAME Third");
+    final LocalDocumentType last = (LocalDocumentType) replica.getSchema().getType("Third");
+    assertThat(held.getCurrent(null)).isSameAs(last);
+    assertThat(between.getCurrent(null)).isSameAs(last);
+    assertThat(held).extracting("incarnation.current").isSameAs(last);
+
+    change(how, "DROP TYPE Third", "CREATE DOCUMENT TYPE Third");
+    assertThat(held.getCurrent(null)).isSameAs(held);
+    // the type that has the name, as for any instance whose type is gone
+    assertThat(last.getCurrent(null)).isSameAs(replica.getSchema().getType("Third"));
+  }
+
   /** A record survives any number of changes of its type, and of its name. */
   @ParameterizedTest
   @EnumSource(Change.class)

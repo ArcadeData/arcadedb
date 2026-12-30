@@ -198,8 +198,8 @@ public class LocalDocumentType implements DocumentType {
   private volatile DerivedPropertiesOfType          derivedProperties;
   // #16316: whether a schema load replaced this instance. Read by every save, never set where the type is changed in place
   private volatile boolean                          superseded;
-  // The instance the load that replaced this one published in its place, null when it dropped the type (issue #16329)
-  private volatile LocalDocumentType                replacement;
+  // Shared with the instances that replaced this one and the ones it replaced, not final for replace() alone (issue #16329)
+  private volatile Incarnation                      incarnation         = new Incarnation(this);
   // This type and every type above it, each once, stamped with the schema's types serial it was computed at: see getLineage()
   private volatile Lineage                          lineage;
   // The declarations the records of this type are validated against, stamped with the schema's types serial: see
@@ -585,6 +585,19 @@ public class LocalDocumentType implements DocumentType {
     return registries;
   }
 
+  /**
+   * One type from its creation to its drop, whatever the number of schema loads and its names. An instance an application holds reaches
+   * the current one through it without keeping the ones in between.
+   */
+  private static final class Incarnation {
+    // null once the type was dropped
+    private volatile LocalDocumentType current;
+
+    private Incarnation(final LocalDocumentType current) {
+      this.current = current;
+    }
+  }
+
   private record TriggerLineage(long serial, RecordEventsRegistry[] registries) {
   }
 
@@ -594,7 +607,16 @@ public class LocalDocumentType implements DocumentType {
    * (issue #16316).
    */
   void markSuperseded() {
+    // No other instance took the place of this one: the type was dropped
+    if (incarnation.current == this)
+      incarnation.current = null;
     superseded = true;
+  }
+
+  /** Called by a schema load once it published this instance, and before it marks the one it replaces as superseded. */
+  void markCurrent() {
+    if (incarnation.current != this)
+      incarnation.current = this;
   }
 
   /**
@@ -615,24 +637,22 @@ public class LocalDocumentType implements DocumentType {
   /**
    * Called by a schema load on a type it is about to publish in the place of {@code replaced}. The listeners registered from Java are not
    * in the schema document, so the load cannot restore them, and the type kept them where the DDL ran (issue #16329). The registry itself
-   * is taken over: the application unregisters through whichever instance it holds, and until the publication both have it.
+   * is taken over: the application unregisters through whichever instance it holds, and until the publication both have it. The replaced
+   * instance is left as it is, see {@link #markCurrent()}.
    */
   void replace(final LocalDocumentType replaced) {
     events = replaced.events;
-    replaced.replacement = this;
+    incarnation = replaced.incarnation;
   }
 
   /**
    * The type a record that kept this instance belongs to now, {@code null} when there is none: the one that has the bucket of the record.
-   * A record that has none yet is of the type that replaced this one, load after load.
+   * A record that has none yet is of the type that replaced this one, whatever the number of loads since.
    */
   private LocalDocumentType getSuccessor(final RID rid) {
     if (rid != null)
       return schema.getTypeByBucketId(rid.getBucketId()) instanceof LocalDocumentType current ? current : null;
-    LocalDocumentType current = this;
-    while (current != null && current.superseded)
-      current = current.replacement;
-    return current;
+    return incarnation.current;
   }
 
   /**

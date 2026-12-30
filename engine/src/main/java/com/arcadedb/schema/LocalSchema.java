@@ -1183,10 +1183,13 @@ public class LocalSchema implements Schema {
         stagedBucketId2InvolvedTypeMap != null ? stagedBucketId2InvolvedTypeMap : previous.bucketId2InvolvedTypeMap());
     publishedFromStaging = publishedTypes;
     // Before the registration: a transaction the new indexes are not hidden from has seen it, so its saves feed them (issue #16316)
-    if (superseded != null)
+    if (superseded != null) {
+      for (final LocalDocumentType type : publishedTypes.values())
+        type.markCurrent();
       for (final LocalDocumentType type : superseded.values())
         if (publishedTypes.get(type.getName()) != type)
           type.markSuperseded();
+    }
     registerAnnouncedIndexes();
     // ...and after it, for the records saved in between, validated against the previous generation
     if (declarationsChanged)
@@ -1252,11 +1255,12 @@ public class LocalSchema implements Schema {
    * bucket yet and the listeners an application registered follow the pair (issue #16329). The schema document does not say what was
    * renamed. The pair is the type of the same name when they have a bucket in common. Else it is the one that has the buckets, all of them
    * when the former name is still in use, or a bucket given to another type would read as a rename. Else it is the one of the same name:
-   * its buckets can all be new, or it can have none.
+   * its buckets can all be new, or it can have none. Not when the buckets it had are gone, which is what a drop does and taking them from
+   * the type does not: that is another type created under the name.
    *
    * @return the registries that stay in use, compared by identity
    */
-  private static Set<RecordEventsRegistry> pairWithReplaced(final Map<String, LocalDocumentType> previousTypes,
+  private Set<RecordEventsRegistry> pairWithReplaced(final Map<String, LocalDocumentType> previousTypes,
       final Map<Integer, LocalDocumentType> previousOwners, final Map<String, LocalDocumentType> newTypes) {
     if (previousTypes == null || previousTypes.isEmpty())
       return Collections.emptySet();
@@ -1280,15 +1284,25 @@ public class LocalSchema implements Schema {
           if (owner != null && (!newTypes.containsKey(owner.getName()) || type.getBucketIds(false).containsAll(owner.getBucketIds(false))))
             replace(owner, type, kept);
         }
-      for (final LocalDocumentType type : others)
-        replace(previousTypes.get(type.getName()), type, kept);
+      for (final LocalDocumentType type : others) {
+        final LocalDocumentType sameName = previousTypes.get(type.getName());
+        if (sameName != null && (sameName.getBucketIds(false).isEmpty() || hasAnyBucket(sameName.getBucketIds(false))))
+          replace(sameName, type, kept);
+      }
     }
     return kept;
   }
 
+  private boolean hasAnyBucket(final List<Integer> bucketIds) {
+    for (final Integer bucketId : bucketIds)
+      if (getBucketByIdIfExists(bucketId) != null)
+        return true;
+    return false;
+  }
+
   /** Once for each of the two: a type has one registry, and is met twice when it has an alias. */
   private static void replace(final LocalDocumentType replaced, final LocalDocumentType type, final Set<RecordEventsRegistry> kept) {
-    if (replaced != null && replaced != type && !kept.contains(type.events) && kept.add(replaced.events))
+    if (replaced != type && !kept.contains(type.events) && kept.add(replaced.events))
       type.replace(replaced);
   }
 
