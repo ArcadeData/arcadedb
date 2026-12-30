@@ -891,7 +891,8 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     return main != null && isUndeclaredProperty(database, main.getTypeName(), main.getPropertyNames(), keyIndex);
   }
 
-  private static boolean isUndeclaredProperty(final DatabaseInternal database, final String typeName,
+  /** True when the type declares no property for the i-th key of an index: its values keep their own types, see {@link #convertKey}. */
+  public static boolean isUndeclaredProperty(final DatabaseInternal database, final String typeName,
       final List<String> propertyNames, final int keyIndex) {
     if (typeName == null || propertyNames == null || keyIndex >= propertyNames.size())
       return false;

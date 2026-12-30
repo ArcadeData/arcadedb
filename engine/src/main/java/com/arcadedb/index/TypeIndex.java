@@ -50,6 +50,7 @@ import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 
@@ -209,8 +210,36 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * {@link #get(Object[])} itself stays raw: the uniqueness check at commit reads through it, and a commit must not fail
    * because an index it does not even need any more is being dropped. The check after the read is sound because every arm of
    * {@code get} collects its entries before it returns. It costs two reads of a counter, and no copy of the sub-index list.
+   * <p>
+   * A number past 2^53 the index of an undeclared property holds under two texts is looked up under both ({@link EqualNumberKeys},
+   * issue #16311).
    */
   public IndexCursor getForQuery(final Object[] keys) {
+    final List<Object[]> equalKeys = equalNumberKeys(keys);
+    return equalKeys == null ? getOneKeyForQuery(keys) : unionOf(equalKeys, this::getOneKeyForQuery);
+  }
+
+  /** The keys {@code keys} is to be looked up under, or null when it is the only one: see {@link EqualNumberKeys#of}. */
+  List<Object[]> equalNumberKeys(final Object[] keys) {
+    return EqualNumberKeys.of((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, keys);
+  }
+
+  /** The entries of every key, each record once: a list indexed {@code BY ITEM} can hold both spellings of one number. */
+  private static IndexCursor unionOf(final List<Object[]> keys, final Function<Object[], IndexCursor> reader) {
+    final List<IndexCursor> cursors = new ArrayList<>(keys.size());
+    try {
+      for (int i = 0; i < keys.size(); i++)
+        cursors.add(reader.apply(keys.get(i)));
+    } catch (final RuntimeException e) {
+      for (final IndexCursor cursor : cursors)
+        cursor.close();
+      throw e;
+    }
+    return new MultiIndexCursor(cursors, -1, true, false, true);
+  }
+
+  /** {@link #getForQuery} for the key as it is, under one text. */
+  IndexCursor getOneKeyForQuery(final Object[] keys) {
     final long changesBefore = changesBeforeQuery();
     final IndexCursor cursor;
     try {
@@ -259,6 +288,12 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * {@code prefix} can be a whole key for that.
    */
   public IndexCursor prefixForQuery(final Object[] prefix) {
+    final List<Object[]> equalKeys = equalNumberKeys(prefix);
+    return equalKeys == null ? onePrefixForQuery(prefix) : unionOf(equalKeys, this::onePrefixForQuery);
+  }
+
+  /** {@link #prefixForQuery} for the prefix as it is, under one text. */
+  IndexCursor onePrefixForQuery(final Object[] prefix) {
     final long changesBefore = changesBeforeQuery();
     final Type[] keyTypes = getKeyTypes();
     final boolean widened = FloatingKeyBound.hasLooseSlot(keyTypes, prefix);
@@ -294,9 +329,17 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * answer it likes (a {@code LIMIT}, a {@code max()}).
    * <p>
    * It costs three volatile reads per call of the cursor, and no copy of the sub-index list.
+   * <p>
+   * A range whose two ends are the same array is the equality on a prefix of the key, and reads what {@link #prefixForQuery} does for a
+   * large number of an undeclared property (issue #16311).
    */
   public IndexCursor rangeForQuery(final boolean ascending, final Object[] beginKeys, final boolean beginKeysInclusive,
       final Object[] endKeys, final boolean endKeysInclusive) {
+    if (beginKeys == endKeys && beginKeysInclusive && endKeysInclusive) {
+      final List<Object[]> equalKeys = equalNumberKeys(beginKeys);
+      if (equalKeys != null)
+        return openForQuery(() -> unionOf(equalKeys, key -> range(ascending, key, true, key, true)));
+    }
     return openForQuery(() -> range(ascending, beginKeys, beginKeysInclusive, endKeys, endKeysInclusive));
   }
 

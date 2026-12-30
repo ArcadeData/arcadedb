@@ -32,7 +32,9 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.log.LogManager;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -117,10 +119,16 @@ public final class ConsistentKeyLookup {
       final boolean forQuery, final boolean prefix) {
     // The read events run code of the application, which may commit: not while the lookup compares commits or holds them off
     final DeferredReadEvents events = new DeferredReadEvents(database);
+    final List<Object[]> allKeys = forQuery && index instanceof TypeIndex typeIndex ? withEqualNumbers(typeIndex, keys) : keys;
     final List<IndexCursorEntry> loaded;
     events.begin();
     try {
-      loaded = lookupConsistently(database, index, keys, forQuery, prefix);
+      loaded = lookupConsistently(database, index, allKeys, forQuery, prefix);
+      if (loaded != null && allKeys != keys) {
+        // a list indexed BY ITEM can hold both spellings of one number
+        final Set<RID> found = new HashSet<>();
+        loaded.removeIf(entry -> !found.add(entry.record.getIdentity()));
+      }
     } finally {
       events.end();
     }
@@ -129,6 +137,25 @@ public final class ConsistentKeyLookup {
     if (observer != null && entries != null)
       observer.run();
     return entries;
+  }
+
+  /**
+   * The keys with, next to each, the ones its large numbers are looked up under too ({@link TypeIndex#equalNumberKeys}, issue #16311).
+   * Done here rather than under the read of one key, so that every entry is checked against the key it was found under.
+   */
+  private static List<Object[]> withEqualNumbers(final TypeIndex index, final List<Object[]> keys) {
+    List<Object[]> all = null;
+    for (int i = 0; i < keys.size(); i++) {
+      final List<Object[]> equalKeys = index.equalNumberKeys(keys.get(i));
+      if (equalKeys != null && all == null)
+        all = new ArrayList<>(keys.subList(0, i));
+      if (all != null)
+        if (equalKeys != null)
+          all.addAll(equalKeys);
+        else
+          all.add(keys.get(i));
+    }
+    return all != null ? all : keys;
   }
 
   private static List<IndexCursorEntry> fireReadEvents(final DeferredReadEvents events, final List<IndexCursorEntry> loaded) {
@@ -408,9 +435,9 @@ public final class ConsistentKeyLookup {
     for (final Object[] key : keys) {
       final IndexCursor cursor;
       if (prefix)
-        cursor = ((TypeIndex) index).prefixForQuery(key);
+        cursor = ((TypeIndex) index).onePrefixForQuery(key);
       else
-        cursor = forQuery && index instanceof TypeIndex typeIndex ? typeIndex.getForQuery(key) : index.get(key);
+        cursor = forQuery && index instanceof TypeIndex typeIndex ? typeIndex.getOneKeyForQuery(key) : index.get(key);
       try {
         while (cursor.hasNext()) {
           if (rids.size() >= MAX_ENTRIES)
