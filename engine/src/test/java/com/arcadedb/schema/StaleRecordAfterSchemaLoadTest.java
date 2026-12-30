@@ -43,6 +43,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -727,6 +728,161 @@ class StaleRecordAfterSchemaLoadTest {
     change(how, "ALTER PROPERTY T.n MAX 10", "ALTER TYPE T BUCKET -" + bucket);
     assertRefused(() -> loaded.modify().set("n", 11).save());
     replica.transaction(() -> loaded.modify().set("n", 9).save(), false, 1);
+  }
+
+  private record Move(boolean vertex, boolean delete, boolean onlyBucket, boolean oneLoad, boolean setBefore) {
+  }
+
+  static Stream<Arguments> moves() {
+    final List<Arguments> cases = new ArrayList<>();
+    for (int i = 0; i < 32; i++) {
+      final Move move = new Move((i & 1) != 0, (i & 2) != 0, (i & 4) != 0, (i & 8) != 0, (i & 16) != 0);
+      if (!move.delete || !move.setBefore)
+        for (final Change how : Change.values())
+          cases.add(Arguments.of(move, how));
+    }
+    return cases.stream();
+  }
+
+  /** The bucket went to another type while the record was held: it is not written as one of that type, on any node (issue #16348). */
+  @ParameterizedTest
+  @MethodSource("moves")
+  void aRecordWhoseBucketWentToAnotherTypeIsRefused(final Move move, final Change how) throws Exception {
+    final String kind = move.vertex ? "VERTEX" : "DOCUMENT";
+    onLeader("CREATE " + kind + " TYPE A BUCKETS " + (move.onlyBucket ? 1 : 2), "CREATE PROPERTY A.n INTEGER",
+        "CREATE " + kind + " TYPE B BUCKETS 1", "CREATE PROPERTY B.n INTEGER", "CREATE INDEX ON B (n) UNIQUE",
+        "CREATE TRIGGER audit BEFORE UPDATE ON TYPE B EXECUTE SQL 'INSERT INTO Log SET what = 1'");
+    leader.transaction(() -> onLeader("INSERT INTO A SET n = 1"));
+    startReplica();
+    final Document loaded = replica.iterateType("A", false).next().asDocument();
+    final RID rid = loaded.getIdentity();
+    final MutableDocument changed = move.setBefore ? loaded.modify().set("n", 2) : null;
+    final String bucket = replica.getSchema().getBucketById(rid.getBucketId()).getName();
+    if (move.oneLoad)
+      change(how, "ALTER TYPE A BUCKET -" + bucket, "ALTER TYPE B BUCKET +" + bucket);
+    else {
+      change(how, "ALTER TYPE A BUCKET -" + bucket);
+      change(how, "ALTER TYPE B BUCKET +" + bucket);
+    }
+
+    assertOfTheWrongType(() -> {
+      if (move.delete)
+        loaded.delete();
+      else if (move.setBefore)
+        changed.save();
+      else
+        loaded.modify().set("n", 2).save();
+    });
+    assertThat(count("Log")).isZero();
+    assertThat(replica.lookupByRID(rid, true).asDocument().getInteger("n")).isEqualTo(1);
+
+    // read again it is of the other type
+    replica.transaction(() -> replica.lookupByRID(rid, true).asDocument().modify().set("n", 3).save(), false, 1);
+    assertThat(count("Log")).isEqualTo(1);
+    try (final ResultSet rs = replica.query("sql", "SELECT FROM B WHERE n = 3")) {
+      assertThat(rs.next().getIdentity()).contains(rid);
+    }
+  }
+
+  /** The type exists under another name, and the name is of another type: neither makes the record one of the type that got the bucket. */
+  @ParameterizedTest
+  @EnumSource(Change.class)
+  void aRecordOfARenamedTypeWhoseBucketWentToAnotherTypeIsRefused(final Change how) throws Exception {
+    onLeader("CREATE DOCUMENT TYPE A BUCKETS 2", "CREATE DOCUMENT TYPE B BUCKETS 1");
+    leader.transaction(() -> onLeader("INSERT INTO A SET n = 1", "INSERT INTO A SET n = 2"));
+    startReplica();
+    final Document moved = ofType("A", 1);
+    final Document stayed = ofType("A", 2);
+    assertThat(moved.getIdentity().getBucketId()).isNotEqualTo(stayed.getIdentity().getBucketId());
+    change(how, "ALTER TYPE A NAME C", "CREATE DOCUMENT TYPE A");
+    replica.transaction(() -> moved.modify().set("m", 1).save(), false, 1);
+
+    final String bucket = replica.getSchema().getBucketById(moved.getIdentity().getBucketId()).getName();
+    change(how, "ALTER TYPE C BUCKET -" + bucket, "ALTER TYPE B BUCKET +" + bucket);
+    assertOfTheWrongType(() -> moved.modify().set("m", 2).save());
+    replica.transaction(() -> stayed.modify().set("m", 2).save(), false, 1);
+    assertThat(ofType("C", 2).getInteger("m")).isEqualTo(2);
+  }
+
+  /** In one change with the rename the schema does not say which type is the renamed one: what stayed in it is saved whichever it is. */
+  @ParameterizedTest
+  @CsvSource({ "IN_PLACE,false", "INCREMENTAL_LOAD,false", "FULL_LOAD,false", "IN_PLACE,true", "INCREMENTAL_LOAD,true", "FULL_LOAD,true" })
+  void aRecordOfATypeRenamedAndSplitAtOnceIsOfTheTypeOfItsBucket(final Change how, final boolean nameUsedAgain) throws Exception {
+    // several, as the order the types are met in is the one of their names in a map
+    for (int i = 0; i < 8; i++)
+      onLeader("CREATE DOCUMENT TYPE A" + i + " BUCKETS 0", "CREATE BUCKET left" + i, "CREATE BUCKET kept" + i,
+          "ALTER TYPE A" + i + " BUCKET +left" + i, "ALTER TYPE A" + i + " BUCKET +kept" + i);
+    leader.transaction(() -> {
+      for (int i = 0; i < 8; i++)
+        onLeader("INSERT INTO BUCKET:kept" + i + " SET n = 1");
+    });
+    startReplica();
+    final List<Document> kept = new ArrayList<>();
+    final List<MutableDocument> created = new ArrayList<>();
+    final List<String> statements = new ArrayList<>();
+    for (int i = 0; i < 8; i++) {
+      kept.add(ofType("A" + i, 1));
+      statements.addAll(List.of("ALTER TYPE A" + i + " NAME B" + i, "ALTER TYPE B" + i + " BUCKET -left" + i,
+          "CREATE DOCUMENT TYPE C" + i + " BUCKET left" + i));
+      if (nameUsedAgain)
+        statements.add("CREATE DOCUMENT TYPE A" + i);
+      created.add(replica.newDocument("A" + i));
+    }
+    change(how, statements.toArray(String[]::new));
+    for (int i = 0; i < 8; i++) {
+      final Document record = kept.get(i);
+      replica.transaction(() -> record.modify().set("m", 2).save(), false, 1);
+      assertThat(ofType("B" + i, 1).getInteger("m")).isEqualTo(2);
+      // which type a record that has no bucket is of cannot be told, but it is one
+      replica.transaction(created.get(i)::save, false, 1);
+    }
+
+    // the split is over: a bucket that leaves the type later leaves its records behind, held since before the split or since after it
+    final List<String> moves = new ArrayList<>();
+    final List<Document> heldSince = new ArrayList<>();
+    for (int i = 0; i < 8; i++) {
+      heldSince.add(ofType("B" + i, 1));
+      moves.addAll(List.of("ALTER TYPE B" + i + " BUCKET +more" + i, "ALTER TYPE B" + i + " BUCKET -kept" + i,
+          "ALTER TYPE C" + i + " BUCKET +kept" + i));
+    }
+    change(how, moves.toArray(String[]::new));
+    for (int i = 0; i < 8; i++) {
+      final Document before = kept.get(i);
+      final Document since = heldSince.get(i);
+      assertOfTheWrongType(() -> before.modify().set("m", 3).save());
+      assertOfTheWrongType(() -> since.modify().set("m", 3).save());
+    }
+  }
+
+  /** The bucket left the type in the change that renamed it, and another type got it only later. */
+  @ParameterizedTest
+  @EnumSource(Change.class)
+  void aRecordWhoseBucketWasDetachedByTheRenameAndWentToAnotherTypeLaterIsRefused(final Change how) throws Exception {
+    onLeader("CREATE DOCUMENT TYPE A BUCKETS 0", "CREATE BUCKET left", "CREATE BUCKET kept", "ALTER TYPE A BUCKET +left",
+        "ALTER TYPE A BUCKET +kept", "CREATE DOCUMENT TYPE B BUCKETS 1");
+    leader.transaction(() -> onLeader("INSERT INTO BUCKET:left SET n = 1", "INSERT INTO BUCKET:kept SET n = 2"));
+    startReplica();
+    final Document left = ofType("A", 1);
+    final Document kept = ofType("A", 2);
+    change(how, "ALTER TYPE A NAME C", "ALTER TYPE C BUCKET -left");
+    change(how, "ALTER TYPE B BUCKET +left");
+    assertOfTheWrongType(() -> left.modify().set("m", 1).save());
+    replica.transaction(() -> kept.modify().set("m", 1).save(), false, 1);
+    assertThat(ofType("C", 2).getInteger("m")).isEqualTo(1);
+  }
+
+  private Document ofType(final String type, final int n) {
+    for (final var records = replica.iterateType(type, false); records.hasNext(); ) {
+      final Document record = records.next().asDocument();
+      if (record.getInteger("n") == n)
+        return record;
+    }
+    throw new IllegalStateException("No record " + n + " of type " + type);
+  }
+
+  private void assertOfTheWrongType(final Runnable write) {
+    assertThat(catchThrowable(() -> replica.transaction(write::run, false, 1))).hasStackTraceContaining(
+        "refusing to dispatch it to the listeners of the wrong type");
   }
 
   private Document startWith(final Constraint constraint) {
