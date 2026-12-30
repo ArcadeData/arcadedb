@@ -303,16 +303,16 @@ public final class CypherEagernessAnalyzer {
   }
 
   /**
-   * @param boundVariables the names bound before the clause runs
+   * @param boundVariables the names bound before the clause runs, null when there are none
    */
   public void observeRead(final MatchClause matchClause, final Set<String> boundVariables) {
     if (matchClause == null)
       return;
-    boundInReads = boundVariables;
+    boundInReads = boundVariables == null ? Set.of() : boundVariables;
     if (!tracksPropertyReads) {
       // a read-only statement asks no barrier question, so it skips the walk of the expressions below (issue #11323)
       for (final PathPattern pathPattern : matchClause.getPathPatterns())
-        observeReadPattern(pathPattern, boundVariables::contains, false);
+        observeReadPattern(pathPattern, boundInReads::contains, false);
       return;
     }
     // The walk hands over the clause's own patterns and, besides them, what its WHERE and its inline predicates read through an
@@ -387,6 +387,7 @@ public final class CypherEagernessAnalyzer {
       CypherExpressionWalker.walk(entry, collectorFor(ownWritePatterns(entry)));
   }
 
+  /** A new one for each walk: it keeps the names the patterns of that walk bind, which the next clause does not have. */
   private GraphReadCollector collectorFor(final List<PathPattern> writePatterns) {
     return new GraphReadCollector(writePatterns, null);
   }
