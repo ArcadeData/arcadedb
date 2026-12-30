@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
@@ -28,6 +29,7 @@ import com.arcadedb.query.opencypher.paths.BothPaths;
 import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.opencypher.paths.Outcome;
 import com.arcadedb.query.opencypher.paths.Verdict;
+import com.arcadedb.query.opencypher.planner.OptimizerFailures;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Tag;
@@ -233,7 +235,35 @@ class CypherMatchDynamicLabelTest extends TestHelper {
     assertThat(count(query, "Later")).isZero();
   }
 
-  /** Labels that name no type share one plan: they are the caller's to make up. */
+  /** The plan is made before the statement creates the type, so the plan of another label without a type is no plan for this one. */
+  @Test
+  void aTypeTheStatementItselfCreates() {
+    final String query = "UNWIND $rows AS r CREATE (:$($l)) WITH count(*) AS c MATCH (n:$($l)) RETURN count(n) AS c";
+    final String body = "UNWIND $rows AS r CREATE (:$($l)) WITH count(*) AS x CALL () { MATCH (n:$($l)) RETURN count(n) AS c } RETURN c";
+    for (final String each : List.of(query, body)) {
+      final String prefix = each.equals(query) ? "Q" : "B";
+      assertThat(created(each, prefix + 1, List.of())).as(each).isZero();
+      assertThat(created(each, prefix + 2, List.of(1, 2))).as(each).isEqualTo(2);
+      assertThat(created(each, prefix + 3, List.of(1, 2, 3))).as(each).isEqualTo(3);
+    }
+  }
+
+  private int created(final String query, final String label, final List<Integer> rows) {
+    try (final ResultSet result = database.command("opencypher", query, Map.of("l", label, "rows", rows))) {
+      return result.next().<Number>getProperty("c").intValue();
+    }
+  }
+
+  /** A virtual node carries labels that name no type. */
+  @Test
+  void aVirtualNode() {
+    final String query = "CALL create.vNode(['P'], {}) YIELD node AS n MATCH (n:$($l)) RETURN count(*) AS c";
+    assertThat(count(query, "X")).isZero();
+    assertThat(count(query, "P")).isEqualTo(1);
+    assertThat(count(query, "Y")).isZero();
+  }
+
+  /** Labels that name no type are planned each time: they are the caller's to make up. */
   @Test
   void labelsOfNoTypeDoNotFillThePlanCache() {
     final int before = ((DatabaseInternal) database).getCypherPlanCache().size();
@@ -250,6 +280,14 @@ class CypherMatchDynamicLabelTest extends TestHelper {
     assertThatThrownBy(() -> count("MATCH (n:$($l)) RETURN count(n) AS c", 5)).hasStackTraceContaining("TypeError");
     assertThatThrownBy(() -> count("MATCH (n:$($l)) RETURN count(n) AS c", null)).hasStackTraceContaining("TypeError");
     assertThatThrownBy(() -> count("UNWIND [1] AS l MATCH (n:$(l)) RETURN count(n) AS c", "A")).hasStackTraceContaining("TypeError");
+    // no vertex is read to find it out
+    run(database, "MATCH (n) DETACH DELETE n");
+    assertThatThrownBy(() -> count("MATCH (n:$($l)) RETURN count(n) AS c", 5)).hasStackTraceContaining("TypeError");
+    for (final String query : List.of("MATCH (n:$($l) {id: 9999}) RETURN count(n) AS c", "MATCH (n:$($l) {id: 9999}) SET n.x = 1",
+        "MATCH (n:$($l) {id: 9999}) DETACH DELETE n", "MATCH (n:$($l) {id: 9999})-[:R]->(m) RETURN count(n) AS c",
+        "CALL () { MATCH (n:$($l) {id: 9999}) RETURN count(n) AS c } RETURN c"))
+      for (final Object label : new Object[] { 5, null })
+        assertThatThrownBy(() -> count(query, label)).as(query).hasStackTraceContaining("TypeError");
     assertThat(count("MATCH (a:A) WHERE a.id < 0 MATCH (n:$($l)) RETURN count(n) AS c", 5)).isZero();
     assertThatThrownBy(() -> run(database, "MATCH (n:$($missing)) RETURN n")).hasStackTraceContaining("missing");
   }
@@ -261,6 +299,19 @@ class CypherMatchDynamicLabelTest extends TestHelper {
     database.command("sql", "CREATE TIMESERIES TYPE Ev TIMESTAMP ts PRECISION MILLISECOND TAGS (k STRING) FIELDS (v DOUBLE)");
     for (int i = 0; i < 2; i++)
       assertThatThrownBy(() -> count(query, "Ev")).isInstanceOf(CommandSemanticException.class).hasMessageContaining("TIMESERIES");
+
+    // refused by EXPLAIN too where the parameter tells it, and no failure of the optimizer
+    if (query.contains(":$($l))")) {
+      final long failures = OptimizerFailures.getCount();
+      GlobalConfiguration.OPENCYPHER_OPTIMIZER_STRICT.setValue(false);
+      try {
+        assertThatThrownBy(() -> database.command("opencypher", "EXPLAIN MATCH (n:$($l)) RETURN n", Map.of("l", "Ev")))
+            .isInstanceOf(CommandSemanticException.class);
+      } finally {
+        GlobalConfiguration.OPENCYPHER_OPTIMIZER_STRICT.setValue(true);
+      }
+      assertThat(OptimizerFailures.getCount()).isEqualTo(failures);
+    }
   }
 
   /** The parser refuses a parameter as the property map of a MATCH, so the planner has no route for it. */

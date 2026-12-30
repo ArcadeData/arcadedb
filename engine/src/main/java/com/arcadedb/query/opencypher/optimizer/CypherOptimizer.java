@@ -327,7 +327,10 @@ public class CypherOptimizer {
   private PhysicalPlan buildPhysicalPlan() {
     // 1. Build logical plan from AST
     namedPaths = List.of();
-    final LogicalPlan logicalPlan = buildLogicalPlan();
+    final KnownLabels knownLabels = KnownLabels.of(database, statement, parameters);
+    if (knownLabels.holdsNoLabel())
+      return decline(OptimizerDecline.VALUE_THAT_IS_NO_LABEL);
+    final LogicalPlan logicalPlan = buildLogicalPlan(knownLabels);
     namedPaths = logicalPlan.getNamedPaths();
 
     // 1a. A clause that names one relationship variable in two of its patterns cannot match (issue #13867): a relationship occurs
@@ -1613,10 +1616,9 @@ public class CypherOptimizer {
    *
    * @return logical plan
    */
-  private LogicalPlan buildLogicalPlan() {
+  private LogicalPlan buildLogicalPlan(final KnownLabels knownLabels) {
     // Extract nodes, relationships, filters, and returns from AST
     final Set<String> unreadPaths = unreadPaths();
-    final KnownLabels knownLabels = KnownLabels.of(database, statement, parameters);
     return segment == null ? LogicalPlan.fromAST(statement, unreadPaths, knownLabels) :
         LogicalPlan.fromMatches(statement, segment.matches(), segment.firstClause(), unreadPaths, knownLabels);
   }

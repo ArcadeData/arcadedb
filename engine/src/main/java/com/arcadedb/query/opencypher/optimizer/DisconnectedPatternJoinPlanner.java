@@ -63,6 +63,7 @@ import com.arcadedb.schema.Type;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -214,15 +215,9 @@ final class DisconnectedPatternJoinPlanner {
       driver = joined;
     }
     while (!remaining.isEmpty()) {
-      JoinChoice best = null;
-      if (joined == null) {
-        for (final Unit left : remaining)
-          for (final Unit right : remaining)
-            if (left != right)
-              best = cheaper(best, choose(left, right));
-      } else
-        for (final Unit right : remaining)
-          best = cheaper(best, choose(joined, right));
+      JoinChoice best = bestChoice(joined, remaining, true);
+      if (best == null)
+        best = bestChoice(joined, remaining, false);
 
       if (joined == null) {
         driver = best.left();
@@ -300,6 +295,9 @@ final class DisconnectedPatternJoinPlanner {
     JoinChoice seek = null;
     JoinChoice other = null;
     for (final Unit candidate : candidates) {
+      // Its labels are told by another node of the part, which is a better one to enter it by
+      if (candidates.size() > 1 && candidate.node.getRowLabels() != null && waitsForItsLabels(candidate, left, candidates))
+        continue;
       if (subqueryBody && isHashedWhole(left, candidate))
         // The filter above the join evaluates them on the rows of the key alone
         candidate.localConjuncts.clear();
@@ -473,6 +471,42 @@ final class DisconnectedPatternJoinPlanner {
               CostModel.saturatingMultiply(input.getEstimatedCardinality(), CostModel.FILTER_COST_PER_ROW)),
           Math.max(1, input.getEstimatedCardinality() / 2));
     }
+  }
+
+  /**
+   * The cheapest join of two of the parts, or of one onto {@code joined}.
+   *
+   * @param inOrder whether a node whose dynamic labels other parts tell is left until they are joined (#15593): before, it is any vertex,
+   *                of types the user may not be allowed to read. Null when every part waits for another
+   */
+  private JoinChoice bestChoice(final Unit joined, final List<Unit> remaining, final boolean inOrder) {
+    JoinChoice best = null;
+    for (final Unit left : joined != null ? List.of(joined) : remaining) {
+      if (inOrder && joined == null && waitsForItsLabels(left, null, remaining))
+        continue;
+      for (final Unit right : remaining)
+        if (left != right && !(inOrder && waitsForItsLabels(right, left, remaining)))
+          best = cheaper(best, choose(left, right));
+    }
+    return best;
+  }
+
+  /** Whether the dynamic labels of the node of {@code unit} read names that {@code left} does not hold and the other parts do. */
+  private boolean waitsForItsLabels(final Unit unit, final Unit left, final List<Unit> remaining) {
+    final NodePattern node = unit.node == null ? null : unit.node.getRowLabels();
+    if (node == null)
+      return false;
+    final Set<String> missing = new HashSet<>();
+    for (final Expression label : node.getDynamicLabels())
+      missing.addAll(variablesRead(label));
+    if (left != null)
+      missing.removeAll(left.variables);
+    if (missing.isEmpty())
+      return false;
+    for (final Unit other : remaining)
+      if (other != unit)
+        missing.removeAll(other.variables);
+    return missing.isEmpty();
   }
 
   private JoinChoice choose(final Unit left, final Unit right) {

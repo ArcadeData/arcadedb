@@ -135,7 +135,7 @@ public class CypherPlanCache {
    * @return the cached PhysicalPlan, or null if not in cache
    */
   public PhysicalPlan get(final String query, final boolean withoutViews, final KnownLabels labels) {
-    return isBypassed() ? null : cache.get(keyOf(query, withoutViews, labels));
+    return isBypassed() || !labels.isCacheable() ? null : cache.get(keyOf(query, withoutViews, labels));
   }
 
   /**
@@ -162,20 +162,21 @@ public class CypherPlanCache {
    */
   public void put(final String query, final boolean withoutViews, final KnownLabels labels, final PhysicalPlan plan,
       final long planningEpoch) {
-    if (query.length() <= LiteralParameterizer.MAX_CACHED_TEXT_LENGTH)
+    if (labels.isCacheable() && query.length() <= LiteralParameterizer.MAX_CACHED_TEXT_LENGTH)
       putPlan(keyOf(query, withoutViews, labels), plan, planningEpoch);
   }
 
   /** The plan cached for a subquery body started from a row of these names, with these dynamic labels, or null. */
   public PhysicalPlan getBody(final CypherStatement body, final Set<String> seedNames, final boolean seedsGlobal,
       final boolean withoutViews, final KnownLabels labels) {
-    return isBypassed() ? null : cache.get(new Body(body, seedNames, seedsGlobal, withoutViews, labels.cacheId()));
+    return isBypassed() || !labels.isCacheable() ? null : cache.get(new Body(body, seedNames, seedsGlobal, withoutViews, labels.cacheId()));
   }
 
   /** As {@link #put}, for the plan of a subquery body: only {@link #getBody} returns it. */
   public void putBody(final CypherStatement body, final Set<String> seedNames, final boolean seedsGlobal, final boolean withoutViews,
       final KnownLabels labels, final PhysicalPlan plan, final long planningEpoch) {
-    putPlan(new Body(body, Set.copyOf(seedNames), seedsGlobal, withoutViews, labels.cacheId()), plan, planningEpoch);
+    if (labels.isCacheable())
+      putPlan(new Body(body, Set.copyOf(seedNames), seedsGlobal, withoutViews, labels.cacheId()), plan, planningEpoch);
   }
 
   /**

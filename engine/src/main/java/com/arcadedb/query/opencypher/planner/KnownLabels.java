@@ -38,21 +38,24 @@ import java.util.Map;
  * {@code MATCH (n:$($label))} is planned as {@code MATCH (n:Person)} is, with its indexes, ranges and statistics. A label that reads the
  * row is not among them: the operator that looks the node up resolves it for each row.
  * <p>
- * The plan is good for these labels only, so it is kept in the plan cache under them ({@link #cacheId()}).
+ * The plan is good for these labels only, so it is kept in the plan cache under them ({@link #cacheId()}), and only when each names a
+ * type ({@link #isCacheable()}): names of no type are the caller's to make up, and would fill the cache.
  */
 public final class KnownLabels {
   /** Of a statement with no such label. */
-  public static final KnownLabels NONE = new KnownLabels(Map.of(), null);
-
-  /** Stands in the cache id for every label that names no type: such a label finds nothing, whatever its name. */
-  private static final String NO_TYPE = "";
+  public static final KnownLabels NONE = new KnownLabels(Map.of(), null, true, false);
 
   private final Map<NodePattern, NodePattern> resolved;
   private final List<List<String>>            cacheId;
+  private final boolean                       cacheable;
+  private final boolean                       holdsNoLabel;
 
-  private KnownLabels(final Map<NodePattern, NodePattern> resolved, final List<List<String>> cacheId) {
+  private KnownLabels(final Map<NodePattern, NodePattern> resolved, final List<List<String>> cacheId, final boolean cacheable,
+      final boolean holdsNoLabel) {
     this.resolved = resolved;
     this.cacheId = cacheId;
+    this.cacheable = cacheable;
+    this.holdsNoLabel = holdsNoLabel;
   }
 
   /**
@@ -69,16 +72,24 @@ public final class KnownLabels {
     context.setDatabase(database);
     context.setInputParameters(parameters);
     final Schema schema = database.getSchema();
+    // A label can name a type of a linked database alone
+    boolean cacheable = true;
+    boolean holdsNoLabel = false;
     final boolean linked = DatabaseLinks.hasLinks(schema);
     final Map<NodePattern, NodePattern> resolved = new IdentityHashMap<>();
     final List<List<String>> cacheId = new ArrayList<>(nodes.size());
     for (final NodePattern node : nodes) {
       final List<String> labels = labelsOf(node, context);
-      cacheId.add(labels == null ? null : cacheIdOf(labels, schema, linked));
-      if (labels != null)
-        resolved.put(node, node.withResolvedLabels(labels));
+      cacheId.add(labels);
+      if (labels == null) {
+        holdsNoLabel = true;
+        continue;
+      }
+      resolved.put(node, node.withResolvedLabels(labels));
+      for (int i = 0; i < labels.size() && cacheable && !linked; i++)
+        cacheable = schema.existsType(labels.get(i));
     }
-    return new KnownLabels(resolved, cacheId);
+    return new KnownLabels(resolved, cacheId, cacheable, holdsNoLabel);
   }
 
   private static List<String> labelsOf(final NodePattern node, final BasicCommandContext context) {
@@ -92,14 +103,6 @@ public final class KnownLabels {
     return new ArrayList<>(new LinkedHashSet<>(labels));
   }
 
-  /** A type created later drops every plan, so a plan made for a label without a type is good for any other one. */
-  private static List<String> cacheIdOf(final List<String> labels, final Schema schema, final boolean linked) {
-    final List<String> id = new ArrayList<>(labels.size());
-    for (final String label : labels)
-      id.add(linked || schema.existsType(label) ? label : NO_TYPE);
-    return id;
-  }
-
   /** The pattern with its labels written out, or {@code node} itself when they are not known. */
   public NodePattern resolve(final NodePattern node) {
     return node.hasDynamicLabels() ? resolved.getOrDefault(node, node) : node;
@@ -108,5 +111,15 @@ public final class KnownLabels {
   /** What tells the plans of one statement made for different labels apart, null for a statement with no such label. */
   public Object cacheId() {
     return cacheId;
+  }
+
+  /** Whether a plan made for these labels may be kept. */
+  public boolean isCacheable() {
+    return cacheable;
+  }
+
+  /** Whether one of the values is no label, or its parameter is missing: an error of the first row that reaches the pattern. */
+  public boolean holdsNoLabel() {
+    return holdsNoLabel;
   }
 }

@@ -100,6 +100,8 @@ public class CypherExecutionPlanner {
     // A pattern naming a time-series type would match nothing and answer as if the series held no samples (issue #10440).
     // Walked once over the whole statement, UNION branches and subquery bodies included
     TimeSeriesPatternGuard.check(database.getSchema(), statement);
+    // As one a parameter names is refused, here and not as a failure of the optimizer
+    KnownLabels.of(database, statement, parameters);
     // The types the statement reads are asked for here, once for both paths, and not where each of them opens a scan
     final boolean userBound = SecurityHelper.currentUser(database) != null;
     final String[] readTypes = userBound ? ReadPatternTypes.of(statement) : null;
