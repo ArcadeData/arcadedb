@@ -294,10 +294,10 @@ final class DisconnectedPatternJoinPlanner {
     JoinChoice byId = null;
     JoinChoice seek = null;
     JoinChoice other = null;
-    for (final Unit candidate : candidates) {
-      // Its labels are told by another node of the part, which is a better one to enter it by
-      if (candidates.size() > 1 && candidate.node.getRowLabels() != null && waitsForItsLabels(candidate, left, candidates))
-        continue;
+    // A node whose labels another one of the part tells is entered by only when each of them waits for another
+    final List<Unit> entries = new ArrayList<>(candidates);
+    entries.removeIf(candidate -> waitsForItsLabels(candidate, left, candidates));
+    for (final Unit candidate : entries.isEmpty() ? candidates : entries) {
       if (subqueryBody && isHashedWhole(left, candidate))
         // The filter above the join evaluates them on the rows of the key alone
         candidate.localConjuncts.clear();
@@ -824,7 +824,8 @@ final class DisconnectedPatternJoinPlanner {
           right.node.getLabels(), right.node.isLabelDisjunction(), choice.multiTypeKeys(), choice.inList(), right.localFilter,
           choice.cost(), choice.cardinality(), rowLabelsReadFrom(left, right));
       case ID_NESTED_LOOP -> new IdNestedLoopJoin(left.operator, right.node.getVariable(), right.node.getLabels(),
-          right.node.isLabelDisjunction(), choice.id(), right.localFilter, choice.cost(), choice.cardinality());
+          right.node.isLabelDisjunction(), choice.id(), right.localFilter, choice.cost(), choice.cardinality(),
+          rowLabelsReadFrom(left, right));
       case HASH_JOIN, HASH_JOIN_BUILD_LEFT -> {
         final ValueHashJoin hashJoin = new ValueHashJoin(left.operator, right.operator, choice.keys(), choice.cost(),
             choice.cardinality(), pairFilter, choice.strategy() == Strategy.HASH_JOIN_BUILD_LEFT);

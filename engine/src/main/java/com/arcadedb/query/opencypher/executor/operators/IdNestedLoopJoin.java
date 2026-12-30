@@ -23,7 +23,9 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.executor.RowIdLookup;
+import com.arcadedb.query.opencypher.executor.steps.DynamicNodeLabels;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -51,15 +53,19 @@ public class IdNestedLoopJoin extends AbstractPhysicalOperator {
   private final Expression        id;
   /** The WHERE conjuncts that read the sought node alone, or null. */
   private final BooleanExpression rightFilter;
+  /** The node whose dynamic labels are resolved for each left row, before its id is looked up (#15593), or null. */
+  private final NodePattern       rowLabels;
 
   public IdNestedLoopJoin(final PhysicalOperator left, final String variable, final List<String> labels, final boolean labelDisjunction,
-      final Expression id, final BooleanExpression rightFilter, final double estimatedCost, final long estimatedCardinality) {
+      final Expression id, final BooleanExpression rightFilter, final double estimatedCost, final long estimatedCardinality,
+      final NodePattern rowLabels) {
     super(left, estimatedCost, estimatedCardinality);
     this.variable = variable;
     this.labels = labels;
     this.labelDisjunction = labelDisjunction;
     this.id = id;
     this.rightFilter = rightFilter;
+    this.rowLabels = rowLabels;
   }
 
   public String getVariable() {
@@ -70,9 +76,10 @@ public class IdNestedLoopJoin extends AbstractPhysicalOperator {
   public ResultSet execute(final CommandContext context, final int nRecords) {
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     return new ResultSet() {
-      private ResultSet leftResults = null;
-      private Result    pending     = null;
-      private boolean   finished    = false;
+      private ResultSet    leftResults = null;
+      private Result       pending     = null;
+      private boolean      finished    = false;
+      private List<String> allowed     = null; // the labels of the last row, whose types the user may read
 
       @Override
       public boolean hasNext() {
@@ -100,7 +107,7 @@ public class IdNestedLoopJoin extends AbstractPhysicalOperator {
 
       private Result joined(final Result left) {
         final Object value = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(id, left, context);
-        final Identifiable record = RowIdLookup.vertexOf(value, labels, labelDisjunction, context.getDatabase());
+        final Identifiable record = value == null ? null : lookUp(value, left);
         if (record == null)
           return null;
         final Vertex vertex;
@@ -118,6 +125,18 @@ public class IdNestedLoopJoin extends AbstractPhysicalOperator {
         if (rightFilter != null && !rightFilter.evaluate(merged, context))
           return null;
         return merged;
+      }
+
+      private Identifiable lookUp(final Object value, final Result left) {
+        if (rowLabels == null)
+          return RowIdLookup.vertexOf(value, labels, labelDisjunction, context.getDatabase());
+        final List<String> resolved = DynamicNodeLabels.resolveForMatch(rowLabels, left, OpenCypherQueryEngine.getExpressionEvaluator(),
+            context);
+        if (!resolved.equals(allowed)) {
+          DynamicNodeLabels.requireReadable(context.getDatabase(), resolved);
+          allowed = resolved;
+        }
+        return RowIdLookup.vertexOf(value, resolved, rowLabels.isLabelDisjunction(), context.getDatabase());
       }
 
       @Override
