@@ -224,7 +224,7 @@ final class RunTimeTypedInOperands implements CypherExpressionWalker.Visitor {
       // the same visitors the walk enters the body with, see CypherExpressionWalker's SUBQUERY case
       final CypherExpressionWalker.Visitor entered = forCallSubquery(clause).forNestedStatement(body);
       if (body instanceof UnionStatement union) {
-        for (final CypherStatement branch : union.getQueries())
+        for (final CypherStatement branch : union.getLeafQueries())
           collectReturned(entered.forNestedStatement(branch), branch, returned, returnedValues, returnedLists);
       } else
         collectReturned(entered, body, returned, returnedValues, returnedLists);

@@ -53,7 +53,6 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.Map;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentMap;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.logging.Level;
@@ -495,6 +494,29 @@ public interface DatabaseInternal extends Database {
   <RET> RET recordFileChanges(final Callable<Object> callback);
 
   /**
+   * Whether this database limits the size of its schema document, see {@link #refuseSchemaDocumentSize}. An embedded database does
+   * not: it writes the document to its own directory only.
+   */
+  default boolean limitsSchemaDocumentSize() {
+    return false;
+  }
+
+  /**
+   * Asked inside a {@link #recordFileChanges} frame before the schema change is applied. A replicated database sends the document to
+   * the other nodes in one entry, whose size has a maximum.
+   *
+   * @param size       the size of the schema document, in bytes
+   * @param growth     the bytes the change adds to it, negative when it removes some
+   * @param sizeBefore the size of the document when the outermost frame started: a change that does not exceed it does not grow it
+   * @param publishes  whether the frame is the outermost one, the one that publishes the change
+   *
+   * @return why the change is refused, or {@code null} to let it run
+   */
+  default String refuseSchemaDocumentSize(final long size, final long growth, final long sizeBefore, final boolean publishes) {
+    return null;
+  }
+
+  /**
    * Refuses, before a single file is moved, a schema change that renames component files when this database could not
    * publish the renames (issue #9762). A type rename moves its files inside the {@link #recordFileChanges} frame that publishes
    * them (issue #15037), so a refusal of that frame finds nothing moved either: this check answers the common refusal before the
@@ -602,6 +624,21 @@ public interface DatabaseInternal extends Database {
    */
   default boolean isReplicated() {
     return false;
+  }
+
+  /**
+   * How this database takes part in a commit over linked databases (issue #15819) when its commits go through a replication layer, or null
+   * when they do not.
+   */
+  default LinkedCommit.Replication getLinkedCommitReplication() {
+    return null;
+  }
+
+  /**
+   * Refuses a link to another database (issue #15819) while a node of the cluster runs a version that would misread the records that use it.
+   */
+  default void checkDatabaseLinksCanBeCreated() {
+    // NOT REPLICATED: ONLY THIS NODE READS THEM
   }
 
   /**
@@ -891,7 +928,10 @@ public interface DatabaseInternal extends Database {
    * {@code null} key or value with a {@code NullPointerException}, so a removal is a {@code remove}, never a {@code put} of
    * {@code null} as {@link #setGlobalVariable} accepts.
    * <p>
+   * Raw, but not open: a write through this map asks the permission and is held to the size limit of {@link GlobalVariableStore}
+   * like one through the accessors above.
+   * <p>
    * <b>Not replicated in an HA cluster</b> - see {@link #getGlobalVariable(String)}.
    */
-  ConcurrentMap<String, Object> getGlobalVariableStore();
+  GlobalVariableStore getGlobalVariableStore();
 }

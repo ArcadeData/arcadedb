@@ -601,8 +601,7 @@ class WholeNumberArgumentsTest {
         Map.entry("function/sql/graph/SQLFunctionAstar#internalExecute: l2i", 1),
         Map.entry("function/sql/vector/SQLFunctionVectorDiscover#execute: l2i", 1),
         // a float score of the index turned into the int score of the cursor entry
-        Map.entry("function/sql/text/SQLFunctionSearchFieldsMore#execute: f2i", 1),
-        Map.entry("function/sql/text/SQLFunctionSearchIndexMore#execute: f2i", 1),
+        Map.entry("function/sql/text/MoreLikeThisFunctionSearch#allMatches: java/lang/Float.intValue", 1),
         // produce quantized codes from values the function computed itself (bits packed into bytes, round() in [0, 255])
         Map.entry("function/sql/vector/SQLFunctionVectorQuantizeBinary#execute: i2b", 1),
         Map.entry("function/sql/vector/SQLFunctionVectorQuantizeInt8#execute: i2b", 1),
@@ -621,6 +620,8 @@ class WholeNumberArgumentsTest {
         Map.entry("function/sql/geo/LightweightPoint#hashCode: l2i", 2),
         // the bucket id unpacked from the high bits of an encoded id, not a read of a number
         Map.entry("function/graph/IdFunction#decodeLongToRid: l2i", 1),
+        // the number of the database link unpacked from the 8 bits after the sign
+        Map.entry("function/graph/IdFunction#linkOf: l2i", 1),
         // the canonical key of a value: a double tested to be an exact integer, and a value known to be Long/Integer/Short/Byte
         Map.entry("function/DistinctNumericKey#canonicalDouble: d2l", 1),
         Map.entry("function/DistinctNumericKey#canonicalizeShallow: java/lang/Number.longValue", 1),

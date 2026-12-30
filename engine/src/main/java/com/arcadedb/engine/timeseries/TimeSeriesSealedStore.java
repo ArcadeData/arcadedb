@@ -52,7 +52,6 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -940,6 +939,13 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    */
   Iterator<Object[]> iterateRange(final BlockDirectorySnapshot directorySnapshot, final long fromTs, final long toTs,
       final int[] columnIndices, final TagFilter tagFilter, final FieldFilter fieldFilter, final AggregationMetrics metrics) {
+    return iterateRange(directorySnapshot, fromTs, toTs, columnIndices, tagFilter, fieldFilter, metrics, null);
+  }
+
+  /** Same as above, held to {@code account}, which may be {@code null}. */
+  Iterator<Object[]> iterateRange(final BlockDirectorySnapshot directorySnapshot, final long fromTs, final long toTs,
+      final int[] columnIndices, final TagFilter tagFilter, final FieldFilter fieldFilter, final AggregationMetrics metrics,
+      final TimeSeriesReadBounds.Account account) {
     final List<BlockEntry> blocks = directorySnapshot.blocks();
     return new Iterator<>() {
       private final ArrayList<Object[]> blockRows = new ArrayList<>();
@@ -949,6 +955,9 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       /** Moves to the next block that has a row in range; {@code false} once every block is spent. */
       private boolean fill() {
         while (position >= blockRows.size()) {
+          if (account != null)
+            // The rows of the block were all handed over
+            account.release();
           if (nextBlock >= blocks.size())
             return false;
           blockRows.clear();
@@ -957,7 +966,10 @@ public class TimeSeriesSealedStore implements AutoCloseable {
           final BlockDirectorySnapshot oneBlock = new BlockDirectorySnapshot(List.of(blocks.get(blockIdx)),
               directorySnapshot.firstIndex() + blockIdx, directorySnapshot.downsampleEpoch(), directorySnapshot.origin());
           try {
-            walkBlocks(oneBlock, fromTs, toTs, columnIndices, tagFilter, fieldFilter, metrics, blockRows::add, false);
+            walkBlocks(oneBlock, fromTs, toTs, columnIndices, tagFilter, fieldFilter, metrics, account == null ? blockRows::add : row -> {
+              account.add(row);
+              return blockRows.add(row);
+            }, false, account);
           } catch (final IOException e) {
             throw new DatabaseOperationException("Error reading sealed TimeSeries block from '" + getSealedFileName() + "'", e);
           }
@@ -1018,7 +1030,14 @@ public class TimeSeriesSealedStore implements AutoCloseable {
   boolean forEachRow(final BlockDirectorySnapshot directorySnapshot, final long fromTs, final long toTs,
       final int[] columnIndices, final TagFilter tagFilter, final AggregationMetrics metrics,
       final TimeSeriesRowVisitor visitor) throws IOException {
-    return walkBlocks(directorySnapshot, fromTs, toTs, columnIndices, tagFilter, null, metrics, visitor, false);
+    return forEachRow(directorySnapshot, fromTs, toTs, columnIndices, tagFilter, metrics, visitor, null);
+  }
+
+  /** Same as above, held to {@code account}, which may be {@code null}. */
+  boolean forEachRow(final BlockDirectorySnapshot directorySnapshot, final long fromTs, final long toTs,
+      final int[] columnIndices, final TagFilter tagFilter, final AggregationMetrics metrics,
+      final TimeSeriesRowVisitor visitor, final TimeSeriesReadBounds.Account account) throws IOException {
+    return walkBlocks(directorySnapshot, fromTs, toTs, columnIndices, tagFilter, null, metrics, visitor, false, account);
   }
 
   /**
@@ -1220,9 +1239,15 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    * {@link #forEachRow(BlockDirectorySnapshot, long, long, int[], TagFilter, AggregationMetrics, TimeSeriesRowVisitor)} gives.
    */
   boolean forEachTagCombination(final BlockDirectorySnapshot directorySnapshot, final long fromTs, final long toTs,
-      final int[] columnIndices, final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor)
-      throws IOException {
-    return walkBlocks(directorySnapshot, fromTs, toTs, columnIndices, null, null, metrics, visitor, true);
+      final int[] columnIndices, final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor) throws IOException {
+    return forEachTagCombination(directorySnapshot, fromTs, toTs, columnIndices, metrics, visitor, null);
+  }
+
+  /** Same as above, held to {@code account}, which may be {@code null}. */
+  boolean forEachTagCombination(final BlockDirectorySnapshot directorySnapshot, final long fromTs, final long toTs,
+      final int[] columnIndices, final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor,
+      final TimeSeriesReadBounds.Account account) throws IOException {
+    return walkBlocks(directorySnapshot, fromTs, toTs, columnIndices, null, null, metrics, visitor, true, account);
   }
 
   /**
@@ -1243,7 +1268,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    */
   private boolean walkBlocks(final BlockDirectorySnapshot directorySnapshot, final long fromTs, final long toTs,
       final int[] columnIndices, final TagFilter tagFilter, final FieldFilter fieldFilter, final AggregationMetrics metrics,
-      final TimeSeriesRowVisitor visitor, final boolean combinationsOnly) throws IOException {
+      final TimeSeriesRowVisitor visitor, final boolean combinationsOnly, final TimeSeriesReadBounds.Account account)
+      throws IOException {
     final List<BlockEntry> snapshot = directorySnapshot.blocks();
     final WalkOrigin origin = directorySnapshot.origin();
     final int dirSize = snapshot.size();
@@ -1273,6 +1299,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     // searches snapshotBlockDirectory ran under the lock. The two bound tests below are kept because a block at
     // either end of that run can still be out of range on the OTHER bound.
     for (int blockIdx = 0; blockIdx < dirSize; blockIdx++) {
+      if (account != null)
+        account.check();
       final BlockEntry entry = snapshot.get(blockIdx);
 
       // Blocks are sorted, so if minTs > toTs all remaining are past range
@@ -1430,6 +1458,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
         final int selectedCount = FieldFilter.select(fieldFilter.getConditions(), fieldCols, start, end, selectedRows);
         for (int s = 0; s < selectedCount; s++) {
           final int i = selectedRows[s];
+          if (account != null)
+            account.tick(1);
           if (rowFilter != null && !rowFilter.get(i))
             continue;
           final Object[] row = new Object[resultCols];
@@ -1453,6 +1483,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
       final int resultCols = decompCols.length + 1;
       for (int i = start; i < end; i++) {
+        if (account != null)
+          account.tick(1);
         // A merged block read in part: the rows that came from blocks this walk already emitted are not handed over twice
         if (rowFilter != null && !rowFilter.get(i))
           continue;
@@ -1658,9 +1690,12 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    * @param metrics           optional counters, may be {@code null}. A block answered from its directory entry is
    *                          counted as a SKIPPED block, because it is not decompressed; a block that had to be
    *                          read counts as a slow-path block plus its rows
+   * @param account           checked block by block, may be {@code null}
+   * @param kept              where the values added to {@code out} are charged, may be {@code null}
    */
   void collectDistinctTagValues(final int schemaColumnIndex, final int nonTsColumnIndex, final long fromTs,
-      final long toTs, final Set<String> out, final AggregationMetrics metrics) throws IOException {
+      final long toTs, final Set<String> out, final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account,
+      final TimeSeriesReadBounds.Account kept) throws IOException {
     directoryLock.readLock().lock();
     try {
       final boolean declarationIsExact = declaredDistinctValuesAreExact(columns.get(schemaColumnIndex));
@@ -1668,6 +1703,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       final int[] projection = { nonTsColumnIndex };
 
       for (final BlockEntry entry : blockDirectory) {
+        if (account != null)
+          account.check();
         // Outside the range entirely: the directory entry alone settles it, so the block is neither read nor
         // declared from (issue #7709).
         if (entry.maxTimestamp < fromTs || entry.minTimestamp > toTs) {
@@ -1686,7 +1723,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
         if (declared != null) {
           // The whole point of issue #7660: O(cardinality) off the directory entry, with no file read and no decode.
-          Collections.addAll(out, declared);
+          for (final String value : declared)
+            TimeSeriesShard.addDistinct(value, out, kept);
           if (metrics != null)
             metrics.addSkippedBlock();
           continue;
@@ -1715,7 +1753,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
         for (int i = from; i < to; i++) {
           final Object value = decompressed[0][i];
           if (value != null)
-            out.add(value.toString());
+            TimeSeriesShard.addDistinct(value.toString(), out, kept);
         }
         if (metrics != null) {
           metrics.addSlowPathBlock();
@@ -1776,6 +1814,16 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    */
   public List<Object[]> scanRangeDescending(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final int limit, final AggregationMetrics metrics) throws IOException {
+    return scanRangeDescending(fromTs, toTs, columnIndices, tagFilter, limit, metrics, null);
+  }
+
+  /**
+   * Same as above, with every row it holds added to {@code account} as it is read.
+   *
+   * @param account may be {@code null}, which charges nothing and never ends the scan
+   */
+  List<Object[]> scanRangeDescending(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final int limit, final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account) throws IOException {
     final int need = limit > 0 ? limit : Integer.MAX_VALUE;
 
     directoryLock.readLock().lock();
@@ -1818,6 +1866,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
         if (results.size() >= need && runningMax[blockIdx] < cutoffTs)
           break;
 
+        if (account != null)
+          account.check();
         final BlockEntry entry = blockDirectory.get(blockIdx);
 
         if (entry.maxTimestamp < fromTs || entry.minTimestamp > toTs)
@@ -1870,19 +1920,22 @@ public class TimeSeriesSealedStore implements AutoCloseable {
           row[0] = ts[i];
           for (int c = 0; c < rawCols.length; c++)
             row[c + 1] = rawCols[c].valueAt(i);
-          results.add(projection.narrow(row));
+          final Object[] narrowed = projection.narrow(row);
+          if (account != null)
+            account.add(narrowed);
+          results.add(narrowed);
           taken++;
         }
         if (metrics != null)
           metrics.addMaterializedRows(taken);
 
         if (results.size() >= need) {
-          trimToDescendingLimit(results, need);
+          trimToDescendingLimit(results, need, account);
           cutoffTs = (long) results.getLast()[0];
         }
       }
 
-      trimToDescendingLimit(results, need);
+      trimToDescendingLimit(results, need, account);
       return results;
     } finally {
       directoryLock.readLock().unlock();
@@ -1916,6 +1969,16 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    */
   public List<Object[]> scanRangeAscending(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final int limit, final AggregationMetrics metrics) throws IOException {
+    return scanRangeAscending(fromTs, toTs, columnIndices, tagFilter, limit, metrics, null);
+  }
+
+  /**
+   * Same as above, with every row it holds added to {@code account} as it is read.
+   *
+   * @param account may be {@code null}, which charges nothing and never ends the scan
+   */
+  List<Object[]> scanRangeAscending(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final int limit, final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account) throws IOException {
     final int need = limit > 0 ? limit : Integer.MAX_VALUE;
 
     directoryLock.readLock().lock();
@@ -1938,6 +2001,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       long cutoffTs = Long.MAX_VALUE;
 
       for (int blockIdx = startBlockIdx; blockIdx < dirSize; blockIdx++) {
+        if (account != null)
+          account.check();
         final BlockEntry entry = blockDirectory.get(blockIdx);
 
         // Early termination: blocks are ordered by ascending minTimestamp, so once a block starts after the
@@ -1995,19 +2060,22 @@ public class TimeSeriesSealedStore implements AutoCloseable {
           row[0] = ts[i];
           for (int c = 0; c < rawCols.length; c++)
             row[c + 1] = rawCols[c].valueAt(i);
-          results.add(projection.narrow(row));
+          final Object[] narrowed = projection.narrow(row);
+          if (account != null)
+            account.add(narrowed);
+          results.add(narrowed);
           taken++;
         }
         if (metrics != null)
           metrics.addMaterializedRows(taken);
 
         if (results.size() >= need) {
-          trimToAscendingLimit(results, need);
+          trimToAscendingLimit(results, need, account);
           cutoffTs = (long) results.getLast()[0];
         }
       }
 
-      trimToAscendingLimit(results, need);
+      trimToAscendingLimit(results, need, account);
       return results;
     } finally {
       directoryLock.readLock().unlock();
@@ -2018,7 +2086,14 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    * Sorts the rows by ascending timestamp and drops everything past {@code need}.
    */
   static void trimToAscendingLimit(final List<Object[]> rows, final int need) {
+    trimToAscendingLimit(rows, need, null);
+  }
+
+  /** Same as above, giving back to {@code account}, which may be {@code null}, what the rows it removes were charged. */
+  static void trimToAscendingLimit(final List<Object[]> rows, final int need, final TimeSeriesReadBounds.Account account) {
     rows.sort(Comparator.comparingLong(row -> (long) row[0]));
+    if (account != null)
+      account.drop(rows.size() - need);
     while (rows.size() > need)
       rows.removeLast();
   }
@@ -2027,7 +2102,14 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    * Sorts the rows by descending timestamp and drops everything past {@code need}.
    */
   static void trimToDescendingLimit(final List<Object[]> rows, final int need) {
+    trimToDescendingLimit(rows, need, null);
+  }
+
+  /** Same as above, giving back to {@code account}, which may be {@code null}, what the rows it removes were charged. */
+  static void trimToDescendingLimit(final List<Object[]> rows, final int need, final TimeSeriesReadBounds.Account account) {
     rows.sort((a, b) -> Long.compare((long) b[0], (long) a[0]));
+    if (account != null)
+      account.drop(rows.size() - need);
     while (rows.size() > need)
       rows.removeLast();
   }
@@ -2172,12 +2254,15 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
     final boolean bucketed = bucketIntervalMs > 0;
     final long singleBucketTs = TimeSeriesEngine.singleBucketAnchor(fromTs);
+    final TimeSeriesReadBounds.Account account = result.getReadAccount();
 
     // Hold the read lock for the entire scan including file I/O to prevent stale offsets
     // after atomic file replacement by concurrent writers (truncate/downsample).
     directoryLock.readLock().lock();
     try {
       for (final BlockEntry entry : blockDirectory) {
+        if (account != null)
+          account.check();
         if (result.isOverBucketCeiling())
           // The answer already carries more buckets than the caller will accept, so every remaining block is
           // work whose only possible outcome is a refusal (issue #7724). Asked once per block rather than once
@@ -2355,6 +2440,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
             // pass to count them.
             Arrays.fill(presentBySchemaCol, -1);
             for (int r = 0; r < reqCount; r++) {
+              if (account != null)
+                account.tick(segLen);
               if (isCount[r]) {
                 result.accumulateSingleStat(bucketTs, r, segLen, segLen);
               } else if (exact[r]) {
@@ -2398,6 +2485,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       final List<MultiColumnAggregationRequest> requests, final long bucketIntervalMs, final long bucketOffsetMs, final long singleBucketTs,
       final MultiColumnAggregationResult result) {
     final int reqCount = requests.size();
+    final TimeSeriesReadBounds.Account account = result.getReadAccount();
     final long[] exactOut = new long[2];
     int segStart = 0;
     while (segStart < count) {
@@ -2415,6 +2503,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       }
 
       for (int r = 0; r < reqCount; r++) {
+        if (account != null)
+          account.tick(segEnd - segStart);
         if (isCount[r]) {
           result.accumulateSingleStat(bucketTs, r, segEnd - segStart, segEnd - segStart);
           continue;
@@ -2630,10 +2720,13 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     final long singleBucketTs = TimeSeriesEngine.singleBucketAnchor(fromTs);
     final List<FieldFilter.Condition> fieldConditions = fieldFilter != null ? fieldFilter.getConditions() : null;
     int[] selected = null;
+    final TimeSeriesReadBounds.Account account = result.getReadAccount();
 
     directoryLock.readLock().lock();
     try {
       for (final BlockEntry entry : blockDirectory) {
+        if (account != null)
+          account.check();
         if (result.isOverBucketCeiling())
           break;
 
@@ -2763,6 +2856,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
           final int i = rowFieldFilter ? selected[k] : rangeStart + k;
           if (needRowTagFilter && !tagRowMatches[i])
             continue;
+          if (account != null)
+            account.tick(reqCount);
 
           MultiColumnAggregationResult group;
           if (groupCount == 1) {

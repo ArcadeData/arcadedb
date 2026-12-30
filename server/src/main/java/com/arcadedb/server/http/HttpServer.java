@@ -30,6 +30,7 @@ import com.arcadedb.server.http.handler.DeleteApiTokenHandler;
 import com.arcadedb.server.http.handler.DeleteGroupHandler;
 import com.arcadedb.server.http.handler.DeleteUserHandler;
 import com.arcadedb.server.http.handler.GetApiDocsHandler;
+import com.arcadedb.server.http.handler.GetSecurityExportHandler;
 import com.arcadedb.server.http.handler.NotFoundRouteHandler;
 import com.arcadedb.server.http.handler.GetApiTokensHandler;
 import com.arcadedb.server.http.handler.GetDatabasesHandler;
@@ -49,6 +50,7 @@ import com.arcadedb.server.http.handler.PostApiTokenHandler;
 import com.arcadedb.server.http.handler.PostBatchHandler;
 import com.arcadedb.server.http.handler.PostBeginHandler;
 import com.arcadedb.server.http.handler.PostGroupHandler;
+import com.arcadedb.server.http.handler.PostSecurityImportHandler;
 import com.arcadedb.server.http.handler.PostUserHandler;
 import com.arcadedb.server.http.handler.PostVectorFullTextSearchHandler;
 import com.arcadedb.server.http.handler.PostVectorHybridSearchHandler;
@@ -144,6 +146,7 @@ public class HttpServer implements ServerPlugin {
   private final    ClusterAuthSessionResolver clusterAuthSessionResolver;
   private final    LeaderCommandForwarder leaderCommandForwarder;
   private final    WebSocketEventBus      webSocketEventBus;
+  private final    RequestOriginPolicy    requestOriginPolicy;
   private final    WebSocketInsertSessionManager  insertSessionManager;
   private final    WebSocketInsertProtocol        insertProtocol;
   private final    IdempotencyCache       idempotencyCache;
@@ -170,6 +173,7 @@ public class HttpServer implements ServerPlugin {
 
   public HttpServer(final ArcadeDBServer server) {
     this.server = server;
+    this.requestOriginPolicy = new RequestOriginPolicy(server.getConfiguration());
     this.sessionManager = new HttpSessionManager(
         server.getConfiguration().getValueAsInteger(GlobalConfiguration.SERVER_HTTP_SESSION_EXPIRE_TIMEOUT) * 1_000L);
     this.authSessionManager = new HttpAuthSessionManager(
@@ -380,7 +384,7 @@ public class HttpServer implements ServerPlugin {
   private PathHandler setupRoutes() {
     // A path that matches no prefix at all is answered with the same envelope as a route that refuses the request:
     // the error field and the correlation and replay-protection headers (issue #12410)
-    final PluginPathHandler routes = new PluginPathHandler(new NotFoundRouteHandler());
+    final PluginPathHandler routes = new PluginPathHandler(new NotFoundRouteHandler(), requestOriginPolicy);
     final RouteRecordingRoutingHandler basicRoutes = new RouteRecordingRoutingHandler();
 
     // Shared with the GET registrations below (issue #8133): container healthchecks such as
@@ -424,6 +428,8 @@ public class HttpServer implements ServerPlugin {
         .get("/server/api-tokens", new GetApiTokensHandler(this))
         .post("/server/api-tokens", new PostApiTokenHandler(this))
         .delete("/server/api-tokens", new DeleteApiTokenHandler(this))
+        .get("/server/security/export", new GetSecurityExportHandler(this))
+        .post("/server/security/import", new PostSecurityImportHandler(this))
         .get("/server/users", new GetUsersHandler(this))
         .post("/server/users", new PostUserHandler(this))
         .put("/server/users", new PutUserHandler(this))
@@ -696,6 +702,8 @@ public class HttpServer implements ServerPlugin {
         if (contentLength > maxEntitySize) {
           exchange.setStatusCode(StatusCodes.REQUEST_ENTITY_TOO_LARGE);
           exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
+          // The route is not reached, so it cannot say that its answers must not be stored
+          exchange.getResponseHeaders().put(Headers.CACHE_CONTROL, "no-store");
           exchange.getResponseSender().send(
               "{\"error\":\"Request body too large\",\"detail\":\"Request body size (" + contentLength
                   + " bytes) exceeds the maximum allowed size of " + maxEntitySize
@@ -770,6 +778,10 @@ public class HttpServer implements ServerPlugin {
     }
 
     return new int[] { portFrom, portTo };
+  }
+
+  public RequestOriginPolicy getRequestOriginPolicy() {
+    return requestOriginPolicy;
   }
 
   public HttpSessionManager getSessionManager() {

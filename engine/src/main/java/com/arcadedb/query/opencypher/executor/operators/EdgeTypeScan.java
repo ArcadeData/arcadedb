@@ -29,6 +29,7 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -45,6 +46,8 @@ import java.util.Set;
  */
 public class EdgeTypeScan extends AbstractPhysicalOperator implements RelationshipAnchor {
   private final MatchEdgeByTypeScanStep.Pattern pattern;
+  /** The property map of the relationship, null for none (#15593). */
+  private final Map<String, Object>             relationshipProperties;
   private final List<BooleanExpression>         relationshipConjuncts;
   private final BooleanExpression               relationshipFilter;
   /**
@@ -53,10 +56,12 @@ public class EdgeTypeScan extends AbstractPhysicalOperator implements Relationsh
    */
   private final ThreadLocal<Boolean>            servedInParallel = new ThreadLocal<>();
 
-  public EdgeTypeScan(final MatchEdgeByTypeScanStep.Pattern pattern, final List<BooleanExpression> relationshipConjuncts,
+  public EdgeTypeScan(final MatchEdgeByTypeScanStep.Pattern pattern, final Map<String, Object> relationshipProperties,
+      final List<BooleanExpression> relationshipConjuncts,
       final double estimatedCost, final long estimatedCardinality) {
     super(estimatedCost, estimatedCardinality);
     this.pattern = pattern;
+    this.relationshipProperties = relationshipProperties;
     this.relationshipConjuncts = relationshipConjuncts;
     this.relationshipFilter = EdgeTypeScanPlanner.and(relationshipConjuncts);
   }
@@ -69,7 +74,8 @@ public class EdgeTypeScan extends AbstractPhysicalOperator implements Relationsh
   /** The step that runs one execution of this scan, which can also hand its rows to an aggregation in the workers. */
   public MatchEdgeByTypeScanStep newStep(final CommandContext context) {
     servedInParallel.set(false);
-    return new MatchEdgeByTypeScanStep(pattern, null, relationshipFilter, context).onParallelScan(() -> servedInParallel.set(true));
+    return new MatchEdgeByTypeScanStep(pattern, relationshipProperties, relationshipFilter, context).onParallelScan(
+        () -> servedInParallel.set(true));
   }
 
   /** The variable the expressions run in the workers may read, null when the scan cannot run in parallel. */
@@ -105,6 +111,8 @@ public class EdgeTypeScan extends AbstractPhysicalOperator implements Relationsh
     final StringBuilder sb = new StringBuilder();
     sb.append(getIndent(depth)).append("+ ").append(getOperatorType()).append(' ');
     sb.append(MatchEdgeByTypeScanStep.describe(pattern, relationshipFilter));
+    if (relationshipProperties != null)
+      sb.append(" [filter: {").append(String.join(", ", relationshipProperties.keySet())).append("}]");
     if (Boolean.TRUE.equals(servedInParallel.get()))
       sb.append(" [parallel]");
     sb.append(" [cost=").append(String.format(Locale.US, "%.2f", estimatedCost));

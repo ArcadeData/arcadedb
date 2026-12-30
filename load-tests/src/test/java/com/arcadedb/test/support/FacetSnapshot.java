@@ -95,6 +95,16 @@ public record FacetSnapshot(boolean exact, long patched, long lagMs, Map<String,
     return lagMs == 0L && sources.values().stream().allMatch(SOURCE_INDEX::equals);
   }
 
+  /**
+   * The settled state to wait for while writes go on: a COLUMNAR index applies them in batches ({@code arcadedb.columnar.applyMaxLag}), so
+   * a lag of 0 is then a matter of luck, while an exact answer is owed at any lag (issue #16103).
+   *
+   * @return true when the counts are exact and every facet is answered by the index, whatever the lag
+   */
+  public boolean servedByIndex() {
+    return exact && sources.values().stream().allMatch(SOURCE_INDEX::equals);
+  }
+
   /** @return true when the counts are exact and no facet is unavailable, so they can be compared with a {@code GROUP BY} */
   public boolean comparable() {
     return exact && !sources.containsValue(SOURCE_UNAVAILABLE);

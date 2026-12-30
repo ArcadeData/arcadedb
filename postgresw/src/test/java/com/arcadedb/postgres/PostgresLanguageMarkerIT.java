@@ -200,12 +200,13 @@ class PostgresLanguageMarkerIT extends PostgresWireProtocolTestBase {
       assertThat(sqlStateOf(refused)).isEqualTo("25P02");
       assertThat(readyForQueryStatusOf(refused)).isEqualTo('E');
 
-      // Extended protocol, same aborted block: the Parse is discarded unanswered
+      // Extended protocol, same aborted block: the Parse is refused too (issue #16029)
       sendParseWithTypes(out, "", "{java}com.arcadedb.Constants::getVersion");
       sendSync(out);
-      final List<WireMessage> discarded = readUntilReadyForQuery(in);
-      assertThat(messageTypesOf(discarded)).containsExactly('Z');
-      assertThat(readyForQueryStatusOf(discarded)).isEqualTo('E');
+      final List<WireMessage> refusedParse = readUntilReadyForQuery(in);
+      assertThat(messageTypesOf(refusedParse)).containsExactly('E', 'Z');
+      assertThat(sqlStateOf(refusedParse)).isEqualTo("25P02");
+      assertThat(readyForQueryStatusOf(refusedParse)).isEqualTo('E');
 
       sendSimpleQuery(out, "ROLLBACK");
       assertThat(readyForQueryStatusOf(readUntilReadyForQuery(in))).isEqualTo('I');

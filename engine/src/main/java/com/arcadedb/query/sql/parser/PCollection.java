@@ -56,19 +56,37 @@ public class PCollection extends SimpleNode {
 
   public Object execute(final Record currentRecord, final CommandContext context) {
     final List<Object> result = new ArrayList<Object>();
-    for (final Expression exp : expressions) {
-      result.add(exp.execute(currentRecord, context));
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final Expression exp : expressions) {
+        final Object value = exp.execute(currentRecord, context);
+        result.add(value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", expressions.size(), result, value);
+      }
+      if (limit != null)
+        limit.completeLiteral(result);
+    } finally {
+      if (limit != null)
+        limit.release();
     }
-    ExpressionHeapLimit.checkLiteral(context, "list literal", result);
     return result;
   }
 
   public Object execute(final Result currentRecord, final CommandContext context) {
     final List<Object> result = new ArrayList<Object>();
-    for (final Expression exp : expressions) {
-      result.add(exp.execute(currentRecord, context));
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final Expression exp : expressions) {
+        final Object value = exp.execute(currentRecord, context);
+        result.add(value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", expressions.size(), result, value);
+      }
+      if (limit != null)
+        limit.completeLiteral(result);
+    } finally {
+      if (limit != null)
+        limit.release();
     }
-    ExpressionHeapLimit.checkLiteral(context, "list literal", result);
     return result;
   }
 

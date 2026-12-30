@@ -44,40 +44,21 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * A Gremlin session (the remote {@code g.tx()} of the TinkerPop drivers) is served to the server administrator, and every
- * other user keeps sessionless traversals, which run under the type access of their group. A subclass running another
- * channelizer overrides the expected messages.
- * <p>
- * No test sends a request on a session after one that failed: TinkerPop's {@code UnifiedHandler} can drop it without an answer,
- * and the driver then waits forever (issue #15911).
+ * other user keeps sessionless traversals, which run under the type access of their group.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
 class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
   private static final String REFUSAL         = SessionRestrictingOpProcessor.REFUSAL;
-  static final         String DENIED_USER     = "gremlinSessionDenied";
+  private static final String DENIED_USER     = "gremlinSessionDenied";
   private static final String DENIED_PASSWORD = "gremlinSessionDenied1";
-  static final         String READER_USER     = "gremlinSessionReader";
-  static final         String READER_PASSWORD = "gremlinSessionReader1";
+  private static final String READER_USER     = "gremlinSessionReader";
+  private static final String READER_PASSWORD = "gremlinSessionReader1";
   private static final String DENIED_GROUP    = "gremlinSessionNoTypeAccess";
   private static final String READER_GROUP    = "gremlinSessionReadOnly";
 
   @TempDir
   Path tempDir;
-
-  /** What a read in a session of a user other than the administrator fails with. */
-  String sessionReadError() {
-    return REFUSAL;
-  }
-
-  /** What a write in a session of a user with no write access fails with. */
-  String sessionWriteError() {
-    return REFUSAL;
-  }
-
-  /** What the {@code io()} step in a session of a user other than the administrator fails with. */
-  String sessionIoError() {
-    return REFUSAL;
-  }
 
   @Test
   void sessionTraversalHonoursTheTypeAccessOfTheUser() {
@@ -95,10 +76,10 @@ class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
       // ... and to the one that runs in a session
       final GraphTraversalSource readSession = g.tx().begin();
       assertThat(catchThrowable(() -> readSession.V().hasLabel("Probe").values("name").toList()))
-          .as("A session traversal must honour the type access of the group").hasStackTraceContaining(sessionReadError());
+          .as("A session traversal must honour the type access of the group").hasStackTraceContaining(REFUSAL);
       final GraphTraversalSource writeSession = g.tx().begin();
       assertThat(catchThrowable(() -> writeSession.addV("Probe").property("name", "added").iterate()))
-          .as("A session traversal must not write a type the group has no access to").hasStackTraceContaining(sessionWriteError());
+          .as("A session traversal must not write a type the group has no access to").hasStackTraceContaining(REFUSAL);
     } finally {
       cluster.close();
     }
@@ -119,7 +100,7 @@ class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
 
       final GraphTraversalSource gtx = g.tx().begin();
       assertThat(catchThrowable(() -> gtx.addV("Probe").property("name", "added").iterate()))
-          .as("A read-only user must not write from a session").hasStackTraceContaining(sessionWriteError());
+          .as("A read-only user must not write from a session").hasStackTraceContaining(REFUSAL);
     } finally {
       cluster.close();
     }
@@ -140,7 +121,7 @@ class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
       final Transaction tx = g.tx();
       final GraphTraversalSource gtx = tx.begin();
       assertThat(catchThrowable(() -> gtx.io(target.toString()).write().iterate()))
-          .as("The io() step is not served in a session to a user other than the administrator").hasStackTraceContaining(sessionIoError());
+          .as("The io() step is not served in a session to a user other than the administrator").hasStackTraceContaining(REFUSAL);
     } finally {
       cluster.close();
     }
@@ -175,12 +156,12 @@ class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
     assertThat(OpLoader.getProcessor("session")).containsInstanceOf(SessionRestrictingOpProcessor.class);
   }
 
-  void assertProbeCount(final long expected) {
+  private void assertProbeCount(final long expected) {
     final Database db = getServerDatabase(0, getDatabaseName());
     assertThat(db.query("sql", "SELECT count(*) as c FROM Probe").next().<Long>getProperty("c")).isEqualTo(expected);
   }
 
-  void createUsers() {
+  private void createUsers() {
     final Database db = getServerDatabase(0, getDatabaseName());
     db.command("sqlscript", "CREATE VERTEX TYPE Probe IF NOT EXISTS;\nINSERT INTO Probe SET name = 'probe';");
 
@@ -204,7 +185,7 @@ class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
           .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray().put(READER_GROUP))));
   }
 
-  Cluster createCluster(final String user, final String password) {
+  private Cluster createCluster(final String user, final String password) {
     final GraphBinaryMessageSerializerV1 serializer = new GraphBinaryMessageSerializerV1(
         new TypeSerializerRegistry.Builder().addRegistry(new ArcadeIoRegistry()));
 

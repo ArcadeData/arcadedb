@@ -30,7 +30,8 @@ import java.util.concurrent.atomic.LongAdder;
  * {@link GlobalConfiguration#QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP} caps what one operation of one query holds, which
  * protects against a single runaway query but not against many large ones at once: the incident behind #8583 had 55
  * concurrent requests, each well under that cap, holding 64 GB together. Here every query reserves the estimated size
- * of its buffers, through its {@link QueryHeapTracker}, and a reservation past the budget fails the query that asked.
+ * of its buffers, through its {@link QueryHeapTracker}, and a reservation past the budget fails the query that asked, unless
+ * closing results no client is reading makes room for it ({@link SuspendedCursor}).
  * <p>
  * The trackers reserve in chunks, so this counter is touched a few dozen times by a query that buffers gigabytes and
  * never by one that buffers less than {@link QueryHeapTracker#UNRESERVED_BYTES}. The limit is read from the setting on

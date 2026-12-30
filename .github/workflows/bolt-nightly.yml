@@ -49,6 +49,24 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # Every e2e container imports this database when it starts, and the server exits when the download fails: one of the
+      # many downloads of a run failing was enough to turn an e2e job red. Downloaded once, kept in the cache from then on,
+      # and handed to the e2e jobs with the image. A new version of the file needs a new checksum and a new cache key
+      - name: Restore the e2e dataset
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/OpenBeer.gz
+          key: e2e-dataset-openbeer-v1
+
+      # Never fails the build, which the jobs that do not need the file depend on too: without it, the e2e servers download
+      # it themselves
+      - name: Download the e2e dataset
+        run: |
+          verified() { echo "65dae3b7f1db115666e63b4855dd6224064c8be531ee034e301d201309cc8c53  /tmp/OpenBeer.gz" | sha256sum --check --status; }
+          verified || curl -fsSL --retry 8 --retry-all-errors --connect-timeout 20 --max-time 120 --retry-max-time 300 \
+            -o /tmp/OpenBeer.gz https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz || true
+          verified || { rm -f /tmp/OpenBeer.gz; echo "::warning::No verified copy of the e2e dataset: the e2e servers download it"; }
+
       - name: Save docker image
         run: docker save arcadedata/arcadedb:latest > /tmp/arcadedb-image.tar
 
@@ -59,7 +77,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arcadedb-docker-image
-          path: /tmp/arcadedb-image.tar
+          path: |
+            /tmp/arcadedb-image.tar
+            /tmp/OpenBeer.gz
           retention-days: 1
           # Docker layers are already compressed; a second pass costs minutes and saves almost nothing.
           compression-level: 0
@@ -128,7 +148,9 @@ jobs:
           name: arcadedb-docker-image
           path: /tmp
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -177,7 +199,9 @@ jobs:
           name: arcadedb-docker-image
           path: /tmp
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -234,7 +258,9 @@ jobs:
           name: arcadedb-docker-image
           path: /tmp
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
       - name: Run Bolt suite against pinned driver
         working-directory: e2e-python
         run: |
@@ -280,7 +306,9 @@ jobs:
           name: arcadedb-docker-image
           path: /tmp
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -333,7 +361,9 @@ jobs:
           name: arcadedb-docker-image
           path: /tmp
       - name: Load Docker image
-        run: docker load < /tmp/arcadedb-image.tar
+        run: |
+          docker load < /tmp/arcadedb-image.tar
+          if [ -f /tmp/OpenBeer.gz ]; then echo "ARCADEDB_E2E_DATASET=/tmp/OpenBeer.gz" >> "$GITHUB_ENV"; fi
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:

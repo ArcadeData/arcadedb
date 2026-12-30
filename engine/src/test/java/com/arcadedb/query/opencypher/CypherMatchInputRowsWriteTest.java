@@ -32,6 +32,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.query.opencypher.executor.operators.RowBuffer;
 import com.arcadedb.query.opencypher.paths.BothPaths;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.opencypher.paths.Outcome;
 import com.arcadedb.query.opencypher.paths.Verdict;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
@@ -95,7 +96,7 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
   static final int HANG_DETECTOR_MINUTES = 2;
 
   /** A clause that keeps every MATCH of a statement on the steps. */
-  private static final String ON_THE_STEPS = "CALL { RETURN 1 AS one } ";
+  private static final String ON_THE_STEPS = LegacySteps.FIRST_CLAUSE;
 
   @Override
   protected void beginTest() {
@@ -755,8 +756,8 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
         for (final String write : new String[] { "SET n.x = k RETURN n.name", "CREATE (:N {id: 5, name: n.name}) RETURN n.name",
             "DETACH DELETE n RETURN k" }) {
           final String query = read.clauses() + " " + write;
-          // a CALL ahead of the MATCH keeps the statement on the steps
-          final String onTheSteps = "CALL { RETURN 1 AS one } " + query;
+          // the clause ahead of the MATCH keeps the statement on the steps
+          final String onTheSteps = LegacySteps.FIRST_CLAUSE + query;
           DatabaseContext.INSTANCE.getContext(restricted.getDatabasePath()).setCurrentUser(null);
           assertThat(explain(restricted, query)).as(query).contains(read.operator());
           assertThat(explain(restricted, onTheSteps)).as(query).contains("Using Traditional Execution");
@@ -850,8 +851,8 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
     }, query);
 
     nodes.accept(database);
-    // a CALL in front keeps the statement on the steps
-    for (final String clauseBefore : new String[] { "", "CALL { RETURN 1 AS one } " }) {
+    // the clause in front keeps the statement on the steps
+    for (final String clauseBefore : new String[] { "", LegacySteps.FIRST_CLAUSE }) {
       database.begin();
       try {
         assertThat(run(clauseBefore + query)).as(clauseBefore + query).containsExactly("602");
@@ -904,8 +905,8 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
         "MATCH (q:Q {id: 1}) WITH q " + match + " WITH q, n" + mirror + set,
         match + " WITH n" + mirror + "REMOVE m.k2 RETURN n.name",
         match + " WITH n" + mirror + "SET m += {k2: -1 - m.id} RETURN n.name" }) {
-      // a CALL in front keeps the statement on the steps
-      for (final String clauseBefore : new String[] { "", "CALL { RETURN 1 AS one } " }) {
+      // the clause in front keeps the statement on the steps
+      for (final String clauseBefore : new String[] { "", LegacySteps.FIRST_CLAUSE }) {
         database.begin();
         try {
           softly.assertThat(run(clauseBefore + query)).as(clauseBefore + query).hasSize(matched).doesNotHaveDuplicates();
@@ -1191,13 +1192,11 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
         .isEqualTo(counts(database, ON_THE_STEPS + relationships));
   }
 
-  /** What a body writes for a row is met by the rows the steps read after it: such a statement keeps its steps. */
+  /** A body that deletes the node the rows after it bind again (#15593). */
   @Test
-  void aWriteInABodyKeepsTheSteps() {
-    for (final String write : new String[] { "FOREACH (x IN [n] | DETACH DELETE x) RETURN k", "CALL (n) { DETACH DELETE n } RETURN k",
-        "SET n.x = own.body(k)" })
-      assertThat(BothPaths.compareWrites(CypherMatchInputRowsWriteTest::fixture,
-          "UNWIND range(1, 250) AS k MATCH (n:U {id: k % 4}) " + write, Map.of()).verdict()).as(write).isEqualTo(Verdict.NOT_OPTIMIZED);
+  void aDeleteInABody() {
+    for (final String write : new String[] { "FOREACH (x IN [n] | DETACH DELETE x) RETURN k", "CALL (n) { DETACH DELETE n } RETURN k" })
+      assertPathsAgree(CypherMatchInputRowsWriteTest::fixture, "UNWIND range(1, 250) AS k MATCH (n:U {id: k % 4}) " + write);
   }
 
   /**

@@ -88,12 +88,15 @@ public interface IndexInternal extends Index {
    *
    * @param database                the database whose build transaction is being chunked
    * @param processedRecords        how many records the build has indexed so far
-   * @param buildIndexBatchSize     records per chunk; non-positive means no chunking
+   * @param buildIndexBatchSize     records per chunk, fewer when the transaction gets large; non-positive means no chunking
    * @param sharesCallerTransaction when true the build owns nothing and commits nothing
    */
   static void commitBuildBatch(final DatabaseInternal database, final long processedRecords,
       final int buildIndexBatchSize, final boolean sharesCallerTransaction) {
-    if (sharesCallerTransaction || buildIndexBatchSize <= 0 || processedRecords % buildIndexBatchSize != 0)
+    if (sharesCallerTransaction || buildIndexBatchSize <= 0)
+      return;
+    // A record can queue thousands of entries (a full-text index), so the chunk also ends on what its transaction holds
+    if (processedRecords % buildIndexBatchSize != 0 && !database.getTransaction().isBatchLarge(TransactionContext.LOAD_BUDGET_PARTS))
       return;
     database.getWrappedDatabaseInstance().commit();
     database.getWrappedDatabaseInstance().begin();
@@ -351,6 +354,15 @@ public interface IndexInternal extends Index {
    * before the fill reopens without it. Only the kinds the rebuild in place creates bucket indexes for keep it.
    */
   default boolean isAwaitingFill() {
+    return false;
+  }
+
+  /**
+   * Whether the file of this bucket index lost the page that defines it (issue #16249), so it can answer nothing until it is rebuilt.
+   * Like one {@link #isAwaitingFill() awaiting its fill}, it does not cover its bucket and queries read the type instead; unlike it,
+   * writes are refused, because a unique constraint could not be checked. Only the HASH kind, whose damaged file stays in the schema.
+   */
+  default boolean isContentMissing() {
     return false;
   }
 

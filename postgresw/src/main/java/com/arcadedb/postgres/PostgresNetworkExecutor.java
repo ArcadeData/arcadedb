@@ -56,6 +56,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ChannelBinaryServer;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -279,6 +280,8 @@ public class PostgresNetworkExecutor extends Thread {
   // map publishes it to the cancel path. Not volatile, as it is read on every message. A stale reference could only be the
   // pre-upgrade channel, and closing that closes the raw socket under the TLS one.
   private ChannelBinaryServer               channel;
+  /** The accepted connection itself, below the TLS layer when there is one: see {@link #disconnect()}. */
+  private final Socket                      connection;
   private final PostgresSslHelper           sslHelper;
   private boolean                           tlsActive;
   private boolean                           gssEncRequestAnswered;
@@ -300,6 +303,8 @@ public class PostgresNetworkExecutor extends Thread {
   // same portal name re-bound without a new Parse) never share mutable per-execution state. `portals` above
   // holds only the independent, already-bound portals that describeCommand('P')/executeCommand() operate on.
   private final Map<String, PostgresPortal> preparedStatements    = new HashMap<>();
+  // The portal the message being served runs or describes, see usePortal()
+  private PostgresPortal                    portalInUse;
   // What this connection holds on the heap: its prepared statements, its portals, the rows read ahead of the client
   private final PostgresSessionHeap         heap                  = new PostgresSessionHeap();
   // Assigned in the constructor from the SERVER's configuration, not at field initialisation off the
@@ -333,6 +338,13 @@ public class PostgresNetworkExecutor extends Thread {
    * listener that caps them.
    */
   private final PreAuthConnectionGate.Ticket preAuthTicket;
+
+  /**
+   * {@code standard_conforming_strings} for the statement being served: the setting when its text was received, which may differ
+   * from the one of the session when a portal is run later (see {@link PostgresPortal#standardConformingStrings}). Set
+   * again by every message that reads a statement, and used only by the thread of the connection.
+   */
+  private boolean  statementConformingStrings = true;
 
   private Database database;
   private int      nextByte                   = 0;
@@ -400,6 +412,7 @@ public class PostgresNetworkExecutor extends Thread {
       final PreAuthConnectionGate.Ticket preAuthTicket, final PostgresSslHelper sslHelper) throws IOException {
     setName(Constants.PRODUCT + "-postgres/" + socket.getInetAddress());
     this.server = server;
+    this.connection = socket;
     this.channel = new ChannelBinaryServer(socket, server.getConfiguration());
     this.database = database;
     this.preAuthTicket = preAuthTicket;
@@ -503,7 +516,7 @@ public class PostgresNetworkExecutor extends Thread {
    * {@code SHOW TRANSACTIONS} with this connection's process id, and a {@code CancelRequest} stops it. Close it once the
    * statement's work - its commit included - is over. The rows are materialized inside that window, so writing them to
    * the client afterwards is not the statement's work and is not covered; COPY TO STDOUT, which streams rows as the
-   * statement produces them, keeps its entry until the last one is written.
+   * statement produces them, keeps its entry until the last one is written (see {@link RowStream}).
    */
   private RunningStatement startStatement(final String language, final String text) {
     final RunningQuery entry = server.getRunningQueries()
@@ -540,6 +553,20 @@ public class PostgresNetworkExecutor extends Thread {
     releasePreAuthTicket();
     if (channel != null)
       channel.close();
+  }
+
+  /**
+   * Ends the connection from another thread, at once: its own thread fails out of the read or the write it is in and cleans up,
+   * the rollback of its transaction included. Unlike {@link #close()} it sends nothing that is still pending and never waits for a
+   * write in progress: it closes the accepted socket itself rather than the streams, or the TLS layer, that write goes through.
+   */
+  void disconnect() {
+    shutdown = true;
+    try {
+      connection.close();
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.FINE, "PSQL: error on closing the socket of backend %d", e, processId);
+    }
   }
 
   /**
@@ -615,26 +642,11 @@ public class PostgresNetworkExecutor extends Thread {
               if (type != 'X' && (!revalidateUser() || !rebindReplacedDatabase()))
                 return;
 
-              switch (type) {
-              case 'P' -> parseCommand(length);
-              case 'B' -> bindCommand(length);
-              case 'E' -> executeCommand(length);
-              case 'Q' -> queryCommand(length);
-              case 'S' -> syncCommand();
-              case 'D' -> describeCommand(length);
-              case 'C' -> closeCommand(length);
-              case 'H' -> flushCommand();
-              // CopyData, CopyDone and CopyFail outside a COPY: a client that is still sending a COPY's data after the server failed it. PostgreSQL
-              // reads and ignores them, and the client then reads the error that ended the COPY; closing the connection lost that error.
-              case 'd', 'c', 'f' -> ignoreCopyMessage(type, length);
-              case 'X' -> {
-                // TERMINATE
-                shutdown = true;
-                return;
+              try {
+                handleMessage(type, length);
+              } finally {
+                suspendPortalInUse();
               }
-              default -> throw new PostgresProtocolException("Message '" + type + "' not managed");
-              }
-
             }, NO_LENGTH_LIMIT, 'P', 'B', 'E', 'Q', 'S', 'D', 'C', 'H', 'X', 'd', 'c', 'f'))
               return;
 
@@ -693,6 +705,51 @@ public class PostgresNetworkExecutor extends Thread {
       ProtocolContext.clear();
       close();
     }
+  }
+
+  private void handleMessage(final char type, final long length) throws IOException {
+    switch (type) {
+    case 'P' -> parseCommand(length);
+    case 'B' -> bindCommand(length);
+    case 'E' -> executeCommand(length);
+    case 'Q' -> queryCommand(length);
+    case 'S' -> syncCommand();
+    case 'D' -> describeCommand(length);
+    case 'C' -> closeCommand(length);
+    case 'H' -> flushCommand();
+    // CopyData, CopyDone and CopyFail outside a COPY: a client that is still sending a COPY's data after the server failed it. PostgreSQL
+    // reads and ignores them, and the client then reads the error that ended the COPY; closing the connection lost that error.
+    case 'd', 'c', 'f' -> ignoreCopyMessage(type, length);
+    // TERMINATE
+    case 'X' -> shutdown = true;
+    default -> throw new PostgresProtocolException("Message '" + type + "' not managed");
+    }
+  }
+
+  /**
+   * Takes back the rows of a portal an Execute or a Describe is about to use ({@link PostgresPortal#resume()}), until the message is
+   * answered. Answers the error and false when they were closed while the portal waited.
+   */
+  private boolean usePortal(final PostgresPortal portal) {
+    if (portal.resume()) {
+      portalInUse = portal;
+      return true;
+    }
+    final RuntimeException failure = portal.closedFailure();
+    setExtendedProtocolError();
+    // The text of a cursor closed for its room is this protocol's own: it names nothing a concealing server keeps to itself
+    writeError(ERROR_SEVERITY.ERROR,
+        portal.wasTerminated() ? statementErrorMessage("executing", failure, portal.language, portal.query) : failure.getMessage(),
+        sqlStateFor(failure));
+    return false;
+  }
+
+  /** The message is answered: a portal it left with rows waits for its next Execute, and its rows can be closed meanwhile. */
+  private void suspendPortalInUse() {
+    final PostgresPortal portal = portalInUse;
+    portalInUse = null;
+    if (portal != null)
+      portal.suspend();
   }
 
   private void syncCommand() {
@@ -836,6 +893,9 @@ public class PostgresNetworkExecutor extends Thread {
         refuseMissingPortal(portalName);
       return;
     }
+    if (type == 'P' && !usePortal(portal))
+      return;
+    statementConformingStrings = portal.standardConformingStrings;
 
     if (portal.copyStatement != null) {
       // A COPY returns no result set (issue #7188): a statement Describe still owes the parameter description, and
@@ -1196,10 +1256,10 @@ public class PostgresNetworkExecutor extends Thread {
       if (errorInTransaction) {
         final PostgresPortal abortedPortal = getPortal(portalName, false);
         if (endsTransactionBlock(abortedPortal)) {
-          // A portal bound from a prepared COMMIT/ROLLBACK/END with no Parse in front of it (issue #8029): what a
+          // A portal bound from a COMMIT/ROLLBACK/END, parsed in this block or long before it (issue #8029): the latter is what a
           // client statement cache sends - pgjdbc once prepareThreshold promotes ROLLBACK, libpq's PQexecPrepared -
           // and the one statement class PostgreSQL still runs in an aborted block. Refusing it wedged the session
-          // in 'E' for good. Ended exactly as queryCommand() and parseCommand() end an aborted block: a COMMIT of
+          // in 'E' for good. Ended exactly as queryCommand() ends an aborted block: a COMMIT of
           // it is a ROLLBACK, tagged ROLLBACK. The tag is written here rather than rewritten into portal.query so
           // the prepared statement the portal came from keeps answering COMMIT once the session is healthy again.
           portal = abortedPortal;
@@ -1227,6 +1287,9 @@ public class PostgresNetworkExecutor extends Thread {
         refuseMissingPortal(portalName);
         return;
       }
+      if (!usePortal(portal))
+        return;
+      statementConformingStrings = portal.standardConformingStrings;
 
       if (DEBUG)
         LogManager.instance()
@@ -1534,6 +1597,8 @@ public class PostgresNetworkExecutor extends Thread {
             failSimpleQuery("invalid message format: the query text is not terminated at the end of the message", "08P01");
           return;
         }
+        // Once for the whole message, as PostgreSQL reads it: a SET in it changes how the next message is read
+        statementConformingStrings = sessionSettings.standardConformingStrings();
         statements = splitSimpleQuery(text);
       } catch (final Exception e) {
         failSimpleQuery(clientMessage("Error on executing query: " + e.getMessage(), e), sqlStateFor(e));
@@ -1584,7 +1649,7 @@ public class PostgresNetworkExecutor extends Thread {
       // Refused again, and answered, by the statement itself
       return List.of(text);
     }
-    return PostgresQuotedIdentifierRewriter.splitStatements(text, sessionSettings.standardConformingStrings(), QUOTED_IDENTIFIERS);
+    return PostgresQuotedIdentifierRewriter.splitStatements(text, statementConformingStrings, QUOTED_IDENTIFIERS);
   }
 
   /**
@@ -1666,6 +1731,7 @@ public class PostgresNetworkExecutor extends Thread {
 
       query = getLanguageAndQuery(queryText);
       profile.addDeserializationNanos(System.nanoTime() - deserStart);
+      checkStatementLength(query);
       if (DEBUG)
         LogManager.instance().log(this, Level.INFO, "PSQL: query -> %s ", query);
       // Read before the statement runs: a DISCARD ALL or RESET in this very statement changes the timeout from the next one on
@@ -1675,7 +1741,7 @@ public class PostgresNetworkExecutor extends Thread {
       // DataRow, so it shares nothing below but the query inside it. Recognised ahead of everything else because
       // "COPY" is no SQL production of this server, exactly like SET/SHOW.
       if (PostgresCopyStatement.isCopy(query.query)) {
-        final PostgresCopyStatement copy = PostgresCopyStatement.parse(query.query);
+        final PostgresCopyStatement copy = PostgresCopyStatement.parse(query.query, query.language, statementConformingStrings);
         final Statement inner = "sql".equalsIgnoreCase(query.language) ? parseStatement(copy.getQuery()) : null;
         beginSimpleQueryBlock();
         final int rows = copyOut(copy, query.language, NO_PARAMETERS, inner, profile);
@@ -1812,6 +1878,9 @@ public class PostgresNetworkExecutor extends Thread {
       // Committed after the rows and before the CommandComplete, as PostgreSQL does: a commit that fails, or a row that cannot be
       // sent, is answered with an ErrorResponse, and the writes of a message that ends with one are rolled back
       commitSimpleQueryTransaction();
+      // The slot of a statement that answers no row goes back here, once its writes are committed and before its tag is written
+      if (admission != null)
+        admission.close();
       // query.query is the language-prefix-stripped text (the tag matches bare "BEGIN"/"COMMIT"/... against it); the raw
       // queryText still carries a "{sql}" prefix when the client sends one, which the tag doesn't recognise and answers
       // with an empty command tag instead of e.g. "BEGIN". A statement the engine ran is tagged from what it parsed, not its
@@ -1825,6 +1894,9 @@ public class PostgresNetworkExecutor extends Thread {
       // A COPY this server declines is not a syntax error, and the message says what to do instead.
       failSimpleQuery(e.getMessage(), e.sqlState);
     } catch (final Exception e) {
+      // The statement is over: its slot goes back before the ErrorResponse is written
+      if (admission != null)
+        admission.close();
       failSimpleQuery(statementErrorMessage("executing", e, query != null ? query.language : null, query != null ? query.query : null),
           sqlStateFor(e));
     } finally {
@@ -3550,12 +3622,25 @@ public class PostgresNetworkExecutor extends Thread {
     return buffer.capacity() > MAX_REUSED_BUFFER ? new Binary() : buffer;
   }
 
-  /**
-   * Writes one DataRow without flushing it, through two buffers the caller hands to every row it writes: a live cursor
-   * writes its rows one by one as it pulls them (issue #6659).
-   */
+  /** Writes one DataRow without flushing it, through two buffers the caller hands to every row it writes. */
   private void writeDataRow(final Result row, final Map<String, PostgresType> columns, final List<Integer> resultFormats,
       final Binary bufferData, final Binary bufferValues, final PostgresRowHeap rowHeap) throws IOException {
+    appendDataRow(row, columns, resultFormats, bufferData, bufferValues, rowHeap);
+
+    bufferData.flip();
+    channel.writeBuffer(bufferData.getByteBuffer());
+    unflushedReplies = true;
+
+    bufferData.clear();
+    rowHeap.endRow();
+  }
+
+  /**
+   * Encodes one DataRow at the end of {@code bufferData} and writes nothing: a live cursor encodes a batch of rows as it pulls
+   * them, and then writes the batch (issue #6659). A row that fails to encode leaves {@code bufferData} as it was.
+   */
+  private void appendDataRow(final Result row, final Map<String, PostgresType> columns, final List<Integer> resultFormats,
+      final Binary bufferData, final Binary bufferValues, final PostgresRowHeap rowHeap) {
     bufferValues.putShort((short) columns.size()); // Int16 The number of column values that follow (possibly zero).
 
     int colIndex = 0;
@@ -3583,13 +3668,7 @@ public class PostgresNetworkExecutor extends Thread {
           columns.size(), bufferValues.getByteBuffer().limit(), dataRowLength,
           bufferData.position(), Thread.currentThread().threadId());
 
-    bufferData.flip();
-    channel.writeBuffer(bufferData.getByteBuffer());
-    unflushedReplies = true;
-
-    bufferData.clear();
     bufferValues.clear();
-    rowHeap.endRow();
   }
 
   /**
@@ -3687,9 +3766,11 @@ public class PostgresNetworkExecutor extends Thread {
   /**
    * How much CopyData is buffered before it is written to the socket: one write per row would cost a system call
    * per row on a statement whose whole point is to move rows in bulk, and one write for the whole result would
-   * hold it all in memory.
+   * hold it all in memory. The rows a live cursor sends are batched up to the same size.
    */
   private static final int    COPY_FLUSH_THRESHOLD  = 64 * 1024;
+  /** The most bytes of a batch of rows handed to the channel at once, or fewer when the channel accepts fewer. */
+  private static final int    MAX_BATCH_WRITE       = 1024 * 1024;
   /** The buffer the text rows of a COPY are encoded in, which a longer row replaces with a larger one. */
   private static final int    COPY_ENCODE_BUFFER    = 4 * 1024;
 
@@ -3707,21 +3788,162 @@ public class PostgresNetworkExecutor extends Thread {
    * same bound as a plain query, since only its rows can name its columns.
    * <p>
    * A failure after the {@code CopyOutResponse} has gone out is reported the way the protocol defines for copy-out
-   * mode: the caller's {@code ErrorResponse} ends the copy on the client, which discards what it received.
+   * mode: the caller's {@code ErrorResponse} ends the copy on the client, which discards what it received. The
+   * {@code CopyOutResponse} goes out with the first batch of rows: a copy that fails before is answered with the
+   * {@code ErrorResponse} alone.
    *
    * @return the number of rows sent
    */
   private int copyOut(final PostgresCopyStatement copy, final String language, final Object[] parameters,
       final Statement parsed, final QueryProfile profile) throws IOException {
-    // THE ROWS ARE STREAMED AS THE QUERY PRODUCES THEM, SO THE ADMISSION SLOT (ISSUE #9518) IS HELD UNTIL THE LAST ONE IS WRITTEN
-    try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit();
-        final RunningStatement ignoredStatement = startStatement(language, copy.getQuery())) {
-      return copyOutAdmitted(copy, language, parameters, parsed, profile);
+    // THE ROWS ARE STREAMED AS THE QUERY PRODUCES THEM, SO THE STATEMENT IS LISTED UNTIL THE LAST ONE IS WRITTEN. ITS ADMISSION
+    // SLOT (ISSUE #9518) IS HELD WHILE THE ROWS ARE PRODUCED, NOT WHILE THEY ARE WRITTEN
+    try (final QueryAdmissionGate.Ticket admission = QueryAdmissionGate.getInstance().admit();
+        final RunningStatement statement = startStatement(language, copy.getQuery());
+        final RowStream stream = new RowStream(admission, statement.entry, "the COPY")) {
+      return copyOutAdmitted(copy, language, parameters, parsed, profile, stream);
+    }
+  }
+
+  /**
+   * The writes of a statement that sends its rows as it produces them - a COPY TO STDOUT, a fetch from a live cursor - rather
+   * than once it has read them all. The rows are produced and encoded a batch at a time under a slot of the query admission gate
+   * (issue #9518), and each batch is written once the slot is back: the slot covers the engine's work, not the time the client
+   * takes to read. A slot is taken again, in the queue like any other statement's, before the next batch is produced; a statement
+   * that finds none fails with the error of a statement the gate does not start.
+   * <p>
+   * A termination (issue #9689) is checked before and after each write. One that arrives during a write ends the connection when
+   * the write makes no progress for {@link GlobalConfiguration#NETWORK_SOCKET_TIMEOUT}: nothing else interrupts it. A client that is
+   * reading gets the error of a cancelled statement and keeps its connection.
+   */
+  private final class RowStream implements AutoCloseable {
+    private final RunningQuery              statement;
+    private final String                    what;
+    private final RunningQuery.Registration termination;
+    private       QueryAdmissionGate.Ticket admission;
+    /**
+     * Odd while a write is in progress, and different after each part of it. Written by the connection's thread only, and with the
+     * monitor of this object when a write ends, so a write cannot end between the check that finds it stuck and the disconnection.
+     */
+    private volatile long                   writeMark;
+
+    /** @param admission the slot the statement was started with; its owner may close it as well */
+    private RowStream(final QueryAdmissionGate.Ticket admission, final RunningQuery statement, final String what) {
+      this.admission = admission;
+      this.statement = statement;
+      this.what = what;
+      this.termination = statement.onTerminate(this::terminated);
+    }
+
+    /**
+     * Writes the batch in {@code out}, if any, without a slot, and resets it.
+     *
+     * @param flush        whether to send it now rather than with the replies that follow
+     * @param producesMore whether the statement has more rows to produce, which takes a slot again
+     */
+    private void write(final Binary out, final boolean flush, final boolean producesMore) throws IOException {
+      admission.close();
+
+      if (out.position() > 0) {
+        long mark = writeMark + 1;
+        // Before the check: a termination that comes after it finds the write in progress
+        writeMark = mark;
+        try {
+          statement.checkNotTerminated(what);
+          out.flip();
+          // In parts: the channel limits the length of one write, which a batch with a large row in it may exceed
+          final ByteBuffer bytes = out.getByteBuffer();
+          final int length = bytes.limit();
+          final int part = Math.max(1, Math.min(MAX_BATCH_WRITE,
+              server.getConfiguration().getValueAsInteger(GlobalConfiguration.HA_REPLICATION_CHUNK_MAXSIZE)));
+          if (length <= part)
+            channel.writeBuffer(bytes);
+          else
+            for (int offset = 0; offset < length; offset += part) {
+              channel.writeBuffer(bytes.slice(offset, Math.min(part, length - offset)));
+              mark += 2;
+              writeMark = mark;
+            }
+          if (flush)
+            flushReplies();
+          else
+            unflushedReplies = true;
+          out.clear();
+        } catch (final IOException e) {
+          // The connection may have been ended for the termination
+          statement.checkNotTerminated(what);
+          throw e;
+        } finally {
+          synchronized (this) {
+            writeMark = mark + 1;
+          }
+        }
+        // One that arrived during the last write is not answered as a statement that completed
+        statement.checkNotTerminated(what);
+      }
+
+      if (producesMore)
+        admitAgain();
+    }
+
+    private void admitAgain() {
+      try {
+        admission = QueryAdmissionGate.getInstance()
+            .admit(GlobalConfiguration.QUERY_QUEUE_TIMEOUT.getValueAsLong(), statement::isTerminated);
+      } catch (final QueryAdmissionException e) {
+        // A statement terminated while it waited fails as terminated
+        statement.checkNotTerminated(what);
+        throw e;
+      }
+    }
+
+    /** Runs on the thread that terminates the statement, which must not wait. */
+    private void terminated() {
+      final long mark = writeMark;
+      if ((mark & 1) == 0)
+        // No write in progress: the statement stops at its next check, the one ahead of the next write at the latest
+        return;
+
+      final int configured = server.getConfiguration().getValueAsInteger(GlobalConfiguration.NETWORK_SOCKET_TIMEOUT);
+      final int timeout = configured > 0 ? configured : (Integer) GlobalConfiguration.NETWORK_SOCKET_TIMEOUT.getDefValue();
+      // One thread for each statement terminated in the middle of a write, for as long as that write lasts at most: the next one
+      // does not start
+      final Thread watch = new Thread(() -> {
+        try {
+          long seen = mark;
+          while (true) {
+            Thread.sleep(timeout);
+            synchronized (this) {
+              final long now = writeMark;
+              if ((now & 1) == 0)
+                return;
+              if (now == seen) {
+                disconnect();
+                break;
+              }
+              seen = now;
+            }
+          }
+          LogManager.instance().log(PostgresNetworkExecutor.this, Level.WARNING,
+              "PSQL: connection %d closed: statement %s was terminated and its last write made no progress for %d ms", processId,
+              statement.getId(), timeout);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }, Constants.PRODUCT + "-postgres-terminate/" + processId);
+      watch.setDaemon(true);
+      watch.start();
+    }
+
+    @Override
+    public void close() {
+      termination.close();
+      admission.close();
     }
   }
 
   private int copyOutAdmitted(final PostgresCopyStatement copy, final String language, final Object[] parameters,
-      final Statement parsed, final QueryProfile profile) throws IOException {
+      final Statement parsed, final QueryProfile profile, final RowStream stream) throws IOException {
     final String queryText = copy.getQuery();
     final long engineStart = System.nanoTime();
 
@@ -3755,7 +3977,7 @@ public class PostgresNetworkExecutor extends Thread {
         }
       }
       profile.addEngineNanos(System.nanoTime() - engineStart);
-      return copyOut(copy, columns, buffered != null ? takingRows(buffered) : resultSet, profile);
+      return copyOut(copy, columns, buffered != null ? takingRows(buffered) : resultSet, buffered == null, profile, stream);
     } finally {
       if (resultSetOpen)
         resultSet.close();
@@ -3765,9 +3987,11 @@ public class PostgresNetworkExecutor extends Thread {
   /**
    * The wire half of {@link #copyOut(PostgresCopyStatement, String, Object[], Statement, QueryProfile)}: frames the
    * rows {@code rows} yields, under the columns already fixed for them.
+   *
+   * @param live whether the engine produces the rows as they are read. Rows read ahead need no slot after the first batch
    */
   private int copyOut(final PostgresCopyStatement copy, final Map<String, PostgresType> columns, final Iterator<Result> rows,
-      final QueryProfile profile) throws IOException {
+      final boolean live, final QueryProfile profile, final RowStream stream) throws IOException {
 
     final long serStart = System.nanoTime();
     final String[] names = columns.keySet().toArray(new String[0]);
@@ -3777,14 +4001,15 @@ public class PostgresNetworkExecutor extends Thread {
       LogManager.instance().log(this, Level.INFO, "PSQL:-> CopyOutResponse: %s, %d columns: %s (thread=%s)", copy.getFormat(),
           names.length, columns.keySet(), Thread.currentThread().threadId());
 
-    writeMessage("copy out response", () -> {
-      channel.writeByte((byte) (binary ? 1 : 0));
-      channel.writeUnsignedShort((short) names.length);
-      for (int i = 0; i < names.length; i++)
-        channel.writeUnsignedShort((short) (binary ? 1 : 0));
-    }, 'H', 4 + 1 + 2 + 2 * names.length);
-
     Binary out = new Binary();
+    // CopyOutResponse, written with the first batch: a write of its own would give the slot back before any row is produced
+    out.putByte((byte) 'H');
+    out.putInt(4 + 1 + 2 + 2 * names.length);
+    out.putByte((byte) (binary ? 1 : 0));
+    out.putShort((short) names.length);
+    for (int i = 0; i < names.length; i++)
+      out.putShort((short) (binary ? 1 : 0));
+
     Binary payload = new Binary();
     StringBuilder line = new StringBuilder();
     // One encoder and one byte buffer for every text row: encoding the line straight from the StringBuilder
@@ -3838,11 +4063,13 @@ public class PostgresNetworkExecutor extends Thread {
         }
         count++;
 
-        if (out.position() >= COPY_FLUSH_THRESHOLD)
-          flushCopyData(out);
+        // Asked with the slot still held, as it may read on. The last batch is written below
+        if (out.position() >= COPY_FLUSH_THRESHOLD && rows.hasNext()) {
+          stream.write(out, true, live);
+          out = reusableBuffer(out);
+        }
 
         // What a large row made grow is not kept for the rows after it
-        out = reusableBuffer(out);
         payload = reusableBuffer(payload);
         if (line.capacity() > MAX_REUSED_BUFFER)
           line = new StringBuilder();
@@ -3856,7 +4083,7 @@ public class PostgresNetworkExecutor extends Thread {
       payload.putShort((short) -1); // trailer
       appendCopyData(out, payload);
     }
-    flushCopyData(out);
+    stream.write(out, true, false);
 
     writeMessage("copy done", null, 'c', 4);
     profile.addSerializationNanos(System.nanoTime() - serStart);
@@ -3946,15 +4173,6 @@ public class PostgresNetworkExecutor extends Thread {
     out.putBuffer(encoded);
     line.setLength(0);
     return encoded;
-  }
-
-  private void flushCopyData(final Binary out) throws IOException {
-    if (out.position() == 0)
-      return;
-    out.flip();
-    channel.writeBuffer(out.getByteBuffer());
-    flushReplies();
-    out.clear();
   }
 
   /**
@@ -4472,20 +4690,31 @@ public class PostgresNetworkExecutor extends Thread {
       for (int i = 0; i < paramCount; i++)
         declaredTypes[i] = channel.readUnsignedInt();
 
+      statementConformingStrings = sessionSettings.standardConformingStrings();
+      // Counted on the text the engine lexes, where a $N is resolved: the wire text still carries PostgreSQL's literals, whose
+      // backslashes mean something else under standard_conforming_strings (issue #11018 review). Reused for the parse below
+      final String engineText;
       try {
         query = getLanguageAndQuery(statementText);
-      } catch (final PostgresQueryLanguages.Refusal refusal) {
-        // A pipeline that already failed, or an aborted block, discards this Parse unanswered, as it discards every
-        // other statement below: a refused marker is no transaction-end statement, the one thing still accepted there
-        if (skipUntilSync || errorInTransaction)
+        engineText = toEngineText(query.language, query.query);
+      } catch (final PostgresQueryLanguages.Refusal | CommandParsingException refusal) {
+        // A pipeline that already failed discards this Parse unanswered, and an aborted block refuses it, as they do every
+        // other statement below: a refused marker, or a text whose literals cannot be read, is no transaction-end statement, the
+        // one thing still accepted there
+        if (skipUntilSync)
           return;
+        if (errorInTransaction) {
+          refuseParseInAbortedTransaction(portalName);
+          return;
+        }
+        // Not left for a Bind to find, as below for a statement refused later
+        if (portalName.isEmpty())
+          dropPreparedStatement(portalName);
         throw refusal;
       }
 
       final PostgresPortal portal = new PostgresPortal(query.query, query.language);
-      // Counted on the text the engine lexes, where a $N is resolved: the wire text still carries PostgreSQL's literals, whose
-      // backslashes mean something else under standard_conforming_strings (issue #11018 review). Reused for the parse below
-      final String engineText = toEngineText(query.language, query.query);
+      portal.standardConformingStrings = statementConformingStrings;
       // The type PostgreSQL infers for a placeholder the client left untyped: the count of a LIMIT, SKIP, OFFSET or FETCH FIRST is a
       // bigint, so a driver that sends it as text (node-postgres, libpq, pgjdbc with stringtype=unspecified) or reads the type out of
       // ParameterDescription (asyncpg, pgx, tokio-postgres) is understood, where a text value was refused by the engine as not a number.
@@ -4520,62 +4749,37 @@ public class PostgresNetworkExecutor extends Thread {
                 portalName, portal.query, paramCount, actualParamCount, errorInTransaction, Thread.currentThread().threadId());
 
       if (errorInTransaction) {
-        // Mirror queryCommand()'s aborted-transaction dispatch (issue #6457/#6542): a client recovering
-        // from an aborted transaction over the extended protocol sends its COMMIT/END/ROLLBACK through its
-        // own Parse/Bind/Execute round trip rather than a single Query message, and the unconditional
-        // return below dropped it silently - Sync's own errorInTransaction branch clears errorInTransaction
-        // but never explicitTransactionStarted, so the client was reported status 'T' forever after
-        // "recovering" (issue #6548). Every other statement still falls through to the silent return;
-        // bindCommand()'s own errorInTransaction check (issue #6545) is what turns an attempt to Bind one
-        // of those into an ErrorResponse.
+        // Only a COMMIT/END/ROLLBACK is parsed in an aborted block, the statement a client ends the block with
+        // (issue #6548). Its Execute ends the block, not this Parse. Every other statement is refused below.
         // Unlike the non-aborted BEGIN/COMMIT/ROLLBACK recognition below (gated inside the "sql" case of the
         // portal.language switch), this check runs regardless of portal.language - intentionally, matching
         // queryCommand()'s own aborted-transaction branch, which has no language gate either. No real client
         // sends a transaction-control statement under a non-"sql" language mid-session.
         // portal.query is already trimmed and stripped of a trailing ';' at the top of this method (issue #8245),
         // which is what isTransactionEndStatement()'s token matching needs here too - a
-        // client that sends "ROLLBACK;" must not fall through to the silent return below (issue #6548 review
+        // client that sends "ROLLBACK;" must not fall through to the refusal below (issue #6548 review
         // follow-up).
         final String abortedUpperCaseText = portal.query.toUpperCase(Locale.ENGLISH);
-        if (isTransactionEndStatement(abortedUpperCaseText) || endsTransactionBlock(parsedTransactionControl(portal))) {
+        final PostgresTransactionStatement endStatement = PostgresTransactionStatement.parse(abortedUpperCaseText);
+        final PostgresPortal.TransactionControl endControl =
+            endStatement != null && endStatement.endsBlock() ? endStatement.control : parsedTransactionControl(portal);
+        if (endsTransactionBlock(endControl)) {
           if (refuseLiveNamedStatement(portalName))
-            // Refused like any other redefinition of a live statement, before it recovers anything
             return;
-          rollbackActiveTransaction();
-          sessionSettings.rollback();
-          // Clears skipUntilSync as well, so the Bind/Execute the client pipelines behind this Parse (that is
-          // how it sends the recovering statement, and there is no Sync in between - see the #6548 tests) are
-          // not discarded by the state the failure left behind. Accepting the recovery here rather than only
-          // after a Sync is a deliberate leniency of this server over real PostgreSQL, and clearing all three
-          // flags is what makes it complete: half-clearing it answered the Parse and then swallowed its Bind.
-          endTransactionBlockState();
-          // Real Postgres treats a COMMIT/END of an aborted transaction the same as ROLLBACK - there is
-          // nothing left to commit - so the command tag executeCommand() later writes must read ROLLBACK
-          // regardless of which of the three keywords the client actually sent (see queryCommand()).
-          portal.query = "ROLLBACK";
-          // Same reasoning as the BEGIN/COMMIT/ROLLBACK branches below (issue #7905): this portal is a
-          // transaction-control statement too, so its Describe('P') owes NoData rather than a zero-field
-          // RowDescription. The rollback itself already happened, just above.
+          // The Bind and the Execute the client pipelines behind this Parse are not discarded by the state the failure left
+          // behind (see the #6548 tests). A deliberate leniency of this server over PostgreSQL, which waits for the Sync.
+          skipUntilSync = false;
+          // Registered as the statement the client sent, exactly as in a healthy session: a prepared statement outlives the
+          // block it was parsed in, and pgjdbc runs the COMMIT it prepared here again for every later commit. Registered as
+          // a ROLLBACK, it discarded each of those transactions while commit() reported success. That a COMMIT ends an
+          // aborted block as a rollback, with the tag ROLLBACK, is decided at Execute, by the state it finds then.
+          portal.transactionControl = endControl;
+          portal.query = endControl.name();
           portal.ignoreExecution = true;
-          // MARKED ROLLBACK for the same reason the healthy branch below marks its three, and this is what the
-          // recovery branch used to leave out (issue #8030). What is registered here is a PREPARED STATEMENT,
-          // and it outlives the round trip that recovered the block: PostgresPortal.bindFrom() copies it for
-          // every later Bind, which is what a pgjdbc/psycopg3 statement cache sends once the statement is
-          // promoted - Bind+Execute of the same name, with no Parse in between. Without the marker every one of
-          // those Binds produced a portal applyTransactionControl() had nothing to act on, while the
-          // ignoreExecution arm of executeCommand() answered "CommandComplete ROLLBACK" regardless: the client
-          // was told its rollback succeeded, the open transaction stayed open with explicitTransactionStarted
-          // still set (ReadyForQuery kept reporting 'T'), and the writes it had discarded were persisted by
-          // whatever COMMIT came next. ROLLBACK and not COMMIT even when the client sent COMMIT/END, for the
-          // same reason portal.query is rewritten just above: that is the tag this statement answers with from
-          // now on, and a reuse that committed instead would contradict it.
-          // The immediate database.rollback() above stays - it is what makes the Parse itself recover the block -
-          // and neither it nor issue #7851's "applies only once" boundary is disturbed by the marker; see
-          // applyTransactionControl(), whose guard and whose clearing of the marker are what make both hold.
-          portal.transactionControl = PostgresPortal.TransactionControl.ROLLBACK;
           registerPreparedStatement(portalName, portal);
           writeMessage("parse complete", null, '1', 4);
-        }
+        } else if (!skipUntilSync)
+          refuseParseInAbortedTransaction(portalName);
         return;
       }
 
@@ -4610,6 +4814,7 @@ public class PostgresNetworkExecutor extends Thread {
       if (refuseLiveNamedStatement(portalName))
         return;
       dropPreparedStatement(portalName);
+      checkStatementLength(query);
 
       if (highestPlaceholder > MAX_STATEMENT_PARAMETERS) {
         // No Bind can carry that many values (its count is an int16), so the statement could never run: refused here rather
@@ -4620,7 +4825,7 @@ public class PostgresNetworkExecutor extends Thread {
       }
 
       if (PostgresQueryLanguages.SQL.equals(query.language)
-          && PostgresQuotedIdentifierRewriter.splitStatements(statementText, sessionSettings.standardConformingStrings(), QUOTED_IDENTIFIERS)
+          && PostgresQuotedIdentifierRewriter.splitStatements(statementText, statementConformingStrings, QUOTED_IDENTIFIERS)
           .size() > 1) {
         // Only a simple query may hold several statements (issue #11483): PostgreSQL's exec_parse_message() refuses them
         // with this message, where the engine answered a syntax error pointing at the second statement
@@ -4690,7 +4895,7 @@ public class PostgresNetworkExecutor extends Thread {
         // (PQexecParams), so it is a portal like any other, except that Describe answers NoData and Execute
         // streams CopyData. The query INSIDE the COPY is what the SQL engine parses, so a syntax error in it is
         // reported here, at Parse, the way it is for a plain statement.
-        portal.copyStatement = PostgresCopyStatement.parse(portal.query);
+        portal.copyStatement = PostgresCopyStatement.parse(portal.query, portal.language, statementConformingStrings);
         if ("sql".equalsIgnoreCase(portal.language)) {
           final SQLQueryEngine sqlEngine = (SQLQueryEngine) database.getQueryEngine("sql");
           portal.sqlStatement = sqlEngine.parse(toEngineText("sql", portal.copyStatement.getQuery()), (DatabaseInternal) database);
@@ -4797,6 +5002,20 @@ public class PostgresNetworkExecutor extends Thread {
       setExtendedProtocolError();
       writeError(ERROR_SEVERITY.ERROR,
           statementErrorMessage("parsing", e, query != null ? query.language : null, query != null ? query.query : null), sqlStateFor(e));
+    }
+  }
+
+  /**
+   * Refuses a statement over the maximum length before anything here reads it: the catalog queries and the session commands are
+   * answered without the engine, which asks the same of the statements it runs. The languages the engine does not parse have no limit.
+   */
+  private void checkStatementLength(final Query query) {
+    switch (query.language.toLowerCase(Locale.ENGLISH)) {
+    case "sql", "sqlscript" -> StatementLengthLimit.checkSql(database, query.query);
+    case "cypher", "opencypher" -> StatementLengthLimit.checkCypher(database, query.query);
+    default -> {
+      // not parsed by the engine
+    }
     }
   }
 
@@ -5214,6 +5433,14 @@ public class PostgresNetworkExecutor extends Thread {
     } catch (final ServerSecurityException e) {
       shutdown = true;
       writeError(ERROR_SEVERITY.FATAL, "Credentials not valid", "28P01");
+      return false;
+    } catch (final RuntimeException e) {
+      // The context may still hold the rights read before the change: the connection ends rather than serving on them
+      shutdown = true;
+      LogManager.instance().log(this, Level.WARNING,
+          "PSQL: cannot compute the permissions of user '%s' on database '%s', closing the connection (error: %s)",
+          authenticatedUser.getName(), databaseName, e.toString());
+      writeError(ERROR_SEVERITY.FATAL, "Cannot compute the permissions of the user on the database", "42501");
       return false;
     }
   }
@@ -5710,7 +5937,9 @@ public class PostgresNetworkExecutor extends Thread {
     if (language == null || statement == null)
       return null;
     try {
-      return toEngineText(language, PostgresCopyStatement.isCopy(statement) ? PostgresCopyStatement.parse(statement).getQuery() : statement);
+      return toEngineText(language, PostgresCopyStatement.isCopy(statement) ?
+          PostgresCopyStatement.parse(statement, language, statementConformingStrings).getQuery() :
+          statement);
     } catch (final RuntimeException e) {
       // A COPY this server declines: no engine compiled anything of it
       return null;
@@ -6302,21 +6531,22 @@ public class PostgresNetworkExecutor extends Thread {
 
     if (QUOTED_IDENTIFIERS && ("sql".equals(language) || "sqlscript".equals(language)) && !isSessionCommand(queryText))
       // POSTGRES CLIENTS QUOTE IDENTIFIERS WITH DOUBLE QUOTES, WHILE ARCADEDB SQL USES BACK-TICKS (ISSUE #5369)
-      queryText = PostgresQuotedIdentifierRewriter.rewrite(queryText, sessionSettings.standardConformingStrings());
+      queryText = PostgresQuotedIdentifierRewriter.rewrite(queryText, statementConformingStrings);
 
     return new Query(language, queryText);
   }
 
   /**
-   * The text the engine of {@code language} is handed for {@code text}: for SQL, every string literal written in the form
-   * the ArcadeDB lexer decodes to the value PostgreSQL reads, under this connection's {@code standard_conforming_strings}
-   * (issue #10871). Applied where the engine is called and not in {@link #getLanguageAndQuery}: the catalog, {@code COPY}
-   * and transaction-control parsers of this module read the statement with PostgreSQL's own literal rules.
+   * The text the engine of {@code language} is handed for {@code text}: for SQL, Cypher, Gremlin and the MongoDB language, every
+   * string literal written in the form the lexer of that language decodes to the value PostgreSQL reads, under the
+   * {@code standard_conforming_strings} the text was received with (issue #10871). Applied where the engine is called and
+   * not in {@link #getLanguageAndQuery}: the catalog, {@code COPY} and transaction-control parsers of this module read the statement
+   * with PostgreSQL's own literal rules.
    */
   private String toEngineText(final String language, final String text) {
     return "sql".equalsIgnoreCase(language) || "sqlscript".equalsIgnoreCase(language) ?
-        PostgresQuotedIdentifierRewriter.toEngineLiterals(text, sessionSettings.standardConformingStrings()) :
-        text;
+        PostgresQuotedIdentifierRewriter.toEngineLiterals(text, statementConformingStrings) :
+        PostgresLanguageLiterals.toEngineLiterals(language, text, statementConformingStrings);
   }
 
   /**
@@ -6627,9 +6857,8 @@ public class PostgresNetworkExecutor extends Thread {
    * there is one rule for ending a block on both protocols. The other two flags it clears are already false
    * here: {@code executeCommand()} is the only caller and returns on {@code skipUntilSync} before reaching
    * this method, and handles {@code errorInTransaction} before reaching it - an aborted block's own
-   * COMMIT/ROLLBACK is ended either by {@code parseCommand()}'s recovery branch, when the client re-parses it, or
-   * by {@code executeCommand()}'s aborted branch, when it binds an already-prepared one (issue #8029); every other
-   * portal is answered with {@link #refuseInAbortedTransaction()}.
+   * COMMIT/ROLLBACK is run by {@code executeCommand()}'s aborted branch (issue #8029); every other portal is answered
+   * with {@link #refuseInAbortedTransaction()}.
    * <p>
    * The marker is cleared once applied. Portals outlive their Execute on purpose (a limit-hit Execute suspends and
    * the client fetches the rest through the same portal, issue #6458), so without this a second Execute of a
@@ -6792,6 +7021,17 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
+   * Refuses the Parse of a statement that does not end the aborted block. Answered, not swallowed (issue #16029): the unnamed statement
+   * is dropped first, as {@code exec_parse_message()} does, or the Bind that follows would run the one parsed before it, such as the
+   * COMMIT a client prepared in this block and never executed. A named one that is live keeps its text.
+   */
+  private void refuseParseInAbortedTransaction(final String statementName) {
+    if (statementName.isEmpty())
+      dropPreparedStatement(statementName);
+    refuseInAbortedTransaction();
+  }
+
+  /**
    * Clears every trace of a failure, called on the one event that ends a transaction block: the client's own
    * COMMIT/ROLLBACK/END. {@link #skipUntilSync} goes with the rest - the block those discarded messages belonged
    * to is over, so the statements the client sends next belong to a new one.
@@ -6823,17 +7063,19 @@ public class PostgresNetworkExecutor extends Thread {
   private static void releasePortal(final PostgresPortal portal) {
     if (portal == null)
       return;
-    closePortalCursor(portal);
-    portal.releaseHeap();
+    final boolean withRows = portal.resume();
+    if (withRows)
+      closePortalCursor(portal);
+    portal.releaseHeap(withRows);
   }
 
   /**
    * Closes the live cursor of a portal, if it has one, and ends the statement it runs (issue #6659). Never throws: it runs
    * on every way out of a portal - the end of its rows, a Close, a Bind of its name, the end of its transaction block, of
    * the connection - and a cursor that fails to close must neither keep the others open nor skip what follows it (the
-   * rollback of a dropped connection, the ReadyForQuery a Sync owes).
+   * rollback of a dropped connection, the ReadyForQuery a Sync owes). Runs on another thread for a portal that is suspended.
    */
-  private static void closePortalCursor(final PostgresPortal portal) {
+  static void closePortalCursor(final PostgresPortal portal) {
     if (portal == null || portal.cursorStatement == null)
       return;
     final ResultSet cursor = portal.cursor;
@@ -6955,7 +7197,8 @@ public class PostgresNetworkExecutor extends Thread {
    * be read whole before their columns can be announced, and this one is not.
    * <p>
    * Each fetch is admitted on its own (issue #9518) and runs as the cursor's statement (issue #9689): a cursor the client
-   * leaves idle holds no admission slot, and a cancel reaches a fetch as it reaches any statement. The command timeout is
+   * leaves idle holds no admission slot, and a cancel reaches a fetch as it reaches any statement. A large fetch is admitted again
+   * for each batch of rows, and writes each batch without a slot ({@link RowStream}). The command timeout is
    * the statement's own, taken once when it starts, as {@code arcadedb.command.timeout} documents: it keeps running while
    * the client waits between two fetches, where PostgreSQL's {@code statement_timeout} restarts with each Execute.
    */
@@ -6971,29 +7214,45 @@ public class PostgresNetworkExecutor extends Thread {
     final RunningQuery statement = portal.cursorStatement;
     final RunningQuery previous = runningStatement;
     int sent = 0;
-    final boolean more;
-    try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit();
+    boolean more;
+    Binary batch = new Binary();
+    try (final QueryAdmissionGate.Ticket admission = QueryAdmissionGate.getInstance().admit();
         final RunningQuery.Binding ignoredBinding = statement.bind();
+        final RowStream stream = new RowStream(admission, statement, "the fetch");
         final PostgresRowHeap rowHeap = new PostgresRowHeap(heap)) {
       runningStatement = statement;
-      Binary bufferData = new Binary();
       Binary bufferValues = new Binary();
-      while ((limit <= 0 || sent < limit) && cursor.hasNext()) {
-        // The engine checks a termination where it does work, and a cursor past a blocking step (an ORDER BY sorts on the
-        // first fetch) only hands out rows it already holds: checked here too, so a cancel or a termination - one that
-        // came while the client was between two fetches included - stops the rows as well as the work
-        statement.checkNotTerminated("the fetch");
-        final Result row = cursor.next();
-        if (row == null)
-          continue;
-        writeDataRow(row, portal.columns, portal.resultFormats, bufferData, bufferValues, rowHeap);
-        bufferData = reusableBuffer(bufferData);
-        bufferValues = reusableBuffer(bufferValues);
-        ++sent;
+      try {
+        // Asked with the slot still held, as it may read on
+        more = cursor.hasNext();
+        while (more && (limit <= 0 || sent < limit)) {
+          // The engine checks a termination where it does work, and a cursor past a blocking step (an ORDER BY sorts on the
+          // first fetch) only hands out rows it already holds: checked here too, so a cancel or a termination - one that
+          // came while the client was between two fetches included - stops the rows as well as the work
+          statement.checkNotTerminated("the fetch");
+          final Result row = cursor.next();
+          if (row != null) {
+            appendDataRow(row, portal.columns, portal.resultFormats, batch, bufferValues, rowHeap);
+            bufferValues = reusableBuffer(bufferValues);
+            ++sent;
+          }
+          more = cursor.hasNext();
+          // The last batch is written below
+          if (batch.position() >= COPY_FLUSH_THRESHOLD && more && (limit <= 0 || sent < limit)) {
+            stream.write(batch, false, true);
+            batch = reusableBuffer(batch);
+          }
+          rowHeap.endRow();
+        }
+      } catch (final RuntimeException e) {
+        // The rows read before the failure stand, and the ErrorResponse follows them
+        if (!statement.isTerminated())
+          stream.write(batch, false, false);
+        throw e;
       }
-      more = cursor.hasNext();
+      stream.write(batch, false, false);
     } catch (final RuntimeException | IOException e) {
-      // The rows already written stand, the ErrorResponse follows them, and the portal has nothing more to give
+      // The portal has nothing more to give
       closePortalCursor(portal);
       throw e;
     } finally {

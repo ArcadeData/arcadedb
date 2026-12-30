@@ -34,6 +34,8 @@ public class LetExpressionStep extends AbstractExecutionStep {
 
   // The value of the row being served, held on the budget: each row takes the place of the previous one, batch after batch
   private OperationHeapLimit held;
+  // The value held charged, null for none: a list this row and the next one share stays charged, and is not walked again
+  private Object             heldValue;
 
   public LetExpressionStep(final Identifier varName, final Expression expression, final CommandContext context) {
     super(context);
@@ -88,30 +90,35 @@ public class LetExpressionStep extends AbstractExecutionStep {
 
       @Override
       public void close() {
-        limit.release();
+        letGo();
         source.close();
       }
     };
   }
 
-  private static void hold(final OperationHeapLimit limit, final Object value) {
+  // Identity on purpose: the very same object is what is charged already
+  @SuppressWarnings("PMD.CompareObjectsWithEquals")
+  private void hold(final OperationHeapLimit limit, final Object value) {
     if (!limit.isCharging())
       return;
-    final long bytes = value instanceof String || value instanceof Collection<?> || value instanceof Map<?, ?> ?
-        HeapEstimator.estimate(value) :
-        0L;
-    final long target = bytes < ExpressionHeapLimit.SMALL_BYTES ? 0L : bytes;
-    final long charged = limit.getChargedBytes();
-    if (target > charged)
-      limit.charge(target - charged);
-    else if (target < charged)
-      limit.release(charged - target);
+    // A few short values are not worth accounting, as for every value an expression builds
+    final Object next = (value instanceof String || value instanceof Collection<?> || value instanceof Map<?, ?>)
+        && !ExpressionHeapLimit.isLight(value) ? value : null;
+    if (next == heldValue)
+      return;
+    limit.replace(heldValue, next);
+    heldValue = next;
+  }
+
+  private void letGo() {
+    if (held != null)
+      held.release();
+    heldValue = null;
   }
 
   @Override
   public void close() {
-    if (held != null)
-      held.release();
+    letGo();
     super.close();
   }
 

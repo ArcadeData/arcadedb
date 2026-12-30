@@ -22,6 +22,9 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.ExistingRecordsCheck;
+import com.arcadedb.database.ImmutableDocument;
+import com.arcadedb.database.IndexMaintenanceReads;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
@@ -41,6 +44,7 @@ import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageManager;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.Edge;
@@ -48,6 +52,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.columnar.ColumnarIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
@@ -65,12 +70,14 @@ import java.util.function.Predicate;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.IntPredicate;
+import java.util.function.LongSupplier;
 import java.util.logging.Level;
 
 public class LocalDocumentType implements DocumentType {
@@ -179,13 +186,20 @@ public class LocalDocumentType implements DocumentType {
   private final Set<List<String>>                   indexesWithDeferredUniqueCheck = ConcurrentHashMap.newKeySet();
   // Counted in the database's BEFORE READ listener total, so a read of a database nobody listens to skips finding the
   // registry of every record's type (issue #9997)
-  protected final RecordEventsRegistry              events;
+  // Not final for replace() alone
+  protected volatile RecordEventsRegistry           events;
   // The triggers declared ON this type (issue #10207). Kept apart from the exact-type registry above because a trigger is
   // polymorphic and a Java type listener is not: a record fires the triggers of its own type and of every super type,
   // through the lineage below. Counted in the same BEFORE READ total as the registry above
   protected final RecordEventsRegistry              triggerEvents;
   // The trigger registries a record of this type fires, stamped with the schema's types serial they were computed at
   private volatile TriggerLineage                   triggerLineage;
+  // What computes the derived properties of the records of this type, stamped with the schema's types serial it was answered at
+  private volatile DerivedPropertiesOfType          derivedProperties;
+  // #16316: whether a schema load replaced this instance. Read by every save, never set where the type is changed in place
+  private volatile boolean                          superseded;
+  // Shared with the instances that replaced this one and the ones it replaced, not final for replace() alone (issue #16329)
+  private volatile Incarnation                      incarnation         = new Incarnation(this);
   // This type and every type above it, each once, stamped with the schema's types serial it was computed at: see getLineage()
   private volatile Lineage                          lineage;
   // The declarations the records of this type are validated against, stamped with the schema's types serial: see
@@ -228,6 +242,11 @@ public class LocalDocumentType implements DocumentType {
   // Map: primary bucket id -> external bucket id. Populated lazily when the first EXTERNAL property is
   // set on the type, and persisted in schema.json under the per-type "externalBuckets" key.
   protected final Map<Integer, Integer>             externalBucketIdByPrimaryBucketId = new ConcurrentHashMap<>();
+  /**
+   * PRIMARY BUCKET ID -> NAME OF THE EXTERNAL BUCKET THE SCHEMA DECLARES FOR IT AND THE LOAD DID NOT FIND (issue #16270): kept, and saved
+   * again, so the bucket is paired once its file is back. Until then no other bucket is created in its place.
+   */
+  private final   Map<Integer, String>              missingExternalBucketByPrimaryBucketId = new ConcurrentHashMap<>();
   // Cached count of OWN properties (not inherited) currently flagged EXTERNAL. Avoids O(N) scans of
   // getPolymorphicProperties() on hot paths (cascadeDeleteExternalValues, addBucketInternal, addSuperType).
   // Maintained by LocalProperty.setExternal, dropProperty, and the schema-load path.
@@ -248,6 +267,13 @@ public class LocalDocumentType implements DocumentType {
   // threads pass the guard and call {@code schema.saveConfiguration()} twice. CAS guarantees
   // exactly one transition fires the save.
   private final AtomicBoolean                       needsRepartition                  = new AtomicBoolean(false);
+  // The sequence TransactionManager#partitioningChanged gave the last change of the way this type maps its records to its buckets
+  // (issue #16118), 0 when there was none since the type was loaded. Written under the schema's write lock
+  private volatile long                             partitioningChangeSequence;
+  // The repartitions running on this type, which lower needsRepartition when they end (issue #16118)
+  private final AtomicInteger                       repartitionsRunning               = new AtomicInteger();
+  // The commits in progress that were let through with a misplaced record because needsRepartition is raised (issue #16118)
+  private final AtomicInteger                       misplacedCommits                  = new AtomicInteger();
   // Throttle for the per-type query-time WARNING emitted when a query plan touches a type whose
   // {@code needsRepartition} is {@code true}. Same shape as the saturation throttles on
   // {@link com.arcadedb.query.QueryEngineManager} and
@@ -255,6 +281,8 @@ public class LocalDocumentType implements DocumentType {
   // 60-second window per type, initialised to 0L (not {@code Long.MIN_VALUE}) so the
   // {@code now - last} subtraction does not overflow on the first call.
   private static final long                         REPARTITION_WARN_INTERVAL_MS      = 60_000L;
+  /** How long a repartition waits for the commits it has to scan after, see {@link #beginRepartition()}. */
+  private static final long                         MISPLACED_COMMITS_TIMEOUT_MS      = 60_000L;
   private final AtomicLong                          lastRepartitionWarnMs             = new AtomicLong(0L);
   // Whether this type or a super type declares a property of a type that converts a stored String when read (issue
   // #8572), stamped with the schema's types serial it was computed at and answered only under it (issue #9997)
@@ -275,7 +303,7 @@ public class LocalDocumentType implements DocumentType {
 
   @Override
   public MutableDocument newRecord() {
-    return schema.getDatabase().newDocument(name);
+    return schema.getDatabase().newDocument(getCurrent(null).name);
   }
 
   @Override
@@ -557,7 +585,129 @@ public class LocalDocumentType implements DocumentType {
     return registries;
   }
 
+  /**
+   * One type from its creation to its drop, whatever the number of schema loads and its names. An instance an application holds reaches
+   * the current one through it without keeping the ones in between.
+   */
+  private static final class Incarnation {
+    // null once the type was dropped
+    private volatile LocalDocumentType current;
+
+    private Incarnation(final LocalDocumentType current) {
+      this.current = current;
+    }
+  }
+
   private record TriggerLineage(long serial, RecordEventsRegistry[] registries) {
+  }
+
+  /**
+   * Called by a schema load that published another instance in the place of this one. A record loaded before keeps this instance for as
+   * long as the application holds it, in this transaction or in a later one, and a save must not maintain the indexes this instance knows
+   * (issue #16316).
+   */
+  void markSuperseded() {
+    // No other instance took the place of this one: the type was dropped
+    if (incarnation.current == this)
+      incarnation.current = null;
+    superseded = true;
+  }
+
+  /** Called by a schema load once it published this instance, and before it marks the one it replaces as superseded. */
+  void markCurrent() {
+    if (incarnation.current != this)
+      incarnation.current = this;
+  }
+
+  /**
+   * The instance that answers for this type now, for a record of it with that identity, {@code null} for one that has none: this one, at
+   * the cost of a volatile read, until a schema load replaced it (issue #16329). A record whose bucket no type owns any more, and an
+   * embedded document, whose type can have no bucket, are of the type that has the name. Still this one when there is none, or when the
+   * other is of another kind, which the record cannot be.
+   */
+  public LocalDocumentType getCurrent(final RID rid) {
+    if (!superseded)
+      return this;
+    LocalDocumentType current = getSuccessor(rid);
+    if (current == null)
+      current = schema.getTypeOrNull(name);
+    return current != null && current.getClass() == getClass() ? current : this;
+  }
+
+  /**
+   * Called by a schema load on a type it is about to publish in the place of {@code replaced}. The listeners registered from Java are not
+   * in the schema document, so the load cannot restore them, and the type kept them where the DDL ran (issue #16329). The registry itself
+   * is taken over: the application unregisters through whichever instance it holds, and until the publication both have it. The replaced
+   * instance is left as it is, see {@link #markCurrent()}.
+   */
+  void replace(final LocalDocumentType replaced) {
+    events = replaced.events;
+    incarnation = replaced.incarnation;
+  }
+
+  /**
+   * The type a record that kept this instance belongs to now, {@code null} when there is none: the one that has the bucket of the record.
+   * A record that has none yet is of the type that replaced this one, whatever the number of loads since.
+   */
+  private LocalDocumentType getSuccessor(final RID rid) {
+    if (rid != null)
+      return schema.getTypeByBucketId(rid.getBucketId()) instanceof LocalDocumentType current ? current : null;
+    return incarnation.current;
+  }
+
+  /**
+   * Sets the properties of a record of this type that a module computes from the others (issue #12592), see {@link DerivedProperties}.
+   * One volatile read when no module does. The provider is asked once per change of the types or of their indexes, not per record: its
+   * answer is served only under the schema's types serial it was given at, read before asking as in {@link #getTriggerLineage()}.
+   */
+  public void applyDerivedProperties(final MutableDocument record) {
+    final DerivedProperties derived = getDerivedProperties(record.getIdentity());
+    if (derived != null)
+      derived.apply(record);
+  }
+
+  /** Whether the records of this type hold derived properties, for a writer that does not go through a {@link MutableDocument}. */
+  public boolean hasDerivedProperties() {
+    return getDerivedProperties(null) != null;
+  }
+
+  /** Whether {@code record}, which can have kept this type from before a schema load, holds derived properties. */
+  public boolean hasDerivedProperties(final Document record) {
+    return getDerivedProperties(record.getIdentity()) != null;
+  }
+
+  /** Whether one of {@code properties} is derived in the records of this type, see {@link DerivedProperties#derives}. */
+  boolean derivesAnyOf(final List<String> properties) {
+    final DerivedProperties derived = getDerivedProperties(null);
+    if (derived != null)
+      for (int i = 0; i < properties.size(); i++)
+        if (derived.derives(properties.get(i)))
+          return true;
+    return false;
+  }
+
+  private DerivedProperties getDerivedProperties(final RID rid) {
+    if (superseded) {
+      // They are computed for the indexes the write feeds, see getPolymorphicBucketIndexMaintainedInTransaction
+      final LocalDocumentType current = getSuccessor(rid);
+      if (current != this)
+        return current != null ? current.getDerivedProperties(rid) : null;
+    }
+
+    final DerivedProperties.Provider provider = schema != null ? schema.getDerivedPropertiesProvider() : null;
+    if (provider == null)
+      return null;
+
+    final long serial = schema.getTypesChangeSerial();
+    DerivedPropertiesOfType cached = derivedProperties;
+    if (cached == null || cached.serial() != serial || cached.provider() != provider) {
+      cached = new DerivedPropertiesOfType(serial, provider, provider.of(this));
+      derivedProperties = cached;
+    }
+    return cached.value();
+  }
+
+  private record DerivedPropertiesOfType(long serial, DerivedProperties.Provider provider, DerivedProperties value) {
   }
 
   /**
@@ -695,6 +845,16 @@ public class LocalDocumentType implements DocumentType {
    */
   @Override
   public DocumentType removeSuperType(final DocumentType superType) {
+    removeSuperType(superType, null);
+    return this;
+  }
+
+  /**
+   * @param undo receives what takes the removal back, for a change made of several steps, or {@code null}. Nothing when the link was
+   *             already gone, which only the lock this runs under can tell: it is then the change of another caller. Pushed before the
+   *             link is severed, because a step after that can fail (an index file that cannot be dropped)
+   */
+  private void removeSuperType(final DocumentType superType, final Deque<Runnable> undo) {
     checkForSchemaMutation();
     recordFileChanges(() -> {
       if (!superTypes.contains(superType))
@@ -717,6 +877,8 @@ public class LocalDocumentType implements DocumentType {
 
       final int position = superTypes.indexOf(former);
       final int subPosition = former.subTypes.indexOf(this);
+      if (undo != null)
+        undo.push(() -> restoreSuperType(former, position, subPosition));
       unlinkSuperType(former);
       // issue #10421: a refusal before the first sub-index is dropped puts the link back, so the statement either completes or
       // leaves the type as it found it. Nothing irreversible has happened until then: the link is the in-memory part
@@ -732,7 +894,6 @@ public class LocalDocumentType implements DocumentType {
       MaterializedViewRefresher.refreshViewsOverHierarchyChange(schema, this, former);
       return null;
     });
-    return this;
   }
 
   /** Puts back the link {@link #unlinkSuperType} severed, where it was (issue #10421). */
@@ -920,6 +1081,8 @@ public class LocalDocumentType implements DocumentType {
    */
   public void rename(final String newName) {
     checkForSchemaMutation();
+    LinkedCommit.checkNotPendingTypeInUse(schema.getDatabase(), name);
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), newName);
 
     // BEFORE A FILE MOVES: THE FILES ARE RENAMED FIRST AND THE FRAME THAT REFUSES A READ-ONLY DATABASE IS OPENED AFTER THEM, WHICH WOULD
     // HAVE MOVED THEM UNDER THE NEW NAME AND BACK IN A DIRECTORY THE HANDLE DOES NOT OWN (issue #14360)
@@ -1108,7 +1271,7 @@ public class LocalDocumentType implements DocumentType {
       schema.saveConfiguration();
       publishRename(fileManager, oldName, newName, componentNamesBefore);
       return null;
-    });
+    }, () -> schema.growthOfTypeRename(oldName, newName) + sizeOfFormerFileNames(database));
   }
 
   /**
@@ -1193,6 +1356,14 @@ public class LocalDocumentType implements DocumentType {
    * document type.
    */
   protected void collectOwnedComponentFiles(final Collection<Integer> fileIds) {
+  }
+
+  /** The schema document keeps the name each file had before a rename, with the suffixes of the component. */
+  private long sizeOfFormerFileNames(final DatabaseInternal database) {
+    long size = 0L;
+    for (final String componentName : componentNamesOfFiles(database.getFileManager()).values())
+      size += SchemaValueSize.of(componentName) + 64L;
+    return size;
   }
 
   /**
@@ -1511,13 +1682,50 @@ public class LocalDocumentType implements DocumentType {
 
     final List<DocumentType> toRemove = new ArrayList<>(superTypes);
     toRemove.removeAll(commonSuperTypes);
-    toRemove.forEach(this::removeSuperType);
 
     final List<DocumentType> toAdd = new ArrayList<>(newSuperTypes);
     toAdd.removeAll(commonSuperTypes);
-    toAdd.forEach(this::addSuperType);
+
+    // All or nothing (issue #15980): the removals run before the additions, so a refused addition - a property declared with another
+    // kind, stored records that do not meet what the new super type declares - used to leave the type without the super types it had.
+    // What this call changed is taken back before the refusal reaches the caller, the last change first, as ALTER TYPE does (#15441)
+    final Deque<Runnable> undo = new ArrayDeque<>();
+    try {
+      for (final DocumentType superType : toRemove)
+        removeSuperType(superType, undo);
+      for (final DocumentType superType : toAdd)
+        addSuperType(superType, true, false, undo);
+      // Last, when every link is accepted: a strategy a refused call had to take back would have placed the records other threads
+      // created meanwhile in buckets the strategy of the type does not look for them in
+      inheritBucketSelectionStrategyFrom(toAdd);
+    } catch (final RuntimeException refusal) {
+      while (!undo.isEmpty())
+        try {
+          undo.pop().run();
+        } catch (final RuntimeException e) {
+          LogManager.instance().log(this, Level.SEVERE,
+              "The new super types of type '%s' were refused (%s) and one of the changes already applied could not be taken back: check "
+                  + "the super types of the type", e, name, refusal.getMessage());
+          refusal.addSuppressed(e);
+        }
+      throw refusal;
+    }
 
     return this;
+  }
+
+  /**
+   * Gives this type the bucket selection strategy that linking {@code added} one by one would have left it with, assigned once: the
+   * last super type with a strategy of another name wins. A strategy in front of it, which the type would not keep, is not judged.
+   */
+  private void inheritBucketSelectionStrategyFrom(final List<DocumentType> added) {
+    final BucketSelectionStrategy current = bucketSelectionStrategy;
+    BucketSelectionStrategy inherited = current;
+    for (final DocumentType superType : added)
+      if (superTypes.contains(superType) && !superType.getBucketSelectionStrategy().getName().equalsIgnoreCase(inherited.getName()))
+        inherited = superType.getBucketSelectionStrategy();
+    if (inherited != current)
+      setBucketSelectionStrategy(inherited.copy());
   }
 
   /**
@@ -1570,6 +1778,9 @@ public class LocalDocumentType implements DocumentType {
    */
   public LocalDocumentType setAliases(final Set<String> aliases) {
     checkForSchemaMutation();
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
+    for (final String alias : aliases)
+      LinkedCommit.checkNotPendingType(schema.getDatabase(), alias);
 
     return recordFileChanges(() -> {
       final Set<String> previousAliases = this.aliases;
@@ -1609,7 +1820,7 @@ public class LocalDocumentType implements DocumentType {
       // instanceOf() either sees the whole previous set or the whole new one.
       this.aliases = Set.copyOf(aliases);
       return this;
-    });
+    }, () -> sizeOfNames(aliases) - sizeOfNames(this.aliases));
   }
 
   /**
@@ -2035,8 +2246,9 @@ public class LocalDocumentType implements DocumentType {
       forgetUnrestorableProperty(propertyName);
       // AFTER THE PROPERTY IS VISIBLE: AN ANSWER DERIVED FROM THE PROPERTIES BEFORE IT IS NEVER SERVED AGAIN (#9997)
       schema.typesChanged();
+      property.declared();
       return property;
-    });
+    }, () -> sizeOfNewProperty(propertyName, ofType));
   }
 
   /**
@@ -2122,7 +2334,7 @@ public class LocalDocumentType implements DocumentType {
 
         dropProperty(propertyName);
         return createProperty(propertyName, propertyType, ofType);
-      });
+      }, () -> sizeOfNewProperty(propertyName, ofType) - sizeOfProperty(propertyName));
     }
     return createProperty(propertyName, propertyType, ofType);
   }
@@ -2361,7 +2573,7 @@ public class LocalDocumentType implements DocumentType {
     return recordFileChanges(() -> {
       checkPropertyCanBeDropped(propertyName, List.of());
       return removeProperty(propertyName);
-    });
+    }, () -> -sizeOfProperty(propertyName));
   }
 
   /**
@@ -2409,7 +2621,7 @@ public class LocalDocumentType implements DocumentType {
 
       removeProperty(propertyName);
       return indexNames;
-    });
+    }, () -> -sizeOfProperty(propertyName));
   }
 
   /** Removes the property, once {@link #checkPropertyCanBeDropped} let it go. Runs inside a {@link #recordFileChanges} frame. */
@@ -2551,12 +2763,14 @@ public class LocalDocumentType implements DocumentType {
       properties.remove(propertyName);
       properties.put(newPropertyName, renamed);
       schema.typesChanged();
+      // a declaration the values under the new name were not held to
+      renamed.declared();
       if (propertiesWithDefaultDefined.get().contains(propertyName)) {
         setPropertyHasDefault(propertyName, false);
         setPropertyHasDefault(newPropertyName, true);
       }
       return renamed;
-    });
+    }, () -> SchemaValueSize.of(newPropertyName) - SchemaValueSize.of(propertyName));
   }
 
   /**
@@ -2685,16 +2899,18 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public DocumentType addBucket(final Bucket bucket) {
     checkForSchemaMutation();
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
     recordFileChanges(() -> {
       addBucketInternal(bucket);
       return null;
-    });
+    }, () -> SchemaDocumentSize.PROPERTY_SIZE + 3L * SchemaValueSize.of(bucket.getName()) + sizeOfIndexesOn(this, 1));
     return this;
   }
 
   @Override
   public DocumentType removeBucket(final Bucket bucket) {
     checkForSchemaMutation();
+    LinkedCommit.checkNotPendingTypeInUse(schema.getDatabase(), name);
     // A BUCKET OF NO TYPE IS GOVERNED BY NO TYPE'S PERMISSIONS: DETACHING ONE THAT HOLDS RECORDS MUST NOT OPEN THEM. A DROP OF
     // THE TYPE DETACHES ITS BUCKETS TO DROP THEM, RECORDS AND ALL, SO IT OPENS NOTHING
     recordFileChanges(() -> {
@@ -2782,6 +2998,107 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
+   * Called where the mapping of the records to the buckets changes, under the schema's write lock. The transactions still open that
+   * created records of this type cannot be seen from here: each of them compares this at its commit (issue #16118).
+   */
+  private void partitioningChanged() {
+    partitioningChangeSequence = ((DatabaseInternal) schema.getDatabase()).getTransactionManager().partitioningChanged();
+  }
+
+  /** The sequence of the last change of the partitioning of this type, see {@code TransactionManager#partitioningChanged()}. */
+  public long getPartitioningChangeSequence() {
+    return partitioningChangeSequence;
+  }
+
+  /**
+   * Whether the record {@code rid}, created by the transaction of the calling thread, is where the partitioning of this type puts it
+   * now: always for a type that is not partitioned.
+   *
+   * @param queued the update of the record the commit is going to write, null when there is none: the record is then read from the pages
+   *               of the transaction, as the commit leaves it, and not from an object that can hold values never saved. No permission is
+   *               asked, because the record is given to nobody: who creates a record may not read it
+   */
+  public boolean isInItsBucket(final RID rid, final Document queued) {
+    if (!(bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy))
+      return true;
+    if (!bucketIds.contains(rid.getBucketId()))
+      return false;
+
+    final boolean[] inItsBucket = new boolean[1];
+    final DatabaseInternal database = (DatabaseInternal) schema.getDatabase();
+    IndexMaintenanceReads.runWithoutPermissions(database, () -> {
+      final Document record = queued != null ? queued : IndexBuildCallerChanges.readDocument(database, null, rid);
+      // The bucket can have moved here from another type, whose record this strategy knows nothing of
+      inItsBucket[0] = record == null || equals(record.getType()) && getBucketIdByRecord(record, false).getFileId() == rid.getBucketId();
+    });
+    return inItsBucket[0];
+  }
+
+  /**
+   * Asked by a commit that has a misplaced record, under the database read lock: it can go on while {@code needsRepartition} is raised,
+   * because no lookup is pruned, but not while a repartition runs, which lowers the flag at its end and can have passed the bucket
+   * already (issue #16118). One that is let through calls {@link #misplacedCommitEnded()} when its transaction ends.
+   */
+  public boolean admitMisplacedCommit() {
+    if (!needsRepartition.get() || repartitionsRunning.get() > 0)
+      return false;
+    misplacedCommits.incrementAndGet();
+    return true;
+  }
+
+  public void misplacedCommitEnded() {
+    misplacedCommits.decrementAndGet();
+  }
+
+  /**
+   * Starts a repartition of the records of this type. From here to {@link #endRepartition} no transaction commits a misplaced record,
+   * and the commits {@link #admitMisplacedCommit() let through} before are over when this returns: the scan that follows finds their
+   * records (issue #16118). To call outside a transaction.
+   *
+   * @return what {@link #completeRepartition} takes
+   */
+  public long beginRepartition() {
+    // Under the write lock, so a commit is either let through before, and counted, or finds the repartition running
+    final long sequence = ((DatabaseInternal) schema.getDatabase()).executeInWriteLock(() -> {
+      repartitionsRunning.incrementAndGet();
+      return partitioningChangeSequence;
+    });
+    try {
+      // Not under the lock: the commit of an HA leader goes on without it, and takes it again to end
+      final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(MISPLACED_COMMITS_TIMEOUT_MS);
+      while (misplacedCommits.get() > 0) {
+        if (System.nanoTime() - deadline >= 0)
+          throw new NeedRetryException("Cannot repartition type '" + name + "': " + misplacedCommits.get()
+              + " transaction(s) that wrote to it are still being committed. Please retry");
+        Thread.sleep(1);
+      }
+      return sequence;
+    } catch (final InterruptedException e) {
+      repartitionsRunning.decrementAndGet();
+      Thread.currentThread().interrupt();
+      throw new SchemaException("Interrupted while starting the repartition of type '" + name + "'", e);
+    } catch (final RuntimeException | Error e) {
+      repartitionsRunning.decrementAndGet();
+      throw e;
+    }
+  }
+
+  /**
+   * Lowers {@code needsRepartition} once the repartition moved every record it found to its bucket, unless the partitioning changed
+   * again since {@link #beginRepartition()} returned {@code sequence}: the records moved before that change are misplaced again.
+   */
+  public void completeRepartition(final long sequence) {
+    if (needsRepartition.get())
+      schema.<Boolean>recordFileChanges(
+          () -> partitioningChangeSequence == sequence && needsRepartition.compareAndSet(true, false));
+  }
+
+  /** Ends what {@link #beginRepartition()} started, whatever its outcome. */
+  public void endRepartition() {
+    repartitionsRunning.decrementAndGet();
+  }
+
+  /**
    * Throttled because the planner calls this on every prunable query against a stale type;
    * without throttling a single workload can produce thousands of duplicate WARNING lines/sec.
    */
@@ -2866,13 +3183,15 @@ public class LocalDocumentType implements DocumentType {
     // LocalSchema right after this call, and {@code hasAnyRecord()} would walk every bucket
     // and call {@code count()} (per-bucket I/O) producing a value that's about to be
     // overwritten anyway.
-    if (!schema.isReadingFromFile()
-        && selectionStrategy instanceof PartitionedBucketSelectionStrategy newPartitioned
-        && partitionShapeChanged(previous, newPartitioned)
-        && hasAnyRecord())
-      // The typed setter, so the flag moves the same way at every site that mutates it. Nested in the enclosing
-      // recording session, which saves it with the strategy.
-      setNeedsRepartition(true);
+    if (selectionStrategy instanceof PartitionedBucketSelectionStrategy newPartitioned
+        && partitionShapeChanged(previous, newPartitioned)) {
+      // Also on a load: a schema read again replaces the types under the transactions still open
+      partitioningChanged();
+      if (!schema.isReadingFromFile() && hasAnyRecord())
+        // The typed setter, so the flag moves the same way at every site that mutates it. Nested in the enclosing
+        // recording session, which saves it with the strategy.
+        setNeedsRepartition(true);
+    }
 
     return this;
   }
@@ -3162,6 +3481,7 @@ public class LocalDocumentType implements DocumentType {
   private synchronized void refreshOwnIndexes() {
     ownIndexesWithColumnar =
         columnarIndexesByProperties.isEmpty() && fullTextIndexesByProperties.isEmpty() ? null : combinedOwnIndexes();
+    schema.typesChanged();
   }
 
   @Override
@@ -3200,9 +3520,19 @@ public class LocalDocumentType implements DocumentType {
     return result;
   }
 
-  /** Same lists as {@link #getPolymorphicBucketIndexByBucketId} with no filter, kept without the COLUMNAR indexes. */
+  /**
+   * Same lists as {@link #getPolymorphicBucketIndexByBucketId} with no filter, kept without the COLUMNAR indexes. The indexes a write has
+   * to feed are the ones of the schema as it is, so a type a schema load replaced answers with the ones of its successor (issue #16316).
+   */
   @Override
   public List<IndexInternal> getPolymorphicBucketIndexMaintainedInTransaction(final int bucketId) {
+    if (superseded) {
+      final DocumentType current = schema.getTypeByBucketId(bucketId);
+      if (current != this)
+        // null when no type has the bucket any more: the indexes of the type it left dropped their part of it
+        return current != null ? current.getPolymorphicBucketIndexMaintainedInTransaction(bucketId) : Collections.emptyList();
+    }
+
     final List<IndexInternal> r = maintainedIndexesByBucket.get(bucketId);
     if (superTypes.isEmpty())
       return r == null ? Collections.emptyList() : Collections.unmodifiableList(r);
@@ -3280,11 +3610,41 @@ public class LocalDocumentType implements DocumentType {
    */
   private TypeIndex ownIndexOfFamily(final List<String> properties, final Schema.INDEX_TYPE family) {
     final boolean fullText = family == Schema.INDEX_TYPE.FULL_TEXT;
-    final TypeIndex inKeyMap = indexesByProperties.get(properties);
-    if (inKeyMap != null && (inKeyMap.getType() == Schema.INDEX_TYPE.FULL_TEXT) == fullText)
-      return inKeyMap;
-    final TypeIndex inFullTextMap = fullTextIndexesByProperties.get(properties);
-    return inFullTextMap != null && fullText ? inFullTextMap : null;
+    // No lock is held: a drop can take what was just read, and it moves a FULL_TEXT index from its own map back to the key map, so
+    // both are read again when that happened. Bounded, so a wrapper a failed drop left behind cannot hold the caller
+    for (int attempt = 0; attempt < 3; attempt++) {
+      final TypeIndex inKeyMap = indexesByProperties.get(properties);
+      boolean goingAway = false;
+      if (inKeyMap != null)
+        try {
+          // read once: a drop can take the last bucket index away between two reads
+          final Schema.INDEX_TYPE type = inKeyMap.getType();
+          if (type == null && inKeyMap.isDropping())
+            goingAway = true;
+          else if ((type == Schema.INDEX_TYPE.FULL_TEXT) == fullText)
+            return inKeyMap;
+        } catch (final StaleIndexException e) {
+          goingAway = true;
+        }
+      final TypeIndex inFullTextMap = fullText ? fullTextIndexesByProperties.get(properties) : null;
+      if (inFullTextMap != null && !isGoingAway(inFullTextMap))
+        return inFullTextMap;
+      if (!goingAway && indexesByProperties.get(properties) == inKeyMap)
+        break;
+    }
+    return null;
+  }
+
+  /**
+   * Whether {@code index} is dropped, or is being dropped and has no bucket index left, so that it cannot say what it is. A new index
+   * has no bucket index either until the first one is added: it is not dropping, and is there.
+   */
+  private static boolean isGoingAway(final TypeIndex index) {
+    try {
+      return index.getType() == null && index.isDropping();
+    } catch (final StaleIndexException e) {
+      return true;
+    }
   }
 
   @Override
@@ -3319,8 +3679,9 @@ public class LocalDocumentType implements DocumentType {
     if (family == Schema.INDEX_TYPE.FULL_TEXT)
       return fullTextIndexesByProperties;
     // a key index next to a FULL_TEXT index that came first: the key index is the one every reader of the key map expects
-    indexesByProperties.remove(properties, inKeyMap);
+    // in its new map before it leaves the old one: a lookup takes no lock and must find it in one of the two
     fullTextIndexesByProperties.put(properties, inKeyMap);
+    indexesByProperties.remove(properties, inKeyMap);
     refreshOwnIndexes();
     return indexesByProperties;
   }
@@ -3344,9 +3705,17 @@ public class LocalDocumentType implements DocumentType {
   public static String defaultIndexName(final Schema schema, final String typeName, final List<String> propertyNames,
       final Schema.INDEX_TYPE family) {
     final String derived = defaultIndexName(typeName, propertyNames, family);
-    if (family == Schema.INDEX_TYPE.COLUMNAR || !schema.existsIndex(derived))
+    if (family == Schema.INDEX_TYPE.COLUMNAR)
       return derived;
-    final Schema.INDEX_TYPE takenBy = schema.getIndexByName(derived).getType();
+    final Schema.INDEX_TYPE takenBy;
+    try {
+      if (!schema.existsIndex(derived))
+        return derived;
+      takenBy = schema.getIndexByName(derived).getType();
+    } catch (final SchemaException | StaleIndexException e) {
+      // dropped by another session while it was looked up, which no lock prevents: the name is free
+      return derived;
+    }
     if (takenBy == Schema.INDEX_TYPE.COLUMNAR || (takenBy == Schema.INDEX_TYPE.FULL_TEXT) == (family == Schema.INDEX_TYPE.FULL_TEXT))
       return derived;
     return derived + "_" + (family == Schema.INDEX_TYPE.FULL_TEXT ? "fulltext" : family.name().toLowerCase(Locale.ROOT));
@@ -3600,6 +3969,9 @@ public class LocalDocumentType implements DocumentType {
     // ADD AS SUB-INDEX
     propIndex.addIndexOnBucket(index);
     this.bucketSelectionStrategy.setType(this);
+    // AFTER THE INDEX IS VISIBLE, WITH THE SUB-INDEX THAT TELLS WHETHER IT IS UNIQUE: AN ANSWER DERIVED FROM THE INDEXES BEFORE IT IS
+    // NEVER SERVED AGAIN (#12592)
+    schema.typesChanged();
   }
 
   /**
@@ -3619,8 +3991,9 @@ public class LocalDocumentType implements DocumentType {
     // Treat a stale entry as if it weren't there: mint a fresh wrapper so the new bucket index
     // can attach.
     // isDropped(), not isValid(): an index this call is completing bucket by bucket lacks the bucket indexes not attached yet,
-    // which isValid() reports, and must not be thrown away for it
-    if (propIndex != null && propIndex.isDropped()) {
+    // which isValid() reports, and must not be thrown away for it. A wrapper a failed drop left with no bucket index is not found by
+    // the lookups, so it must not take the new bucket indexes: its dropping flag would keep them from answering queries
+    if (propIndex != null && (propIndex.isDropped() || propIndex.isDropping() && propIndex.getIndexesOnBuckets().length == 0)) {
       indexes.remove(propertyList);
       refreshOwnIndexes();
       schema.removeIndexDuringLoad(propIndex.getName());
@@ -3661,9 +4034,12 @@ public class LocalDocumentType implements DocumentType {
     final List<String> keyOfRemoved = removeByIdentityFromKeyMap(index);
     if (keyOfRemoved != null) {
       // the FULL_TEXT index that sat next to the dropped key index takes the key map back, where it is found when it is alone
-      final TypeIndex fullText = fullTextIndexesByProperties.remove(keyOfRemoved);
-      if (fullText != null)
+      // in its new map before it leaves the old one: a lookup takes no lock and must find it in one of the two
+      final TypeIndex fullText = fullTextIndexesByProperties.get(keyOfRemoved);
+      if (fullText != null) {
         indexesByProperties.putIfAbsent(keyOfRemoved, fullText);
+        fullTextIndexesByProperties.remove(keyOfRemoved, fullText);
+      }
       refreshOwnIndexes();
     } else if (removeByIdentity(columnarIndexesByProperties, index) || removeByIdentity(fullTextIndexesByProperties, index))
       refreshOwnIndexes();
@@ -3736,9 +4112,8 @@ public class LocalDocumentType implements DocumentType {
     // there's nothing to repartition - flagging would prompt a no-op rebuild).
     // What a refused attach puts back, below: the detach that undoes it flags the type as an attach does
     final boolean needsRepartitionBefore = needsRepartition.get();
-    final boolean partitionedAndPopulated = bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy
-        && !buckets.isEmpty()
-        && hasAnyRecord();
+    final boolean partitioned = bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy && !buckets.isEmpty();
+    final boolean partitionedAndPopulated = partitioned && hasAnyRecord();
 
     buckets = CollectionUtils.addToUnmodifiableList(buckets, bucket);
     cachedPolymorphicBuckets = CollectionUtils.addToUnmodifiableList(cachedPolymorphicBuckets, bucket);
@@ -3759,6 +4134,8 @@ public class LocalDocumentType implements DocumentType {
 
     bucketSelectionStrategy.setType(this);
 
+    if (partitioned)
+      partitioningChanged();
     if (partitionedAndPopulated)
       // Use the typed setter so the schema-save-on-transition contract fires consistently with
       // every other site that mutates this flag (see setNeedsRepartition Javadoc).
@@ -3857,6 +4234,31 @@ public class LocalDocumentType implements DocumentType {
     return !externalBucketIdByPrimaryBucketId.isEmpty();
   }
 
+  /** The external buckets the schema declares for this type and the load did not find, by name. A copy, empty in a healthy database. */
+  public Collection<String> getMissingExternalBuckets() {
+    return missingExternalBucketByPrimaryBucketId.isEmpty() ?
+        Collections.emptySet() :
+        new TreeSet<>(missingExternalBucketByPrimaryBucketId.values());
+  }
+
+  /** The name of the external bucket declared for the bucket {@code primaryBucketId} and not found by the load, or null. */
+  public String getMissingExternalBucketFor(final int primaryBucketId) {
+    return missingExternalBucketByPrimaryBucketId.get(primaryBucketId);
+  }
+
+  /** The external buckets paired with the buckets of this type. A copy. */
+  public List<LocalBucket> getExternalBuckets() {
+    if (externalBucketIdByPrimaryBucketId.isEmpty())
+      return Collections.emptyList();
+    final List<LocalBucket> result = new ArrayList<>(externalBucketIdByPrimaryBucketId.size());
+    for (final Integer externalBucketId : externalBucketIdByPrimaryBucketId.values()) {
+      final LocalBucket external = schema.getBucketById(externalBucketId, false);
+      if (external != null)
+        result.add(external);
+    }
+    return result;
+  }
+
   public void ensureExternalBuckets() {
     for (final Bucket b : buckets)
       ensureExternalBucketFor((LocalBucket) b);
@@ -3871,6 +4273,18 @@ public class LocalDocumentType implements DocumentType {
   }
 
   private void ensureExternalBucketFor(final LocalBucket primary) {
+    // THE DECLARED BUCKET EXISTS, ITS FILE WAS NOT FOUND: AN EMPTY ONE IN ITS PLACE WOULD READ EVERY VALUE AS null, AND WOULD TAKE THE NAME
+    // AND POSSIBLY THE FILE ID FROM IT, SO THE DATABASE WOULD NOT OPEN ONCE THE FILE IS BACK (issue #16270)
+    if (missingExternalBucketByPrimaryBucketId.containsKey(primary.getFileId()))
+      return;
+    if (schema.getDatabase().getMode() == ComponentFile.MODE.READ_ONLY
+        && !externalBucketIdByPrimaryBucketId.containsKey(primary.getFileId())
+        && schema.lookupBucket(InternalBucketNaming.externalPropertyBucketName(primary.getName())) == null) {
+      // A READ-ONLY OPEN CREATES NO FILE
+      externalBucketNotFound(primary, InternalBucketNaming.externalPropertyBucketName(primary.getName()));
+      return;
+    }
+
     // Atomic check-and-create: two threads racing through ensureExternalBuckets()/addBucketInternal() must not
     // both attempt to allocate the paired _ext bucket and trip schema.createBucket's "already exists" guard.
     final Integer externalBucketId = externalBucketIdByPrimaryBucketId.computeIfAbsent(primary.getFileId(), pid -> {
@@ -3937,6 +4351,9 @@ public class LocalDocumentType implements DocumentType {
    * {@code implicitTx == true} path, after committing its own transaction, so both preconditions are met.
    * Any new caller MUST honour both, or restructure to take a schema-level write lock that blocks inserts
    * for the duration of the count-then-drop sequence.
+   * <p>
+   * With an external bucket that was not found when the database was opened, every record of its primary bucket is read, up to the first
+   * that still points to it.
    */
   public void reclaimEmptyExternalBuckets() {
     // Fail-fast on precondition #1 from the javadoc. A no-op return would silently mask the bug; throwing
@@ -3962,6 +4379,11 @@ public class LocalDocumentType implements DocumentType {
               + schema.getDatabase().getName() + "'. Queued record updates have not flushed yet, so the"
               + " count() check could miss records about to land in the bucket and we'd drop it under them."
               + " Commit (or rollback) the active transaction before calling reclaimEmptyExternalBuckets().");
+    // A BUCKET THAT WAS NOT FOUND IS GIVEN UP ONLY WHEN NO RECORD POINTS TO IT ANY MORE (ISSUE #16270). THE RECORDS ARE ASKED, NOT THE
+    // REBUILD: IT DOES NOT REACH A DETACHED BUCKET, AND GOES ON PAST A RECORD IT COULD NOT WRITE
+    for (final Integer primaryBucketId : missingExternalBucketByPrimaryBucketId.keySet())
+      if (!hasUnreadableExternalValues(primaryBucketId))
+        missingExternalBucketByPrimaryBucketId.remove(primaryBucketId);
     final List<Integer> toDrop = new ArrayList<>();
     for (final Map.Entry<Integer, Integer> entry : externalBucketIdByPrimaryBucketId.entrySet()) {
       final LocalBucket extBucket = schema.getBucketById(entry.getValue(), false);
@@ -3992,6 +4414,63 @@ public class LocalDocumentType implements DocumentType {
     });
   }
 
+  /** Whether a record of the bucket cannot be read whole, as one with a value in an external bucket that was not found cannot. */
+  private boolean hasUnreadableExternalValues(final int primaryBucketId) {
+    final LocalBucket primary = schema.getBucketById(primaryBucketId, false);
+    if (primary == null)
+      return false;
+    final DatabaseInternal database = (DatabaseInternal) schema.getDatabase();
+    final AtomicBoolean unreadable = new AtomicBoolean();
+    database.begin();
+    try {
+      primary.scan((rid, view) -> {
+        // A DAMAGED RECORD IS READ WITHOUT AN ERROR, AND CAN STILL POINT TO THE BUCKET
+        final String[] damage = new String[1];
+        ((ImmutableDocument) database.getRecordFactory().newImmutableRecord(database, this, rid, view, null)).toMapReportingDamage(damage);
+        if (damage[0] == null)
+          return true;
+        unreadable.set(true);
+        return false;
+      }, (rid, exception) -> {
+        unreadable.set(true);
+        return false;
+      });
+    } catch (final SecurityException e) {
+      // NOT ALLOWED TO LOOK
+      return true;
+    } finally {
+      database.rollback();
+    }
+    return unreadable.get();
+  }
+
+  /**
+   * Keeps the declaration of an external bucket whose file was not found. Usually arcadedb.externalPropertyBucketPath is not set, or
+   * names another directory than the one the bucket was created in: the mismatch is reported here, and by every read and write of a
+   * value of the bucket.
+   */
+  private void externalBucketNotFound(final LocalBucket primary, final String externalName) {
+    missingExternalBucketByPrimaryBucketId.put(primary.getFileId(), externalName);
+    LogManager.instance().log(this, Level.SEVERE,
+        """
+        Cannot find external bucket '%s' for type '%s' primary bucket '%s'. If the bucket was tiered to a \
+        secondary path, set 'arcadedb.externalPropertyBucketPath' to the same value used at creation \
+        time before reopening the database. EXTERNAL property reads and writes on this type will fail until fixed.""",
+        null, externalName, name, primary.getName());
+  }
+
+  /** True when a bucket holding EXTERNAL values is not in the directory of the database, or was not found: an open can miss it. */
+  boolean keepsExternalBucketsElsewhere() {
+    if (!missingExternalBucketByPrimaryBucketId.isEmpty())
+      return true;
+    if (externalBucketIdByPrimaryBucketId.isEmpty())
+      return false;
+    for (final LocalBucket external : getExternalBuckets())
+      if (!ExternalBucketFiles.isInDirectory(external.getOSFile(), schema.getDatabase().getDatabasePath()))
+        return true;
+    return false;
+  }
+
   /**
    * Re-applies EXTERNAL_PROPERTY purpose (transient on {@link LocalBucket}) and rebuilds the map from JSON at
    * load time. After processing the JSON-driven entries, runs a name-based heuristic sweep over this type's
@@ -4004,6 +4483,7 @@ public class LocalDocumentType implements DocumentType {
    */
   void restoreExternalBuckets(final Map<String, String> primaryNameToExternalName) {
     externalBucketIdByPrimaryBucketId.clear();
+    missingExternalBucketByPrimaryBucketId.clear();
     schema.bucketMembershipChanged();
     for (final Map.Entry<String, String> entry : primaryNameToExternalName.entrySet()) {
       final LocalBucket primary = schema.lookupBucket(entry.getKey());
@@ -4015,15 +4495,7 @@ public class LocalDocumentType implements DocumentType {
         continue;
       }
       if (external == null) {
-        // Tiered bucket file not found: usually means arcadedb.externalPropertyBucketPath is unset on this restart
-        // but was set when the bucket was created. Reads of EXTERNAL properties for records in this primary
-        // bucket would silently fail - so we surface the configuration mismatch loudly and explicitly.
-        LogManager.instance().log(this, Level.SEVERE,
-            """
-            Cannot find external bucket '%s' for type '%s' primary bucket '%s'. If the bucket was tiered to a \
-            secondary path, set 'arcadedb.externalPropertyBucketPath' to the same value used at creation \
-            time before reopening the database. EXTERNAL property reads on this type will fail until fixed.""",
-            null, entry.getValue(), name, entry.getKey());
+        externalBucketNotFound(primary, entry.getValue());
         continue;
       }
       external.setPurpose(LocalBucket.Purpose.EXTERNAL_PROPERTY);
@@ -4090,8 +4562,11 @@ public class LocalDocumentType implements DocumentType {
     // also invalidates the modulus. Skip on an empty type so a no-op rebuild isn't requested
     // and a needless schema save isn't triggered. Use the typed setter so the
     // schema-save-on-transition contract fires consistently (see setNeedsRepartition Javadoc).
-    if (bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy && hasAnyRecord())
-      setNeedsRepartition(true);
+    if (bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy) {
+      partitioningChanged();
+      if (hasAnyRecord())
+        setNeedsRepartition(true);
+    }
 
     buckets = CollectionUtils.removeFromUnmodifiableList(buckets, bucket);
     cachedPolymorphicBuckets = CollectionUtils.removeFromUnmodifiableList(cachedPolymorphicBuckets, bucket);
@@ -4219,12 +4694,26 @@ public class LocalDocumentType implements DocumentType {
     checkForSchemaMutation();
     if (SchemaValueNesting.isTooDeep(value))
       throw SchemaValueNesting.refusal("the custom value '" + key + "' of type '" + name + "'");
+    requireCustomValueSize(key, value);
     return recordFileChanges(() -> {
+      // Again under the lock: the value it replaces may be another one by now
+      requireCustomValueSize(key, value);
       final Map<String, Object> copy = new HashMap<>(custom);
       final Object previous = value == null ? copy.remove(key) : copy.put(key, value);
       custom = Collections.unmodifiableMap(copy);
       return previous;
-    });
+    }, () -> SchemaValueSize.ofEntry(key, value) - SchemaValueSize.ofEntry(key, custom.get(key)));
+  }
+
+  /** Not for the load: a value a schema file already holds is restored as it is, whatever its size. */
+  private void requireCustomValueSize(final String key, final Object value) {
+    if (!schema.isReadingFromFile())
+      SchemaValueSize.requireWithinLimit("the custom value '" + key + "' of type '" + name + "'", key, value, custom.get(key));
+  }
+
+  /** What setting {@code values}, a null value removing its key, adds to the schema document, negative when it removes some. */
+  long growthOfCustomValues(final Map<String, Object> values) {
+    return AbstractProperty.growthOfCustomValues(custom, values);
   }
 
   /**
@@ -4239,12 +4728,31 @@ public class LocalDocumentType implements DocumentType {
     for (final Map.Entry<String, Object> entry : values.entrySet())
       if (SchemaValueNesting.isTooDeep(entry.getValue()))
         throw SchemaValueNesting.refusal("the custom value '" + entry.getKey() + "' of type '" + name + "'");
+    for (final Map.Entry<String, Object> entry : values.entrySet())
+      requireCustomValueSize(entry.getKey(), entry.getValue());
+    putCustomValues(values, true);
+  }
+
+  /**
+   * As {@link #setCustomValues}, for values the type had before a statement that is taken back: they are not checked again, because
+   * one a database already held can be larger or nested deeper than a new one may be.
+   */
+  public void restoreCustomValues(final Map<String, Object> values) {
+    checkForSchemaMutation();
+    putCustomValues(values, false);
+  }
+
+  private void putCustomValues(final Map<String, Object> values, final boolean checkSize) {
     if (values.isEmpty())
       return;
     recordFileChanges(() -> {
+      if (checkSize)
+        // Again under the lock: the values they replace may be others by now
+        for (final Map.Entry<String, Object> entry : values.entrySet())
+          requireCustomValueSize(entry.getKey(), entry.getValue());
       custom = AbstractProperty.withCustomValues(custom, values);
       return null;
-    });
+    }, () -> growthOfCustomValues(values));
   }
 
   @Override
@@ -4282,7 +4790,7 @@ public class LocalDocumentType implements DocumentType {
 
     type.put("buckets", buckets);
 
-    if (!externalBucketIdByPrimaryBucketId.isEmpty()) {
+    if (!externalBucketIdByPrimaryBucketId.isEmpty() || !missingExternalBucketByPrimaryBucketId.isEmpty()) {
       // PRIMARY BUCKET NAME -> EXTERNAL BUCKET NAME. NAMES (NOT IDS) ARE PERSISTED FOR HUMAN READABILITY AND
       // BECAUSE FILE IDS CAN BE REMAPPED ON FILE MIGRATION (LocalSchema.migratedFileIds).
       // NAME DEPENDENCY: this serialised mapping is keyed by string. ArcadeDB does not currently expose a
@@ -4301,6 +4809,12 @@ public class LocalDocumentType implements DocumentType {
         final LocalBucket external = schema.getBucketById(e.getValue(), false);
         if (primary != null && external != null)
           extBucketNames.put(primary.getName(), external.getName());
+      }
+      // The ones the load did not find stay declared, or the next save would drop them for good (issue #16270)
+      for (final Map.Entry<Integer, String> e : missingExternalBucketByPrimaryBucketId.entrySet()) {
+        final LocalBucket primary = schema.getBucketById(e.getKey(), false);
+        if (primary != null)
+          extBucketNames.put(primary.getName(), e.getValue());
       }
       type.put("externalBuckets", new JSONObject(extBucketNames));
     }
@@ -4377,12 +4891,61 @@ public class LocalDocumentType implements DocumentType {
     return type;
   }
 
+  /** The family is part of it: a type holds one index per family on the same properties, and neither replaces the other. */
   private static String bucketAndProperties(final JSONObject indexJSON) {
-    return indexJSON.getString("bucket", "") + "|" + indexJSON.getJSONArray("properties", new JSONArray()).toString();
+    final String kind = indexJSON.getString("type", "");
+    final String family = kind.equalsIgnoreCase(Schema.INDEX_TYPE.COLUMNAR.name())
+        || kind.equalsIgnoreCase(Schema.INDEX_TYPE.FULL_TEXT.name()) ? kind : "";
+    return indexJSON.getString("bucket", "") + "|" + family + "|" + indexJSON.getJSONArray("properties", new JSONArray());
   }
 
   protected <RET> RET recordFileChanges(final Callable<Object> callback) {
     return schema.recordFileChanges(callback);
+  }
+
+  /** @param documentGrowth see {@link LocalSchema#recordFileChanges(Callable, LongSupplier)} */
+  protected <RET> RET recordFileChanges(final Callable<Object> callback, final LongSupplier documentGrowth) {
+    return schema.recordFileChanges(callback, documentGrowth);
+  }
+
+  /** The mappings {@link #ensureExternalBucketsRecursive} adds, for the buckets of this type and of the ones below it that have none. */
+  long sizeOfMissingExternalBuckets() {
+    long size = missingExternalBuckets();
+    for (final DocumentType sub : TypeHierarchy.allSubTypes(this))
+      size += ((LocalDocumentType) sub).missingExternalBuckets();
+    return size;
+  }
+
+  private long missingExternalBuckets() {
+    long size = 0L;
+    for (final Bucket bucket : buckets)
+      if (!externalBucketIdByPrimaryBucketId.containsKey(bucket.getFileId()))
+        size += 2L * SchemaValueSize.of(bucket.getName()) + 32L;
+    return size;
+  }
+
+  private static long sizeOfNames(final Set<String> names) {
+    long size = 0L;
+    for (final String name : names)
+      size += SchemaValueSize.of(name) + 1L;
+    return size;
+  }
+
+  private static long sizeOfNewProperty(final String propertyName, final String ofType) {
+    return SchemaDocumentSize.PROPERTY_SIZE + SchemaValueSize.of(propertyName) + SchemaValueSize.of(ofType);
+  }
+
+  private long sizeOfProperty(final String propertyName) {
+    final Property property = properties.get(propertyName);
+    return property != null ? SchemaValueSize.ofEntry(propertyName, property.toJSON()) : 0L;
+  }
+
+  /** The definitions of the indexes of {@code type} and of its super types on {@code buckets} more buckets. */
+  static long sizeOfIndexesOn(final LocalDocumentType type, final int buckets) {
+    long size = 0L;
+    for (final TypeIndex index : type.getAllIndexes(true))
+      size += SchemaDocumentSize.ofIndex(index.getMetadata(), buckets);
+    return size;
   }
 
   /**
@@ -4524,26 +5087,39 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
-   * Moves a super type this type is linked to back to the place it had among the super types, and this type back to the place it had
-   * among the sub types of that super type, for a statement that takes back the removal of the link (issue #15441): linked again, it
-   * is the last of both lists, and the order of the super types is the order their declarations are looked up in. Internal, as
-   * {@link #checkSuperTypeFitsTheSchema(DocumentType)}.
+   * Takes back the removal of a super type, for a change made of several steps that is refused after it (issues #15441, #15980): links
+   * the super type again, with its indexes, and moves it back to the place it had among the super types, and this type back to the
+   * place it had among the sub types of that super type. The order of the super types is the order their declarations are looked up in.
+   * <p>
+   * The link held until the caller removed it, so it is not validated as a new one: a link older than one of the checks
+   * {@link #addSuperType(DocumentType)} makes would be refused and lost. For the same reason the bucket selection strategy of the
+   * super type is not inherited again, over the one this type may have been given since.
+   * <p>
+   * Nothing for a link that stands where it was. Internal, as {@link #checkSuperTypeFitsTheSchema(DocumentType)}.
    */
-  public void restoreSuperTypePosition(final DocumentType superType, final int position, final int subPosition) {
+  public void restoreSuperType(final DocumentType superType, final int position, final int subPosition) {
     checkForSchemaMutation();
-    recordFileChanges(() -> {
-      if (!(superType instanceof LocalDocumentType linked) || !superTypes.contains(linked))
+    final LocalDocumentType former = (LocalDocumentType) superType;
+    if (position == superTypes.indexOf(former) && subPosition == former.subTypes.indexOf(this))
+      return;
+
+    // Outside recordFileChanges, as addSuperType(DocumentType, boolean) explains
+    try (final AsyncQuiesce asyncPaused = ((DatabaseInternal) schema.getDatabase()).quiesceAsync()) {
+      recordFileChanges(() -> {
+        if (!superTypes.contains(former))
+          addSuperTypeInternal(former, true, true, false, null);
+
+        final boolean moved = moveTo(superTypes, former, position);
+        if (moveTo(former.subTypes, this, subPosition))
+          // the polymorphic buckets of the super type follow the order of its sub types
+          former.rebuildPolymorphicBucketsCache();
+        else if (!moved)
+          return null;
+        // THE ORDER THE INHERITED PROPERTIES ARE FOUND IN CHANGED BACK
+        schema.typesChanged();
         return null;
-      final boolean moved = moveTo(superTypes, linked, position);
-      if (moveTo(linked.subTypes, this, subPosition))
-        // the polymorphic buckets of the super type follow the order of its sub types
-        linked.rebuildPolymorphicBucketsCache();
-      else if (!moved)
-        return null;
-      // THE ORDER THE INHERITED PROPERTIES ARE FOUND IN CHANGED BACK
-      schema.typesChanged();
-      return null;
-    });
+      });
+    }
   }
 
   /** Whether {@code element} was not at {@code position} of {@code list} already. */
@@ -4864,6 +5440,12 @@ public class LocalDocumentType implements DocumentType {
    *                      existed must still open
    */
   DocumentType addSuperType(final DocumentType superType, final boolean createIndexes) {
+    return addSuperType(superType, createIndexes, true, null);
+  }
+
+  /** {@code inheritStrategy} and {@code undo} as in {@link #addSuperTypeInternal}. */
+  private DocumentType addSuperType(final DocumentType superType, final boolean createIndexes, final boolean inheritStrategy,
+      final Deque<Runnable> undo) {
     checkForSchemaMutation();
     if (this.equals(superType))
       return this;
@@ -4884,7 +5466,7 @@ public class LocalDocumentType implements DocumentType {
     try (final AsyncQuiesce asyncPaused = createIndexes ?
         ((DatabaseInternal) schema.getDatabase()).quiesceAsync() : () -> {
     }) {
-      addSuperTypeInternal(superType, createIndexes);
+      addSuperTypeInternal(superType, createIndexes, false, inheritStrategy, undo);
     }
 
     return this;
@@ -4904,17 +5486,28 @@ public class LocalDocumentType implements DocumentType {
    *       are committed still has to take them away;</li>
    *   <li>both lists are emptied on entry to the component transaction's lambda, which retries internally.</li>
    * </ul>
+   *
+   * @param restoring       {@code true} for {@link #restoreSuperType}, which puts back a link that held: only a cycle is refused
+   * @param inheritStrategy {@code false} to leave the bucket selection strategy of this type alone
+   * @param undo            receives what takes the link back, for a change made of several steps, or {@code null}
    */
-  private void addSuperTypeInternal(final DocumentType superType, final boolean createIndexes) {
+  private void addSuperTypeInternal(final DocumentType superType, final boolean createIndexes, final boolean restoring,
+      final boolean inheritStrategy, final Deque<Runnable> undo) {
     recordFileChanges(() -> {
       final LocalDocumentType embeddedSuperType = (LocalDocumentType) superType;
+      if (superTypes.contains(embeddedSuperType))
+        // LINKED BY ANOTHER THREAD WHILE THIS ONE WAITED FOR THE LOCK: not to be linked twice, nor a change of this call to take back
+        return null;
 
       // Inside the callback, immediately before the mutation it guards: the checks walk the (mutable) subTypes list of this
       // type and every one below it, and linkSuperType is what mutates those same lists. Checked here, both are serialised by
       // the database write lock recordFileChanges takes; read any earlier and a concurrent addSuperType/removeSuperType
       // elsewhere in the hierarchy could structurally modify a list this walk is iterating, straight into a
       // ConcurrentModificationException.
-      checkCanAddSuperType(embeddedSuperType, createIndexes);
+      if (restoring)
+        checkNoCycle(embeddedSuperType);
+      else
+        checkCanAddSuperType(embeddedSuperType, createIndexes);
 
       // CHECK FOR CONFLICT WITH PROPERTIES NAMES. Here for the same reason checkTimeSeriesHierarchy is, and the
       // reason it used to be outside the callback is that it only logs: getPolymorphicPropertyNames() recurses over
@@ -4929,6 +5522,11 @@ public class LocalDocumentType implements DocumentType {
           LogManager.instance()
               .log(this, Level.WARNING, "Property '" + p + "' is already defined in type '" + name + "' or one of the super types");
 
+      if (undo != null)
+        undo.push(() -> {
+          if (superTypes.contains(embeddedSuperType))
+            removeSuperType(embeddedSuperType);
+        });
       linkSuperType(embeddedSuperType);
 
       // EVERYTHING THAT FOLLOWS THE LINKAGE IS GUARDED BY IT. Every step below can still refuse - a paired external
@@ -4942,7 +5540,7 @@ public class LocalDocumentType implements DocumentType {
       // would unlink the type and leave the super type's index pointing at buckets that are no longer its subtype's.
       final List<Index> created = new ArrayList<>();
       try {
-        applyPostLinkageSteps(embeddedSuperType, createIndexes, created);
+        applyPostLinkageSteps(embeddedSuperType, createIndexes, inheritStrategy, created);
       } catch (final RuntimeException e) {
         // EVERY sub-index the propagation made goes, not only the ones that still had a build outstanding, and not
         // only when the propagation is what refused. It cannot hang off a transaction's error callback: inside a
@@ -4966,7 +5564,9 @@ public class LocalDocumentType implements DocumentType {
       MaterializedViewRefresher.refreshViewsOverHierarchyChange(schema, this, embeddedSuperType);
 
       return null;
-    });
+    }, () -> SchemaValueSize.of(superType.getName()) + (createIndexes ?
+        sizeOfIndexesOn((LocalDocumentType) superType, getBuckets(true).size()) :
+        0L) + (((LocalDocumentType) superType).hasExternalProperties() ? sizeOfMissingExternalBuckets() : 0L));
   }
 
   /**
@@ -5035,10 +5635,11 @@ public class LocalDocumentType implements DocumentType {
    * The three steps that follow the linkage, in the order they have to run. Each of them can refuse, and the caller's
    * guard is what turns a refusal into "as unlinked as it found it".
    *
+   * @param inheritStrategy {@code false} to keep the bucket selection strategy of this type (step 3)
    * @param created accumulates every sub-index the propagation commits, so the caller can take them away whichever
    *                step refuses - including a step that comes after the propagation succeeded
    */
-  private void applyPostLinkageSteps(final LocalDocumentType superType, final boolean createIndexes,
+  private void applyPostLinkageSteps(final LocalDocumentType superType, final boolean createIndexes, final boolean inheritStrategy,
       final List<Index> created) {
     // 1. IF THE NEWLY-LINKED SUPERTYPE HAS ANY EXTERNAL PROPERTY (OWN OR INHERITED), THIS SUBTYPE MUST OWN PAIRED
     // EXTERNAL BUCKETS FOR ITS OWN PRIMARY BUCKETS, BECAUSE RECORDS OF THIS SUBTYPE LIVE IN THIS SUBTYPE'S BUCKETS.
@@ -5063,7 +5664,8 @@ public class LocalDocumentType implements DocumentType {
     // LocalSchema's dropType re-attach - and none of them catches either type, so nothing distinguishes the two.
     // Neither is a CommandParsingException, so the HTTP status is unchanged too. (AlterTypeStatement's one catch
     // names both, but it guards the BucketSelectionStrategy branch, not this.)
-    if (!superType.getBucketSelectionStrategy().getName().equalsIgnoreCase(getBucketSelectionStrategy().getName()))
+    if (inheritStrategy
+        && !superType.getBucketSelectionStrategy().getName().equalsIgnoreCase(getBucketSelectionStrategy().getName()))
       applyBucketSelectionStrategy(superType.getBucketSelectionStrategy().copy());
   }
 

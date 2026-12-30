@@ -31,6 +31,7 @@ import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
 import com.arcadedb.query.opencypher.paths.BothPaths;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
@@ -184,8 +185,8 @@ class CypherUnlabelledAnchorTest extends TestHelper {
     database.command("sql", "CREATE VERTEX TYPE Later");
     database.command("sql", "CREATE PROPERTY Later.uuid STRING");
     database.command("sql", "CREATE INDEX ON Later (uuid) NOTUNIQUE");
-    // the optimizer plans the first two, a CALL keeps the last on the steps
-    for (final String start : new String[] { "", "WITH 1 AS one ", "CALL { RETURN 1 AS one } " }) {
+    // the optimizer plans the first two, LegacySteps.FIRST_CLAUSE keeps the last on the steps
+    for (final String start : new String[] { "", "WITH 1 AS one ", LegacySteps.FIRST_CLAUSE }) {
       assertThat(write(start + "MATCH (n {uuid: 'u1'}) CREATE (:Later {uuid: 'u1'})").getNodesCreated()).as(start).isEqualTo(2);
       assertThat(rows("MATCH (n:Later) RETURN count(n) AS c")).as(start).containsExactly("2");
       write("MATCH (n:Later) DELETE n");

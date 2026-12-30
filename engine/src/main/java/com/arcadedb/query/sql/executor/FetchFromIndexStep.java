@@ -39,6 +39,7 @@ import com.arcadedb.index.IntegralKeyBound.RangeBound;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.FullTextKeyCheck;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.AndBlock;
@@ -169,6 +170,12 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private         Object                                         checkedKey = NOT_CHECKED;
   private         Object[]                                       checkedLookupKey;
   private         KeyMatcher                                     keyMatcher;
+  /** What {@link #isStillInRange} asks for a full-text index, for the key of the last entry it checked. */
+  private         FullTextKeyCheck                               fullTextCheck;
+  /** The key the next run of the step starts from, see {@link #resumeFrom}: null for a run that reads the whole search. */
+  private         Object[]                                       resumeKey;
+  // The seeks of a search that makes several, whose lower bounds are the keys looked up when it is a point lookup (issue #16020)
+  private         List<Object[][]>                               listedSeeks;
   /** Package-private for the same reason as {@link #nextCursors}. */
   IndexCursor                                                    cursor;
   private         MultiIterator<Map.Entry<Object, Identifiable>> customIterator;
@@ -375,13 +382,89 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   }
 
   /**
+   * Whether an ordered read of this step can be resumed after the key of an entry it returned (issue #16020): the entries come in the
+   * order of keys that can be checked on the records. Not a lookup of whole keys: its entries of one key have no order among them, and
+   * what a commit took from a key is looked for before the next one is served (#9902). Nor a range on an index whose keys are not the
+   * property values, whose records are not checked against the range either ({@link #canVerifyKeys}).
+   */
+  boolean canResumeAfter(final Object entryKey) {
+    if (!(entryKey instanceof Object[] key))
+      return false;
+    if (condition == null)
+      return true;
+    return isPointLookup() ? condition instanceof AndBlock and && key.length > and.getSubBlocks().size() : canVerifyKeys();
+  }
+
+  /** Whether the record is indexed under the whole key of an entry, true as well when that cannot be checked ({@link IndexKeyCheck}). */
+  boolean mayHoldEntryKey(final Document record, final Object[] entryKey) {
+    return isKeyOf(record, entryKey) || IndexKeyCheck.mayBeIndexedUnder((DatabaseInternal) context.getDatabase(), index, record,
+        entryKey);
+  }
+
+  /** Whether a record that does not hold the key of an entry is still one this search finds, under another key (issue #16020). */
+  boolean isFoundBySearch(final Document record, final Object[] entryKey) {
+    if (condition == null)
+      return true;
+    if (!isPointLookup())
+      return new SeekCheck(condition, additionalRangeCondition).matches(record, context);
+    if (mayHoldEntryKey(record, (Object[]) lookupKeyOf(entryKey)))
+      return true;
+    // a commit can move a record from one key of an IN to another one
+    if (listedSeeks != null)
+      for (final Object[][] seek : listedSeeks)
+        if (seek[0] != null && mayHoldEntryKey(record, seek[0]))
+          return true;
+    return false;
+  }
+
+  /**
+   * Restarts the step ({@link #reset}) to read only what the search holds from {@code entryKey} on, in the direction of the scan and
+   * the entries of that key included (issue #16020). Null reads the whole search again.
+   */
+  void resumeFrom(final Object[] entryKey) {
+    reset();
+    resumeKey = entryKey;
+  }
+
+  /**
+   * Cuts the bounds of one seek, given in the direction of the scan, for a run resumed from {@link #resumeKey}: the seeks come in the
+   * order of the keys, so those that end before it were read whole, the one that holds it starts there, the ones after it are untouched.
+   *
+   * @return negative when the seek is behind the key, 0 when it starts from the key, positive when it is ahead of it
+   */
+  private int placeOfSeek(final Object[] start, final boolean startIncluded, final Object[] end) {
+    if (end != null && compareWithResumeKey(end) < 0)
+      return -1;
+    if (start == null)
+      return 0;
+    final int place = compareWithResumeKey(start);
+    return place < 0 || place == 0 && startIncluded ? 0 : 1;
+  }
+
+  /** The place of a bound, or of the leading columns it holds, in the direction of the scan: negative before the key resumed from. */
+  private int compareWithResumeKey(final Object[] bound) {
+    final IndexInternal internal = (IndexInternal) index;
+    final int cmp = LSMTreeIndexAbstract.compareKeys(((DatabaseInternal) context.getDatabase()).getSerializer().getComparator(),
+        internal.getBinaryKeyTypes(), internal.convertLookupKeys(bound), internal.convertLookupKeys(resumeKey));
+    return orderAsc ? cmp : -cmp;
+  }
+
+  /**
    * Whether a record a range entry names, loaded after a commit overlapped the scan, still belongs to the range (issue #11790):
    * it is still indexed under the entry's key, or, where the index keys are the plain property values ({@link #canVerifyKeys}),
    * it still satisfies the condition of the seek. A record a commit moved out of the range is not a row of the statement; one it
    * moved to another key of the range stays a row. Where the keys cannot be checked on the record (a case-insensitive or a
    * by-item index) the record is served as loaded, as before.
+   * <p>
+   * The key of a full-text entry is the text searched for, and the condition evaluated on a record is not the search of the index:
+   * the record is held to the postings the index writes for it (issue #16049).
    */
   boolean isStillInRange(final Document record, final Object entryKey) {
+    if (condition instanceof AndBlock && index.getType() == Schema.INDEX_TYPE.FULL_TEXT && entryKey instanceof Object[] searched) {
+      if (fullTextCheck == null || !fullTextCheck.isLookupOf(searched))
+        fullTextCheck = new FullTextKeyCheck((DatabaseInternal) context.getDatabase(), index, searched);
+      return fullTextCheck.matches(record);
+    }
     if (isKeyOf(record, entryKey) || !canVerifyKeys() || mayBeKeyOf(record, entryKey))
       return true;
     return new SeekCheck(condition, additionalRangeCondition).matches(record, context);
@@ -703,6 +786,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private void init(final BooleanExpression condition, final Database db) {
     final long begin = context.isProfiling() ? System.nanoTime() : 0;
     resolveIndex(db);
+    // Planned before the index was dropped and created again by another session (issue #14689): planned again, the records are read
+    if (index instanceof TypeIndex typeIndex && typeIndex.isHiddenFromTransaction())
+      throw new StaleIndexException("Index '" + indexName + "' was created after this transaction wrote to its type");
     // This cursor answers straight from the index, without loading each record through its bucket, so apply the
     // same per-type read check a normal record load would go through.
     checkReadAccess((DatabaseInternal) db);
@@ -976,7 +1062,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    * removed (#5662).
    */
   private void processFlatIteration() {
-    cursor = index.iterator(isOrderAsc());
+    cursor = resumeKey == null ? index.iterator(isOrderAsc()) : index.iterator(isOrderAsc(), resumeKey, true);
 
     if (cursor != null) {
       fetchNextEntry();
@@ -1070,16 +1156,18 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       seeks.add(seek);
     }
 
-    if (seeks.size() > 1)
+    if (seeks.size() > 1) {
       sortSeeksInIndexOrder(seeks);
+      listedSeeks = seeks;
+    }
     // a widened seek reads the keys around its bound, which another seek of the list can read too, an exact one included
     widenedEntries = widenedSeeks > 0 && seeks.size() > 1 ? new RidHashSet() : null;
 
     for (final Object[][] seek : seeks) {
       Object[] convertedFrom = seek[0];
-      final Object[] convertedTo = seek[1];
+      Object[] convertedTo = seek[1];
       boolean fromIncluded = (Boolean) seek[2][0];
-      final boolean toIncluded = (Boolean) seek[2][1];
+      boolean toIncluded = (Boolean) seek[2][1];
       final IndexCursor cursor;
 
       // Null keys sort lowest: start past them, a comparison with null is never true (issue #8833). A NULL_STRATEGY SKIP index
@@ -1091,6 +1179,22 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
           System.arraycopy(convertedFrom, 0, extended, 0, prefix);
         convertedFrom = extended;
         fromIncluded = false;
+      }
+
+      if (resumeKey != null) {
+        final int place = orderAsc ? placeOfSeek(convertedFrom, fromIncluded, convertedTo) :
+            placeOfSeek(convertedTo, toIncluded, convertedFrom);
+        if (place < 0)
+          continue;
+        if (place == 0) {
+          if (orderAsc) {
+            convertedFrom = resumeKey;
+            fromIncluded = true;
+          } else {
+            convertedTo = resumeKey;
+            toIncluded = true;
+          }
+        }
       }
 
       if (Arrays.equals(convertedFrom, convertedTo) && fromIncluded && toIncluded
@@ -1198,10 +1302,10 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    * rounds such a bound to the nearest key, which is not the bound a scan compares with. The lower side becomes the key below the
    * rounded one and the upper side the key above it, both inclusive, so the seek holds every key the exact comparison can select;
    * {@link #keysSatisfyCondition}, or {@link SeekBounds} where the keys are not the property values, drops the others. An index with no
-   * key order (a hash one) cannot be widened, it keeps the rounded key and its entries are checked all the same. A DECIMAL key read against a DOUBLE or FLOAT bound is widened the same way (issue
-   * #14700): the scan calls every decimal of at most 17 digits that narrows to the bound equal to it, where the index converts the
-   * bound to one decimal. A hash index cannot be read for such a bound: {@link #missesEqualDecimals} tells the steps that read this one
-   * to scan the type instead (issue #15853).
+   * key order (a hash one) cannot be widened, it keeps the rounded key and its entries are checked all the same. A DECIMAL key read
+   * against a DOUBLE or FLOAT bound is widened the same way (issue #14700), and so is a DOUBLE key read against a FLOAT one (issue
+   * #15884): the scan calls every key that narrows to the bound equal to it, where the index converts the bound to one key. A hash index
+   * cannot be read for such a bound: {@link #missesEqualKeys} tells the steps that read this one to scan the type instead (issue #15853).
    *
    * @return true when a bound is one the key type cannot hold, and so the entries of the seek have to be checked
    */
@@ -1226,9 +1330,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       for (int i = 0; i < key.length && i < keyTypes.length; i++) {
         if (!FloatingKeyBound.isLossy(keyTypes[i], key[i]))
           continue;
-        // An index with no key order cannot find the decimals around a bound: the type is scanned in place of this seek, see
-        // missesEqualDecimals(), and a seek made all the same reads the one key the bound converts to
-        if (!ordered && keyTypes[i] == BinaryTypes.TYPE_DECIMAL)
+        // An index with no key order cannot find the keys around a loose bound: the type is scanned in place of this seek, see
+        // missesEqualKeys(), and a seek made all the same reads the one key the bound converts to
+        if (!ordered && FloatingKeyBound.isLoose(keyTypes[i], key[i]))
           continue;
         lossy = true;
         if (widened == null)
@@ -1249,17 +1353,17 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   }
 
   /**
-   * Whether this search would miss rows a scan of the type returns, because a DOUBLE or FLOAT is looked up in a DECIMAL key of an index
-   * with no key order, a hash one (issue #15853): the value is equal to every decimal of at most 17 digits that narrows to it, each under a
-   * key of its own, and only the one the value converts to can be found. The caller reads the type in its place. Decided per run, as a
+   * Whether this search would miss rows a scan of the type returns, because a DOUBLE or FLOAT is looked up in a DECIMAL key (issue
+   * #15853), or a FLOAT in a DOUBLE key (issue #15884), of an index with no key order, a hash one: the value is equal to every key that
+   * narrows to it, and only the one the value converts to can be found. The caller reads the type in its place. Decided per run, as a
    * cached plan is reused with other parameter values; it reads no entry of the index.
    */
-  boolean missesEqualDecimals(final CommandContext context) {
+  boolean missesEqualKeys(final CommandContext context) {
     resolveIndex(context.getDatabase());
     if (index.supportsOrderedIterations() || !(index instanceof IndexInternal internalIndex) || !(condition instanceof AndBlock block))
       return false;
     final Type[] keyTypes = internalIndex.getKeyTypes();
-    if (!holdsDecimal(keyTypes))
+    if (!holdsLooseKeyType(keyTypes))
       return false;
 
     // Refused as the search itself is, before the key is evaluated
@@ -1271,21 +1375,22 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     // Slot by slot: whether a value is lossy does not depend on the other slots, so their combinations are not built
     for (int i = 0; i < slots.size() && i < keyTypes.length; i++) {
       // An Iterator can be read once, and the search has to read it
-      if (keyTypes[i] != Type.DECIMAL || slots.get(i).execute((Result) null, context) instanceof Iterator)
+      if (!FloatingKeyBound.canBeLoose(keyTypes[i]) || slots.get(i).execute((Result) null, context) instanceof Iterator)
         continue;
       final PCollection slot = new PCollection();
       slot.add(slots.get(i));
       for (final PCollection keyValue : cartesianProduct(slot, new byte[] { slotKinds[i] }))
-        if (FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, keyValue.getExpressions().getFirst().execute((Result) null, context)))
+        if (FloatingKeyBound.isLoose(keyTypes[i].getBinaryType(), keyValue.getExpressions().getFirst().execute((Result) null, context)))
           return true;
     }
     return false;
   }
 
-  static boolean holdsDecimal(final Type[] keyTypes) {
+  /** Whether a value can be equal to several keys of one of these types, see {@link FloatingKeyBound#isLoose}. */
+  static boolean holdsLooseKeyType(final Type[] keyTypes) {
     if (keyTypes != null)
       for (final Type keyType : keyTypes)
-        if (keyType == Type.DECIMAL)
+        if (FloatingKeyBound.canBeLoose(keyType))
           return true;
     return false;
   }
@@ -2267,10 +2372,13 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     keyPropertyNames = null;
     checkedKey = NOT_CHECKED;
     checkedLookupKey = null;
+    fullTextCheck = null;
     pointLookup = null;
     customIterator = null;
     nextEntry = null;
     nextEntryScore = 0f;
+    resumeKey = null;
+    listedSeeks = null;
   }
 
   @Override

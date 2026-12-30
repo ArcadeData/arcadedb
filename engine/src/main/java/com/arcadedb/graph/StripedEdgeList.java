@@ -228,7 +228,9 @@ public class StripedEdgeList extends EdgeLinkedList {
     if (ready)
       return true;
 
-    if (database.getEmbedded() == database) {
+    // The commit of a linked database writes here holding the read lock (#15819): deferred, as in a wrapped database
+    final boolean linkedCommit = database.getTransactionIfExists() instanceof TransactionContext tx && tx.isApplyingLinkedChanges();
+    if (database.getEmbedded() == database && !linkedCommit) {
       // EMBEDDED: SCHEMA OPS ARE LOCAL AND NON-TRANSACTIONAL, SAFE TO CREATE INLINE. Why this is safe mid-user-
       // transaction: bucket creation applies immediately to the local schema (its durability is independent of
       // the open data transaction), there is no replication ordering to violate (the HA hazard the deferred
@@ -245,7 +247,7 @@ public class StripedEdgeList extends EdgeLinkedList {
       }
     }
 
-    // WRAPPED (SERVER/HA) DATABASE: DEFER THE DDL OUTSIDE THE CURRENT TRANSACTION. The guard key is released
+    // WRAPPED (SERVER/HA) DATABASE, OR THE COMMIT OF A LINKED ONE: DEFER THE DDL OUTSIDE THE CURRENT TRANSACTION. The guard key is released
     // in the helper thread's finally: if that thread ever HUNG inside the schema call (rather than throwing),
     // the key would stay pinned and the type could not promote until restart - acceptable, because a hung
     // schema operation means the database has bigger problems than a deferred promotion, and promotion is a
@@ -410,6 +412,12 @@ public class StripedEdgeList extends EdgeLinkedList {
     for (final EdgeLinkedList chain : allChains(false))
       iterator.addIterator(chain.entryIterator(edgeTypes));
     return iterator;
+  }
+
+  /** Interleaved, so a caller that looks for recent entries finds them without walking whole stripes first. */
+  @Override
+  public Iterator<Pair<RID, RID>> wholeEntryIterator() {
+    return interleaved(EdgeLinkedList::wholeEntryIterator, true);
   }
 
   @Override
@@ -688,14 +696,18 @@ public class StripedEdgeList extends EdgeLinkedList {
    * for, without anyone having to tell the edge list what the query's LIMIT was.
    */
   private <T> MultiIterator<T> interleaved(final ChainIteratorFactory<T> factory) {
+    // NOT strict: a read tolerates a chain whose head is not visible yet, see addChain.
+    return interleaved(factory, false);
+  }
+
+  private <T> MultiIterator<T> interleaved(final ChainIteratorFactory<T> factory, final boolean strict) {
     final MultiIterator<T> iterator = new MultiIterator<>();
     final List<EdgeLinkedList> chains = new ArrayList<>();
     final long rounds = database.getConfiguration().getValueAsInteger(GlobalConfiguration.GRAPH_SUPERNODE_INTERLEAVE_ROUNDS);
     for (int g = directory.getGenerationCount() - 1; g >= 0; g--) {
       chains.clear();
       for (int s = 0; s < directory.getStripes(g); s++)
-        // NOT strict: a read tolerates a chain whose head is not visible yet, see addChain.
-        addChain(chains, directory.getHead(g, s), false);
+        addChain(chains, directory.getHead(g, s), strict);
 
       final int size = chains.size();
       if (size == 0)

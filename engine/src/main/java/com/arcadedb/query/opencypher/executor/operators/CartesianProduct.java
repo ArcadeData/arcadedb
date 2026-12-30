@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor.operators;
 
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
@@ -31,6 +32,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiPredicate;
 
 /**
@@ -67,6 +69,11 @@ public class CartesianProduct extends AbstractPhysicalOperator {
   /** Whether the right side is executed again for each left row once the buffer passes its budget, instead of failing. */
   private boolean reexecuteRightPastBudget = false;
   private boolean oneLeftRow               = false;
+  /** The most rows of the right side kept for the next runs, as many as {@link ValueHashJoin} keeps. */
+  private static final int        MAX_KEPT_ROWS = 200_000;
+  private static final AtomicLong NEXT_ID       = new AtomicLong();
+  private final String            keptKey       = "cypher.product." + NEXT_ID.getAndIncrement();
+  private       boolean           keepRight     = false;
 
   public CartesianProduct(final PhysicalOperator left, final PhysicalOperator right,
                           final double estimatedCost, final long estimatedCardinality) {
@@ -122,8 +129,123 @@ public class CartesianProduct extends AbstractPhysicalOperator {
     return oneLeftRow;
   }
 
+  /**
+   * Keeps the rows of the right input for the next runs on the same context, those of the body of a subquery for the next outer rows
+   * (#15593): the second run records them, the later ones read nothing. The steps keep the candidates of a scan in the same way. The
+   * rows are charged to the query, which holds them until it ends, and are not kept past its budget. Only for a statement that writes
+   * nothing.
+   */
+  public void setKeepRight(final boolean keepRight) {
+    this.keepRight = keepRight;
+  }
+
+  public boolean isKeepRight() {
+    return keepRight;
+  }
+
+  /** What the runs of one context share, see {@link #setKeepRight}. */
+  private static final class KeptRight {
+    private boolean   ranBefore;
+    private boolean   declined;
+    /** The whole right input, null until a run read it to its end. */
+    private RowBuffer rows;
+  }
+
+  /** The rows of the right input: executed, or the ones an earlier run kept. */
+  private ResultSet openRight(final CommandContext context, final int nRecords) {
+    if (!keepRight)
+      return right.execute(context, nRecords);
+    KeptRight kept = (KeptRight) context.getCachedValue(keptKey);
+    if (kept == null) {
+      kept = new KeptRight();
+      context.setCachedValue(keptKey, kept);
+    }
+    if (kept.rows != null)
+      return replay(kept.rows);
+    if (!kept.ranBefore || kept.declined) {
+      // Most bodies run once, or stop at their first row: the first run costs no memory
+      kept.ranBefore = true;
+      return right.execute(context, nRecords);
+    }
+    return record(right.execute(context, nRecords), kept, new RowBuffer(null, OperationHeapLimit.of(context, "Cartesian product"),
+        0));
+  }
+
+  private static ResultSet replay(final RowBuffer rows) {
+    return new ResultSet() {
+      private int index = 0;
+
+      @Override
+      public boolean hasNext() {
+        return index < rows.size();
+      }
+
+      @Override
+      public Result next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        return rows.get(index++);
+      }
+    };
+  }
+
+  /** Passes the rows on and records them; they are kept once the last one is read, and dropped when the run stops before it. */
+  private static ResultSet record(final ResultSet rows, final KeptRight kept, final RowBuffer buffer) {
+    return new ResultSet() {
+      private boolean recording = true;
+
+      @Override
+      public boolean hasNext() {
+        if (rows.hasNext())
+          return true;
+        if (recording) {
+          recording = false;
+          kept.rows = buffer;
+        }
+        return false;
+      }
+
+      @Override
+      public Result next() {
+        final Result row = rows.next();
+        if (recording)
+          try {
+            if (buffer.size() < MAX_KEPT_ROWS)
+              buffer.add(row);
+            else
+              decline();
+          } catch (final HeapLimitExceededException | QueryHeapBudgetExceededException e) {
+            decline();
+          }
+        return row;
+      }
+
+      private void decline() {
+        kept.declined = true;
+        drop();
+      }
+
+      private void drop() {
+        recording = false;
+        buffer.clear();
+      }
+
+      @Override
+      public void close() {
+        if (recording)
+          drop();
+        rows.close();
+      }
+    };
+  }
+
   @Override
   public ResultSet execute(final CommandContext context, final int nRecords) {
+    return execute(context, nRecords, null);
+  }
+
+  /** The pairs {@code condition} holds for, all of them when it is null: the filter above the product, tested without a row per pair. */
+  ResultSet execute(final CommandContext context, final int nRecords, final BooleanExpression condition) {
     // A cartesian product emits |right| rows per left row without touching a source, so guarding the scans
     // below it bounds nothing here: the check has to be on the row this operator itself produces (issue #6266).
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
@@ -139,6 +261,8 @@ public class CartesianProduct extends AbstractPhysicalOperator {
       private boolean finished = false;
       private boolean initialized = false;
       private Result pendingRight;
+      /** The current left row with the right row under test, for the condition. Handed out when it holds. */
+      private ResultInternal pair;
       /** Whether the buffer passed its budget: the right side is then streamed, and executed again for each left row. */
       private boolean overflowed = false;
       /** Whether the right side is streamed to the first left row, unbuffered: the planner knows the left side holds one row. */
@@ -163,6 +287,11 @@ public class CartesianProduct extends AbstractPhysicalOperator {
 
         final Result rightResult = pendingRight;
         pendingRight = null;
+        if (condition != null) {
+          final ResultInternal row = pair;
+          pair = null;
+          return row;
+        }
 
         // Merge left and right properties into one result: the two sides bind disjoint variables, so none is overwritten
         final ResultInternal merged = ResultInternal.copyBindings(currentLeft, 2);
@@ -177,7 +306,7 @@ public class CartesianProduct extends AbstractPhysicalOperator {
           Result candidate;
           while ((candidate = nextRight()) != null) {
             guard.check();
-            if (pairFilter == null || pairFilter.test(currentLeft, candidate)) {
+            if ((pairFilter == null || pairFilter.test(currentLeft, candidate)) && (condition == null || holds(candidate))) {
               pendingRight = candidate;
               return true;
             }
@@ -188,15 +317,16 @@ public class CartesianProduct extends AbstractPhysicalOperator {
             break;
           if (leftResults != null && leftResults.hasNext()) {
             currentLeft = leftResults.next();
+            pair = null;
             rightIndex = 0;
             if (streamingFirstLeftRow) {
               // A second left row the planner did not expect: the right side is executed again, and buffered from here on
               streamingFirstLeftRow = false;
               rightBuffer.clear();
-              rightResults = right.execute(context, nRecords);
+              rightResults = openRight(context, nRecords);
             } else if (overflowed)
               // Nothing buffered to replay: the right side is read again for this left row
-              rightResults = right.execute(context, nRecords);
+              rightResults = openRight(context, nRecords);
           } else
             currentLeft = null;
         }
@@ -204,6 +334,14 @@ public class CartesianProduct extends AbstractPhysicalOperator {
         // for a close() the consumer may never call. Same for the heap of the right rows (issue #8591).
         finish();
         return false;
+      }
+
+      /** The two sides bind disjoint names and every right row the same ones, so a pair that fails leaves its row to the next one. */
+      private boolean holds(final Result candidate) {
+        if (pair == null)
+          pair = ResultInternal.copyBindings(currentLeft, 2);
+        ResultInternal.addBindings(candidate, pair);
+        return Boolean.TRUE.equals(condition.evaluateTernary(pair, context));
       }
 
       /**
@@ -295,7 +433,7 @@ public class CartesianProduct extends AbstractPhysicalOperator {
             OperationHeapLimit.of(ctx, "Cartesian product"), compactAfterRows);
 
         if (rightFirst) {
-          rightResults = right.execute(ctx, n);
+          rightResults = openRight(ctx, n);
           if (nextRight() == null) {
             finish();
             return;
@@ -316,7 +454,7 @@ public class CartesianProduct extends AbstractPhysicalOperator {
         streamingFirstLeftRow = oneLeftRow && reexecuteRightPastBudget;
 
         if (!rightFirst || overflowed)
-          rightResults = right.execute(ctx, n);
+          rightResults = openRight(ctx, n);
       }
 
       private void finish() {
@@ -384,6 +522,8 @@ public class CartesianProduct extends AbstractPhysicalOperator {
       sb.append(" [right side again per row past the buffer budget]");
     if (oneLeftRow && reexecuteRightPastBudget)
       sb.append(" [one input row]");
+    if (keepRight)
+      sb.append(" [right side kept for the next runs]");
     sb.append(" [cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);
     sb.append("]\n");

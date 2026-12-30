@@ -226,18 +226,20 @@ public class GremlinServerPlugin implements ServerPlugin {
 
   /**
    * The channelizer the Gremlin Server is built with. The default WebSocket channelizer (or none) becomes
-   * {@link ConcealingWebSocketChannelizer}, which rewrites every server-failure answer in production mode. Any other
-   * channelizer - TinkerPop's {@code WsAndHttpChannelizer}, {@code HttpChannelizer}, {@code UnifiedChannelizer}, or a
-   * custom class - answers with {@code Throwable.getMessage()}, which for a duplicated key is the customer's stored key
-   * values: in production mode it fails the start, like an invalid {@code gremlin.*} setting does, instead of serving
-   * that text under a setting that promises otherwise (issue #9639). Outside production mode it is used as configured,
-   * with a WARNING that production mode will refuse it.
+   * {@link ConcealingWebSocketChannelizer}, which rewrites every server-failure answer in production mode.
+   * <p>
+   * A channelizer that is not a WebSocket one fails the start in every mode ({@link #requireWebSocketChannelizer}). A custom
+   * subclass of {@link WebSocketChannelizer} answers with {@code Throwable.getMessage()}, which for a duplicated key is the
+   * customer's stored key values: in production mode it fails the start, like an invalid {@code gremlin.*} setting does,
+   * instead of serving that text under a setting that promises otherwise (issue #9639). Outside production mode it is used as
+   * configured, with a WARNING that production mode will refuse it.
    */
   static String resolveChannelizer(final String configured, final boolean productionMode) {
     final String channelizer = configured != null ? configured.trim() : "";
     final String concealing = ConcealingWebSocketChannelizer.class.getName();
     if (channelizer.isEmpty() || channelizer.equals(WebSocketChannelizer.class.getName()) || channelizer.equals(concealing))
       return concealing;
+    requireWebSocketChannelizer(channelizer);
     if (productionMode)
       throw new ServerException("Gremlin Server channelizer '" + channelizer + "' (selected by 'channelizer' in gremlin-server.yaml"
           + " or the 'gremlin.channelizer' setting) cannot conceal engine error messages, which 'arcadedb.server.mode=production'"
@@ -246,6 +248,29 @@ public class GremlinServerPlugin implements ServerPlugin {
         "Gremlin Server channelizer '%s' does not conceal engine error messages: the server will refuse to start with it in production mode, and to switch to production mode while it runs",
         null, channelizer);
     return channelizer;
+  }
+
+  /**
+   * The port of the Gremlin Server serves the WebSocket protocol only. The class is checked by what it extends rather than by
+   * its name: {@link WebSocketChannelizer} or a subclass of it. TinkerPop's {@code HttpChannelizer}, {@code WsAndHttpChannelizer} and
+   * {@code UnifiedChannelizer} (which answers HTTP requests through the same handler as the second one) are not, and neither is
+   * a custom channelizer built from scratch, whose protocol cannot be told from its class. Gremlin over HTTP is served by the
+   * HTTP server of ArcadeDB.
+   */
+  private static void requireWebSocketChannelizer(final String channelizer) {
+    final Class<?> type;
+    try {
+      // From the class loader the Gremlin Server loads it with, and without initializing it
+      type = Class.forName(channelizer, false, GremlinServer.class.getClassLoader());
+    } catch (final ClassNotFoundException | LinkageError e) {
+      throw new ServerException("Cannot load the Gremlin Server channelizer '" + channelizer
+          + "' (selected by 'channelizer' in gremlin-server.yaml or the 'gremlin.channelizer' setting): " + e, e);
+    }
+    if (!WebSocketChannelizer.class.isAssignableFrom(type))
+      throw new ServerException("Gremlin Server channelizer '" + channelizer + "' (selected by 'channelizer' in gremlin-server.yaml"
+          + " or the 'gremlin.channelizer' setting) is not supported: the Gremlin Server serves WebSocket only. Remove the setting to use"
+          + " the default channelizer (" + WebSocketChannelizer.class.getName() + "). To execute Gremlin over HTTP, use the HTTP API of the"
+          + " server: POST /api/v1/command/{database} with \"language\": \"gremlin\"");
   }
 
   /**

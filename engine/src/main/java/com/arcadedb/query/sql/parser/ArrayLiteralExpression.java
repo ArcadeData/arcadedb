@@ -57,20 +57,38 @@ public class ArrayLiteralExpression extends MathExpression {
   @Override
   public Object execute(final Identifiable currentRecord, final CommandContext context) {
     final List<Object> result = new ArrayList<>(items.size());
-    for (final Expression item : items) {
-      result.add(item.execute(currentRecord, context));
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final Expression item : items) {
+        final Object value = item.execute(currentRecord, context);
+        result.add(value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", items.size(), result, value);
+      }
+      if (limit != null)
+        limit.completeLiteral(result);
+    } finally {
+      if (limit != null)
+        limit.release();
     }
-    ExpressionHeapLimit.checkLiteral(context, "list literal", result);
     return result;
   }
 
   @Override
   public Object execute(final Result currentRecord, final CommandContext context) {
     final List<Object> result = new ArrayList<>(items.size());
-    for (final Expression item : items) {
-      result.add(item.execute(currentRecord, context));
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final Expression item : items) {
+        final Object value = item.execute(currentRecord, context);
+        result.add(value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", items.size(), result, value);
+      }
+      if (limit != null)
+        limit.completeLiteral(result);
+    } finally {
+      if (limit != null)
+        limit.release();
     }
-    ExpressionHeapLimit.checkLiteral(context, "list literal", result);
     return result;
   }
 

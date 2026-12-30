@@ -329,6 +329,8 @@ public class DocumentValidator {
   }
 
   public static void validate(final MutableDocument document) throws ValidationException {
+    // An embedded document too: it is validated with its owner, and its type can be older than the one of the owner (issue #16329)
+    document.useCurrentType();
     document.checkForLazyLoadingProperties();
     // One shared deadline for every REGEXP-constrained property on this document (issue #5886 follow-up): each
     // property getting its own full regexTimeout budget would let a document with N such properties, each
@@ -1683,7 +1685,7 @@ public class DocumentValidator {
             "has been declared as EMBEDDED but an incompatible type is used. Value: " + fieldValue);
 
       if (ofType != null) {
-        final DocumentType embSchemaType = ((EmbeddedDocument) fieldValue).getType();
+        final DocumentType embSchemaType = currentTypeOf((EmbeddedDocument) fieldValue);
         if (!embSchemaType.instanceOf(ofType))
           throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
               "has been declared as EMBEDDED of '" + ofType + "' but a document of type '" + embSchemaType
@@ -1737,6 +1739,13 @@ public class DocumentValidator {
     embeddedDocument.validate();
   }
 
+  /** The super types an embedded document is checked for are the ones its type has now (issue #16329). */
+  private static DocumentType currentTypeOf(final EmbeddedDocument embedded) {
+    if (embedded instanceof BaseDocument document)
+      document.useCurrentType();
+    return embedded.getType();
+  }
+
   private static String declaredAs(final boolean isMap, final String ofType) {
     return isMap ? "a MAP of <String,'" + ofType + "'>" : "LIST of '" + ofType + "'";
   }
@@ -1766,7 +1775,7 @@ public class DocumentValidator {
             "has been declared as " + declaredAs(isMap, ofType) + " but a value of type '" + Type.getTypeByValue(item) + "' is used. Value: "
                 + fieldValue);
     } else if (item instanceof EmbeddedDocument embeddedDocument) {
-      if (!embeddedDocument.getType().instanceOf(ofType))
+      if (!currentTypeOf(embeddedDocument).instanceOf(ofType))
         throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
             "has been declared as " + declaredAs(isMap, ofType) + " but an embedded document of type '" + embeddedDocument.getType().getName()
                 + "' is used. Value: " + fieldValue);

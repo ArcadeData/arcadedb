@@ -217,6 +217,10 @@ public class SaveElementStep extends AbstractExecutionStep {
    */
   private static DuplicateKeyConflict findDuplicateKeyConflict(final MutableDocument doc, final List<TypeIndex> uniqueIndexes) {
     for (final TypeIndex index : uniqueIndexes) {
+      // Created after this transaction wrote to the type (issue #14689): it cannot tell a key the transaction holds already, and a skipped
+      // probe would turn the duplicate to skip into the failure of the commit
+      index.requireVisibleToTransaction();
+
       // A concurrent CREATE/DROP INDEX (issue #8859): an index still being populated holds only part of the keys, and one
       // dropped since the list was built is gone. Neither can tell a duplicate, the commit-time check still enforces uniqueness
       if (!index.isReadyForQueries())

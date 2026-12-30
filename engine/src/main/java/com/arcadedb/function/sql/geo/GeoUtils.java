@@ -63,6 +63,9 @@ public class GeoUtils {
   /** Mean Earth radius of the haversine formula {@code geo.distance()} answers with, in kilometres. */
   public static final double EARTH_RADIUS_KM = 6371.0;
 
+  // Spatial4j's readers are thread-safe. Declared after FACTORY and SPATIAL_CONTEXT, which it is built from
+  private static final BoundedWKTReader SHAPE_READER = new BoundedWKTReader(SPATIAL_CONTEXT, FACTORY);
+
   // WKTReader/WKTWriter are not thread-safe; use ThreadLocal to avoid per-call allocation
   private static final ThreadLocal<WKTReader> WKT_READER = ThreadLocal.withInitial(WKTReader::new);
   private static final ThreadLocal<WKTWriter> WKT_WRITER = ThreadLocal.withInitial(WKTWriter::new);
@@ -157,14 +160,31 @@ public class GeoUtils {
     final String wkt = value.toString().trim();
     if (wkt.isEmpty())
       return null;
+    final Shape shape;
     try {
-      return SPATIAL_CONTEXT.getFormats().getReader(ShapeIO.WKT).read(wkt);
+      shape = SHAPE_READER.parse(wkt);
     } catch (final Exception e) {
+      // raised inside a BUFFER, which Spatial4j reports as the cause of its own exception
+      if (e.getCause() instanceof GeometryTooComplexException tooComplex)
+        throw tooComplex;
       final Shape wrapped = splitAtAntimeridian(wkt);
       if (wrapped != null)
         return wrapped;
       throw new IllegalArgumentException("Cannot parse geometry from: " + wkt + " (" + e.getMessage() + ")", e);
     }
+    GeometryComplexity.check(shape);
+    return shape;
+  }
+
+  /**
+   * The relation of {@code a} to {@code b}, as {@link Shape#relate(Shape)} answers it, for a pair of shapes within the
+   * limits of {@link GeometryComplexity}.
+   *
+   * @throws IllegalArgumentException if the two shapes are too complex to compare
+   */
+  public static SpatialRelation relate(final Shape a, final Shape b) {
+    GeometryComplexity.checkPair(a, b);
+    return a.relate(b);
   }
 
   /**
@@ -187,6 +207,8 @@ public class GeoUtils {
         || envelope.getMaxY() > 90 || envelope.getMinX() < -540 || envelope.getMaxX() > 540)
       return null;
 
+    // the cut below works on every point where the segments of the geometry meet
+    GeometryComplexity.check(geometry);
     try {
       final GeometryFactory factory = geometry.getFactory();
       final List<Geometry> parts = new ArrayList<>(3);
@@ -194,9 +216,13 @@ public class GeoUtils {
         // the part that lands inside [-180, 180] once moved by 'shift'
         addPartInStrip(geometry, factory.toGeometry(new Envelope(-180 - shift, 180 - shift, -90, 90)),
             AffineTransformation.translationInstance(shift, 0), factory, parts);
+      // the parts are laid on each other by the union, so they are counted together
+      GeometryComplexity.check(factory.createGeometryCollection(parts.toArray(new Geometry[0])));
       // the union of a list takes geometries of every dimension, Geometry.union refuses a collection
       final Geometry result = parts.isEmpty() ? null : UnaryUnionOp.union(parts);
       return result == null ? null : SPATIAL_CONTEXT.getShapeFactory().makeShapeFromGeometry(result);
+    } catch (final GeometryTooComplexException e) {
+      throw e;
     } catch (final RuntimeException e) {
       // an invalid shape (a self-intersecting polygon) fails in the overlay: not a geometry, like any other unreadable one
       LogManager.instance().log(GeoUtils.class, Level.FINE, "Cannot split the geometry '%s' at the antimeridian: %s", wkt,
@@ -251,7 +277,7 @@ public class GeoUtils {
    * holding that very shape (issue #12271).
    */
   public static boolean contains(final Shape a, final Shape b) {
-    final SpatialRelation relation = a.relate(b);
+    final SpatialRelation relation = relate(a, b);
     if (relation == SpatialRelation.CONTAINS)
       return true;
     return relation == SpatialRelation.WITHIN ? sameSet(a, b) : equalShapes(relation, a, b);
@@ -262,7 +288,7 @@ public class GeoUtils {
    * relation {@code geo.within} and the {@code isWithin()} method answer.
    */
   public static boolean within(final Shape a, final Shape b) {
-    final SpatialRelation relation = a.relate(b);
+    final SpatialRelation relation = relate(a, b);
     if (relation == SpatialRelation.WITHIN)
       return true;
     return relation == SpatialRelation.CONTAINS ? sameSet(a, b) : equalShapes(relation, a, b);
@@ -321,7 +347,7 @@ public class GeoUtils {
       return Math.max(0.0, distanceDegrees(a, circle.getCenter()) - circle.getRadius());
     if (a instanceof Point p1 && b instanceof Point p2)
       return haversineDegrees(p1.getX(), p1.getY(), p2.getX(), p2.getY());
-    if (a.relate(b).intersects())
+    if (relate(a, b).intersects())
       return 0.0;
 
     // a GEOMETRYCOLLECTION of mixed members is a ShapeCollection, which getGeometryFrom refuses (issue #15440)
@@ -402,7 +428,9 @@ public class GeoUtils {
       throw new IllegalArgumentException("Invalid ENVELOPE WKT: " + wkt);
     }
     try {
-      return WKT_READER.get().read(wkt);
+      final Geometry geometry = WKT_READER.get().read(wkt);
+      GeometryComplexity.check(geometry);
+      return geometry;
     } catch (final ParseException e) {
       // an ENVELOPE member of a GEOMETRYCOLLECTION, which only Spatial4j reads: converted as the collection it is
       final Shape shape = parseShapeOrNull(wkt);
@@ -415,6 +443,8 @@ public class GeoUtils {
   private static Shape parseShapeOrNull(final String wkt) {
     try {
       return parseGeometry(wkt);
+    } catch (final GeometryTooComplexException e) {
+      throw e;
     } catch (final IllegalArgumentException e) {
       return null;
     }

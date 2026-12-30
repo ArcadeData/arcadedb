@@ -302,24 +302,31 @@ public class FacetDatabaseWrapper implements AutoCloseable {
   /**
    * Waits until every facet of the unfiltered query answers from the index at lag 0 on this node: a COLUMNAR index created on an empty
    * type publishes asynchronously, and a write racing it would count a rebuild and read through fallback scans.
+   * <p>
+   * Only for a database nobody writes to: under writes the lag seldom reads 0, see {@link FacetSnapshot#servedByIndex()}.
    *
    * @return milliseconds waited
    */
   public long awaitSchema(final int timeoutSeconds) {
     final long start = System.nanoTime();
     final long deadline = start + TimeUnit.SECONDS.toNanos(timeoutSeconds);
-    Throwable last = null;
+    Throwable failure = null;
+    String last = "no sample";
     while (System.nanoTime() < deadline) {
       try {
-        if (queryFacets("").settled())
+        final FacetSnapshot sample = queryFacets("");
+        if (sample.settled())
           return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        failure = null;
+        last = "exact=" + sample.exact() + " lagMs=" + sample.lagMs() + " sources=" + sample.sources();
       } catch (final RuntimeException e) {
-        last = e;
+        failure = e;
+        last = e.getMessage();
       }
       sleep();
     }
-    throw new AssertionError("Node " + describe() + " did not serve the facets from the index within " + timeoutSeconds + "s"
-        + (last != null ? ": " + last.getMessage() : ""), last);
+    throw new AssertionError("Node " + describe() + " did not serve the facets from the index at lag 0 within " + timeoutSeconds + "s: "
+        + last, failure);
   }
 
   /** @return the number of acknowledged inserts */
@@ -567,8 +574,8 @@ public class FacetDatabaseWrapper implements AutoCloseable {
   }
 
   /**
-   * Waits until every facet of the unfiltered query is served by the index at lag 0 again, checking every comparable sample against a
-   * stable {@code GROUP BY} on the way.
+   * Waits until every facet of the unfiltered query is served by the index again with exact counts, checking every comparable sample
+   * against a stable {@code GROUP BY} on the way. Usable while writes go on: it does not wait for a lag of 0 (issue #16103).
    *
    * @return the distinct sequence of per-facet source tuples seen
    */
@@ -589,9 +596,9 @@ public class FacetDatabaseWrapper implements AutoCloseable {
         if (sample.comparable())
           checkAgainstGroupBy(sequence);
         usable |= allIndex;
-        if (sample.settled())
+        if (sample.servedByIndex())
           return sequence;
-        last = "sources=" + sample.sources() + " lagMs=" + sample.lagMs();
+        last = "exact=" + sample.exact() + " lagMs=" + sample.lagMs() + " sources=" + sample.sources();
       } catch (final RuntimeException e) {
         last = e.toString();
       }

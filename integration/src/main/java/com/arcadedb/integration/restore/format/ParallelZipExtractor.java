@@ -18,6 +18,7 @@
  */
 package com.arcadedb.integration.restore.format;
 
+import com.arcadedb.database.DatabaseConfigurationFile;
 import com.arcadedb.integration.importer.ConsoleLogger;
 import com.arcadedb.integration.restore.RestoreException;
 import com.arcadedb.utility.FileUtils;
@@ -245,7 +246,9 @@ public class ParallelZipExtractor {
       // CANNOT BE DECIDED UP FRONT WITHOUT GUESSING AT THE FILESYSTEM (AND GUESSING WRONG WOULD REFUSE AN ARCHIVE
       // THAT RESTORES PERFECTLY WELL ON A CASE-SENSITIVE ONE), SO IT IS ASKED HERE, WHERE THE ANSWER IS AUTHORITATIVE.
       // THE DESTINATION IS ALWAYS A FRESHLY CREATED DIRECTORY, SO NOTHING ELSE CAN MAKE THIS FAIL
-      if (!uncompressedFile.createNewFile())
+      // configuration.json MAY HOLD A SECRET: NOBODY ELSE CAN OPEN IT UNTIL ITS CONTENT IS KNOWN TO HOLD NONE (ISSUE #15541)
+      final boolean configurationFile = DatabaseConfigurationFile.isConfigurationFile(entry.getName());
+      if (!(configurationFile ? FileUtils.createOwnerOnlyFile(uncompressedFile) : uncompressedFile.createNewFile()))
         throw new IOException(
             "Cannot restore entry '%s': '%s' already exists".formatted(entry.getName(), uncompressedFile));
 
@@ -271,6 +274,8 @@ public class ParallelZipExtractor {
       } finally {
         bufferPool.offer(buffer);
       }
+      if (configurationFile)
+        DatabaseConfigurationFile.shareExtractedFile(uncompressedFile);
 
       // BEFORE THE LOG LINE, NOT AFTER IT. A CALLER THAT WATCHES BOTH - THE SERVER'S CONTROL PLANE FEEDS THE LOG
       // LINES TO ITS ProgressListener AND THE COUNTERS TO ITS OperationProgress - THEN NEVER SEES A LINE SAYING AN

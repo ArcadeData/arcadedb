@@ -23,6 +23,7 @@ import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
@@ -262,10 +263,13 @@ public class DoWhen implements CypherProcedure {
     operations.add(OperationType.ADMIN);
   }
 
-  /** The statement a branch text parses into, or {@code null} when it does not parse as written. */
+  /**
+   * The statement a branch text parses into, or {@code null} when it does not parse as written. The text is a literal of a statement
+   * accepted already, whatever the maximum length of the database it was accepted for.
+   */
   private static CypherStatement parseBranch(final String query) {
     try {
-      return new Cypher25AntlrParser().parse(query);
+      return StatementLengthLimit.allowing(query, () -> new Cypher25AntlrParser().parse(query));
     } catch (final Exception e) {
       return null;
     }

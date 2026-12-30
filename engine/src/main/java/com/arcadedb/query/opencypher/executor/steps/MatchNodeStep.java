@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -793,7 +794,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         while (next == null && position < rids.size()) {
           guard.check();
           final RID rid = rids.get(position++);
-          final DocumentType type = context.getDatabase().getSchema().getTypeByBucketId(rid.getBucketId());
+          final DocumentType type = DatabaseLinks.typeOf(context.getDatabase(), rid, labels);
           if (!(type instanceof VertexType) || !Labels.matches(type, labels, pattern.isLabelDisjunction()))
             continue;
           try {
@@ -1191,9 +1192,9 @@ public class MatchNodeStep extends AbstractExecutionStep {
     // the keys around a DOUBLE or FLOAT value are read as the prefix is: up to MAX_ENTRIES whole, the rest streamed unless the
     // statement writes a column of the index, bound or not
     final boolean readWhole = propertyWrites.writesAColumnOf(index);
-    final Iterator<Identifiable> seek = FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), propertyValues) ?
-        lookup.rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
-            FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), readWhole) :
+    final Iterator<Identifiable> seek = FloatingKeyBound.hasLooseSlot(index.getKeyTypes(), propertyValues) ?
+        lookup.rangeSeek(index, label, FloatingKeyBound.widenedKey(index.getKeyTypes(), propertyValues, false),
+            FloatingKeyBound.widenedKey(index.getKeyTypes(), propertyValues, true), readWhole) :
         lookup.prefixSeek(index, label, propertyValues, readWhole);
     if (seek != null)
       usedIndexName = index.getTypeName() + "[" + String.join(", ", index.getPropertyNames()) + "], prefix: "
@@ -1615,6 +1616,8 @@ public class MatchNodeStep extends AbstractExecutionStep {
     String bestProperty = null;
     NodeIndexRangeScan.KeyBounds bestBounds = null;
     boolean bestDependsOnTheRow = false;
+    // Every range the bounds of this row select, allocated when there is a second one: the one with the fewest entries is read
+    List<RangeCandidate> candidates = null;
     // A bound only this row can tell was left to the walk: the row is one the seek did not answer (see rangeSeeksGivenWay)
     boolean leftRowBoundToTheWalk = false;
 
@@ -1706,16 +1709,28 @@ public class MatchNodeStep extends AbstractExecutionStep {
         continue;
       }
 
-      // Two bounds read less than one: the first property bounded on both sides is sought, or else the first bounded at all
-      final boolean closed = bounds.lower() != null && bounds.upper() != null;
-      if (bestBounds == null || closed) {
+      // Two bounds read less than one: the first property bounded on both sides is sought, or else the first bounded at all,
+      // unless the estimate of their entries below tells which one has the fewest (issue #16307)
+      if (bestBounds != null) {
+        if (candidates == null) {
+          candidates = new ArrayList<>(2);
+          candidates.add(new RangeCandidate(bestIndex, bestProperty, bestBounds, bestDependsOnTheRow));
+        }
+        candidates.add(new RangeCandidate(index, property, bounds, dependsOnTheRow));
+      }
+      if (bestBounds == null || isClosed(bounds) && !isClosed(bestBounds)) {
         bestIndex = index;
         bestProperty = property;
         bestBounds = bounds;
         bestDependsOnTheRow = dependsOnTheRow;
-        if (closed)
-          break;
       }
+    }
+    final RangeCandidate narrowest = candidates != null ? narrowestOf(candidates) : null;
+    if (narrowest != null) {
+      bestIndex = narrowest.index();
+      bestProperty = narrowest.property();
+      bestBounds = narrowest.bounds();
+      bestDependsOnTheRow = narrowest.dependsOnTheRow();
     }
     if (bestBounds == null) {
       // The walk answers this row. A statement whose rows the index never answers (a bound the key cannot be compared with, a
@@ -1732,6 +1747,29 @@ public class MatchNodeStep extends AbstractExecutionStep {
       usedIndexName = rangeSeekName(bestIndex, bestProperty);
     }
     return seek;
+  }
+
+  /** A range of one index that holds every vertex the WHERE can keep for the input row. */
+  private record RangeCandidate(TypeIndex index, String property, NodeIndexRangeScan.KeyBounds bounds, boolean dependsOnTheRow) {
+  }
+
+  private static boolean isClosed(final NodeIndexRangeScan.KeyBounds bounds) {
+    return bounds.lower() != null && bounds.upper() != null;
+  }
+
+  /**
+   * The candidate with the fewest entries, or null when an index cannot tell or is being changed by a concurrent DDL: the caller then
+   * reads the one it prefers by its shape, and answers for its index.
+   */
+  private RangeCandidate narrowestOf(final List<RangeCandidate> candidates) {
+    final List<NodeIndexRangeScan.Range> ranges = new ArrayList<>(candidates.size());
+    for (final RangeCandidate candidate : candidates) {
+      final NodeIndexRangeScan.KeyBounds bounds = candidate.bounds();
+      ranges.add(new NodeIndexRangeScan.Range(candidate.index(), false, bounds.lower(), bounds.lowerInclusive(), bounds.upper(),
+          bounds.upperInclusive()));
+    }
+    final int narrowest = NodeIndexRangeScan.narrowestOf(context, ranges);
+    return narrowest < 0 ? null : candidates.get(narrowest);
   }
 
   /** Whether a {@code CALL { } IN TRANSACTIONS} runs before this step, whose batches commit between two rows of it. */

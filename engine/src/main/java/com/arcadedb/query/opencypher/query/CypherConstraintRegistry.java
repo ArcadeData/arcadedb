@@ -29,6 +29,7 @@ import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.UnavailableIndex;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -338,7 +339,11 @@ final class CypherConstraintRegistry {
 
   /** The name of the type the index is on, read before the index is dropped; {@code null} for an unknown index. */
   static String indexTypeName(final Schema schema, final String indexName) {
-    return schema.existsIndex(indexName) ? schema.getIndexByName(indexName).getTypeName() : null;
+    if (schema.existsIndex(indexName))
+      return schema.getIndexByName(indexName).getTypeName();
+    // an index whose first page is lost is only a definition (issue #16253)
+    final UnavailableIndex unavailable = schema.getEmbedded().getUnavailableIndex(indexName);
+    return unavailable != null ? unavailable.typeName() : null;
   }
 
   /**
@@ -494,7 +499,7 @@ final class CypherConstraintRegistry {
         final JSONObject heirEntry = entry(type, heir);
         heirEntry.put("index", index);
         type.setCustomValue(heir, heirEntry.toString());
-      } else if (schema.existsIndex(index))
+      } else if (schema.existsIndex(index) || schema.getEmbedded().getUnavailableIndex(index) != null)
         schema.dropIndex(index);
     }
 

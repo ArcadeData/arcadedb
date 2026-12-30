@@ -323,9 +323,7 @@ final class VariableScopeValidator {
                   // The star exports the variables in scope at the inner RETURN, when they are known without running
                   // (issue #11556: CALL { UNWIND [5] AS k RETURN *, k * 2 AS d } exports k as well as d). The branches of a
                   // UNION body return the same columns, under the names of the first one
-                  final CypherStatement body = subqueryClause.getInnerStatement();
-                  final Set<String> exported = ReturnScope.scopeAtReturn(
-                      body instanceof UnionStatement union ? union.getQueries().getFirst() : body);
+                  final Set<String> exported = ReturnScope.scopeAtReturn(subqueryClause.getInnerStatement());
                   if (exported != null) {
                     // The star cannot export an outer name the body declared afresh: one it did not import is a new
                     // variable there, and exporting it would overwrite the outer one on the rows the body answers only
@@ -561,7 +559,7 @@ final class VariableScopeValidator {
 
     final CypherStatement inner = clause.getInnerStatement();
     if (inner instanceof UnionStatement union) {
-      for (final CypherStatement branch : union.getQueries())
+      for (final CypherStatement branch : union.getLeafQueries())
         validateSubqueryBranchScope(branch, outerScope, outerShadowed, explicitSeed);
     } else
       validateSubqueryBranchScope(inner, outerScope, outerShadowed, explicitSeed);
@@ -655,7 +653,7 @@ final class VariableScopeValidator {
   private static boolean importedByEveryBranch(final SubqueryClause clause, final String name, final Set<String> outerScope) {
     final CypherStatement body = clause.getInnerStatement();
     if (body instanceof UnionStatement union) {
-      for (final CypherStatement branch : union.getQueries())
+      for (final CypherStatement branch : union.getLeafQueries())
         if (!keepsImportedBinding(branch, clause.getScopeVariables(), name, outerScope))
           return false;
       return true;
@@ -1049,7 +1047,7 @@ final class VariableScopeValidator {
       return;
     // The outer variables are global to the body: a WITH of the body that does not list them leaves them readable (issue #14315)
     if (parsedSubquery instanceof UnionStatement union) {
-      for (final CypherStatement branch : union.getQueries())
+      for (final CypherStatement branch : union.getLeafQueries())
         validateVariableScope(branch, new Scope(outerScope).keeping(outerScope), Set.of());
     } else
       validateVariableScope(parsedSubquery, new Scope(outerScope).keeping(outerScope), Set.of());

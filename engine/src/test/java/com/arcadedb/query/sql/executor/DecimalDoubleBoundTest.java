@@ -23,6 +23,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.function.graph.IdFunction;
 import com.arcadedb.index.RangeIndex;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.parser.AndBlock;
 import com.arcadedb.query.sql.parser.ContainsCondition;
 import com.arcadedb.query.sql.parser.Expression;
@@ -246,7 +247,7 @@ class DecimalDoubleBoundTest extends TestHelper {
       expected.add(i);
 
     // the steps, which a CALL subquery in front keeps, and the optimizer (#15794) both seek the widened prefix
-    for (final String prefix : new String[] { "CALL { RETURN 1 AS one } ", "" }) {
+    for (final String prefix : new String[] { LegacySteps.FIRST_CLAUSE, "" }) {
       final String all = prefix + "UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x RETURN n.id AS id ORDER BY id";
       assertThat(cypherProfile(all)).as("the prefix of the composite index is sought")
           .contains(prefix.isEmpty() ? "IndexNestedLoopJoin" : "prefix: m");
@@ -432,8 +433,8 @@ class DecimalDoubleBoundTest extends TestHelper {
     });
     for (final String type : new String[] { "N", "I", "H" })
       for (final String match : new String[] { "OPTIONAL MATCH (n:%s) WHERE n.m IN [0.3, 0.5]", "UNWIND [[0.3, 0.5]] AS l MATCH (n:%s) WHERE n.m IN l",
-          "CALL { RETURN 1 AS one } UNWIND [[0.3, 0.5]] AS l MATCH (n:%s) WHERE n.m IN l",
-          "CALL { RETURN 1 AS one } UNWIND [[0.3, 0.5, 0.30000000000000004]] AS l MATCH (n:%s) WHERE n.m IN l AND n.m <= 0.5 AND n.id <> 9" })
+          LegacySteps.FIRST_CLAUSE + "UNWIND [[0.3, 0.5]] AS l MATCH (n:%s) WHERE n.m IN l",
+          LegacySteps.FIRST_CLAUSE + "UNWIND [[0.3, 0.5, 0.30000000000000004]] AS l MATCH (n:%s) WHERE n.m IN l AND n.m <= 0.5 AND n.id <> 9" })
         assertThat(cypherIds(match.formatted(type) + " RETURN n.id AS id ORDER BY id")).as(match.formatted(type)).containsExactly(1, 2, 4, 7);
   }
 
@@ -478,8 +479,8 @@ class DecimalDoubleBoundTest extends TestHelper {
     createHashTypes();
     final Object[] parameters = { "p", 0.3d, "q", 0.5d, "l", List.of(0.3d, 0.5d), "mixed", List.of(new BigDecimal("0.5"), 0.3d), "f", 0.1f, "one", 1 };
     SoftAssertions.assertSoftly(softly -> {
-      // the optimizer, then the steps, which an OPTIONAL MATCH and a CALL subquery in front keep
-      for (final String prefix : new String[] { "", "OPTIONAL ", "CALL { RETURN 1 AS one } " })
+      // the optimizer, also for an OPTIONAL MATCH, then the steps, which a CALL subquery in front keeps
+      for (final String prefix : new String[] { "", "OPTIONAL ", LegacySteps.FIRST_CLAUSE })
         for (final String pattern : new String[] { "(n:%s {m: 0.3})", "(n:%s {m: $p})", "(n:%s) WHERE n.m = 0.3", "(n:%s) WHERE n.m = $p",
             "(n:%s) WHERE $p = n.m", "(n:%s) WHERE n.m IN [0.3]", "(n:%s) WHERE n.m IN [0.3, 0.5]", "(n:%s) WHERE n.m IN $l",
             "(n:%s) WHERE n.m IN $mixed", "(n:%s) WHERE n.m = 0.3 OR n.m = $q", "(n:%s) WHERE n.m = 0.3 OR n.id = 3", "(n:%s {m: $f})",
@@ -504,7 +505,7 @@ class DecimalDoubleBoundTest extends TestHelper {
     database.command("sql", "CREATE VERTEX TYPE HChild EXTENDS HM");
     database.transaction(() -> database.newVertex("HChild").set("id", 100, "m", new BigDecimal("0.30000000000000001"), "j", 1).save());
     SoftAssertions.assertSoftly(softly -> {
-      for (final String prefix : new String[] { "", "OPTIONAL ", "CALL { RETURN 1 AS one } " }) {
+      for (final String prefix : new String[] { "", "OPTIONAL ", LegacySteps.FIRST_CLAUSE }) {
         softly.assertThat(cypherIds(prefix + "MATCH (n:HChild {m: 0.3}) RETURN n.id AS id")).as(prefix + "inherited").containsExactly(100);
         softly.assertThat(cypherIds(prefix + "MATCH (n:HM {m: 0.3}) RETURN n.id AS id ORDER BY id")).as(prefix + "polymorphic")
             .containsExactly(1, 2, 7, 100);
@@ -523,7 +524,7 @@ class DecimalDoubleBoundTest extends TestHelper {
   @Test
   void aHashIndexIsStillSoughtByAnExactKeyAndTheProfileSaysWhenTheLabelIsScanned() {
     createHashTypes();
-    final String scanned = "read by NodeByLabelScan: a hash index cannot find every DECIMAL a DOUBLE or FLOAT equals";
+    final String scanned = "read by NodeByLabelScan: a hash index cannot find every key a DOUBLE or FLOAT equals";
     final String query = "MATCH (n:HU {m: $p}) RETURN n.id AS id";
     assertThat(cypherProfile(query, "p", new BigDecimal("0.3"))).contains("NodeIndexSeek(n:HU)").doesNotContain("NodeByLabelScan");
     assertThat(cypherIds(query, "p", new BigDecimal("0.3"))).containsExactly(2);
@@ -531,7 +532,12 @@ class DecimalDoubleBoundTest extends TestHelper {
     // the plan is cached: what one execution read is not what the next one does
     assertThat(cypherProfile(query, "p", new BigDecimal("0.3"))).doesNotContain("NodeByLabelScan");
 
-    final String steps = "OPTIONAL MATCH (n:HU {m: $p}) RETURN n.id AS id";
+    final String optional = "OPTIONAL MATCH (n:HU {m: $p}) RETURN n.id AS id";
+    assertThat(cypherProfile(optional, "p", new BigDecimal("0.3"))).contains("NodeIndexSeek(n:HU)").doesNotContain("NodeByLabelScan");
+    assertThat(cypherProfile(optional, "p", 0.3d)).contains(scanned);
+
+    // the steps
+    final String steps = "OPTIONAL MATCH /*steps*/ (n:HU {m: $p}) RETURN n.id AS id";
     assertThat(cypherProfile(steps, "p", new BigDecimal("0.3"))).contains("HU[m]");
     assertThat(cypherProfile(steps, "p", 0.3d)).doesNotContain("HU[m]");
   }
@@ -751,6 +757,29 @@ class DecimalDoubleBoundTest extends TestHelper {
       assertThat(ids(type, "l CONTAINSANY [0.3, 0.5]")).as(type).containsExactly(1, 2, 4, 7);
       assertThat(ids(type, "l CONTAINSALL [0.3, 8]")).as(type).containsExactly(1, 2, 7);
     }
+  }
+
+  // Regression: #15884
+  @Test
+  void theRowsOfADoublePrefixAreInTheOrderAsked() {
+    database.command("sql", "CREATE VERTEX TYPE OI");
+    database.command("sql", "CREATE PROPERTY OI.m DECIMAL");
+    database.command("sql", "CREATE PROPERTY OI.id INTEGER");
+    database.command("sql", "CREATE INDEX ON OI (m, id) NOTUNIQUE");
+    database.transaction(() -> {
+      for (int i = 0; i < DECIMALS.length; i++)
+        database.newVertex("OI").set("id", i + 1, "m", DECIMALS[i]).save();
+    });
+    final String plan;
+    try (final ResultSet rs = database.query("sql", "EXPLAIN SELECT id FROM OI WHERE m = ? ORDER BY id", new BigDecimal("0.3"))) {
+      plan = rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+    }
+    assertThat(plan).as("one key, whose rows are in order").contains("FETCH FROM INDEX").doesNotContain("ORDER BY");
+    assertThat(ids("OI", "m = ?", new BigDecimal("0.3"))).containsExactly(2);
+    // the same statement, run with a value that equals several keys: 0.29999999999999999 (7), 0.3 (2) and 0.30000000000000001 (1)
+    assertThat(ids("OI", "m = ?", 0.3d)).containsExactly(1, 2, 7);
+    assertThat(ids("OI", "m = 0.3")).containsExactly(1, 2, 7);
+    assertThat(cypherIds("MATCH (n:OI) WHERE n.m = 0.3 RETURN n.id AS id ORDER BY n.id")).containsExactly(1, 2, 7);
   }
 
   // Regression: #15882
@@ -1050,7 +1079,7 @@ class DecimalDoubleBoundTest extends TestHelper {
     final Map<String, Object> params = new HashMap<>();
     for (int i = 0; i + 1 < parameters.length; i += 2)
       params.put((String) parameters[i], parameters[i + 1]);
-    try (final ResultSet rs = database.query("opencypher", "PROFILE " + query, params)) {
+    try (final ResultSet rs = LegacySteps.queryAsMarked(database, "PROFILE " + query, params)) {
       while (rs.hasNext())
         rs.next();
       return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
@@ -1062,7 +1091,7 @@ class DecimalDoubleBoundTest extends TestHelper {
     final Map<String, Object> params = new HashMap<>();
     for (int i = 0; i + 1 < parameters.length; i += 2)
       params.put((String) parameters[i], parameters[i + 1]);
-    try (final ResultSet rs = database.query("opencypher", query, params)) {
+    try (final ResultSet rs = LegacySteps.queryAsMarked(database, query, params)) {
       while (rs.hasNext())
         ids.add(rs.next().<Number>getProperty("id").intValue());
     }

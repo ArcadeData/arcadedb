@@ -220,6 +220,7 @@ public class DatabaseFactory implements AutoCloseable {
       database.open();
 
       registerActiveInstance(database);
+      DatabaseLinks.opened(database);
 
       return database;
     } catch (final Throwable e) {

@@ -98,6 +98,12 @@ public class MutablePage extends BasePage implements TrackableContent {
   // flight), so it checks the flag under the page's I/O lock and skips the write: written after the synchronous image, it
   // would revert the page on disk. Volatile because it is written by the committer and read by the flush thread.
   private volatile     boolean supersededOnDisk           = false;
+  // #16081: set when a synchronous write put THIS image on its file while it was still in the asynchronous flush pipeline (a
+  // compaction queues a data page when it fills, then writes the same instance again with its series). The flush thread, which
+  // can hold it in the batch it is writing, skips it: written again it would leave the file modified after its fsync. Set and
+  // read under the page's I/O lock, and cleared by the next publication, since a compaction may still write to the page. An
+  // instance written synchronously twice while the flush thread still holds it can be written once more: a redundant write only.
+  private volatile     boolean writtenSynchronously       = false;
   // #15919: set on the indexed copy of a page when a copy of it, this one or an older one, could be neither written nor registered
   // as a failed flush: until this one reaches the file, the file misses a committed image whose transaction is otherwise on disk.
   // A flag, since recording it anywhere else could fail for the same reason, a starved heap.
@@ -438,6 +444,21 @@ public class MutablePage extends BasePage implements TrackableContent {
 
   boolean isSupersededOnDisk() {
     return supersededOnDisk;
+  }
+
+  /** #16081: this very image was written to the file synchronously while it was pending, so the pending write has nothing to add. */
+  void markWrittenSynchronously() {
+    this.writtenSynchronously = true;
+  }
+
+  boolean isWrittenSynchronously() {
+    return writtenSynchronously;
+  }
+
+  /** #16081: the page is published again, possibly changed since it was written: its next write must reach the file. */
+  void clearWrittenSynchronously() {
+    if (writtenSynchronously)
+      writtenSynchronously = false;
   }
 
   /** #15919: the file misses a committed image of this page, and may never get it. */

@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -35,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Issue #15776 (#13267, #13272): a seek of a NOTUNIQUE index is estimated from the entries a key holds in the index, not as
  * a tenth of its type. A MATCH that reads a value of the row is planned by the optimizer (#15778): the step plan of the same
- * shape is kept by a {@code CALL} subquery in front ({@link #STEPS}), which the optimizer does not plan.
+ * shape is kept by a clause in front ({@link #STEPS}), after which the optimizer plans no MATCH.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -44,7 +45,7 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
   private static final int EPISODES = 40;
   private static final int EDGES    = 3_000;
   /** A clause in front that keeps the statement on the step plan. */
-  private static final String STEPS = "CALL { RETURN 1 AS one } ";
+  private static final String STEPS = LegacySteps.FIRST_CLAUSE;
 
   @Override
   protected void beginTest() {

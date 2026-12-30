@@ -23,6 +23,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
@@ -109,6 +110,12 @@ public class BasicCommandContext implements CommandContext {
    * {@code -1} for none. Only a root context reads it: a derived one takes its parent's.
    */
   private final      long                 forwardedTimeout        = CommandTimeoutOverride.get();
+  /**
+   * The statement whose function or trigger the thread that builds the context is running, captured at construction like
+   * {@link #runningQuery}: what the body of a function or of a trigger runs is part of that statement and ends with its deadline.
+   * {@code null} outside user code, or when that statement has no deadline. Only a root context reads it.
+   */
+  private final      CommandContext       userCodeStatement       = StatementDeadlineScope.ofUserCode();
 
   @Override
   public Object getVariablePath(final String name) {
@@ -295,6 +302,20 @@ public class BasicCommandContext implements CommandContext {
     return null;
   }
 
+  /**
+   * The value this context itself binds to {@code name}, null when it binds none. Unlike {@link #getVariable(String)}, it does
+   * not fall back to the child, the parent contexts or the database's global variables: it is the binding
+   * {@link #setVariable(String, Object)} replaces, so a caller that binds a name for a while saves it with this method and
+   * gives it back with {@code setVariable}, leaving the context as it was (issue #13766).
+   */
+  Object getOwnVariable(String name) {
+    if (variables == null || name == null)
+      return null;
+    if (name.startsWith("$"))
+      name = name.substring(1);
+    return variables.get(name);
+  }
+
   public CommandContext setVariable(String name, final Object value) {
     if (name == null)
       return null;
@@ -351,7 +372,13 @@ public class BasicCommandContext implements CommandContext {
         // The clock is read here and never again: everything downstream compares against this one instant, so
         // a statement cannot buy itself more time by nesting. The sum saturates: a timeout of Long.MAX_VALUE is a
         // deadline that never comes, not one already past (issue #15056).
-        commandDeadline = timeout > 0 ? StatementTimeouts.deadlineIn(timeout) : Long.MAX_VALUE;
+        final long deadline = timeout > 0 ? StatementTimeouts.deadlineIn(timeout) : Long.MAX_VALUE;
+        if (userCodeStatement != null && userCodeStatement.getCommandDeadline() < deadline) {
+          // Never partial: the TIMEOUT clause that asked for the rows produced so far is not one of this statement
+          commandDeadlineDescription = userCodeStatement.getCommandDeadlineDescription();
+          commandDeadline = userCodeStatement.getCommandDeadline();
+        } else
+          commandDeadline = deadline;
       }
     }
     return commandDeadline;
@@ -563,9 +590,14 @@ public class BasicCommandContext implements CommandContext {
     }
     synchronized (this) {
       if (queryHeapTracker == null)
-        queryHeapTracker = new QueryHeapTracker();
+        queryHeapTracker = new QueryHeapTracker(getRunningQuery(), this::getTransactionHeapTracker);
       return queryHeapTracker;
     }
+  }
+
+  private QueryHeapTracker getTransactionHeapTracker() {
+    final TransactionContext tx = database != null ? database.getTransactionIfExists() : null;
+    return tx != null && tx.isActive() ? tx.getHeapTracker() : null;
   }
 
   /**

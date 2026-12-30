@@ -283,7 +283,8 @@ public final class CypherVariableUsage {
     case CALL -> {
       final CallClause cc = entry.getTypedClause();
       boolean found = cc.getYieldWhere() != null
-          && expressionReferencesVariable(cc.getYieldWhere().getConditionExpression(), variable);
+          && expressionReferencesVariable(cc.getYieldWhere().getConditionExpression(), variable)
+          || cc.getFilter() != null && expressionReferencesVariable(cc.getFilter(), variable);
       for (int i = 0; !found && i < cc.getArguments().size(); i++)
         found = expressionReferencesVariable(cc.getArguments().get(i), variable);
       yield found;

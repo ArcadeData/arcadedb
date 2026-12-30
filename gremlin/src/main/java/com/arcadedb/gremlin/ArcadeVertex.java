@@ -125,6 +125,7 @@ public class ArcadeVertex extends ArcadeElement<com.arcadedb.graph.Vertex> imple
     if (keyValues.length > 0)
       throw VertexProperty.Exceptions.metaPropertiesNotSupported();
 
+    final Object stored = ArcadeProperty.storedForm(value);
     this.graph.tx().readWrite();
     checkNotRemoved();
 
@@ -132,7 +133,7 @@ public class ArcadeVertex extends ArcadeElement<com.arcadedb.graph.Vertex> imple
     // The key and value come from the traversal, not from the record read: no stale-read refusal (#8610, #8707)
     mutableElement.clearBasedOnStaleRead();
 
-    mutableElement.set(key, graph.storedValue(value));
+    mutableElement.set(key, graph.storedValue(stored));
     mutableElement.save();
 
     if (mutableElement != baseElement)
@@ -146,13 +147,14 @@ public class ArcadeVertex extends ArcadeElement<com.arcadedb.graph.Vertex> imple
   public <V> VertexProperty<V> property(final String key, final V value) {
     ElementHelper.validateProperty(key, value);
     ArcadeProperty.validateValue(value);
+    final Object stored = ArcadeProperty.storedForm(value);
     this.graph.tx().readWrite();
     checkNotRemoved();
 
     final MutableVertex mutableElement = baseElement.modify();
     // The key and value come from the traversal, not from the record read: no stale-read refusal (#8610, #8707)
     mutableElement.clearBasedOnStaleRead();
-    mutableElement.set(key, graph.storedValue(value));
+    mutableElement.set(key, graph.storedValue(stored));
     mutableElement.save();
 
     if (mutableElement != baseElement)

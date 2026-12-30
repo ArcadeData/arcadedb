@@ -35,6 +35,7 @@ import com.arcadedb.utility.Pair;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
+import org.assertj.core.data.Offset;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -61,6 +62,30 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Search with a metadata prefilter (allow list, selective walk, approximate and grouped). Each nested class keeps the fixture of the regression test it was folded from.
  */
 class VectorPrefilterTest {
+  /** Two searches can compute one distance with different kernels, whose sums round differently: see {@link #assertSameAnswer}. */
+  private static final Offset<Float> ROUNDING = Offset.offset(1e-6f);
+
+  /**
+   * The same RIDs, rank by rank, at the same distances up to {@link #ROUNDING}. The JIT compiler can replace the code that scores a
+   * vector between the two searches a test compares, and the last digits of a distance change with it. For the same reason two rows
+   * whose distances differ by less than that can swap ranks, and only they can.
+   */
+  private static void assertSameAnswer(final List<Pair<RID, Float>> actual, final List<Pair<RID, Float>> expected, final String claim) {
+    assertThat(actual).as(claim).hasSameSizeAs(expected);
+    final Map<RID, Float> expectedDistances = new HashMap<>();
+    for (final Pair<RID, Float> row : expected)
+      expectedDistances.put(row.getFirst(), row.getSecond());
+    final Set<RID> seen = new HashSet<>();
+    for (int i = 0; i < expected.size(); i++) {
+      final RID rid = actual.get(i).getFirst();
+      final Float distance = actual.get(i).getSecond();
+      assertThat(seen.add(rid)).as("%s: %s is answered once", claim, rid).isTrue();
+      assertThat(expectedDistances).as(claim).containsKey(rid);
+      assertThat(distance).as("%s: distance of %s", claim, rid).isCloseTo(expectedDistances.get(rid), ROUNDING);
+      assertThat(expectedDistances.get(rid)).as("%s: %s at rank %d", claim, rid, i).isCloseTo(expected.get(i).getSecond(), ROUNDING);
+    }
+  }
+
   /**
    * Regression for #6502: vector prefilter regression.
    * <p>
@@ -121,9 +146,7 @@ class VectorPrefilterTest {
       database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, 0f);
       try {
         final List<Pair<RID, Float>> graphWalked = index.findNeighborsFromVector(query, K, -1, allowed);
-        assertThat(ridsIn(preFiltered)).as("the pre-filter plan must answer exactly what the graph walk answers")
-            .isEqualTo(ridsIn(graphWalked));
-        assertThat(distancesIn(preFiltered)).isEqualTo(distancesIn(graphWalked));
+        assertSameAnswer(preFiltered, graphWalked, "the pre-filter plan must answer exactly what the graph walk answers");
       } finally {
         database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
             GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY.getDefValue());
@@ -252,10 +275,7 @@ class VectorPrefilterTest {
           reference.add(candidate);
 
       assertThat(reference).as("the fixture has to leave something for the comparison to be about").hasSize(k);
-      assertThat(ridsIn(preFiltered))
-          .as("the closest k overall must survive truncation, not the closest k of either source alone")
-          .isEqualTo(ridsIn(reference));
-      assertThat(distancesIn(preFiltered)).isEqualTo(distancesIn(reference));
+      assertSameAnswer(preFiltered, reference, "the closest k overall must survive truncation, not the closest k of either source alone");
     }
 
     /**
@@ -407,13 +427,6 @@ class VectorPrefilterTest {
       return rids;
     }
 
-    private static List<Float> distancesIn(final List<Pair<RID, Float>> results) {
-      final List<Float> distances = new ArrayList<>(results.size());
-      for (final Pair<RID, Float> r : results)
-        distances.add(r.getSecond());
-      return distances;
-    }
-
     private LSMVectorIndex vectorIndex() {
       final TypeIndex typeIndex = (TypeIndex) database.getSchema().getIndexByName("Doc[embedding]");
       return (LSMVectorIndex) typeIndex.getIndexesOnBuckets()[0];
@@ -535,7 +548,8 @@ class VectorPrefilterTest {
       assertThat(preFiltered).hasSize(K);
       final List<Pair<RID, Float>> everyAllowedRow = index.findNeighborsFromVectorApproximate(query, allowed.size(), allowed);
       assertThat(everyAllowedRow).hasSize(allowed.size());
-      assertThat(distancesIn(preFiltered)).isEqualTo(distancesIn(everyAllowedRow).subList(0, K));
+      for (int i = 0; i < K; i++)
+        assertThat(preFiltered.get(i).getSecond()).as("distance at rank %d", i).isCloseTo(everyAllowedRow.get(i).getSecond(), ROUNDING);
 
       GlobalConfiguration.VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY.setValue(0f);
       try {
@@ -552,9 +566,9 @@ class VectorPrefilterTest {
         for (int i = 0; i < K; i++) {
           final Pair<RID, Float> walked = graphWalked.get(i);
           assertThat(walked.getSecond()).as("both plans must give row %s the same score", walked.getFirst())
-              .isEqualTo(scoredByThePlan.get(walked.getFirst()));
+              .isCloseTo(scoredByThePlan.get(walked.getFirst()), ROUNDING);
           assertThat(preFiltered.get(i).getSecond()).as("the pre-filter plan must not miss a row nearer than its rank %d", i)
-              .isLessThanOrEqualTo(walked.getSecond());
+              .isLessThanOrEqualTo(walked.getSecond() + ROUNDING.value);
         }
       } finally {
         GlobalConfiguration.VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY.reset();
@@ -705,13 +719,6 @@ class VectorPrefilterTest {
       return rids;
     }
 
-    private static List<Float> distancesIn(final List<Pair<RID, Float>> results) {
-      final List<Float> distances = new ArrayList<>(results.size());
-      for (final Pair<RID, Float> r : results)
-        distances.add(r.getSecond());
-      return distances;
-    }
-
     private LSMVectorIndex vectorIndex() {
       final TypeIndex typeIndex = (TypeIndex) database.getSchema().getIndexByName("Doc[embedding]");
       return (LSMVectorIndex) typeIndex.getIndexesOnBuckets()[0];
@@ -798,9 +805,7 @@ class VectorPrefilterTest {
       GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY.setValue(0f);
       try {
         final List<Pair<RID, Float>> graphWalked = grouped(query, 4, 2, allowed);
-        assertThat(ridsIn(preFiltered)).as("the pre-filter plan must answer exactly what the graph walk answers")
-            .isEqualTo(ridsIn(graphWalked));
-        assertThat(distancesIn(preFiltered)).isEqualTo(distancesIn(graphWalked));
+        assertSameAnswer(preFiltered, graphWalked, "the pre-filter plan must answer exactly what the graph walk answers");
       } finally {
         GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY.reset();
       }
@@ -964,20 +969,6 @@ class VectorPrefilterTest {
       try (final ResultSet rs = database.query("sql", "SELECT FROM Doc WHERE id = ?", id)) {
         return rs.next().getIdentity().orElseThrow();
       }
-    }
-
-    private static List<RID> ridsIn(final List<Pair<RID, Float>> results) {
-      final List<RID> rids = new ArrayList<>(results.size());
-      for (final Pair<RID, Float> r : results)
-        rids.add(r.getFirst());
-      return rids;
-    }
-
-    private static List<Float> distancesIn(final List<Pair<RID, Float>> results) {
-      final List<Float> distances = new ArrayList<>(results.size());
-      for (final Pair<RID, Float> r : results)
-        distances.add(r.getSecond());
-      return distances;
     }
 
     private LSMVectorIndex vectorIndex() {
@@ -1276,10 +1267,7 @@ class VectorPrefilterTest {
           reference.add(candidate);
 
       assertThat(reference).as("the fixture has to leave something for the comparison to be about").hasSize(3);
-      assertThat(ridsIn(filtered)).as("the allow-list walk must return the same RIDs, in the same order")
-          .isEqualTo(ridsIn(reference));
-      assertThat(distancesIn(filtered)).as("and the same distances, computed from the same vectors")
-          .isEqualTo(distancesIn(reference));
+      assertSameAnswer(filtered, reference, "the allow-list walk must return the same RIDs, in the same order");
     }
 
     @Test
@@ -1303,8 +1291,7 @@ class VectorPrefilterTest {
           reference.add(candidate);
 
       assertThat(filtered).as("k caps the filtered answer exactly as it caps the full scan").hasSize(k);
-      assertThat(ridsIn(filtered)).isEqualTo(ridsIn(reference));
-      assertThat(distancesIn(filtered)).isEqualTo(distancesIn(reference));
+      assertSameAnswer(filtered, reference, "both plans must give the same answer");
     }
 
     /**
@@ -1597,13 +1584,6 @@ class VectorPrefilterTest {
       for (final Pair<RID, Float> r : results)
         rids.add(r.getFirst());
       return rids;
-    }
-
-    private static List<Float> distancesIn(final List<Pair<RID, Float>> results) {
-      final List<Float> distances = new ArrayList<>(results.size());
-      for (final Pair<RID, Float> r : results)
-        distances.add(r.getSecond());
-      return distances;
     }
 
     private LSMVectorIndex vectorIndex() {

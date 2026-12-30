@@ -51,6 +51,11 @@ public class DatabaseAsyncCompletion extends DatabaseAsyncAbstractCallbackTask {
   }
 
   @Override
+  boolean runsAsSubmitter() {
+    return false;
+  }
+
+  @Override
   public String toString() {
     return "Completion";
   }

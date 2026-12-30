@@ -590,6 +590,7 @@ final class SnapshotResync {
     synchronized (sm.appliedIndexes.appliedIndexFileLock) {
       sm.appliedIndexes.ensureAppliedIndexLoaded();
       if (recordAppliedPositions) {
+        sm.appliedIndexes.ensureAppliedIndexLoadedForWrite();
         sm.appliedIndexes.globalAppliedIndex = snapshotIndex;
         if (sm.server != null)
           for (final String dbName : sm.server.getOpenOrIdleDatabaseNames())

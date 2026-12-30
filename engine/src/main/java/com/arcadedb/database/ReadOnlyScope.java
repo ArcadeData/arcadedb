@@ -22,6 +22,7 @@ import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.java.JavaMethodFunctionDefinition;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.StatementDeadlineScope;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -121,11 +122,11 @@ public final class ReadOnlyScope {
    */
   public static Object call(final FunctionDefinition function, final Object[] parameters, final CommandContext context) {
     if (context == null || function instanceof JavaMethodFunctionDefinition || !context.isReadOnly())
-      return function.execute(parameters);
+      return StatementDeadlineScope.call(function, parameters, context);
 
     final int outer = enter();
     try {
-      return function.execute(parameters);
+      return StatementDeadlineScope.call(function, parameters, context);
     } finally {
       exit(outer);
     }

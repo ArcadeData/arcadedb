@@ -91,4 +91,69 @@ class SegmentedLRUCacheTest {
     assertThat(cache.size()).isZero();
     assertThat(cache.get("a")).isNull();
   }
+
+  @Test
+  void theTotalWeightIsBounded() {
+    final SegmentedLRUCache<String, Integer> cache = new SegmentedLRUCache<>(1000, 100, String::length);
+    for (int i = 0; i < 500; i++) {
+      final String key = "k".repeat(1 + i % 30) + i;
+      cache.put(key, i);
+      if (i % 3 == 0)
+        cache.get(key);
+      if (i % 50 == 0)
+        cache.remove(key);
+      assertThat(cache.weight()).isLessThanOrEqualTo(100);
+    }
+    assertThat(cache.size()).isPositive();
+
+    cache.clear();
+    assertThat(cache.weight()).isZero();
+  }
+
+  @Test
+  void aHeavyEntryLeavesTheProtectedOnesInPlace() {
+    final SegmentedLRUCache<String, Integer> cache = new SegmentedLRUCache<>(1000, 100, String::length);
+    for (int i = 0; i < 6; i++) {
+      final String key = "0123456789" + i; // 11 each, 66 in total
+      cache.put(key, i);
+      cache.get(key);
+    }
+
+    cache.put("x".repeat(50), 1); // does not fit next to them
+    cache.put("y".repeat(101), 1); // does not fit alone
+    assertThat(cache.containsKey("x".repeat(50))).isFalse();
+    assertThat(cache.containsKey("y".repeat(101))).isFalse();
+    for (int i = 0; i < 6; i++)
+      assertThat(cache.get("0123456789" + i)).isEqualTo(i);
+
+    cache.put("z".repeat(30), 1);
+    assertThat(cache.get("z".repeat(30))).isEqualTo(1);
+    assertThat(cache.weight()).isLessThanOrEqualTo(100);
+  }
+
+  @Test
+  void anEntryHeavierThanTheProtectedShareIsServedFromProbation() {
+    final SegmentedLRUCache<String, Integer> cache = new SegmentedLRUCache<>(1000, 100, String::length);
+    final String heavy = "h".repeat(90);
+    cache.put(heavy, 1);
+    assertThat(cache.get(heavy)).isEqualTo(1);
+    assertThat(cache.get(heavy)).isEqualTo(1);
+    // it was never protected: new entries take its place
+    cache.put("n".repeat(20), 2);
+    assertThat(cache.containsKey(heavy)).isFalse();
+    assertThat(cache.weight()).isEqualTo(20);
+  }
+
+  @Test
+  void aReplacedValueWeighsOnce() {
+    final SegmentedLRUCache<String, Integer> cache = new SegmentedLRUCache<>(10, 100, String::length);
+    for (int i = 0; i < 100; i++)
+      cache.put("same key", i);
+    assertThat(cache.weight()).isEqualTo(8);
+    cache.get("same key");
+    cache.put("same key", 7);
+    assertThat(cache.weight()).isEqualTo(8);
+    assertThat(cache.remove("same key")).isEqualTo(7);
+    assertThat(cache.weight()).isZero();
+  }
 }

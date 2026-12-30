@@ -201,7 +201,8 @@ public class FileManager {
 
     if (extraScanPath != null && !extraScanPath.isEmpty()) {
       final File extraDir = new File(extraScanPath);
-      if (extraDir.exists() && extraDir.canRead() && !extraDir.equals(dbDirectory))
+      // COMPARED AS THE SAME DIRECTORY, NOT AS THE SAME PATH: ONE CAN BE RELATIVE AND THE OTHER NOT
+      if (extraDir.exists() && extraDir.canRead() && !FileUtils.isSameFile(extraDir, dbDirectory))
         scanDirectoryForComponentFiles(extraDir, supportedFileExt);
     }
   }
@@ -1032,6 +1033,11 @@ public class FileManager {
       if (files.get(i) != null)
         return i == files.size() - 1 ? -1 : files.size();
     return files.isEmpty() ? -1 : files.size();
+  }
+
+  /** The id {@link #newFileId()} would hand out now, without reserving it. */
+  public synchronized int getNextFileId() {
+    return files.size();
   }
 
   /**

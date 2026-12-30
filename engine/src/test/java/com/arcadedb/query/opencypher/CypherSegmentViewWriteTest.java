@@ -27,6 +27,7 @@ import com.arcadedb.graph.GAVVertex;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -67,7 +68,7 @@ class CypherSegmentViewWriteTest {
   private static final String M       = "MATCH (a:A) WITH a MATCH (a)-[:R]->(n)";
   /** Placeholder of the clauses that meet the same few nodes again, for input rows of several pull batches. */
   private static final String U       = "UNWIND range(1, 250) AS k MATCH (a:A {id: k % 7})-[:R]->(n)";
-  private static final String STEPS   = "CALL { RETURN 1 AS one } ";
+  private static final String STEPS   = LegacySteps.FIRST_CLAUSE;
 
   private enum View {
     NONE, EVERY_TYPE, SOME_TYPES

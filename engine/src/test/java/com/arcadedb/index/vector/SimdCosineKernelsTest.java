@@ -94,15 +94,32 @@ class SimdCosineKernelsTest {
     // same vector scored from the cache must still be scored on the same norm
     final Random random = new Random(7);
     for (final int length : new int[] { 3, 100, 768, 1536 }) {
-      final float[] query = new float[length];
-      final float[] data = new float[length + 11];
-      for (int i = 0; i < query.length; i++)
-        query[i] = (float) random.nextGaussian();
-      for (int i = 0; i < data.length; i++)
-        data[i] = (float) random.nextGaussian();
-      final long both = SimdCosineKernels.dotAndSquaredNorm(query, data, 11, length);
-      assertThat(Float.intBitsToFloat((int) both)).isEqualTo(SimdCosineKernels.squaredNorm(data, 11, length));
-      assertThat(Float.intBitsToFloat((int) (both >>> 32))).isEqualTo(SimdCosineKernels.dot(query, data, 11, length));
+      // another order of the additions shows on one vector out of five
+      final float[][] queries = new float[50][length];
+      final float[][] data = new float[queries.length][length + 11];
+      for (int v = 0; v < queries.length; v++) {
+        for (int i = 0; i < queries[v].length; i++)
+          queries[v][i] = (float) random.nextGaussian();
+        for (int i = 0; i < data[v].length; i++)
+          data[v][i] = (float) random.nextGaussian();
+      }
+      // The JVM does not promise the order in which the lanes are added, and it changes when a kernel goes from interpreted to
+      // compiled: while only one of the two is compiled the last bit can differ. Kernels that add in another order never agree
+      int different = queries.length;
+      for (int attempt = 0; attempt < 1_000 && different > 0; attempt++)
+        different = countDifferent(queries, data, 11, length);
+      assertThat(different).as("vectors of length " + length + " with another number from the other kernel").isZero();
     }
+  }
+
+  private static int countDifferent(final float[][] queries, final float[][] data, final int offset, final int length) {
+    int different = 0;
+    for (int v = 0; v < queries.length; v++) {
+      final long both = SimdCosineKernels.dotAndSquaredNorm(queries[v], data[v], offset, length);
+      if (Float.intBitsToFloat((int) both) != SimdCosineKernels.squaredNorm(data[v], offset, length)
+          || Float.intBitsToFloat((int) (both >>> 32)) != SimdCosineKernels.dot(queries[v], data[v], offset, length))
+        ++different;
+    }
+    return different;
   }
 }

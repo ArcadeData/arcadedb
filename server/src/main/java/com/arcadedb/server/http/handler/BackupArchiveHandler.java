@@ -22,6 +22,7 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BackupRefusedException;
+import com.arcadedb.server.ErrorConcealment;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.http.Http2StreamReset;
 import com.arcadedb.server.http.HttpServer;
@@ -117,7 +118,7 @@ public class BackupArchiveHandler extends AbstractServerHttpHandler {
     } catch (final IOException | CommandExecutionException e) {
       // Answered here because the message of a file system error is the path of the file
       LogManager.instance().log(this, Level.SEVERE, "Cannot %s backup archive '%s' of database '%s'", e, delete ? "delete" : "read",
-          printable(archiveName), printable(databaseName));
+          ErrorConcealment.printable(archiveName), ErrorConcealment.printable(databaseName));
       return new ExecutionResponse(StatusCodes.INTERNAL_SERVER_ERROR,
           error2json(delete ? "Cannot delete the backup archive" : "Cannot read the backup archive",
               "The log of the server has the cause", null, null, null));
@@ -141,7 +142,8 @@ public class BackupArchiveHandler extends AbstractServerHttpHandler {
     }
 
     LogManager.instance().log(this, Level.INFO, "Backup archive deleted: user '%s', database '%s', archive '%s', remote address %s",
-        printable(user.getName()), printable(databaseName), printable(archiveName), printable(String.valueOf(exchange.getSourceAddress())));
+        ErrorConcealment.printable(user.getName()), ErrorConcealment.printable(databaseName),
+        ErrorConcealment.printable(archiveName), ErrorConcealment.printable(String.valueOf(exchange.getSourceAddress())));
     return new ExecutionResponse(StatusCodes.OK, result.toString());
   }
 
@@ -258,7 +260,8 @@ public class BackupArchiveHandler extends AbstractServerHttpHandler {
     String failure = "server error";
     try {
       channel.position(start);
-      final OutputStream out = streamedResponseOutput(exchange, () -> "the download of backup archive '" + printable(archiveName) + "'");
+      final OutputStream out = streamedResponseOutput(exchange,
+          () -> "the download of backup archive '" + ErrorConcealment.printable(archiveName) + "'");
       out.flush();
       final byte[] bytes = new byte[BUFFER_SIZE];
       final ByteBuffer buffer = ByteBuffer.wrap(bytes);
@@ -281,8 +284,9 @@ public class BackupArchiveHandler extends AbstractServerHttpHandler {
         Http2StreamReset.abortResponse(exchange);
       LogManager.instance().log(this, Level.INFO,
           "Backup archive download %s: user '%s', database '%s', archive '%s', remote address %s, sent %d of %d bytes",
-          completed ? "completed" : "not completed (" + printable(failure) + ")", printable(user.getName()), printable(databaseName),
-          printable(archiveName), printable(remoteAddress), sent, length);
+          completed ? "completed" : "not completed (" + ErrorConcealment.printable(failure) + ")",
+          ErrorConcealment.printable(user.getName()), ErrorConcealment.printable(databaseName),
+          ErrorConcealment.printable(archiveName), ErrorConcealment.printable(remoteAddress), sent, length);
     }
   }
 
@@ -364,19 +368,6 @@ public class BackupArchiveHandler extends AbstractServerHttpHandler {
         encoded.append('%').append(Character.toUpperCase(Character.forDigit(b >> 4 & 0xF, 16)))
             .append(Character.toUpperCase(Character.forDigit(b & 0xF, 16)));
     return header + "; filename*=UTF-8''" + encoded;
-  }
-
-  /** The text as it can stand between single quotes in a log line: without what ends the line or drives a terminal, and quotes escaped. */
-  private static String printable(final String text) {
-    final StringBuilder result = new StringBuilder(text.length() + 8);
-    for (int i = 0; i < text.length(); i++) {
-      final char c = text.charAt(i);
-      if (c == '\'' || c == '\\')
-        result.append('\\').append(c);
-      else
-        result.append(Character.isISOControl(c) || c == 0x2028 || c == 0x2029 ? '?' : c);
-    }
-    return result.toString();
   }
 
   /** The same answer for a name that is refused and for an archive that is not there, with nothing of this node's file system in it. */

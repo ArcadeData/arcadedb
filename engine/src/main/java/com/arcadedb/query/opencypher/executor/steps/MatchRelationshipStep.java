@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
@@ -35,6 +36,8 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.LinkedPatterns;
+import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
@@ -71,6 +74,7 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
   private final String relationshipVariable;
   private final String targetVariable;
   private final RelationshipPattern pattern;
+  private final boolean whereReadsTarget; // the inline WHERE of the relationship may read the node this hop reaches (#15593)
   private final String pathVariable;
   private final NodePattern targetNodePattern;
   private final Set<String> boundVariableNames;
@@ -176,6 +180,8 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     this.relationshipVariable = relationshipVariable;
     this.targetVariable = targetVariable;
     this.pattern = pattern;
+    this.whereReadsTarget = targetVariable != null && pattern.hasWhereExpression()
+        && CypherReferencedVariables.freeOf(pattern.getWhereExpression()).referencesAny(Set.of(targetVariable));
     this.pathVariable = pathVariable;
     this.targetNodePattern = targetNodePattern;
     this.boundVariableNames = boundVariableNames;
@@ -195,6 +201,8 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     if (!pattern.hasTypes())
       return true; // No type filter means all edges match
     final var schema = context.getDatabase().getSchema();
+    if (DatabaseLinks.hasLinks(schema))
+      return true; // The type may be one of a linked database
     for (final String type : pattern.getTypes())
       if (schema.existsType(type))
         return true;
@@ -535,6 +543,7 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
             whereEvalResult.setProperty(prop, lastResult.getProperty(prop));
         } else
           whereEvalResult = null;
+        final boolean bindsFarNode = whereReadsTarget && !lastResult.hasProperty(targetVariable);
 
         // The pre-bound relationship edge (if any) is `boundRelationshipEdge`, resolved once per source row in
         // fetchMore() by resolveRelationshipBinding()
@@ -552,7 +561,11 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
             if (seenEdges != null && !seenEdges.add(edge.getIdentity()))
               continue;
 
-            final Vertex targetVertex = getTargetVertex(edge, (Vertex) lastResult.getProperty(sourceVariable));
+            final Vertex source = lastResult.getProperty(sourceVariable);
+            if (targetNodePattern != null && !LinkedPatterns.canReach(context.getDatabase(), edge, source,
+                getEffectiveDirection().toArcadeDirection(), targetNodePattern.getLabels(), targetNodePattern.isLabelDisjunction()))
+              continue;
+            final Vertex targetVertex = getTargetVertex(edge, source);
 
             // Filter by edge type if specified
             if (pattern.hasTypes() && !matchesEdgeType(edge))
@@ -563,8 +576,12 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
               continue;
 
             // Filter by inline WHERE predicate on the relationship (e.g., [r:KNOWS WHERE r.since < 2019])
-            if (whereEvalResult != null && !matchesEdgeWhereExpression(edge, whereEvalResult))
-              continue;
+            if (whereEvalResult != null) {
+              if (bindsFarNode)
+                whereEvalResult.setProperty(targetVariable, targetVertex);
+              if (!matchesEdgeWhereExpression(edge, whereEvalResult))
+                continue;
+            }
 
             // Relationship uniqueness: Cypher requires each relationship in a pattern
             // to be matched to a distinct edge (no edge traversed twice)
@@ -623,7 +640,10 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
               // Check if there's an existing path from a previous hop to extend
               final Object existingPath = lastResult.getProperty(pathVariable);
               final TraversalPath path;
-              if (existingPath instanceof TraversalPath)
+              if (existingPath instanceof TraversalPath && reversePathOrder)
+                // A chain walked back to front: this hop goes in front of what the later ones of the pattern built (issue #15819)
+                path = new TraversalPath(new TraversalPath(new TraversalPath(patternLeftEnd), edge, patternRightEnd), (TraversalPath) existingPath);
+              else if (existingPath instanceof TraversalPath)
                 // Extend existing path (multi-hop pattern)
                 path = new TraversalPath((TraversalPath) existingPath, edge, patternRightEnd);
               else {
@@ -917,7 +937,10 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     }
 
     final Iterator<Vertex> it;
-    if (IncomingEdgeLookup.isNeeded(context, context.getDatabase(), direction.toArcadeDirection(), types))
+    if (targetNodePattern != null && targetNodePattern.hasLabels() && DatabaseLinks.hasLinks(context.getDatabase()))
+      it = LinkedPatterns.neighbours(context, vertex, direction.toArcadeDirection(), types, targetNodePattern.getLabels(),
+          targetNodePattern.isLabelDisjunction());
+    else if (IncomingEdgeLookup.isNeeded(context, context.getDatabase(), direction.toArcadeDirection(), types))
       it = IncomingEdgeLookup.getVertices(context, vertex, direction.toArcadeDirection(), types);
     else if (types == null || types.length == 0)
       it = vertex.getVertices(direction.toArcadeDirection()).iterator();
