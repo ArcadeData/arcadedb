@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
 import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -33,6 +34,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.util.Iterator;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -94,7 +96,6 @@ class StaleRecordOnFollowerIT extends BaseRaftHATest {
   void aRecordOfAnEarlierTransactionFiresTheTriggersOfNow(final String timing, final String event) throws Exception {
     createRecords();
     final Document loaded = load();
-    final Document loadedToo = load();
     final MutableDocument created = followerDb.newVertex(TYPE).set("n", 1);
     final MutableDocument createdToo = followerDb.newVertex(TYPE).set("n", 1);
     onLeader("CREATE TRIGGER audit16329 " + timing + " " + event + " ON TYPE " + TYPE + " EXECUTE SQL 'INSERT INTO " + LOG + " SET what = 1'");
@@ -104,14 +105,15 @@ class StaleRecordOnFollowerIT extends BaseRaftHATest {
       followerDb.transaction(loaded::delete, false, 1);
     else
       followerDb.transaction(() -> write(event, loaded, created), false, 1);
-    onEveryServer(db -> assertThat(db.countType(LOG, false)).isEqualTo(1));
+    onEveryServer(db -> assertThat(count(db)).isEqualTo(1));
     if (event.equals("DELETE"))
       return;
 
+    // of after the first update, and of before the trigger goes
+    final Document loadedToo = load();
     onLeader("DROP TRIGGER audit16329");
-    if (event.equals("CREATE"))
-      followerDb.transaction(() -> write(event, loadedToo, createdToo), false, 1);
-    onEveryServer(db -> assertThat(db.countType(LOG, false)).isEqualTo(1));
+    followerDb.transaction(() -> write(event, loadedToo, createdToo), false, 1);
+    onEveryServer(db -> assertThat(count(db)).isEqualTo(1));
   }
 
   /** The transaction was open: the trigger runs in it, and its commit is refused for the schema change as it always was. */
@@ -125,14 +127,14 @@ class StaleRecordOnFollowerIT extends BaseRaftHATest {
       loaded.modify().set("n", 6).save();
       onLeader("CREATE TRIGGER audit16329 BEFORE UPDATE ON TYPE " + TYPE + " EXECUTE SQL 'INSERT INTO " + LOG + " SET what = 1'");
       loaded.modify().set("n", 7).save();
-      assertThat(followerDb.countType(LOG, false)).isEqualTo(1);
+      assertThat(count(followerDb)).isEqualTo(1);
       final Throwable refusal = catchThrowable(followerDb::commit);
       assertThat(CauseChain.find(refusal, ConcurrentModificationException.class)).as("got %s", refusal).isNotNull();
     } finally {
       if (followerDb.isTransactionActive())
         followerDb.rollback();
     }
-    onEveryServer(db -> assertThat(db.countType(LOG, false)).isZero());
+    onEveryServer(db -> assertThat(count(db)).isZero());
   }
 
   @Test
@@ -178,7 +180,7 @@ class StaleRecordOnFollowerIT extends BaseRaftHATest {
     if (event.equals("CREATE"))
       created.save();
     else
-      loaded.modify().set("n", 7).save();
+      loaded.modify().set("n", loaded.getInteger("n") + 1).save();
   }
 
   private static void assertOutcome(final boolean refused, final Throwable outcome) {
@@ -214,6 +216,14 @@ class StaleRecordOnFollowerIT extends BaseRaftHATest {
     for (final String statement : statements)
       leaderDb.command("sql", statement).close();
     waitForReplicationIsCompleted(follower);
+  }
+
+  /** The records of the log, read one by one: {@code countType()} answers from a counter. */
+  private static long count(final Database database) {
+    long count = 0;
+    for (final Iterator<Record> it = database.iterateType(LOG, false); it.hasNext(); it.next())
+      count++;
+    return count;
   }
 
   private Document load() {

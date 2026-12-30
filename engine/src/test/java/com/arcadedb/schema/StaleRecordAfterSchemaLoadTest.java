@@ -29,6 +29,7 @@ import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.event.AfterRecordCreateListener;
 import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.exception.ValidationException;
@@ -223,8 +224,8 @@ class StaleRecordAfterSchemaLoadTest {
         .isInstanceOf(ValidationException.class);
     replica.transaction(() -> type.newRecord().set("n", 9).save(), false, 1);
     replica.transaction(() -> vertexType.newRecord().set("n", 9).save(), false, 1);
-    assertThat(replica.countType("T2", false)).isEqualTo(2);
-    assertThat(replica.countType("V2", false)).isEqualTo(1);
+    assertThat(count("T2")).isEqualTo(2);
+    assertThat(count("V2")).isEqualTo(1);
   }
 
   /** A value assigned after a property was declared, or declared with another type, is converted to it. */
@@ -348,7 +349,7 @@ class StaleRecordAfterSchemaLoadTest {
     replica.transaction(() -> vertex.newEdge("L", vertex, "n", 9), false, 1);
     assertThat(replica.lookupByRID(rids[0], true).asVertex().getInteger("n")).isEqualTo(9);
     assertThat(replica.lookupByRID(rids[1], true).asEdge().getInteger("n")).isEqualTo(9);
-    assertThat(replica.countType("L", false)).isEqualTo(2);
+    assertThat(count("L")).isEqualTo(2);
   }
 
   /** The asynchronous API picks the worker and validates the record outside the lock. */
@@ -381,12 +382,74 @@ class StaleRecordAfterSchemaLoadTest {
       created.add(replica.newDocument("P").set("id", i));
     change(how, "CREATE INDEX ON P (id) UNIQUE", "ALTER TYPE P BUCKET +P_more", "ALTER TYPE P BucketSelectionStrategy `partitioned('id')`");
     replica.transaction(() -> created.forEach(MutableDocument::save), false, 1);
-    assertThat(replica.countType("P", false)).isEqualTo(20);
+    assertThat(count("P")).isEqualTo(20);
     assertThat(replica.countBucket("P_more")).as("the new bucket is in use").isPositive();
     for (int i = 0; i < 20; i++)
       try (final ResultSet rs = replica.query("sql", "SELECT FROM P WHERE id = " + i)) {
         assertThat(rs.stream().count()).as("record %d", i).isEqualTo(1);
       }
+  }
+
+  /** Partitioned by its key, a record of a type renamed meanwhile is routed as one of the renamed type. */
+  @ParameterizedTest
+  @EnumSource(Change.class)
+  void theAsynchronousApiRoutesARecordOfARenamedPartitionedType(final Change how) throws Exception {
+    onLeader("CREATE DOCUMENT TYPE P BUCKETS 4", "CREATE PROPERTY P.id INTEGER", "CREATE INDEX ON P (id) UNIQUE",
+        "ALTER TYPE P BucketSelectionStrategy `partitioned('id')`");
+    startReplica();
+    final MutableDocument created = replica.newDocument("P").set("id", 7);
+    change(how, "ALTER TYPE P NAME Q");
+    final AtomicInteger refused = new AtomicInteger();
+    replica.async().createRecord(created, record -> {}, e -> refused.incrementAndGet());
+    replica.async().waitCompletion();
+    assertThat(refused.get()).isZero();
+    assertThat(count("Q")).isEqualTo(1);
+  }
+
+  /** A bucket given to another type is no rename: what has no bucket yet, and the listeners, stay with the type of the name. */
+  @ParameterizedTest
+  @EnumSource(Change.class)
+  void aBucketGivenToAnotherTypeTakesNothingAlong(final Change how) throws Exception {
+    onLeader("CREATE DOCUMENT TYPE A BUCKETS 2");
+    startReplica();
+    final List<String> buckets = replica.getSchema().getType("A").getBuckets(false).stream().map(Bucket::getName).toList();
+    final DocumentType type = replica.getSchema().getType("A");
+    final MutableDocument created = replica.newDocument("A");
+    final AtomicInteger creations = new AtomicInteger();
+    type.getEvents().registerListener((AfterRecordCreateListener) record -> creations.incrementAndGet());
+
+    // all in one change of the schema: both buckets leave the type, and a new type takes one of them
+    change(how, "ALTER TYPE A BUCKET +A_more", "ALTER TYPE A BUCKET -" + buckets.get(0), "ALTER TYPE A BUCKET -" + buckets.get(1),
+        "CREATE DOCUMENT TYPE B BUCKET " + buckets.get(0));
+    replica.transaction(() -> replica.newDocument("B").save(), false, 1);
+    assertThat(creations.get()).isZero();
+    replica.transaction(() -> {
+      created.save();
+      type.newRecord().save();
+    }, false, 1);
+    assertThat(creations.get()).isEqualTo(2);
+    assertThat(count("A")).isEqualTo(2);
+    assertThat(count("B")).isEqualTo(1);
+  }
+
+  /** The same one change at a time, when the instance held shares no bucket with its type any more and its only one is of another. */
+  @ParameterizedTest
+  @EnumSource(Change.class)
+  void aBucketGivenToAnotherTypeLaterTakesNothingAlong(final Change how) throws Exception {
+    onLeader("CREATE DOCUMENT TYPE A BUCKETS 1");
+    startReplica();
+    final DocumentType type = replica.getSchema().getType("A");
+    final String bucket = type.getBuckets(false).getFirst().getName();
+    final MutableDocument created = replica.newDocument("A");
+    change(how, "ALTER TYPE A BUCKET +A_more");
+    change(how, "ALTER TYPE A BUCKET -" + bucket);
+    change(how, "CREATE DOCUMENT TYPE B BUCKET " + bucket);
+    replica.transaction(() -> {
+      created.save();
+      type.newRecord().save();
+    }, false, 1);
+    assertThat(count("A")).isEqualTo(2);
+    assertThat(count("B")).isZero();
   }
 
   /** A property made EXTERNAL meanwhile is stored in the paired bucket. */

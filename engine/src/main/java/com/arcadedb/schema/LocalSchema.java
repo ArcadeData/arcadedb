@@ -1175,7 +1175,7 @@ public class LocalSchema implements Schema {
     // getInvolvedTypeByBucketId() therefore cannot be caught answering from two different generations, and the
     // maps the load built are safely published rather than handed over through a plain field (PR #8001 review).
     final SchemaState previous = published;
-    final Set<RecordEventsRegistry> listenersKept = carryOverListeners(superseded, previous.bucketId2TypeMap(), publishedTypes);
+    final Set<RecordEventsRegistry> listenersKept = pairWithReplaced(superseded, previous.bucketId2TypeMap(), publishedTypes);
     // Before the swap, so that no commit reads a changed declaration without its sequence...
     final boolean declarationsChanged = takeDeclarationSequences(superseded, publishedTypes);
     published = new SchemaState(publishedTypes,
@@ -1248,13 +1248,15 @@ public class LocalSchema implements Schema {
   }
 
   /**
-   * Hands the listeners an application registered on a type to the instance the load publishes in its place, before it does. That is the
-   * type of the same name when they have a bucket in common, else, after a rename, the one that had the buckets, else the one of the same
-   * name: its buckets can all be new, or it can have none.
+   * Pairs the types of the previous generation with the ones the load publishes in their place, before it does: the records that have no
+   * bucket yet and the listeners an application registered follow the pair (issue #16329). The schema document does not say what was
+   * renamed. The pair is the type of the same name when they have a bucket in common. Else it is the one that has the buckets, all of them
+   * when the former name is still in use, or a bucket given to another type would read as a rename. Else it is the one of the same name:
+   * its buckets can all be new, or it can have none.
    *
    * @return the registries that stay in use, compared by identity
    */
-  private static Set<RecordEventsRegistry> carryOverListeners(final Map<String, LocalDocumentType> previousTypes,
+  private static Set<RecordEventsRegistry> pairWithReplaced(final Map<String, LocalDocumentType> previousTypes,
       final Map<Integer, LocalDocumentType> previousOwners, final Map<String, LocalDocumentType> newTypes) {
     if (previousTypes == null || previousTypes.isEmpty())
       return Collections.emptySet();
@@ -1264,7 +1266,7 @@ public class LocalSchema implements Schema {
     for (final LocalDocumentType type : newTypes.values()) {
       final LocalDocumentType sameName = previousTypes.get(type.getName());
       if (sameName != null && !Collections.disjoint(sameName.getBucketIds(false), type.getBucketIds(false)))
-        takeOverListeners(type, sameName, kept);
+        replace(sameName, type, kept);
       else {
         if (others == null)
           others = new ArrayList<>();
@@ -1273,19 +1275,21 @@ public class LocalSchema implements Schema {
     }
     if (others != null) {
       for (final LocalDocumentType type : others)
-        for (final Integer bucketId : type.getBucketIds(false))
-          takeOverListeners(type, previousOwners.get(bucketId), kept);
+        for (final Integer bucketId : type.getBucketIds(false)) {
+          final LocalDocumentType owner = previousOwners.get(bucketId);
+          if (owner != null && (!newTypes.containsKey(owner.getName()) || type.getBucketIds(false).containsAll(owner.getBucketIds(false))))
+            replace(owner, type, kept);
+        }
       for (final LocalDocumentType type : others)
-        takeOverListeners(type, previousTypes.get(type.getName()), kept);
+        replace(previousTypes.get(type.getName()), type, kept);
     }
     return kept;
   }
 
   /** Once for each of the two: a type has one registry, and is met twice when it has an alias. */
-  private static void takeOverListeners(final LocalDocumentType type, final LocalDocumentType replaced,
-      final Set<RecordEventsRegistry> kept) {
+  private static void replace(final LocalDocumentType replaced, final LocalDocumentType type, final Set<RecordEventsRegistry> kept) {
     if (replaced != null && replaced != type && !kept.contains(type.events) && kept.add(replaced.events))
-      type.takeOverListeners(replaced);
+      type.replace(replaced);
   }
 
   /**
