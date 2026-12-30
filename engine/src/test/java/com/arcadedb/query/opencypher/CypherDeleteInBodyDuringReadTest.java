@@ -76,6 +76,9 @@ class CypherDeleteInBodyDuringReadTest extends TestHelper {
       "CALL (a) { FOREACH (z IN [(a)-[:NEXT]->(o:A) | o][0..1] | DETACH DELETE z) }",
       "CALL (a) { FOREACH (z IN CASE WHEN a.y > 0 THEN [(a)-[:NEXT]->(o:A) | o] ELSE [] END | DETACH DELETE z) }",
       "CALL (a) { MATCH (a)-[:NEXT]->(o) WHERE o:A DETACH DELETE o }",
+      "CALL (a) { MATCH p = (a)-[:NEXT]->(:A) FOREACH (r IN relationships(p) | DETACH DELETE endNode(r)) }",
+      // a function that finds the node
+      "CALL (a) { WITH apoc.cypher.runFirstColumnSingle('MATCH (o:A {id: $i}) RETURN o', {i: a.id + 150}) AS z DETACH DELETE z }",
       "CALL (a) { MATCH (o:$('A') {id: a.id + 150}) DETACH DELETE o }",
       // the name was another node's before
       "CALL (a) { OPTIONAL MATCH (o:B) WITH a, count(o) AS k MATCH (q:A {id: a.id + 150}) WITH collect(q) AS l UNWIND l AS o DETACH DELETE o }",
@@ -110,6 +113,8 @@ class CypherDeleteInBodyDuringReadTest extends TestHelper {
       "UNWIND COLLECT { MATCH (a)-[:NEXT]->(o) RETURN o } AS z MATCH (z:A) DETACH DELETE z",
       "UNWIND CASE WHEN a.y > 0 THEN [(a)-[:NEXT]->(o) | o] ELSE [] END AS z MATCH (z:A) DETACH DELETE z",
       "MATCH (a)-[r:NEXT]->() WITH endNode(r) AS z MATCH (z:A) DETACH DELETE z",
+      "MATCH p = (a)-[:NEXT]->() WITH nodes(p)[1] AS z WHERE z:A DETACH DELETE z",
+      "WITH 1 AS k MATCH (o:A {id: a.id + 150}) DETACH DELETE o",
       // no label, and no way from the row to the node
       "MATCH (o {id: a.id + 150}) DETACH DELETE o" })
   void inBatches(final String body) {
@@ -146,6 +151,7 @@ class CypherDeleteInBodyDuringReadTest extends TestHelper {
       "WITH a, head(COLLECT { MATCH (o:A {id: a.id + 150}) RETURN o }) AS o WITH a, o AS z DETACH DELETE z",
       "WITH a, CASE WHEN a.id > 0 THEN head([(a)-[:NEXT]->(o:A) | o]) END AS o DETACH DELETE o",
       "WITH a UNWIND COLLECT { OPTIONAL MATCH (o:A {id: a.id + 150}) RETURN o } AS o DETACH DELETE o",
+      "WITH a, apoc.cypher.runFirstColumnSingle('MATCH (o:A {id: $i}) RETURN o', {i: a.id + 150}) AS o DETACH DELETE o",
       "DETACH DELETE head([(a)-[:NEXT]->(o:A) | o])",
       "WITH a, head(COLLECT { MATCH (o:A {id: a.id + 150}) RETURN o }) AS o CALL (o) { DETACH DELETE o }",
       "WITH a, head(COLLECT { MATCH (o:A {id: a.id + 150}) RETURN o }) AS o CALL { WITH o DETACH DELETE o }",
@@ -250,9 +256,15 @@ class CypherDeleteInBodyDuringReadTest extends TestHelper {
       "CALL (a) { FOREACH (r IN COLLECT { MATCH (a)-[e:NEXT]->(:A) RETURN e } | DELETE r) }",
       "CALL (a) { FOREACH (r IN [p = (a)-[:NEXT]->(:A) | relationships(p)[0]] | DELETE r) }",
       "CALL (a) { UNWIND [(a)-[:NEXT]->(:A)-[:R]->(o:B) | o] AS z DETACH DELETE z }",
+      "CALL (a) { MATCH (a)-[:R]->(o:B) WITH collect(o) AS l FOREACH (z IN apoc.coll.toSet(l) | DETACH DELETE z) }",
       // the end of the relationship is the row's own node
       "CALL (a) { MATCH (a)-[r:NEXT]->(:A) DETACH DELETE startNode(r) } IN TRANSACTIONS",
       "CALL (a) { MATCH (a)<-[r:NEXT]-(:A) DETACH DELETE endNode(r) }", "CALL (a) { MATCH (:A)-[r:NEXT]->(a) DETACH DELETE endNode(r) }",
+      "CALL (a) { MATCH (a)-[r:NEXT]->(:A) WITH startNode(r) AS z WHERE z:A DETACH DELETE z } IN TRANSACTIONS",
+      "CALL (a) { MATCH (a)-[r:NEXT]->() WITH startNode(r) AS z WHERE z:A DETACH DELETE z } IN TRANSACTIONS",
+      // a name the subquery lists is still the row's own after a WITH that does not list it
+      "CALL (a) { WITH 1 AS k MATCH (a:A) DETACH DELETE a } IN TRANSACTIONS", "CALL (*) { WITH 1 AS k MATCH (a:A) DETACH DELETE a }",
+      "CALL (a) { FOREACH (r IN CASE WHEN a.y > 1 THEN [(a)-[e:NEXT]->(:A) | e] ELSE [] END | DELETE r) }",
       // the label of another type is a condition, or on what a list hands on
       "CALL (a) { MATCH (a)-[:R]->(o) WHERE o:B DETACH DELETE o }",
       "CALL (a) { MATCH (a)-[:R]->(o) WITH [o] AS l UNWIND l AS z MATCH (z:B) DETACH DELETE z }",
@@ -285,6 +297,14 @@ class CypherDeleteInBodyDuringReadTest extends TestHelper {
   @ValueSource(strings = { "WHERE (a)-[:NEXT|R*2..2]->(:Other)", "WHERE NOT (a)-[:R]->(:B)", "WHERE NOT (a)-[:R]->()" })
   void aPredicateThatCanReadWhatTheBodyDeletes(final String predicate) {
     assertThat(barriers("MATCH (a:A) " + predicate + " CALL (a) { MATCH (o:B {id: a.id + 1}) DETACH DELETE o }")).as(predicate).isEqualTo(1);
+  }
+
+  /** A name that a comprehension binds is another node in the next one, which reads any node. */
+  @Test
+  void aNameOfOneComprehensionIsAnotherNodeInTheNext() {
+    final String body = " CALL (a) { MATCH (o:Other {id: a.id}) DETACH DELETE o } IN TRANSACTIONS";
+    assertThat(barriers("MATCH (a:A) WITH a, [(n:B)-[:R]->() | n.id] AS k, [(n)-[:R]->() | n.id] AS l" + body)).isEqualTo(1);
+    assertThat(barriers("MATCH (a:A) WITH a, [(n:B)-[:R]->() | n.id] AS k, [(n:B)-[:R]->() | n.id] AS l" + body)).isZero();
   }
 
   /** The label a node has in one pattern of a MATCH holds in the others. */

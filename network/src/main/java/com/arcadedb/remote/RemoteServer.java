@@ -285,6 +285,9 @@ public class RemoteServer extends RemoteHttpComponent {
    * An import the server could not complete is answered 503, so it is sent again like any request during an election. When it
    * still does not complete, the exception carries the server's message, which names what is in force. Running the same import
    * again is safe.
+   * <p>
+   * A merge that the server's own groups cannot take, because their entry of a database of the document is not a JSON object,
+   * is answered 409 and is not sent again: nothing was changed, and the message names the databases to correct on the server.
    *
    * @param mode        {@code merge}: an imported entry wins over the one with the same name, the others stay. {@code replace}: only
    *                    the imported entries stay, plus {@code root}

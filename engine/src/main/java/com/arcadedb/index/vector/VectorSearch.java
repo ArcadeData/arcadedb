@@ -218,17 +218,19 @@ final class VectorSearch {
         // The walk of a predicate an index can list is given up for the listing once it proves the predicate selective
         // (issue #10921)
         SearchResult searchResult;
+        LiveVectorBitsFilter walk = walkFilter(allowedRIDs, ordinalMap, overlay, guard, beam,
+            GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY);
         try {
-          searchResult = walkGraph(pooledGraph, queryVectorFloat, walkScore, k, beam,
-              walkFilter(allowedRIDs, ordinalMap, overlay, guard, beam, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY));
+          searchResult = walkGraph(pooledGraph, queryVectorFloat, walkScore, k, beam, walk);
         } catch (final LiveVectorBitsFilter.SelectiveWalkException e) {
           final PreFilterPlan listed = exactScan.preFilterPlan(allowedRIDs, ordinalMap,
               GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, e.listingCap);
           if (listed != null)
             return exactScan.answerByPreFilter(listed, scorer, k, ordinalMap, overlay, guard);
           // The predicate keeps more records than the walk met where it went: the walk answers after all, unbounded
-          searchResult = walkGraph(pooledGraph, queryVectorFloat, walkScore, k, beam,
-              new LiveVectorBitsFilter(allowedRIDs, ordinalMap, index.vectorIndex(), LSMVectorIndex.supersededRIDs(overlay), guard));
+          walk = new LiveVectorBitsFilter(allowedRIDs, ordinalMap, index.vectorIndex(), LSMVectorIndex.supersededRIDs(overlay), guard,
+              beam, 0, 0);
+          searchResult = walkGraph(pooledGraph, queryVectorFloat, walkScore, k, beam, walk);
         }
 
         index.rebuildPolicy().recordGraphWalkCost(searchResult.getVisitedCount());
@@ -284,7 +286,9 @@ final class VectorSearch {
           // The answer is full, but the walk may have left out a row nearer than one it kept (issue #14272). Not counted as a
           // shortfall scan: nothing was short
           exactScan.bruteForceScan(scorer, k, allowedRIDs, results, ordinalMap, overlay, guard);
-        }
+        } else if (walk.ranDry())
+          // Full too, but the walk ended because the graph led it no further (issue #16286)
+          exactScan.completeDryWalk(walk, scorer, k, allowedRIDs, results, ordinalMap, deltaView, overlay, guard);
 
         LogManager.instance()
             .log(index, Level.FINE, "Vector search returned %d results (skipped: %d out of bounds, %d deleted/null)",
@@ -475,6 +479,7 @@ final class VectorSearch {
           final List<Pair<RID, Float>> results;
           int skippedOutOfBounds = 0;
           int skippedDeletedOrNull = 0;
+          LiveVectorBitsFilter walk = null;
           if (exactScan.completesWithExactScan(efSearch, pinnedOrdinalMap, allowedRIDs)) {
             results = exactScan.scanApproximateGraph(VectorScorers.approximateScorer(scoreFunction),
                 rerank ? scorers.exactScorer(queryVectorFloat, exactVectors) : null, k, rerankK, allowedRIDs, pinnedOrdinalMap,
@@ -487,19 +492,19 @@ final class VectorSearch {
             // The walk of a predicate an index can list is given up for the listing once it proves the predicate selective,
             // as on the exact path (issue #10921)
             SearchResult searchResult;
+            final int beam = rerank || efSearch > k ? rerankK : k;
+            walk = walkFilter(allowedRIDs, pinnedOrdinalMap, overlay, guard, beam, selectivitySetting);
             try {
-              searchResult = walkApproximateGraph(pinnedGraph, queryVectorFloat, scoreFunction, reranker, k, rerankK,
-                  rerank || efSearch > k,
-                  walkFilter(allowedRIDs, pinnedOrdinalMap, overlay, guard, rerank || efSearch > k ? rerankK : k, selectivitySetting));
+              searchResult = walkApproximateGraph(pinnedGraph, queryVectorFloat, scoreFunction, reranker, k, beam, walk);
             } catch (final LiveVectorBitsFilter.SelectiveWalkException e) {
               final PreFilterPlan listed = exactScan.preFilterPlan(allowedRIDs, pinnedOrdinalMap, selectivitySetting, e.listingCap);
               if (listed != null)
                 return exactScan.answerApproximateByPreFilter(listed, rerank, queryVectorFloat, k, scoreFunction, exactVectors,
                     pinnedOrdinalMap, pinnedCodes, overlay, guard);
               // The predicate keeps more records than the walk met where it went: the walk answers after all, unbounded
-              searchResult = walkApproximateGraph(pinnedGraph, queryVectorFloat, scoreFunction, reranker, k, rerankK,
-                  rerank || efSearch > k, new LiveVectorBitsFilter(allowedRIDs, pinnedOrdinalMap, index.vectorIndex(),
-                      LSMVectorIndex.supersededRIDs(overlay), guard));
+              walk = new LiveVectorBitsFilter(allowedRIDs, pinnedOrdinalMap, index.vectorIndex(), LSMVectorIndex.supersededRIDs(overlay),
+                  guard, beam, 0, 0);
+              searchResult = walkApproximateGraph(pinnedGraph, queryVectorFloat, scoreFunction, reranker, k, beam, walk);
             }
 
             index.rebuildPolicy().recordGraphWalkCost(searchResult.getVisitedCount());
@@ -549,14 +554,17 @@ final class VectorSearch {
           // and free of vector reads, and pays no second walk
           final AnswerBudget budget = answerBudget(results.size(), k, allowedRIDs, overlay, pinnedOrdinalMap,
               () -> index.mergedDelta(overlay), guard);
+          final CandidateScorer completionScorer =
+              rerank ? scorers.exactScorer(queryVectorFloat, exactVectors) : VectorScorers.approximateScorer(scoreFunction);
           if (results.size() < budget.expectedResults()) {
             logShortfallCompletion(results.size(), budget.expectedResults(), budget.availableVectors(), allowedRIDs, budget.requested(),
                 budget.answerableMembers());
             index.metrics().incrementBruteForceScans();
-            exactScan.bruteForceScan(
-                rerank ? scorers.exactScorer(queryVectorFloat, exactVectors) : VectorScorers.approximateScorer(scoreFunction), k,
-                allowedRIDs, results, pinnedOrdinalMap, overlay, guard);
-          }
+            exactScan.bruteForceScan(completionScorer, k, allowedRIDs, results, pinnedOrdinalMap, overlay, guard);
+          } else if (walk != null && walk.ranDry())
+            // Full, but the walk ended because the graph led it no further, as on the exact path (issue #16286)
+            exactScan.completeDryWalk(walk, completionScorer, k, allowedRIDs, results, pinnedOrdinalMap, index.mergedDelta(overlay),
+                overlay, guard);
 
           // Log performance metrics. FINE, not INFO (issue #6559 item 3): this path's entire reason to exist is
           // microsecond latency, so an unconditional per-query INFO line - on the query rate this path is built for -
@@ -811,16 +819,16 @@ final class VectorSearch {
    */
   private SearchResult walkApproximateGraph(final ImmutableGraphIndex pinnedGraph, final VectorFloat<?> queryVectorFloat,
       final ScoreFunction.ApproximateScoreFunction scoreFunction, final ScoreFunction.ExactScoreFunction reranker, final int k,
-      final int rerankK, final boolean wideBeam, final Bits bitsFilter) {
+      final int beam, final Bits bitsFilter) {
     final GraphSearcherPool pool = index.searchCaches().getSearcherPool();
     final long poolEpoch = index.searcherPoolEpoch();
     final GraphSearcher searcher = pool.borrow(pinnedGraph, poolEpoch);
     boolean walked = false;
     try {
       final DefaultSearchScoreProvider ssp = scoreProviderFor(searcher, pinnedGraph, queryVectorFloat, scoreFunction, reranker);
-      // No score floor (issue #14506): see NO_SCORE_FLOOR. The narrow beam is the same walk with rerankK = k
-      final SearchResult searchResult = searcher.search(ssp, k, wideBeam ? rerankK : k, LSMVectorIndex.NO_SCORE_FLOOR,
-          LSMVectorIndex.NO_SCORE_FLOOR, bitsFilter);
+      // No score floor (issue #14506): see NO_SCORE_FLOOR
+      final SearchResult searchResult = searcher.search(ssp, k, beam, LSMVectorIndex.NO_SCORE_FLOOR, LSMVectorIndex.NO_SCORE_FLOOR,
+          bitsFilter);
       walked = true;
       return searchResult;
     } finally {

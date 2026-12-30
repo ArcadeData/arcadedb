@@ -58,6 +58,7 @@ import com.arcadedb.query.opencypher.temporal.CypherTime;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
+import com.arcadedb.query.sql.executor.OrderedIndexRange;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
 import com.arcadedb.query.sql.executor.PhysicalOrderRidFetcher;
 import com.arcadedb.query.sql.executor.QueryHelper;
@@ -125,8 +126,9 @@ import java.util.Set;
  * it moved behind it.
  * <p>
  * Since issue #15654 a seek may be the range a comparison or a {@code STARTS WITH} puts on the leading column of the index, read in
- * the order of its keys: when that is the order the statement asks for, the plan has no sort above and a LIMIT stops the walk. Where
- * the order cannot show, the entries of the range are read first and either the edges are loaded in physical order or, when they are
+ * the order of its keys: when that is the order the statement asks for, the plan has no sort above and a LIMIT stops the walk. An edge is
+ * then served at the position of the key it holds only, whatever commits land during the walk ({@link OrderedIndexRange}, issue #16288).
+ * Where the order cannot show, the entries of the range are read first and either the edges are loaded in physical order or, when they are
  * most of the type, a scan of it answers ({@link #giveWayToAScan}).
  */
 public class MatchEdgeByIndexStep extends AbstractExecutionStep {
@@ -152,6 +154,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   // FetchFromIndexStep). A prefix seek opens a live range cursor over the ordered index, so unlike the
   // full-key lookup (which returns an already-drained collection) it can hold LSM resources across pulls.
   private IndexCursor cursor;
+  /** What a range read in the order the statement asks for is read by, in place of {@link #cursor}. */
+  private OrderedIndexRange orderedRange;
 
   /** What each type's seek found, read before the first row, see {@link #readsEntriesFirst}: emptied as the walk reaches each type. */
   private final Deque<ReadFirstSeek>    readFirst = new ArrayDeque<>();
@@ -331,6 +335,16 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
           scanType = false;
           return true;
         }
+        if (range != null && seek.rangeOrder() != EdgeIndexSeedPlanner.RangeOrder.ANY) {
+          final TypeIndex ordered = orderedIndexOf(seek, index);
+          orderedRange = new OrderedIndexRange(context.getDatabase(), ordered,
+              new OrderedIndexRange.Bounds(range.lower(), range.lowerInclusive(), range.upper(), range.upperInclusive()),
+              seek.rangeOrder() == EdgeIndexSeedPlanner.RangeOrder.ASCENDING, OrderedIndexRange.NullKeys.SKIPPED,
+              Labels.isInheritedIndex(ordered, seek.edgeType()) ? seek.edgeType() : null, guard);
+          range = null;
+          source = orderedRange;
+          return true;
+        }
         if (range != null) {
           cursor = openRange(seek, range);
           range = null;
@@ -469,6 +483,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
         while (buffer.size() < n) {
           guard.check();
 
+          // an ordered range loads the record here
+          final long begin = context.isProfiling() ? System.nanoTime() : 0;
           if (!source.hasNext()) {
             if (!openNextCursor()) {
               finished = true;
@@ -477,7 +493,6 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
             continue;
           }
 
-          final long begin = context.isProfiling() ? System.nanoTime() : 0;
           try {
             if (context.isProfiling())
               rowCount++;
@@ -625,6 +640,10 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     if (cursor != null) {
       cursor.close();
       cursor = null;
+    }
+    if (orderedRange != null) {
+      orderedRange.close();
+      orderedRange = null;
     }
   }
 

@@ -126,6 +126,14 @@ public final class SecurityBackupDocument {
 
   /**
    * The group document to install, in the latest version: an older imported one is migrated, on a copy and without saving it.
+   * <p>
+   * The imported document must be valid, see {@link #problems}. The current one is whatever the server loaded, where only the
+   * {@code databases} section is known to be a JSON object: a merge checks the entries it has to read, on the same document it
+   * then merges into, so the check cannot be outrun by a reload of the file. A replace reads none of them.
+   *
+   * @throws SecurityGroupsNotMergeableException in a merge, when the current entry of a database the imported document brings
+   *                                             groups for, or its {@code groups}, is not a JSON object (issue #16287). It
+   *                                             names every such database
    */
   public static JSONObject groups(final JSONObject current, final JSONObject imported, final SecurityImportMode mode) {
     final JSONObject migrated = imported.copy();
@@ -136,6 +144,7 @@ public final class SecurityBackupDocument {
     final JSONObject result = current.copy();
     final JSONObject databases = result.getJSONObject("databases");
     final JSONObject importedDatabases = migrated.getJSONObject("databases");
+    requireMergeable(databases, importedDatabases);
     for (final String database : importedDatabases.keySet()) {
       final JSONObject importedEntry = importedDatabases.getJSONObject(database);
       if (!databases.has(database)) {
@@ -156,6 +165,37 @@ public final class SecurityBackupDocument {
         groups.put(name, importedGroups.getJSONObject(name));
     }
     return withGroupsInEveryDatabase(result.put("version", ServerSecurity.LATEST_VERSION));
+  }
+
+  /**
+   * Refuses the merge when it would have to read an entry of {@code databases}, the ones in force, that is not a JSON object.
+   * An entry the merge does not read is left as it is: one of a database that is not imported, or that is imported without
+   * {@code groups}. Nothing is repaired or dropped, because an entry is a permission definition.
+   */
+  private static void requireMergeable(final JSONObject databases, final JSONObject importedDatabases) {
+    List<String> unreadable = null;
+    List<String> problems = null;
+    for (final String database : importedDatabases.keySet()) {
+      if (!databases.has(database) || importedDatabases.getJSONObject(database).isNull("groups"))
+        continue;
+
+      final String problem;
+      if (!(value(databases, database) instanceof final JSONObject entry))
+        problem = "is not a JSON object";
+      else if (entry.has("groups") && !(value(entry, "groups") instanceof JSONObject))
+        problem = "has a 'groups' that is not a JSON object";
+      else
+        continue;
+
+      if (unreadable == null) {
+        unreadable = new ArrayList<>();
+        problems = new ArrayList<>();
+      }
+      unreadable.add(database);
+      problems.add(problem);
+    }
+    if (unreadable != null)
+      throw new SecurityGroupsNotMergeableException(unreadable, problems);
   }
 
   /** The listing of the groups reads the {@code groups} of every database entry, so none is installed without it. */

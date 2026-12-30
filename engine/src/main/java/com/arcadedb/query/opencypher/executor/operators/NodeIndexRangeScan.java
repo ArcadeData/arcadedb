@@ -41,6 +41,7 @@ import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexEntrySkip;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.executor.OrderedIndexRange;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
 import com.arcadedb.query.sql.executor.PhysicalOrderRidFetcher;
 import com.arcadedb.query.sql.executor.QueryHelper;
@@ -283,7 +284,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
 
   /**
    * Makes the scan produce its rows in index key order, which the plan then uses in place of a sort (issue #8422): no
-   * adaptive serving, which loads the rows in another order.
+   * adaptive serving, which loads the rows in another order. A vertex is then served at the position of the key it holds only,
+   * whatever commits land while the rows are pulled, see {@link OrderedIndexRange} (issue #16288).
    *
    * @param ascending the direction to walk the index in
    * @param nullKeys  where the vertices with no value for the key come, for a scan with no bound
@@ -340,6 +342,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     final boolean parallelFilter = filter != null && ParallelSafeExpressions.isParallelSafe(filter, variable);
     return new RangeRows() {
       private IndexCursor cursor = null;
+      // Index order: the vertices of the entries, read in place of the cursor
+      private OrderedIndexRange orderedRange;
       private final List<Result> buffer = new ArrayList<>();
       private int bufferIndex = 0;
       private boolean finished = false;
@@ -421,7 +425,15 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
             fetchAdaptively(n);
             return;
           }
+          if (indexOrdered) {
+            orderedRange = openOrdered(range, context, guard);
+            readOrdered(n);
+            return;
+          }
           cursor = openCursor(range);
+        } else if (orderedRange != null) {
+          readOrdered(n);
+          return;
         } else if (entryBuckets != null) {
           serveEntries(n);
           return;
@@ -515,6 +527,31 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         ++entries;
       }
 
+      /**
+       * Reads on from where the ordered read stands, until the buffer holds n rows or the range is done. The vertices a scan of the label
+       * finds without a key come before the entries of the index descending, after them ascending.
+       */
+      private void readOrdered(final int n) {
+        if (nullKeys == NullKeys.FIRST_FROM_LABEL && !nullKeysDone) {
+          if (!fetchNullKeys(n))
+            return;
+          nullKeysDone = true;
+        }
+
+        while (!valuesDone && buffer.size() < n) {
+          // A skipped row is counted from its entry, unloaded, when nothing but the label decides whether the vertex is a row
+          if (toSkip > 0 && filter == null)
+            toSkip -= orderedRange.skipUnloaded(toSkip);
+          if (!orderedRange.hasNext())
+            valuesDone = true;
+          else if (orderedRange.next() instanceof Vertex vertex)
+            addVertex(vertex);
+        }
+
+        if (valuesDone)
+          finished = nullKeys != NullKeys.LAST_FROM_LABEL || fetchNullKeys(n);
+      }
+
       /** Reads on from where the passes over the range stand, until the buffer holds n rows or the range is done. */
       private void readRange(final int n) {
         final boolean nullKeysInIndex = nullKeys == NullKeys.SKIPPED_IN_INDEX || nullKeys == NullKeys.PLACED_FROM_INDEX;
@@ -600,8 +637,17 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         while (buffer.size() < n && nullKeyScan.hasNext()) {
           guard.check();
           final Vertex vertex = nullKeyScan.next().asVertex();
-          if (vertex.get(propertyName) == null)
-            addVertex(vertex);
+          if (vertex.get(propertyName) != null)
+            continue;
+          if (orderedRange != null) {
+            // Served once, also when a commit takes the key from a vertex served by it, or gives one to a vertex served without
+            if (nullKeys == NullKeys.LAST_FROM_LABEL) {
+              if (orderedRange.wasServed(vertex.getIdentity()))
+                continue;
+            } else
+              orderedRange.remember(vertex.getIdentity());
+          }
+          addVertex(vertex);
         }
         if (nullKeyScan.hasNext())
           return false;
@@ -827,6 +873,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
           cursor.close();
           cursor = null;
         }
+        if (orderedRange != null)
+          orderedRange.close();
         if (nullKeyCursor != null) {
           nullKeyCursor.close();
           nullKeyCursor = null;
@@ -1077,6 +1125,19 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     return index.rangeForQuery(true,
         lowerBound != null ? new Object[] { lowerBound } : null, range.lowerInclusive(),
         new Object[] { upperBound }, range.upperInclusive());
+  }
+
+  /** Opens the range for a read whose order answers the ORDER BY of the statement (issue #16288). */
+  private OrderedIndexRange openOrdered(final Range range, final CommandContext context, final WorkGuard guard) {
+    final OrderedIndexRange ordered = new OrderedIndexRange(context.getDatabase(), range.index(),
+        new OrderedIndexRange.Bounds(range.lower(), range.lowerInclusive(), range.upper(), range.upperInclusive()),
+        ascending, switch (nullKeys) {
+          case NONE, LAST_FROM_LABEL, FIRST_FROM_LABEL -> OrderedIndexRange.NullKeys.AS_INDEXED;
+          case SKIPPED_IN_INDEX -> OrderedIndexRange.NullKeys.SKIPPED;
+          case PLACED_FROM_INDEX -> OrderedIndexRange.NullKeys.ABOVE_VALUES;
+        }, range.inherited() ? label : null, guard);
+    ordered.open();
+    return ordered;
   }
 
   /**

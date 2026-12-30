@@ -4797,8 +4797,12 @@ public class LocalDocumentType implements DocumentType {
     return type;
   }
 
+  /** The family is part of it: a type holds one index per family on the same properties, and neither replaces the other. */
   private static String bucketAndProperties(final JSONObject indexJSON) {
-    return indexJSON.getString("bucket", "") + "|" + indexJSON.getJSONArray("properties", new JSONArray()).toString();
+    final String kind = indexJSON.getString("type", "");
+    final String family = kind.equalsIgnoreCase(Schema.INDEX_TYPE.COLUMNAR.name())
+        || kind.equalsIgnoreCase(Schema.INDEX_TYPE.FULL_TEXT.name()) ? kind : "";
+    return indexJSON.getString("bucket", "") + "|" + family + "|" + indexJSON.getJSONArray("properties", new JSONArray());
   }
 
   protected <RET> RET recordFileChanges(final Callable<Object> callback) {

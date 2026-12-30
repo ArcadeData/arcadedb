@@ -146,6 +146,27 @@ public final class PendingIndexRebuild {
   }
 
   /**
+   * The definition of an index of which only the entry of one of its buckets in the schema file is left (issue #16253), to create it
+   * again on every bucket of its type.
+   *
+   * @param name       the name of the logical index
+   * @param typeName   the type that declares it
+   * @param definition the persisted entry of one of its bucket indexes, which is not changed
+   * @param pageSize   the page size of the file of that bucket index
+   */
+  static PendingIndexRebuild ofBucketDefinition(final String name, final String typeName, final JSONObject definition,
+      final int pageSize) {
+    final JSONObject json = definition.copy();
+    json.remove(BUCKET);
+    json.remove(LocalSchema.LOGICAL_INDEX_NAME);
+    json.remove(LocalSchema.AWAITING_FILL);
+    removeRuntimeState(json);
+    json.put(TYPE_NAME, typeName);
+    json.put(PAGE_SIZE, pageSize);
+    return new PendingIndexRebuild(name, json);
+  }
+
+  /**
    * Takes out of an index's own JSON what describes the index that is dropped rather than the one to create (the vector index's build
    * state and file name, the full-text corpus counters), so the schema holds only the definition. {@link #create} would not carry them
    * over anyway: it creates the index from a copy of the metadata, which leaves them out.

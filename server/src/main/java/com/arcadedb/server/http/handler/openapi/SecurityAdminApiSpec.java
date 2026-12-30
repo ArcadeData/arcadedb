@@ -382,9 +382,12 @@ public class SecurityAdminApiSpec implements OpenApiContributor {
     postOp.setRequestBody(SpecBuilders.jsonBody("The document the export returned", "SecurityDocument", true));
     final ApiResponses responses = forwardedToLeaderResponses("Security imported", "200", "SecurityImportResponse");
     responses.addApiResponse("409", SpecBuilders.errorResponse(
-        "Conflict - a node of the HA cluster has not proved it can read the change, for example during a rolling upgrade, and "
-            + "nothing was changed. exceptionArgs names the missing capability and the nodes. Send the import again once they are "
-            + "upgraded or reachable"));
+        "Conflict - nothing was changed, and the request itself is not at fault. Either a node of the HA cluster has not proved "
+            + "it can read the change, for example during a rolling upgrade: exceptionArgs names the missing capability and the "
+            + "nodes, send the import again once they are upgraded or reachable. Or, in merge mode, the groups in force on the "
+            + "server (server-groups.json) hold, for a database of the document, an entry or a 'groups' that is not a JSON "
+            + "object: detail names the databases, and the same import fails again until the entry is corrected. 'exception' "
+            + "tells the two apart"));
     responses.addApiResponse("412", SpecBuilders.errorResponse(SECURITY_DOCUMENT_TRANSPORT_DESCRIPTION));
     responses.addApiResponse("503", SpecBuilders.jsonResponse("The import did not complete. Run the same import again to complete it",
         "SecurityImportIncomplete"));
