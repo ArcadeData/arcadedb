@@ -33,6 +33,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * A MATCH is read to its end before a {@code CALL { }} after it deletes a node the MATCH may still have to read (#16290). Streamed, the
  * node a body deleted for one row was gone when the MATCH came to it: an index range of 250 nodes answered 150 rows, and a type of
  * 20,000 nodes lost 204. A body that deletes the node of its own row, or a node of another type, keeps the rows streaming.
+ * <p>
+ * The same holds for a FOREACH, a DELETE and a {@code CALL { }} of a node that an expression ahead of it found (#16295).
  */
 class CypherDeleteInBodyDuringReadTest extends TestHelper {
   private static final int NODES = 250;
@@ -130,6 +132,95 @@ class CypherDeleteInBodyDuringReadTest extends TestHelper {
     assertThat(count("MATCH (a:A) CALL (a) { MATCH (o:A {id: a.id + 150}) DETACH DELETE o } RETURN count(*) AS c")).isEqualTo(20_000);
     assertThat(count("MATCH (a:A) RETURN count(a) AS c")).isEqualTo(150);
     database.rollback();
+  }
+
+  /** The node is found by an expression, in the clause that deletes it or ahead of it (#16295): the row i deletes the node i + 150. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "FOREACH (z IN [(a)-[:NEXT]->(o:A) | o] | DETACH DELETE z)",
+      "FOREACH (z IN [(a)-[:NEXT]->(o) | o] | DETACH DELETE z)",
+      "FOREACH (r IN [(a)-[r:NEXT]->(:A) | r] | DETACH DELETE endNode(r))",
+      "FOREACH (i IN [1] | FOREACH (z IN COLLECT { MATCH (a)-[:NEXT]->(o:A) RETURN o } | DETACH DELETE z))",
+      "FOREACH (z IN [p = (a)-[:NEXT]->(:A) | nodes(p)[1]] | DETACH DELETE z)",
+      "FOREACH (r IN [(a)-[r:NEXT]->(:A) | r] | DETACH DELETE rel.endNode(r))",
+      "FOREACH (z IN [p = (a)-[:NEXT]->(:A) | path.elements(p)[2]] | DETACH DELETE z)",
+      "FOREACH (z IN [a] | DETACH DELETE head([(z)-[:NEXT]->(o:A) | o]))",
+      "WITH a, [(a)-[:NEXT]->(o:A) | o] AS l FOREACH (z IN l | DETACH DELETE z)",
+      "WITH a, [(a)-[:NEXT]->(o:A) | {n: o}] AS l FOREACH (z IN [x IN l | x.n] | DETACH DELETE z)",
+      "WITH a, head(COLLECT { MATCH (o:A {id: a.id + 150}) RETURN o }) AS o DETACH DELETE o",
+      "WITH a, head(COLLECT { MATCH (o:A {id: a.id + 150}) RETURN o }) AS o WITH a, o AS z DETACH DELETE z",
+      "WITH a, CASE WHEN a.id > 0 THEN head([(a)-[:NEXT]->(o:A) | o]) END AS o DETACH DELETE o",
+      "WITH a UNWIND COLLECT { OPTIONAL MATCH (o:A {id: a.id + 150}) RETURN o } AS o DETACH DELETE o",
+      "WITH a, apoc.cypher.runFirstColumnSingle('MATCH (o:A {id: $i}) RETURN o', {i: a.id + 150}) AS o DETACH DELETE o",
+      "DETACH DELETE head([(a)-[:NEXT]->(o:A) | o])",
+      "WITH a, head(COLLECT { MATCH (o:A {id: a.id + 150}) RETURN o }) AS o CALL (o) { DETACH DELETE o }",
+      "WITH a, head(COLLECT { MATCH (o:A {id: a.id + 150}) RETURN o }) AS o CALL { WITH o DETACH DELETE o }",
+      "WITH a, [(a)-[:NEXT]->(o:A) | o] AS l CALL (l) { FOREACH (z IN l | DETACH DELETE z) }",
+      "WITH a, [(a)-[:NEXT]->(o:A) | o] AS l CALL (*) { UNWIND l AS z DETACH DELETE z }" })
+  void everyRowIsReadBeforeANodeAnExpressionFoundIsDeleted(final String clauses) {
+    for (final String property : new String[] { "x", "y" }) {
+      final String query = "MATCH (a:A) WHERE a." + property + " > 0 " + clauses + " RETURN count(*) AS c";
+      database.begin();
+      assertThat(count(query)).as(query).isEqualTo(NODES);
+      assertThat(count("MATCH (a:A) RETURN count(a) AS c")).as(query).isEqualTo(150);
+      database.rollback();
+    }
+  }
+
+  @Test
+  void aBarrierHoldsTheRowsAheadOfAnExpression() {
+    assertThat(barriers("MATCH (a:A) FOREACH (z IN [(a)-[:NEXT]->(o:A) | o] | DETACH DELETE z)")).isEqualTo(1);
+    assertThat(barriers("MATCH (a:A) WITH a, [(a)-[:NEXT]->(o:A) | o] AS l CALL (l) { FOREACH (z IN l | DETACH DELETE z) }")).isEqualTo(1);
+    assertThat(barriers("MATCH (a:A) WITH a, [(a)-[:NEXT]->(o:SubA) | o] AS l CALL (l) { FOREACH (z IN l | DETACH DELETE z) } IN TRANSACTIONS"))
+        .isEqualTo(1);
+    // the label is written after the expression: in the body, or in a MATCH ahead of it
+    assertThat(barriers("MATCH (a:A) WITH a, [(a)-[:NEXT]->(o) | o] AS l "
+        + "CALL (l) { UNWIND l AS z MATCH (z:A) DETACH DELETE z } IN TRANSACTIONS")).isEqualTo(1);
+    assertThat(barriers("MATCH (a:A) WITH a, head([(a)-[:NEXT]->(o) | o]) AS o MATCH (o:A) WITH o ORDER BY o.id "
+        + "CALL (o) { DETACH DELETE o } IN TRANSACTIONS")).isEqualTo(1);
+  }
+
+  @Test
+  void aScanOfALargeTypeAheadOfAnExpression() {
+    createNodes(20_000);
+    for (final String clauses : new String[] { "FOREACH (z IN [(a)-[:NEXT]->(o:A) | o] | DETACH DELETE z)",
+        "WITH a, head([(a)-[:NEXT]->(o:A) | o]) AS o DETACH DELETE o", "DETACH DELETE head([(a)-[:NEXT]->(o:A) | o])",
+        "DETACH DELETE head([(a)-[:NEXT]->(o:A) | o]) WITH a CREATE (:Other)",
+        "WITH a, [(a)-[:NEXT]->(o:A) | o] AS l CALL (l) { FOREACH (z IN l | DETACH DELETE z) }" }) {
+      final String query = "MATCH (a:A) " + clauses + " RETURN count(*) AS c";
+      database.begin();
+      assertThat(count(query)).as(query).isEqualTo(20_000);
+      database.rollback();
+    }
+  }
+
+  /** The WITH reads the list of every row before the first DELETE, also when the node deleted is one no MATCH reads. */
+  @Test
+  void anExpressionIsReadForEveryRowBeforeTheDelete() {
+    database.command("opencypher", "MATCH (a:A) WITH collect(a) AS l CREATE (b:B {id: 1}) FOREACH (a IN l | CREATE (a)-[:R]->(b))").close();
+    for (final String clause : new String[] { "FOREACH (z IN l | DETACH DELETE z)", "CALL (l) { FOREACH (z IN l | DETACH DELETE z) }" }) {
+      database.begin();
+      assertThat(count("MATCH (a:A) WITH a, [(a)-[:R]->(o:B) | o] AS l, size([(a)-[:R]->(o:B) | 1]) AS k " + clause
+          + " RETURN sum(k) AS c")).as(clause).isEqualTo(NODES);
+      database.rollback();
+    }
+  }
+
+  /** What an expression found holds no row back when it is the row's own node, one of another type, or a relationship. */
+  @ParameterizedTest
+  @ValueSource(strings = { "FOREACH (z IN [a] | DETACH DELETE z)", "FOREACH (z IN [(a)-[:R]->(o:B) | o] | DETACH DELETE z)",
+      "FOREACH (z IN [(a)-[r:NEXT]->(:A) | r] | DELETE z)", "FOREACH (z IN COLLECT { MATCH (a)-[r:NEXT]->(:A) RETURN r } | DELETE z)",
+      "FOREACH (z IN CASE WHEN size([(a)-[:NEXT]->(o:A) | o]) > 0 THEN [a] ELSE [] END | DETACH DELETE z)",
+      "FOREACH (z IN [x IN [a] WHERE EXISTS { (x)-[:NEXT]->(:A) }] | DETACH DELETE z)",
+      "WITH a, [(a)-[r:NEXT]->(:A) | r] AS l FOREACH (r IN l | DELETE r)", "WITH a AS z FOREACH (i IN [z] | DETACH DELETE i)",
+      "WITH a, [(a)-[r:NEXT]->(:A) | r] AS l FOREACH (r IN l | DETACH DELETE startNode(r))",
+      "FOREACH (z IN [x IN [(a)-[:R]->(o) | o] WHERE x:B] | DETACH DELETE z)",
+      "WITH a, size([(a)-[:NEXT]->(o:A) | o]) AS k CALL (a) { DETACH DELETE a } IN TRANSACTIONS",
+      "WITH a, [(a)-[:R]->(o:B) | o] AS l CALL (a, l) { FOREACH (z IN l | DETACH DELETE z) DETACH DELETE a } IN TRANSACTIONS",
+      "WITH a, [(a)-[:R]->(o) | o] AS l CALL (a, l) { FOREACH (z IN l | DETACH DELETE z) DETACH DELETE a } IN TRANSACTIONS",
+      "WITH collect(a) AS l UNWIND l AS a WITH a FOREACH (z IN [(a)-[:NEXT]->(o:A) | o] | DETACH DELETE z)" })
+  void aPurgeOfWhatAnExpressionFoundStreams(final String clauses) {
+    assertThat(barriers("MATCH (a:A) WHERE a.x > 0 " + clauses)).as(clauses).isZero();
   }
 
   /** A type above or below the one the MATCH reads holds its nodes too, and so does one a node may have besides it. */
