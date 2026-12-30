@@ -183,6 +183,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   // Float so full-text BM25 scores below 1.0 are not truncated to 0 (which the `> 0` guard would then suppress). For
   // integer-scored indexes getFloatScore() returns the int value unchanged.
   private         float                                          nextEntryScore = 0f;
+  /** The ranges the one this step reads was chosen among, null when there was no such choice (issue #16336). */
+  private         RangeChoice                                    rangeChoice;
 
   public FetchFromIndexStep(final RangeIndex index, final BooleanExpression condition,
       final BinaryCondition additionalRangeCondition,
@@ -206,6 +208,14 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     this.additionalRangeCondition = additionalRangeCondition;
     this.orderAsc = orderAsc;
     this.entriesAreRows = entriesAreRows;
+  }
+
+  /** The step that reads the search {@code desc}, with the choice that led to it. */
+  static FetchFromIndexStep of(final IndexSearchDescriptor desc, final boolean orderAsc, final CommandContext context) {
+    final FetchFromIndexStep step = new FetchFromIndexStep(desc.index, desc.keyCondition, desc.additionalRangeCondition, orderAsc,
+        context);
+    step.rangeChoice = desc.rangeChoice;
+    return step;
   }
 
   /** The step of an {@code INDEX:} target, whose rows are the entries of the index themselves. */
@@ -897,13 +907,39 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     if (processFullTextBlock())
       return;
 
+    openSeeks(buildSeeks());
+  }
+
+  /**
+   * Estimates the entries this step reads with the parameters bound, without reading them (issue #16336): the seeks are the ones it
+   * would open, so a bound the index cannot hold is mapped as the read maps it. Asked of a step made for it, which is never pulled.
+   *
+   * @return -1 when the index cannot tell
+   */
+  long estimateEntries() {
+    if (!(condition instanceof AndBlock) || isNotNullKey(condition) || !index.supportsOrderedIterations())
+      return -1;
+    long total = 0;
+    for (final Object[][] seek : buildSeeks()) {
+      final boolean pastNulls = startsPastNulls(seek[0], seek[1]);
+      final long entries = index.estimateRange(pastNulls ? pastNullsOf(seek[0]) : seek[0], !pastNulls && (Boolean) seek[2][0], seek[1],
+          (Boolean) seek[2][1]);
+      if (entries < 0)
+        return -1;
+      total += entries;
+    }
+    return total;
+  }
+
+  /** The key ranges the condition selects, in the order of the index: { from, to, { from included, to included }, bounds to check }. */
+  private List<Object[][]> buildSeeks() {
     final PCollection fromKey = indexKeyFrom((AndBlock) condition, additionalRangeCondition);
     final PCollection toKey = indexKeyTo((AndBlock) condition, additionalRangeCondition);
     final boolean fromKeyIncluded = indexKeyFromIncluded((AndBlock) condition, additionalRangeCondition);
     final boolean toKeyIncluded = indexKeyToIncluded((AndBlock) condition, additionalRangeCondition);
     final byte[] fromSlotKinds = keySlotKinds((AndBlock) condition, additionalRangeCondition, true);
     final byte[] toSlotKinds = keySlotKinds((AndBlock) condition, additionalRangeCondition, false);
-    init(fromKey, fromKeyIncluded, toKey, toKeyIncluded, fromSlotKinds, toSlotKinds);
+    return buildSeeks(fromKey, fromKeyIncluded, toKey, toKeyIncluded, fromSlotKinds, toSlotKinds);
   }
 
   /**
@@ -1069,7 +1105,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     }
   }
 
-  private void init(final PCollection fromKey, final boolean fromKeyIncluded, final PCollection toKey,
+  private List<Object[][]> buildSeeks(final PCollection fromKey, final boolean fromKeyIncluded, final PCollection toKey,
       final boolean toKeyIncluded, final byte[] fromScalarSlots, final byte[] toScalarSlots) {
     final List<PCollection> secondValueCombinations = cartesianProduct(fromKey, fromScalarSlots);
     final List<PCollection> thirdValueCombinations = cartesianProduct(toKey, toScalarSlots);
@@ -1162,7 +1198,10 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     }
     // a widened seek reads the keys around its bound, which another seek of the list can read too, an exact one included
     widenedEntries = widenedSeeks > 0 && seeks.size() > 1 ? new RidHashSet() : null;
+    return seeks;
+  }
 
+  private void openSeeks(final List<Object[][]> seeks) {
     for (final Object[][] seek : seeks) {
       Object[] convertedFrom = seek[0];
       Object[] convertedTo = seek[1];
@@ -1170,14 +1209,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       boolean toIncluded = (Boolean) seek[2][1];
       final IndexCursor cursor;
 
-      // Null keys sort lowest: start past them, a comparison with null is never true (issue #8833). A NULL_STRATEGY SKIP index
-      // holds them too when it is composite, as it drops a key only when every property is null (issue #8978)
-      if (convertedTo != null && (convertedFrom == null || convertedTo.length > convertedFrom.length) && nullKeysAreOrdered()) {
-        final int prefix = convertedFrom == null ? 0 : convertedFrom.length;
-        final Object[] extended = new Object[prefix + 1];
-        if (prefix > 0)
-          System.arraycopy(convertedFrom, 0, extended, 0, prefix);
-        convertedFrom = extended;
+      if (startsPastNulls(convertedFrom, convertedTo)) {
+        convertedFrom = pastNullsOf(convertedFrom);
         fromIncluded = false;
       }
 
@@ -1222,6 +1255,20 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       cursor = nextCursors.removeFirst();
       fetchNextEntry();
     }
+  }
+
+  /**
+   * Whether a seek has no lower bound of its own on an index that holds null keys. They sort lowest: the seek starts past them, at
+   * {@link #pastNullsOf} excluded, as a comparison with null is never true (issue #8833). A NULL_STRATEGY SKIP index holds them too when
+   * it is composite, as it drops a key only when every property is null (issue #8978).
+   */
+  private boolean startsPastNulls(final Object[] from, final Object[] to) {
+    return to != null && (from == null || to.length > from.length) && nullKeysAreOrdered();
+  }
+
+  /** The key of the null entries under the prefix {@code from}, which can be null. */
+  private static Object[] pastNullsOf(final Object[] from) {
+    return from == null ? new Object[1] : Arrays.copyOf(from, from.length + 1);
   }
 
   /**
@@ -2323,6 +2370,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
           "" :
           " and " + additionalRangeCondition);
     }
+    if (rangeChoice != null)
+      result += "\n" + ExecutionStepInternal.getIndent(depth, indent) + "  " + rangeChoice.describe();
 
     return result;
   }
@@ -2396,8 +2445,15 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       } catch (final SchemaException e) {
         throw new StaleIndexException("Index '" + indexName + "' was dropped while it was being read", e);
       }
-    return new FetchFromIndexStep(current, this.condition == null ? null : this.condition.copy(),
+    final FetchFromIndexStep copy = new FetchFromIndexStep(current, this.condition == null ? null : this.condition.copy(),
         this.additionalRangeCondition == null ? null : this.additionalRangeCondition.copy(), this.orderAsc, this.entriesAreRows,
         context);
+    copy.rangeChoice = this.rangeChoice;
+    return copy;
+  }
+
+  @Override
+  public boolean isStillValid(final CommandContext context) {
+    return rangeChoice == null || rangeChoice.holdsFor(context);
   }
 }

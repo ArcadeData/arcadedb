@@ -271,6 +271,14 @@ public class MergeByScoreStep extends AbstractExecutionStep {
   }
 
   @Override
+  public boolean isStillValid(final CommandContext context) {
+    for (final InternalExecutionPlan plan : subExecutionPlans)
+      if (!plan.isStillValid(context))
+        return false;
+    return true;
+  }
+
+  @Override
   public ExecutionStep copy(final CommandContext context) {
     final List<InternalExecutionPlan> copies = new ArrayList<>(subExecutionPlans.size());
     for (final InternalExecutionPlan plan : subExecutionPlans)
