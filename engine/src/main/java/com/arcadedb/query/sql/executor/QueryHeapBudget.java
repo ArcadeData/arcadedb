@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.engine.MemoryPressure;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.utility.FileUtils;
+import com.arcadedb.utility.WaitBound;
 
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
@@ -108,13 +109,13 @@ public final class QueryHeapBudget {
    *
    * @throws QueryHeapBudgetExceededException when the pressure stays critical. Transient, as any refusal of this budget
    */
-  public static void checkMemoryPressure(final WorkGuard guard) {
+  public static void checkMemoryPressure(final WaitBound guard) {
     // SMALL ENOUGH TO BE INLINED IN THE LOOP OF A SCAN: THE REST IS IN A METHOD OF ITS OWN
     if (MemoryPressure.isCritical())
       awaitMemory(guard);
   }
 
-  private static void awaitMemory(final WorkGuard guard) {
+  private static void awaitMemory(final WaitBound guard) {
     if (MemoryPressure.awaitRelief(MEMORY_PRESSURE_MAX_WAIT_MS, guard))
       return;
     refused();

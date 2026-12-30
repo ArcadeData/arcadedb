@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -53,6 +54,7 @@ class MemoryPressureTest extends TestHelper {
     volatile long available = -1;
     volatile int  collections;
     volatile long freedByACollection;
+    volatile Runnable onCollect;
 
     @Override
     public long maxHeapBytes() {
@@ -82,6 +84,8 @@ class MemoryPressureTest extends TestHelper {
     @Override
     public void collect() {
       ++collections;
+      if (onCollect != null)
+        onCollect.run();
       free += freedByACollection;
     }
   }
@@ -192,7 +196,7 @@ class MemoryPressureTest extends TestHelper {
     source.collections = 0;
     MemoryPressure.setSource(source);
     for (int i = 0; i < 20; i++)
-      MemoryPressure.relieve();
+      MemoryPressure.relieve(null);
     assertThat(source.collections).isEqualTo(1);
   }
 
@@ -226,6 +230,33 @@ class MemoryPressureTest extends TestHelper {
     assertLevel(MemoryPressure.CRITICAL);
     assertThatThrownBy(() -> MemoryPressure.awaitRelief(600_000, WorkGuard.forDeadline("the test", System.currentTimeMillis() + 50)))
         .isInstanceOf(TimeoutException.class);
+  }
+
+  /** The collection another scan runs can take longer than the time the query has left. */
+  @Test
+  void theWaitForTheCollectionOfAnotherScanEndsAtTheDeadline() throws Exception {
+    final CountDownLatch collecting = new CountDownLatch(1);
+    final CountDownLatch finish = new CountDownLatch(1);
+    source.available = 0;
+    source.onCollect = () -> {
+      collecting.countDown();
+      try {
+        finish.await();
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    };
+    assertLevel(MemoryPressure.CRITICAL);
+    final Thread other = new Thread(() -> MemoryPressure.relieve(null));
+    other.start();
+    try {
+      collecting.await();
+      assertThatThrownBy(() -> MemoryPressure.relieve(WorkGuard.forDeadline("the test", System.currentTimeMillis() + 50)))
+          .isInstanceOf(TimeoutException.class);
+    } finally {
+      finish.countDown();
+      other.join();
+    }
   }
 
   @Test

@@ -33,11 +33,11 @@ import com.arcadedb.exception.SerializationException;
 import com.arcadedb.graph.ImmutableVertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
-import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.ScanPressureReporter;
+import com.arcadedb.utility.WaitBound;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -118,7 +118,7 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
   // #16310: THE MEMORY THE SCAN READS THROUGH, REUSED FROM A BATCH TO THE NEXT. NULL UNTIL THE FIRST BATCH AND ONCE THE SCAN IS OVER
   private       ScanBuffers buffers;
   private       boolean     recordsGivenBack;
-  private       WorkGuard   refusalGuard;
+  private       WaitBound   refusalGuard;
 
   BucketIterator(final LocalBucket bucket, final boolean forwardDirection) {
     this(bucket, forwardDirection, 0, -1);
@@ -249,9 +249,9 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
 
   /**
    * The scan is the one of a query, which fails when the process has no memory left for it, see
-   * {@link QueryHeapBudget#checkMemoryPressure(WorkGuard)}. Any other scan (an index build, a check) waits for the memory and goes on.
+   * {@link QueryHeapBudget#checkMemoryPressure(WaitBound)}. Any other scan (an index build, a check) waits for the memory and goes on.
    */
-  public void stopWhenOutOfMemory(final WorkGuard guard) {
+  public void stopWhenOutOfMemory(final WaitBound guard) {
     refusalGuard = guard;
   }
 
@@ -409,7 +409,8 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
         // ON THE PAGE modify() PINS
         pageVersion = hiddenByOwnImage ? -1 : slotPage.getVersion();
       } else {
-        final Binary loaded;
+        Binary loaded = null;
+        final int lent = buffers != null ? buffers.getLentRecords() : 0;
         try {
           if (hiddenByOwnImage) {
             // EVERY PAGE OF IT FROM THE COMMITTED STATE, AS lookupByRID() READS IT
@@ -446,6 +447,10 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
           // newest committed image with the read's own chunks proven current. No second walk needed here.
           logSkippedRecord(e);
           return;
+        } finally {
+          if (buffers != null)
+            // THE ATTEMPTS THAT DID NOT BECOME THE RECORD: A LONG RUN OF BROKEN RECORDS MUST NOT PILE THEM UP (#16310)
+            buffers.forgetLentSince(lent, loaded != null ? loaded.getContent() : null);
         }
         // NO ConcurrentModificationException ARM, AND ITS REMOVAL IS THE POINT (#6282). Until #6258 this
         // exception was the only thing the loader could say about a chain it could not parse, so the scan
@@ -660,7 +665,7 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
     endedAtPage = false;
     limitedByBudget = false;
     // #16310: BEFORE THE READ LOCK
-    MemoryPressure.relieve();
+    MemoryPressure.relieve(refusalGuard);
     if (refusalGuard != null)
       QueryHeapBudget.checkMemoryPressure(refusalGuard);
     // READ ONCE FOR THE WHOLE BATCH, BEFORE ANY RECORD IS: THE METHOD OF THE SAME NAME ONLY COMPUTES IT

@@ -199,8 +199,10 @@ final class ScanBuffers {
     if (released) {
       // THE SCAN GOES ON AFTER ITS READ-AHEAD WAS GIVEN BACK: THE RING IS STILL THERE, AND COUNTS AGAIN
       released = false;
-      if (reservation != null && reservedPages > 0)
+      if (reservation != null) {
+        reservation.release();
         reservation.reserve((long) reservedPages * pageSize);
+      }
     }
     if (lent.size() > 1)
       // THE OTHERS WERE HANDED OVER AND NOT GIVEN BACK: THE CONSUMER KEPT THEM
@@ -280,6 +282,17 @@ final class ScanBuffers {
     return array;
   }
 
+  int getLentRecords() {
+    return lent.size();
+  }
+
+  /** Leaves to the collector the arrays taken since there were {@code count}, but the one of the record that was read, if any. */
+  void forgetLentSince(final int count, final byte[] record) {
+    for (int i = lent.size() - 1; i >= count; i--)
+      if (lent.get(i) != record)
+        lent.remove(i);
+  }
+
   /** The consumer keeps no reference to the record of the page {@code pageNumber} whose content is in {@code array}. */
   void recycle(final int pageNumber, final byte[] array) {
     for (int i = 0; i < lent.size(); i++)
@@ -300,8 +313,9 @@ final class ScanBuffers {
    * than the one that scans, so nothing else is touched: the buffers go with the scan.
    */
   void release() {
-    released = true;
     if (reservation != null)
       reservation.release();
+    // LAST: A BATCH THAT STARTS IN THE MEANTIME WOULD COUNT THE RING AGAIN BEFORE IT IS GIVEN BACK, AND NOBODY WOULD COUNT IT AFTER
+    released = true;
   }
 }

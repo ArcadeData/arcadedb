@@ -20,10 +20,10 @@ package com.arcadedb.engine;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.log.LogManager;
-import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.utility.CoarseClock;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.ProcessMemory;
+import com.arcadedb.utility.WaitBound;
 
 import java.lang.management.ManagementFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -243,20 +243,25 @@ public final class MemoryPressure {
    * To call by a scan before it reads a batch: with a high pressure one of the scans has the JVM collect the heap, and with a very high one
    * the others wait for it. The collector would not start by itself, because it looks at {@code -Xmx}. It never refuses anything, and it is
    * a volatile read and a look at a coarse clock when there is no pressure.
+   *
+   * @param guard the bound of the statement the scan belongs to, which ends the wait for a collection somebody else runs, or null
    */
-  static void relieve() {
+  static void relieve(final WaitBound guard) {
     final int current = getLevel();
     if (current >= VERY_HIGH || current == HIGH && !COLLECTION.isLocked())
       if (COLLECTION.isLocked() || isCollectionDue())
-        collectFor(HIGH);
+        collectFor(HIGH, guard);
   }
 
   private static boolean isCollectionDue() {
     return lastFree < collectBelowFree && (nextCollection == 0L || System.nanoTime() - nextCollection >= 0);
   }
 
-  private static void collectFor(final int atLeast) {
-    COLLECTION.lock();
+  private static void collectFor(final int atLeast, final WaitBound guard) {
+    if (guard != null)
+      guard.lock(COLLECTION);
+    else
+      COLLECTION.lock();
     try {
       if (getLevel() < atLeast || !isCollectionDue())
         return;
@@ -282,10 +287,10 @@ public final class MemoryPressure {
    *
    * @return false when the pressure is still critical
    */
-  public static boolean awaitRelief(final long maxWaitMs, final WorkGuard guard) {
+  public static boolean awaitRelief(final long maxWaitMs, final WaitBound guard) {
     final long deadline = System.nanoTime() + maxWaitMs * 1_000_000L;
     // THE THREADS THAT ARRIVE DURING A COLLECTION WAIT FOR IT, THEN LOOK AGAIN
-    collectFor(CRITICAL);
+    collectFor(CRITICAL, guard);
     while (getLevel() >= CRITICAL) {
       // FIRST: A STATEMENT OUT OF TIME IS ANSWERED AS SUCH, WITH ITS PARTIAL RESULTS WHEN IT ASKED FOR THEM
       guard.check();
