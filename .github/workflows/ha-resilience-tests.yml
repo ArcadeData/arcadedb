@@ -7,8 +7,10 @@ on:
         description: "Failsafe -Dit.test filter (e.g. SplitBrainIT or SplitBrainIT#testFoo). Empty runs the whole suite."
         required: false
         default: ""
+  # After native-image.yml (01:41 UTC, usually published before 03:00): the native leg tests the published image, and at midnight that
+  # was the one of the night before, without the features merged during the day whose tests are already here.
   schedule:
-    - cron: "0 0 * * *" # Runs daily at midnight
+    - cron: "11 3 * * *"
 
 jobs:
   setup:

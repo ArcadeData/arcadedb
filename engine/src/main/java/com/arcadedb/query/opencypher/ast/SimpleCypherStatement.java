@@ -22,6 +22,7 @@ import com.arcadedb.function.CypherBuiltinFunctions;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.query.OperationType;
+import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
@@ -61,6 +62,7 @@ public class SimpleCypherStatement implements CypherStatement {
   private final boolean            hasUnresolvedFunctionCall;
   private final boolean            readOnly;
   private final boolean            hasVariableLengthPath;
+  private final List<NodePattern> nodesWithRowIndependentLabels;
   private final boolean            hasUnwindBeforeMatch;
   private final boolean            hasWithBeforeMatch;
   private final boolean            hasSubquery;
@@ -174,12 +176,39 @@ public class SimpleCypherStatement implements CypherStatement {
 
     // Pre-compute flags used by CypherExecutionPlan.execute() to avoid repeated clause scanning
     this.hasVariableLengthPath = computeHasVariableLengthPath();
+    this.nodesWithRowIndependentLabels = computeNodesWithRowIndependentLabels();
     this.hasUnwindBeforeMatch = computeHasClauseBeforeMatch(ClauseEntry.ClauseType.UNWIND);
     this.hasWithBeforeMatch = computeHasClauseBeforeMatch(ClauseEntry.ClauseType.WITH);
     this.hasSubquery = computeHasSubquery();
     this.hasWriteBeforeMatch = computeHasWriteBeforeMatch();
     this.hasFinishClause = this.clausesInOrder.stream()
         .anyMatch(c -> c.getType() == ClauseEntry.ClauseType.FINISH);
+  }
+
+  private List<NodePattern> computeNodesWithRowIndependentLabels() {
+    List<NodePattern> found = null;
+    for (final MatchClause matchClause : matchClauses)
+      if (matchClause.hasPathPatterns())
+        for (final PathPattern path : matchClause.getPathPatterns())
+          for (final NodePattern node : path.getNodes())
+            if (node.hasDynamicLabels() && hasRowIndependentLabels(node)) {
+              if (found == null)
+                found = new ArrayList<>(2);
+              found.add(node);
+            }
+    return found == null ? List.of() : found;
+  }
+
+  private static boolean hasRowIndependentLabels(final NodePattern node) {
+    for (final Expression label : node.getDynamicLabels())
+      if (!RowIndependentValues.isRowIndependent(label) || callsUnresolvedFunction(label))
+        return false;
+    return true;
+  }
+
+  @Override
+  public List<NodePattern> getNodesWithRowIndependentLabels() {
+    return nodesWithRowIndependentLabels;
   }
 
   private boolean computeHasWriteBeforeMatch() {

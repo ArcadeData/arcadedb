@@ -48,6 +48,7 @@ import com.arcadedb.engine.DroppedFilesManifest;
 import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.OwnTransaction;
+import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.engine.PaginatedComponentFile;
 import com.arcadedb.engine.RenamedFilesManifest;
@@ -142,8 +143,10 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.logging.Level;
@@ -325,6 +328,11 @@ public class LocalSchema implements Schema {
    * {@code readConfiguration()} used to do to types a concurrent reader could still be holding.
    */
   private             Map<String, LocalDocumentType>         supersededTypes;
+  /**
+   * The bucket indexes the load in flight has announced to the open transactions, see {@link #announceNewIndexes()}, and
+   * {@code null} otherwise. Only the staging thread touches it.
+   */
+  private             Set<String>                            announcedIndexes;
 
   /**
    * The bucket-id maps a load has derived from {@link #stagedTypes}, held back with it (PR #8001 review).
@@ -439,6 +447,9 @@ public class LocalSchema implements Schema {
   // The file names, among unavailableIndexDefinitions, of the indexes the last load left out because it refused their persisted
   // definition (issue #11568), as opposed to a file with no header page (issue #10046)
   private volatile    Set<String>                            refusedIndexDefinitionFiles   = Set.of();
+  // Issue #16253: file name to logical name of the MANUAL indexes a compaction renamed and the last load left out for a missing header
+  // page. Re-emitted by toJSON() so that a save does not lose the name they are dropped by
+  private volatile    Map<String, String>                    lostManualIndexNames          = Map.of();
   // Between beginWalReplay() and endWalReplay(): the load of a crashed database, ahead of its WAL replay (issue #12111). Only
   // LocalDatabase.openInternal() opens and closes this window, so it is never set once the database is open
   private volatile    boolean                                walReplayPending;
@@ -1043,6 +1054,9 @@ public class LocalSchema implements Schema {
     if (!isStagingPublication())
       return;
 
+    // Before anything of the new generation is reachable, and while what it replaces still is
+    announceNewIndexes();
+
     // The file-id slots first of all (issue #7962): a component resolvable by NAME whose file id still answers with
     // the previous generation - or with nothing - is the mismatch this ordering exists to rule out. Nothing
     // resolves the other way round, so no reader can be caught between the two.
@@ -1167,6 +1181,12 @@ public class LocalSchema implements Schema {
         stagedBucketId2TypeMap != null ? stagedBucketId2TypeMap : previous.bucketId2TypeMap(),
         stagedBucketId2InvolvedTypeMap != null ? stagedBucketId2InvolvedTypeMap : previous.bucketId2InvolvedTypeMap());
     publishedFromStaging = publishedTypes;
+    // Before the registration: a transaction the new indexes are not hidden from has seen it, so its saves feed them (issue #16316)
+    if (superseded != null)
+      for (final LocalDocumentType type : superseded.values())
+        if (publishedTypes.get(type.getName()) != type)
+          type.markSuperseded();
+    registerAnnouncedIndexes();
     // ...and after it, for the records saved in between, validated against the previous generation
     if (declarationsChanged)
       takeDeclarationSequences(superseded, publishedTypes);
@@ -1223,6 +1243,100 @@ public class LocalSchema implements Schema {
     // do it while this publication still holds the window open
     if (namesToWarm != null)
       requestWarmUpOf(namesToWarm, warmUpDelayMs);
+  }
+
+  /**
+   * Tells the open transactions of the bucket indexes this load is about to publish that were bound to no type so far (issue #16289).
+   * That is how a replica gets the indexes its leader creates, and what a transaction open here wrote to their buckets has no entry in
+   * them, exactly as on the leader when {@code createBucketIndex} binds one (issues #10588 and #14689).
+   * <p>
+   * Not the others: a load binds every index of the schema again, and an index taken for a new one is hidden from every transaction
+   * that wrote to its bucket. An index is the one the previous generation had when it has its name, or a file of it: a rename of its type
+   * changes the names of the files, a compaction the files, and with them the name of a vector index. Nor an index on a bucket the
+   * previous generation did not have, which no open transaction can have written to: a type created with its indexes, and the first load
+   * of a database, announce nothing.
+   */
+  private void announceNewIndexes() {
+    final Map<String, LocalDocumentType> previousTypes = supersededTypes;
+    if (previousTypes == null || previousTypes.isEmpty())
+      return;
+
+    final Map<Integer, LocalDocumentType> previousOwners = published.bucketId2TypeMap();
+    List<IndexInternal> candidates = null;
+    for (final LocalDocumentType type : stagedTypes.values())
+      for (final Map.Entry<Integer, List<IndexInternal>> onBucket : type.bucketIndexesByBucket.entrySet()) {
+        final int bucketId = onBucket.getKey();
+        if (files.get(bucketId) == null)
+          continue;
+        final LocalDocumentType previousOwner = previousOwners.get(bucketId);
+        final List<IndexInternal> previous = previousOwner != null ? previousOwner.bucketIndexesByBucket.get(bucketId) : null;
+        for (final IndexInternal index : onBucket.getValue())
+          if (previous == null || !containsIndexNamed(previous, index.getName())) {
+            if (candidates == null)
+              candidates = new ArrayList<>();
+            candidates.add(index);
+          }
+      }
+    if (candidates == null)
+      return;
+
+    // Rare from here on: the change created an index, renamed one, or moved a bucket to another type
+    final Set<String> previousNames = new HashSet<>();
+    final Map<Integer, String> previousNameByFile = new HashMap<>();
+    for (final LocalDocumentType type : previousTypes.values())
+      for (final List<IndexInternal> onBucket : type.bucketIndexesByBucket.values())
+        for (final IndexInternal index : onBucket) {
+          previousNames.add(index.getName());
+          for (final Integer fileId : index.getFileIds())
+            previousNameByFile.put(fileId, index.getName());
+        }
+    if (stagedMembers != null)
+      for (final Map.Entry<Integer, Integer> migration : stagedMembers.migratedFileIds.entrySet()) {
+        final String previousName = previousNameByFile.get(migration.getKey());
+        if (previousName != null)
+          previousNameByFile.putIfAbsent(migration.getValue(), previousName);
+      }
+
+    final TransactionManager transactionManager = database.getTransactionManager();
+    final Set<String> newIndexes = new HashSet<>();
+    for (final IndexInternal index : candidates) {
+      final String name = index.getName();
+      if (previousNames.contains(name))
+        continue;
+      String previousName = null;
+      for (final Integer fileId : index.getFileIds())
+        if (previousName == null)
+          previousName = previousNameByFile.get(fileId);
+      if (previousName != null)
+        transactionManager.indexRenamedByLoad(previousName, name);
+      else
+        newIndexes.add(name);
+    }
+
+    if (!newIndexes.isEmpty()) {
+      announcedIndexes = newIndexes;
+      transactionManager.indexesBeingRegistered(newIndexes);
+    }
+  }
+
+  private static boolean containsIndexNamed(final List<IndexInternal> indexes, final String name) {
+    for (final IndexInternal index : indexes)
+      if (index.getName().equals(name))
+        return true;
+    return false;
+  }
+
+  /**
+   * Registers the indexes {@link #announceNewIndexes()} announced, once every write queues its entry for them, and forgets the ones the
+   * new generation does not have.
+   */
+  private void registerAnnouncedIndexes() {
+    final TransactionManager transactionManager = database.getTransactionManager();
+    final Set<String> announced = announcedIndexes;
+    announcedIndexes = null;
+    if (announced != null)
+      transactionManager.indexesRegistered(announced, indexMap::containsKey);
+    transactionManager.retainIndexRegistrations(indexMap::containsKey);
   }
 
   /**
@@ -1346,6 +1460,10 @@ public class LocalSchema implements Schema {
   private void endStagedPublication() {
     if (!isStagingPublication())
       return;
+
+    // A publication that failed half way: whatever it left reachable is registered, and nothing stays announced
+    if (announcedIndexes != null)
+      registerAnnouncedIndexes();
 
     stagedBucketMap.clear();
     // Dropping the overlay IS the file-id rollback for the incremental path (issue #7962): nothing it built ever
@@ -1884,6 +2002,305 @@ public class LocalSchema implements Schema {
         LogManager.instance().log(this, Level.WARNING, "Error on dropping the unreferenced index file '%s'", e, fileName);
       }
     }
+
+    sweepOrphanHeaderlessIndexFiles();
+  }
+
+  /**
+   * The part of {@link #sweepOrphanBucketIndexFiles} no component stands for (issue #16253): a mutable LSM index file with no first page
+   * is made no component by the load, so the walk above never meets it, and one no schema entry names was never removed. The same
+   * proofs are asked of it: named after a bucket a type owns, and by no schema entry, neither of a type nor of a manual index.
+   * <p>
+   * Not while a WAL replay is still to run: the schema of a crashed database is loaded ahead of it, and it can write the page. The next
+   * clean open removes the file.
+   */
+  private void sweepOrphanHeaderlessIndexFiles() {
+    if (walReplayPending)
+      return;
+    for (final ComponentFile file : database.getFileManager().getFiles()) {
+      if (!isHeaderlessIndexFile(file) || indexEntriesReadAtLoad.contains(file.getComponentName()))
+        continue;
+      final Bucket bucket = bucketOfBucketIndexName(file.getComponentName());
+      if (bucket == null || getBucketOwner(bucket.getFileId()) == null)
+        continue;
+      LogManager.instance().log(this, Level.WARNING,
+          "Dropping index file '%s' (fileId=%d) of bucket '%s': it has no first page and no index of the schema references it, it was "
+              + "left behind by an index build, rebuild or compaction that did not complete", null, file.getComponentName(),
+          file.getFileId(), bucket.getName());
+      dropFileOfLostIndex(file);
+    }
+  }
+
+  /**
+   * Whether {@code file} is a mutable LSM index file the load made no component of because its first page is missing or blank (issue
+   * #10046), the only reason it refuses one for.
+   */
+  private boolean isHeaderlessIndexFile(final ComponentFile file) {
+    return file != null && HEADER_PAGE_INDEX_EXTENSIONS.contains(file.getFileExtension()) && lookupFile(file.getFileId()) == null;
+  }
+
+  /** Deletes a file no component stands for. One that cannot be deleted is logged and left: no index is served by it either way. */
+  private void dropFileOfLostIndex(final ComponentFile file) {
+    try {
+      database.getPageManager().deleteFile(database, file.getFileId());
+      database.getFileManager().dropFile(file.getFileId());
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.WARNING, "Error on dropping the index file '%s', whose first page is lost", e,
+          file.getComponentName());
+    }
+  }
+
+  /**
+   * The indexes the last load left out, on some buckets of their type or on all of them, because the first page of a file is lost
+   * (issue #16253), and that were not rebuilt since. An index whose DEFINITION was refused (issue #11568) is not among them: its file is
+   * whole, and correcting the definition brings it back.
+   */
+  public List<UnavailableIndex> getUnavailableIndexes() {
+    final Map<String, Map<String, JSONObject>> unavailable = unavailableIndexDefinitions;
+    if (unavailable.isEmpty())
+      return List.of();
+    final Set<String> refused = refusedIndexDefinitionFiles;
+    final List<UnavailableIndex> result = new ArrayList<>();
+    for (final Map.Entry<String, Map<String, JSONObject>> typeEntry : unavailable.entrySet()) {
+      final String typeName = typeEntry.getKey();
+      if (!existsType(typeName))
+        continue;
+      final int firstOfType = result.size();
+      for (final Map.Entry<String, JSONObject> entry : typeEntry.getValue().entrySet()) {
+        final JSONObject definition = entry.getValue();
+        if (refused.contains(entry.getKey()))
+          continue;
+        final INDEX_TYPE indexType;
+        try {
+          indexType = INDEX_TYPE.valueOf(definition.getString("type", INDEX_TYPE.LSM_TREE.name()).toUpperCase(Locale.ENGLISH));
+        } catch (final IllegalArgumentException e) {
+          // a kind this version does not know: kept in the schema file, and nothing here can build it
+          continue;
+        }
+        final List<String> properties = definition.getJSONArray("properties", new JSONArray()).toListOfStrings();
+
+        UnavailableIndex sameIndex = null;
+        for (int i = firstOfType; i < result.size() && sameIndex == null; i++)
+          if (result.get(i).isSameIndexAs(typeName, properties, indexType))
+            sameIndex = result.get(i);
+        if (sameIndex != null) {
+          sameIndex.definitionsByFile().put(entry.getKey(), definition);
+          continue;
+        }
+
+        final TypeIndex served = getType(typeName).getIndexByProperties(properties, indexType);
+        final String manualName = definition.getString("typeIndexName", null);
+        final String indexName = served != null ?
+            served.getName() :
+            manualName != null ? manualName : LocalDocumentType.defaultIndexName(typeName, properties, indexType);
+        final Map<String, JSONObject> definitionsByFile = new TreeMap<>();
+        definitionsByFile.put(entry.getKey(), definition);
+        result.add(new UnavailableIndex(indexName, typeName, properties, indexType, definition.getBoolean("unique", false),
+            definitionsByFile));
+      }
+    }
+    return result;
+  }
+
+  /** The index of {@link #getUnavailableIndexes} with that name, the one of the logical index, or null. */
+  public UnavailableIndex getUnavailableIndex(final String indexName) {
+    for (final UnavailableIndex unavailable : getUnavailableIndexes())
+      if (unavailable.name().equals(indexName))
+        return unavailable;
+    return null;
+  }
+
+  /** The index of {@link #getUnavailableIndexes} that lost the file of that name, or null. */
+  public UnavailableIndex getUnavailableIndexByFile(final String fileName) {
+    for (final UnavailableIndex unavailable : getUnavailableIndexes())
+      if (unavailable.definitionsByFile().containsKey(fileName))
+        return unavailable;
+    return null;
+  }
+
+  /** The type index that serves the buckets {@code unavailable} was not lost on, or null when it was lost on all of them. */
+  public TypeIndex servedPartOf(final UnavailableIndex unavailable) {
+    final LocalDocumentType type = getTypeOrNull(unavailable.typeName());
+    return type != null ? type.getIndexByProperties(unavailable.propertyNames(), unavailable.indexType()) : null;
+  }
+
+  /** Whether {@code DROP INDEX} of that name, which no index of the schema has, removes an index whose first page is lost. */
+  public boolean isLostIndex(final String indexName) {
+    return getUnavailableIndex(indexName) != null || lostManualIndexFile(indexName) != null;
+  }
+
+  boolean isLostManualIndex(final String indexName) {
+    return lostManualIndexFile(indexName) != null;
+  }
+
+  /** Whether the schema still names the file {@code fileName} of an index the last load left out. */
+  public boolean isFileOfLostIndex(final String fileName) {
+    if (lostManualIndexNames.containsKey(fileName))
+      return true;
+    for (final Map<String, JSONObject> definitions : unavailableIndexDefinitions.values())
+      if (definitions.containsKey(fileName))
+        return true;
+    return false;
+  }
+
+  /**
+   * The file of the MANUAL index {@code indexName} when its first page is lost (issue #16253), or null. No entry of the schema file
+   * tells a manual index that never compacted, whose file has its name: it is a headerless file no type names.
+   */
+  private ComponentFile lostManualIndexFile(final String indexName) {
+    if (indexName == null || lookupIndex(indexName) != null)
+      return null;
+    for (final Map.Entry<String, String> entry : lostManualIndexNames.entrySet())
+      if (entry.getValue().equals(indexName)) {
+        final ComponentFile file = database.getFileManager().getFileByComponentName(entry.getKey());
+        if (isHeaderlessIndexFile(file))
+          return file;
+      }
+    final ComponentFile file = database.getFileManager().getFileByComponentName(indexName);
+    return isLostManualIndexFile(file) ? file : null;
+  }
+
+  /**
+   * The names of the MANUAL indexes the last load left out because the first page of their file is lost (issue #16253). A headerless
+   * file named as the bucket index of a bucket is no manual index, but the leftover of a build.
+   */
+  public List<String> getLostManualIndexNames() {
+    final List<String> names = new ArrayList<>(lostManualIndexNames.values());
+    for (final ComponentFile file : database.getFileManager().getFiles())
+      if (isLostManualIndexFile(file))
+        names.add(file.getComponentName());
+    return names;
+  }
+
+  /** Reads the first page: a file no component stands for is lost only when that page is missing or blank. */
+  private boolean isLostManualIndexFile(final ComponentFile file) {
+    if (!isHeaderlessIndexFile(file) || isFileOfLostIndex(file.getComponentName())
+        || bucketOfBucketIndexName(file.getComponentName()) != null)
+      return false;
+    try {
+      return file.getSize() == 0 || hasBlankHeaderPage(file);
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING, "Cannot read the first page of index file '%s'", e, file.getComponentName());
+      return false;
+    }
+  }
+
+  private boolean hasBlankHeaderPage(final ComponentFile file) throws IOException {
+    return file instanceof PaginatedComponentFile paginated && LSMTreeIndexMutable.isBlankHeaderPage(
+        database.getPageManager().getImmutablePage(new PageId(database, paginated.getFileId(), 0), paginated.getPageSize(), false, false));
+  }
+
+  /**
+   * Creates again, from the definition the schema keeps, an index whose first page is lost on every bucket of its type (issue #16253):
+   * same name, properties, kind, uniqueness, null strategy, page size and settings of the kind. The lost files and the definitions go
+   * with the save that publishes the index; a build that fails, on a duplicate accepted while the constraint was not enforced, leaves both.
+   */
+  public TypeIndex rebuildUnavailableIndex(final UnavailableIndex unavailable, final Consumer<TypeIndexBuilder> buildSettings) {
+    database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    final Map.Entry<String, JSONObject> lost = unavailable.definitionsByFile().entrySet().iterator().next();
+    final int pageSize = database.getFileManager().getFileByComponentName(lost.getKey()) instanceof PaginatedComponentFile file ?
+        file.getPageSize() :
+        LSMTreeIndexAbstract.DEF_PAGE_SIZE;
+    LogManager.instance().log(this, Level.INFO, "Rebuilding index '%s' of type '%s', whose first page is lost", null, unavailable.name(),
+        unavailable.typeName());
+    return PendingIndexRebuild.ofBucketDefinition(unavailable.name(), unavailable.typeName(), lost.getValue(), pageSize)
+        .create(this, builder -> {
+          // the index of the type itself: one a super type declares on the same properties must not refuse it
+          builder.withReplayOfOwnIndex(true);
+          buildSettings.accept(builder);
+        });
+  }
+
+  /**
+   * Forgets the definitions, and deletes the files, of the bucket indexes a lost first page left out and that {@code index} serves
+   * again (issue #16253). Called once every bucket of the index is filled; before that nothing is forgotten.
+   */
+  void unavailableIndexReplaced(final TypeIndex index) {
+    if (unavailableIndexDefinitions.isEmpty() || !index.isComplete())
+      return;
+    final List<UnavailableIndex> replaced = new ArrayList<>(1);
+    for (final UnavailableIndex unavailable : getUnavailableIndexes())
+      if (unavailable.isSameIndexAs(index.getTypeName(), index.getPropertyNames(), index.getType()))
+        replaced.add(unavailable);
+    if (!replaced.isEmpty())
+      recordFileChanges(() -> {
+        forgetUnavailableIndexes(replaced);
+        return null;
+      });
+  }
+
+  private void forgetUnavailableIndexes(final Collection<UnavailableIndex> unavailableIndexes) {
+    final Set<String> fileNames = new HashSet<>();
+    for (final UnavailableIndex unavailable : unavailableIndexes)
+      fileNames.addAll(unavailable.definitionsByFile().keySet());
+    if (!fileNames.isEmpty())
+      forgetUnavailableDefinitions((typeName, entry) -> fileNames.contains(entry.getKey()));
+  }
+
+  /**
+   * Forgets the definitions {@code which} accepts, by the name of the type that declares the index and the entry of the file, and deletes
+   * their files. Called inside a schema frame, whose save publishes both and whose entry ships them to the replicas.
+   * <p>
+   * The compacted file of a lost index stays until the next open: which of them it was is written in the page that is lost, and the load
+   * keeps the ones a headerless file could claim and drops them once there is none ({@link #sweepOrphanCompactedIndexFiles}).
+   */
+  private void forgetUnavailableDefinitions(final BiPredicate<String, Map.Entry<String, JSONObject>> which) {
+    final Map<String, Map<String, JSONObject>> kept = new HashMap<>();
+    final Map<String, JSONObject> forgotten = new TreeMap<>();
+    for (final Map.Entry<String, Map<String, JSONObject>> typeEntry : unavailableIndexDefinitions.entrySet())
+      for (final Map.Entry<String, JSONObject> entry : typeEntry.getValue().entrySet())
+        if (which.test(typeEntry.getKey(), entry))
+          forgotten.put(entry.getKey(), entry.getValue());
+        else
+          kept.computeIfAbsent(typeEntry.getKey(), k -> new TreeMap<>()).put(entry.getKey(), entry.getValue());
+    if (forgotten.isEmpty())
+      return;
+
+    unavailableIndexDefinitions = kept.isEmpty() ? Map.of() : kept;
+    for (final Map.Entry<String, JSONObject> entry : forgotten.entrySet()) {
+      final ComponentFile file = database.getFileManager().getFileByComponentName(entry.getKey());
+      if (isHeaderlessIndexFile(file))
+        dropFileOfLostIndex(file);
+      if (INDEX_TYPE.LSM_SPARSE_VECTOR.name().equalsIgnoreCase(entry.getValue().getString("type", null)))
+        dropSparseVectorFilesOf(entry.getValue().getString(LOGICAL_INDEX_NAME, entry.getKey()));
+    }
+  }
+
+  /** The postings of a sparse vector index are in files of their own, named after it, which only the index itself drops otherwise. */
+  private void dropSparseVectorFilesOf(final String indexName) {
+    for (final ComponentFile file : database.getFileManager().getFiles()) {
+      if (file == null)
+        continue;
+      final String prefix = SparseSegmentComponent.FILE_EXT.equals(file.getFileExtension()) ?
+          indexName + "_seg" :
+          SparsePostingLog.FILE_EXT.equals(file.getFileExtension()) ? indexName + "_plog" : null;
+      if (prefix == null || !file.getComponentName().startsWith(prefix) || !file.getComponentName().substring(prefix.length())
+          .chars().allMatch(Character::isDigit))
+        continue;
+      dropFileOfLostIndex(file);
+      if (!database.getFileManager().existsFile(file.getFileId()))
+        removeFile(file.getFileId());
+    }
+  }
+
+  /** The definitions of the indexes a lost first page left out follow the rename of the type, and of its buckets (issue #16253). */
+  private void renameUnavailableDefinitions(final String oldName, final String newName) {
+    if (unavailableIndexDefinitions.isEmpty())
+      return;
+    final Map<String, Map<String, JSONObject>> renamed = new HashMap<>();
+    for (final Map.Entry<String, Map<String, JSONObject>> typeEntry : unavailableIndexDefinitions.entrySet()) {
+      final Map<String, JSONObject> definitions = new TreeMap<>();
+      for (final Map.Entry<String, JSONObject> entry : typeEntry.getValue().entrySet()) {
+        // the index of a super type covers the buckets of the renamed type too
+        final String bucketName = entry.getValue().getString("bucket", "");
+        final String newBucketName = rebaseComponentName(bucketName, oldName, newName, encoding);
+        definitions.put(entry.getKey(), newBucketName != null && lookupBucket(bucketName) == null && lookupBucket(newBucketName) != null ?
+            entry.getValue().copy().put("bucket", newBucketName) :
+            entry.getValue());
+      }
+      renamed.put(typeEntry.getKey().equals(oldName) ? newName : typeEntry.getKey(), definitions);
+    }
+    unavailableIndexDefinitions = renamed;
   }
 
   /** The bucket a bucket index is named after ({@code <bucket>_<number>}, a compaction adds one more number), or null. */
@@ -1946,7 +2363,7 @@ public class LocalSchema implements Schema {
       if (awaitingHeader.contains(LSMTreeIndexAbstract.compactionBaseName(compacted.getName()))) {
         LogManager.instance().log(this, Level.WARNING,
             "Keeping unclaimed compacted index file '%s' (fileId=%d): a mutable file of the same index has no header page yet. "
-                + "If it never arrives, run 'REBUILD INDEX' on that index",
+                + "If it never arrives, run 'REBUILD INDEX' on that index or 'CHECK DATABASE FIX'",
             null, compacted.getName(), compacted.getFileId());
         continue;
       }
@@ -2646,7 +3063,7 @@ public class LocalSchema implements Schema {
   }
 
   /** Whether an index of {@code a} and one of {@code b} on the same properties are of one family: COLUMNAR, FULL_TEXT, or a key index. */
-  private static boolean sameIndexFamily(final Schema.INDEX_TYPE a, final Schema.INDEX_TYPE b) {
+  static boolean sameIndexFamily(final Schema.INDEX_TYPE a, final Schema.INDEX_TYPE b) {
     if (a == Schema.INDEX_TYPE.COLUMNAR || b == Schema.INDEX_TYPE.COLUMNAR)
       return a == b;
     return (a == Schema.INDEX_TYPE.FULL_TEXT) == (b == Schema.INDEX_TYPE.FULL_TEXT);
@@ -2902,8 +3319,20 @@ public class LocalSchema implements Schema {
   public List<String> dropIndexesForgettingPendingRebuilds(final Collection<String> indexNames) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final List<String> forgotten = new ArrayList<>();
+    // the indexes of which only the definition is left, their first page being lost, go too (issue #16253): they are no index of the
+    // schema, so the caller cannot have listed them
+    for (final UnavailableIndex unavailable : getUnavailableIndexes())
+      if (servedPartOf(unavailable) == null && !indexNames.contains(unavailable.name()))
+        forgotten.add(unavailable.name());
+    final Collection<String> toDrop;
+    if (forgotten.isEmpty())
+      toDrop = indexNames;
+    else {
+      toDrop = new ArrayList<>(indexNames);
+      toDrop.addAll(forgotten);
+    }
     if (readPendingIndexRebuilds().names().isEmpty()) {
-      dropIndexes(indexNames);
+      dropIndexes(toDrop);
       return forgotten;
     }
 
@@ -2911,7 +3340,7 @@ public class LocalSchema implements Schema {
       // before anything is dropped: the definitions a running truncate holds are not this statement's to discard
       for (final String name : readPendingIndexRebuilds().names())
         checkNotHeldByARunningTruncate(name);
-      dropIndexes(indexNames);
+      dropIndexes(toDrop);
       // the entries this version cannot read included
       changePendingIndexRebuilds(pending -> {
         for (final String name : pending.names())
@@ -3684,9 +4113,21 @@ public class LocalSchema implements Schema {
       // were invisible to it. Everything that can refuse is asked before the first change
       final List<Integer> fileIds = new ArrayList<>();
       final List<IndexInternal> subIndexes = new ArrayList<>();
+      // What a lost first page left of the indexes to drop (issue #16253): the definitions and the files of the buckets a type index does
+      // not serve, those of an index that is served on none, and the file of a manual index
+      final List<UnavailableIndex> unavailable = new ArrayList<>();
+      final List<ComponentFile> lostManualFiles = new ArrayList<>();
       for (final String indexName : indexNames) {
         checkIndexIsNotBackingAConstraint(indexName);
         final IndexInternal index = lookupIndex(indexName);
+        if (index == null || index instanceof TypeIndex) {
+          final UnavailableIndex lost = getUnavailableIndex(indexName);
+          final ComponentFile manualFile = index == null && lost == null ? lostManualIndexFile(indexName) : null;
+          if (lost != null && (index == null || servedPartOf(lost) == index))
+            unavailable.add(lost);
+          else if (manualFile != null)
+            lostManualFiles.add(manualFile);
+        }
         if (index != null) {
           fileIds.addAll(index.getFileIds());
           // a type index is dropped through its sub-indexes, which are the ones a compaction holds: getIndexesOnBuckets() lists every one
@@ -3702,6 +4143,13 @@ public class LocalSchema implements Schema {
           fileIds, fileIds, subIndexes, () -> {
             for (final String indexName : indexNames)
               dropIndexInternal(indexName);
+            forgetUnavailableIndexes(unavailable);
+            for (final ComponentFile file : lostManualFiles) {
+              dropFileOfLostIndex(file);
+              final Map<String, String> manualNames = new HashMap<>(lostManualIndexNames);
+              manualNames.remove(file.getComponentName());
+              lostManualIndexNames = manualNames;
+            }
             return null;
           });
       return null;
@@ -3717,10 +4165,12 @@ public class LocalSchema implements Schema {
    */
   private void checkIndexIsNotBackingAConstraint(final String indexName) {
     final IndexInternal index = lookupIndex(indexName);
-    if (index == null || index.getTypeName() == null || !existsType(index.getTypeName()))
+    final UnavailableIndex unavailable = index == null ? getUnavailableIndex(indexName) : null;
+    final String typeName = index != null ? index.getTypeName() : unavailable != null ? unavailable.typeName() : null;
+    if (typeName == null || !existsType(typeName))
       return;
 
-    if (getType(index.getTypeName()) instanceof LocalEdgeType edgeType && edgeType.isUnique()
+    if (getType(typeName) instanceof LocalEdgeType edgeType && edgeType.isUnique()
         && indexName.equals(LocalEdgeType.uniqueIndexName(edgeType.getName())))
       throw new SchemaException("Cannot drop index '" + indexName + "' because it enforces the UNIQUE declaration of "
           + "edge type '" + edgeType.getName() + "'. Use ALTER TYPE " + edgeType.getName()
@@ -5091,6 +5541,8 @@ public class LocalSchema implements Schema {
     final List<String> namesOfTheType = new ArrayList<>(type.getAliases());
     namesOfTheType.add(type.getName());
     changePendingIndexRebuilds(pending -> pending.removeType(namesOfTheType));
+    // AND SO DO THOSE OF THE INDEXES A LOST FIRST PAGE LEFT OUT, WHICH A TYPE CREATED LATER UNDER THE NAME WOULD TAKE FOR ITS OWN (#16253)
+    forgetUnavailableDefinitions((declaringType, entry) -> declaringType.equals(type.getName()));
 
     for (final String alias : type.getAliases())
       typeMap().remove(alias, type);
@@ -5210,6 +5662,22 @@ public class LocalSchema implements Schema {
 
     for (final IndexInternal index : owed)
       IndexBuildCallerChanges.apply(database, tx, index, null, 0L);
+  }
+
+  /**
+   * Whether a bucket index bound after {@code sequence}, whose registration is one of {@code registrations}, has that name or belongs to
+   * the type index that has it: a duplicate names either.
+   */
+  public boolean isIndexRegisteredSince(final String indexName, final long sequence, final LongPredicate registrations) {
+    for (final Map.Entry<String, Long> registration : database.getTransactionManager().getIndexesRegisteredSince(sequence).entrySet())
+      if (registrations.test(registration.getValue())) {
+        if (registration.getKey().equals(indexName))
+          return true;
+        final IndexInternal index = lookupIndex(registration.getKey());
+        if (index != null && index.getTypeIndex() != null && index.getTypeIndex().getName().equals(indexName))
+          return true;
+      }
+    return false;
   }
 
   /** Whether one of the indexes bound after {@code sequence} is hidden from the transaction, see {@link TransactionContext#isIndexHidden}. */
@@ -5902,6 +6370,7 @@ public class LocalSchema implements Schema {
         dependant.carryTypeRename(this, oldName, newName);
       // NOT A TypeNameDependant, WHICH WOULD REFUSE DROP TYPE: THE DEFINITIONS A TRUNCATE HOLDS FOLLOW THE TYPE TOO (#14339)
       changePendingIndexRebuilds(pending -> pending.renameType(oldName, newName));
+      renameUnavailableDefinitions(oldName, newName);
     }
   }
 
@@ -5992,6 +6461,8 @@ public class LocalSchema implements Schema {
             type.externalBucketIdByPrimaryBucketId.remove(bucket.getFileId());
           for (final Bucket external : externalBuckets)
             deleteBucketFile(external);
+          // the bucket indexes a lost first page left out are no index of the bucket the list above finds (issue #16253)
+          forgetUnavailableDefinitions((declaringType, entry) -> bucketName.equals(entry.getValue().getString("bucket", null)));
 
           // it can be a bucket a type involves without owning it (an edge-list, external or stripe bucket)
           bucketMembershipChanged();
@@ -6756,9 +7227,10 @@ public class LocalSchema implements Schema {
               // still to apply writes its header - or the index rebuilt from this very definition.
               unavailableIndexes.computeIfAbsent(typeName, k -> new TreeMap<>()).put(indexName, indexJSON.copy());
               LogManager.instance().log(this, Level.SEVERE,
-                  "Index '%s' of type '%s' is unavailable: its file has no header page. Queries on the type scan instead of "
-                      + "using it. Its definition is kept until the file is complete or an index on the same properties is "
-                      + "created again with 'REBUILD INDEX' or 'CREATE INDEX'", null, indexName, typeName);
+                  "Index '%s' of type '%s' on %s is unavailable: its file has no header page. Queries on the type scan instead of "
+                      + "using it.%s Its definition is kept until the file is complete or the index is rebuilt with "
+                      + "'REBUILD INDEX `%s`' or 'CHECK DATABASE FIX'", null, indexName, typeName, schemaIndexProperties,
+                  indexJSON.getBoolean("unique", false) ? " Its UNIQUE constraint is NOT enforced meanwhile." : "", indexName);
             } else {
               orphanIndexes.put(indexName, indexJSON);
               orphanIndexKinds.put(indexName, indexJSON.getString("type", null));
@@ -8624,13 +9096,16 @@ public class LocalSchema implements Schema {
       if (lsm != null && !lsm.getName().equals(lsm.getMostRecentFileName()))
         result.put(lsm.getMostRecentFileName(), lsm.getName());
     }
+    result.putAll(lostManualIndexNames);
     return result;
   }
 
   /** Gives the manual LSM indexes this load has just built from their files the names they were created with (issue #9434). */
   private void restoreManualIndexNames(final JSONObject root) {
+    lostManualIndexNames = Map.of();
     if (!root.has(MANUAL_INDEXES) || root.isNull(MANUAL_INDEXES))
       return;
+    final Map<String, String> lost = new HashMap<>();
     final JSONObject manual = root.getJSONObject(MANUAL_INDEXES);
     for (final String fileName : manual.keySet()) {
       if (!openLoadDone)
@@ -8638,7 +9113,13 @@ public class LocalSchema implements Schema {
       final IndexInternal index = lookupIndex(fileName);
       if (index != null)
         restoreLogicalIndexName(fileName, manual.getString(fileName), index);
+      else if (isHeaderlessIndexFile(database.getFileManager().getFileByComponentName(fileName))
+          && lookupIndex(manual.getString(fileName)) == null)
+        // left out for a missing first page: its name is kept, it is the one the index is dropped by (issue #16253)
+        lost.put(fileName, manual.getString(fileName));
     }
+    if (!lost.isEmpty())
+      lostManualIndexNames = lost;
   }
 
   /**

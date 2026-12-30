@@ -106,6 +106,7 @@ import com.arcadedb.query.opencypher.optimizer.rules.OptimizationRule;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
 import com.arcadedb.query.opencypher.planner.CypherEagernessAnalyzer;
+import com.arcadedb.query.opencypher.planner.KnownLabels;
 import com.arcadedb.query.opencypher.planner.MatchSegment;
 import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
@@ -302,7 +303,7 @@ public class CypherOptimizer {
   private static void readRangesFirstWhereWritten(final PhysicalOperator operator, final CypherEagernessAnalyzer writes) {
     if (operator == null)
       return;
-    if (operator instanceof NodeIndexRangeScan rangeScan && writes.writesAnyPropertyOf(rangeScan.getIndexProperties()))
+    if (operator instanceof NodeIndexRangeScan rangeScan && writes.writesAnyPropertyOf(rangeScan.getPropertiesOfEveryIndex()))
       rangeScan.setReadsEntriesFirst(true);
     else if (operator instanceof NodeIndexSeek seek && writes.writesAnyPropertyOf(seek.getIndexProperties()))
       seek.setStatementWritesKey(true);
@@ -326,7 +327,10 @@ public class CypherOptimizer {
   private PhysicalPlan buildPhysicalPlan() {
     // 1. Build logical plan from AST
     namedPaths = List.of();
-    final LogicalPlan logicalPlan = buildLogicalPlan();
+    final KnownLabels knownLabels = KnownLabels.of(database, statement, parameters);
+    if (knownLabels.holdsNoLabel())
+      return decline(OptimizerDecline.VALUE_THAT_IS_NO_LABEL);
+    final LogicalPlan logicalPlan = buildLogicalPlan(knownLabels);
     namedPaths = logicalPlan.getNamedPaths();
 
     // 1a. A clause that names one relationship variable in two of its patterns cannot match (issue #13867): a relationship occurs
@@ -1612,11 +1616,11 @@ public class CypherOptimizer {
    *
    * @return logical plan
    */
-  private LogicalPlan buildLogicalPlan() {
+  private LogicalPlan buildLogicalPlan(final KnownLabels knownLabels) {
     // Extract nodes, relationships, filters, and returns from AST
     final Set<String> unreadPaths = unreadPaths();
-    return segment == null ? LogicalPlan.fromAST(statement, unreadPaths) :
-        LogicalPlan.fromMatches(statement, segment.matches(), segment.firstClause(), unreadPaths);
+    return segment == null ? LogicalPlan.fromAST(statement, unreadPaths, knownLabels) :
+        LogicalPlan.fromMatches(statement, segment.matches(), segment.firstClause(), unreadPaths, knownLabels);
   }
 
   /**

@@ -245,9 +245,9 @@ class MatchSegmentTest extends TestHelper {
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CREATE (n)-[:R]->(:B)", null),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL (n) { MATCH (n)-[:R]->(b) RETURN count(b) AS c } SET n.x = c", null),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL merge.node(['B'], {id: k}) YIELD node RETURN node", null),//
-        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) FOREACH (x IN [n] | DELETE x)", LegacyRoute.WRITES_IN_A_BODY),//
-        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL (n) { SET n.x = 1 } RETURN k", LegacyRoute.WRITES_IN_A_BODY),//
-        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) SET n.x = my.own(k)", LegacyRoute.WRITES_IN_A_BODY),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) FOREACH (x IN [n] | DELETE x)", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL (n) { SET n.x = 1 } RETURN k", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) SET n.x = my.own(k)", LegacyRoute.FUNCTION_THAT_MAY_WRITE),//
         // a DELETE waits for the rows after it, behind a WITH or not (#15817)
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n DELETE n", null),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n AS m, k DETACH DELETE m", null),//
@@ -386,10 +386,10 @@ class MatchSegmentTest extends TestHelper {
 
   @Test
   void aSegmentOnTheStepsHasNoPlan() {
-    final String query = "MATCH (a:A) WITH a MATCH (a)-[:R]->(b:$('B')) RETURN b";
+    final String query = "MATCH (a:A) WITH a MATCH p = shortestPath((a)-[:R*]->(b:B)) RETURN b";
     final CypherStatement statement = parse(query);
     final CypherExecutionPlanner planner = planner(statement, query);
-    assertThat(planner.segmentRoute(MatchSegment.of(statement).get(1))).isEqualTo(LegacyRoute.NODE_WHERE_OR_DYNAMIC_LABELS);
+    assertThat(planner.segmentRoute(MatchSegment.of(statement).get(1))).isEqualTo(LegacyRoute.SHORTEST_PATH);
     // and the statement, refused for the shape of that clause, keeps the steps of its every run
     assertThat(planner.createExecutionPlan(database.getConfiguration()).getPhysicalPlan()).isNull();
   }

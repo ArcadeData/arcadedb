@@ -24,8 +24,11 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
+import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.InExpression;
+import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.executor.DistinctKeySeek;
+import com.arcadedb.query.opencypher.executor.steps.DynamicNodeLabels;
 import com.arcadedb.query.opencypher.executor.steps.MultiTypeNodeIndexPlan;
 import com.arcadedb.query.opencypher.executor.steps.MultiTypeNodeLookup;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
@@ -71,6 +74,9 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
   /** No bound on the elements of a list read from the row: the steps put none on it either. */
   private static final LongSupplier NO_SCAN_BOUND = () -> Long.MAX_VALUE;
 
+  /** The lists of labels an execution keeps a plan for at once, when its left rows give them. */
+  private static final int MAX_PLANS = 64;
+
   private final    String                   variable;
   private final    List<String>             labels;
   private final    boolean                  labelDisjunction;
@@ -80,6 +86,8 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
   private final    InListJoinKey            inList;
   /** The WHERE conjuncts that read the sought node alone, or null. */
   private final    BooleanExpression        rightFilter;
+  /** The occurrence of the node whose dynamic labels each left row tells, null when {@link #labels} are the ones of every row. */
+  private final    NodePattern              rowLabels;
   /** The indexes the last execution sought, null when it sought none: shown by {@link #explain}. */
   private volatile String                   usedIndexes;
   /** The keys the join decides, see {@link #decideKeys}, and the comparison each was written as; null when it decides none. */
@@ -91,10 +99,12 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
    * @param labelDisjunction whether the labels were written as alternatives ({@code A|B})
    * @param keys             the properties the node is sought by and their values; empty when it is sought by {@code inList}
    * @param inList           the list the node is sought by, null when it is sought by {@code keys}
+   * @param rowLabels        the node whose dynamic labels are resolved for each left row and tell the types read for it (#15593), or
+   *                         null. A node found by them is tested for {@code labels}. The node may then have neither {@code keys} nor {@code inList}: its types are walked
    */
   public MultiTypeIndexNestedLoopJoin(final PhysicalOperator left, final String variable, final List<String> labels,
       final boolean labelDisjunction, final Map<String, EquiJoinKey> keys, final InListJoinKey inList,
-      final BooleanExpression rightFilter, final double estimatedCost, final long estimatedCardinality) {
+      final BooleanExpression rightFilter, final double estimatedCost, final long estimatedCardinality, final NodePattern rowLabels) {
     super(left, estimatedCost, estimatedCardinality);
     this.variable = variable;
     this.labels = labels;
@@ -102,6 +112,7 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
     this.keys = keys;
     this.inList = inList;
     this.rightFilter = rightFilter;
+    this.rowLabels = rowLabels;
   }
 
   /**
@@ -133,7 +144,7 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
     return new ResultSet() {
       private final NodeByLabelScan.VertexRowFilter rows = new NodeByLabelScan.VertexRowFilter(variable, rightFilter);
       private final MultiTypeNodeLookup lookup = new MultiTypeNodeLookup(context, "MultiTypeIndexNestedLoopJoin");
-      private final ExecutionPlan       plan   = new ExecutionPlan();
+      private final ExecutionPlans      plans  = new ExecutionPlans();
       private ResultSet leftResults = null;
       private Result currentLeft = null;
       private Iterator<Identifiable> candidates = null;
@@ -193,6 +204,9 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
         } catch (final RecordNotFoundException e) {
           return null; // deleted by a concurrent commit since the index answered: nothing to match (issue #14058)
         }
+        // Found by the labels of one occurrence, it must carry the ones the others write: (n:A|C), (n:$(row.label))
+        if (rowLabels != null && !Labels.matches(vertex, labels, labelDisjunction))
+          return null;
         return rows.map(vertex, context);
       }
 
@@ -208,7 +222,7 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
         // the indexes the rows before sought: the seeks of this row are opened as its candidates are read
         if (lookup.getUsedIndexNames() != null)
           usedIndexes = lookup.getUsedIndexNames();
-        candidates = candidatesOf(currentLeft, context, lookup, plan, leftValues);
+        candidates = candidatesOf(currentLeft, context, lookup, plans.of(currentLeft, context), leftValues);
       }
 
       @Override
@@ -220,8 +234,7 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
         if (lookup.getUsedIndexNames() != null)
           usedIndexes = lookup.getUsedIndexNames();
         lookup.close();
-        if (plan.walked != null)
-          plan.walked.close();
+        plans.close();
         rows.forgetRejected();
         if (leftResults != null) {
           leftResults.close();
@@ -231,6 +244,38 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
     };
   }
 
+  /** The plans of one execution: one, or one for each list of labels its left rows give. */
+  private final class ExecutionPlans {
+    private final ExecutionPlan                    ofEveryRow = rowLabels == null ? new ExecutionPlan(labels, labelDisjunction) : null;
+    private final Map<List<String>, ExecutionPlan> byLabels   = rowLabels == null ? null : new HashMap<>();
+
+    private ExecutionPlan of(final Result left, final CommandContext context) {
+      if (ofEveryRow != null)
+        return ofEveryRow;
+      final List<String> resolved = DynamicNodeLabels.resolveForMatch(rowLabels, left, OpenCypherQueryEngine.getExpressionEvaluator(),
+          context);
+      ExecutionPlan plan = byLabels.get(resolved);
+      if (plan == null) {
+        DynamicNodeLabels.requireReadable(context.getDatabase(), resolved);
+        // The rows may give any number of labels, and a plan may hold the vertices of its types
+        if (byLabels.size() == MAX_PLANS)
+          close();
+        plan = new ExecutionPlan(resolved, rowLabels.isLabelDisjunction());
+        byLabels.put(resolved, plan);
+      }
+      return plan;
+    }
+
+    private void close() {
+      if (ofEveryRow != null)
+        ofEveryRow.close();
+      else {
+        byLabels.values().forEach(ExecutionPlan::close);
+        byLabels.clear();
+      }
+    }
+  }
+
   /**
    * The plan of the pattern for any value of its keys, made by the first left row that has keys and kept for the execution: the types
    * the labels select, their buckets and their indexes do not change within one, so the rows after it are only asked whether the seeks
@@ -238,12 +283,33 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
    * {@link MultiTypeNodeLookup}, as for a plan made for the row.
    */
   private final class ExecutionPlan {
+    private final List<String>     labels;
+    private final boolean          labelDisjunction;
     private boolean                made;
     private MultiTypeNodeIndexPlan forAnyValue;
     private boolean                readableChecked;
     // The vertices of the types hashed by the keys, for the left rows a walk answers (#16132), and the properties of its keys
     private RereadLabelTable       walked;
     private String[]               walkedProperties;
+
+    private ExecutionPlan(final List<String> labels, final boolean labelDisjunction) {
+      this.labels = labels;
+      this.labelDisjunction = labelDisjunction;
+    }
+
+    private void close() {
+      if (walked != null)
+        walked.close();
+    }
+
+    private Iterator<Identifiable> walk(final CommandContext context, final MultiTypeNodeLookup lookup) {
+      return lookup.trackScan(everyVertex(context));
+    }
+
+    @SuppressWarnings("unchecked")
+    private Iterator<Identifiable> everyVertex(final CommandContext context) {
+      return (Iterator<Identifiable>) (Object) Labels.iterateMatchingVertices(context.getDatabase(), labels, labelDisjunction);
+    }
 
     /** The vertices that can match a left row a walk would answer, or null when the row has to walk them. */
     private Iterator<Identifiable> candidatesWalkedBefore(final CommandContext context, final Map<String, Object> values) {
@@ -286,6 +352,8 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
       final ExecutionPlan executionPlan, final Object[] leftValues) {
     if (inList != null)
       return candidatesOfList(left, context, lookup, executionPlan);
+    if (keys.isEmpty())
+      return executionPlan.walk(context, lookup);
 
     final Map<String, Object> values = new HashMap<>();
     for (final Map.Entry<String, EquiJoinKey> key : keys.entrySet()) {
@@ -308,18 +376,19 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
         return walkedBefore;
     }
     if (forAnyValue == null)
-      return walk(context, lookup);
+      return executionPlan.walk(context, lookup);
     if (keyable) {
       executionPlan.checkReadable(context);
       return lookup.open(forAnyValue, values);
     }
     // a value one of the seeks cannot be keyed by: the plan of this row leaves the buckets of that index to the walk
-    final MultiTypeNodeIndexPlan plan = MultiTypeNodeIndexPlan.of(context.getDatabase().getSchema(), labels, labelDisjunction, values);
+    final MultiTypeNodeIndexPlan plan = MultiTypeNodeIndexPlan.of(context.getDatabase().getSchema(), executionPlan.labels,
+        executionPlan.labelDisjunction, values);
     if (plan != null && plan != MultiTypeNodeIndexPlan.UNKEYABLE) {
       plan.checkReadable(context.getDatabase());
       return lookup.open(plan, values);
     }
-    return walk(context, lookup);
+    return executionPlan.walk(context, lookup);
   }
 
   /**
@@ -334,28 +403,19 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
     if (listKeys != null) {
       final MultiTypeNodeIndexPlan forAnyValue = executionPlan.forAnyValue(context);
       if (forAnyValue == null)
-        return walk(context, lookup);
+        return executionPlan.walk(context, lookup);
       if (forAnyValue.seeksAreKeyableByList(listKeys)) {
         executionPlan.checkReadable(context);
         return listKeys.isEmpty() ? Collections.emptyIterator() : lookup.openInList(forAnyValue, listKeys);
       }
-      final MultiTypeNodeIndexPlan plan = MultiTypeNodeIndexPlan.ofInList(context.getDatabase().getSchema(), labels, labelDisjunction,
-          inList.property(), listKeys);
+      final MultiTypeNodeIndexPlan plan = MultiTypeNodeIndexPlan.ofInList(context.getDatabase().getSchema(), executionPlan.labels,
+          executionPlan.labelDisjunction, inList.property(), listKeys);
       if (plan != null && plan != MultiTypeNodeIndexPlan.UNKEYABLE) {
         plan.checkReadable(context.getDatabase());
         return listKeys.isEmpty() ? Collections.emptyIterator() : lookup.openInList(plan, listKeys);
       }
     }
-    return walk(context, lookup);
-  }
-
-  private Iterator<Identifiable> walk(final CommandContext context, final MultiTypeNodeLookup lookup) {
-    return lookup.trackScan(everyVertex(context));
-  }
-
-  @SuppressWarnings("unchecked")
-  private Iterator<Identifiable> everyVertex(final CommandContext context) {
-    return (Iterator<Identifiable>) (Object) Labels.iterateMatchingVertices(context.getDatabase(), labels, labelDisjunction);
+    return executionPlan.walk(context, lookup);
   }
 
   @Override
@@ -367,8 +427,13 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
   public String explain(final int depth) {
     final StringBuilder sb = new StringBuilder();
     sb.append(getIndent(depth)).append("+ MultiTypeIndexNestedLoopJoin(").append(variable);
-    for (int i = 0; i < labels.size(); i++)
-      sb.append(i == 0 ? ":" : labelDisjunction ? "|" : ":").append(labels.get(i));
+    final List<String> written = new ArrayList<>(rowLabels == null ? labels : rowLabels.getLabels());
+    if (rowLabels != null)
+      for (final Expression label : rowLabels.getDynamicLabels())
+        written.add("$(" + label.getText() + ")");
+    final boolean alternatives = rowLabels == null ? labelDisjunction : rowLabels.isLabelDisjunction();
+    for (int i = 0; i < written.size(); i++)
+      sb.append(i == 0 ? ":" : alternatives ? "|" : ":").append(written.get(i));
     sb.append(") [");
     final String indexes = usedIndexes;
     if (indexes != null)

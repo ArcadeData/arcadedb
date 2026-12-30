@@ -215,6 +215,14 @@ public final class CypherExpressionWalker {
     }
 
     /**
+     * Called before the walk descends into a pattern comprehension: the names its pattern binds are bound in it only. Returning
+     * {@code this} is right for a check that keeps no names from one pattern to the next.
+     */
+    default Visitor forPatternComprehension() {
+      return this;
+    }
+
+    /**
      * Called before the walk descends into the inner clauses of a {@code FOREACH}, on the visitor {@link #forClauseEntry} returned for
      * it. The loop variable is the element inside the body only: after the clause the name is again whatever the outer scope bound
      * it to, so a check that tells the two apart re-binds itself here and keeps the outer meaning in what it returned for the clause
@@ -547,9 +555,10 @@ public final class CypherExpressionWalker {
     case BooleanWrapperExpression wrapper -> walk(wrapper.getBooleanExpression(), visitor);
     case ComparisonExpressionWrapper wrapper -> walk(wrapper.getComparison(), visitor);
     case PatternComprehensionExpression comprehension -> {
-      walk(comprehension.getPathPattern(), visitor);
-      walk(comprehension.getWhereExpression(), visitor);
-      walk(comprehension.getMapExpression(), visitor);
+      final Visitor local = visitor.forPatternComprehension();
+      walk(comprehension.getPathPattern(), local);
+      walk(comprehension.getWhereExpression(), local);
+      walk(comprehension.getMapExpression(), local);
     }
     case ShortestPathExpression shortestPath -> walk(shortestPath.getPathPattern(), visitor);
     case ExistsExpression exists -> walkNested(exists.getParsedSubquery(), visitor);

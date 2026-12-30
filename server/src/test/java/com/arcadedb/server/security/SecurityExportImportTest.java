@@ -234,6 +234,86 @@ class SecurityExportImportTest {
         .isInstanceOf(IllegalArgumentException.class);
   }
 
+  /**
+   * The entry of {@code graph} in the server's own group file, or its {@code groups}, is not a JSON object, as after an edit by
+   * hand that the loader accepts. The merge used to fail on it with a {@code JSONException}, reported as an incomplete import to
+   * run again, which failed again.
+   */
+  // Regression: #16287 a merge the groups in force cannot take is a refusal that names the database, not an incomplete import
+  @Test
+  void aMergeThatTheGroupsInForceCannotTakeIsRefusedAndChangesNothing() throws Exception {
+    for (final String malformed : List.of("[]", "{\"groups\":[]}"))
+      for (final boolean cluster : new boolean[] { false, true }) {
+        final String scenario = "entry " + malformed + (cluster ? " on a cluster" : " on a single server");
+        startFreshServer();
+        final JSONObject document = documentWithAliceEditorsAndToken();
+        startFreshServer();
+        putInTheGroupFile(DATABASE, malformed);
+        // A server that never had a token has no token file
+        controlPlane.createApiToken("existing", "*", 0, new JSONObject());
+        if (cluster)
+          joinCluster();
+        final Map<String, String> before = files();
+        final String inMemory = security.exportSecurity().toString();
+
+        final List<String> warnings = warningsOf(
+            () -> assertThatThrownBy(() -> controlPlane.importSecurity(document, "merge", false)).as(scenario)
+                .isInstanceOfSatisfying(SecurityGroupsNotMergeableException.class, e -> {
+                  assertThat(e.databases()).containsExactly(DATABASE);
+                  assertThat(e.getMessage()).contains("nothing was changed", SecurityGroupFileRepository.FILE_NAME,
+                      "not in the imported document", "database '" + DATABASE + "'");
+                })).stream().filter(line -> line.contains("cannot be merged")).toList();
+
+        assertThat(warnings).as(scenario).hasSize(1);
+        assertThat(warnings.getFirst()).contains("database '" + DATABASE + "'", SecurityGroupFileRepository.FILE_NAME);
+        if (cluster)
+          assertThat(ha.submitted).as(scenario).isEmpty();
+        assertThat(files()).as(scenario).isEqualTo(before);
+        assertThat(security.exportSecurity().toString()).as(scenario).isEqualTo(inMemory);
+        assertThat(security.existsUser("alice")).as(scenario).isFalse();
+        assertThat(tokenNames()).as(scenario).containsExactly("existing");
+
+        // The way out that does not need the file corrected: a replace does not read the groups in force
+        controlPlane.importSecurity(document, "replace", false);
+        assertThat(security.existsUser("alice")).as(scenario).isTrue();
+        assertThat(tokenNames()).as(scenario).containsExactly("ci");
+        assertThat(groupsOf(DATABASE).has("editors")).as(scenario).isTrue();
+      }
+  }
+
+  // Regression: #16287 the check is limited to what the merge reads, so an entry it leaves alone does not refuse the import
+  @Test
+  void aMergeLeavesAMalformedEntryOfADatabaseItDoesNotImportAsItIs() throws Exception {
+    for (final boolean cluster : new boolean[] { false, true }) {
+      startFreshServer();
+      final JSONObject document = documentWithAliceEditorsAndToken();
+      startFreshServer();
+      putInTheGroupFile("notImported", "[]");
+      if (cluster)
+        joinCluster();
+
+      controlPlane.importSecurity(document, "merge", false);
+
+      assertThat(security.existsUser("alice")).isTrue();
+      assertThat(tokenNames()).containsExactly("ci");
+      assertThat(groupsOf(DATABASE).has("editors")).isTrue();
+      assertThat(security.groupsToJSON().getJSONObject("databases").get("notImported")).isInstanceOf(JSONArray.class);
+    }
+  }
+
+  /** Sets the entry of {@code database} in the group file to {@code entry}, any JSON value, and loads the file as a restart does. */
+  private void putInTheGroupFile(final String database, final String entry) throws IOException {
+    // The first read of the groups writes the default file
+    security.groupsToJSON();
+    final Path file = Path.of(CONFIG_PATH, SecurityGroupFileRepository.FILE_NAME);
+    final JSONObject groups = new JSONObject(Files.readString(file));
+    groups.getJSONObject("databases").put(database, new JSONObject("{\"entry\":" + entry + "}").get("entry"));
+    Files.writeString(file, groups.toString());
+    restart();
+    assertThat(String.valueOf(security.groupsToJSON().getJSONObject("databases").get(database))).as("the loader accepts the file")
+        .isEqualTo(String.valueOf(new JSONObject("{\"entry\":" + entry + "}").get("entry")));
+  }
+
   /** The write of the second file fails: the first one stays applied, and nothing of the second is in force. */
   @Test
   void aFileThatCannotBeWrittenIsReportedAsUnconfirmedAndNotPublished() throws Exception {

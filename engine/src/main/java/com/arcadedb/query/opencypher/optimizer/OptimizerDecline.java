@@ -28,5 +28,10 @@ public enum OptimizerDecline {
    * ({@code rand()}, the clock): the steps evaluate it once per candidate of each input row, where a join would buffer its right side
    * once for every input row, or evaluate a key a second time above the join (#15778).
    */
-  NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART
+  NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART,
+  /**
+   * The value of a dynamic label is no label, {@code (n:$(5))}: the steps say so to the first row that reaches the pattern, before they
+   * look for a vertex, and answer when no row does (#15593).
+   */
+  VALUE_THAT_IS_NO_LABEL
 }

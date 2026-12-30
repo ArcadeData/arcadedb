@@ -85,8 +85,8 @@ class CypherPlanningObserverTest extends TestHelper {
 
   @Test
   void hearsTheGateRoute() {
-    rows("MATCH (n:$('A'))-[:R]->() RETURN n");
-    assertThat(events).containsExactly("routed:NODE_WHERE_OR_DYNAMIC_LABELS:null:false");
+    rows("MATCH p = shortestPath((n:A)-[:R*]->(m:B)) RETURN n");
+    assertThat(events).containsExactly("routed:SHORTEST_PATH:null:false");
   }
 
   @Test
@@ -125,10 +125,19 @@ class CypherPlanningObserverTest extends TestHelper {
     write("UNWIND [0] AS x MATCH (c:A {id: x}) WITH c DETACH DELETE c");
     assertThat(events).containsExactly("segment 1:null:null", "routed:null:null:true");
 
-    // none of its runs planned, the statement keeps the gate's route
+    // one before a body that writes, and one of a statement with several MERGE (#15593)
     events.clear();
     write("UNWIND [1] AS x MATCH (c:A {id: x}) FOREACH (y IN [c] | SET y.w = x)");
-    assertThat(events).containsExactly("segment 1:WRITES_IN_A_BODY:null", "routed:MATCH_AFTER_NON_MATCH:null:false");
+    assertThat(events).containsExactly("segment 1:null:null", "routed:null:null:true");
+
+    events.clear();
+    write("MATCH (c:A) MERGE (:A {id: c.id}) MERGE (:B {id: c.id})");
+    assertThat(events).containsExactly("segment 0:null:null", "routed:null:null:true");
+
+    // none of its runs planned, the statement keeps the gate's route
+    events.clear();
+    write("UNWIND [1] AS x MATCH q = shortestPath((c:A {id: x})-[*]->(d:B)) SET c.w = x");
+    assertThat(events).containsExactly("routed:SHORTEST_PATH:null:false");
   }
 
   /** A range the input row bounds on a property an ordered index covers keeps the steps, which read it in the index (#15778). */

@@ -189,19 +189,17 @@ class CypherMatchInWritingBodyTest extends TestHelper {
         // What the row holds follows the writes of the body
         new Pin("MATCH (a:A {id: 1}) CALL (a) { MATCH (b:A {id: a.id}) SET b.x = 9 } RETURN a.x", "9"),
         new Pin("MATCH (a:A {id: 1}) CALL (a) { MATCH (b:A {id: a.id}) SET b:N } RETURN labels(a)", "[A, N]"),
-        new Pin("UNWIND [null, 1, 'z'] AS k CALL (k) { MATCH (t:T {id: k}) SET t.x = 1 RETURN t.name AS n } RETURN k, n", "1-a"));
+        new Pin("UNWIND [null, 1, 'z'] AS k CALL (k) { MATCH (t:T {id: k}) SET t.x = 1 RETURN t.name AS n } RETURN k, n", "1-a"),
+        // Before a write in a body of its own
+        new Pin("UNWIND [1, 2] AS k CALL (k) { MATCH (a:A) FOREACH (i IN [1] | CREATE (:N {v: k})) RETURN count(*) AS c } RETURN k, c",
+            "1-4", "2-4"));
   }
 
-  /**
-   * Bodies the gate keeps on the steps: a MATCH whose rows reach a write in a body of it, and a range the
-   * row gives on an indexed property.
-   */
+  /** Bodies the gate keeps on the steps: a range the row gives on an indexed property. */
   static Stream<Pin> onTheSteps() {
     return Stream.of(//
         new Pin("UNWIND [1, 6] AS k MERGE (t:T {id: k}) ON CREATE SET t.x = COUNT { MATCH (o:T) WHERE o.id < k } "
-            + "ON MATCH SET t.x = -1 RETURN k, t.x", "1--1", "6-4"),
-        new Pin("UNWIND [1, 2] AS k CALL (k) { MATCH (a:A) FOREACH (i IN [1] | CREATE (:N {v: k})) RETURN count(*) AS c } RETURN k, c",
-            "1-4", "2-4"));
+            + "ON MATCH SET t.x = -1 RETURN k, t.x", "1--1", "6-4"));
   }
 
   @Override
