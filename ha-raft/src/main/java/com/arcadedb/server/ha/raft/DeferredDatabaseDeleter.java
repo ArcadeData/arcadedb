@@ -139,27 +139,53 @@ class DeferredDatabaseDeleter implements AutoCloseable {
     if (!Files.exists(databaseDirectory))
       return null;
 
-    final Path staged = rename(databaseDirectory);
+    final Path staged = renameAside(databaseDirectory, externalFiles);
     if (staged == null) {
       // The rename is not available on this filesystem: fall back to deleting where we stand, which is the
       // behaviour that predates the deferral - slow, and it only logs what it could not delete (a read-only or
       // faulty filesystem, a permission problem), so whether the directory is gone is checked below.
       LogManager.instance().log(this, Level.WARNING,
           "Cannot stage database directory '%s' for deferred deletion: deleting it inline", databaseDirectory);
+      discardSnapshotFiles(databaseDirectory);
       FileUtils.deleteRecursively(databaseDirectory.toFile());
       // Only a path confirmed missing counts as deleted: one the filesystem cannot answer for may still be there
       if (!Files.notExists(databaseDirectory))
         throw new UncheckedIOException(new IOException("Database directory '" + databaseDirectory
             + "' could be neither renamed aside nor deleted: its files are still on disk"));
       ExternalBucketFiles.delete(externalFiles);
-    } else
-      stageExternalFiles(staged, externalFiles);
+    }
     return staged;
+  }
+
+  /** The rename of {@link #stageForDeletion(Path, List)} alone: {@code null}, with nothing changed, when it was not possible. */
+  Path renameAside(final Path databaseDirectory, final List<File> externalFiles) {
+    final Path staged = rename(databaseDirectory);
+    if (staged != null) {
+      stageExternalFiles(staged, externalFiles);
+      discardSnapshotFiles(staged);
+    }
+    return staged;
+  }
+
+  /**
+   * What a snapshot install left set aside on another path (issue #16279). Never in the background: a database created again under the
+   * name sets its own files aside in the same place, and they would be deleted instead.
+   */
+  private void discardSnapshotFiles(final Path directory) {
+    try {
+      SnapshotExternalFiles.discard(directory);
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Cannot delete the external bucket files a snapshot install set aside for dropped database directory '%s'", e, directory);
+    }
   }
 
   private void stageExternalFiles(final Path staged, final List<File> externalFiles) {
     if (externalFiles.isEmpty())
       return;
+    // They can be on another volume: a power loss must not keep their move and lose the one of the directory, which would then be opened
+    // without them
+    SnapshotInstaller.fsyncDirectory(staged.getParent());
     try {
       final List<File> left = new ArrayList<>(ExternalBucketFiles.rename(externalFiles, staged.toFile()));
       left.removeAll(ExternalBucketFiles.list(staged.toFile()));
@@ -190,6 +216,12 @@ class DeferredDatabaseDeleter implements AutoCloseable {
       try {
         // HERE AND NOT IN THE BACKGROUND: NO DATABASE CAN BE CREATED UNDER THE FORMER NAME MEANWHILE
         ExternalBucketFiles.completeRename(orphan.toFile());
+        if (!SnapshotExternalFiles.discardOrphan(orphan)) {
+          LogManager.instance().log(this, Level.INFO,
+              "Dropped database directory '%s' is kept while a snapshot install of a database with the same name is not over: it will be retried on the next restart",
+              orphan);
+          continue;
+        }
       } catch (final IOException e) {
         LogManager.instance().log(this, Level.WARNING,
             "Cannot stage the external buckets of dropped database directory '%s': it will be retried on the next restart", e, orphan);
@@ -308,7 +340,7 @@ class DeferredDatabaseDeleter implements AutoCloseable {
     delete(staged);
   }
 
-  private static void delete(final Path staged) {
+  static void delete(final Path staged) {
     try {
       // First: the files in the directory say which these are
       if (!ExternalBucketFiles.delete(staged.toFile()).isEmpty()) {

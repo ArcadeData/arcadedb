@@ -31,6 +31,7 @@ import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.index.columnar.ColumnarStore;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.ExternalBucketFiles;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.PeerRequest;
@@ -140,6 +141,9 @@ public final class SnapshotInstaller {
    * rest of the swap state.
    */
   static final String SNAPSHOT_MANIFEST_FILE = ".snapshot-manifest";
+  /** The external bucket files, on another path, that a swap in progress has set aside: see {@link SnapshotExternalFiles} (issue #16279). */
+  static final String SNAPSHOT_EXTERNAL_FILE     = ".snapshot-external";
+  static final String SNAPSHOT_EXTERNAL_TMP_FILE = SNAPSHOT_EXTERNAL_FILE + ".tmp";
   /**
    * Every regular file the install writes into a database directory (the {@code SNAPSHOT_*_DIR} entries are
    * directories). None of them is part of the database, so the cross-node checksum scan
@@ -152,7 +156,7 @@ public final class SnapshotInstaller {
    */
   private static final Set<String> SNAPSHOT_MACHINERY_FILES = Set.of(SNAPSHOT_PENDING_FILE, SNAPSHOT_COMPLETE_FILE,
       SNAPSHOT_QUARANTINE_FILE, SNAPSHOT_SWAP_STATE_FILE, SNAPSHOT_SWAP_STATE_TMP_FILE, SNAPSHOT_VALIDATION_FAILED_FILE,
-      SNAPSHOT_MANIFEST_FILE);
+      SNAPSHOT_MANIFEST_FILE, SNAPSHOT_EXTERNAL_FILE, SNAPSHOT_EXTERNAL_TMP_FILE);
   /**
    * The directories the snapshot install keeps in a database directory: the staging, the retained backup and the
    * orphans. With {@link #SNAPSHOT_MACHINERY_FILES} this is every entry the swap leaves in place (issue #9446), so a new
@@ -601,6 +605,9 @@ public final class SnapshotInstaller {
     // reconciliation cannot complete.
     reconcileRetainedBackup(databaseName, dbPath, snapshotBackup, pendingMarker, server);
 
+    // Before the download, which would be repeated for nothing (issue #16279)
+    ExternalBucketFiles.checkReachable(dbPath.toFile());
+
     // A marker that survives reconciliation over a directory that is not a loadable database is the torn state
     // recovery refuses to bless (#7139): nothing to reconcile from, so a fresh snapshot is the only cure and the
     // install proceeds. But if its download fails, the marker is the one thing stopping the torn directory from
@@ -615,6 +622,7 @@ public final class SnapshotInstaller {
     // place instead, so a marker present on entry stays present at every instant.
     deleteDirectoryIfExists(snapshotNew);
     deleteDirectoryIfExists(snapshotBackup);
+    SnapshotExternalFiles.discard(dbPath);
     deleteSwapState(dbPath);
 
     Files.createDirectories(snapshotNew);
@@ -762,6 +770,9 @@ public final class SnapshotInstaller {
     // Swap: live -> backup, new -> live. atomicSwap restores the original live files on a failure in
     // either phase (see its contract), so on an IOException here dbPath holds the previous copy.
     try {
+      ExternalBucketFiles.checkReachable(dbPath.toFile());
+      // Refused with nothing moved: the installed copy would not open with the external files of another database (issue #16279)
+      ExternalBucketFiles.checkNoneInTheWay(snapshotNew.toFile(), dbPath.toFile(), ExternalBucketFiles.list(dbPath.toFile()));
       atomicSwap(dbPath, snapshotNew, snapshotBackup);
     } catch (final IOException swapEx) {
       // Reopen the restored previous database so the node keeps serving. Leave the pending marker in
@@ -981,6 +992,8 @@ public final class SnapshotInstaller {
     boolean ownsRegistration = true;
 
     try {
+      ExternalBucketFiles.checkReachable(dbPath.toFile());
+
       // Clean any leftover staging from a previous failed attempt, then create a fresh reserved staging dir.
       deleteDirectoryIfExists(staging);
       Files.createDirectories(staging);
@@ -1048,8 +1061,9 @@ public final class SnapshotInstaller {
       // Safety rests on Ratis applying the log single-threaded relative to this snapshot-install path: a
       // concurrent INSTALL_DATABASE_ENTRY replay that creates databases/<name>/ cannot interleave between the
       // re-check above and this delete+rename, so we never blow away a database being created by another path.
-      if (Files.exists(dbPath))
-        deleteDirectoryIfExists(dbPath);
+      try (final DeferredDatabaseDeleter deleter = new DeferredDatabaseDeleter()) {
+        deleteStaleCopy(dbPath, staging, deleter);
+      }
 
       // PHASE 3 - PUBLISH the validated snapshot with a single atomic rename, then register it. The open here
       // re-opens files we just validated, so it is not expected to fail; if it somehow does, drop the directory
@@ -1086,6 +1100,51 @@ public final class SnapshotInstaller {
       // Defensive: on success the staging dir was renamed away; on failure it was deleted. This is a no-op
       // in both cases but guarantees no reserved staging dir is ever leaked.
       deleteDirectoryIfExists(staging);
+    }
+  }
+
+  /**
+   * Deletes the stale copy of a database about to be acquired, with the external buckets it keeps on another path (issue #16279). The
+   * directory is renamed aside first, as the one of a dropped database: a crash leaves the whole copy or none, never one that is served
+   * without its external buckets, and the sweep of the next start deletes the rest.
+   *
+   * @throws IOException with the stale copy untouched, when its external buckets cannot be reached, files of another database are in the
+   *                     way of {@code newCopy}, or the directory cannot be renamed (the publish of the new copy is a rename too)
+   */
+  static void deleteStaleCopy(final Path dbPath, final Path newCopy, final DeferredDatabaseDeleter deleter) throws IOException {
+    // Again: the volume can have gone during the download
+    ExternalBucketFiles.checkReachable(dbPath.toFile());
+    final List<File> externalFiles = ExternalBucketFiles.list(dbPath.toFile());
+    ExternalBucketFiles.checkNoneInTheWay(newCopy.toFile(), dbPath.toFile(), externalFiles);
+    if (!Files.exists(dbPath))
+      return;
+
+    final Path aside = deleter.renameAside(dbPath, externalFiles);
+    if (aside == null)
+      throw new IOException("The stale copy of the database in '" + dbPath + "' cannot be renamed, so it is not replaced");
+    snapshotSwapProgress("STALE_COPY_ASIDE");
+    // Here and not in the background: the disk space is needed by the copy that replaces it
+    DeferredDatabaseDeleter.delete(aside);
+  }
+
+  /**
+   * Finishes the cleanup of an install that was complete: what it set aside on another path is found from the database directory only.
+   * Holding the maintenance slot, so an install that starts meanwhile does not have its own list deleted; busy, it is left to the next
+   * start or install.
+   */
+  private static void discardReplacedExternalFiles(final String databaseName, final Path dbDir, final ArcadeDBServer server) {
+    final BackupCoordinator coordinator = server == null ? null : server.getBackupCoordinator();
+    if (coordinator != null && coordinator.begin(databaseName, BackupCoordinator.Operation.RESTORE) != null)
+      return;
+    try {
+      // Asked with the slot held: an install registers before it waits for the slot
+      SnapshotExternalFiles.discardUnless(() -> INSTALLS_IN_FLIGHT.containsKey(resolvedInFlightKey(dbDir)), dbDir);
+    } catch (final IOException e) {
+      LogManager.instance().log(SnapshotInstaller.class, Level.WARNING,
+          "Could not clean up the external bucket files replaced by a snapshot install of %s: %s", e, dbDir, e.getMessage());
+    } finally {
+      if (coordinator != null)
+        coordinator.end(databaseName, BackupCoordinator.Operation.RESTORE);
     }
   }
 
@@ -1669,8 +1728,11 @@ public final class SnapshotInstaller {
           continue;
 
         final Path pendingMarker = dbDir.resolve(SNAPSHOT_PENDING_FILE);
-        if (!Files.exists(pendingMarker))
+        if (!Files.exists(pendingMarker)) {
+          if (Files.exists(dbDir.resolve(SNAPSHOT_EXTERNAL_FILE)))
+            discardReplacedExternalFiles(dirName, dbDir, server);
           continue;
+        }
 
         // Same not-startup-only reasoning as the .acquire-* branch above, for a database install() is
         // refreshing in place rather than acquiring fresh. install() registers dbDir's resolved path in
@@ -2186,6 +2248,7 @@ public final class SnapshotInstaller {
     fsyncDirectory(dbDir);
     deleteDirectoryIfExists(dbDir.resolve(SNAPSHOT_NEW_DIR));
     deleteDirectoryIfExists(dbDir.resolve(SNAPSHOT_BACKUP_DIR));
+    SnapshotExternalFiles.discard(dbDir);
     deleteSwapState(dbDir);
   }
 
@@ -2337,7 +2400,7 @@ public final class SnapshotInstaller {
     snapshotSwapProgress(phase.name());
   }
 
-  private static void snapshotSwapProgress(final String point) {
+  static void snapshotSwapProgress(final String point) {
     final Consumer<String> progress = swapProgressForTesting;
     if (progress != null)
       progress.accept(point);
@@ -2358,6 +2421,8 @@ public final class SnapshotInstaller {
       fsyncDirectory(dbDir);
       writeSwapPhase(dbDir, SwapPhase.RESTORING);
     }
+    // Before the backup, whose schema file makes the directory a database again
+    SnapshotExternalFiles.putBack(dbDir);
     if (Files.isDirectory(backupDir))
       restoreBackup(dbDir, backupDir);
   }
@@ -3043,7 +3108,8 @@ public final class SnapshotInstaller {
   /**
    * Swaps a new snapshot directory into the live database path:
    * <ol>
-   *   <li>move live contents from {@code dbDir} to {@code backupDir} (skipping {@code .snapshot-*});</li>
+   *   <li>set aside the external buckets kept on another path, see {@link SnapshotExternalFiles}, then move live contents from
+   *       {@code dbDir} to {@code backupDir} (skipping {@code .snapshot-*});</li>
    *   <li>move the new files from {@code newDir} to {@code dbDir} (skipping {@code .snapshot-complete}).</li>
    * </ol>
    * "Atomic" here is from the live database's perspective: the swap either fully completes or the
@@ -3064,6 +3130,8 @@ public final class SnapshotInstaller {
   static void atomicSwap(final Path dbDir, final Path newDir, final Path backupDir) throws IOException {
     SwapPhase phase = readSwapPhase(dbDir);
     if (phase == null) {
+      // Not of this swap: a list is written only once a phase is
+      SnapshotExternalFiles.deleteList(dbDir);
       writeSwapPhase(dbDir, SwapPhase.BACKING_UP);
       phase = SwapPhase.BACKING_UP;
     }
@@ -3076,6 +3144,8 @@ public final class SnapshotInstaller {
     boolean liveMovedToBackup = phase == SwapPhase.INSTALLING;
     try {
       if (!liveMovedToBackup) {
+        // The files on another path first, while the live ones that tell which they are have not moved (issue #16279)
+        SnapshotExternalFiles.setAside(dbDir, listEntries(backupDir, entry -> true).isEmpty());
         // Only BACKING_UP may move originals. INSTALLING's live files belong to the new snapshot. Drained, not walked once:
         // an original a single walk missed would stay live under the snapshot's files (issue #13618).
         final int backedUp = drainDirectory(dbDir, SnapshotInstaller::isLiveDatabaseEntry, entry -> {
@@ -3316,7 +3386,7 @@ public final class SnapshotInstaller {
     fsyncDirectory(marker.getParent());
   }
 
-  private static void writeFileForced(final Path file, final String content) throws IOException {
+  static void writeFileForced(final Path file, final String content) throws IOException {
     Files.writeString(file, content);
     try (final FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
       FileUtils.force(channel, true);
