@@ -1179,9 +1179,10 @@ final class CypherStepBuilder {
                   rowsMayRepeatBefore, relationshipsReadAgainBefore)
               // a subquery before it reads the graph again for the rows that follow (issue #13653)
               || subqueryReadsPerRow;
-          // The MATCH binds the same node again for a row not read yet (issue #13673): the nodes are deleted once the input is
-          // used up. So can a node that an expression found be one the MATCH has still to read (issue #16295). Not when a clause after the DELETE reads the graph, which must not find them still there, nor in a subquery
-          // body, whose rows the outer clauses read while it streams: the rows are read first there
+          // The MATCH binds the same node again for a row not read yet (issue #13673), or has still to come to a node that an
+          // expression found (issue #16295): the nodes are deleted once the input is used up. Not when a clause after the DELETE
+          // reads the graph, which must not find them still there, nor in a subquery body, whose rows the outer clauses read while
+          // it streams: the rows are read first there
           final boolean nodesReadAgain = !readFirst
               && (EagerBarriers.nodesMayBeReadAgain(currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore,
               nodesReadAgainBefore) || eagerness.deletesNodeInFlight(clausesInOrder, entryIndex, seedVariableNames));
