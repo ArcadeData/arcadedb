@@ -247,7 +247,7 @@ class MatchSegmentTest extends TestHelper {
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL merge.node(['B'], {id: k}) YIELD node RETURN node", null),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) FOREACH (x IN [n] | DELETE x)", null),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL (n) { SET n.x = 1 } RETURN k", null),//
-        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) SET n.x = my.own(k)", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) SET n.x = my.own(k)", LegacyRoute.FUNCTION_THAT_MAY_WRITE),//
         // a DELETE waits for the rows after it, behind a WITH or not (#15817)
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n DELETE n", null),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n AS m, k DETACH DELETE m", null),//

@@ -41,8 +41,8 @@ import java.util.stream.Stream;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A MATCH before a CALL { } or a FOREACH that writes, one before a user-defined function, and a statement with several MERGE are
- * planned by the optimizer (#15593): they answer and leave the graph as the steps do. The rows come from 1, 100, 101 and 250 input
+ * A MATCH before a CALL { } or a FOREACH that writes, and a statement with several MERGE are planned by the optimizer (#15593): they
+ * answer and leave the graph as the steps do. A statement that calls a user-defined function keeps the steps. The rows come from 1, 100, 101 and 250 input
  * rows, as the steps hand them on in batches of 100.
  */
 class CypherMatchBeforeWritingBodyTest extends TestHelper {
@@ -200,31 +200,34 @@ class CypherMatchBeforeWritingBodyTest extends TestHelper {
     }
   }
 
-  /** A run before the function is planned, and the function runs once for each row. */
+  /**
+   * A run of a statement that calls a function keeps the steps, wherever the call is: a plan would call it once for all the rows, or
+   * read the next row before the function ran for it, or after.
+   */
   @ParameterizedTest
   @ValueSource(strings = { "UNWIND range(1, $last) AS k MATCH (a:A {id: k}) SET a.y = my.addb(-1)",
       "MATCH (a:A) WHERE a.id <= $last WITH a, my.addb(-1) AS z SET a.y = 1",
       "UNWIND range(1, $last) AS k MATCH (a:A {id: k}) CALL (a) { SET a.y = my.addb(-1) }",
-      "MATCH (a:A) WHERE a.id <= $last FOREACH (z IN [1] | SET a.y = my.addb(-1))" })
-  void aRunBeforeAFunction(final String query) {
-    assertPlanned(query);
-    assertThat(added(query)).as(query).isEqualTo(250);
-  }
-
-  /**
-   * A run that calls a function, or comes after one, keeps the steps: a plan would call it once for all the rows, or read what the
-   * next row reads before the function ran for it.
-   */
-  @ParameterizedTest
-  @ValueSource(strings = { "UNWIND range(1, $last) AS k MATCH (a:A {id: k}) WHERE my.addb(-1) IS NOT NULL SET a.y = 1",
+      "MATCH (a:A) WHERE a.id <= $last FOREACH (z IN [1] | SET a.y = my.addb(-1))",
+      "UNWIND range(1, $last) AS k MATCH (a:A {id: k}) WHERE my.addb(-1) IS NOT NULL SET a.y = 1",
       "MATCH (a:A) WHERE a.id <= $last AND my.addb(-1) IS NOT NULL FOREACH (z IN [1] | SET a.y = 1)",
       "MATCH (a:A) WHERE a.id <= $last AND my.addb(-1) IS NOT NULL MERGE (c:C {id: 1}) MERGE (a)-[:S]->(c)",
       "MATCH (a:A) WHERE a.id <= $last AND my.addb(-1) IS NOT NULL CALL (a) { SET a.y = 1 }",
       "UNWIND range(1, $last) AS k WITH k, my.addb(-1) AS z MATCH (a:A {id: k}) SET a.y = 1",
       "UNWIND range(1, $last) AS k CALL (k) { RETURN my.addb(-1) AS z } MATCH (a:A {id: k}) SET a.y = 1" })
-  void aRunWithOrAfterAFunction(final String query) {
+  void aRunOfAStatementWithAFunction(final String query) {
     assertThat(plan(query)).as(query).doesNotContain("OPTIMIZED").doesNotContain("EAGER");
     assertThat(added(query)).as(query).isEqualTo(250);
+  }
+
+  /** The function hides the node of the next row: planned, half of the rows found theirs hidden. */
+  @ParameterizedTest
+  @ValueSource(ints = { 3, 100 })
+  void aFunctionThatHidesTheNodeOfTheNextRow(final int last) {
+    for (final String query : new String[] {
+        "UNWIND range(1, $last) AS k MATCH (a:A) WHERE a.id = k AND a.x > 0 RETURN count(my.hide(k + 1)) AS c",
+        "UNWIND range(1, $last) AS k MATCH (a:A {id: k}) WHERE a.x > 0 WITH a, my.hide(k + 1) AS z RETURN count(*) AS c" })
+      assertThat(count(query, last)).as(query).isEqualTo(last);
   }
 
   /** A value the function changed is not read from a view made before. */
@@ -237,7 +240,7 @@ class CypherMatchBeforeWritingBodyTest extends TestHelper {
   /** A bulk load streams: nothing holds its rows back, a function in it neither. */
   @Test
   void aBulkLoadStreams() {
-    assertThat(plan("UNWIND [1] AS k MATCH (a:A {id: k}) SET a.y = my.addb(k)")).contains("OPTIMIZED").doesNotContain("EAGER");
+    assertThat(plan("UNWIND [1] AS k MATCH (a:A {id: k}) SET a.y = my.addb(k)")).doesNotContain("EAGER");
     assertThat(plan("UNWIND [1] AS k WITH my.addb(k) AS k MATCH (a:A {id: k}) CALL (a) { SET a.y = 1 } IN TRANSACTIONS"))
         .doesNotContain("EAGER");
     assertThat(plan("UNWIND [1] AS k MATCH (a:A {id: k}) CALL (a) { CREATE (a)-[:S]->(:C) } IN TRANSACTIONS")).contains("OPTIMIZED")
@@ -275,8 +278,12 @@ class CypherMatchBeforeWritingBodyTest extends TestHelper {
   }
 
   private int count(final String query) {
+    return count(query, 250);
+  }
+
+  private int count(final String query, final int last) {
     database.begin();
-    try (final ResultSet rows = database.command("opencypher", query, Map.of("last", 250))) {
+    try (final ResultSet rows = database.command("opencypher", query, Map.of("last", last))) {
       return rows.next().<Number>getProperty("c").intValue();
     } finally {
       database.rollback();

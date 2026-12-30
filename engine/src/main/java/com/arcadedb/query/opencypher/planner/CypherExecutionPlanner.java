@@ -264,7 +264,7 @@ public class CypherExecutionPlanner {
    * What the statement writes keeps a segment on the steps in two cases only. Where a write after the segment, in a body too, can
    * change what the segment still reads, or one before it what it is about to read (#15593), the step builder has every row read, or
    * written, first, whoever plans the segment. The exceptions are a segment after a CALL { } IN TRANSACTIONS that writes ({@link
-   * LegacyRoute#MATCH_AFTER_COMMITTED_BATCHES}), and one that calls a user-defined function, or comes after a clause that does ({@link
+   * LegacyRoute#MATCH_AFTER_COMMITTED_BATCHES}), and one of a statement that calls a user-defined function ({@link
    * LegacyRoute#FUNCTION_THAT_MAY_WRITE}).
    * A segment this method gives to the optimizer has no fallback: what the optimizer throws on it reaches the user.
    */
@@ -277,9 +277,7 @@ public class CypherExecutionPlanner {
           return LegacyRoute.MATCH_AFTER_COMMITTED_BATCHES;
       }
     if (statement.hasUnconfirmedFunctionCall())
-      for (int i = 0; i <= segment.lastClause(); i++)
-        if (SimpleCypherStatement.callsUnresolvedFunction(clauses.get(i)))
-          return LegacyRoute.FUNCTION_THAT_MAY_WRITE;
+      return LegacyRoute.FUNCTION_THAT_MAY_WRITE;
     if (!segment.knowsItsInput())
       return LegacyRoute.UNKNOWN_COLUMNS_OF_A_CALL;
 

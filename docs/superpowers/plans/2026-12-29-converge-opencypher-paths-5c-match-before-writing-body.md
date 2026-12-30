@@ -35,7 +35,7 @@ The two in bold are measured again first: fixed if they are real, or listed in t
 
 ## The change
 1. **Gate.** `writesInABody` and `WRITES_IN_A_BODY` go away. `SEVERAL_MERGES_OR_MERGE_WITH_DELETE` stays only as a reason to plan the statement by its runs, as `CALL_OR_FOREACH` does.
-2. **User-defined functions.** A run before a clause that calls one is planned. One that calls it, or comes after it, keeps the steps (changed after the review: a plan may call the function once for all the rows, and a barrier in front of the run makes a bulk load hold every row, and fail past 1,048,576 of them).
+2. **User-defined functions.** A run of a statement that calls one keeps the steps (changed after the reviews: a plan may call the function once for all the rows, and a barrier in front of the run makes a bulk load hold every row, and fail past 1,048,576 of them).
 3. **Comments** that explain the old gate, and the reasons they give, are corrected.
 
 ## Main risks
