@@ -1181,6 +1181,11 @@ public class LocalSchema implements Schema {
         stagedBucketId2TypeMap != null ? stagedBucketId2TypeMap : previous.bucketId2TypeMap(),
         stagedBucketId2InvolvedTypeMap != null ? stagedBucketId2InvolvedTypeMap : previous.bucketId2InvolvedTypeMap());
     publishedFromStaging = publishedTypes;
+    // Before the registration: a transaction the new indexes are not hidden from has seen it, so its saves feed them (issue #16316)
+    if (superseded != null)
+      for (final LocalDocumentType type : superseded.values())
+        if (publishedTypes.get(type.getName()) != type)
+          type.markSuperseded();
     registerAnnouncedIndexes();
     // ...and after it, for the records saved in between, validated against the previous generation
     if (declarationsChanged)

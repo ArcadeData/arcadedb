@@ -20,7 +20,10 @@ package com.arcadedb.schema;
 
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -357,6 +360,252 @@ class IndexFromSchemaLoadDuringTransactionTest {
     assertThat(replica.getTransaction().wroteToBucketBefore(bucketId, manager.getIndexRegisteredAt("I"))).isFalse();
     replica.rollback();
     replica.rollback();
+  }
+
+  /**
+   * A record keeps the type it was loaded with, which a load replaces (issue #16316): saved for the first time after the index arrived, it
+   * was missed by the index, and by every reader of it once committed. {@code n} has a value already, {@code m} comes with the index.
+   */
+  @ParameterizedTest
+  @CsvSource({ "n,NOTUNIQUE,false,false", "n,NOTUNIQUE,true,true", "n,UNIQUE,false,true", "n,UNIQUE,true,false", "n,NOTUNIQUE_HASH,false,false",
+      "m,NOTUNIQUE,false,true", "m,NOTUNIQUE,true,false", "m,UNIQUE,false,false", "m,UNIQUE,true,true" })
+  void aRecordLoadedBeforeTheIndexIsIndexedByItsUpdate(final String property, final String indexType, final boolean fullLoad,
+      final boolean modifiedBefore) throws Exception {
+    startReplica();
+    replica.begin();
+    final Document loaded = load(3);
+    final MutableDocument modified = modifiedBefore ? loaded.modify() : null;
+    createIndex(property, indexType);
+    apply(fullLoad);
+
+    (modified != null ? modified : loaded.modify()).set(property, 6).save();
+    assertIndexed(property, 6, 3);
+    assertThat(ids("sql", "SELECT id FROM T WHERE n = 3")).hasSize(property.equals("n") ? 0 : 1);
+    // a second save is compared with what the first one queued
+    loaded.modify().set(property, 7).save();
+    assertThat(ids("sql", "SELECT id FROM T WHERE " + property + " = 6")).isEmpty();
+    assertIndexed(property, 7, 3);
+
+    replica.commit();
+    assertThat(ids("sql", "SELECT id FROM T WHERE " + property + " = 6")).isEmpty();
+    assertIndexed(property, 7, 3);
+    assertIndexMatchesTheRecords(property);
+  }
+
+  @ParameterizedTest
+  @CsvSource({ "NOTUNIQUE,false", "NOTUNIQUE,true", "UNIQUE,false", "UNIQUE,true" })
+  void aRecordLoadedBeforeTheIndexLeavesItWhenDeleted(final String indexType, final boolean fullLoad) throws Exception {
+    startReplica();
+    replica.begin();
+    final Document loaded = load(3);
+    createIndex("n", indexType);
+    apply(fullLoad);
+
+    loaded.delete();
+    assertThat(ids("sql", "SELECT id FROM T WHERE n = 3")).isEmpty();
+    assertThat(replica.lookupByKey("T", "n", 3).hasNext()).isFalse();
+    replica.commit();
+    assertThat(replica.lookupByKey("T", "n", 3).hasNext()).isFalse();
+    assertIndexMatchesTheRecords("n");
+  }
+
+  /** The transaction began after the index arrived, so nothing refuses its commit for the schema change: only the save can index it. */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void aRecordOfAnEarlierTransactionIsIndexed(final boolean fullLoad) throws Exception {
+    startReplica();
+    final Document loaded = load(3);
+    final MutableDocument created = replica.newVertex("T").set("id", 2);
+    createIndex("n", "UNIQUE");
+    apply(fullLoad);
+
+    replica.transaction(() -> {
+      loaded.modify().set("n", 6).save();
+      created.set("n", 5).save();
+    }, false, 1);
+    assertIndexed("n", 6, 3);
+    assertIndexed("n", 5, 2);
+    assertThat(ids("sql", "SELECT id FROM T WHERE n = 3")).isEmpty();
+    assertIndexMatchesTheRecords("n");
+
+    // what is assigned after the save is the commit's to index
+    replica.begin();
+    final MutableDocument again = loaded.modify();
+    again.set("n", 7).save();
+    again.set("n", 8);
+    replica.commit();
+    assertIndexed("n", 8, 3);
+    assertIndexMatchesTheRecords("n");
+  }
+
+  @Test
+  void aRecordLoadedBeforeAUniqueIndexCannotTakeAKeyOfIt() throws Exception {
+    startReplica();
+    final Document loaded = load(3);
+    createIndex("n", "UNIQUE");
+    apply(false);
+
+    assertThatThrownBy(() -> replica.transaction(() -> loaded.modify().set("n", 1).save(), false, 1))
+        .isInstanceOf(DuplicatedKeyException.class);
+    assertThat(ids("sql", "SELECT id FROM T WHERE n = 1")).containsExactly(1);
+  }
+
+  /** The first save is owed an entry and the second queues one: refused, as where the index is created, and the retry can keep the record. */
+  @Test
+  void aRecordSavedOnBothSidesOfTheIndexIsRetryable() throws Exception {
+    startReplica();
+    replica.begin();
+    final Document loaded = load(3);
+    loaded.modify().set("n", 5).save();
+    createIndex("n", "NOTUNIQUE");
+    apply(false);
+
+    loaded.modify().set("n", 6).save();
+    assertThat(ids("sql", "SELECT id FROM T WHERE n = 6")).containsExactly(3);
+    assertThat(ids("sql", "SELECT id FROM T WHERE n = 5")).isEmpty();
+    assertThatThrownBy(replica::commit).isInstanceOf(ConcurrentModificationException.class);
+
+    replica.transaction(() -> loaded.modify().set("n", 6).save(), false, 1);
+    assertIndexed("n", 6, 3);
+    assertIndexMatchesTheRecords("n");
+  }
+
+  /** The index belongs to the super type, whose version the record's own type is bound to. */
+  @Test
+  void aRecordOfASubtypeIsIndexedByAnIndexOfTheSuperType() throws Exception {
+    onLeader("CREATE VERTEX TYPE S EXTENDS T");
+    leader.transaction(() -> onLeader("INSERT INTO S SET id = 4, n = 4"));
+    startReplica();
+    replica.begin();
+    final Document loaded = load(4);
+    createIndex("n", "NOTUNIQUE");
+    apply(false);
+
+    loaded.modify().set("n", 6).save();
+    assertIndexed("n", 6, 4);
+    replica.commit();
+    assertIndexed("n", 6, 4);
+    assertIndexMatchesTheRecords("n");
+  }
+
+  /** The record's type lists an index that is gone: with another one in its place, or none. */
+  @ParameterizedTest
+  @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+  void aRecordLoadedBeforeAnIndexWasDroppedIsSaved(final boolean createdAgain, final boolean fullLoad) throws Exception {
+    createIndex("n", "NOTUNIQUE");
+    startReplica();
+    replica.begin();
+    final Document loaded = load(3);
+    onLeader("DROP INDEX `T[n]`");
+    if (createdAgain)
+      createIndex("n", "NOTUNIQUE");
+    apply(fullLoad);
+
+    loaded.modify().set("n", 6).save();
+    assertThat(ids("sql", "SELECT id FROM T WHERE n = 6")).containsExactly(3);
+    replica.commit();
+    assertThat(ids("sql", "SELECT id FROM T WHERE n = 6")).containsExactly(3);
+    assertThat(ids("sql", "SELECT id FROM T WHERE n = 3")).isEmpty();
+    if (createdAgain)
+      assertIndexMatchesTheRecords("n");
+  }
+
+  /**
+   * The index is on a property a module computes for it (issue #12592): the save has to compute it, or there is no key to index. Computed
+   * for the type that has the bucket of the record, also when another bucket of the type went to another one.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void aRecordLoadedBeforeAnIndexOnADerivedPropertyIsIndexed(final boolean otherBucketMoved) throws Exception {
+    startReplica();
+    replica.getSchema().getEmbedded().setDerivedPropertiesProvider(
+        type -> type.getIndexesByProperties("m").isEmpty() ? null : record -> record.set("m", record.getInteger("n") * 10));
+    replica.begin();
+    final Bucket first = replica.getSchema().getType("T").getBuckets(false).getFirst();
+    final Document loaded = load(1).getIdentity().getBucketId() == first.getFileId() ? load(3) : load(1);
+    assertThat(loaded.getIdentity().getBucketId()).isNotEqualTo(first.getFileId());
+    final MutableDocument created = replica.newVertex("T").set("id", 2).set("n", 5);
+    if (otherBucketMoved)
+      onLeader("ALTER TYPE T BUCKET -" + first.getName(), "ALTER TYPE U BUCKET +" + first.getName());
+    createIndex("m", "UNIQUE");
+    apply(false);
+
+    loaded.modify().set("n", 6).save();
+    created.save(replica.getSchema().getBucketById(loaded.getIdentity().getBucketId()).getName());
+    assertIndexed("m", 60, loaded.getInteger("id"));
+    assertIndexed("m", 50, 2);
+    replica.commit();
+    assertIndexed("m", 60, loaded.getInteger("id"));
+    assertIndexed("m", 50, 2);
+    assertIndexMatchesTheRecords("m");
+  }
+
+  /** The bucket left its type with the record: no index covers it, neither the new one nor the one the record was in. */
+  @Test
+  void aRecordWhoseBucketLeftTheTypeIsSavedWithoutAnIndex() throws Exception {
+    onLeader("CREATE INDEX ON T (n) NOTUNIQUE");
+    startReplica();
+    final Document loaded = load(3);
+    onLeader("ALTER TYPE T BUCKET -" + replica.getSchema().getBucketById(loaded.getIdentity().getBucketId()).getName());
+    apply(false);
+
+    replica.transaction(() -> loaded.modify().set("n", 1).save(), false, 1);
+    assertThat(ids("sql", "SELECT id FROM T WHERE n = 1")).containsExactly(1);
+    assertIndexMatchesTheRecords("n");
+  }
+
+  /** On the node that runs the statement the type is changed in place, and the record sees the index. */
+  @ParameterizedTest
+  @CsvSource({ "n,NOTUNIQUE", "n,UNIQUE", "m,NOTUNIQUE", "m,UNIQUE" })
+  void aRecordLoadedBeforeCreateIndexOnTheSameDatabaseIsIndexed(final String property, final String indexType) throws Exception {
+    startReplica();
+    replica.begin();
+    final Document updated = load(3);
+    final Document deleted = load(1);
+    applyThread.submit(() -> {
+      if (property.equals("m"))
+        replica.command("sql", "CREATE PROPERTY T.m INTEGER").close();
+      replica.command("sql", "CREATE INDEX ON T (" + property + ") " + indexType + " NULL_STRATEGY SKIP").close();
+    }).get(2, TimeUnit.MINUTES);
+
+    updated.modify().set(property, 6).save();
+    deleted.delete();
+    assertIndexed(property, 6, 3);
+    assertThat(ids("sql", "SELECT id FROM T WHERE n = 1")).isEmpty();
+    replica.commit();
+    assertIndexed(property, 6, 3);
+    assertIndexMatchesTheRecords(property);
+  }
+
+  private void createIndex(final String property, final String indexType) {
+    if (property.equals("m"))
+      onLeader("CREATE PROPERTY T.m INTEGER");
+    onLeader("CREATE INDEX ON T (" + property + ") " + indexType + " NULL_STRATEGY SKIP");
+  }
+
+  private Document load(final int id) {
+    for (final var records = replica.iterateType("T", true); records.hasNext(); ) {
+      final Document record = records.next().asDocument();
+      if (record.getInteger("id") == id)
+        return record;
+    }
+    throw new IllegalStateException("No record " + id);
+  }
+
+  /** Asked through the index, which has to be the one the query uses. */
+  private void assertIndexed(final String property, final int value, final int id) {
+    assertThat(plan("SELECT id FROM T WHERE " + property + " = " + value)).contains("FETCH FROM INDEX");
+    assertThat(ids("sql", "SELECT id FROM T WHERE " + property + " = " + value)).containsExactly(id);
+    assertThat(replica.lookupByKey("T", property, value).next().asDocument().getInteger("id")).isEqualTo(id);
+  }
+
+  /** One entry for each record with a value, by a scan of the records. */
+  private void assertIndexMatchesTheRecords(final String property) {
+    long withValue = 0;
+    for (final var records = replica.iterateType("T", true); records.hasNext(); )
+      if (records.next().asDocument().get(property) != null)
+        ++withValue;
+    assertThat(replica.getSchema().getIndexByName("T[" + property + "]").countEntries()).isEqualTo(withValue);
   }
 
   private void startReplica() {
