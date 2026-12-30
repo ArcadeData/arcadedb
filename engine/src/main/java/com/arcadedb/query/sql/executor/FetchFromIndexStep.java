@@ -1242,20 +1242,20 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private Object[] floatsAsCompared(final Object[] bound) {
     if (bound == null || !(index instanceof final IndexInternal internal))
       return bound;
-    Object[] compared = bound;
+    Object[] compared = null;
     byte[] keyTypes = null;
     for (int i = 0; i < bound.length; i++)
       if (bound[i] instanceof Float) {
         if (keyTypes == null && (keyTypes = internal.getBinaryKeyTypes()) == null)
           return bound;
         final Object value = i < keyTypes.length ? IntegralKeyBound.asCompared(keyTypes[i], bound[i]) : bound[i];
-        if (value != bound[i]) {
-          if (compared == bound)
+        if (!value.equals(bound[i])) {
+          if (compared == null)
             compared = bound.clone();
           compared[i] = value;
         }
       }
-    return compared;
+    return compared != null ? compared : bound;
   }
 
   /**

@@ -305,7 +305,7 @@ public final class EqualNumberKeys {
   /** Whether two converted items are one for the index, whose comparator has the last word. */
   private static boolean isSameKeyItem(final Object item1, final Object item2, final byte keyType) {
     if (item1 == null || item2 == null)
-      return item1 == item2;
+      return item1 == null && item2 == null;
     return BinaryComparator.equals(item1, item2) || COMPARATOR.compare(item1, keyType, item2, keyType) == 0;
   }
 
