@@ -67,6 +67,15 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   }
 
   /**
+   * Resolved on demand when the schema was read while the dictionary did not hold the name (issue #16334): the replicated log, or
+   * the first record that uses the property, adds it later.
+   */
+  @Override
+  public int getId() {
+    return id >= 0 ? id : owner.getSchema().getEmbedded().getDictionary().getIdByName(name, false);
+  }
+
+  /**
    * Enforces the UPDATE_SCHEMA permission for any property-level schema mutation. No-op in embedded mode or when no
    * current user is bound to the thread (e.g. schema load at startup, replication apply).
    */

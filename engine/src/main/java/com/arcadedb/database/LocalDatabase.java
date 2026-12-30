@@ -5740,10 +5740,19 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           "a property name not yet in the dictionary and the file of an index with no header page" :
           nameLeftToTheReplay ? "a property name not yet in the dictionary" : "the file of an index with no header page";
       LogManager.instance().log(this, Level.WARNING,
-          "The WAL replay of database '%s' completed what the schema load found missing (%s): reloading the schema", null, name,
-          missing);
+          "The schema load of database '%s' ahead of the WAL replay found something missing (%s): reloading the schema now that the "
+              + "replay is over", null, name, missing);
       schema.load(mode, true, true);
       requireBM25Rescan();
+
+      if (nameLeftToTheReplay) {
+        // #16334: ONLY ON A NODE OF A CLUSTER, WHERE THE RELOAD REGISTERS NO NAME. ELSEWHERE THE RELOAD HAS JUST REGISTERED THEM
+        final Set<String> notRestored = schema.getPropertyNamesMissingFromDictionary();
+        if (!notRestored.isEmpty())
+          LogManager.instance().log(this, Level.WARNING,
+              "The dictionary of database '%s' does not hold the property names %s and the WAL did not either: they are left to the "
+                  + "replicated log", null, name, notRestored);
+      }
     }
   }
 
