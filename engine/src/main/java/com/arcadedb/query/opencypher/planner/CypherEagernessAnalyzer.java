@@ -109,7 +109,7 @@ import java.util.function.Consumer;
  * <p>
  * <b>A read of a label reads the types under it.</b> A node of a type that extends {@code A}, or of a label combination that
  * holds such a type, is a node of {@code A}, so the label a write gives a node is weighed with the types it extends and not by
- * its name only (see {@link #isReadNodeLabel}).
+ * its name only (see {@link #isAnyOf(String, Collection)}).
  * <p>
  * <b>Read state is never narrowed by a WITH.</b> Rows out of a MATCH still flow one at a time through a
  * plain {@code WITH n, m}, so the enumeration behind it is just as open as before; only a WITH that
@@ -177,6 +177,8 @@ public final class CypherEagernessAnalyzer {
   private final List<MergedNode>     mergedNodes;
   private final Set<String>          mergedRelationshipTypes;
   private       boolean              mergesAnyRelationshipType = false;
+  // The types among them that belong to a MERGE, which looks its relationships up besides creating them (issue #16291)
+  private final Set<String>          lookedUpRelationshipTypes;
   // The property reads of the clauses planned since the last barrier that evaluate an expression per row (a WITH, an UNWIND,
   // the right-hand side of a SET, ...): a later write of one of those keys runs for one row before the read of the next row
   // (issue #11005). A MATCH's own pattern and WHERE are not among them, see observeClause()
@@ -239,6 +241,7 @@ public final class CypherEagernessAnalyzer {
       mergeKeyPairs = new HashSet<>();
       mergedNodes = new ArrayList<>();
       mergedRelationshipTypes = new HashSet<>();
+      lookedUpRelationshipTypes = new HashSet<>();
     } else {
       pendingPropertyReads = Collections.emptySet();
       pendingMatchReads = Collections.emptySet();
@@ -249,6 +252,7 @@ public final class CypherEagernessAnalyzer {
       mergeKeyPairs = Collections.emptySet();
       mergedNodes = Collections.emptyList();
       mergedRelationshipTypes = Collections.emptySet();
+      lookedUpRelationshipTypes = Collections.emptySet();
     }
   }
 
@@ -280,9 +284,10 @@ public final class CypherEagernessAnalyzer {
   /**
    * A node pattern a MERGE creates when it finds no match: its labels (null when it has none or computes them per row, which a
    * lookup of any label can find) and the property keys it is merged by when the MERGE is a single node pattern, or null when the
-   * node is one of a longer pattern or its map is a parameter.
+   * node is one of a longer pattern or its map is a parameter. {@code lookedUp} tells the node of a single-node MERGE of the
+   * statement, which every row looks up by its labels, from one that is only created or that is found through a relationship.
    */
-  private record MergedNode(Set<String> labels, Set<String> upsertKeys) {
+  private record MergedNode(Set<String> labels, Set<String> upsertKeys, boolean lookedUp) {
   }
 
   /**
@@ -469,6 +474,7 @@ public final class CypherEagernessAnalyzer {
     deletePending = false;
     mergedNodes.clear();
     mergedRelationshipTypes.clear();
+    lookedUpRelationshipTypes.clear();
     mergesAnyRelationshipType = false;
     pendingPropertyReads.clear();
     pendingMatchReads.clear();
@@ -932,7 +938,7 @@ public final class CypherEagernessAnalyzer {
         || mergeClause.hasOnMatchSet())
       return;
     final PathPattern pathPattern = mergeClause.getPathPattern();
-    observeCreatedPatterns(List.of(pathPattern), boundVariables, pathPattern.isSingleNode());
+    observeCreatedPatterns(List.of(pathPattern), boundVariables, pathPattern.isSingleNode(), true);
   }
 
   /**
@@ -949,6 +955,10 @@ public final class CypherEagernessAnalyzer {
    * property keys a single-node MERGE before it merges by ({@code MERGE (a:P {id: row.src}) MERGE (b:P {id: row.dst})}), neither of
    * them with an action. A node is created there only when none with the key exists, so each key finds the one node whichever
    * of the two created it, and the graph left is the same.
+   * <p>
+   * An entity of a subtype is one of its supertype too, so the types are weighed with the ones they extend, in both directions: the
+   * lookup of {@code MERGE (:P)} finds the {@code K} nodes (a type that extends {@code P}) an earlier {@code MERGE (:K)} creates, and
+   * a later {@code MERGE (:K)} creates what the {@code MERGE (:P)} of the rows not pulled yet would find (issue #16291).
    *
    * @param boundVariables the names already bound when this clause runs
    */
@@ -957,7 +967,8 @@ public final class CypherEagernessAnalyzer {
       return false;
     final PathPattern pathPattern = mergeClause.getPathPattern();
     return readsCreated(pathPattern, boundVariables,
-        pathPattern.isSingleNode() && !mergeClause.hasOnCreateSet() && !mergeClause.hasOnMatchSet(), false);
+        pathPattern.isSingleNode() && !mergeClause.hasOnCreateSet() && !mergeClause.hasOnMatchSet())
+        || createsSubtypeOfLookedUp(pathPattern, boundVariables);
   }
 
   /**
@@ -968,8 +979,7 @@ public final class CypherEagernessAnalyzer {
    * a scan that is the same for every row keeps that first answer for all of them: {@code UNWIND range(1, 250) AS i MERGE (a:P {id:
    * i}) WITH a MATCH (b:P) RETURN count(*)} answered 50000 rows where Neo4j answers 62500. The creations weighed are those of a
    * MERGE ({@link #observeMergeCreation}), of a CREATE ({@link #observeCreation}) and of a subquery body
-   * ({@link #observeSubqueryCreation}); a pattern element is weighed as for a later MERGE, with no upsert exemption, and reads what
-   * is created in a subtype of what it names too.
+   * ({@link #observeSubqueryCreation}); a pattern element is weighed as the lookup of a later MERGE is, with no upsert exemption.
    *
    * @param boundVariables the names already bound when this clause runs
    */
@@ -993,7 +1003,7 @@ public final class CypherEagernessAnalyzer {
     if (matchClause.hasWhereClause() && matchClause.getWhereClause().getConditionExpression() != null)
       CypherExpressionWalker.walk(matchClause.getWhereClause().getConditionExpression(), collector);
     for (final PathPattern pathPattern : patterns)
-      if (readsCreated(pathPattern, boundVariables, false, true))
+      if (readsCreated(pathPattern, boundVariables, false))
         return true;
     return false;
   }
@@ -1006,7 +1016,7 @@ public final class CypherEagernessAnalyzer {
   public void observeCreation(final CreateClause createClause, final Set<String> boundVariables) {
     if (!tracksPropertyReads || createClause == null || createClause.isEmpty())
       return;
-    observeCreatedPatterns(createClause.getPathPatterns(), boundVariables, false);
+    observeCreatedPatterns(createClause.getPathPatterns(), boundVariables, false, false);
   }
 
   /**
@@ -1060,7 +1070,7 @@ public final class CypherEagernessAnalyzer {
     case CREATE -> {
       final CreateClause create = clause.getTypedClause();
       if (!create.isEmpty()) {
-        observeCreatedPatterns(create.getPathPatterns(), bound, false);
+        observeCreatedPatterns(create.getPathPatterns(), bound, false, false);
         bindNames(create.getPathPatterns(), bound, own);
       }
     }
@@ -1070,7 +1080,7 @@ public final class CypherEagernessAnalyzer {
       if (merged != null) {
         // a single-node MERGE with no action keeps the upsert exemption, as one of the outer statement does
         final boolean upsert = merged.isSingleNode() && !merge.hasOnCreateSet() && !merge.hasOnMatchSet();
-        observeCreatedPatterns(List.of(merged), bound, upsert);
+        observeCreatedPatterns(List.of(merged), bound, upsert, false);
         bindNames(List.of(merged), bound, own);
       }
     }
@@ -1110,8 +1120,10 @@ public final class CypherEagernessAnalyzer {
   /**
    * @param upsert true when a single-node MERGE with no action merges the node by the keys of its map, false when the nodes
    *               always create (a CREATE, or a MERGE of a longer pattern)
+   * @param lookup true for the pattern of a MERGE of the statement, which every row looks up before it creates
    */
-  private void observeCreatedPatterns(final List<PathPattern> pathPatterns, final Set<String> boundVariables, final boolean upsert) {
+  private void observeCreatedPatterns(final List<PathPattern> pathPatterns, final Set<String> boundVariables, final boolean upsert,
+      final boolean lookup) {
     if (pathPatterns == null)
       return;
     for (final PathPattern pathPattern : pathPatterns) {
@@ -1119,14 +1131,17 @@ public final class CypherEagernessAnalyzer {
         if (isBound(node.getVariable(), boundVariables))
           continue;
         final boolean labelled = node.hasLabels() && !node.hasDynamicLabels();
-        mergedNodes.add(new MergedNode(labelled ? new HashSet<>(node.getLabels()) : null, upsert ? upsertKeysOf(node) : null));
+        mergedNodes.add(new MergedNode(labelled ? new HashSet<>(node.getLabels()) : null, upsert ? upsertKeysOf(node) : null,
+            lookup && pathPattern.isSingleNode()));
       }
       for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
         if (isBound(relationship.getVariable(), boundVariables))
           continue;
-        if (relationship.hasTypes())
+        if (relationship.hasTypes()) {
           mergedRelationshipTypes.addAll(relationship.getTypes());
-        else
+          if (lookup)
+            lookedUpRelationshipTypes.addAll(relationship.getTypes());
+        } else
           mergesAnyRelationshipType = true;
       }
     }
@@ -1134,7 +1149,7 @@ public final class CypherEagernessAnalyzer {
 
   /** What a clause the planner cannot see into adds: any label, any relationship type. */
   private void observeCreatesAnything() {
-    mergedNodes.add(new MergedNode(null, null));
+    mergedNodes.add(new MergedNode(null, null, false));
     mergesAnyRelationshipType = true;
   }
 
@@ -1143,13 +1158,12 @@ public final class CypherEagernessAnalyzer {
   }
 
   /**
-   * True when a pattern a clause looks up per row reads what the footprint of the creations since the last barrier holds.
+   * True when a pattern a clause looks up per row reads what the footprint of the creations since the last barrier holds: an entity
+   * of a label or a type the pattern names, or of a subtype of one.
    *
-   * @param upsert   whether the pattern is the single node of a MERGE with no action, the one shape the same-key exemption applies to
-   * @param subtypes whether what is created in a subtype of a label or a type the pattern names counts as read
+   * @param upsert whether the pattern is the single node of a MERGE with no action, the one shape the same-key exemption applies to
    */
-  private boolean readsCreated(final PathPattern pathPattern, final Set<String> boundVariables, final boolean upsert,
-      final boolean subtypes) {
+  private boolean readsCreated(final PathPattern pathPattern, final Set<String> boundVariables, final boolean upsert) {
     boolean startsPattern = true;
     for (final NodePattern node : pathPattern.getNodes()) {
       final boolean starts = startsPattern;
@@ -1168,7 +1182,7 @@ public final class CypherEagernessAnalyzer {
       for (final MergedNode merged : mergedNodes) {
         if (merged.labels() == null)
           return true;
-        if (Collections.disjoint(merged.labels(), labels) && !(subtypes && isSubtypeOfAny(merged.labels(), labels)))
+        if (!isAnyOf(merged.labels(), labels))
           continue;
         if (upsertKeys != null && upsertKeys.equals(merged.upsertKeys()) && labels.equals(merged.labels()))
           continue;
@@ -1185,26 +1199,56 @@ public final class CypherEagernessAnalyzer {
           return true;
         continue;
       }
-      for (final String type : relationship.getTypes())
-        if (mergedRelationshipTypes.contains(type))
-          return true;
-      if (subtypes && isSubtypeOfAny(mergedRelationshipTypes, relationship.getTypes()))
+      if (isAnyOf(mergedRelationshipTypes, relationship.getTypes()))
         return true;
     }
     return false;
   }
 
-  /** Whether one of the {@code created} labels or types extends one of those {@code read}. A name with no type yet extends none. */
-  private boolean isSubtypeOfAny(final Set<String> created, final Collection<String> read) {
-    if (schema == null)
-      return false;
-    for (final String name : created) {
-      final DocumentType type = schema.getTypeOrNull(name);
-      if (type != null)
-        for (final String superName : read)
-          if (type.instanceOf(superName))
-            return true;
+  /**
+   * True when the pattern of a MERGE creates an entity of a subtype of what a MERGE before it looks up per row, with no barrier
+   * since. Two MERGE of the same label or type conflict by {@link #readsCreated} already, which weighs the upsert exemption too.
+   */
+  private boolean createsSubtypeOfLookedUp(final PathPattern pathPattern, final Set<String> boundVariables) {
+    for (final NodePattern node : pathPattern.getNodes()) {
+      if (!node.hasLabels() || node.hasDynamicLabels() || isBound(node.getVariable(), boundVariables))
+        continue;
+      for (final MergedNode merged : mergedNodes)
+        if (merged.lookedUp() && merged.labels() != null && Collections.disjoint(merged.labels(), node.getLabels())
+            && isAnyOf(node.getLabels(), merged.labels()))
+          return true;
     }
+    if (!lookedUpRelationshipTypes.isEmpty())
+      for (final RelationshipPattern relationship : pathPattern.getRelationships())
+        if (relationship.hasTypes() && !isBound(relationship.getVariable(), boundVariables)
+            && isAnyOf(relationship.getTypes(), lookedUpRelationshipTypes))
+          return true;
+    return false;
+  }
+
+  /** Whether an entity of one of the {@code written} labels or types is found by a read of one of those {@code read}. */
+  private boolean isAnyOf(final Collection<String> written, final Collection<String> read) {
+    for (final String name : written)
+      if (isAnyOf(name, read))
+        return true;
+    return false;
+  }
+
+  /**
+   * Whether an entity written with the label or the type {@code written} is found by a read of one of those {@code read}: it is one of
+   * them, or its type extends one ({@code MATCH (n:A)} enumerates the nodes of a type {@code B} that extends {@code A}). A name with
+   * no type yet is created with no super type.
+   */
+  private boolean isAnyOf(final String written, final Collection<String> read) {
+    if (read.contains(written))
+      return true;
+    if (schema == null || read.isEmpty())
+      return false;
+    final DocumentType type = schema.getTypeOrNull(written);
+    if (type != null)
+      for (final String name : read)
+        if (type.instanceOf(name))
+          return true;
     return false;
   }
 
@@ -1291,9 +1335,9 @@ public final class CypherEagernessAnalyzer {
    * Cypher runs the MERGE for every row before the CREATE runs for any of them, so streamed, the MERGE of the next row finds
    * what the CREATE of the previous row added, matches it as well and hands the rows on once per match (a statement that
    * creates a node of the label it merges then grows with every row, issue #14541). Weighed by what each MERGE can match: a
-   * relationship of a type a path MERGE names, a node of a label a single-node MERGE names, any node when a single-node MERGE
-   * names no label. A node of a path MERGE is reached through its relationships, so creating one adds no match by itself. A
-   * pattern node that only names a bound variable creates nothing and is skipped.
+   * relationship of a type a path MERGE names or of a subtype, a node of a label a single-node MERGE names or of a type that
+   * extends it, any node when a single-node MERGE names no label. A node of a path MERGE is reached through its relationships, so
+   * creating one adds no match by itself. A pattern node that only names a bound variable creates nothing and is skipped.
    *
    * @param boundVariables the names already bound when this clause runs, or null when not known (a body planned elsewhere)
    */
@@ -1311,9 +1355,8 @@ public final class CypherEagernessAnalyzer {
         }
         if (mergeReadsAnyType)
           return true;
-        for (final String type : relationship.getTypes())
-          if (mergeReadTypes.contains(type))
-            return true;
+        if (isAnyOf(relationship.getTypes(), mergeReadTypes))
+          return true;
       }
       for (final NodePattern node : pathPattern.getNodes()) {
         if (node.hasDynamicLabels()) {
@@ -1325,9 +1368,8 @@ public final class CypherEagernessAnalyzer {
         } else {
           if (mergeReadsAnyNode)
             return true;
-          for (final String label : node.getLabels())
-            if (mergeNodeLabels.contains(label))
-              return true;
+          if (isAnyOf(node.getLabels(), mergeNodeLabels))
+            return true;
         }
       }
     }
@@ -1369,11 +1411,7 @@ public final class CypherEagernessAnalyzer {
       return true;
     if (dynamic)
       return !mergeReadLabels.isEmpty();
-    if (labels != null)
-      for (final String label : labels)
-        if (mergeReadLabels.contains(label))
-          return true;
-    return false;
+    return labels != null && isAnyOf(labels, mergeReadLabels);
   }
 
   /**
@@ -3212,22 +3250,9 @@ public final class CypherEagernessAnalyzer {
     }
   }
 
-  /**
-   * Whether a node written with {@code label} is one a read in flight names: it names the label itself, or a type the label's type
-   * extends ({@code MATCH (n:A)} enumerates the nodes of a type {@code B} that extends {@code A}). A label with no type yet is
-   * created with no super type.
-   */
+  /** Whether a node written with {@code label} is one a read in flight names. */
   private boolean isReadNodeLabel(final String label) {
-    if (readNodeLabels.contains(label))
-      return true;
-    if (schema == null || readNodeLabels.isEmpty())
-      return false;
-    final DocumentType type = schema.getTypeOrNull(label);
-    if (type != null)
-      for (final String read : readNodeLabels)
-        if (type.instanceOf(read))
-          return true;
-    return false;
+    return isAnyOf(label, readNodeLabels);
   }
 
   private boolean pathPatternsConflict(final List<PathPattern> pathPatterns, final Set<String> boundVariables) {
