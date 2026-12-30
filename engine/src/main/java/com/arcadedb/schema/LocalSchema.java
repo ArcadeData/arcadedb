@@ -10726,8 +10726,8 @@ public class LocalSchema implements Schema {
         .withMetadata(metadata);
 
     final IndexInternal index = indexFactory.createIndex(builder);
-    SubMillisKeys.choose(index, propIndex != null ? propIndex : type.getPolymorphicIndexByProperties(Arrays.asList(propertyNames), indexType),
-        database);
+    // The type's own index only: it is the one the new bucket index joins, not the one of a super type
+    SubMillisKeys.choose(index, propIndex != null ? propIndex : type.getIndexByProperties(Arrays.asList(propertyNames), indexType), database);
 
     // Copy collation settings from builder metadata to the index
     if (metadata != null && metadata.collations != null)

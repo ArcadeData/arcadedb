@@ -203,6 +203,29 @@ class DateTimeImplementationIndexKeyTest extends TestHelper {
     assertThat(markers()).containsOnly(true);
   }
 
+  /**
+   * Issue #16367.
+   * <p>
+   * A type with an index of its own does not join the one of its super type, so a rebuild of it writes the full keys although the index
+   * of the super type still cuts them.
+   */
+  @ParameterizedTest(name = "{0}")
+  @CsvSource({ "NOTUNIQUE", "UNIQUE", "UNIQUE_HASH" })
+  void theRebuildOfASubTypeIndexDoesNotFollowTheIndexOfTheSuperType(final String index) throws Exception {
+    declare("java.util.Date", "DATETIME_MICROS", index);
+    database.command("sql", "CREATE DOCUMENT TYPE Sub").close();
+    database.command("sql", "CREATE PROPERTY Sub.v DATETIME_MICROS").close();
+    database.command("sql", "CREATE INDEX ON Sub (v) " + index).close();
+    database.command("sql", "ALTER TYPE Sub SUPERTYPE +Indexed").close();
+    reopenWithout(SubMillisKeys.MARKER);
+    assertThat(markers("Sub")).isNotEmpty().containsOnly(false);
+
+    database.command("sql", "REBUILD INDEX `Sub[v]`").close();
+    assertThat(markers("Sub")).isNotEmpty().containsOnly(true);
+    assertThat(Arrays.stream(typeIndex().getIndexesOnBuckets()).filter(i -> "Indexed".equals(i.getTypeName()))
+        .map(i -> i.toJSON().getBoolean(SubMillisKeys.MARKER, false))).isNotEmpty().containsOnly(false);
+  }
+
   private void assertUpdateRemovesTheKeyOfItsTransaction(final String implementation) {
     final ZonedDateTime newYork = ZonedDateTime.parse("2026-02-01T05:00-05:00[America/New_York]");
     database.transaction(() -> {
@@ -231,7 +254,12 @@ class DateTimeImplementationIndexKeyTest extends TestHelper {
   }
 
   private List<Boolean> markers() {
-    return Arrays.stream(typeIndex().getIndexesOnBuckets()).map(index -> index.toJSON().getBoolean(SubMillisKeys.MARKER, false)).toList();
+    return markers("Indexed");
+  }
+
+  private List<Boolean> markers(final String typeName) {
+    final TypeIndex typeIndex = database.getSchema().getType(typeName).getIndexesByProperties("v").getFirst();
+    return Arrays.stream(typeIndex.getIndexesOnBuckets()).map(index -> index.toJSON().getBoolean(SubMillisKeys.MARKER, false)).toList();
   }
 
   /** The entries whose key on the pages is {@code dateTime}, read with a class that no index cuts. */
