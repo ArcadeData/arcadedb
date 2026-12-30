@@ -874,6 +874,14 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   public long estimateRange(final Object[] lowerKeys, final boolean lowerInclusive, final Object[] upperKeys,
       final boolean upperInclusive) {
     checkIsValid();
+    final byte[] keyTypes = mutable.binaryKeyTypes;
+    if (IntegralKeyBound.hasInexactNumberItem(keyTypes, lowerKeys) || IntegralKeyBound.hasInexactNumberItem(keyTypes, upperKeys)) {
+      // The keys that bound the same entries, as range() reads them
+      final RangeBound lower = IntegralKeyBound.mapNumberRangeBound(keyTypes, lowerKeys, true, lowerInclusive);
+      final RangeBound upper = IntegralKeyBound.mapNumberRangeBound(keyTypes, upperKeys, false, upperInclusive);
+      return lower == null || upper == null || IntegralKeyBound.isEmptyKeyRange(keyTypes, lower.key(), upper.key()) ? 0L :
+          estimateRange(lower.key(), lower.inclusive(), upper.key(), upper.inclusive());
+    }
     if (!canReadAsKeys(lowerKeys) || !canReadAsKeys(upperKeys))
       return 0L;
     return readLive(() -> {

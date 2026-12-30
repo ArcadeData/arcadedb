@@ -71,7 +71,7 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
   public enum NULL_STRATEGY {ERROR, SKIP, INDEX}
 
   public static final int DEF_PAGE_SIZE = 262_144;
-  /** The entries of a page read to learn how many values an entry of it holds, see {@link #estimateRangeInPage} */
+  /** The entries of a page read to learn how many values an entry of it holds, see {@link #sampleValues} */
   private static final int RANGE_ESTIMATE_SAMPLES = 4;
   public final        RID REMOVED_ENTRY_RID;
 
@@ -921,7 +921,7 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     return result.outside ? count : result.keyIndex;
   }
 
-  /** The values the entries of {@code page} in {@code range} hold, by the average of a few of them. */
+  /** The values the entries of {@code page} in {@code range} hold. */
   protected long estimateRangeInPage(final BasePage page, final ProbeRange range) {
     final int count = getCount(page);
     if (count < 1)
@@ -930,12 +930,22 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     final Binary buffer = new Binary(page.slice());
     final int from = range.lower() != null ? entriesBefore(pageNumber, count, buffer, range.lower(), !range.lowerInclusive()) : 0;
     final int to = range.upper() != null ? entriesBefore(pageNumber, count, buffer, range.upper(), range.upperInclusive()) : count;
+    if (to <= from)
+      return 0L;
+    // The null keys lead the page, and any number of records can share one, in a unique index too: they are counted apart, or a
+    // sample of them would stand for the other keys
+    final int nulls = from == 0 && getNullStrategy() == NULL_STRATEGY.INDEX ?
+        Math.min(to, entriesBefore(pageNumber, count, buffer, new Object[binaryKeyTypes.length], true)) : 0;
+    final int firstValue = Math.max(from, nulls);
+    return sampleValues(pageNumber, buffer, 0, nulls)
+        + (unique ? to - firstValue : sampleValues(pageNumber, buffer, firstValue, to));
+  }
+
+  /** The values held by the entries of a page from {@code from} to {@code to}, excluded, by the average of a few of them. */
+  private long sampleValues(final int pageNumber, final Binary buffer, final int from, final int to) {
     final int entries = to - from;
     if (entries < 1)
       return 0L;
-    if (unique)
-      return entries;
-
     final int samples = Math.min(entries, RANGE_ESTIMATE_SAMPLES);
     long values = 0L;
     for (int i = 0; i < samples; i++) {

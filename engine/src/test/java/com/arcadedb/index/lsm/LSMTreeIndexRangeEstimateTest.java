@@ -80,6 +80,45 @@ class LSMTreeIndexRangeEstimateTest extends TestHelper {
   }
 
   @Test
+  void aFractionalBoundOfAnIntegerKeyBoundsTheSameEntriesAsTheRange() {
+    database.getSchema().createDocumentType("D").createProperty("u", Type.INTEGER);
+    final TypeIndex index = database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "D", "u");
+    database.transaction(() -> {
+      for (int i = 0; i < 10; i++)
+        database.newDocument("D").set("u", i).save();
+    });
+    database.transaction(() -> {
+      // 0..4, 5..9 and none
+      assertThat(index.estimateRange(null, true, new Object[] { 4.5 }, false)).isEqualTo(5L);
+      assertThat(index.estimateRange(new Object[] { 4.5 }, true, null, true)).isEqualTo(5L);
+      assertThat(index.estimateRange(new Object[] { 4.2 }, true, new Object[] { 4.8 }, true)).isZero();
+    });
+  }
+
+  @Test
+  void theRecordsOfANullKeyAreCountedApart() {
+    final DocumentType type = database.getSchema().createDocumentType("D");
+    type.createProperty("u", Type.INTEGER);
+    type.createProperty("n", Type.INTEGER);
+    final TypeIndex unique = type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, new String[] { "u" }, 262_144,
+        LSMTreeIndexAbstract.NULL_STRATEGY.INDEX, null);
+    final TypeIndex plain = type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, new String[] { "n" }, 262_144,
+        LSMTreeIndexAbstract.NULL_STRATEGY.INDEX, null);
+    database.transaction(() -> {
+      for (int i = 0; i < 100; i++)
+        database.newDocument("D").save();
+      for (int i = 0; i < 1_000; i++)
+        database.newDocument("D").set("u", i, "n", i).save();
+    });
+    database.transaction(() -> {
+      for (final TypeIndex index : List.of(unique, plain)) {
+        assertThat(index.estimateRange(null, true, null, true)).as(index.getName()).isEqualTo(1_100L);
+        assertThat(index.estimateRange(new Object[] { 500 }, true, null, true)).as(index.getName()).isEqualTo(500L);
+      }
+    });
+  }
+
+  @Test
   void aHashIndexCannotTell() {
     database.getSchema().createDocumentType("D").createProperty("u", Type.INTEGER);
     final TypeIndex index = database.getSchema().createTypeIndex(Schema.INDEX_TYPE.HASH, false, "D", "u");

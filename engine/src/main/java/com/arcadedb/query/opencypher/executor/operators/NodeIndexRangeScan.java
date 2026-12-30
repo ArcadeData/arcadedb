@@ -879,11 +879,15 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    * leaves no row
    */
   private Range chooseRange(final CommandContext context) {
-    final Range own = resolveRange(context);
-    if (own == null || alternatives.isEmpty())
-      return own;
+    if (alternatives.isEmpty())
+      return resolveRange(context);
 
+    // Before anything returns: an execution that reads no range must not report the index of the one before
     servedByIndex.remove();
+    final Range own = resolveRange(context);
+    if (own == null)
+      return null;
+
     final List<Range> ranges = new ArrayList<>(alternatives.size() + 1);
     ranges.add(own);
     for (final NodeIndexRangeScan alternative : alternatives) {

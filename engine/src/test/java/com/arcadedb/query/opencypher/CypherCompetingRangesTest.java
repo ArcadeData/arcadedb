@@ -20,7 +20,10 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
+import com.arcadedb.query.opencypher.query.CypherPlanCache;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -70,7 +73,7 @@ class CypherCompetingRangesTest extends TestHelper {
     for (final String where : List.of("n.x >= 1000 AND n.y >= 9980", "n.y >= 9980 AND n.x >= 1000")) {
       final String query = "MATCH (n:N) WHERE " + where + " RETURN count(n) AS v";
       assertThat(profile(query, Map.of())).as(query).contains("narrowest range: N[y]");
-      assertThat(values(query, Map.of())).containsExactly(expected(1000, SIZE, 9980, SIZE).size() + 0L);
+      assertThat(values(query, Map.of())).containsExactly((long) expected(1000, SIZE, 9980, SIZE).size());
     }
   }
 
@@ -79,16 +82,45 @@ class CypherCompetingRangesTest extends TestHelper {
     final String query = "MATCH (n:N) WHERE n.x >= $x AND n.y >= $y RETURN n.x AS v";
     final Map<String, Object> narrowX = Map.of("x", 9990, "y", 100);
     final Map<String, Object> narrowY = Map.of("x", 100, "y", 9990);
-    for (int i = 0; i < 2; i++) {
-      assertThat(profile(query, narrowX)).contains("narrowest range: N[x]");
-      assertThat(profile(query, narrowY)).contains("narrowest range: N[y]");
-    }
+    // PROFILE plans the statement again, so the cached plan is asked which index its last execution on this thread read
     assertThat(values(query, narrowX)).containsExactlyInAnyOrderElementsOf(expected(9990, SIZE, 100, SIZE));
-    assertThat(values(query, narrowY)).containsExactlyInAnyOrderElementsOf(expected(100, SIZE, 9990, SIZE));
+    final PhysicalPlan cached = cachedPlan(query);
+    for (int i = 0; i < 2; i++) {
+      assertThat(values(query, narrowY)).containsExactlyInAnyOrderElementsOf(expected(100, SIZE, 9990, SIZE));
+      assertThat(cachedPlan(query)).isSameAs(cached);
+      assertThat(cached.explain()).contains("narrowest range: N[y]");
+      assertThat(values(query, narrowX)).containsExactlyInAnyOrderElementsOf(expected(9990, SIZE, 100, SIZE));
+      assertThat(cachedPlan(query)).isSameAs(cached);
+      assertThat(cached.explain()).contains("narrowest range: N[x]");
+    }
+  }
 
-    // the literals of the text are parameters of a shared plan too
+  @Test
+  void statementsThatDifferInTheirLiteralsShareAPlanButNotTheChoice() {
+    final CypherPlanCache cache = ((DatabaseInternal) database).getCypherPlanCache();
+    cache.clear();
+    assertThat(values("MATCH (n:N) WHERE n.x >= 9990 AND n.y >= 100 RETURN n.x AS v", Map.of()))
+        .containsExactlyInAnyOrderElementsOf(expected(9990, SIZE, 100, SIZE));
+    assertThat(values("MATCH (n:N) WHERE n.x >= 100 AND n.y >= 9990 RETURN n.x AS v", Map.of()))
+        .containsExactlyInAnyOrderElementsOf(expected(100, SIZE, 9990, SIZE));
+    // the first text of a shape runs as written, the second builds the plan the ones after it share
+    final int plans = cache.size();
+    assertThat(values("MATCH (n:N) WHERE n.x >= 9980 AND n.y >= 200 RETURN n.x AS v", Map.of()))
+        .containsExactlyInAnyOrderElementsOf(expected(9980, SIZE, 200, SIZE));
+    assertThat(cache.size()).isEqualTo(plans);
     assertThat(profile("MATCH (n:N) WHERE n.x >= 9990 AND n.y >= 100 RETURN n.x AS v", Map.of())).contains("narrowest range: N[x]");
     assertThat(profile("MATCH (n:N) WHERE n.x >= 100 AND n.y >= 9990 RETURN n.x AS v", Map.of())).contains("narrowest range: N[y]");
+  }
+
+  @Test
+  void anExecutionThatReadsNoRangeDoesNotReportTheIndexOfTheOneBefore() {
+    final String query = "MATCH (n:N) WHERE n.x >= $lo AND n.x < $hi AND n.y >= $from AND n.y < $to RETURN n.x AS v";
+    assertThat(values(query, Map.of("lo", 0, "hi", SIZE, "from", 9990, "to", 2 * SIZE))).isNotEmpty();
+    final PhysicalPlan cached = cachedPlan(query);
+    assertThat(cached.explain()).contains("narrowest range: N[y]");
+    assertThat(values(query, Map.of("lo", 11.5, "hi", 11.9, "from", 9990, "to", 2 * SIZE))).isEmpty();
+    assertThat(cachedPlan(query)).isSameAs(cached);
+    assertThat(cached.explain()).doesNotContain("narrowest range: N[");
   }
 
   @Test
@@ -183,6 +215,13 @@ class CypherCompetingRangesTest extends TestHelper {
     } finally {
       database.rollback();
     }
+  }
+
+  private PhysicalPlan cachedPlan(final String query) {
+    // a text with no literal in it is its own key
+    final PhysicalPlan plan = ((DatabaseInternal) database).getCypherPlanCache().get(query);
+    assertThat(plan).as("the plan of %s is cached", query).isNotNull();
+    return plan;
   }
 
   /** The x of the vertices in both ranges, in order. */
