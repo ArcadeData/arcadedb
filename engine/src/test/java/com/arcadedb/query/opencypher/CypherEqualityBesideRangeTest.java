@@ -208,6 +208,9 @@ class CypherEqualityBesideRangeTest extends TestHelper {
       final String query = "UNWIND $rows AS r " + match + " RETURN n.i AS v";
       assertThat(profile(query, Map.of("rows", List.of(narrowRange)))).as(query).contains("N[ts], range");
       assertThat(profile(query, Map.of("rows", List.of(narrowKey)))).as(query).contains("N[status]").doesNotContain("N[ts], range");
+      // every index a row read is reported, whichever comes last
+      for (final List<Map<String, Object>> rows : List.of(List.of(narrowRange, narrowKey), List.of(narrowKey, narrowRange)))
+        assertThat(profile(query, Map.of("rows", rows))).as(query).contains("N[status]").contains("N[ts], range");
       assertThat(values(query, Map.of("rows", List.of(narrowRange, narrowKey)))).as(query).containsExactlyInAnyOrderElementsOf(both);
       assertThat(values(query, Map.of("rows", List.of(narrowKey, narrowRange)))).as(query).containsExactlyInAnyOrderElementsOf(both);
     }

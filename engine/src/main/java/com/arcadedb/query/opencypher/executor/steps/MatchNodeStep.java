@@ -135,12 +135,13 @@ public class MatchNodeStep extends AbstractExecutionStep {
   /** Consecutive rows whose own bounds the range seek may leave to the walk of the label before it stops trying for the statement. */
   private static final int          MAX_ROW_RANGE_SEEKS_GIVEN_WAY = 8;
   // Display-only diagnostic fields surfaced through {@link #prettyPrint}. Mirrors the
-  // {@code usedIndexName} pattern: written once during the first iterator setup and read by the
+  // {@code usedPartitionBucket} pattern: written once during the first iterator setup and read by the
   // pretty printer at plan-print time. Not safe to share a step instance across concurrent MATCH
   // branches - if a future change drives parallel sub-plans through the same step, all three fields
   // (including cachedFullScanCandidates below, and the per-execution range seek state above: openRangeFetcher, rangeSeekDeclined
   // and rangeSeeksGivenWay) need to move to a per-execution scope or be guarded.
-  private       String              usedIndexName; // Track which index was used (if any)
+  // The indexes read (if any), in the order they were first read: the values of a row can choose another one than the row before
+  private final Set<String>         usedIndexNames = new LinkedHashSet<>(2);
   // Whether the step looked for its candidates: until it did, a plan names the index it is going to read (see #plannedIndexNames)
   private       boolean             candidatesSought;
   // The input row binds the variable already: the step only checks that vertex, and reads neither an index nor the type
@@ -154,7 +155,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
   private       String              readableLabel;
   // The index seeks and the walks the step reads its candidates from: what it has open is closed with the step
   private final MultiTypeNodeLookup lookup;
-  private       String              usedPartitionBucket; // Track partition bucket pruning (if any) - same write-once-per-execution contract as usedIndexName
+  private       String              usedPartitionBucket; // Track partition bucket pruning (if any)
   // Full snapshot of a row-independent full-type-scan's candidates, populated (via recordingIterator) only
   // once the first getVertexIterator() call of a CHAINED match (prev != null) has been fully drained by the
   // caller, and replayed from then on for every later re-open instead of re-opening a live
@@ -1213,7 +1214,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
       final Iterator<Identifiable> found = lookup.lookupByKey(index, label, propertyNames, propertyValues);
       // Only a lookup that answered is reported: a null leaves the scan in charge
       if (found != null)
-        usedIndexName = keySeekName(choice);
+        usedIndexNames.add(keySeekName(choice));
       return found;
     }
     // the keys around a DOUBLE or FLOAT value are read as the prefix is: up to MAX_ENTRIES whole, the rest streamed unless the
@@ -1224,7 +1225,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
             FloatingKeyBound.widenedKey(index.getKeyTypes(), propertyValues, true), readWhole) :
         lookup.prefixSeek(index, label, propertyValues, readWhole);
     if (seek != null)
-      usedIndexName = keySeekName(choice);
+      usedIndexNames.add(keySeekName(choice));
     return seek;
   }
 
@@ -1488,7 +1489,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     final Iterator<Identifiable> seek = best.keys().isEmpty() ? Collections.emptyIterator() : lookup.seekKeys(best.index(), label, best.keys());
     // Only a seek that answered is reported: a null leaves the scan in charge
     if (seek != null)
-      usedIndexName = best.name();
+      usedIndexNames.add(best.name());
     return seek;
   }
 
@@ -1752,7 +1753,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
       if (bounds == null) {
         // No key lies between the bounds (11.5 < n.i < 11.9 on an integer key): the predicates are true for no vertex
         candidatesDependOnTheRow |= dependsOnTheRow;
-        usedIndexName = rangeSeekName(index, property);
+        usedIndexNames.add(rangeSeekName(index, property));
         return Collections.emptyIterator();
       }
       if (bounds.lower() == null && bounds.upper() == null) {
@@ -1798,7 +1799,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     // Only a seek that answered is reported: a null leaves the scan in charge
     if (seek != null) {
       candidatesDependOnTheRow |= bestDependsOnTheRow;
-      usedIndexName = rangeSeekName(bestIndex, bestProperty);
+      usedIndexNames.add(rangeSeekName(bestIndex, bestProperty));
     }
     return seek;
   }
@@ -2260,7 +2261,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     else if (dynamicIdExpression != null)
       builder.append(" [id: per-row]");
     // a node with no single type can seek several indexes, which the lookup names
-    String indexes = usedIndexName != null ? usedIndexName : lookup.getUsedIndexNames();
+    String indexes = !usedIndexNames.isEmpty() ? String.join(", ", usedIndexNames) : lookup.getUsedIndexNames();
     // A profile reports what ran, so a step no row reached names nothing there
     if (indexes == null && !candidatesSought && !context.isProfiling())
       indexes = plannedIndexNames();
