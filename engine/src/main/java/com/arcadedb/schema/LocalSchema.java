@@ -1056,6 +1056,9 @@ public class LocalSchema implements Schema {
 
     // Before anything of the new generation is reachable, and while what it replaces still is
     announceNewIndexes();
+    // On the types this load is about to publish, which nothing reaches yet: the swap below brings each type with its listeners
+    // (issue #16347). Here, before the first map is touched: a load that fails while it builds them has published nothing
+    prepareStagedListeners();
 
     // The file-id slots first of all (issue #7962): a component resolvable by NAME whose file id still answers with
     // the previous generation - or with nothing - is the mismatch this ordering exists to rule out. Nothing
@@ -1175,17 +1178,24 @@ public class LocalSchema implements Schema {
     // getInvolvedTypeByBucketId() therefore cannot be caught answering from two different generations, and the
     // maps the load built are safely published rather than handed over through a plain field (PR #8001 review).
     final SchemaState previous = published;
+    final Set<RecordEventsRegistry> listenersKept = pairWithReplaced(superseded, previous.bucketId2TypeMap(), publishedTypes);
     // Before the swap, so that no commit reads a changed declaration without its sequence...
     final boolean declarationsChanged = takeDeclarationSequences(superseded, publishedTypes);
+    // Nothing fails from here to the swap. The writes ask this map whether any trigger listens at all: it must say so before
+    // the first of them finds a type of the new generation, and the listeners it gives up leave it only after (issue #16347)
+    announceStagedTriggerListeners();
     published = new SchemaState(publishedTypes,
         stagedBucketId2TypeMap != null ? stagedBucketId2TypeMap : previous.bucketId2TypeMap(),
         stagedBucketId2InvolvedTypeMap != null ? stagedBucketId2InvolvedTypeMap : previous.bucketId2InvolvedTypeMap());
     publishedFromStaging = publishedTypes;
     // Before the registration: a transaction the new indexes are not hidden from has seen it, so its saves feed them (issue #16316)
-    if (superseded != null)
+    if (superseded != null) {
+      for (final LocalDocumentType type : publishedTypes.values())
+        type.markCurrent();
       for (final LocalDocumentType type : superseded.values())
         if (publishedTypes.get(type.getName()) != type)
           type.markSuperseded();
+    }
     registerAnnouncedIndexes();
     // ...and after it, for the records saved in between, validated against the previous generation
     if (declarationsChanged)
@@ -1211,7 +1221,8 @@ public class LocalSchema implements Schema {
           continue;
 
         // ITS LISTENERS ARE NO LONGER REACHED BY ANY READ: THEY MUST NOT KEEP THE DATABASE ON THE DISPATCH PATH (#9997)
-        type.events.detachFromDatabase();
+        if (!listenersKept.contains(type.events))
+          type.events.detachFromDatabase();
         type.triggerEvents.detachFromDatabase();
 
         if (type instanceof final LocalTimeSeriesType tsType) {
@@ -1243,6 +1254,65 @@ public class LocalSchema implements Schema {
     // do it while this publication still holds the window open
     if (namesToWarm != null)
       requestWarmUpOf(namesToWarm, warmUpDelayMs);
+  }
+
+  /**
+   * Pairs the types of the previous generation with the ones the load publishes in their place, before it does: the records that have no
+   * bucket yet and the listeners an application registered follow the pair (issue #16329). The schema document does not say what was
+   * renamed. The pair is the type of the same name when they have a bucket in common. Else it is the one that has the buckets, all of them
+   * when the former name is still in use, or a bucket given to another type would read as a rename. Else it is the one of the same name:
+   * its buckets can all be new, or it can have none. Not when the buckets it had are gone, which is what a drop does and taking them from
+   * the type does not: that is another type created under the name. A type that lost all its buckets and had them dropped in the same
+   * change reads as that too, and its listeners end with it.
+   *
+   * @return the registries that stay in use, compared by identity
+   */
+  private Set<RecordEventsRegistry> pairWithReplaced(final Map<String, LocalDocumentType> previousTypes,
+      final Map<Integer, LocalDocumentType> previousOwners, final Map<String, LocalDocumentType> newTypes) {
+    if (previousTypes == null || previousTypes.isEmpty())
+      return Collections.emptySet();
+
+    final Set<RecordEventsRegistry> kept = Collections.newSetFromMap(new IdentityHashMap<>(newTypes.size()));
+    List<LocalDocumentType> others = null;
+    for (final LocalDocumentType type : newTypes.values()) {
+      final LocalDocumentType sameName = previousTypes.get(type.getName());
+      if (sameName != null && !Collections.disjoint(sameName.getBucketIds(false), type.getBucketIds(false)))
+        replace(sameName, type, kept);
+      else {
+        if (others == null)
+          others = new ArrayList<>();
+        others.add(type);
+      }
+    }
+    if (others != null) {
+      for (final LocalDocumentType type : others)
+        for (final Integer bucketId : type.getBucketIds(false)) {
+          final LocalDocumentType owner = previousOwners.get(bucketId);
+          if (owner != null && (!newTypes.containsKey(owner.getName()) || type.getBucketIds(false).containsAll(owner.getBucketIds(false))))
+            replace(owner, type, kept);
+        }
+      for (final LocalDocumentType type : others) {
+        final LocalDocumentType sameName = previousTypes.get(type.getName());
+        // found under an alias it is not of the same name
+        if (sameName != null && sameName.getName().equals(type.getName()) && (sameName.getBucketIds(false).isEmpty() || hasAnyBucket(
+            sameName.getBucketIds(false))))
+          replace(sameName, type, kept);
+      }
+    }
+    return kept;
+  }
+
+  private boolean hasAnyBucket(final List<Integer> bucketIds) {
+    for (final Integer bucketId : bucketIds)
+      if (getBucketByIdIfExists(bucketId) != null)
+        return true;
+    return false;
+  }
+
+  /** Once for each of the two: a type has one registry, and is met twice when it has an alias. */
+  private static void replace(final LocalDocumentType replaced, final LocalDocumentType type, final Set<RecordEventsRegistry> kept) {
+    if (replaced != type && !kept.contains(type.events) && kept.add(replaced.events))
+      type.replace(replaced);
   }
 
   /**
@@ -1482,6 +1552,8 @@ public class LocalSchema implements Schema {
       dateTimeFormat = stagedMembers.previousDateTimeFormat;
       legacyTemporalText = stagedMembers.previousLegacyTemporalText;
       versionSerial.set(stagedMembers.previousVersion);
+      // While the staged types still resolve: what was brought up on them goes with them
+      releaseStagedListeners(stagedMembers);
     }
     stagedMembers = null;
     // Only when the graph was NOT published: after a successful commit these very instances are the live ones
@@ -2520,8 +2592,8 @@ public class LocalSchema implements Schema {
    *
    * @param replayCompleted whether the replay applied every transaction of the WAL
    *
-   * @return whether the load left a property name to the replay, and the schema has to be loaded again now that the replay
-   *     restored it, or to register what the WAL did not hold either
+   * @return whether the load left a property name to the replay, and the schema has to be loaded again: the replay restored it,
+   *     or the WAL did not hold it either and that load decides, see {@link #dictionaryIdOfPropertyName(String)}
    */
   public boolean endWalReplay(final boolean replayCompleted) throws IOException {
     walReplayPending = false;
@@ -2535,14 +2607,35 @@ public class LocalSchema implements Schema {
    * The dictionary id of a property's name, registered when the dictionary does not have it yet; within the WAL-replay window
    * of an open the name is not registered (see {@link #beginWalReplay()}) and -1 comes back for it until the reload that follows
    * the replay.
+   * <p>
+   * A schema READ on a node of an HA cluster never registers a name either (issue #16334). Its dictionary pages come from the
+   * replicated log, and a name that is not there was lost with a page a power loss dropped: the log still has the entry that wrote
+   * it. Registering it here commits a local transaction, so the replay of that entry skips the page as superseded, the names end up
+   * under other ids than the rest of the cluster's, and the copy counts transactions the cluster does not have, which the bootstrap
+   * verification took for fresher data. Without the entry, the first record that uses the name registers it, replicated.
    */
   int dictionaryIdOfPropertyName(final String name) {
-    if (!walReplayPending)
-      return getDictionary().getIdByName(name, true);
     final int id = getDictionary().getIdByName(name, false);
-    if (id < 0)
+    if (id >= 0)
+      return id;
+    if (walReplayPending) {
       namesLeftToTheReplay = true;
-    return id;
+      return id;
+    }
+    if (readingFromFile && isReplicatedNode())
+      return id;
+    return getDictionary().getIdByName(name, true);
+  }
+
+  /** The names of the declared properties the dictionary does not hold, see {@link #dictionaryIdOfPropertyName(String)}. */
+  public Set<String> getPropertyNamesMissingFromDictionary() {
+    final Dictionary current = getDictionary();
+    final Set<String> missing = new TreeSet<>();
+    for (final DocumentType type : getTypes())
+      for (final Property property : type.getProperties())
+        if (current.getIdByName(property.getName(), false) < 0)
+          missing.add(property.getName());
+    return missing;
   }
 
   /**
@@ -4746,9 +4839,18 @@ public class LocalSchema implements Schema {
     if (type == null)
       throw new SchemaException("Type '" + trigger.getTypeName() + "' not found");
 
-    // Register listener based on timing and event. On the type's TRIGGER registry, not on getEvents(): a trigger fires for
-    // the records of every subtype as well, which the type's lineage does at dispatch (issue #10207)
-    final RecordEventsRegistry events = type.getTriggerEvents();
+    attachTriggerListener(adapter, type.getTriggerEvents());
+
+    // Store adapter for cleanup
+    triggerAdapters.put(trigger.getName(), adapter);
+  }
+
+  /**
+   * Registers the listener for the timing and the event of its trigger. On a type's TRIGGER registry, not on getEvents(): a trigger
+   * fires for the records of every subtype as well, which the type's lineage does at dispatch (issue #10207).
+   */
+  private static void attachTriggerListener(final TriggerListenerAdapter adapter, final RecordEventsRegistry events) {
+    final Trigger trigger = adapter.getTrigger();
     switch (trigger.getTiming()) {
       case BEFORE -> {
         switch (trigger.getEvent()) {
@@ -4767,9 +4869,29 @@ public class LocalSchema implements Schema {
         }
       }
     }
+  }
 
-    // Store adapter for cleanup
-    triggerAdapters.put(trigger.getName(), adapter);
+  /** The reverse of {@link #attachTriggerListener}. */
+  private static void detachTriggerListener(final TriggerListenerAdapter adapter, final RecordEventsRegistry events) {
+    final Trigger trigger = adapter.getTrigger();
+    switch (trigger.getTiming()) {
+      case BEFORE -> {
+        switch (trigger.getEvent()) {
+          case CREATE -> events.unregisterListener((BeforeRecordCreateListener) adapter);
+          case READ -> events.unregisterListener((BeforeRecordReadListener) adapter);
+          case UPDATE -> events.unregisterListener((BeforeRecordUpdateListener) adapter);
+          case DELETE -> events.unregisterListener((BeforeRecordDeleteListener) adapter);
+        }
+      }
+      case AFTER -> {
+        switch (trigger.getEvent()) {
+          case CREATE -> events.unregisterListener((AfterRecordCreateListener) adapter);
+          case READ -> events.unregisterListener((AfterRecordReadListener) adapter);
+          case UPDATE -> events.unregisterListener((AfterRecordUpdateListener) adapter);
+          case DELETE -> events.unregisterListener((AfterRecordDeleteListener) adapter);
+        }
+      }
+    }
   }
 
   /**
@@ -4781,31 +4903,9 @@ public class LocalSchema implements Schema {
       return; // Already unregistered
     }
 
-    final Trigger trigger = adapter.getTrigger();
-    final LocalDocumentType type = typeMap().get(trigger.getTypeName());
-    if (type != null) {
-      final RecordEventsRegistry events = type.getTriggerEvents();
-
-      // Unregister listener based on timing and event
-      switch (trigger.getTiming()) {
-        case BEFORE -> {
-          switch (trigger.getEvent()) {
-            case CREATE -> events.unregisterListener((BeforeRecordCreateListener) adapter);
-            case READ -> events.unregisterListener((BeforeRecordReadListener) adapter);
-            case UPDATE -> events.unregisterListener((BeforeRecordUpdateListener) adapter);
-            case DELETE -> events.unregisterListener((BeforeRecordDeleteListener) adapter);
-          }
-        }
-        case AFTER -> {
-          switch (trigger.getEvent()) {
-            case CREATE -> events.unregisterListener((AfterRecordCreateListener) adapter);
-            case READ -> events.unregisterListener((AfterRecordReadListener) adapter);
-            case UPDATE -> events.unregisterListener((AfterRecordUpdateListener) adapter);
-            case DELETE -> events.unregisterListener((AfterRecordDeleteListener) adapter);
-          }
-        }
-      }
-    }
+    final LocalDocumentType type = typeMap().get(adapter.getTrigger().getTypeName());
+    if (type != null)
+      detachTriggerListener(adapter, type.getTriggerEvents());
 
     // Cleanup executor resources
     adapter.cleanup();
@@ -7777,7 +7877,7 @@ public class LocalSchema implements Schema {
             unregisterTriggerListener(trigger.getName());
 
           triggerTarget.put(trigger.getName(), trigger);
-          // Staged: registered by publishStagedMembers(), on the type the published graph carries.
+          // Staged: registered by prepareStagedListeners(), on the type the published graph carries.
           if (stage == null)
             registerTriggerListener(trigger);
 
@@ -7833,7 +7933,7 @@ public class LocalSchema implements Schema {
             predecessor.replacedBy(view);
           viewTarget.put(viewName, view);
 
-          // Staged: installed by publishStagedMembers().
+          // Staged: installed by prepareStagedListeners() and publishStagedMembers().
           if (stage == null)
             installMaterializedViewRefresh(view);
 
@@ -8019,11 +8119,111 @@ public class LocalSchema implements Schema {
   }
 
   /**
+   * Brings up, on the types a load is about to publish, the listeners of the members it staged: one per trigger, and the ones of
+   * every INCREMENTAL materialized view (issue #16347). The types come with their listeners in the one write that publishes them,
+   * so no save finds a type of the new generation whose trigger is not there yet. Nothing reaches these types before that write,
+   * and the previous generation keeps its own listeners on its own types, so a load that aborts has taken nothing down
+   * (issue #8230): {@link #releaseStagedListeners} then gives back what was built here.
+   * <p>
+   * A member that cannot be brought up is reported and skipped, exactly as the restore does for one that cannot be installed.
+   */
+  private synchronized void prepareStagedListeners() {
+    final StagedMembers stage = stagedMembers;
+    if (stage == null || !stage.restored)
+      return;
+
+    for (final Trigger trigger : stage.triggers.values()) {
+      // A trigger whose type is absent keeps its definition without a listener, as the restore leaves it.
+      final LocalDocumentType type = typeMap().get(trigger.getTypeName());
+      if (type == null)
+        continue;
+      try {
+        final TriggerListenerAdapter adapter = newTriggerListenerAdapter(trigger);
+        // Before the listener: an abort then finds it here, whatever the registration did
+        stage.triggerAdapters.put(trigger.getName(), adapter);
+        attachTriggerListener(adapter, type.getTriggerEvents());
+      } catch (final Exception e) {
+        LogManager.instance().log(this, Level.SEVERE, "Error loading trigger '%s': %s", e, trigger.getName(), e.getMessage());
+        final TriggerListenerAdapter adapter = stage.triggerAdapters.remove(trigger.getName());
+        if (adapter != null)
+          releaseStagedTriggerListener(adapter);
+      }
+    }
+
+    for (final MaterializedViewImpl view : new ArrayList<>(stage.materializedViews.values())) {
+      if (view.getRefreshMode() != MaterializedViewRefreshMode.INCREMENTAL)
+        continue;
+      try {
+        MaterializedViewBuilder.registerListeners(this, view, view.getSourceTypeNames());
+      } catch (final Exception e) {
+        LogManager.instance().log(this, Level.SEVERE, "Error loading materialized view '%s': %s", e, view.getName(),
+            e.getMessage() != null ? e.getMessage() : e.toString());
+        // Not published at all: a view of that name refreshed by nothing reads as a working view and is not one
+        MaterializedViewBuilder.unregisterListeners(this, view);
+        stage.materializedViews.remove(view.getName());
+      }
+    }
+  }
+
+  /**
+   * Makes the listeners {@link #prepareStagedListeners} built the ones the schema answers for, right before their types are
+   * published. A name both generations have changes hands in one write and the map is never emptied, so
+   * {@link #hasTriggerListeners()} does not answer false while a trigger exists on either side of the publication. The listeners
+   * of the previous generation that this leaves out are released by {@link #publishStagedMembers()}, once it is published.
+   */
+  private void announceStagedTriggerListeners() {
+    final StagedMembers stage = stagedMembers;
+    if (stage == null || !stage.restored)
+      return;
+    stage.replacedTriggerAdapters = new HashMap<>(triggerAdapters);
+    triggerAdapters.putAll(stage.triggerAdapters);
+  }
+
+  /**
+   * Gives back what {@link #prepareStagedListeners} brought up for a load that did not publish: the executors of its triggers,
+   * the BEFORE READ listeners its types counted in the database's total, the count of the views that listen, and the names
+   * {@link #announceStagedTriggerListeners} may have handed over. The previous generation is as it was.
+   */
+  private void releaseStagedListeners(final StagedMembers stage) {
+    if (stage.replacedTriggerAdapters != null) {
+      for (final Map.Entry<String, TriggerListenerAdapter> entry : stage.triggerAdapters.entrySet())
+        triggerAdapters.remove(entry.getKey(), entry.getValue());
+      triggerAdapters.putAll(stage.replacedTriggerAdapters);
+      stage.replacedTriggerAdapters = null;
+    }
+    for (final TriggerListenerAdapter adapter : stage.triggerAdapters.values())
+      releaseStagedTriggerListener(adapter);
+    stage.triggerAdapters.clear();
+
+    for (final MaterializedViewImpl view : stage.materializedViews.values())
+      try {
+        MaterializedViewBuilder.unregisterListeners(this, view);
+      } catch (final Exception e) {
+        LogManager.instance().log(this, Level.SEVERE, "Error releasing materialized view '%s': %s", e, view.getName(),
+            e.getMessage() != null ? e.getMessage() : e.toString());
+      }
+  }
+
+  private void releaseStagedTriggerListener(final TriggerListenerAdapter adapter) {
+    try {
+      final LocalDocumentType type = typeMap().get(adapter.getTrigger().getTypeName());
+      if (type != null)
+        detachTriggerListener(adapter, type.getTriggerEvents());
+      adapter.cleanup();
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.SEVERE, "Error unregistering trigger '%s': %s", e, adapter.getTrigger().getName(),
+          e.getMessage());
+    }
+  }
+
+  /**
    * Replaces the previous generation's triggers, materialized views, continuous aggregates, function libraries,
-   * extensions and file-migration map with the ones the load staged, and only NOW brings up what they own: the
-   * trigger listeners and the materialized-view refresh resources (issue #8230). Runs right after the type graph is
-   * published, so the previous generation's listeners are taken down only once nothing can reach the types they
-   * were registered on, and a load that aborted before this point never touched them.
+   * extensions and file-migration map with the ones the load staged, and only NOW takes down what the previous generation
+   * owned (issue #8230): a load that aborted before this point never touched it. Runs right after the type graph is published.
+   * <p>
+   * The listeners of the new generation are not brought up here: they were published with their types, by
+   * {@link #prepareStagedListeners} (issue #16347). What is left for this side of the publication is what must not run twice,
+   * the scheduled task of a PERIODIC view.
    * <p>
    * A member that cannot be brought up is reported and skipped, exactly as the restore does for one that cannot be
    * installed: the generation is already published, so there is nothing left to abort.
@@ -8033,14 +8233,28 @@ public class LocalSchema implements Schema {
     if (stage == null || !stage.restored)
       return;
 
-    // Best effort from here on, like the install loops below: the generation is already published, so a teardown that
+    // Best effort from here on, like the install loop below: the generation is already published, so a teardown that
     // throws must not leave the members half swapped
-    for (final String triggerName : new ArrayList<>(triggers.keySet()))
-      try {
-        unregisterTriggerListener(triggerName);
-      } catch (final Exception e) {
-        LogManager.instance().log(this, Level.SEVERE, "Error unregistering trigger '%s': %s", e, triggerName, e.getMessage());
+    if (stage.replacedTriggerAdapters != null) {
+      final Map<String, LocalDocumentType> superseded = supersededTypes;
+      for (final Map.Entry<String, TriggerListenerAdapter> entry : stage.replacedTriggerAdapters.entrySet()) {
+        final TriggerListenerAdapter adapter = entry.getValue();
+        // Only a name the new generation has no listener for: the others changed hands before the publication
+        triggerAdapters.remove(entry.getKey(), adapter);
+        try {
+          // Left on the type it was registered on, which a save that found that type before the publication is still about to
+          // fire and no later one reaches. Unless the new generation carries that very instance: there it would fire again
+          final String typeName = adapter.getTrigger().getTypeName();
+          final LocalDocumentType type = superseded != null ? superseded.get(typeName) : null;
+          if (type != null && typeMap().get(typeName) == type && stage.triggerAdapters.get(entry.getKey()) != adapter)
+            detachTriggerListener(adapter, type.getTriggerEvents());
+          adapter.cleanup();
+        } catch (final Exception e) {
+          LogManager.instance().log(this, Level.SEVERE, "Error unregistering trigger '%s': %s", e, entry.getKey(), e.getMessage());
+        }
       }
+      stage.replacedTriggerAdapters = null;
+    }
     triggers.clear();
     triggers.putAll(stage.triggers);
 
@@ -8079,20 +8293,9 @@ public class LocalSchema implements Schema {
     formerFileNames.clear();
     formerFileNames.putAll(stage.formerFileNames);
 
-    for (final Trigger trigger : new ArrayList<>(triggers.values())) {
-      // A trigger whose type is absent keeps its definition without a listener, as the restore leaves it.
-      if (!existsType(trigger.getTypeName()))
-        continue;
-      try {
-        registerTriggerListener(trigger);
-      } catch (final Exception e) {
-        LogManager.instance().log(this, Level.SEVERE, "Error loading trigger '%s': %s", e, trigger.getName(),
-            e.getMessage());
-      }
-    }
-
     for (final MaterializedViewImpl view : new ArrayList<>(materializedViews.values())) {
       try {
+        // The listeners of an INCREMENTAL view are registered already, and this is a no-op for it
         installMaterializedViewRefresh(view);
       } catch (final Exception e) {
         LogManager.instance().log(this, Level.SEVERE, "Error loading materialized view '%s': %s", e, view.getName(),
@@ -8108,9 +8311,10 @@ public class LocalSchema implements Schema {
 
   /**
    * What a schema load restores into, instead of the live maps, for as long as it has not published (issue #8230).
-   * Nothing here owns a listener, a scheduled task or an executor yet: those are created by
-   * {@link #publishStagedMembers()} once the generation is confirmed live, which is what keeps a load that aborts
-   * from having torn the previous generation's down.
+   * Nothing here owns a listener or an executor until {@link #prepareStagedListeners} builds them, on the staged types and at
+   * the very end of the load, and nothing ever owns a scheduled task: {@link #publishStagedMembers()} starts those once the
+   * generation is live. The previous generation's are taken down only then, which is what keeps a load that aborts from having
+   * torn them down.
    * <p>
    * The settings and version the load overwrites on its way in are remembered here too, so the abort path can put
    * them back beside the types that were never replaced.
@@ -8123,6 +8327,10 @@ public class LocalSchema implements Schema {
     final Map<String, JSONObject>               extensions          = new LinkedHashMap<>();
     final Map<Integer, Integer>                 migratedFileIds     = new HashMap<>();
     final Map<Integer, Set<String>>             formerFileNames     = new HashMap<>();
+    /** The listeners of the staged triggers, registered on the staged types (issue #16347). */
+    final Map<String, TriggerListenerAdapter>   triggerAdapters     = new HashMap<>();
+    /** What the schema answered for before these took over, {@code null} until they do and once the previous ones are released. */
+    Map<String, TriggerListenerAdapter>         replacedTriggerAdapters;
     /**
      * Whether the schema file was actually read: a load that found no file leaves the live members alone. The
      * file-migration map is staged with the members and shares this gate.

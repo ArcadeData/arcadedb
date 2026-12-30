@@ -3031,9 +3031,14 @@ public class ArcadeDBServer {
           // still registered, and wrapping it here would put a closed database in the server registry in place of
           // the files on disk. The open below then either opens the directory or refuses it as still in use.
           final Database activeDatabase = DatabaseFactory.getActiveDatabaseInstance(path);
-          if (activeDatabase != null && activeDatabase.isOpen())
+          if (activeDatabase != null && activeDatabase.isOpen()) {
             embDatabase = (DatabaseInternal) activeDatabase;
-          else {
+            // Not opened here, so nothing derived the permissions the users cached for this name: an open does it itself,
+            // and the permission sweep skips a database that is not open (issue #16322)
+            final ServerSecurity currentSecurity = security;
+            if (currentSecurity != null)
+              currentSecurity.updateSchema(embDatabase);
+          } else {
             // A name with no directory is answered here, with the name alone: the engine's own message carries the absolute
             // database directory of the server, which gRPC and Bolt handed to their client (issue #12830). The same for a
             // directory that holds no database, which the engine now refuses too instead of creating a database in it (issue #14365)

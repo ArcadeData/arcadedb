@@ -1995,8 +1995,9 @@ public class CypherOptimizer {
       if (node.getLabels().isEmpty() && !AnchorSelector.isBoundedByAnIndex(candidate)
           && (AnchorSelector.isBoundedByAnIndex(anchor) || !mayWalkAUnidirectionalEdge(relationships)))
         continue;
-      if (candidate.getEstimatedCost() < lowestCost) {
-        lowestCost = candidate.getEstimatedCost();
+      final double cost = anchorSelector.costAsAnchor(candidate);
+      if (cost < lowestCost) {
+        lowestCost = cost;
         best = candidate;
       }
     }
@@ -2011,8 +2012,9 @@ public class CypherOptimizer {
       if (node == null)
         continue;
       final AnchorSelection candidate = anchorSelector.evaluateNodeDirect(node, logicalPlan);
-      if (candidate.getEstimatedCost() < lowestCost) {
-        lowestCost = candidate.getEstimatedCost();
+      final double cost = anchorSelector.costAsAnchor(candidate);
+      if (cost < lowestCost) {
+        lowestCost = cost;
         best = candidate;
       }
     }

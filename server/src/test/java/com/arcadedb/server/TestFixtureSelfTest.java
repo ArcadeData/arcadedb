@@ -24,11 +24,13 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -154,6 +156,35 @@ class TestFixtureSelfTest {
     }
   }
 
+  // Regression: #16324 a port held on a loopback address only is not free
+  /**
+   * macOS lets a wildcard listener with {@code SO_REUSEADDR}, which Java turns on by default, share its port with a
+   * listener on {@code 127.0.0.1} or {@code ::1}. The more specific one then receives the test's client, so a port held
+   * that way must not be handed out.
+   */
+  @Test
+  void neverHandsOutAPortHeldOnALoopbackAddressOnly() throws IOException {
+    int checked = 0;
+    for (final String loopback : List.of("127.0.0.1", "::1")) {
+      final int held = freeAdjacentPair();
+      try (final ServerSocket stranger = new ServerSocket()) {
+        try {
+          stranger.bind(new InetSocketAddress(InetAddress.getByName(loopback), held));
+        } catch (final IOException noSuchAddress) {
+          // A host without IPv6 has no ::1; 127.0.0.1 is always there, which the assertion below relies on.
+          continue;
+        }
+        checked++;
+
+        // A range of that one port: a wider one would let a lucky draw of the free port hide the defect.
+        assertThatThrownBy(() -> StaticBaseServerTest.allocateFreePorts(1, held, held)).as("held on %s", loopback)
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("free");
+      }
+    }
+    assertThat(checked).as("at least the port held on 127.0.0.1 was checked").isPositive();
+  }
+
   /** A range with nothing free left must fail loudly, never return a port that is taken. */
   // Regression: #7496 allocateFreePorts hands out ports nothing else holds
   @Test
@@ -204,6 +235,8 @@ class TestFixtureSelfTest {
 
   private static boolean isFree(final int port) {
     try (final ServerSocket probe = new ServerSocket()) {
+      // As the allocator does: with the option on, macOS calls a port held on 127.0.0.1 free (issue #16324).
+      probe.setReuseAddress(false);
       probe.bind(new InetSocketAddress(port));
       return true;
     } catch (final IOException busy) {

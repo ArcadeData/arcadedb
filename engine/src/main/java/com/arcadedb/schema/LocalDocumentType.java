@@ -186,7 +186,8 @@ public class LocalDocumentType implements DocumentType {
   private final Set<List<String>>                   indexesWithDeferredUniqueCheck = ConcurrentHashMap.newKeySet();
   // Counted in the database's BEFORE READ listener total, so a read of a database nobody listens to skips finding the
   // registry of every record's type (issue #9997)
-  protected final RecordEventsRegistry              events;
+  // Not final for replace() alone
+  protected volatile RecordEventsRegistry           events;
   // The triggers declared ON this type (issue #10207). Kept apart from the exact-type registry above because a trigger is
   // polymorphic and a Java type listener is not: a record fires the triggers of its own type and of every super type,
   // through the lineage below. Counted in the same BEFORE READ total as the registry above
@@ -197,6 +198,8 @@ public class LocalDocumentType implements DocumentType {
   private volatile DerivedPropertiesOfType          derivedProperties;
   // #16316: whether a schema load replaced this instance. Read by every save, never set where the type is changed in place
   private volatile boolean                          superseded;
+  // Shared with the instances that replaced this one and the ones it replaced, not final for replace() alone (issue #16329)
+  private volatile Incarnation                      incarnation         = new Incarnation(this);
   // This type and every type above it, each once, stamped with the schema's types serial it was computed at: see getLineage()
   private volatile Lineage                          lineage;
   // The declarations the records of this type are validated against, stamped with the schema's types serial: see
@@ -300,7 +303,7 @@ public class LocalDocumentType implements DocumentType {
 
   @Override
   public MutableDocument newRecord() {
-    return schema.getDatabase().newDocument(name);
+    return schema.getDatabase().newDocument(getCurrent(null).name);
   }
 
   @Override
@@ -582,6 +585,19 @@ public class LocalDocumentType implements DocumentType {
     return registries;
   }
 
+  /**
+   * One type from its creation to its drop, whatever the number of schema loads and its names. An instance an application holds reaches
+   * the current one through it without keeping the ones in between.
+   */
+  private static final class Incarnation {
+    // null once the type was dropped
+    private volatile LocalDocumentType current;
+
+    private Incarnation(final LocalDocumentType current) {
+      this.current = current;
+    }
+  }
+
   private record TriggerLineage(long serial, RecordEventsRegistry[] registries) {
   }
 
@@ -591,26 +607,52 @@ public class LocalDocumentType implements DocumentType {
    * (issue #16316).
    */
   void markSuperseded() {
+    // No other instance took the place of this one: the type was dropped
+    if (incarnation.current == this)
+      incarnation.current = null;
     superseded = true;
+  }
+
+  /** Called by a schema load once it published this instance, and before it marks the one it replaces as superseded. */
+  void markCurrent() {
+    if (incarnation.current != this)
+      incarnation.current = this;
+  }
+
+  /**
+   * The instance that answers for this type now, for a record of it with that identity, {@code null} for one that has none: this one, at
+   * the cost of a volatile read, until a schema load replaced it (issue #16329). A record whose bucket no type owns any more, and an
+   * embedded document, whose type can have no bucket, are of the type that has the name. Still this one when there is none, or when the
+   * other is of another kind, which the record cannot be.
+   */
+  public LocalDocumentType getCurrent(final RID rid) {
+    if (!superseded)
+      return this;
+    LocalDocumentType current = getSuccessor(rid);
+    if (current == null)
+      current = schema.getTypeOrNull(name);
+    return current != null && current.getClass() == getClass() ? current : this;
+  }
+
+  /**
+   * Called by a schema load on a type it is about to publish in the place of {@code replaced}. The listeners registered from Java are not
+   * in the schema document, so the load cannot restore them, and the type kept them where the DDL ran (issue #16329). The registry itself
+   * is taken over: the application unregisters through whichever instance it holds, and until the publication both have it. The replaced
+   * instance is left as it is, see {@link #markCurrent()}.
+   */
+  void replace(final LocalDocumentType replaced) {
+    events = replaced.events;
+    incarnation = replaced.incarnation;
   }
 
   /**
    * The type a record that kept this instance belongs to now, {@code null} when there is none: the one that has the bucket of the record.
-   * A record that has none yet is of the type that kept the name and a bucket of this one, or, after a rename, of the one that has its
-   * first bucket.
+   * A record that has none yet is of the type that replaced this one, whatever the number of loads since.
    */
   private LocalDocumentType getSuccessor(final RID rid) {
     if (rid != null)
       return schema.getTypeByBucketId(rid.getBucketId()) instanceof LocalDocumentType current ? current : null;
-    LocalDocumentType renamed = null;
-    for (final Integer bucketId : bucketIds)
-      if (schema.getTypeByBucketId(bucketId) instanceof LocalDocumentType current) {
-        if (current.getName().equals(name))
-          return current;
-        if (renamed == null)
-          renamed = current;
-      }
-    return renamed;
+    return incarnation.current;
   }
 
   /**

@@ -23,7 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.MutableDocument;
-import com.arcadedb.database.Record;
+import com.arcadedb.database.RID;
 import com.arcadedb.utility.CoarseClock;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -32,8 +32,10 @@ import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Iterator;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -49,7 +51,8 @@ class PageManagerDisposalThrottleTest {
   /** The throttle window of the page disposal check, in ms. */
   private static final long   THROTTLE_WINDOW_MS = 100;
 
-  private Database db;
+  private final List<RID> rids = new ArrayList<>();
+  private       Database  db;
 
   @BeforeEach
   void setUp() {
@@ -79,18 +82,23 @@ class PageManagerDisposalThrottleTest {
         doc.set("val", i);
         doc.set("payload", "x".repeat(PAYLOAD_KB * 1024));
         doc.save();
+        rids.add(doc.getIdentity());
       }
     });
   }
 
   /**
-   * Reads every page of the type on the calling thread. Not a {@code SELECT}: that is a parallel scan, whose page reads run on the
-   * scan producer pool, and a reader whose units the producers took waits on a channel rather than on the eviction monitor.
+   * Reads every page of the type on the calling thread, one record lookup at a time. Not a {@code SELECT}: that is a parallel scan, whose
+   * page reads run on the scan producer pool, and a reader whose units the producers took waits on a channel rather than on the eviction
+   * monitor. Nor an iterator: a scan of a type this large for the cache makes no room for itself (#16310), so it never evicts.
    */
   private void scan() {
-    final Iterator<Record> it = db.iterateType("Item", false);
-    while (it.hasNext())
-      it.next();
+    scanUntil(new AtomicBoolean());
+  }
+
+  private void scanUntil(final AtomicBoolean stop) {
+    for (int i = 0; i < rids.size() && !stop.get(); i++)
+      db.lookupByRID(rids.get(i), true);
   }
 
   private long evictionRuns() {
@@ -138,12 +146,13 @@ class PageManagerDisposalThrottleTest {
 
     final PageManager pageManager = ((DatabaseInternal) db).getPageManager();
     final int readers = 6;
+    final AtomicBoolean released = new AtomicBoolean();
     final long before = evictionRuns();
     final Thread[] threads = new Thread[readers];
     try {
       synchronized (pageManager) {
         for (int i = 0; i < readers; i++) {
-          threads[i] = new Thread(this::scan, "disposal-reader-" + i);
+          threads[i] = new Thread(() -> scanUntil(released), "disposal-reader-" + i);
           threads[i].start();
         }
         // the data is far bigger than the cap, so every reader reaches an access over it with the throttle open, and waits
@@ -151,6 +160,8 @@ class PageManagerDisposalThrottleTest {
         await().atMost(Duration.ofSeconds(60)).untilAsserted(
             () -> assertThat(Arrays.stream(threads).filter(PageManagerDisposalThrottleTest::isQueuedOnTheEvictionMonitor).count()).isEqualTo(
                 readers));
+        // a reader that went on past its wait would fill the cache over its hard cap again, and evict for that (#16310)
+        released.set(true);
       }
     } finally {
       for (final Thread t : threads)

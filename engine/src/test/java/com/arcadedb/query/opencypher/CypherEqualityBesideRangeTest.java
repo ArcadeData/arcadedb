@@ -217,6 +217,23 @@ class CypherEqualityBesideRangeTest extends TestHelper {
             + expected(i -> statusOf(i).equals("common") && tsOf(i) >= 4_990).size());
   }
 
+  /** Which one is read is known when the statement runs: EXPLAIN names them both. */
+  @Test
+  void explainOfTheStepPlanNamesTheRangeThatMayBeRead() {
+    indexStatus(Schema.INDEX_TYPE.LSM_TREE);
+    for (final String match : List.of("n.status = r.s AND n.ts >= r.t", "n.status IN ['rare3', 'none'] AND n.ts >= r.t"))
+      assertThat(explain("UNWIND [{s: 'rare3', t: 1}] AS r MATCH (n:N) WHERE " + match + " RETURN n.i AS v")).as(match)
+          .contains("[index: N[status], or a narrower range of: N[ts], range]");
+    // one row of a unique key is not weighed against anything
+    assertThat(explain("UNWIND [7] AS c MATCH (n:N) WHERE n.code = c AND n.ts >= c RETURN n.i AS v")).contains("[index: N[code]]");
+  }
+
+  private String explain(final String query) {
+    try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {
+      return rs.getExecutionPlan().get().prettyPrint(0, 2);
+    }
+  }
+
   @Test
   void aRelationshipReadsTheNarrowestOfItsRanges() {
     for (final String tail : List.of(" RETURN r.i AS v", " RETURN r.i AS v ORDER BY v", " WITH r RETURN r.i AS v"))

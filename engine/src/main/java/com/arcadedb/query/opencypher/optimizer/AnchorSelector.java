@@ -141,9 +141,14 @@ public class AnchorSelector {
           lowestIndexedCost = candidate.getEstimatedCost();
           bestIndexed = candidate;
         }
-      } else if (candidate.getEstimatedCost() < lowestScanCost) {
-        lowestScanCost = candidate.getEstimatedCost();
-        bestScan = candidate;
+      } else {
+        // On a tie the one that reads less
+        final double cost = costAsAnchor(candidate);
+        if (bestScan == null || cost < lowestScanCost
+            || cost == lowestScanCost && candidate.getEstimatedCost() < bestScan.getEstimatedCost()) {
+          lowestScanCost = cost;
+          bestScan = candidate;
+        }
       }
     }
 
@@ -160,6 +165,15 @@ public class AnchorSelector {
    */
   static boolean isBoundedByAnIndex(final AnchorSelection anchor) {
     return anchor.useIndex() && !(anchor.isMultiTypeSeek() && anchor.getMultiTypeSeek().walked() > 0);
+  }
+
+  /**
+   * What the anchors of a pattern are compared by: the estimated cost, except for a scan, compared by the rows it hands on. Every
+   * row is expanded along the pattern, which costs more than reading the vertices the filter of the scan drops, so of two scans the
+   * one that keeps fewer rows starts the pattern though it may read more (#15736).
+   */
+  double costAsAnchor(final AnchorSelection anchor) {
+    return anchor.useIndex() ? anchor.getEstimatedCost() : costModel.estimateScanCostForRows(anchor.getEstimatedCardinality());
   }
 
   /**
@@ -457,7 +471,8 @@ public class AnchorSelector {
       final Map.Entry<String, Object> firstProperty = allPredicates.entrySet().iterator().next();
       final double selectivity = 0.1; // Assume 10% selectivity for equality without index
       final long estimatedRows = (long) (typeCount * selectivity);
-      final double cost = costModel.estimateScanCost(label) * selectivity;
+      // The scan reads the whole type to keep them (#15736)
+      final double cost = costModel.estimateScanCost(label);
 
       return new AnchorSelection(
           variable,

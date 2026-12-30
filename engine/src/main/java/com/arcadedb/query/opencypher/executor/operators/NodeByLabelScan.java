@@ -26,6 +26,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -211,6 +212,7 @@ public class NodeByLabelScan extends AbstractPhysicalOperator {
         // Fetch up to n vertices, each bound to the variable and passed through the inline WHERE filter (predicate pushdown)
         while (buffer.size() < n && iterator.hasNext()) {
           guard.check();
+          QueryHeapBudget.checkMemoryPressure(guard);
           // Load the actual record from the identifiable (may be RID)
           final Vertex vertex = iterator.next().asVertex();
           if (test != null && !test.test(vertex))

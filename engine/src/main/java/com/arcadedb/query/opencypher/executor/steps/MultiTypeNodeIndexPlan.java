@@ -41,6 +41,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -108,6 +109,11 @@ public final class MultiTypeNodeIndexPlan {
               Type[] keyTypes) {
     boolean isSeek() {
       return index != null;
+    }
+
+    /** The seek as a plan prints it. */
+    String seekName() {
+      return index.getTypeName() + "[" + String.join(", ", propertyNames) + "]";
     }
 
     /** The walk of one bucket. */
@@ -331,6 +337,17 @@ public final class MultiTypeNodeIndexPlan {
           if (database.countBucket(bucketName) > 0)
             return true;
     return false;
+  }
+
+  /** The indexes the plan seeks, as a plan prints them, or null when it has a record to walk beside them. */
+  String seekNamesIfNothingIsWalked(final Database database) {
+    if (walksARecord(database))
+      return null;
+    final Set<String> names = new LinkedHashSet<>();
+    for (final Part part : parts)
+      if (part.isSeek())
+        names.add(part.seekName());
+    return names.isEmpty() ? null : String.join(", ", names);
   }
 
   /**

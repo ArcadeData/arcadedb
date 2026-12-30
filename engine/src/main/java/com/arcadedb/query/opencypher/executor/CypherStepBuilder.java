@@ -1269,6 +1269,8 @@ final class CypherStepBuilder {
             database.getConfiguration().getValueAsBoolean(GlobalConfiguration.OPENCYPHER_FOREACH_EAGER_READ);
         if (currentStep != null && (eagerness.needsBarrier(foreachClause, boundVariables)
             || eagerness.needsBarrierAfterMerge(foreachClause) || eagerness.needsBarrierForPropertyWrites(foreachClause)
+            // a MERGE of the body is weighed against the MERGE before it as a MERGE outside a body is (issue #16298)
+            || eagerness.needsBarrierForCreatedReads(foreachClause, boundVariables)
             // a node an expression found can be one a read ahead of it has not come to (issue #16295)
             || !foreachEagerMaterialize && foreachClause.containsDelete()
             && eagerness.deletesNodeInFlight(clausesInOrder, entryIndex, seedVariableNames)))
@@ -1311,6 +1313,8 @@ final class CypherStepBuilder {
             || eagerness.needsBarrierForPropertyWrites(subqueryBody)
             // a body that writes what a MERGE before it matches on runs after the MERGE of every row (issue #12520)
             || eagerness.needsBarrierAfterMerge(subqueryBody)
+            // a MERGE of the body is weighed against the MERGE before it as a MERGE outside a body is (issue #16298)
+            || eagerness.needsBarrierForCreatedReads(subqueryClause, boundVariables)
             // a body that adds what a read ahead of it matches, or writes a label, runs after that read of every row
             || eagerness.needsBarrier(subqueryClause)
             // a node it, or an expression ahead of it, found can be one a read ahead of it has not come to (issues #16290, #16295)
@@ -1911,7 +1915,8 @@ final class CypherStepBuilder {
               final NodePattern nodePattern = pathPattern.getFirstNode();
               final String variable = nodePattern.getVariable() != null ? nodePattern.getVariable() :
                   ("  nd" + matchSteps.nextAnonymousId());
-              matchVariables.add(variable); // Track variable for OPTIONAL MATCH
+              // Track variable for OPTIONAL MATCH
+              final boolean variableAlreadyBound = !matchVariables.add(variable) || legacyBoundVariables.contains(variable);
 
               // A variable already bound in a previous MATCH clause needs no scan: with no label and no property to check,
               // the binding is the match as long as it is a node, and a null one an OPTIONAL MATCH left cannot match
@@ -1935,6 +1940,7 @@ final class CypherStepBuilder {
                   legacyBoundVariables, matchVariables, pushedConjuncts);
               final MatchNodeStep matchStep = FilterPushdown.takePushdown(new MatchNodeStep(variable, nodePattern, context, idFilter,
                   pushdownFilter), pushedConjuncts);
+              matchStep.setVariableAlreadyBound(variableAlreadyBound);
 
               if (isOptional) {
                 // For optional match, chain within the match steps only
@@ -1964,7 +1970,7 @@ final class CypherStepBuilder {
 
               if (!sourceAlreadyBound) {
                 // Only track the source variable if we're creating a new binding for it
-                matchVariables.add(sourceVar);
+                final boolean rowHoldsSource = !matchVariables.add(sourceVar) || legacyBoundVariables.contains(sourceVar);
 
                 // OPTIMIZATION: Extract ID filter from WHERE clause (if present) for pushdown
                 final WhereClause matchWhere = matchClause.hasWhereClause() ? matchClause.getWhereClause() :
@@ -1977,6 +1983,7 @@ final class CypherStepBuilder {
                 // Start with source node (or chain if we have previous patterns)
                 final MatchNodeStep sourceStep = FilterPushdown.takePushdown(new MatchNodeStep(sourceVar, sourceNode, context, sourceIdFilter,
                     sourcePushdown), pushedConjuncts);
+                sourceStep.setVariableAlreadyBound(rowHoldsSource);
 
                 if (isOptional) {
                   // For optional match, chain within the match steps only

@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.engine.MemoryPressure;
 import com.arcadedb.exception.QueryAdmissionException;
 
 import java.util.ArrayDeque;
@@ -351,6 +352,10 @@ public final class QueryAdmissionGate {
     if (running == 0)
       return Blocker.NONE;
 
+    // #16310: THE PROCESS IS SHORT OF MEMORY, WHATEVER THE QUERIES RESERVED: LET THE ONES RUNNING END FIRST
+    if (MemoryPressure.getLevel() >= MemoryPressure.VERY_HIGH)
+      return Blocker.HEAP;
+
     final int watermark = GlobalConfiguration.QUERY_ADMISSION_HEAP_WATERMARK.getValueAsInteger();
     if (watermark <= 0)
       return Blocker.NONE;
@@ -371,6 +376,9 @@ public final class QueryAdmissionGate {
    */
   private void makeRoom() {
     final long limit = QueryHeapBudget.getLimitBytes();
+    if (limit <= 0)
+      // HELD BACK BY THE MEMORY PRESSURE WITH THE BUDGET DISABLED: NOTHING TELLS HOW MUCH TO GIVE BACK
+      return;
     final int watermark = Math.min(GlobalConfiguration.QUERY_ADMISSION_HEAP_WATERMARK.getValueAsInteger(), 100);
     lock.unlock();
     try {

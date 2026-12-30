@@ -512,6 +512,15 @@ final class BootstrapInstaller {
     // others, and restart. Without this guard, a misconfigured rolling deploy could erase newer
     // transactions on a single pod by re-bootstrapping from older peers.
     if (localLastTxId > chosenLastTxId) {
+      // Issue #16334: a copy a power loss damaged is not fresher data. Opening it commits transactions of its own (the header page of
+      // an emptied dictionary), which is enough to pass a baseline taken on a young database. Decided here because this entry can be
+      // replayed ahead of the startup scan; the quarantine re-installs the copy from the leader
+      if (sm.isDatabaseDiverged(dbName) || sm.quarantine.quarantineIfLocalCopyDamaged(dbName, sm.databaseFor(dbName))) {
+        LogManager.instance().log(sm, Level.WARNING,
+            "Database '%s': local lastTxId=%d is greater than the cluster bootstrap lastTxId=%d, but the local copy is quarantined: it "
+                + "is not kept as fresher data, the resync replaces it with the leader's", dbName, localLastTxId, chosenLastTxId);
+        return;
+      }
       // The refusal keeps this node's file-id space assigned by an independent history, and nothing
       // used to reconcile it afterwards (issue #6124). Record it durably so the condition survives the
       // restart that the per-database replay-skip stops this branch from re-evaluating, gets re-verified

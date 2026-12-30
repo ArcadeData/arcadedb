@@ -3150,6 +3150,25 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * {@link #getPageForAbsoluteReads} for a reader that keeps nothing of the page, nor a view of it, past the read it is part of: a scan
+   * may then use the memory of the page again (issue #16310).
+   */
+  public BasePage getPageForTransientReads(final PageId pageId, final int size) throws IOException {
+    if (isRepeatableRead())
+      return getPage(pageId, size);
+
+    final BasePage page = getPageHeldByTransaction(pageId);
+    return page != null ? page : database.getPageManager().getSharedPageForTransientReads(pageId, size);
+  }
+
+  /** {@link #getPageForTransientReads} for a page the caller knows the transaction does not hold, see {@link #getPinnedPage}. */
+  public BasePage getPageNotHeldForTransientReads(final PageId pageId, final int size) throws IOException {
+    return isRepeatableRead() ?
+        getPageNotHeldForAbsoluteReads(pageId, size) :
+        database.getPageManager().getSharedPageForTransientReads(pageId, size);
+  }
+
+  /**
    * {@link #getPageForAbsoluteReads} for a page that is NEVER pinned, whatever the isolation level: a page the transaction wrote
    * is answered as {@code getPageForAbsoluteReads} answers it, any other is the newest committed version of the page, and a
    * {@code REPEATABLE_READ} transaction keeps nothing of it (issue #13050).
@@ -6087,6 +6106,7 @@ public class TransactionContext implements Transaction {
       final long pageWALSyncTicket = Math.max(deferredWALSyncTicket, database.getTransactionManager().getPendingWALSyncTicket());
       for (final MutablePage page : pagesToPublish) {
         page.markPublished();
+        page.setDescribedByWAL(changes.result != null);
         if (pageWALSyncTicket > 0)
           page.setWALSyncTicket(pageWALSyncTicket);
       }
@@ -8230,8 +8250,8 @@ public class TransactionContext implements Transaction {
 
   /**
    * The declaration sequence every record of this transaction in the bucket was validated at, or after (issue #14770). The begin of the
-   * transaction once a reload of the schema declared something: a document read before it keeps its type as it was, and is validated
-   * against that one whenever it is saved.
+   * transaction once a reload of the schema declared something: a reload does not wait for the writes in progress, so a save can have
+   * taken the type as it was and be written after it.
    */
   long getValidatedSince(final int bucketId) {
     if (database.getTransactionManager().getLastReloadedDeclaration() > indexRegistrationSequenceAtBegin)
