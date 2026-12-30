@@ -180,6 +180,20 @@ class SnapshotExternalBucketsTest {
     }
   }
 
+  /** What an earlier install set aside is known from the list in the directory only, so it goes before the directory does. */
+  @Test
+  void theSweepDeletesWhatAnEarlierInstallSetAside() throws IOException {
+    SnapshotInstaller.atomicSwap(db, staged, backup);
+    assertThat(external.resolve(SnapshotInstaller.SNAPSHOT_BACKUP_DIR)).isNotEmptyDirectory();
+
+    crashAt("STALE_COPY_ASIDE", () -> deleteStaleCopy());
+    try (final DeferredDatabaseDeleter deleter = new DeferredDatabaseDeleter()) {
+      deleter.sweepOrphanedStagingDirectories(databases);
+      await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(databases).isEmptyDirectory());
+    }
+    assertThat(external.resolve(SnapshotInstaller.SNAPSHOT_BACKUP_DIR)).doesNotExist();
+  }
+
   @Test
   void aStaleCopyIsDeletedWithItsExternalFiles() throws IOException {
     deleteStaleCopy();

@@ -1123,7 +1123,6 @@ public final class SnapshotInstaller {
     if (aside == null)
       throw new IOException("The stale copy of the database in '" + dbPath + "' cannot be renamed, so it is not replaced");
     snapshotSwapProgress("STALE_COPY_ASIDE");
-    SnapshotExternalFiles.discard(aside);
     // Here and not in the background: the disk space is needed by the copy that replaces it
     DeferredDatabaseDeleter.delete(aside);
   }

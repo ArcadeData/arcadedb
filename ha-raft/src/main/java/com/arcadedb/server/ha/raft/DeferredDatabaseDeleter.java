@@ -167,6 +167,9 @@ class DeferredDatabaseDeleter implements AutoCloseable {
   private void stageExternalFiles(final Path staged, final List<File> externalFiles) {
     if (externalFiles.isEmpty())
       return;
+    // They can be on another volume: a power loss must not keep their move and lose the one of the directory, which would then be opened
+    // without them
+    SnapshotInstaller.fsyncDirectory(staged.getParent());
     try {
       final List<File> left = new ArrayList<>(ExternalBucketFiles.rename(externalFiles, staged.toFile()));
       left.removeAll(ExternalBucketFiles.list(staged.toFile()));
@@ -317,7 +320,8 @@ class DeferredDatabaseDeleter implements AutoCloseable {
 
   static void delete(final Path staged) {
     try {
-      // First: the files in the directory say which these are
+      // First: the files in the directory say which these are, the ones an interrupted snapshot install set aside included
+      SnapshotExternalFiles.discard(staged);
       if (!ExternalBucketFiles.delete(staged.toFile()).isEmpty()) {
         LogManager.instance().log(DeferredDatabaseDeleter.class, Level.WARNING,
             "Dropped database directory '%s' is kept until its external buckets can be deleted: it will be retried on the next restart",
