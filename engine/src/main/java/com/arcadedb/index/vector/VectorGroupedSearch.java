@@ -416,6 +416,8 @@ final class VectorGroupedSearch {
         //    exhausting the graph are the same event, and the last pass can still return a full beam if graphSize
         //    happens to be an exact multiple of the beam width - so a short final pass is not reliable on its own.
         boolean walkRanDry = false;
+        // The caps filled in a pass that ran dry: a wider cap could still take more, so the graph is not reported as exhausted
+        boolean filledByDryPass = false;
         int examined = 0;
         int visited = 0;
         boolean walked = false;
@@ -439,8 +441,10 @@ final class VectorGroupedSearch {
             visited += searchResult.getVisitedCount();
             admitGroupedCandidates(searchResult, ordinalMap, state, overlay);
 
-            if (state.isFull())
+            if (state.isFull()) {
+              filledByDryPass = returned < effectiveEfSearch;
               break;
+            }
             // A pass that could not fill its beam ran the candidate queue dry: the reachable graph is
             // exhausted and no further pass can add anything. This is also what makes the loop terminate -
             // every pass that does not break here grew `examined` by a full beam. Tested before the distance bound: a row the
@@ -479,8 +483,9 @@ final class VectorGroupedSearch {
         // so reaching it here means every reachable node was walked, whichever break fired.
         final boolean graphExhausted = walkRanDry || examined >= graphSize;
 
-        // Caps left open by a walk that ran dry may be owed rows the graph could not lead it to (issue #15910)
-        if (walkRanDry && !state.isFull()) {
+        // Caps left open by a walk that ran dry may be owed rows the graph could not lead it to (issue #15910), and caps it filled may
+        // hold a row farther than one of those (issue #16286)
+        if (walkRanDry || filledByDryPass) {
           final List<Pair<RID, Float>> everyRow = completeDryWalk(passes, examined, scorer, allowedRIDs, ordinalMap, deltaSnapshot,
               overlay, guard);
           if (everyRow != null) {

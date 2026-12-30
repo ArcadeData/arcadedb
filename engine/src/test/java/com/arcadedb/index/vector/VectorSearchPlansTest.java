@@ -549,6 +549,99 @@ class VectorSearchPlansTest {
     });
   }
 
+  // Regression: #16286
+  /**
+   * A filtered walk that ends with its beam not full met every row the graph leads it to. The rows it met fill {@code k}, so the answer
+   * looks complete, and it was returned without the nearest match when no walk reaches it.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "NONE", "PRODUCT" })
+  void aFullAnswerOfAWalkThatRanDryHoldsTheNearestRowItDidNotReach(final String quantization) {
+    final Set<Integer> unreachable = createRowsNoWalkReaches(quantization);
+
+    final Set<Float> tested = new HashSet<>();
+    for (final int ordinal : unreachable) {
+      final RID missed = ridOf(ordinal);
+      final float position = at.get(missed);
+      if (!tested.add(position))
+        continue;
+      // The nearest match is the one no walk reaches; twenty others, all farther, are within reach
+      final Set<RID> matching = new HashSet<>(Set.of(missed));
+      for (int i = 0; i < rids.size() && matching.size() <= 20; i++)
+        if (!unreachable.contains(i) && at.get(ridOf(i)) != position)
+          matching.add(ridOf(i));
+      final Set<RID> predicate = new Predicated(matching);
+      final float[] query = vector(position);
+
+      for (final int efSearch : new int[] { -1, 300 }) {
+        assertNearest(missed, index().findNeighborsFromVector(query, 3, efSearch, predicate));
+        // Re-ranked by a PRODUCT index; the exact search of an index without the codes
+        assertNearest(missed, index().findNeighborsFromVectorApproximate(query, 3, efSearch, 10, predicate,
+            WorkGuard.forCommandDeadline(null)));
+        assertThat(index().findNeighborsFromVectorGrouped(query, 1, 1, efSearch, predicate, rid -> "all")).as("one group, filled")
+            .extracting(Pair::getFirst).containsExactly(missed);
+      }
+    }
+    assertThat(tested).isNotEmpty();
+  }
+
+  // Regression: #16286
+  @Test
+  void aBeamWiderThanTheGraphAnswersTheNearestRowsWhateverTheFilter() {
+    createRowsNoWalkReaches("NONE");
+    GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY.setValue(0f);
+    final int copies = rids.size() / 3;
+
+    for (final Set<RID> allowed : Arrays.asList(null, new HashSet<>(rids.subList(0, rids.size() - 1))))
+      for (int position = 0; position < 3; position++) {
+        final float each = position;
+        final int expected = (int) (allowed == null ? rids : allowed).stream().filter(rid -> at.get(rid) == each).count();
+        assertThat(positions(index().findNeighborsFromVector(vector(each), expected, 2 * rids.size(), allowed))).as("position " + position)
+            .hasSize(expected).containsOnly(each);
+        assertThat(expected).isGreaterThanOrEqualTo(copies - 1);
+      }
+  }
+
+  /** The completion is for a walk that ran dry: one whose beam was filled tests no record past the ones it met. */
+  @Test
+  void aWalkThatFilledItsBeamIsNotCompleted() {
+    create("NONE", "", ROWS);
+    final int[] tested = new int[1];
+    final Set<RID> even = new Predicated(new HashSet<>(rids.stream().filter(rid -> rid.getPosition() % 2 == 0).toList())) {
+      @Override
+      public boolean contains(final Object rid) {
+        ++tested[0];
+        return super.contains(rid);
+      }
+    };
+
+    assertThat(index().findNeighborsFromVector(query(), 5, BEAM, even)).hasSize(5);
+    assertThat(tested[0]).as("a beam of %d at a selectivity of one half", BEAM).isLessThan(ROWS / 3);
+  }
+
+  /** Many copies of three rows, with the nodes no layer of the graph leads to taken out of the delta buffer: their ordinals. */
+  private Set<Integer> createRowsNoWalkReaches(final String quantization) {
+    create(quantization, quantization.equals("NONE") ? "" : ", \"pqSubspaces\": 4, \"pqClusters\": 2", 0, "EUCLIDEAN", false);
+    insert(600, i -> (float) (i % 3));
+    index().buildVectorGraphNow();
+    final Set<Integer> unreachable = new HashSet<>();
+    for (final int ordinal : index().graphUnreachableOrdinalsForTest()) {
+      index().takeDeltaEntryForTest(index().getOrdinalToVectorIdForTest()[ordinal]);
+      unreachable.add(ordinal);
+    }
+    assertThat(unreachable).isNotEmpty();
+    return unreachable;
+  }
+
+  private RID ridOf(final int ordinal) {
+    return index().vectorIndex().getRid(index().getOrdinalToVectorIdForTest()[ordinal]);
+  }
+
+  private static void assertNearest(final RID nearest, final List<Pair<RID, Float>> answer) {
+    assertThat(answer).hasSize(3);
+    assertThat(answer.getFirst().getFirst()).isEqualTo(nearest);
+  }
+
   // ------------------------------------------------------------------------------------------------- a terminated statement
 
   @Test
@@ -718,7 +811,7 @@ class VectorSearchPlansTest {
   // ------------------------------------------------------------------------------------------------- helpers
 
   /** {@code members} as a set that only tells whether a record is one, the {@code where} option of a search. */
-  private static final class Predicated extends AbstractSet<RID> implements PredicateRidSet {
+  private static class Predicated extends AbstractSet<RID> implements PredicateRidSet {
     private final Set<RID> members;
 
     private Predicated(final Set<RID> members) {

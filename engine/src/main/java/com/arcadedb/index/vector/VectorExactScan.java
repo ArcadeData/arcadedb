@@ -39,6 +39,7 @@ import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -440,6 +441,45 @@ final class VectorExactScan {
       }
     }
 
+    if (added) {
+      results.sort((a, b) -> Float.compare(a.getSecond(), b.getSecond()));
+      if (results.size() > k)
+        results.subList(k, results.size()).clear();
+    }
+  }
+
+  /**
+   * Completes the full answer of a walk that ran dry with the rows the graph could not lead it to (issue #16286).
+   * <p>
+   * A walk follows directed edges from the few nodes its descent ends on, so a node of level 0 those do not lead to is not met,
+   * whatever the beam. {@link LSMVectorIndex#findUnreachableOrdinals} queues in the delta buffer only the nodes no layer leads to.
+   * With {@code k} rows or more met elsewhere the answer looks complete, and a farther row holds the place of the one left out.
+   * <p>
+   * Scores only those rows: the ones the walk accepted were ranked by it, and the ones in the buffer by the merge. A walk that ran
+   * dry has tested the members of its allow-list nearly all, and a {@link PredicateRidSet} remembers what it decided, so the scan
+   * loads a record only for a node the walk did not meet. It is therefore not limited to a small graph.
+   *
+   * @param walk the filter of the walk, which {@linkplain LiveVectorBitsFilter#ranDry ran dry}
+   */
+  void completeDryWalk(final LiveVectorBitsFilter walk, final CandidateScorer scorer, final int k, final Set<RID> allowedRIDs,
+      final List<Pair<RID, Float>> results, final int[] ordinalMap, final List<DeltaVectorEntry> delta,
+      final TransactionVectorOverlay overlay, final WorkGuard guard) {
+    final BitSet met = walk.acceptedOrdinals();
+    if (met.cardinality() >= ordinalMap.length)
+      return;
+
+    final RidHashSet ranked = new RidHashSet(results.size() + delta.size());
+    for (final Pair<RID, Float> row : results)
+      ranked.add(row.getFirst());
+    for (final DeltaVectorEntry entry : delta)
+      ranked.add(entry.rid);
+
+    boolean added = false;
+    int looked = 0;
+    for (int ordinal = met.nextClearBit(0); ordinal < ordinalMap.length; ordinal = met.nextClearBit(ordinal + 1)) {
+      guard.checkPeriodically(++looked);
+      added |= scoreOrdinal(ordinal, scorer, allowedRIDs, results, ordinalMap, ranked, overlay);
+    }
     if (added) {
       results.sort((a, b) -> Float.compare(a.getSecond(), b.getSecond()));
       if (results.size() > k)
