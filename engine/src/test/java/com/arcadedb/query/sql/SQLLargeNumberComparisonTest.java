@@ -20,6 +20,10 @@ package com.arcadedb.query.sql;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.RID;
+import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
@@ -27,6 +31,8 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeIndexBuilder;
 import com.arcadedb.serializer.BinaryComparator;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -157,11 +163,80 @@ class SQLLargeNumberComparisonTest extends TestHelper {
     }
   }
 
+  /** The entries of the items of a list are held to the bounds of the seek that finds them, under each text of the number. */
+  @Test
+  void anItemIsFoundUnderBothTextsBesideAWidenedColumn() {
+    for (final String name : new String[] { "I", "IScan" }) {
+      database.getSchema().createDocumentType(name).createProperty("d", Type.DECIMAL);
+      database.transaction(() -> {
+        int id = 0;
+        for (final Number item : new Number[] { TWO_60, (double) TWO_60, TWO_60_TEXT, 5 })
+          for (final String d : new String[] { "1.5", "1.50000000000000001", "2.5" })
+            database.newDocument(name).set("id", id++).set("k", List.of(item, 7)).set("d", new BigDecimal(d)).save();
+      });
+    }
+    final TypeIndexBuilder builder = database.getSchema().buildTypeIndex("I", new String[] { "k by item", "d" });
+    builder.withDefaultKeyTypesForUndeclaredProperties(new Type[] { Type.STRING, Type.STRING });
+    builder.withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(false).create();
+    for (final Number item : new Number[] { TWO_60, (double) TWO_60, TWO_60_TEXT })
+      for (final String operator : new String[] { "=", ">=" }) {
+        final Map<String, Object> params = Map.of("k", item, "d", 1.5d);
+        final String where = " WHERE k CONTAINS :k AND d " + operator + " :d";
+        try (final ResultSet plan = database.query("sql", "EXPLAIN SELECT FROM I" + where, params)) {
+          assertThat(plan.getExecutionPlan().get().prettyPrint(0, 2)).contains("FETCH FROM INDEX");
+        }
+        assertThat(ids("SELECT FROM I" + where, params)).as("%s %s", item, operator).isNotEmpty()
+            .isEqualTo(ids("SELECT FROM IScan" + where, params));
+      }
+  }
+
+  /**
+   * An entry whose record is not on the page the transaction holds is read again by the step that loads the records, and what comes back is
+   * still compared with the number.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aRecordMissingFromAPinnedPageIsReadAgain(final boolean widened) throws InterruptedException {
+    database.getSchema().buildDocumentType().withName("R").withTotalBuckets(1).create().createProperty("d", Type.DECIMAL);
+    final TypeIndexBuilder builder = database.getSchema().buildTypeIndex("R", new String[] { "k", "d" });
+    builder.withDefaultKeyTypesForUndeclaredProperties(new Type[] { Type.STRING, Type.STRING });
+    builder.withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(false).create();
+    database.transaction(() -> database.newDocument("R").set("id", 0).set("k", 1).set("d", BigDecimal.ONE).save());
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    try {
+      // the page of the bucket is held from here on, the ones of the index are not
+      assertThat(ids("SELECT FROM R", Map.of())).containsExactly(0);
+      final Thread writer = new Thread(() -> database.transaction(() -> {
+        database.newDocument("R").set("id", 1).set("k", (double) TWO_60).set("d", BigDecimal.ONE).save();
+        database.newDocument("R").set("id", 2).set("k", TWO_60_TEXT).set("d", BigDecimal.ONE).save();
+      }));
+      writer.start();
+      writer.join();
+      assertThat(ids("SELECT FROM R WHERE k = :k AND d = :d", Map.of("k", TWO_60, "d", widened ? (Object) 1d : BigDecimal.ONE)))
+          .containsExactly(1);
+    } finally {
+      database.rollback();
+    }
+  }
+
   /** The conversion of a key is shared by the writes: the entries of an existing index stay where they are. */
   @Test
   void theKeyOfAFloatIsTheOneItHasAlwaysHad() {
     assertThat(Type.convertIndexKeyOrNull(database, 0x1p60f, Long.class)).isEqualTo(TWO_60);
     assertThat(Type.convertIndexKeyOrNull(database, 33554448f, Integer.class)).isEqualTo(33554448);
+
+    // an entry an earlier version wrote for a FLOAT is under the integer its bits hold: found and removed with the same FLOAT
+    database.getSchema().buildDocumentType().withName("F").withTotalBuckets(1).create().createProperty("k", Type.LONG);
+    final IndexInternal index = ((TypeIndex) database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "F", "k"))
+        .getIndexesOnBuckets()[0];
+    final Object[] stored = { TWO_60 };
+    final Object[] sought = { 0x1p60f };
+    database.transaction(() -> database.newDocument("F").set("k", TWO_60).save());
+    assertThat(entries(index, sought)).isEqualTo(1);
+    database.transaction(() -> index.remove(sought));
+    assertThat(entries(index, stored)).isZero();
+    database.transaction(() -> index.put(sought, new RID[] { new RID(index.getAssociatedBucketId(), 0) }));
+    assertThat(entries(index, stored)).isEqualTo(1);
   }
 
   /** The same grid in openCypher, whose lookups read a FLOAT as they compare it. */
@@ -270,6 +345,15 @@ class SQLLargeNumberComparisonTest extends TestHelper {
     }
     ids.sort(null);
     return ids;
+  }
+
+  private static int entries(final IndexInternal index, final Object[] key) {
+    int entries = 0;
+    try (final IndexCursor cursor = index.get(key)) {
+      for (; cursor.hasNext(); cursor.next())
+        ++entries;
+    }
+    return entries;
   }
 
   private int count(final String query) {

@@ -100,6 +100,8 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
    * entries than the seek finds (issue #16308). How many either holds depends on the values the statement runs with.
    */
   private List<NodeIndexRangeScan> rangeAlternatives = List.of();
+  /** See {@link #membershipFilter(InListValues)}: made by the first run that needs it, a plan is shared by the statements that run it. */
+  private volatile BooleanExpression membershipFilter;
   /** The range the calling thread's last execution read in place of the seek, null when it read the seek; for the PROFILE after it. */
   private final ThreadLocal<String> servedByRange = new ThreadLocal<>();
   /** Whether the statement can write a key of the index, see {@link #setStatementWritesKey}. */
@@ -680,27 +682,39 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
    * the prefix seek whatever filter runs above it.
    */
   private BooleanExpression scanFilter(final int trailing, final CommandContext context) {
-    BooleanExpression filter = null;
-    if (propertyValue instanceof InListValues inList) {
-      final PropertyAccessExpression property = new PropertyAccessExpression(variable, propertyName);
-      final List<Expression> values = inList.getValues();
-      boolean oneKeyEach = values.size() > 1;
-      for (int i = 0; i < values.size() && oneKeyEach; i++)
-        oneKeyEach = !inList.isWholeList(values.get(i));
-      // One membership, looked up in a hash: a list of thousands of keys as a chain of OR is as many comparisons for each vertex
-      if (oneKeyEach)
-        filter = new InExpression(property, List.of(new ListExpression(values, inList.toString())));
-      else for (final Expression element : values) {
+    BooleanExpression filter = propertyValue instanceof InListValues inList ?
+        membershipFilter(inList) :
+        equalityOf(propertyName, propertyValue, context);
+    for (int i = 1; i <= trailing; i++)
+      filter = new LogicalExpression(LogicalExpression.Operator.AND, filter, equalityOf(indexProperties.get(i), keyValues.get(i), context));
+    return whereFilter == null ? filter : new LogicalExpression(LogicalExpression.Operator.AND, filter, whereFilter);
+  }
+
+  /**
+   * The membership of an IN-list. One for every run of the operator, as it depends on nothing of the run: a context keeps the values of an
+   * IN by its expression until the statement ends, so an expression per run would keep a list for each row of a cartesian product.
+   */
+  private BooleanExpression membershipFilter(final InListValues inList) {
+    BooleanExpression filter = membershipFilter;
+    if (filter != null)
+      return filter;
+    final PropertyAccessExpression property = new PropertyAccessExpression(variable, propertyName);
+    final List<Expression> values = inList.getValues();
+    boolean oneKeyEach = values.size() > 1;
+    for (int i = 0; i < values.size() && oneKeyEach; i++)
+      oneKeyEach = !inList.isWholeList(values.get(i));
+    // One membership, looked up in a hash: a list of thousands of keys as a chain of OR is as many comparisons for each vertex
+    if (oneKeyEach)
+      filter = new InExpression(property, List.of(new ListExpression(values, inList.toString())));
+    else
+      for (final Expression element : values) {
         final BooleanExpression match = inList.isWholeList(element) ?
             new InExpression(property, List.of(element)) :
             new ComparisonExpression(property, ComparisonExpression.Operator.EQUALS, element);
         filter = filter == null ? match : new LogicalExpression(LogicalExpression.Operator.OR, filter, match);
       }
-    } else
-      filter = equalityOf(propertyName, propertyValue, context);
-    for (int i = 1; i <= trailing; i++)
-      filter = new LogicalExpression(LogicalExpression.Operator.AND, filter, equalityOf(indexProperties.get(i), keyValues.get(i), context));
-    return whereFilter == null ? filter : new LogicalExpression(LogicalExpression.Operator.AND, filter, whereFilter);
+    membershipFilter = filter;
+    return filter;
   }
 
   /** The equality of a property with a value of the seek, a parameter reference of an inline map read as the value it is bound to. */

@@ -235,27 +235,54 @@ public final class EqualNumberKeys {
     return false;
   }
 
+  /** What a record found under the text of a large number holds, see {@link #numbersOf}. */
+  public enum SoughtNumbers {
+    /** The numbers looked up. */
+    HELD,
+    /** Other numbers with the same text: the record is no match. */
+    OTHERS,
+    /** The record is gone, or is no longer under that text: only reading the entry again tells what its key holds now. */
+    NOT_UNDER_KEY
+  }
+
   /**
-   * Whether the record holds, under one key of the index, a value {@code equality} accepts for each large number of {@code key} a
-   * property nothing declares is looked up with: what tells an entry found under the text of one from the entry of another number. The
-   * other items were moved onto a bound of their key type, which the index compares. False for a record that is gone.
+   * What the record of an entry holds for each large number {@code key} looks up in a property nothing declares: values {@code equality}
+   * accepts, or others the index keys under the same text. The other items were moved onto a bound of their key type, which the index
+   * compares.
    */
-  static boolean holdsNumbersOf(final DatabaseInternal database, final TypeIndex index, final RID rid, final Object[] key,
+  static SoughtNumbers numbersOf(final DatabaseInternal database, final TypeIndex index, final RID rid, final Object[] key,
       final BiPredicate<Object, Object> equality) {
     final Document document = load(database, rid);
-    if (document == null)
-      return false;
     final Type[] keyTypes = index.getKeyTypes();
-    if (keyTypes == null)
-      return true;
-    final boolean[] holds = new boolean[1];
+    if (document == null || keyTypes == null)
+      return SoughtNumbers.NOT_UNDER_KEY;
+    final SoughtNumbers[] result = { SoughtNumbers.NOT_UNDER_KEY };
     database.getIndexer().forEachIndexKey(index, document, values -> {
+      boolean held = true;
       for (int i = 0; i < key.length; i++)
-        if (isLarge(key[i]) && isUndeclared(database, index, keyTypes, i) && !equality.test(values[i], key[i]))
-          return;
-      holds[0] = true;
+        if (isLarge(key[i]) && isUndeclared(database, index, keyTypes, i)) {
+          if (!isUnderTextOf(values[i], (Number) key[i]))
+            return;
+          held &= equality.test(values[i], key[i]);
+        }
+      if (held)
+        result[0] = SoughtNumbers.HELD;
+      else if (result[0] == SoughtNumbers.NOT_UNDER_KEY)
+        result[0] = SoughtNumbers.OTHERS;
     });
-    return holds[0];
+    return result[0];
+  }
+
+  /** Whether the index keys {@code value} under one of the texts {@code number} is looked up under. */
+  private static boolean isUnderTextOf(final Object value, final Number number) {
+    if (value == null)
+      return false;
+    final String stored = value instanceof Number n ? textOf(n) : value.toString();
+    if (stored.equals(textOf(number)))
+      return true;
+    // the second key of of(): not always the text of an equal number, 1152921504606846990 is looked up as the double next to it too
+    final Number other = equalNumberOf(number);
+    return other != null && stored.equals(textOf(other));
   }
 
   private static Document load(final DatabaseInternal database, final RID rid) {
@@ -277,7 +304,9 @@ public final class EqualNumberKeys {
   /**
    * The numbers the record holds under {@code storedKey} at the positions where {@code otherKey} differs, null at the others: one array
    * per key of the record, which has several when a list is indexed {@code BY ITEM}. A key of the record that differs from
-   * {@code storedKey} at any position is another one, which the record moved to since the entry was read.
+   * {@code storedKey} at any position is another one, which the record moved to since the entry was read. A record an after-read listener
+   * rewrites, or the transaction updated, is indexed under other values than it answers: those are looked at too, as {@link IndexKeyCheck}
+   * does.
    */
   private static List<Object[]> numbersUnder(final DatabaseInternal database, final TypeIndex index, final RID rid,
       final Object[] storedKey, final Object[] otherKey) {
@@ -285,6 +314,17 @@ public final class EqualNumberKeys {
     if (document == null)
       return List.of();
     final List<Object[]> numbers = new ArrayList<>(1);
+    addNumbersUnder(database, index, document, storedKey, otherKey, numbers);
+    if (numbers.isEmpty()) {
+      final Document indexed = database.getIndexer().getIndexedStateIfDifferent(document);
+      if (indexed != null)
+        addNumbersUnder(database, index, indexed, storedKey, otherKey, numbers);
+    }
+    return numbers;
+  }
+
+  private static void addNumbersUnder(final DatabaseInternal database, final TypeIndex index, final Document document,
+      final Object[] storedKey, final Object[] otherKey, final List<Object[]> numbers) {
     final Object[] convertedKey = index.convertLookupKeys(storedKey);
     final byte[] keyTypes = index.getBinaryKeyTypes();
     database.getIndexer().forEachIndexKey(index, document, values -> {
@@ -299,7 +339,6 @@ public final class EqualNumberKeys {
           return;
       numbers.add(differing);
     });
-    return numbers;
   }
 
   /** Whether two converted items are one for the index, whose comparator has the last word. */

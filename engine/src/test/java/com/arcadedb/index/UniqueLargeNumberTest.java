@@ -216,6 +216,23 @@ class UniqueLargeNumberTest extends TestHelper {
     refused(() -> database.transaction(() -> database.newDocument("U").set("k", (double) TWO_60).set("s", "a").set("d", 1L).save()));
   }
 
+  /** The index holds what is stored, whatever a listener answers in its place. */
+  @Test
+  void aHolderAListenerRewritesIsStillTheHolder() {
+    createType(1);
+    createIndex(Schema.INDEX_TYPE.LSM_TREE, "k");
+    insert(TWO_60);
+    final AfterRecordReadListener listener = record -> record.asDocument().modify().set("k", "hidden");
+    database.getSchema().getType("U").getEvents().registerListener(listener);
+    try {
+      refused(() -> insert((double) TWO_60));
+      insert(TWO_60_TEXT);
+    } finally {
+      database.getSchema().getType("U").getEvents().unregisterListener(listener);
+    }
+    assertThat(database.countType("U", true)).isEqualTo(2);
+  }
+
   /** Each record held the number at some moment, never both in one committed state: no duplicate, whatever is read between two commits. */
   @ParameterizedTest
   @EnumSource(Database.TRANSACTION_ISOLATION_LEVEL.class)

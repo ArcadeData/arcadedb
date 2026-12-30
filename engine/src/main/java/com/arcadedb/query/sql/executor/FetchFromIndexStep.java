@@ -28,7 +28,7 @@ import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
-import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.index.EqualNumberKeys.SoughtNumbers;
 import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
@@ -161,7 +161,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    * only the cursors that read more keys than their bounds select are here (null for every run with none, issue #15882).
    */
   private         Map<IndexCursor, SeekBounds>                   seekBounds;
-  /** The key looked up by each cursor whose entries can be of other numbers with the same text, see {@link #holdsSoughtNumbers}. */
+  /** The key looked up by each cursor whose entries can be of other numbers with the same text, see {@link #mayHoldSoughtNumbers}. */
   private         Map<IndexCursor, Object[]>                     soughtNumbers;
   /** The deadline of the statement, checked on the entries read and not handed on, and how many of them there were. */
   private         WorkGuard                                      rejectedGuard;
@@ -326,7 +326,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       try {
         while (again.hasNext()) {
           guard.checkPeriodically(rids.size());
-          rids.add(again.next().getIdentity());
+          final RID rid = again.next().getIdentity();
+          if (mayHoldNumbersOfAnySeek(rid))
+            rids.add(rid);
         }
       } finally {
         again.close();
@@ -666,8 +668,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         while (cursor.hasNext()) {
           final Object value = cursor.next();
           final Object[] keys = cursor.getKeys();
-          if ((verifyKeys && !keysSatisfyCondition(keys, sought, value)) || (bounds != null && !bounds.select(keys))
-              || (sought != null && !holdsSoughtNumbers(sought, value))) {
+          if ((verifyKeys && !keysSatisfyCondition(keys, sought)) || (bounds != null && !bounds.select(keys))
+              || (sought != null && !mayHoldSoughtNumbers(sought, value))) {
             // no row of the step to check the deadline on: a seek can read any number of entries that are no match
             if (rejectedGuard == null)
               rejectedGuard = WorkGuard.forCommandDeadline(context);
@@ -1262,7 +1264,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    * Adds the seek and, for a number past 2^53 looked up in a property nothing declares, one per other text the index can hold an equal
    * number under (issue #16338, {@link TypeIndex#equalNumberKeys}): 2^60 is keyed {@code 1152921504606846976} as a LONG and
    * {@code 1152921504606847000} as a DOUBLE. Such a property is never the range slot of a seek, so the two sides hold the same numbers.
-   * One text can stand for two numbers as well, so the records found are compared with the value, see {@link #holdsSoughtNumbers}.
+   * One text can stand for two numbers as well, so the records found are compared with the value, see {@link #mayHoldSoughtNumbers}.
    *
    * @return true when another seek can find the same record
    */
@@ -1276,16 +1278,49 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     final List<Object[]> to = typeIndex.equalNumberKeys(seek[1]);
     if (from == null || to == null || from.size() != to.size())
       seeks.add(seek);
-    else
-      for (int i = 0; i < from.size(); i++)
-        seeks.add(new Object[][] { from.get(i), to.get(i), seek[2].clone(), seek[3], seek[4] });
+    else {
+      seeks.add(seek);
+      for (int i = 1; i < from.size(); i++)
+        seeks.add(new Object[][] { from.get(i), to.get(i), seek[2].clone(), seek[3] == null ? null :
+            new Object[] { ((SeekBounds) seek[3][0]).withOtherNumbers(from.getFirst(), from.get(i)) }, seek[4] });
+    }
     return true;
   }
 
-  /** Whether the record an entry names holds the numbers its seek looks up, not others with the same text, as {@code =} compares them. */
-  private boolean holdsSoughtNumbers(final Object[] sought, final Object entry) {
-    return !(entry instanceof Identifiable identifiable) || ((TypeIndex) index).holdsNumbersOf(identifiable.getIdentity(), sought,
-        (stored, number) -> QueryOperatorEquals.equals(stored, number));
+  /** The bounds of a seek under the other text of a number: those of the seek it stands beside, but for that number. */
+  private static Object[] withOtherNumbers(final Object[] bound, final Object[] key, final Object[] otherKey) {
+    final Object[] other = bound.clone();
+    for (int i = 0; i < key.length && i < bound.length; i++)
+      if (!Objects.equals(key[i], otherKey[i]))
+        other[i] = otherKey[i];
+    return other;
+  }
+
+  /**
+   * False when the record an entry names holds other numbers than the ones its seek looks up, with the same text, as {@code =} compares
+   * them. A record that is gone, or that holds another key by now, is no answer: its entry goes on to the step that loads the records,
+   * which reads it again.
+   */
+  private boolean mayHoldSoughtNumbers(final Object[] sought, final Object entry) {
+    return !(entry instanceof Identifiable identifiable) || soughtNumbersOf(sought, identifiable.getIdentity()) != SoughtNumbers.OTHERS;
+  }
+
+  private SoughtNumbers soughtNumbersOf(final Object[] sought, final RID rid) {
+    return ((TypeIndex) index).numbersOf(rid, sought, (stored, number) -> QueryOperatorEquals.equals(stored, number));
+  }
+
+  /** {@link #mayHoldSoughtNumbers} for an entry of a key read again, which any seek of the step can have found. */
+  private boolean mayHoldNumbersOfAnySeek(final RID rid) {
+    if (soughtNumbers == null)
+      return true;
+    boolean others = false;
+    for (final Object[] sought : soughtNumbers.values()) {
+      final SoughtNumbers numbers = soughtNumbersOf(sought, rid);
+      if (numbers == SoughtNumbers.HELD)
+        return true;
+      others |= numbers == SoughtNumbers.OTHERS;
+    }
+    return !others;
   }
 
   /**
@@ -1571,24 +1606,18 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    * Evaluates the condition of the step on the key of an entry, the way a scan evaluates it on the record that holds that key
    * (issue #8970). Only for the entries of a seek widened by {@link #widenLossyFloatingBounds}.
    *
-   * @param sought not null when the key holds the text of a large number, which does not say what number the record holds: the
-   *               condition is evaluated on the values of the record then (issue #16338)
+   * @param sought the values the seek looks up when one is a large number, whose text in the key does not say what number the record
+   *               holds: the condition is evaluated on the value looked up, and {@link #mayHoldSoughtNumbers} compares the record with it
    */
-  private boolean keysSatisfyCondition(final Object[] keys, final Object[] sought, final Object entry) {
-    Document record = null;
-    if (sought != null && entry instanceof final Identifiable identifiable)
-      try {
-        record = identifiable.asDocument(true);
-      } catch (final RecordNotFoundException e) {
-        return false;
-      }
+  private boolean keysSatisfyCondition(final Object[] keys, final Object[] sought) {
     if (keyRow == null) {
       keyPropertyNames = index.getPropertyNames();
       keyRow = new ResultInternal(context.getDatabase());
     }
     // One row for the whole run: a key shorter than the index (a prefix) must not leave the values of the previous entry behind
     for (int i = 0; i < keyPropertyNames.size(); i++)
-      keyRow.setProperty(keyPropertyNames.get(i), i >= keys.length ? null : record != null ? record.get(keyPropertyNames.get(i)) : keys[i]);
+      keyRow.setProperty(keyPropertyNames.get(i), i >= keys.length ? null :
+          sought != null && i < sought.length && sought[i] instanceof Number && keys[i] instanceof String ? sought[i] : keys[i]);
     if (!Boolean.TRUE.equals(condition.evaluate((Result) keyRow, context)))
       return false;
     return additionalRangeCondition == null || Boolean.TRUE.equals(additionalRangeCondition.evaluate((Result) keyRow, context));
@@ -1649,6 +1678,12 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
           return false;
       }
       return true;
+    }
+
+    /** The bounds of the seek {@link #addSeeksOfEqualNumbers} adds under the other text of a number. */
+    private SeekBounds withOtherNumbers(final Object[] key, final Object[] otherKey) {
+      return new SeekBounds(from == null ? null : FetchFromIndexStep.withOtherNumbers(from, key, otherKey), fromIncluded,
+          to == null ? null : FetchFromIndexStep.withOtherNumbers(to, key, otherKey), toIncluded, rangeSlot);
     }
 
     /** Whether the two select the same keys because they hold the same bounds. */

@@ -225,17 +225,17 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     return EqualNumberKeys.of((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, keys);
   }
 
-  /** Whether a lookup of {@code keys} can find, under one text, records of other numbers, see {@link #holdsNumbersOf}. */
+  /** Whether a lookup of {@code keys} can find, under one text, records of other numbers, see {@link #numbersOf}. */
   public boolean mayFindOtherNumbers(final Object[] keys) {
     return keys != null && EqualNumberKeys.mayFindOtherNumbers((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, keys);
   }
 
   /**
    * Whether the record a lookup of {@code keys} found holds the large numbers of it, compared by {@code equality} (the value of the record
-   * first), and not another number with the same text (issue #16338).
+   * first), or others with the same text (issue #16338).
    */
-  public boolean holdsNumbersOf(final RID rid, final Object[] keys, final BiPredicate<Object, Object> equality) {
-    return EqualNumberKeys.holdsNumbersOf((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, rid, keys, equality);
+  public EqualNumberKeys.SoughtNumbers numbersOf(final RID rid, final Object[] keys, final BiPredicate<Object, Object> equality) {
+    return EqualNumberKeys.numbersOf((DatabaseInternal) type.getSchema().getEmbedded().getDatabase(), this, rid, keys, equality);
   }
 
   /**
