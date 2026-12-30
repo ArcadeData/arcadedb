@@ -18,15 +18,28 @@
  */
 package com.arcadedb.server.ha.raft;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.RID;
+import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.SubMillisKeys;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.FullTextIndexMetadata;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
+import java.util.Date;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -47,6 +60,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * every peer advertises the capability the deltas flow again, with no operator step.</li>
  * <li><b>#10856</b>: while a peer has not advertised {@link PeerCapabilities#FIXED_WIDTH_FLOAT_ARRAYS} the leader writes a float
  * array in the varint form every build reads, and the fixed-width form once every peer advertises it.</li>
+ * <li><b>#16367</b>: with a Date as the date-time class, while a peer has not advertised {@link PeerCapabilities#SUB_MILLIS_KEYS} a new
+ * or rebuilt index keeps the DATETIME_MICROS keys cut to milliseconds that every build writes, and gets the full ones from a rebuild
+ * once every peer advertises it.</li>
  * </ul>
  * Why these share a cluster: both tests move the replica's advertisement in the SAME direction (nothing, then
  * {@link PeerCapabilities#LOCAL}, which is what {@code RaftHAServer} advertises from boot), and {@link #restoreAdvertisements()}
@@ -225,5 +241,79 @@ class HaMixedVersionIT extends SharedClusterRaftHATest {
     for (int i = 0; i < DIM; i++)
       vector[i] = (float) Math.sin(seed * 31 + i) / 16;
     return vector;
+  }
+
+  // ------------------------------------------------------------------ sub-millisecond index keys (#16367)
+
+  /**
+   * Issue #16367.
+   * <p>
+   * A build before #16039 cuts the keys it writes to milliseconds and does not know the marker that says an index keeps every digit, so
+   * the pages of one index would hold both forms.
+   */
+  @ParameterizedTest(name = "{0}")
+  @ValueSource(strings = { "NOTUNIQUE", "UNIQUE", "UNIQUE_HASH" })
+  void anIndexKeepsTheCutKeysUntilEveryPeerWritesTheFullOnes(final String index) {
+    final String typeName = uniqueName("Event");
+    final int leaderIndex = findLeaderIndex();
+    assertThat(leaderIndex).as("A Raft leader must be elected").isGreaterThanOrEqualTo(0);
+    final int replicaIndex = leaderIndex == 0 ? 1 : 0;
+    final Database leader = getServerDatabase(leaderIndex, getDatabaseName());
+    final RaftHAServer leaderRaft = raftServerOf(leaderIndex);
+
+    GlobalConfiguration.DATE_TIME_IMPLEMENTATION.setValue(Date.class);
+    try {
+      final Set<String> older = new HashSet<>(PeerCapabilities.LOCAL);
+      older.remove(PeerCapabilities.SUB_MILLIS_KEYS);
+      raftServerOf(replicaIndex).setAdvertisedCapabilities(older);
+      Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(250, TimeUnit.MILLISECONDS)
+          .until(() -> !leaderRaft.peersMissingCapability(PeerCapabilities.SUB_MILLIS_KEYS).isEmpty());
+
+      leader.command("sql", "CREATE DOCUMENT TYPE " + typeName + " BUCKETS 2").close();
+      leader.command("sql", "CREATE PROPERTY " + typeName + ".v DATETIME_MICROS").close();
+      leader.command("sql", "CREATE INDEX ON " + typeName + " (v) " + index).close();
+      final LocalDateTime value = LocalDateTime.parse("2026-01-01T10:00:00.123456");
+      leader.transaction(() -> leader.newDocument(typeName).set("v", value).save());
+      assertKeys(typeName, false, value);
+      final Index manual = leader.getSchema().buildManualIndex(typeName + "_manual", new Type[] { Type.DATETIME_MICROS })
+          .withType("UNIQUE_HASH".equals(index) ? Schema.INDEX_TYPE.HASH : Schema.INDEX_TYPE.LSM_TREE).withUnique(true).create();
+      assertThat(((IndexInternal) manual).toJSON().getBoolean(SubMillisKeys.MARKER, false)).as("a manual index").isFalse();
+
+      // a rebuild during the roll writes the old form again
+      leader.command("sql", "REBUILD INDEX `" + typeName + "[v]`").close();
+      assertKeys(typeName, false, value);
+
+      // The rolling upgrade finishes
+      raftServerOf(replicaIndex).setAdvertisedCapabilities(PeerCapabilities.LOCAL);
+      Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(250, TimeUnit.MILLISECONDS)
+          .until(() -> leaderRaft.peersMissingCapability(PeerCapabilities.SUB_MILLIS_KEYS).isEmpty());
+      assertKeys(typeName, false, value);
+      leader.command("sql", "REBUILD INDEX `" + typeName + "[v]`").close();
+      assertKeys(typeName, true, value);
+    } finally {
+      GlobalConfiguration.DATE_TIME_IMPLEMENTATION.reset();
+    }
+  }
+
+  /** On every node: the marker of each bucket index, the key on the pages, and the record found by its value. */
+  private void assertKeys(final String typeName, final boolean full, final LocalDateTime value) {
+    for (int i = 0; i < getServerCount(); i++)
+      waitForReplicationIsCompleted(i);
+    for (int i = 0; i < getServerCount(); i++) {
+      final TypeIndex typeIndex = getServerDatabase(i, getDatabaseName()).getSchema().getType(typeName).getIndexesByProperties("v").getFirst();
+      assertThat(typeIndex.getIndexesOnBuckets()).as("server %d", i).hasSize(2)
+          .allMatch(onBucket -> onBucket.toJSON().getBoolean(SubMillisKeys.MARKER, false) == full);
+      assertThat(typeIndex.get(new Object[] { value }).hasNext()).as("server %d finds the value", i).isTrue();
+
+      // read with a class no index cuts, so the key asked is the key on the pages
+      GlobalConfiguration.DATE_TIME_IMPLEMENTATION.setValue(LocalDateTime.class);
+      try {
+        assertThat(typeIndex.get(new Object[] { value }).hasNext()).as("server %d holds the full key", i).isEqualTo(full);
+        assertThat(typeIndex.get(new Object[] { value.truncatedTo(ChronoUnit.MILLIS) }).hasNext()).as("server %d holds the cut key", i)
+            .isEqualTo(!full);
+      } finally {
+        GlobalConfiguration.DATE_TIME_IMPLEMENTATION.setValue(Date.class);
+      }
+    }
   }
 }

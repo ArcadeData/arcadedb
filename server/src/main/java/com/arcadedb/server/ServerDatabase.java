@@ -239,6 +239,11 @@ public class ServerDatabase implements DatabaseInternal {
   }
 
   @Override
+  public boolean canKeepSubMillisKeys() {
+    return current().canKeepSubMillisKeys();
+  }
+
+  @Override
   public boolean isReplicated() {
     return current().isReplicated();
   }

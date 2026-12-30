@@ -87,6 +87,7 @@ import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexFactory;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.SubMillisKeys;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.columnar.ColumnarIndex;
 import com.arcadedb.index.columnar.ColumnarIndexFactoryHandler;
@@ -10725,6 +10726,8 @@ public class LocalSchema implements Schema {
         .withMetadata(metadata);
 
     final IndexInternal index = indexFactory.createIndex(builder);
+    SubMillisKeys.choose(index, propIndex != null ? propIndex : type.getPolymorphicIndexByProperties(Arrays.asList(propertyNames), indexType),
+        database);
 
     // Copy collation settings from builder metadata to the index
     if (metadata != null && metadata.collations != null)

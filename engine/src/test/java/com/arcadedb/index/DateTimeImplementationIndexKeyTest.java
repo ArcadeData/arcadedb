@@ -179,6 +179,30 @@ class DateTimeImplementationIndexKeyTest extends TestHelper {
     assertCounts("v > ?", 1, LocalDateTime.parse("2026-01-01T10:00:00.123400"));
   }
 
+  /**
+   * Issue #16367.
+   * <p>
+   * A bucket added to the type of an index that still cuts its keys gets a bucket index that cuts them too: with one of each, the check of a
+   * UNIQUE index looked the cut key of one bucket up among the full keys of the other and let the duplicate in.
+   */
+  @ParameterizedTest(name = "{0}")
+  @CsvSource({ "UNIQUE", "UNIQUE_HASH", "NOTUNIQUE" })
+  void aBucketAddedToAnIndexOfAnOlderBuildCutsItsKeysToo(final String index) throws Exception {
+    declare("java.util.Date", "DATETIME_MICROS", index);
+    reopenWithout(SubMillisKeys.MARKER);
+    database.command("sql", "ALTER TYPE Indexed BUCKET +indexed_added").close();
+    assertThat(markers()).hasSizeGreaterThan(1).containsOnly(false);
+
+    final LocalDateTime value = LocalDateTime.parse("2026-01-01T10:00:00.123456");
+    database.transaction(() -> database.newDocument("Indexed").set("id", 1).set("v", value).save("indexed_added"));
+    if (!"NOTUNIQUE".equals(index))
+      assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "INSERT INTO Indexed SET id = 2, v = ?", value).close()))
+          .isInstanceOf(DuplicatedKeyException.class);
+
+    database.command("sql", "REBUILD INDEX `" + typeIndex().getName() + "`").close();
+    assertThat(markers()).containsOnly(true);
+  }
+
   private void assertUpdateRemovesTheKeyOfItsTransaction(final String implementation) {
     final ZonedDateTime newYork = ZonedDateTime.parse("2026-02-01T05:00-05:00[America/New_York]");
     database.transaction(() -> {
