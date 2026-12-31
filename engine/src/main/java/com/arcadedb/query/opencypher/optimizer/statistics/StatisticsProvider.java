@@ -677,6 +677,43 @@ public class StatisticsProvider {
   }
 
   /**
+   * The number of relationships of a type one expansion reads from a vertex of {@code boundVertexLabel}: the edges of the type
+   * over the vertices of that label, so a hop out of the one hub of a label that holds every edge of the type costs what it does,
+   * where {@link #getAverageDegree} - the edges over both ends' vertices - gives a hub and a leaf the same degree (issue #13588: a tag
+   * that holds most of the interest edges, and persons with 5 interests each, both have the mean degree 10).
+   * <p>
+   * Every edge of the type is taken to leave or reach a vertex of {@code boundLabels}; an undirected hop between two
+   * vertices of the same labels reads each edge from both of them. Falls back to {@link #getAverageDegree} when the bound end has
+   * no label or no vertex, and is at least 1 otherwise.
+   *
+   * @param relationshipType name of the edge type
+   * @param boundLabels      the label alternatives of the vertex the expansion starts from, empty for a node with no label
+   * @param farLabels        the label alternatives of the vertex it reaches, empty for a node with no label
+   * @param undirected       whether the hop is written without a direction
+   */
+  public double getExpansionDegree(final String relationshipType, final List<String> boundLabels, final List<String> farLabels,
+      final boolean undirected) {
+    final String boundKey = labelsKey(boundLabels);
+    final String farKey = labelsKey(farLabels);
+    final String cacheKey = "from:" + relationshipType + ":" + boundKey + ":" + farKey + ":" + undirected;
+    final Double cached = averageDegreeCache.get(cacheKey);
+    if (cached != null)
+      return cached;
+
+    final double degree;
+    final long bound = currentVertexTypeCount(boundLabels);
+    if (bound == 0 || !(database.getSchema().getTypeOrNull(relationshipType) instanceof EdgeType))
+      degree = getAverageDegree(relationshipType, boundLabels, farLabels);
+    else {
+      final long edges = database.countType(relationshipType, true);
+      final double reads = undirected && boundKey.equals(farKey) ? 2.0 : 1.0;
+      degree = edges == 0 ? 0.0 : Math.max(1.0, reads * edges / bound);
+    }
+    averageDegreeCache.put(cacheKey, degree);
+    return degree;
+  }
+
+  /**
    * Calculates average degree for a relationship type.
    */
   private double calculateAverageDegree(
