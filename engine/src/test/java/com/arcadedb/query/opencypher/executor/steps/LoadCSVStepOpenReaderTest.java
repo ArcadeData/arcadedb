@@ -22,7 +22,6 @@ import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.io.BufferedReader;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -84,9 +83,9 @@ class LoadCSVStepOpenReaderTest {
   void aPlainStreamIsHandedToTheReaderStillOpen() throws IOException {
     final TrackingInputStream raw = new TrackingInputStream("id,name\n1,alice\n".getBytes(StandardCharsets.UTF_8));
 
-    try (final BufferedReader reader = LoadCSVStep.decompressingReader("file:///data.csv", raw)) {
+    try (final CsvLineReader reader = LoadCSVStep.decompressingReader("file:///data.csv", raw)) {
       assertThat(raw.closed).as("the success path must hand the caller a usable reader").isFalse();
-      assertThat(reader.readLine()).isEqualTo("id,name");
+      assertThat(reader.readLine(Integer.MAX_VALUE)).isEqualTo("id,name");
     }
 
     // Closing the reader is what closes the underlying stream, as before.

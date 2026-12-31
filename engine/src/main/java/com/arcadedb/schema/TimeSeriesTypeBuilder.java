@@ -557,6 +557,7 @@ public class TimeSeriesTypeBuilder {
     // never appears on followers ("Type 'x' was not found") - issue #4382. On a standalone database
     // recordFileChanges simply runs the callback and persists the schema.
     schema.recordFileChanges(() -> {
+      type.publishDropsInTheWay();
       final DatabaseInternal db = databaseInternal.getWrappedDatabaseInstance();
       final OwnTransaction tx = OwnTransaction.begin(db);
       try {
@@ -572,7 +573,7 @@ public class TimeSeriesTypeBuilder {
       // Register the type with the schema only after successful engine initialization
       schema.registerType(type);
       return null;
-    });
+    }, () -> SchemaDocumentSize.TYPE_SIZE + SchemaValueSize.ofEntry(typeName, type.toJSON()));
 
     // Schedule automatic retention/downsampling if policies are defined
     schema.getTimeSeriesMaintenanceScheduler().schedule(databaseInternal, type);

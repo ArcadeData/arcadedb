@@ -39,13 +39,19 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ClusterCapabilityNotReadyException;
 import com.arcadedb.server.DatabaseAlreadyExistsException;
+import com.arcadedb.server.ErrorConcealment;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.ServerPlugin;
 import com.arcadedb.server.http.HttpAuthSession;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.security.DatabaseUserContext;
+import com.arcadedb.server.security.SecurityGroupsNotMergeableException;
+import com.arcadedb.server.security.SecurityImportIncompleteException;
+import com.arcadedb.server.security.SecurityImportMode;
+import com.arcadedb.server.security.SecurityImportResult;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.server.security.UserAlreadyExistsException;
@@ -56,10 +62,12 @@ import io.grpc.StatusException;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 
+import java.net.SocketAddress;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 /**
@@ -449,8 +457,9 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
       // This reproduces the ACCESS-CONTROL half of checkAuthorizationOnDatabase and not its other half,
       // which binds the authenticated principal onto the database's DatabaseContext so the engine's
       // per-type ACL layer enforces (GHSA-c23x-pqcj-7hfm). Safe here, and only here, because progress is
-      // answered from the OperationProgressRegistry: no database is opened, no record or type is read, so
-      // there is no per-type decision for a bound principal to inform. DO NOT copy this shape into a gRPC
+      // answered from the OperationProgressRegistry: no database is opened and no record is read, and
+      // the one per-type decision progress needs is taken by getProgress(), which is given the user. DO NOT
+      // copy this shape into a gRPC
       // handler that touches data - that handler needs the binding too, or it reopens that advisory.
       //
       // The null arm is unreachable today - authenticate() either returns a user or throws - and is kept
@@ -462,7 +471,7 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
             "User '" + user.getName() + "' is not allowed to access database '" + database + "'");
 
       final GetProgressResponse.Builder builder = GetProgressResponse.newBuilder();
-      for (final OperationProgress operation : controlPlane.getProgress(database))
+      for (final OperationProgress operation : controlPlane.getProgress(database, user))
         builder.addOperations(toProgressInfo(operation));
       return builder.build();
     });
@@ -670,6 +679,100 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
     });
   }
 
+  // ------------------------------------------------------------------------------------
+  // Security: export and import
+  // ------------------------------------------------------------------------------------
+
+  @Override
+  public void exportSecurity(final ExportSecurityRequest req, final StreamObserver<ExportSecurityResponse> resp) {
+    respond(resp, "exportSecurity",
+        () -> securityDocumentCall("export", "ExportSecurity", req.getCredentials(), "", () -> {
+          final JSONObject document = controlPlane.exportSecurity();
+          return new Audited<>(ExportSecurityResponse.newBuilder().setDocumentJson(document.toString()).build(),
+              SecurityImportResult.describeExported(document));
+        }));
+  }
+
+  @Override
+  public void importSecurity(final ImportSecurityRequest req, final StreamObserver<ImportSecurityResponse> resp) {
+    final String mode = req.getMode().isEmpty() ? null : req.getMode();
+    respond(resp, "importSecurity", () -> securityDocumentCall("import", "ImportSecurity", req.getCredentials(),
+        ", mode " + SecurityImportMode.describe(mode) + ", includeRoot " + req.getIncludeRoot(), () -> {
+          final SecurityImportResult result = controlPlane.importSecurity(parseSecurityDocument(req.getDocumentJson()), mode,
+              req.getIncludeRoot());
+          return new Audited<>(ImportSecurityResponse.newBuilder().setUsers(result.users()).setGroups(result.groups())
+              .setApiTokens(result.apiTokens()).build(),
+              SecurityImportResult.describeCompleted(result.users(), result.groups(), result.apiTokens()));
+        }));
+  }
+
+  /** The answer of a call on the security document, and how the log line names it. */
+  private record Audited<T>(T response, String description) {
+  }
+
+  /**
+   * The guards and the log line of the export and the import of the security document (issue #15716): one line for every call
+   * that reaches the RPC, refused ones included, which says nothing the document or a problem with it says. The counterpart of
+   * {@code AbstractSecurityDocumentHandler} on HTTP, where a follower forwards the call that it refuses here.
+   */
+  private <T> T securityDocumentCall(final String request, final String rpc, final DatabaseCredentials credentials,
+      final String options, final Supplier<Audited<T>> body) throws StatusException {
+    // What the log line says when the step that follows is the one that ends the call
+    String outcome = "refused (not authenticated)";
+    // The name the call claims, until the server knows whose it is
+    String userName = credentials.getUsername();
+    try {
+      final ServerSecurityUser user = authenticate(credentials);
+      userName = user.getName();
+      outcome = "refused (not root)";
+      requireServerAdmin(user);
+      outcome = "refused (transport)";
+      requireTransportSafeFor("transfer the security document", "call " + rpc);
+      outcome = "refused (not leader)";
+      requireLeader(rpc);
+
+      outcome = "failed";
+      final Audited<T> result = body.get();
+      outcome = result.description();
+      return result.response();
+    } catch (final IllegalArgumentException e) {
+      outcome = "refused (bad request)";
+      throw e;
+    } catch (final ClusterCapabilityNotReadyException e) {
+      outcome = "refused (cluster not ready)";
+      throw e;
+    } catch (final SecurityGroupsNotMergeableException e) {
+      outcome = "refused (groups in force not mergeable)";
+      // HTTP's 409 (issue #16287): nothing was changed and the same request fails again, so neither the UNAVAILABLE of an
+      // incomplete import, which a client sends again, nor the INVALID_ARGUMENT of a document that cannot be imported. Answered
+      // here because toStatus has no arm for it and would conceal, as INTERNAL, the sentence that names the entries to correct
+      throw Status.FAILED_PRECONDITION.withDescription(e.getMessage()).asException();
+    } catch (final SecurityImportIncompleteException e) {
+      outcome = "incomplete (applied " + e.applied() + ", unconfirmed " + e.unconfirmed() + ", not applied " + e.notApplied()
+          + ")";
+      // Answered here and not by toStatus, which reads the whole cause chain: a leadership lost halfway would answer a redirect
+      // and lose what was applied. Named by its class, so no client takes it for a lost connection (issue #10143)
+      final Metadata trailers = new Metadata();
+      trailers.put(GrpcErrorMapper.EXCEPTION_CLASS_KEY, SecurityImportIncompleteException.class.getName());
+      throw Status.UNAVAILABLE.withDescription(e.getMessage()).asException(trailers);
+    } finally {
+      final SocketAddress peer = GrpcTransportSecurityInterceptor.PEER_ADDRESS_KEY.get();
+      LogManager.instance().log(this, Level.INFO, "Security %s %s: user '%s', remote address %s%s", request, outcome,
+          ErrorConcealment.printable(userName), ErrorConcealment.printable(String.valueOf(peer)), options);
+    }
+  }
+
+  /** Never quotes the document in a refusal, as {@link #parseDocument} does: it holds password hashes. */
+  private static JSONObject parseSecurityDocument(final String json) {
+    if (json.isBlank())
+      throw new IllegalArgumentException("'document_json' is required: the document ExportSecurity returns");
+    try {
+      return new JSONObject(json);
+    } catch (final JSONException e) {
+      throw new IllegalArgumentException("'document_json' must be a JSON object: the document ExportSecurity returns");
+    }
+  }
+
   /**
    * Projects one stored token document onto the wire message. It names every field it copies, so a
    * field later added to the stored document - the plaintext token is already one such field on the
@@ -714,14 +817,19 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
    * stops tokens being minted rather than stopping them being protected.
    */
   static void requireTransportSafeForSecrets() throws StatusException {
+    requireTransportSafeFor("return API token material", "issue the token");
+  }
+
+  /** {@link #requireTransportSafeForSecrets()} for other secrets: {@code refused} and {@code retry} word the refusal. */
+  private static void requireTransportSafeFor(final String refused, final String retry) throws StatusException {
     // Names the trusted-proxy setting because an operator behind a TLS-terminating proxy is reading this
     // message to find out why the mint is refused, and the proxy is the one thing they cannot fix by
     // reconnecting (issue #7821). The forwarded hint is there because a proto-less element refuses the mint even
     // when x-forwarded-proto reports https (issue #7822), which is not what an operator would guess.
     if (!Boolean.TRUE.equals(GrpcTransportSecurityInterceptor.SECRET_SAFE_TRANSPORT_KEY.get()))
       throw Status.FAILED_PRECONDITION.withDescription(
-              "Refusing to return API token material over an unprotected transport. Enable gRPC TLS "
-                  + "(arcadedb.grpc.tls.enabled), issue the token from a client on the loopback interface, or list "
+              "Refusing to " + refused + " over an unprotected transport. Enable gRPC TLS "
+                  + "(arcadedb.grpc.tls.enabled), " + retry + " from a client on the loopback interface, or list "
                   + "the reverse proxy that terminates TLS in front of this server in "
                   + GlobalConfiguration.SERVER_API_TOKEN_TRUSTED_PROXIES.getKey()
                   + " and have it send the x-forwarded-proto or forwarded (RFC 7239) metadata. If the call carries "

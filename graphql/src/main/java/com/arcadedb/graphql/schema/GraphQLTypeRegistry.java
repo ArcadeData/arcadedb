@@ -38,29 +38,37 @@ import java.util.Map;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 final class GraphQLTypeRegistry {
-  static final GraphQLTypeRegistry EMPTY = new GraphQLTypeRegistry(Collections.emptyMap());
+  static final GraphQLTypeRegistry EMPTY = new GraphQLTypeRegistry(Collections.emptyMap(), null);
 
   private static final String QUERY_TYPE = "Query";
 
   private final Map<String, ObjectTypeDefinition> types;
   private final ObjectTypeDefinition              queryDefinition;
+  private final GraphQLDeclarer                   queryDeclarer;
 
-  private GraphQLTypeRegistry(final Map<String, ObjectTypeDefinition> types) {
+  private GraphQLTypeRegistry(final Map<String, ObjectTypeDefinition> types, final GraphQLDeclarer queryDeclarer) {
     this.types = types;
+    this.queryDeclarer = queryDeclarer;
     this.queryDefinition = types.get(QUERY_TYPE);
   }
 
   /**
    * The registry with {@code definitions} declared on top of this one, in order, a later declaration of a name replacing the
    * earlier one; this registry when there is nothing to declare.
+   *
+   * @param declarer who declares them, null when no user is bound
    */
-  GraphQLTypeRegistry with(final List<ObjectTypeDefinition> definitions) {
+  GraphQLTypeRegistry with(final List<ObjectTypeDefinition> definitions, final GraphQLDeclarer declarer) {
     if (definitions.isEmpty())
       return this;
     final Map<String, ObjectTypeDefinition> next = new HashMap<>(types);
-    for (final ObjectTypeDefinition definition : definitions)
+    GraphQLDeclarer nextQueryDeclarer = queryDeclarer;
+    for (final ObjectTypeDefinition definition : definitions) {
       next.put(definition.getName(), definition);
-    return new GraphQLTypeRegistry(Collections.unmodifiableMap(next));
+      if (QUERY_TYPE.equals(definition.getName()))
+        nextQueryDeclarer = declarer;
+    }
+    return new GraphQLTypeRegistry(Collections.unmodifiableMap(next), nextQueryDeclarer);
   }
 
   ObjectTypeDefinition get(final String name) {
@@ -70,6 +78,13 @@ final class GraphQLTypeRegistry {
   /** The {@code Query} root type, or null when the SDL declares none. */
   ObjectTypeDefinition getQueryDefinition() {
     return queryDefinition;
+  }
+
+  /**
+   * Who declared the {@code Query} root type, the only one whose fields run a statement of their own, or null when no user was bound.
+   */
+  GraphQLDeclarer getQueryDeclarer() {
+    return queryDeclarer;
   }
 
   boolean isObjectType(final String name) {

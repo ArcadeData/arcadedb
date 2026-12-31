@@ -60,6 +60,9 @@ class UnavailableUniqueIndexTest extends TestHelper {
     reopenDatabase();
 
     assertThat(schema().getUnavailableUniqueIndexNames()).isEmpty();
+
+    // repaired, or the CHECK DATABASE run after every test reports it (issue #16253)
+    database.command("sql", "CHECK DATABASE FIX").close();
   }
 
   @Test

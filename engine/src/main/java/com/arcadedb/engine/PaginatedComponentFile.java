@@ -34,6 +34,7 @@ import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.spi.AbstractInterruptibleChannel;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
@@ -496,6 +497,8 @@ public class PaginatedComponentFile extends ComponentFile {
    * To change only the component name and keep the {@code .fileId.pageSize.vVersion.ext} tail, call
    * {@link #renameComponent(String)}: this method cannot infer where the component name ends, and every heuristic
    * for doing so is wrong for a name that itself contains the delimiter being searched for.
+   * <p>
+   * A failure leaves the file open under its former name, moved back there when it had moved already (issue #15871).
    */
   public void rename(final String newFileName) throws IOException {
     channelLock.writeLock().lock();
@@ -511,20 +514,30 @@ public class PaginatedComponentFile extends ComponentFile {
         newFile = new File(newFileName);
       else
         newFile = new File(osFile.getParentFile(), newFileName);
+      // open() takes the path it is given over the former one before it can fail
+      final String formerFilePath = filePath;
+      final Path formerPath = osFile.getAbsoluteFile().toPath();
+      final Path newPath = newFile.getAbsoluteFile().toPath();
+      boolean moved = false;
       try {
-        Files.move(osFile.getAbsoluteFile().toPath(), newFile.getAbsoluteFile().toPath(), StandardCopyOption.ATOMIC_MOVE);
+        Files.move(formerPath, newPath, StandardCopyOption.ATOMIC_MOVE);
+        moved = true;
         // THE NEW NAME IS A METADATA CHANGE THE NEXT SYNC HAS TO PERSIST (ISSUE #8626)
         raiseSyncState(SYNC_METADATA);
         open(newFile.getAbsolutePath(), mode);
-      } catch (Exception e) {
+      } catch (final Exception e) {
         try {
-          open(filePath, mode);
+          if (moved) {
+            closeChannel();
+            Files.move(newPath, formerPath, StandardCopyOption.ATOMIC_MOVE);
+          }
+          open(formerFilePath, mode);
         } catch (final IOException | RuntimeException reopen) {
-          // NEITHER NAME OPENS: THE FILE IS CLOSED NOW, AND SAYS SO
+          // THE FILE OPENS UNDER NEITHER NAME, OR COULD NOT GO BACK: IT IS CLOSED NOW, AND SAYS SO
           this.open = false;
           e.addSuppressed(reopen);
         }
-        throw new IOException("Error renaming file " + filePath + " to " + newFile.getAbsolutePath(), e);
+        throw new IOException("Error renaming file " + formerFilePath + " to " + newFile.getAbsolutePath(), e);
       }
     } finally {
       channelLock.writeLock().unlock();
@@ -542,7 +555,12 @@ public class PaginatedComponentFile extends ComponentFile {
     if (newComponentName.indexOf(File.separatorChar) > -1 || newComponentName.indexOf('/') > -1)
       throw new IOException("Component name '" + newComponentName + "' cannot contain a path separator");
 
-    rename(newComponentName + "." + fileId + "." + pageSize + ".v" + version + "." + fileExtension);
+    rename(fileNameOfComponent(newComponentName));
+  }
+
+  /** The name this file carries, or would carry, under the component name {@code componentName}: the name with the tail of this file. */
+  public String fileNameOfComponent(final String componentName) {
+    return componentName + "." + fileId + "." + pageSize + ".v" + version + "." + fileExtension;
   }
 
   @Override
@@ -552,6 +570,20 @@ public class PaginatedComponentFile extends ComponentFile {
       return channelSize();
     } finally {
       channelLock.readLock().unlock();
+    }
+  }
+
+  /**
+   * The length of the file while no page is being appended to it: waits for the append in progress, if any. {@link #getSize()} can be
+   * asked in the middle of one, when the file ends with a part of the page that the flush thread is writing, so a caller that takes a
+   * partial last page for damage has to ask here.
+   */
+  public long getSizeBetweenAppends() throws IOException {
+    extendLock.lock();
+    try {
+      return getSize();
+    } finally {
+      extendLock.unlock();
     }
   }
 
@@ -582,9 +614,9 @@ public class PaginatedComponentFile extends ComponentFile {
     try {
       final CRC32 crc = new CRC32();
 
-      final ByteBuffer buffer = ByteBuffer.allocate(getPageSize());
-
       final long totalPages = channelSize() / pageSize;
+      // An empty file needs no page buffer
+      final ByteBuffer buffer = ByteBuffer.allocate(totalPages > 0 ? getPageSize() : 0);
       for (int i = 0; i < totalPages; i++) {
         final long pos = pageSize * (long) i;
         boolean complete;
@@ -597,11 +629,8 @@ public class PaginatedComponentFile extends ComponentFile {
         if (!complete)
           throw new IOException("Unexpected EOF calculating checksum at page " + i + " of file '" + getFileName() + "'");
 
-        buffer.rewind();
-        for (int j = 0; j < pageSize; j++) {
-          final int read = buffer.get(j);
-          crc.update(read);
-        }
+        // The whole page in one call: CRC32 is an intrinsic over an array, where one call per byte is not
+        crc.update(buffer.array(), 0, pageSize);
       }
 
       return crc.getValue();

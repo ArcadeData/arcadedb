@@ -43,9 +43,14 @@ public final class LegacyKeyIndexes {
    * keys are all canonical. The next open reads every LSM_TREE index as one that may hold old spellings.
    */
   public static void forgetCanonicalKeys(final String databasePath) throws IOException {
-    final int removed = rewriteIndexEntries(databasePath, false);
+    forgetMarker(databasePath, LSMTreeIndex.CANONICAL_KEYS);
+  }
+
+  /** Rewrites the schema file of a CLOSED database as a build that did not know {@code marker} left it: no index entry carries it. */
+  public static void forgetMarker(final String databasePath, final String marker) throws IOException {
+    final int removed = rewriteIndexEntries(databasePath, marker, false);
     // the scan reached the entries the marker is written into
-    assertThat(removed).as("LSM_TREE schema entries carrying '%s'", LSMTreeIndex.CANONICAL_KEYS).isPositive();
+    assertThat(removed).as("schema entries carrying '%s'", marker).isPositive();
   }
 
   /**
@@ -53,11 +58,12 @@ public final class LegacyKeyIndexes {
    * compaction renamed the index file is: the next open finds the file under no entry and links it to the entry of its bucket.
    */
   public static void forgetCanonicalKeysAndFileNames(final String databasePath) throws IOException {
-    final int renamed = rewriteIndexEntries(databasePath, true);
+    final int renamed = rewriteIndexEntries(databasePath, LSMTreeIndex.CANONICAL_KEYS, true);
     assertThat(renamed).as("LSM_TREE schema entries renamed").isPositive();
   }
 
-  private static int rewriteIndexEntries(final String databasePath, final boolean renameEntries) throws IOException {
+  private static int rewriteIndexEntries(final String databasePath, final String marker, final boolean renameEntries)
+      throws IOException {
     final File schemaFile = new File(databasePath, LocalSchema.SCHEMA_FILE_NAME);
     final JSONObject root = new JSONObject(Files.readString(schemaFile.toPath()));
     final JSONObject types = root.getJSONObject("types", null);
@@ -70,7 +76,7 @@ public final class LegacyKeyIndexes {
         final List<String> names = new ArrayList<>(indexes.keySet());
         for (final String indexName : names) {
           final JSONObject entry = indexes.getJSONObject(indexName);
-          final boolean hadMarker = entry.remove(LSMTreeIndex.CANONICAL_KEYS) != null;
+          final boolean hadMarker = entry.remove(marker) != null;
           if (renameEntries) {
             // "<bucket>_<timestamp>": the same bucket prefix, a timestamp no file has
             indexes.remove(indexName);

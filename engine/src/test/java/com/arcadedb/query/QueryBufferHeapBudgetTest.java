@@ -338,6 +338,8 @@ class QueryBufferHeapBudgetTest extends TestHelper {
     }
     assertThat(countRows("opencypher", "MATCH (p:P) WHERE p.f = 1 RETURN p")).as("rolled back").isZero();
 
+    // The rows and the records the transaction updates share the budget
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(baseline / MB + 64);
     database.transaction(() -> database.command("opencypher", query).close());
     assertThat(countRows("opencypher", "MATCH (p:P) WHERE p.f = 1 RETURN p")).isEqualTo(ROWS);
     assertThat(QueryHeapBudget.getReservedBytes()).isLessThanOrEqualTo(baseline);
@@ -387,7 +389,7 @@ class QueryBufferHeapBudgetTest extends TestHelper {
     assertThat(QueryHeapBudget.getReservedBytes()).isLessThanOrEqualTo(baseline);
   }
 
-  // Regression: #8591
+  // Regression: #8591, #15846
   @Test
   void concurrentQueriesCannotHoldMoreThanTheBudget() throws Exception {
     final String query = "SELECT FROM Doc ORDER BY name";
@@ -398,6 +400,7 @@ class QueryBufferHeapBudgetTest extends TestHelper {
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue((baseline + 5 * single / 2) / MB + 1);
 
     final int threads = 6;
+    final CountDownLatch firstTried = new CountDownLatch(1);
     final CountDownLatch holding = new CountDownLatch(threads);
     final AtomicInteger completed = new AtomicInteger();
     final AtomicInteger refused = new AtomicInteger();
@@ -409,6 +412,7 @@ class QueryBufferHeapBudgetTest extends TestHelper {
         try (final ResultSet rs = database.query("sql", query)) {
           // THE FIRST ROW SORTS THE WHOLE BUFFER: EVERY QUERY THAT GOT ITS SHARE HOLDS IT UNTIL ALL OF THEM TRIED
           rs.hasNext();
+          firstTried.countDown();
           holding.countDown();
           counted = true;
           holding.await(30, TimeUnit.SECONDS);
@@ -424,11 +428,19 @@ class QueryBufferHeapBudgetTest extends TestHelper {
         } catch (final Throwable e) {
           unexpected.add(e);
         } finally {
+          firstTried.countDown();
           if (!counted)
             holding.countDown();
         }
       });
       workers[t].start();
+      // A QUERY RESERVES ITS SHARE STEP BY STEP AND IS REFUSED WITHOUT WAITING, SO QUERIES THAT ALL GROW TOGETHER CAN ALL BE
+      // REFUSED, EACH HOLDING A PART OF THE BUDGET. THE FIRST ONE GETS ITS WHOLE SHARE BEFORE THE OTHERS COMPETE FOR THE REST
+      if (t == 0) {
+        assertThat(firstTried.await(60, TimeUnit.SECONDS)).as("the first query tried").isTrue();
+        assertThat(unexpected).isEmpty();
+        assertThat(refused.get()).as("the first query, alone, got its whole share").isZero();
+      }
     }
     for (final Thread worker : workers) {
       worker.join(60_000);

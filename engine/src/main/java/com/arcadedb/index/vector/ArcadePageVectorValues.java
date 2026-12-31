@@ -21,6 +21,7 @@ package com.arcadedb.index.vector;
 import com.arcadedb.utility.VectorApiSupport;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.IndexMaintenanceReads;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
@@ -433,7 +434,7 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
         }
       }
 
-      final Record record = database.lookupByRID(rid, false);
+      final Record record = graphBuilding ? IndexMaintenanceReads.lookupByRID(database, rid) : database.lookupByRID(rid, false);
 
       final Document doc = (Document) record;
       final Object vectorObj = doc.get(vectorPropertyName);

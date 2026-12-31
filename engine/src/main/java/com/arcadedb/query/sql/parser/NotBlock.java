@@ -103,6 +103,11 @@ public class NotBlock extends BooleanExpression {
     return sub != null && sub.isCheapAndInfallible();
   }
 
+  @Override
+  public boolean keepsNoReferenceToTheRow() {
+    return sub != null && sub.keepsNoReferenceToTheRow();
+  }
+
   public BooleanExpression getSub() {
     return sub;
   }

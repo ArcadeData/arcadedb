@@ -334,6 +334,14 @@ class PluginApiSpecTest {
   }
 
   @Test
+  void transferLeaderDeclaresTheRefusalOfATargetTheLeaderDoesNotReach() {
+    // Issue #15637: a named target the leader has no recent contact with is refused 503 with nothing sent.
+    final Operation post = openAPI.getPaths().get("/api/v1/cluster/leader").getPost();
+    assertThat(post.getResponses().keySet()).contains("409", "503");
+    assertThat(post.getDescription()).contains("503");
+  }
+
+  @Test
   void transferLeaderRequestAcceptsOptionalTimeout() {
     // Correction: PostTransferLeaderHandler reads both 'peerId' and 'timeoutMs' from the body and
     // rejects any other field; the brief's schema declared only 'peerId', which would make a

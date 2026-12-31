@@ -1,3 +1,15 @@
+// The class an element of a vertex or edge type carries in the graph, and the one its style selector names. A type name is
+// free-form (`My Type`, `a.b`, `T:1`, `T[3]`, `it's`), and a Cytoscape class list is split on spaces and a selector reads
+// `.`, `:`, `[`, `#` and `>` as syntax, so the name itself cannot be the class: the elements of such a type matched none of
+// their type's style rules and were drawn in the default grey. The class is the name with every character that is not a
+// letter, a digit or `-` written as `_<hex code point>_`, behind a `t_` prefix that keeps it from meeting a class of the
+// graph's own (`physics-pinned`). The encoding is reversible, so two types never share a class.
+function graphTypeClass(type) {
+  let encoded = "";
+  for (const ch of String(type)) encoded += /[A-Za-z0-9-]/.test(ch) ? ch : "_" + ch.codePointAt(0).toString(16) + "_";
+  return "t_" + encoded;
+}
+
 var globalRenderedVerticesRID = {};
 var globalTotalEdges = 0;
 var globalSelected = null;
@@ -43,7 +55,7 @@ function renderGraph() {
     let rid = vertex["r"];
     if (rid == null) continue;
 
-    let v = { data: createVertex(vertex), classes: vertex["t"] };
+    let v = { data: createVertex(vertex), classes: graphTypeClass(vertex["t"]) };
     elements.push(v);
 
     globalRenderedVerticesRID[rid] = true;
@@ -58,7 +70,7 @@ function renderGraph() {
     let edge = globalResultset.edges[i];
     if (globalRenderedVerticesRID[edge.i] && globalRenderedVerticesRID[edge.o]) {
       // DISPLAY ONLY EDGES RELATIVE TO VERTICES THAT ARE PART OF THE GRAPH
-      elements.push({ data: createEdge(edge), classes: edge["t"] });
+      elements.push({ data: createEdge(edge), classes: graphTypeClass(edge["t"]) });
       ++globalTotalEdges;
     }
   }
@@ -197,7 +209,7 @@ function appendToGraph(newResult, options) {
     globalResultset.vertices.push(vertex);
     globalRenderedVerticesRID[rid] = true;
 
-    var definition = { group: "nodes", data: createVertex(vertex), classes: vertex["t"] };
+    var definition = { group: "nodes", data: createVertex(vertex), classes: graphTypeClass(vertex["t"]) };
     if (position != null) definition.position = { x: position.x, y: position.y };
     var node = globalCy.add([definition]);
     added.push(node[0]);
@@ -214,7 +226,7 @@ function appendToGraph(newResult, options) {
     assignProperties(edge);
 
     globalResultset.edges.push(edge);
-    globalCy.add([{ group: "edges", data: createEdge(edge), classes: edge["t"] }]);
+    globalCy.add([{ group: "edges", data: createEdge(edge), classes: graphTypeClass(edge["t"]) }]);
     ++globalTotalEdges;
   }
 
@@ -344,13 +356,13 @@ function commitPathPreview(preview) {
       else position = { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
       assignTypeColor(vertex.t);
       assignProperties(vertex);
-      nodes.push({ group: "nodes", data: createVertex(vertex), classes: vertex["t"], position: position });
+      nodes.push({ group: "nodes", data: createVertex(vertex), classes: graphTypeClass(vertex["t"]), position: position });
     }
     const connections = [];
     for (let i = 0; i < missingEdges.length; i++) {
       assignTypeColor(missingEdges[i].t);
       assignProperties(missingEdges[i]);
-      connections.push({ group: "edges", data: createEdge(missingEdges[i]), classes: missingEdges[i]["t"] });
+      connections.push({ group: "edges", data: createEdge(missingEdges[i]), classes: graphTypeClass(missingEdges[i]["t"]) });
     }
 
     graphOperationInBatch(function () {
@@ -575,7 +587,7 @@ function updateLabelsForType(type) {
   let maxAutoSize = nodeSize * 8;
   let isEdge = getOrCreateStyleTypeAttrib(type, "element") === "e";
 
-  globalCy.elements("." + type).forEach(function (ele) {
+  globalCy.elements("." + graphTypeClass(type)).forEach(function (ele) {
     let props = ele.data("properties");
     let label = resolveLabel(type, props || {});
     let fullLabel = resolveFullLabel(type, props || {});
@@ -590,7 +602,7 @@ function assignTypeColor(type) {
   // Preserve any color already set (either default or user override).
   if (getOrCreateStyleTypeAttrib(type, "shapeColor") != null) return;
 
-  let sidebarColor = typeof globalSidebarTypeColors !== "undefined" ? globalSidebarTypeColors[type] : null;
+  let sidebarColor = typeof globalSidebarTypeColors !== "undefined" ? ownProperty(globalSidebarTypeColors, type) : null;
   if (sidebarColor != null) {
     getOrCreateStyleTypeAttrib(type, "shapeColor", sidebarColor);
     if (getOrCreateStyleTypeAttrib(type, "labelColor") == null)
@@ -605,7 +617,7 @@ function assignTypeColor(type) {
 
 function assignProperties(element) {
   let type = element["t"];
-  let properties = globalGraphPropertiesPerType[type];
+  let properties = ownProperty(globalGraphPropertiesPerType, type);
   if (properties == null) {
     properties = {};
     globalGraphPropertiesPerType[type] = properties;
@@ -636,7 +648,7 @@ function assignStyles(styles) {
     if (labelSize == null) labelSize = 0.7;
 
     let style = {
-      selector: "." + type,
+      selector: "." + graphTypeClass(type),
       style: {
         width: shapeSize,
         height: shapeSize,
@@ -683,7 +695,7 @@ function assignStyles(styles) {
 
     styles.push(style);
     styles.push({
-      selector: "." + type + ":selected",
+      selector: "." + graphTypeClass(type) + ":selected",
       style: {
         "border-color": "red",
         "border-width": 5,
@@ -710,7 +722,7 @@ function setGraphStyles() {
       iconPosition = iconPosition.split(" ");
 
       nodeHtmlStyles.push({
-        query: "." + type,
+        query: "." + graphTypeClass(type),
         valign: iconPosition[0],
         halign: iconPosition[1],
         valignBox: "center",
@@ -779,14 +791,14 @@ function removeGraphElement(ele) {
 }
 
 /**
- * A RID as it can be embedded in a SQL statement, or null when it is not one.
+ * A RID as it can be embedded in a SQL statement, or null when it is not one. The one of a linked database has a third number (#15819).
  *
  * Every RID these builders receive comes from a Cytoscape node this Studio rendered from a server answer, so it
  * is already well formed - the check is here because the alternative to validating is concatenating whatever
  * reached the node data into a command, and a validated shape costs nothing on a path that runs once per click.
  */
 function sqlRid(rid) {
-  return typeof rid === "string" && /^#\d+:\d+$/.test(rid) ? rid : null;
+  return typeof rid === "string" && /^#\d+:\d+(:\d+)?$/.test(rid) ? rid : null;
 }
 
 /**
@@ -848,7 +860,7 @@ function loadNodeNeighbors(direction, rid, edgeTypes, limit) {
 
   const expansion = neighborExpansionCommand(direction, rid, edgeTypes, limit);
   if (expansion === null) {
-    globalNotify("Error", "Cannot expand '" + escapeHtml(String(rid)) + "': not a record id", "danger");
+    globalNotify("Error", "Cannot expand '" + String(rid) + "': not a record id", "danger");
     return;
   }
 
@@ -898,7 +910,7 @@ function loadNodeNeighbors(direction, rid, edgeTypes, limit) {
           {
             group: "nodes",
             data: createVertex(vertex),
-            classes: vertex["t"],
+            classes: graphTypeClass(vertex["t"]),
           },
         ]);
 
@@ -921,7 +933,7 @@ function loadNodeNeighbors(direction, rid, edgeTypes, limit) {
           {
             group: "edges",
             data: createEdge(edge),
-            classes: edge["t"],
+            classes: graphTypeClass(edge["t"]),
           },
         ]);
 
@@ -949,7 +961,7 @@ function loadNodeNeighbors(direction, rid, edgeTypes, limit) {
       updateGraphStatus(warning);
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      globalNotify("Error", escapeHtml(jqXHR.responseText), "danger");
+      globalNotifyError(jqXHR.responseText);
     })
     .always(function (data) {
       $("#executeSpinner").hide();
@@ -1013,7 +1025,7 @@ function groupSelectedEdgeTypes(selected) {
 function expandNodePrompt(rid) {
   const safeRid = sqlRid(rid);
   if (safeRid === null) {
-    globalNotify("Error", "Cannot expand '" + escapeHtml(String(rid)) + "': not a record id", "danger");
+    globalNotify("Error", "Cannot expand '" + String(rid) + "': not a record id", "danger");
     return;
   }
 
@@ -1058,13 +1070,10 @@ function expandNodePrompt(rid) {
         // still a usable answer.
         counts[direction] = [];
         failed[direction] = true;
-        globalNotify(
-          "Error",
-          textStatus === "timeout"
-            ? "Counting the " + directionLabel(direction) + " relationships timed out"
-            : escapeHtml(jqXHR.responseText),
-          "danger"
-        );
+        if (textStatus === "timeout")
+          globalNotify("Error", "Counting the " + directionLabel(direction) + " relationships timed out", "danger");
+        else
+          globalNotifyError(jqXHR.responseText);
       })
       .always(function () {
         if (counts.out === null || counts.in === null) return;
@@ -1205,7 +1214,7 @@ function addNodeFromRecord(rid) {
 }
 
 function getOrCreateStyleTypeAttrib(type, attrib, value) {
-  let style = globalGraphSettings.types[type];
+  let style = ownProperty(globalGraphSettings.types, type);
   if (style == null) {
     style = {};
     globalGraphSettings.types[type] = style;
@@ -1252,7 +1261,7 @@ function loadGraphTypeStyles() {
     try {
       var parsed = JSON.parse(saved);
       for (var type in parsed) {
-        if (globalGraphSettings.types[type] == null)
+        if (ownProperty(globalGraphSettings.types, type) == null)
           globalGraphSettings.types[type] = {};
         var style = globalGraphSettings.types[type];
         var savedStyle = parsed[type];

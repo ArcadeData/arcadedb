@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
@@ -30,6 +31,7 @@ import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.LightEdge;
+import com.arcadedb.graph.LinkedVertex;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableLightEdge;
 import com.arcadedb.graph.Vertex;
@@ -122,6 +124,9 @@ public class CreateEdgesStep extends AbstractExecutionStep {
 
           if (currentTo == null)
             throw new CommandExecutionException("Invalid TO vertex for edge");
+
+          if (currentFrom instanceof LinkedVertex)
+            throw DatabaseLinks.readOnly("Creating an edge from", currentFrom.getIdentity());
 
           if (ifNotExists) {
             // getEdgesConnectedTo reads the edge list of the FROM vertex this transaction holds: currentFrom was loaded before the

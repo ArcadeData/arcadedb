@@ -18,6 +18,7 @@
  */
 package com.arcadedb.e2e.readonly;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.engine.ComponentFile;
@@ -47,6 +48,8 @@ public class ReadOnlyProbe {
 
   private static final int PEOPLE   = 2_000;
   private static final int READINGS = 1_000;
+  /** Not the default, so only the database's configuration.json can give it. */
+  private static final int TX_RETRIES = 17;
 
   private static int failures = 0;
 
@@ -78,6 +81,7 @@ public class ReadOnlyProbe {
 
   private static void create(final String path) {
     try (final DatabaseFactory factory = new DatabaseFactory(path); final Database db = factory.create()) {
+      db.command("sql", "ALTER DATABASE `arcadedb.txRetries` " + TX_RETRIES);
       db.command("sql", "CREATE VERTEX TYPE Person");
       db.command("sql", "CREATE PROPERTY Person.id LONG");
       db.command("sql", "CREATE PROPERTY Person.grp INTEGER");
@@ -116,6 +120,8 @@ public class ReadOnlyProbe {
   private static void verify(final String path) {
     try (final DatabaseFactory factory = new DatabaseFactory(path)) {
       try (final Database db = factory.open(ComponentFile.MODE.READ_ONLY)) {
+        check("settings of the database",
+            () -> expect(db.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRIES), TX_RETRIES));
         check("count", () -> expect(count(db, "sql", "SELECT count(*) AS c FROM Person"), PEOPLE));
         check("long type name", () -> expect(count(db, "sql", "SELECT count(*) AS c FROM " + LONG_TYPE), 100));
         check("index lookup", () -> expect(rows(db, "sql", "SELECT FROM Person WHERE id = 1234"), 1));

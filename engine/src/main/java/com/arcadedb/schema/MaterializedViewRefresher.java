@@ -27,6 +27,7 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 
@@ -302,12 +303,24 @@ public class MaterializedViewRefresher {
         view.markPassRunning();
         final long startNs = System.nanoTime();
 
-        if (!tracksDelta)
-          refreshOnce(database, view);
-        else if (view.isPerRecord())
-          perRecordPass(database, view, delta);
-        else
-          MaterializedViewGroupedRefresher.pass(database, view, delta);
+        try (final CreatorScope creator = CreatorScope.open(database, view.getCreator(), view.getBackingTypeName(),
+            "materialized view '" + view.getName() + "'")) {
+          if (!tracksDelta)
+            refreshOnce(database, view);
+          else if (!creator.mayReadEveryRecordOf(view.getSourceTypeNames())) {
+            // A delta says nothing of the records it does not hold, and the one of a grouped view was captured from the records
+            // themselves, whoever wrote them: only the whole defining query tells what the creator may read now. The state of a
+            // grouped view goes, because it misses this delta
+            view.setGroupedRuntime(null);
+            if (view.isPerRecord())
+              MaterializedViewPerRecordRefresher.fullPass(database, view);
+            else
+              refreshOnce(database, view);
+          } else if (view.isPerRecord())
+            perRecordPass(database, view, delta);
+          else
+            MaterializedViewGroupedRefresher.pass(database, view, delta);
+        }
 
         view.recordRefreshSuccess((System.nanoTime() - startNs) / 1_000_000);
         view.updateLastRefreshTime();
@@ -533,7 +546,7 @@ public class MaterializedViewRefresher {
       int reused = 0;
 
       // Execute the defining query and write its rows over the previous snapshot's records
-      try (final ResultSet rs = database.query("sql", view.getQuery())) {
+      try (final ResultSet rs = StatementLengthLimit.query(database, "sql", view.getQuery(), null)) {
         while (rs.hasNext()) {
           final Result result = rs.next();
           final MutableDocument doc = reused < previousSnapshot.size() ?

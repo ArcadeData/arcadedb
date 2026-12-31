@@ -2308,6 +2308,28 @@ class PostgresTypeTest {
     assertThat(f.getByte()).isEqualTo((byte) 0);
   }
 
+  /**
+   * A number is false only when it is 0: intValue() kept the low 32 bits of a LONG and truncated the fraction of a
+   * DOUBLE, so 4294967296 and 0.5 went out as false (issue #15241).
+   */
+  @Test
+  void serializeAsBinaryBooleanReadsAnyNonZeroNumberAsTrue() {
+    for (final Object value : new Object[] { 4294967296L, Long.MIN_VALUE, 0.5d, -0.5d, BigInteger.ONE.shiftLeft(32), new BigDecimal("0.1") }) {
+      final Binary buffer = new Binary();
+      PostgresType.BOOLEAN.serializeAsBinary(PostgresType.BOOLEAN, buffer, value);
+      buffer.flip();
+      assertThat(buffer.getInt()).isEqualTo(1);
+      assertThat(buffer.getByte()).as("binary bool of %s (%s)", value, value.getClass().getSimpleName()).isEqualTo((byte) 1);
+    }
+    for (final Object value : new Object[] { 0L, 0d, BigInteger.ZERO, new BigDecimal("0.00") }) {
+      final Binary buffer = new Binary();
+      PostgresType.BOOLEAN.serializeAsBinary(PostgresType.BOOLEAN, buffer, value);
+      buffer.flip();
+      assertThat(buffer.getInt()).isEqualTo(1);
+      assertThat(buffer.getByte()).as("binary bool of %s (%s)", value, value.getClass().getSimpleName()).isEqualTo((byte) 0);
+    }
+  }
+
   @Test
   void serializeAsBinaryDateCoercesIsoString() {
     final Binary buffer = new Binary();

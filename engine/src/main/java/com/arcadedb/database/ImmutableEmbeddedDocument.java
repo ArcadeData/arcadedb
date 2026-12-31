@@ -21,7 +21,10 @@ package com.arcadedb.database;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.schema.DocumentType;
 
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 public class ImmutableEmbeddedDocument extends ImmutableDocument implements EmbeddedDocument {
   private final EmbeddedModifier modifier;
@@ -63,35 +66,92 @@ public class ImmutableEmbeddedDocument extends ImmutableDocument implements Embe
   }
 
   @Override
+  protected boolean isEmbeddedContent() {
+    return true;
+  }
+
+  @Override
   public boolean equals(final Object o) {
     return equals(this, o);
   }
 
   @Override
   public int hashCode() {
-    return hashCode(this);
+    return contentHashCode(this);
   }
 
   static boolean equals(final EmbeddedDocument me, final Object o) {
     if (me == o)
       return true;
-    if (!(o instanceof Document))
+    // ONLY ANOTHER EMBEDDED DOCUMENT, OR A COPY OF ONE, IS COMPARED BY CONTENT (ISSUE #15280): ANY OTHER RECORD IS EQUAL BY IDENTITY, SO
+    // COMPARING ITS CONTENT HERE WOULD MAKE THE EQUALITY ONE-WAY (A NEW RECORD, #14363, OR A DETACHED COPY OF A RECORD NEVER SAVED)
+    if (!(o instanceof BaseRecord record) || !record.isEmbeddedContent())
       return false;
-    // A NEW RECORD IS EQUAL TO ITSELF ONLY (ISSUE #14363): COMPARING IT BY CONTENT WOULD MAKE THE EQUALITY ONE-WAY
-    if (o instanceof BaseRecord record && record.isAwaitingIdentity())
-      return false;
-    final Document that = (Document) o;
-
-    final Map<String, Object> propsMap = me.toMap();
-    final Map<String, Object> thatMap = that.toMap();
-    return propsMap.equals(thatMap);
+    return sameContent(me, (Document) record);
   }
 
-  static int hashCode(final EmbeddedDocument me) {
+  /**
+   * The content equality of two documents with no identity: same type, same properties. An array value (a BINARY property is a
+   * {@code byte[]}) is compared by its items, in a list or a map too: two reads of one embedded document hold two arrays.
+   */
+  static boolean sameContent(final Document me, final Document that) {
+    return sameValue(me.toMap(), that.toMap());
+  }
+
+  /**
+   * The hash code that goes with {@link #sameContent(Document, Document)}.
+   */
+  static int contentHashCode(final Document me) {
     int hash = 0;
-    for (final Map.Entry<String, Object> prop : me.toMap().entrySet()) {
-      hash += prop.getValue() != null ? prop.getValue().hashCode() : 0;
-    }
+    for (final Object value : me.toMap().values())
+      hash += valueHashCode(value);
     return hash;
+  }
+
+  private static boolean sameValue(final Object a, final Object b) {
+    if (a instanceof List<?> listA && b instanceof List<?> listB) {
+      final int size = listA.size();
+      if (size != listB.size())
+        return false;
+      for (int i = 0; i < size; i++)
+        if (!sameValue(listA.get(i), listB.get(i)))
+          return false;
+      return true;
+    }
+    if (a instanceof Map<?, ?> mapA && b instanceof Map<?, ?> mapB) {
+      if (mapA.size() != mapB.size())
+        return false;
+      for (final Map.Entry<?, ?> entry : mapA.entrySet()) {
+        final Object other = mapB.get(entry.getKey());
+        if (other == null && !mapB.containsKey(entry.getKey()))
+          return false;
+        if (!sameValue(entry.getValue(), other))
+          return false;
+      }
+      return true;
+    }
+    // Objects.deepEquals: equals() for a scalar, item by item for an array
+    return Objects.deepEquals(a, b);
+  }
+
+  private static int valueHashCode(final Object value) {
+    if (value == null)
+      return 0;
+    if (value instanceof List<?> list) {
+      int hash = 1;
+      for (final Object item : list)
+        hash = 31 * hash + valueHashCode(item);
+      return hash;
+    }
+    if (value instanceof Map<?, ?> map) {
+      int hash = 0;
+      for (final Map.Entry<?, ?> entry : map.entrySet())
+        hash += Objects.hashCode(entry.getKey()) ^ valueHashCode(entry.getValue());
+      return hash;
+    }
+    if (value.getClass().isArray())
+      // THE ITEMS OF THE ARRAY, AS Objects.deepEquals() COMPARES THEM
+      return Arrays.deepHashCode(new Object[] { value });
+    return value.hashCode();
   }
 }

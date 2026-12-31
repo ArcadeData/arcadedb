@@ -21,6 +21,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.function.FunctionLibraryDefinition;
+import com.arcadedb.function.FunctionMemberWithCreator;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -29,7 +30,8 @@ import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
-public class SQLFunctionLibraryDefinition implements FunctionLibraryDefinition<SQLFunctionDefinition> {
+public class SQLFunctionLibraryDefinition extends FunctionMemberWithCreator
+    implements FunctionLibraryDefinition<SQLFunctionDefinition> {
   protected final Database                                     database;
   protected final String                                       libraryName;
   protected final ConcurrentMap<String, SQLFunctionDefinition> functions = new ConcurrentHashMap<>();
@@ -69,12 +71,14 @@ public class SQLFunctionLibraryDefinition implements FunctionLibraryDefinition<S
   public JSONObject toJSON() {
     final JSONObject json = new JSONObject();
     json.put("language", getLanguage());
+    writeCreator(json);
 
     final JSONObject functionsJSON = new JSONObject();
     for (final SQLFunctionDefinition f : new TreeMap<>(functions).values()) {
       final JSONObject fJSON = new JSONObject();
       fJSON.put("code", f.getImplementation());
       fJSON.put("parameters", new JSONArray(f.getParameters()));
+      f.writeCreator(fJSON);
       functionsJSON.put(f.getName(), fJSON);
     }
     json.put("functions", functionsJSON);

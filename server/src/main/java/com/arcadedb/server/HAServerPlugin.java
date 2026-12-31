@@ -27,6 +27,7 @@ import java.net.http.HttpClient;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
 
 /**
  * Public interface for the High Availability server plugin. Consumed by HTTP handlers,
@@ -82,6 +83,19 @@ public interface HAServerPlugin extends ServerPlugin {
   List<String> ALL_SEEDED_SECURITY_DOCUMENTS = List.of("users", "groups", "API tokens");
 
   boolean isLeader();
+
+  /**
+   * Why this server cannot send a request to another server of the cluster in the name of a user, or {@code null} when it can. A
+   * server that left the cluster or was removed from it receives no change of the user list any more, so the users it knows are not the
+   * cluster's: a request goes to a server of the cluster instead, which authenticates the user itself.
+   * <p>
+   * Asked before every request that names a user next to the cluster token, and before this server answers for a session it opened. The
+   * caller refuses with a {@link com.arcadedb.exception.NeedRetryException} that carries the answer. {@code null} when this HA
+   * implementation has no such state, or cannot tell.
+   */
+  default String getForwardRefusal() {
+    return null;
+  }
 
   /**
    * Asked by {@code ArcadeDBServer.getDatabase} on the leader before it reopens a closed copy carrying the
@@ -450,6 +464,21 @@ public interface HAServerPlugin extends ServerPlugin {
     return -1L;
   }
 
+  /**
+   * Closes a replicated database nobody uses on this node (issue #15621), by running {@code close}, which closes and deregisters
+   * {@code database} unless it was used meanwhile and answers whether it did. The implementation runs it only while no entry of
+   * the cluster's log is being applied to the database and none can start, and refuses when it needs the database open. It must
+   * not wait for either: the check that asks has other databases to look at, and asks again.
+   * <p>
+   * The close is this node's own: it is not replicated, and an entry applied later reopens the database.
+   *
+   * @return whether the database was closed; {@code false} when this HA implementation has no such support, which keeps every
+   * replicated database open
+   */
+  default boolean closeIdleDatabase(final String databaseName, final ServerDatabase database, final BooleanSupplier close) {
+    return false;
+  }
+
   String getClusterName();
 
   Map<String, Object> getStats();
@@ -463,6 +492,23 @@ public interface HAServerPlugin extends ServerPlugin {
    */
   default String getClusterToken() {
     return null;
+  }
+
+  /**
+   * Whether this node accepts its own cluster token from a peer. False only for a token derived from the configured root
+   * password while that password is not the root user's, once every peer of the cluster applies the same rule. An
+   * explicit token is always in force.
+   */
+  default boolean isClusterTokenInForce() {
+    return true;
+  }
+
+  /** {@link #isClusterTokenInForce()} of {@code server}'s HA plugin, looked up as {@link #effectiveClusterToken} does. */
+  static boolean isClusterTokenInForce(final ArcadeDBServer server) {
+    HAServerPlugin ha = server.getHA();
+    if (ha == null)
+      ha = registeredHAPlugin(server);
+    return ha == null || ha.isClusterTokenInForce();
   }
 
   /**
@@ -903,11 +949,22 @@ public interface HAServerPlugin extends ServerPlugin {
   }
 
   /**
-   * Tells every other node of the cluster to drop its copy of the authentication session {@code token} (issue
-   * #7424). Best effort and bounded in time: a peer that cannot be reached drops the copy on its own at its next
-   * renewal with the issuer, which no longer holds it.
+   * Revokes the authentication session {@code token} on the node that issued it and tells every other node of the
+   * cluster to drop its copy (issue #7424). Bounded in time. The other copy holders are best effort: a peer that cannot
+   * be reached drops the copy on its own at its next renewal with the issuer. The issuing node has to confirm.
+   *
+   * @return {@code false} when another current member issued the token and did not confirm that it dropped the session
    */
-  default void revokeAuthSession(final String token) {
+  default boolean revokeAuthSession(final String token) {
+    return true;
+  }
+
+  /**
+   * The identity of the node {@code issuerServerName} stands for, so that two spellings of one node share its limit on
+   * lookups in flight.
+   */
+  default String authSessionIssuerKey(final String issuerServerName) {
+    return issuerServerName;
   }
 
   /**
@@ -920,6 +977,18 @@ public interface HAServerPlugin extends ServerPlugin {
    * has one more chance to lose. Default is a no-op for non-HA setups.
    */
   default void awaitLocalApply() {
+    // No-op by default; Raft implementation overrides.
+  }
+
+  /**
+   * Returns once the security documents this node holds include every change it knows to be committed, and throws when
+   * they do not within a bounded time. Asked before each document of a cluster security seed is read: a seed submits
+   * whole documents, so it must carry the committed ones. Unlike {@link #awaitLocalApply()} it is not best effort.
+   * Default is a no-op, for an implementation whose nodes have no log to apply.
+   *
+   * @throws NeedRetryException when the documents cannot be seeded from this node now
+   */
+  default void requireCurrentSecurityDocuments() {
     // No-op by default; Raft implementation overrides.
   }
 

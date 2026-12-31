@@ -201,6 +201,23 @@ class SecurityAdminContractIT extends BaseGraphServerTest {
     request("DELETE", "/server/api-tokens?token=" + listed.getString("tokenHash"), 200, null);
   }
 
+  /** Issue #15716: the export is what the import takes, so one schema describes both, and the counts have their own. */
+  @Test
+  void theSecurityExportAndImportMatchTheirSchemas() throws Exception {
+    final JSONObject document = request("GET", "/server/security/export", 200, null);
+    assertCarriesEveryRequiredName("SecurityDocument", document);
+    assertDeclaresEveryMemberSent("SecurityDocument", document);
+
+    final JSONObject imported = request("POST", "/server/security/import?mode=merge", 200, document);
+    assertCarriesEveryRequiredName("SecurityImportResponse", imported);
+    assertDeclaresEveryMemberSent("SecurityImportResponse", imported);
+
+    final JSONObject counts = imported.getJSONObject("result");
+    final Schema<?> countsSchema = (Schema<?>) schema("SecurityImportResponse").getProperties().get("result");
+    assertThat(counts.keySet()).containsExactlyInAnyOrderElementsOf(countsSchema.getRequired());
+    assertThat(countsSchema.getProperties().keySet()).containsAll(counts.keySet());
+  }
+
   private static JSONObject rowNamed(final JSONArray rows, final String name) {
     for (int i = 0; i < rows.length(); i++)
       if (name.equals(rows.getJSONObject(i).getString("name", null)))

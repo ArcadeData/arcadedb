@@ -148,6 +148,11 @@ public class LogicalRelationship {
     return pattern;
   }
 
+  /** Whether the pattern of a fixed-length hop filters its relationship by a property map or a {@code WHERE} (#15593). */
+  public boolean hasRelationshipFilter() {
+    return !isVariableLength && pattern != null && (pattern.hasProperties() || pattern.hasWhereExpression());
+  }
+
   public String getPathVariable() {
     return pathVariable;
   }

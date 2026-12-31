@@ -38,12 +38,13 @@ import java.util.Set;
  * generator chooses it, and the keys are compared with the BSON order of {@link MongoQueryMatcher#compareValues}:
  * <ul>
  *   <li>a dotted path enters embedded documents; through an array it enters each element, a scalar element (and a missing field)
- *   giving null; a numeric segment reads the element at that position;</li>
+ *   giving null; a numeric segment reads the element at that position, which is the key when it is an array and the path ends
+ *   there;</li>
  *   <li>an array at the end of a path offers its elements, an empty one a key below null (but above MinKey);</li>
  *   <li>the candidate keys of a document are tuples, one value per sort field: fields whose paths go through the same array take
  *   their values from the same element, and the document's key is the tuple that sorts first under the whole sort (the smallest
  *   for an ascending field, the largest for a descending one); paths through two different arrays of one document are refused, as
- *   {@code mongod} refuses parallel arrays;</li>
+ *   {@code mongod} refuses parallel arrays, and a path that reads an array by a position goes through it too;</li>
  *   <li>values of different types compare by their type bracket, numbers by exact value whatever their type, strings by code point
  *   (the order of their UTF-8 bytes).</li>
  * </ul>
@@ -54,6 +55,9 @@ import java.util.Set;
 final class MongoSortOrder implements Comparator<Object[]> {
   /** The key of an empty array: below every value but MinKey, null included. */
   private static final Object EMPTY_ARRAY = EmptyArray.INSTANCE;
+  /** How a sort field reads the array of a step, when it does not read it by a position: not at all, or through each element. */
+  private static final int    NOT_ON_IT    = -2;
+  private static final int    EACH_ELEMENT = -1;
 
   private final String[][]  paths;
   private final boolean[]   descending;
@@ -106,28 +110,25 @@ final class MongoSortOrder implements Comparator<Object[]> {
   }
 
   /**
-   * Walks the sort paths of one document together, expanding at most one array at a time, and keeps the candidate tuple that sorts
-   * first in {@code best[0]}.
+   * Walks the sort paths of one document together, one array at a time as {@code mongod}'s key generator does, and keeps the
+   * candidate tuple that sorts first in {@code best[0]}. Each step takes every field to the first array on its path: the fields on
+   * an array must all be on the same one, whether they read it by a position or through each of its elements, and any other array
+   * is a parallel array.
    *
    * @param values   per field, the value reached so far
    * @param depths   per field, the number of path segments consumed to reach it
-   * @param expanded per field, whether the value is an element of the array that ended its path (a nested array is then a value)
+   * @param expanded per field, whether the value is the key although it is an array: an element of the array that ended its path,
+   *                 or the array a position ended its path on (a nested array is a value, it is not expanded)
    */
   private void generate(final Object[] values, final int[] depths, final boolean[] expanded, final Object[][] best) {
     final int fields = paths.length;
-    // walk each field through embedded documents and positional segments, up to the end of its path or an array to expand
+    // walk each field through embedded documents, up to the end of its path or to an array
     for (int i = 0; i < fields; i++) {
       final String[] path = paths[i];
       while (depths[i] < path.length) {
         final Object value = values[i];
-        final String segment = path[depths[i]];
         if (value instanceof Document document) {
-          values[i] = document.get(segment);
-          ++depths[i];
-        } else if (value instanceof List<?> list && position(segment) >= 0) {
-          // a numeric segment reads the element at that position, the array is not expanded
-          final int position = position(segment);
-          values[i] = position < list.size() ? list.get(position) : null;
+          values[i] = MongoQueryMatcher.arrayOf(document.get(path[depths[i]]));
           ++depths[i];
         } else if (value instanceof List)
           break;
@@ -139,34 +140,29 @@ final class MongoSortOrder implements Comparator<Object[]> {
       }
     }
 
-    // the array to expand: a field stopped in the middle of its path on one, or a field whose path ended on one
-    int expanding = -1;
-    for (int i = 0; i < fields && expanding < 0; i++)
-      if (values[i] instanceof List && !expanded[i])
-        expanding = i;
-    if (expanding < 0) {
+    // the array of this step: the fields on an array reached it by the same path, any other field on an array is a parallel array.
+    // A field that reads the array by a position is on it as much as one that reads each element: {'m.0': 1, 'n.0': 1} is refused
+    int on = -1;
+    for (int i = 0; i < fields; i++) {
+      if (!(values[i] instanceof List) || expanded[i])
+        continue;
+      if (on < 0)
+        on = i;
+      else if (!Arrays.equals(paths[i], 0, depths[i], paths[on], 0, depths[on]))
+        throw new MongoServerError(ErrorCode.BadValue.getValue(), ErrorCode.BadValue.getName(), "cannot sort with keys that are parallel arrays");
+    }
+    if (on < 0) {
       offer(values.clone(), best);
       return;
     }
 
-    // the fields that reached the same array, by the same path; any other field on an array is a parallel array
-    final boolean[] together = new boolean[fields];
-    for (int i = 0; i < fields; i++) {
-      if (!(values[i] instanceof List) || expanded[i])
-        continue;
-      if (Arrays.equals(paths[i], 0, depths[i], paths[expanding], 0, depths[expanding]))
-        together[i] = true;
-      else
-        throw new MongoServerError(ErrorCode.BadValue.getValue(), ErrorCode.BadValue.getName(), "cannot sort with keys that are parallel arrays");
-    }
-
-    final List<?> array = (List<?>) values[expanding];
+    final List<?> array = (List<?>) values[on];
     if (array.isEmpty()) {
       final Object[] nextValues = values.clone();
       final int[] nextDepths = depths.clone();
       final boolean[] nextExpanded = expanded.clone();
       for (int i = 0; i < fields; i++)
-        if (together[i]) {
+        if (values[i] instanceof List && !expanded[i]) {
           // an empty array ends a path with its own key, and reaches nothing below it
           nextValues[i] = nextDepths[i] == paths[i].length ? EMPTY_ARRAY : null;
           nextDepths[i] = paths[i].length;
@@ -176,25 +172,60 @@ final class MongoSortOrder implements Comparator<Object[]> {
       return;
     }
 
-    for (final Object element : array) {
+    // how each field reads the array: NOT_ON_IT, EACH_ELEMENT, or the position its next segment names. A position the array does
+    // not have reads nothing by position: the segment is then the name of a field of each element
+    final int[] reads = new int[fields];
+    boolean eachElement = false;
+    for (int i = 0; i < fields; i++) {
+      if (!(values[i] instanceof List) || expanded[i]) {
+        reads[i] = NOT_ON_IT;
+        continue;
+      }
+      final int position = depths[i] < paths[i].length ? position(paths[i][depths[i]]) : -1;
+      if (position >= 0 && position < array.size())
+        reads[i] = position;
+      else {
+        reads[i] = EACH_ELEMENT;
+        eachElement = true;
+      }
+    }
+
+    // when every field reads a position, every element would give the same tuple: one is enough
+    final int candidates = eachElement ? array.size() : 1;
+    for (int c = 0; c < candidates; c++) {
       final Object[] nextValues = values.clone();
       final int[] nextDepths = depths.clone();
       final boolean[] nextExpanded = expanded.clone();
-      for (int i = 0; i < fields; i++)
-        if (together[i]) {
-          if (nextDepths[i] == paths[i].length) {
-            // the path ended on the array: the element is the value, a nested array included
-            nextValues[i] = element;
-            nextExpanded[i] = true;
-          } else if (element instanceof Document)
-            nextValues[i] = element;
-          else {
-            // a scalar element, or a nested array, has no field: null
-            nextValues[i] = null;
-            nextDepths[i] = paths[i].length;
+      for (int i = 0; i < fields; i++) {
+        if (reads[i] == NOT_ON_IT)
+          continue;
+        if (reads[i] >= 0) {
+          Object atPosition = MongoQueryMatcher.arrayOf(array.get(reads[i]));
+          ++nextDepths[i];
+          // an array reached by its position at the end of the path is the key itself, as mongod keys it: it is not expanded,
+          // and an empty one is the key below null, as an empty array that ends a path is
+          if (nextDepths[i] == paths[i].length && atPosition instanceof List<?> nested) {
+            if (nested.isEmpty())
+              atPosition = EMPTY_ARRAY;
             nextExpanded[i] = true;
           }
+          nextValues[i] = atPosition;
+          continue;
         }
+        final Object element = array.get(c);
+        if (nextDepths[i] == paths[i].length) {
+          // the path ended on the array: the element is the value, a nested array included
+          nextValues[i] = element;
+          nextExpanded[i] = true;
+        } else if (element instanceof Document)
+          nextValues[i] = element;
+        else {
+          // a scalar element, or a nested array, has no field: null
+          nextValues[i] = null;
+          nextDepths[i] = paths[i].length;
+          nextExpanded[i] = true;
+        }
+      }
       generate(nextValues, nextDepths, nextExpanded, best);
     }
   }

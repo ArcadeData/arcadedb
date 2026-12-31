@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.security;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.FileManager;
@@ -49,6 +50,8 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
   private final        String      databaseName;
   private final        String      userName;
   private              String[]    groups;
+  // The server user this pair belongs to, so it can be asked for the same user on another database. Set before the pair is published
+  private              ServerSecurityUser principal;
 
   private static final AccessSnapshot NO_CONFIGURATION = new AccessSnapshot(
       new boolean[DATABASE_ACCESS.values().length], null, null, -1, -1, null, null, -1);
@@ -143,6 +146,20 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     return access.readTimeout();
   }
 
+  void setPrincipal(final ServerSecurityUser principal) {
+    this.principal = principal;
+  }
+
+  @Override
+  public SecurityDatabaseUser onDatabase(final Database database) {
+    return principal != null && principal.canAccessToDatabase(database.getName()) ? principal.getDatabaseUser(database) : null;
+  }
+
+  @Override
+  public boolean canAccessDatabase(final String databaseName) {
+    return principal != null && principal.canAccessToDatabase(databaseName);
+  }
+
   public String getDatabaseName() {
     return databaseName;
   }
@@ -188,6 +205,15 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     final boolean[] known = currentMap.get(typeName);
     final boolean[] permissions = known != null ? known : typeNotInSnapshot(snapshot, typeName);
     return permissions[access.ordinal()];
+  }
+
+  /**
+   * The snapshot itself: it is never mutated, and a refresh or a schema change publishes another one. A principal denied everything
+   * answers none: it is denied whatever its snapshot says, and the one it starts from is shared with the other principals.
+   */
+  @Override
+  public Object getAccessState() {
+    return denyAll ? null : accessForCurrentSchema();
   }
 
   /**

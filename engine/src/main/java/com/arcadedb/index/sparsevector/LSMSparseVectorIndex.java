@@ -390,8 +390,9 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     checkQueryArrays(queryIndices, effectiveWeights);
     if (k <= 0)
       throw new IndexException("k must be > 0");
+    final SparseQueryTerms terms = SparseQueryTerms.of(queryIndices, effectiveWeights);
 
-    final List<RidScore> committed = committedTopK(queryIndices, effectiveWeights, k, allowedRIDs,
+    final List<RidScore> committed = committedTopK(terms.dims(), terms.weights(), k, allowedRIDs,
         overlay != null ? overlay.touchedRIDs() : null, overlay != null ? overlay.touchedCount() : 0, guard);
 
     if (overlay == null)
@@ -402,7 +403,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     // overlay holds the full-precision weights the transaction queued. The committed side is exact in its scores
     // when rescoring is on, but it is the top-k of the k * oversample candidates the quantized pass picked, so its
     // recall is bounded by rescoreOversample; with rescoring off it is exact only under the quantized scoring.
-    return mergeByScore(committed, overlay.topK(queryIndices, effectiveWeights, allowedRIDs, k, guard), k);
+    return mergeByScore(committed, overlay.topK(terms.dims(), terms.weights(), allowedRIDs, k, guard), k);
   }
 
   /**
@@ -809,6 +810,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     checkIsValid();
     checkQueryArrays(queryIndices, effectiveWeights);
     checkGroupedArguments(limit, groupSize, groupKeyResolver);
+    final SparseQueryTerms terms = SparseQueryTerms.of(queryIndices, effectiveWeights);
 
     // Exact rescoring (issue #8576) widens both caps: which groups win and which members fill them are decided on the
     // exact scores, so the quantized pass only has to hand over enough of each.
@@ -825,7 +827,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
         // The excluded set is applied INSIDE the DAAT loop rather than by filtering the result: a grouped search
         // counts admissions per group as it goes, so dropping rows afterwards would leave groups short of their cap
         // with candidates still available (issue #7966).
-        candidates = engine.topKGrouped(queryIndices, effectiveWeights, groupsAsked, membersAsked, groupKeyResolver, allowedRIDs,
+        candidates = engine.topKGrouped(terms.dims(), terms.weights(), groupsAsked, membersAsked, groupKeyResolver, allowedRIDs,
             overlay != null ? overlay.touchedRIDs() : null, guard);
       } catch (final IOException e) {
         throw new IndexException("Sparse vector grouped top-K failed", e);
@@ -835,7 +837,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
         break;
       }
 
-      final List<RidScore> rescored = rescoreExactly(candidates, queryIndices, effectiveWeights, Integer.MAX_VALUE, guard);
+      final List<RidScore> rescored = rescoreExactly(candidates, terms.dims(), terms.weights(), Integer.MAX_VALUE, guard);
       committed = admitGroups(rescored, limit, groupSize, groupKeyResolver);
 
       // Candidates dropped because their record was gone (issue #9692) may have cost a group its members or its place:
@@ -860,7 +862,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     // search after the commit returns A and B. Only the admission pass knows which rows a cap can still take, so it
     // is the only thing allowed to drop one. The overlay already scores its whole pending set to sort it, so this
     // costs list length rather than work, and the admission loop stops as soon as the groups are full.
-    final List<RidScore> pending = overlay.topK(queryIndices, effectiveWeights, allowedRIDs, Integer.MAX_VALUE, guard);
+    final List<RidScore> pending = overlay.topK(terms.dims(), terms.weights(), allowedRIDs, Integer.MAX_VALUE, guard);
     if (pending.isEmpty())
       return committed;
 
@@ -876,7 +878,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     for (final GroupedTopUpPlanner.TopUp topUp : planner.plan()) {
       // The committed rows are the only capped source registered here; the pending ones hold every row there is.
       assert topUp.source() == 0 : "only the committed source can need a top-up, got source " + topUp.source();
-      final List<RidScore> topUpRows = committedForGroups(queryIndices, effectiveWeights, topUp.groupKeys(), groupSize,
+      final List<RidScore> topUpRows = committedForGroups(terms.dims(), terms.weights(), topUp.groupKeys(), groupSize,
           topUp.floor(), allowedRIDs, groupKeyResolver, overlay.touchedRIDs(), oversample, guard);
       if (committedRows == committed)
         committedRows = new ArrayList<>(committed);
@@ -962,14 +964,15 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       throw new IndexException("groupKeyResolver must not be null");
     if (groupKeys == null || groupKeys.isEmpty())
       return List.of();
+    final SparseQueryTerms terms = SparseQueryTerms.of(queryIndices, effectiveWeights);
 
-    final List<RidScore> committed = committedForGroups(queryIndices, effectiveWeights, groupKeys, groupSize, floor,
+    final List<RidScore> committed = committedForGroups(terms.dims(), terms.weights(), groupKeys, groupSize, floor,
         allowedRIDs, groupKeyResolver, overlay != null ? overlay.touchedRIDs() : null, rescoreOversample(), guard);
     if (overlay == null)
       return committed;
 
     final List<RidScore> merged = mergeByScore(committed,
-        overlay.topK(queryIndices, effectiveWeights, allowedRIDs, Integer.MAX_VALUE, guard), Integer.MAX_VALUE);
+        overlay.topK(terms.dims(), terms.weights(), allowedRIDs, Integer.MAX_VALUE, guard), Integer.MAX_VALUE);
     final HashMap<Object, Integer> perGroup = new HashMap<>();
     final List<RidScore> out = new ArrayList<>();
     for (final RidScore candidate : merged) {

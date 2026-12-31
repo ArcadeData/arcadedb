@@ -21,7 +21,6 @@ package com.arcadedb.query.opencypher.executor.steps;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Vertex;
-import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
@@ -32,10 +31,12 @@ import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
+import com.arcadedb.query.sql.executor.OrderedIndexRange;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
 
 import java.util.List;
@@ -147,22 +148,17 @@ public final class IndexMinMaxStep extends AbstractExecutionStep {
       return readEndOfRange(context, index, propertyName, max);
 
     // The first entry from the end is the answer, so the stream is never read to its end: the guarded cursor refuses an index a
-    // concurrent DDL is changing instead of answering from the sub-indexes it still has (issue #14062)
-    final IndexCursor cursor = index.iteratorForQuery(!max);
-    try {
-      while (cursor.hasNext()) {
-        try {
-          // read as every other openCypher property read: a native temporal is its Cypher temporal (issue #14730)
-          final Object value = TemporalUtil.convertFromStorage(cursor.next().asVertex(), propertyName);
-          if (value != null)
-            return value;
-        } catch (final RecordNotFoundException e) {
-          // deleted since the index answered: the next entry is the answer
-        }
+    // concurrent DDL is changing instead of answering from the sub-indexes it still has (issue #14062). Read in order, it is the value
+    // of the record at that end: one a commit moved away from it is not (issue #16288)
+    try (final OrderedIndexRange records = new OrderedIndexRange(context.getDatabase(), index, OrderedIndexRange.Bounds.NONE, !max,
+        OrderedIndexRange.NullKeys.SKIPPED, null, WorkGuard.forCommandDeadline(context))) {
+      while (records.hasNext()) {
+        // read as every other openCypher property read: a native temporal is its Cypher temporal (issue #14730)
+        final Object value = TemporalUtil.convertFromStorage(records.next(), propertyName);
+        if (value != null)
+          return value;
       }
       return null;
-    } finally {
-      cursor.close();
     }
   }
 
