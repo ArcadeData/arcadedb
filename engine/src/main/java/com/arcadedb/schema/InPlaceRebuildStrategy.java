@@ -30,6 +30,7 @@ import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.SubMillisKeys;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.index.geospatial.LSMTreeGeoIndex;
@@ -38,6 +39,7 @@ import com.arcadedb.index.hash.HashIndexBucket;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.index.lsm.LSMTreeIndexBulkLoader;
+import com.arcadedb.index.sparsevector.LSMSparseVectorIndex;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.log.LogManager;
 
@@ -73,6 +75,8 @@ abstract class InPlaceRebuildStrategy {
       return HashStrategy.INSTANCE;
     if (index.getClass() == LSMVectorIndex.class && index.getType() == Schema.INDEX_TYPE.LSM_VECTOR)
       return VectorStrategy.INSTANCE;
+    if (index.getClass() == LSMSparseVectorIndex.class && index.getType() == Schema.INDEX_TYPE.LSM_SPARSE_VECTOR)
+      return SparseVectorStrategy.INSTANCE;
     return null;
   }
 
@@ -85,6 +89,24 @@ abstract class InPlaceRebuildStrategy {
    */
   String refusal(final IndexInternal index) {
     return null;
+  }
+
+  /**
+   * An index that cuts its keys to milliseconds (issue #16039) serves lookups and writes with cut keys until every bucket was swapped,
+   * so a rebuild in place would have to convert keys in two ways at once: it is created again, with complete keys from the start.
+   */
+  static String refusalOfCutKeys(final IndexInternal index, final SubMillisKeys keys) {
+    return keys.isCutting(index.getBinaryKeyTypes()) ?
+        "the keys of the index '" + index.getName() + "' are cut to milliseconds, which REBUILD INDEX ends by creating it again" :
+        null;
+  }
+
+  /**
+   * Whether a bucket index of this kind can be created empty for a bucket its type index lacks and filled afterwards
+   * ({@link IndexInternal#setAwaitingFill}). A kind that cannot is dropped and created again when its type index is incomplete (issue #13350).
+   */
+  boolean repairsMissingBucketIndexes() {
+    return true;
   }
 
   /**
@@ -175,6 +197,11 @@ abstract class InPlaceRebuildStrategy {
     }
 
     @Override
+    String refusal(final IndexInternal index) {
+      return refusalOfCutKeys(index, ((LSMTreeIndex) index).getSubMillisKeys());
+    }
+
+    @Override
     LSMTreeIndex lsmTreeOf(final IndexInternal index) {
       return (LSMTreeIndex) index;
     }
@@ -183,6 +210,23 @@ abstract class InPlaceRebuildStrategy {
     void addEntries(final DatabaseInternal database, final LSMTreeIndexBulkLoader loader, final IndexInternal index,
         final LSMTreeIndex lsmTree, final Document record) {
       loader.add(lsmTree, record);
+    }
+
+    /**
+     * Every entry is under its canonical key now, an entry an older build wrote included (issues #12160 and #12233): the index stops
+     * reading the old spellings, and says so in its schema entry. Persisted after the swap, so that a stop in between reopens the index
+     * still reading them, which costs a lookup and loses nothing.
+     * <p>
+     * Flipped inside a schema recording session, not by a bare {@code saveConfiguration()}: under HA the session is what ships the schema
+     * to the followers, so a follower, and the node that becomes leader after a failover, stops reading the old spellings too instead of
+     * paying for them until some later DDL happens to ship the schema.
+     */
+    @Override
+    void afterBucketIndexRebuilt(final DatabaseInternal database, final IndexInternal index) {
+      final LSMTreeIndex lsmTree = (LSMTreeIndex) index;
+      if (!lsmTree.mayHoldLegacyKeys() && !lsmTree.getSubMillisKeys().isUnmarked(lsmTree.getBinaryKeyTypes()))
+        return;
+      database.getSchema().getEmbedded().recordChange(lsmTree::markKeysCanonical);
     }
   }
 
@@ -245,6 +289,10 @@ abstract class InPlaceRebuildStrategy {
       // the postings are stored with or without their statistics by the setting of the file: a similarity changed since needs new files
       if (metadata != null && metadata.isBM25() != fullText.isBM25())
         return "the similarity of the full-text index '" + index.getName() + "' changed since its postings were written";
+      // an index whose per-field analyzers were stored but not applied writes with the analyzer of the index while it is in use: its
+      // definition is created again, with them applied (issue #12163)
+      if (metadata != null && !metadata.getFieldAnalyzers().isEmpty() && !metadata.isFieldAnalyzersApplied())
+        return "the per-field analyzers of the full-text index '" + index.getName() + "' were not applied when its postings were written";
       return null;
     }
 
@@ -298,7 +346,9 @@ abstract class InPlaceRebuildStrategy {
     @Override
     String refusal(final IndexInternal index) {
       final List<String> problems = index.checkIntegrity();
-      return problems.isEmpty() ? null : "the file of the hash index '" + index.getName() + "' is damaged: " + problems.getFirst();
+      if (!problems.isEmpty())
+        return "the file of the hash index '" + index.getName() + "' is damaged: " + problems.getFirst();
+      return refusalOfCutKeys(index, ((HashIndex) index).getSubMillisKeys());
     }
 
     @Override
@@ -344,9 +394,21 @@ abstract class InPlaceRebuildStrategy {
     }
 
     /**
-     * A hash index has no order to walk, so each key of a record is looked up in the bucket indexes after the one of its record: a
-     * key another bucket also holds is confirmed against every bucket index before it is refused, since a commit can move a key
-     * between two records while the walk runs.
+     * Every entry is under its canonical key now, an entry an older build wrote included (issue #14794). The swap made the index convert
+     * its keys so and saved the marker with the new file; the marker is shipped again in a schema recording session, as for an LSM_TREE
+     * index, so that under HA a follower stops converting its keys as the older build did too.
+     */
+    @Override
+    void afterBucketIndexRebuilt(final DatabaseInternal database, final IndexInternal index) {
+      final HashIndex hashIndex = (HashIndex) index;
+      if (hashIndex.takeCanonicalKeysChange() || hashIndex.getSubMillisKeys().isUnmarked(hashIndex.getBinaryKeyTypes()))
+        database.getSchema().getEmbedded().recordChange(hashIndex::markKeysCanonical);
+    }
+
+    /**
+     * A hash index has no order to walk, so each key of a record, as the index stores it, is looked up in the bucket indexes after
+     * the one of its record: a key another bucket also holds is confirmed against every bucket index before it is refused, since a
+     * commit can move a key between two records while the walk runs.
      */
     @Override
     void verifyUniqueAcrossBuckets(final DatabaseInternal database, final TypeIndex typeIndex, final int maxAttempts) {
@@ -357,13 +419,14 @@ abstract class InPlaceRebuildStrategy {
           final HashIndex hashIndex = (HashIndex) onBuckets[i];
           database.scanBucket(database.getSchema().getBucketById(hashIndex.getAssociatedBucketId()).getName(), record -> {
             final RID rid = record.getIdentity();
-            database.getIndexer().forEachIndexKey(hashIndex, (Document) record, keys -> {
+            database.getIndexer().forEachIndexKey(hashIndex, (Document) record, recordKeys -> {
+              final Object[] keys = hashIndex.convertStoredKeys(recordKeys, rid);
               if (LSMTreeIndexAbstract.isKeyNull(keys))
                 return;
               for (int j = from + 1; j < onBuckets.length; j++) {
                 final RID other = firstHolder(onBuckets[j], keys);
                 if (other != null && !other.equals(rid) && isHeldByMoreThanOneRecord(onBuckets, keys))
-                  throw new DuplicatedKeyException(typeIndex.getName(), Arrays.toString(keys), other);
+                  throw new DuplicatedKeyException(typeIndex.getName(), Arrays.toString(recordKeys), other);
               }
             });
             return true;
@@ -420,6 +483,11 @@ abstract class InPlaceRebuildStrategy {
     }
 
     @Override
+    boolean repairsMissingBucketIndexes() {
+      return false;
+    }
+
+    @Override
     String refusal(final IndexInternal index) {
       return ((LSMVectorIndex) index).inPlaceRebuildRefusal();
     }
@@ -452,6 +520,44 @@ abstract class InPlaceRebuildStrategy {
     @Override
     void verifyUniqueAcrossBuckets(final DatabaseInternal database, final TypeIndex typeIndex, final int maxAttempts) {
       // a vector index is never unique
+    }
+  }
+
+  /**
+   * An LSM_SPARSE_VECTOR index keeps its postings in segment files beside a memtable and two posting logs, not in an LSM tree. It is
+   * rebuilt by writing the postings of the records of the bucket into new segments and swapping them in for every previous segment
+   * in one step ({@link LSMSparseVectorIndex#rebuildInPlace}), so the index answers from its previous content until the swap and a
+   * stop on the way reopens with an index. Dropping it first, as an index of a kind this class does not know is, left a stop between
+   * the drop and the end of the build with no index at all.
+   */
+  static final class SparseVectorStrategy extends InPlaceRebuildStrategy {
+    static final SparseVectorStrategy INSTANCE = new SparseVectorStrategy();
+
+    @Override
+    String kindName() {
+      return "LSM_SPARSE_VECTOR";
+    }
+
+    @Override
+    boolean repairsMissingBucketIndexes() {
+      return false;
+    }
+
+    @Override
+    void scanAndSwap(final DatabaseInternal database, final IndexInternal index, final Bucket bucket,
+        final Index.BuildIndexCallback callback, final AtomicLong indexed) {
+      final long records = ((LSMSparseVectorIndex) index).rebuildInPlace(bucket, (document, total) -> {
+        final long all = indexed.incrementAndGet();
+        if (callback != null)
+          callback.onDocumentIndexed(document, all);
+      });
+      LogManager.instance().log(InPlaceRebuildStrategy.class, Level.INFO, "Rebuilt sparse vector index '%s' in place: %,d records",
+          index.getName(), records);
+    }
+
+    @Override
+    void verifyUniqueAcrossBuckets(final DatabaseInternal database, final TypeIndex typeIndex, final int maxAttempts) {
+      // a sparse vector index is never unique
     }
   }
 }

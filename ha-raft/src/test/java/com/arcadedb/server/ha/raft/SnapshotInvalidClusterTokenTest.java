@@ -39,7 +39,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Issue #10827: the snapshot route read a present but INVALID {@code X-ArcadeDB-Cluster-Token} as if the header were absent and
  * fell through to the {@code Authorization} check, so a wrong token sent with valid root Basic credentials was served the
  * snapshot. The shared HTTP gate ({@code AbstractServerHttpHandler}) refuses that request with 401 before it looks at any
- * credential ({@code Issue7516ClusterTokenHopProofTest}); the two cluster-token checks now agree.
+ * credential ({@code ClusterTokenHopProofTest.HopProof}); the two cluster-token checks now agree.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -94,6 +94,19 @@ class SnapshotInvalidClusterTokenTest extends BaseRaftHATest {
     assertThat(snapshot(clusterToken, null).statusCode()).as("a peer: the cluster token alone").isEqualTo(200);
     assertThat(snapshot(null, ROOT_BASIC).statusCode()).as("an operator: root's Basic credentials alone").isEqualTo(200);
     assertThat(snapshot(null, null).statusCode()).as("nothing at all").isEqualTo(401);
+  }
+
+  // Regression for #14600: the scheme is case-insensitive (RFC 9110 11.1), and it is a whole token
+  @Test
+  @Timeout(120)
+  void anOperatorIsServedWhateverTheCaseOfTheBasicScheme() throws Exception {
+    final String credentials = ROOT_BASIC.substring("Basic ".length());
+
+    for (final String scheme : new String[] { "basic", "BASIC", "bAsIc" })
+      assertThat(snapshot(null, scheme + " " + credentials).statusCode()).as(scheme).isEqualTo(200);
+    assertThat(snapshot(null, "Basicx " + credentials).statusCode()).as("another scheme").isEqualTo(401);
+    assertThat(snapshot(null, "basic " + Base64.getEncoder().encodeToString("root:wrong-password".getBytes(StandardCharsets.UTF_8)))
+        .statusCode()).as("a wrong password").isEqualTo(401);
   }
 
   private HttpResponse<String> snapshot(final String clusterToken, final String authorization) throws Exception {

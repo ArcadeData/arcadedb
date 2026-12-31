@@ -42,16 +42,18 @@ public class SQLMethodAsLong extends AbstractSQLMethod {
 
   @Override
   public Object execute(Object value, final Identifiable currentRecord, final CommandContext context, final Object[] params) {
-    if (value instanceof Number number)
-      value = number.longValue();
+    if (value instanceof Long)
+      return value;
+    else if (value instanceof Number number)
+      // The range convert('LONG') holds, not the low 64 bits of a big number or the saturated value of a double: a number the type
+      // cannot hold answers null, as the same number spelled as a string does (issue #13933)
+      value = convertOrNull(context, number, Long.class);
     else if (value instanceof Date date)
       value = date.getTime();
     else if (DateUtils.isDate(value))
       value = DateUtils.dateTimeToTimestamp(value, ChronoUnit.MILLIS);
-    else {
-      final String text = numericTextOrNull(value);
-      value = text != null ? Long.valueOf(text) : null;
-    }
+    else
+      value = parseNumberOrNull(value, Long::valueOf);
 
     return value;
   }

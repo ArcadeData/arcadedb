@@ -21,11 +21,12 @@ package com.arcadedb.query.sql.method.conversion;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.schema.Type;
 import com.arcadedb.utility.DateUtils;
 
 import java.time.format.DateTimeParseException;
-
 import java.time.temporal.Temporal;
+import java.util.Calendar;
 import java.util.Date;
 
 /**
@@ -52,12 +53,13 @@ public class SQLMethodAsDate extends AbstractSQLMethod {
     if (value == null)
       return null;
 
-    if (value instanceof Date)
-      return value;
-    else if (value instanceof Temporal)
-      return value;
-    else if (value instanceof Number number)
-      return new Date(number.longValue());
+    // A date-time, an instant or a number answers its DAY, as a string does and as convert('date') does: the receiver used to come
+    // back unchanged (a DATETIME kept its time and its type) and a number was read as epoch milliseconds, so GROUP BY x.asDate()
+    // gave one group per row and x.asDate() = '2024-01-01'.asDate() matched nothing. A number is read as a DATE property reads it
+    // (a count of epoch days, or epoch milliseconds standing for their UTC day), and the answer is in the database's DATE class
+    // (issue #14648).
+    if (value instanceof Date || value instanceof Temporal || value instanceof Calendar || value instanceof Number)
+      return Type.convertToDateValueOrNull(context != null ? context.getDatabase() : null, value);
 
     // The same shape as the sibling asDatetime(): an explicit format is the caller saying exactly how to read the
     // string, so that pattern alone applies; without one the shared write-path chain decides, so asDate() reads

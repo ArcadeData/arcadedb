@@ -74,7 +74,7 @@ public class SecurityGroupFileRepository {
   /**
    * Cancels the watcher, for good: see {@link ReloadableSecurityArtifact#stop()}. Synchronized on this monitor, which
    * is the lock the policy itself takes, so the modifier changes nothing but keeps the contract readable at this level
-   * ({@code Issue7545GroupsWatcherStartedTest} pins it). It cannot deadlock or stall a shutdown; the longest it can wait
+   * ({@code SecurityGroupsAndTokensReloadTest.WatcherStartedByReplicatedApply} pins it). It cannot deadlock or stall a shutdown; the longest it can wait
    * for the monitor is one in-flight read or write of a small JSON document.
    */
   public synchronized void stop() {
@@ -389,10 +389,31 @@ public class SecurityGroupFileRepository {
   }
 
   /**
-   * Migrates an old configuration to the latest version.
-   * Version 1 → 2: ensures all admin groups have the "updateDatabaseSettings" permission.
+   * Migrates an old configuration to the latest version and saves it when something changed: see {@link #migrateDocument}.
    */
   private JSONObject migrateConfiguration(final JSONObject json) {
+    final int version = json.getInt("version");
+
+    if (migrateDocument(json)) {
+      LogManager.instance().log(this, Level.INFO, "Migrated security group configuration from version %d to %d", version,
+          ServerSecurity.LATEST_VERSION);
+      try {
+        save(json);
+      } catch (final IOException e) {
+        LogManager.instance().log(this, Level.SEVERE, "Error on saving migrated group configuration to file '%s'", e, FILE_NAME);
+      }
+    }
+
+    return json;
+  }
+
+  /**
+   * Migrates a group document to the latest version, in place and without saving it.
+   * Version 1 → 2: ensures all admin groups have the "updateDatabaseSettings" permission.
+   *
+   * @return {@code true} when a permission was added. The version is set in every case
+   */
+  static boolean migrateDocument(final JSONObject json) {
     final int version = json.getInt("version");
     boolean modified = false;
 
@@ -428,18 +449,7 @@ public class SecurityGroupFileRepository {
     }
 
     json.put("version", ServerSecurity.LATEST_VERSION);
-
-    if (modified) {
-      LogManager.instance().log(this, Level.INFO, "Migrated security group configuration from version %d to %d", version,
-          ServerSecurity.LATEST_VERSION);
-      try {
-        save(json);
-      } catch (final IOException e) {
-        LogManager.instance().log(this, Level.SEVERE, "Error on saving migrated group configuration to file '%s'", e, FILE_NAME);
-      }
-    }
-
-    return json;
+    return modified;
   }
 
   /**

@@ -20,6 +20,7 @@ package com.arcadedb.server;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.PluginRoutes;
 
@@ -72,6 +73,32 @@ public interface ServerPlugin {
    */
   default Map<String, Integer> getAdvertisedPorts() {
     return Map.of();
+  }
+
+  /**
+   * Describes a thread this plugin accepts client connections on that has terminated while the plugin is still meant to
+   * be listening, or {@code null} while every such thread is alive, and while the plugin is not started or stopped (issue
+   * #12552). An {@code OutOfMemoryError} can end a listener thread and leave the rest of the server up, answering on its
+   * other protocols, with nothing on its own port: the readiness probe reads this so such a node leaves the Service.
+   */
+  default String getListenerFailure() {
+    return null;
+  }
+
+  /**
+   * Invoked with every database this server creates, opens or is given, right before it enters the registry (issue #12592): what has to
+   * be in place on the instance before any protocol writes to it is set here, where {@link #onDatabaseRegistered(String)} would leave a
+   * window for a concurrent request. A database registered before the server starts is handed over during the start, right after the
+   * plugins are discovered and before any listener is up.
+   * <p>
+   * Unlike that callback it is also delivered BEFORE {@link #configure}, for the databases opened at startup: an implementation reads
+   * no state of the plugin. Called under the server's database lock: it only sets something on the instance, and never blocks, reads a
+   * record or resolves a database. Any exception thrown here is logged and swallowed.
+   *
+   * @param database the instance, open and not reachable through the server yet
+   */
+  default void onDatabaseOpening(final DatabaseInternal database) {
+    // DEFAULT IMPLEMENTATION
   }
 
   /**

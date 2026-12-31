@@ -377,7 +377,7 @@ class RaftClusterStatusExporter {
       return List.of();
 
     final List<String[]> rows = new ArrayList<>();
-    for (final String dbName : haServer.getServer().getDatabaseNames()) {
+    for (final String dbName : haServer.getServer().getOpenOrIdleDatabaseNames()) {
       final var baseline = stateMachine.getBootstrapBaseline(dbName);
       if (baseline == null)
         continue;

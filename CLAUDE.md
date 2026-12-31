@@ -70,27 +70,9 @@ General design principles:
     makes those more true
   - `@Timeout` is plain wall clock and cannot be discounted, so size it as a hang detector, not as a latency bound
 - don't add Claude as author of any source code
-- **Census tests enumerate from the authority they protect** (#11199). A test shipped as "the next offender is a red
-  build" must range over the thing that defines an offender, and must assert that it reached it:
-  - if the authority is a method, scan the compiled call sites of that method (see
-    `WholeNumberArgumentsTest.NoNarrowingReads`, `SchemaPresentationReadableWalkCensusTest`); if it is a table or
-    registry, read its key set (see `Issue11170MCPToolAnnotationsTest`, `RemoteExceptionRebuilder.names()`)
-  - a census over more than one module goes in the `census` module, on `CompiledClasses` (every class of every module
-    whatever its package, call sites keyed `class#method`, a named nested class keyed `Outer$Nested`, lambdas and
-    anonymous classes folded into the method and class they are written in); a probe of the shapes it must see goes in
-    that module's tests (`ShapeProbes`) and is read the same way
-  - an offender that is a call with a particular ARGUMENT (a format constant against the varargs that follow it, a value
-    handed on from a request, a message formatted without a `Locale`) reads what produced each operand through
-    `CallOperands` (the method's data flow, followed through locals, casts and into the helper that returned the value),
-    never the argument's spelling. A constant javac folds still defeats it, and that is the one reason left to read text
-  - following calls transitively (`CompiledClasses.methodsReaching`) is right when a helper really does the work (an
-    inherited `registerRunningQuery`), and turns a census vacuous when a shared base does something every subclass
-    then inherits (the algo base checks the guard while loading the graph): pick one, and keep a control that fails
-  - a census rooted in a directory, a module list, a package or a source spelling can be left by writing the offender
-    somewhere else, and a reviewer reading it cannot tell. A test that still reads `.java` text is listed with its
-    reason in `SourceTextTestsAreRecordedTest` (census module), which fails on a new one (#11288)
-  - every census carries at least one assertion of the form "the scan still reaches X", where X names the authority and
-    the failure message names it too
+- **Census tests enumerate from the authority they protect** (#11199): before writing or reviewing one, load the
+  `census-tests` skill (`.claude/skills/census-tests/SKILL.md`). Every census carries at least one "the scan still
+  reaches X" assertion naming the authority
 - **Test server ports** - never address or bind a hand-picked port in a test. Parallel builds (other worktrees,
   other agents, an IDE's server) share the machine, and a collision reads as `403` / "Too many failed authentication
   attempts" or "Address already in use" in some other test, never as a port conflict:
@@ -155,6 +137,30 @@ green or spuriously red* run rather than an error that tells you what you did wr
 **Core principle:** ArcadeDB avoids the JDK common ForkJoinPool (`ForkJoinPool.commonPool()`) for engine-internal parallelism. The common pool is shared with user-supplied code (Gremlin, Polyglot, custom SQL functions, application JVM) and JDK internals (parallel GC, reference handler), so long-running engine work submitted there starves user code and JDK housekeeping. Engine code that needs parallelism submits to one of the dedicated pools instead; the rule is documented at the head of `com.arcadedb.query.QueryEngineManager`'s class Javadoc.
 
 Before adding any new parallelism to engine code, read the `engine-concurrency` skill (`.claude/skills/engine-concurrency/SKILL.md`). It carries the dedicated pool inventory with sizing and saturation policy, the lock-free read patterns and locking rules used on the hot paths, the Micrometer metric wiring, and the checklist a new pool must satisfy.
+
+### Replication protocol compatibility (rolling upgrades)
+
+**Every change MUST be backward compatible at the replication protocol level, ALWAYS.** A cluster is upgraded one node at
+a time, so for the whole roll an upgraded node and an older one replicate to each other in both directions, and either
+can be the leader. One break makes a rolling upgrade impossible: the only way left is to stop the whole cluster.
+
+The replication protocol is everything one node sends another: the Raft log entries and their encoding, the snapshot
+and resync payloads, and the HA HTTP endpoints between peers (forwarded writes, capabilities, security seeds and
+catch-ups, cluster commands). The rules:
+
+- **Never change how an existing entry, field or payload is encoded or interpreted.** An older peer must keep decoding
+  and applying what a newer one sends, with the same meaning
+- **New things are additive and gated by a peer capability.** A new entry type, a new section or field in an entry, a
+  new payload format: add a token to `PeerCapabilities`, and emit the new form only once every peer advertises it,
+  falling back to the old form until then. An older node that meets an unknown entry type halts (`criticalHalt`), and
+  one that stops decoding before an unknown section silently diverges. The full procedure, and which accessor to gate
+  with, is in `ha-raft/CLAUDE.md` ("A new optional wire-format section needs a capability, not a setting"). Never a
+  setting the operator must flip after upgrading every node: nothing enforces it
+- **A newer node must still accept everything an older one sends**, including the old forms it no longer emits itself
+- **Removing an old form is a breaking change too.** Keep decoding it for as long as an upgrade from a supported version
+  can put such an entry in a peer's log or snapshot
+- **Test the mixed-version case.** A change to the protocol comes with a test where a peer without the new capability
+  keeps receiving the old form, and where the new form is decoded once every peer has it
 
 ### Query Engine Notes
 - **OpenCypher Engine**: `com.arcadedb.query.opencypher.*` has both optimizer and legacy execution paths — changes to clause handling may need updates in multiple paths

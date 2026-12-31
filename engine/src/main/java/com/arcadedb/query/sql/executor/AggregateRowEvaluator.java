@@ -432,10 +432,55 @@ final class AggregateRowEvaluator {
     void merge(final Group other) {
       for (int i = 0; i < aggregates.length; i++)
         aggregates[i].merge(other.aggregates[i]);
-      if (other.firstSeen < firstSeen) {
-        columnValues = other.columnValues;
-        firstSeen = other.firstSeen;
+      if (other.firstSeen < firstSeen)
+        takeFirstRow(other.columnValues, other.firstSeen);
+    }
+
+    /**
+     * Takes the non-aggregate values of an earlier row of this group, in an array the group owns from here on. A string that
+     * is a key of the group becomes the group's own object: the other row read its own copy of it, and the group would hold both.
+     */
+    void takeFirstRow(final Object[] values, final long position) {
+      for (int i = 0; i < values.length; i++)
+        if (values[i] instanceof String string)
+          for (final Object key : keyValues)
+            if (string.equals(key)) {
+              values[i] = key;
+              break;
+            }
+      columnValues = values;
+      firstSeen = position;
+    }
+
+    /**
+     * What the group holds for its key and its non-aggregate projections, as the heap budget estimates it (issue #16012): the
+     * key values, and with them the column values that are not one of them. A column that is a key is the same object, held
+     * once. Numbers and booleans are left out: the fixed overhead of a group counts a slot per projection that covers them.
+     */
+    Object[] heldValues() {
+      Object[] others = null;
+      int count = 0;
+      for (int i = 0; i < columnValues.length; i++) {
+        final Object value = columnValues[i];
+        if (value == null || value instanceof Number || value instanceof Boolean || isKeyValue(value, i))
+          continue;
+        if (others == null)
+          others = new Object[columnValues.length - i];
+        others[count++] = value;
       }
+      if (others == null)
+        return keyValues;
+      // TWO ARRAYS, NOT ONE: THE ESTIMATE SAMPLES THE FIRST ELEMENTS OF AN ARRAY, AND MANY KEYS WOULD HIDE THE COLUMNS
+      return new Object[] { keyValues, count == others.length ? others : Arrays.copyOf(others, count) };
+    }
+
+    /** Whether {@code value} is the object of a key, looked for from {@code column} on: the keys are mostly projected in their order. */
+    private boolean isKeyValue(final Object value, final int column) {
+      final int size = keyValues.length;
+      for (int i = 0; i < size; i++)
+        if (keyValues[(column + i) % size] == value) // NOPMD: by identity, an equal value that is another object is held too
+          return true;
+      return false;
     }
   }
 

@@ -19,6 +19,7 @@
 package com.arcadedb.integration.restore.format;
 
 import com.arcadedb.integration.restore.RestoreException;
+import com.arcadedb.utility.UrlRedaction;
 
 import java.io.FilterInputStream;
 import java.io.IOException;
@@ -80,7 +81,7 @@ final class ZipArchiveTail {
     if (eocd < 0)
       throw new RestoreException(("The archive '%s' is incomplete: it does not end with the central directory a backup writes "
           + "last, so it is a backup that did not finish or a truncated copy of one, and restoring it would silently lose "
-          + "every entry after the cut%s").formatted(archiveName,
+          + "every entry after the cut%s").formatted(UrlRedaction.redact(archiveName),
           encrypted ? " (an encrypted archive read with the wrong key looks the same)" : ""));
 
     long entries = readUnsignedShort(tail, eocd + 10);
@@ -118,7 +119,7 @@ final class ZipArchiveTail {
   }
 
   private static RestoreException inconsistent(final String archiveName, final String why) {
-    return new RestoreException("The archive '%s' is not a complete backup: %s".formatted(archiveName, why));
+    return new RestoreException("The archive '%s' is not a complete backup: %s".formatted(UrlRedaction.redact(archiveName), why));
   }
 
   /**

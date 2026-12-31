@@ -46,13 +46,16 @@ import java.util.Set;
  * engine: the parsers of this module (catalog queries, {@code COPY}) read PostgreSQL's own forms.
  * <p>
  * Both are purely lexical: line comments, block comments, dollar-quoted literals and back-tick identifiers are copied
- * verbatim. The same holds for anything nested in a JSON object or collection literal
- * ({@code INSERT INTO T CONTENT {"k": "v"}}, {@code SET tags = ["a", "b"]}): those constructs only exist in the
- * ArcadeDB dialect, have no Postgres counterpart, and there the double quote keeps its ArcadeDB meaning of string
- * literal. A single-quoted literal keeps its ArcadeDB meaning inside a JSON object only: square brackets are also
- * PostgreSQL's (an {@code ARRAY['a', 'b']} constructor, a subscript), so a literal between them is read as PostgreSQL
- * reads it. A double-quoted record attribute (such as {@code "@rid"}) is written bare, {@code @rid}, the form ArcadeDB SQL
- * reads as the attribute; double-quoted, it was a string literal (issue #11392).
+ * verbatim. Anything nested in a JSON object or collection literal
+ * ({@code INSERT INTO T CONTENT {"k": "v"}}, {@code SET tags = ["a", "b"]}) is ArcadeDB dialect, which has no Postgres
+ * counterpart, and there the double quote keeps its ArcadeDB meaning of string literal. A single-quoted literal is a
+ * PostgreSQL literal wherever it stands, inside a JSON object or a collection too: a client that composes the statement
+ * text itself (psycopg2, the official JDBC driver with {@code preferQueryMode=simple}) writes a value as a PostgreSQL
+ * literal, and the three passes have to agree with it on where the literal ends. A hand-written ArcadeDB escape inside a
+ * JSON object is written {@code E'...'} on this protocol, as at the top level. A double-quoted record attribute (such as
+ * {@code "@rid"}) is written bare, {@code @rid}, the form ArcadeDB SQL reads as the attribute; double-quoted, it was a
+ * string literal (issue #11392). Any other double-quoted name, one starting with {@code @} included, is an identifier like
+ * the rest and is written back-ticked, so that every pass reads it as one token.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -113,7 +116,9 @@ public class PostgresQuotedIdentifierRewriter {
    * literal, a quoted identifier, a back-tick name, a dollar-quoted literal, a comment, and an ArcadeDB JSON object or
    * collection literal, each read exactly as {@link #rewrite} and {@link #toEngineLiterals} read it, so the three passes
    * cannot disagree on where a token ends. A statement holding nothing but whitespace and comments is no statement, as in
-   * PostgreSQL, whose grammar drops the empty statement a trailing or doubled {@code ;} leaves.
+   * PostgreSQL, whose grammar drops the empty statement a trailing or doubled {@code ;} leaves. A statement that selects Cypher,
+   * Gremlin or the MongoDB language with its marker is read with the tokens of that language
+   * ({@link PostgresLanguageLiterals#endOfStatement}).
    *
    * @param sql                       the text as received on the wire
    * @param standardConformingStrings whether a backslash in a plain {@code '...'} literal is an ordinary character,
@@ -136,17 +141,14 @@ public class PostgresQuotedIdentifierRewriter {
     int statementStart = 0;
     int braceDepth = 0;
     int bracketDepth = 0;
-    int i = 0;
+    final int lastQuote = sql.lastIndexOf('\'');
+    int i = skipStatementOfAnotherLanguage(sql, 0, lastQuote, standardConformingStrings);
     while (i < len) {
       final char c = sql.charAt(i);
       switch (c) {
       case '\'' -> {
-        if (braceDepth > 0)
-          i = endOfBackslashQuoted(sql, i, len);
-        else {
-          final int end = endOfStringLiteral(sql, i, len, isEscapeStringPrefix(sql, i) || !standardConformingStrings);
-          i = end < 0 ? len : end;
-        }
+        final int end = endOfStringLiteral(sql, i, len, isEscapeStringPrefix(sql, i) || !standardConformingStrings);
+        i = end < 0 ? len : end;
       }
       case '$' -> i = endOfDollarQuotedLiteral(sql, i, len);
       case '-' -> i = endOfLineComment(sql, i, len);
@@ -177,14 +179,31 @@ public class PostgresQuotedIdentifierRewriter {
         if (braceDepth == 0 && bracketDepth == 0) {
           statements = addStatement(sql, statementStart, i, statements);
           statementStart = i + 1;
-        }
-        i++;
+          i = skipStatementOfAnotherLanguage(sql, statementStart, lastQuote, standardConformingStrings);
+        } else
+          i++;
       }
       default -> i++;
       }
     }
     statements = addStatement(sql, statementStart, len, statements);
     return statements != null ? statements : List.of();
+  }
+
+  /**
+   * The end of the statement starting at {@code start} when its marker selects a language {@link PostgresLanguageLiterals} reads,
+   * otherwise {@code start}.
+   */
+  private static int skipStatementOfAnotherLanguage(final String sql, final int start, final int lastQuote,
+      final boolean standardConformingStrings) {
+    final int marker = PostgresQueryLanguages.firstTokenOffset(sql, start);
+    final int markerEnd = PostgresQueryLanguages.endOfMarker(sql, marker);
+    if (markerEnd < 0)
+      return start;
+    final String language = sql.substring(marker + 1, markerEnd);
+    return PostgresLanguageLiterals.handles(language) ?
+        PostgresLanguageLiterals.endOfStatement(language, sql, markerEnd + 1, lastQuote, standardConformingStrings) :
+        start;
   }
 
   private static List<String> addStatement(final String sql, final int start, final int end, List<String> statements) {
@@ -218,14 +237,11 @@ public class PostgresQuotedIdentifierRewriter {
       final char c = sql.charAt(i);
       switch (c) {
       case '\'' -> {
-        if (braceDepth > 0)
-          // INSIDE AN ARCADEDB JSON OBJECT THE LITERAL KEEPS ITS ARCADEDB MEANING
-          i = copyEngineStringLiteral(sql, i, len, out);
-        else {
-          final boolean escapeString = isEscapeStringPrefix(sql, i);
-          final boolean escapes = escapeString || !standardConformingStrings;
-          i = literals ? translateStringLiteral(sql, i, len, out, escapes, escapeString) : copyStringLiteral(sql, i, len, out, escapes);
-        }
+        // A SINGLE-QUOTED LITERAL IS A POSTGRESQL LITERAL WHEREVER IT STANDS, INSIDE AN ARCADEDB JSON OBJECT TOO: A CLIENT
+        // THAT COMPOSES THE STATEMENT TEXT WRITES ITS VALUES WITH POSTGRESQL'S RULES
+        final boolean escapeString = isEscapeStringPrefix(sql, i);
+        final boolean escapes = escapeString || !standardConformingStrings;
+        i = literals ? translateStringLiteral(sql, i, len, out, escapes, escapeString) : copyStringLiteral(sql, i, len, out, escapes);
       }
       case '$' -> i = copyDollarQuotedLiteral(sql, i, len, out);
       case '-' -> i = copyLineComment(sql, i, len, out);
@@ -272,7 +288,7 @@ public class PostgresQuotedIdentifierRewriter {
    * Whether the quote at {@code quote} opens a PostgreSQL escape string: it follows an {@code E} that does not end a
    * longer word ({@code E'x'} and {@code (e'x'} are escape strings, {@code WHERE'x'} is not).
    */
-  private static boolean isEscapeStringPrefix(final String sql, final int quote) {
+  static boolean isEscapeStringPrefix(final String sql, final int quote) {
     if (quote == 0)
       return false;
     final char prefix = sql.charAt(quote - 1);
@@ -288,7 +304,7 @@ public class PostgresQuotedIdentifierRewriter {
    * unterminated. The doubling ({@code ''}) is honoured, and so is a backslash escape when the literal processes them
    * ({@code escapes}): an {@code E'...'} literal, or any literal with {@code standard_conforming_strings} off.
    */
-  private static int endOfStringLiteral(final String sql, final int start, final int len, final boolean escapes) {
+  static int endOfStringLiteral(final String sql, final int start, final int len, final boolean escapes) {
     int i = start + 1;
     while (i < len) {
       final char c = sql.charAt(i);
@@ -324,7 +340,7 @@ public class PostgresQuotedIdentifierRewriter {
    * @param escapes      whether the literal processes backslash escapes
    * @param escapeString whether it is an {@code E'...'} literal, whose {@code E} is already written and is dropped
    */
-  private static int translateStringLiteral(final String sql, final int start, final int len, final StringBuilder out,
+  static int translateStringLiteral(final String sql, final int start, final int len, final StringBuilder out,
       final boolean escapes, final boolean escapeString) {
     final int end = endOfStringLiteral(sql, start, len, escapes);
     if (end < 0) {
@@ -433,17 +449,9 @@ public class PostgresQuotedIdentifierRewriter {
   }
 
   /**
-   * Copies a single-quoted literal of the ArcadeDB dialect verbatim, honouring the back-slash escape of its lexer while
-   * scanning for the closing quote.
-   */
-  private static int copyEngineStringLiteral(final String sql, final int start, final int len, final StringBuilder out) {
-    return copyRange(sql, start, endOfBackslashQuoted(sql, start, len), out);
-  }
-
-  /**
    * The index right after the quote closing the token opened at {@code start} by the quote character found there, a
-   * backslash escaping the character after it: an ArcadeDB single-quoted literal, a back-tick name, a JSON string. The
-   * length of {@code sql} when it is unterminated, for the parser to report.
+   * backslash escaping the character after it: a back-tick name, a JSON string. The length of {@code sql} when it is
+   * unterminated, for the parser to report.
    */
   private static int endOfBackslashQuoted(final String sql, final int start, final int len) {
     final char quote = sql.charAt(start);
@@ -594,12 +602,14 @@ public class PostgresQuotedIdentifierRewriter {
       return i;
     }
 
-    if (!closed || identifier.isEmpty() || identifier.charAt(0) == '@') {
-      // UNTERMINATED, EMPTY OR NOT A PLAIN ATTRIBUTE NAME AFTER THE @: LEAVE THE ORIGINAL TEXT UNCHANGED
+    if (!closed || identifier.isEmpty()) {
+      // UNTERMINATED OR EMPTY: LEAVE THE ORIGINAL TEXT UNCHANGED
       out.append(sql, start, i);
       return i;
     }
 
+    // ANY OTHER NAME, ONE STARTING WITH @ INCLUDED, IS WRITTEN AS A BACK-TICK NAME, THE FORM THE ENGINE LEXER READS WITH THE SAME
+    // TOKEN BOUNDARIES AS THIS PASS
     out.append('`');
     for (int k = 0; k < identifier.length(); k++) {
       final char c = identifier.charAt(k);

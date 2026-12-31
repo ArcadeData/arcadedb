@@ -26,8 +26,8 @@
 //
 // Tested by .github/scripts/tests/test-issue-workflow-scripts.js.
 
-const fs = require("fs");
 const { SEVERITY_LEVELS, RESERVED_LABEL } = require("./issue-workflow-config.js");
+const { readReply, decisionOf } = require("./issue-classify-reply.js");
 
 module.exports = async ({ github, context, core }) => {
   const issueNumber = Number(process.env.ISSUE_NUMBER);
@@ -38,47 +38,23 @@ module.exports = async ({ github, context, core }) => {
   const audit = (msg) =>
     core.info(`classify-issue: issue=${issueNumber}, ${msg}${dryRun ? " (dry_run)" : ""}`);
 
-  // The execution log is the JSON array of SDK messages. The final `result` message carries
-  // Claude's last reply; fall back to the last assistant text block.
   let text = "";
   try {
-    const raw = JSON.parse(fs.readFileSync(process.env.EXECUTION_FILE, "utf8"));
-    const messages = Array.isArray(raw) ? raw : [raw];
-    for (const m of messages) {
-      if (m?.type === "result" && typeof m.result === "string") text = m.result;
-      else if (m?.type === "assistant" && Array.isArray(m.message?.content)) {
-        for (const c of m.message.content)
-          if (c?.type === "text" && typeof c.text === "string") text = c.text;
-      }
-    }
+    text = readReply(process.env.EXECUTION_FILE);
   } catch (err) {
     core.warning(`classify-issue: unreadable execution file: ${err.message}`);
     audit("action=errored");
     return;
   }
 
-  // Last LABELS:/SEVERITY: line wins, so a line quoted from the issue body earlier in the
-  // reply cannot outrank the decision Claude ends on.
-  const lastLine = (keyword) => {
-    const m = [...text.matchAll(new RegExp(`^\\s*${keyword}:\\s*(.*)$`, "gim"))];
-    return m.length === 0 ? null : m[m.length - 1][1];
-  };
-  const clean = (s) => s.trim().replace(/^[`"']|[`"']$/g, "");
-
-  const labelsLine = lastLine("LABELS");
-  const severityLine = lastLine("SEVERITY");
+  const { labelsLine, severityLine, requested, severityRequested } = decisionOf(text);
   if (labelsLine === null && severityLine === null) {
     audit("action=no_decision");
     return;
   }
-  const requested = (labelsLine ?? "")
-    .split(",")
-    .map(clean)
-    .filter((s) => s.length > 0 && s.toLowerCase() !== "none");
 
   // An unknown or missing level is dropped rather than guessed at: a wrong gravity is worse
   // than none, and the audit line says which it was.
-  const severityRequested = severityLine === null ? "" : clean(severityLine);
   const severity = severityByName.get(severityRequested.toLowerCase()) ?? null;
 
   if (requested.length === 0 && severity === null) {

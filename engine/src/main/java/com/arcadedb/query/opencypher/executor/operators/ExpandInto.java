@@ -20,13 +20,17 @@ package com.arcadedb.query.opencypher.executor.operators;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.EdgeIdentitySet;
+import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
+import com.arcadedb.query.opencypher.InternalVariables;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.executor.SelfLoops;
+import com.arcadedb.query.opencypher.executor.SubqueryPlans;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -76,6 +80,10 @@ public class ExpandInto extends AbstractPhysicalOperator {
   // Synthetic row property name under which to stash this hop's edge when edgeVariable is null but
   // the edge is still needed by later same-clause hops for the uniqueness check.
   private String          edgeTrackingVar;
+  // See setStatementWrites()
+  private boolean         statementWrites;
+  // See setRelationshipFilter()
+  private RelationshipFilter relationshipFilter;
 
   public ExpandInto(final PhysicalOperator child, final String sourceVariable,
                     final String targetVariable, final String edgeVariable,
@@ -101,23 +109,56 @@ public class ExpandInto extends AbstractPhysicalOperator {
     this.edgeTrackingVar = edgeTrackingVar;
   }
 
+  /**
+   * Makes the hop load each relationship it binds to a name, as {@link ExpandAll} and the steps do by reaching its other end. The walk
+   * of a bound pair hands the relationship over unread, and a DELETE of an earlier row may have removed its record by the time a
+   * later clause asks for its ends: {@code UNWIND [1, 1] AS k MATCH (n {id: k})-[r]->(n) DETACH DELETE endNode(r)} (issue #15960).
+   * A statement that only reads loads a relationship where it is read. The body of a subquery that only reads may be one of a statement
+   * that writes, which the hop asks its context (#15593).
+   */
+  public void setStatementWrites(final boolean statementWrites) {
+    this.statementWrites = statementWrites;
+  }
+
+  /** Makes the hop keep only the relationships that pass the property map and the {@code WHERE} of their pattern (#15593); null for none. */
+  public void setRelationshipFilter(final RelationshipFilter relationshipFilter) {
+    this.relationshipFilter = relationshipFilter;
+  }
+
+  public RelationshipFilter getRelationshipFilter() {
+    return relationshipFilter;
+  }
+
   @Override
   public ResultSet execute(final CommandContext context, final int nRecords) {
+    return expand(context, nRecords, child.execute(context, nRecords));
+  }
+
+  /**
+   * Expands the pairs of {@code inputResults} instead of the rows of the child, which is not executed: an operator that
+   * decides per row how the hop is answered hands this hop the pairs it sought (issue #11715). Closing the result closes
+   * {@code inputResults}.
+   */
+  public ResultSet expand(final CommandContext context, final int nRecords, final ResultSet inputResults) {
     // Bounds this operator's row loop by the command deadline - see WorkGuard for why between-batches is
     // not enough (issue #6266).
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
-    final ResultSet inputResults = child.execute(context, nRecords);
     // Both ends are bound, so an edge no vertex stores on its incoming side is still found from the end that stores it
     // (issue #8625)
     final boolean fromEachSource = IncomingEdgeLookup.isIncomingSideMissing(context.getDatabase().getSchema(),
         direction.toArcadeDirection(), edgeTypes);
+    final boolean loadsRelationships = edgeVariable != null && (statementWrites || SubqueryPlans.inAStatementThatWrites(context));
 
     return new ResultSet() {
       private       Result         currentInputResult       = null;
       private       Iterator<Edge> edgeIterator             = null;
       // Edge RIDs already bound by same-clause preceding rel vars in the current input row.
-      // Computed once per input row, queried per edge.
+      // Computed at most once per input row, when the pair yields its first relationship, and queried per edge:
+      // most rows of a pattern closing a cycle join no relationship at all, and collecting the set for each of
+      // them cost about a fifth of the hop (issue #15427).
       private       EdgeIdentitySet currentInputUsedEdgeRids = null;
+      private       boolean         usedEdgeRidsCollected    = false;
+      private RelationshipFilter.RowTest relationshipTest      = null; // of the current input row, null without a filter
       private final List<Result>   buffer                   = new ArrayList<>();
       private       int            bufferIndex              = 0;
       private       boolean        finished                 = false;
@@ -168,16 +209,36 @@ public class ExpandInto extends AbstractPhysicalOperator {
             edgeIterator = fromEachSource ?
                 connectingEdgesFromEachSource(sourceVertex, targetVertex) :
                 connectingEdges(sourceVertex, targetVertex);
-            currentInputUsedEdgeRids = collectUsedEdgeRids(currentInputResult);
+            currentInputUsedEdgeRids = null;
+            usedEdgeRidsCollected = false;
             continue;
           }
 
           final Edge edge = edgeIterator.next();
 
+          if (!usedEdgeRidsCollected) {
+            currentInputUsedEdgeRids = collectUsedEdgeRids(currentInputResult);
+            usedEdgeRidsCollected = true;
+            // The row binds both ends, which the WHERE of the relationship may read
+            relationshipTest = relationshipFilter != null ? relationshipFilter.forRow(currentInputResult, null, context) : null;
+          }
+
           // Cypher path isomorphism: each relationship of a MATCH pattern must be a distinct edge.
           // The set is null when no same-clause rel var is bound, so the check is free.
           if (currentInputUsedEdgeRids != null && currentInputUsedEdgeRids.contains(edge.getIdentity()))
             continue;
+
+          if (relationshipTest != null && !relationshipTest.test(edge, null))
+            continue;
+
+          if (loadsRelationships)
+            try {
+              edge.getOut();
+            } catch (final RecordNotFoundException e) {
+              // Ghost edge, as in ExpandAll: a pointer to a relationship that is gone cannot contribute a row
+              GhostEdgeReporter.reportSkipped(e);
+              continue;
+            }
 
           final ResultInternal result = ResultInternal.copyBindings(currentInputResult, 2);
 
@@ -317,7 +378,7 @@ public class ExpandInto extends AbstractPhysicalOperator {
     sb.append(indent).append("+ ExpandInto");
     sb.append("(").append(sourceVariable);
     sb.append(")-[");
-    if (edgeVariable != null) {
+    if (edgeVariable != null && !InternalVariables.isInternal(edgeVariable)) {
       sb.append(edgeVariable);
     }
     if (edgeTypes != null && edgeTypes.length > 0) {
@@ -326,6 +387,8 @@ public class ExpandInto extends AbstractPhysicalOperator {
     sb.append("]-");
     sb.append(direction == Direction.OUT ? ">" : direction == Direction.IN ? "<" : "");
     sb.append("(").append(targetVariable).append(")");
+    if (relationshipFilter != null)
+      sb.append(" [filter: ").append(relationshipFilter.describe()).append("]");
     sb.append(" [cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);
     sb.append("] ⭐ BOUND-TARGET\n");

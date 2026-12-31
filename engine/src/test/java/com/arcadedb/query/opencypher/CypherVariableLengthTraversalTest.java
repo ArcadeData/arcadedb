@@ -19,36 +19,53 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.exception.InvalidPropertyTypeException;
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
+import com.arcadedb.query.opencypher.ast.Direction;
+import com.arcadedb.query.opencypher.ast.PathMode;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
+import com.arcadedb.query.opencypher.traversal.DepthFirstTraverser;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
-
+import com.sun.management.ThreadMXBean;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import java.lang.management.ManagementFactory;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 
+import static com.arcadedb.query.opencypher.paths.LegacySteps.MARK;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * Variable-length relationship patterns: trail semantics, distinct endpoints, relationship property access and bounded exploration.
+ * Variable-length relationship patterns: trail semantics, distinct endpoints, relationship property access, bounded exploration,
+ * native expand operators and the memory of deep chains.
  * <p>
  * Each nested class holds the regression tests of the GitHub issue its name carries.
  */
@@ -275,7 +292,7 @@ class CypherVariableLengthTraversalTest {
     /** The answer for the start vertex 0 and the given upper bound, from the visited set and from path enumeration. */
     private void assertStartIsEnd(final int max, final boolean expected) {
       final String eligible = "MATCH (a:N {id: 0})-[:L*1.." + max + "]-(b:N) RETURN DISTINCT b.id AS v ORDER BY v";
-      final String reference = "MATCH p = (a:N {id: 0})-[:L*1.." + max + "]-(b:N) RETURN DISTINCT b.id AS v ORDER BY v";
+      final String reference = MARK + "MATCH p = (a:N {id: 0})-[:L*1.." + max + "]-(b:N) RETURN DISTINCT b.id AS v ORDER BY v";
       assertThat(planOf(eligible)).as(eligible).contains(ENDPOINTS);
       assertThat(planOf(reference)).as(reference).doesNotContain(ENDPOINTS);
       final List<Object> answer = ends(eligible);
@@ -298,14 +315,14 @@ class CypherVariableLengthTraversalTest {
     }
 
     private String planOf(final String query) {
-      try (final ResultSet resultSet = database.query("opencypher", "EXPLAIN " + query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, "EXPLAIN " + query)) {
         return String.valueOf(resultSet.next().<Object>getProperty("executionPlan"));
       }
     }
 
     private List<Object> ends(final String query) {
       final List<Object> values = new ArrayList<>();
-      try (final ResultSet resultSet = database.query("opencypher", query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, query)) {
         while (resultSet.hasNext())
           values.add(resultSet.next().<Object>getProperty("v"));
       }
@@ -358,7 +375,7 @@ class CypherVariableLengthTraversalTest {
                       "RETURN a.id AS s, collect(DISTINCT b.id) AS l, count(DISTINCT b) AS c ORDER BY s",
                       "RETURN DISTINCT b.id AS v ORDER BY v" }) {
                     final String eligible = "MATCH " + mode + "(a:V)" + hop + "(b:V) " + tail;
-                    final String reference = "MATCH p = " + mode + "(a:V)" + hop + "(b:V) " + tail;
+                    final String reference = MARK + "MATCH p = " + mode + "(a:V)" + hop + "(b:V) " + tail;
                     if (!planOf(eligible).contains(ENDPOINTS))
                       continue;
                     compared++;
@@ -391,7 +408,7 @@ class CypherVariableLengthTraversalTest {
     }
 
     private String planOf(final String query) {
-      try (final ResultSet resultSet = database.query("opencypher", "EXPLAIN " + query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, "EXPLAIN " + query)) {
         return String.valueOf(resultSet.next().<Object>getProperty("executionPlan"));
       }
     }
@@ -399,7 +416,7 @@ class CypherVariableLengthTraversalTest {
     /** The rows as text, with the elements of every list value sorted: a collected list has no order the statement promised. */
     private List<String> rows(final String query) {
       final List<String> rows = new ArrayList<>();
-      try (final ResultSet resultSet = database.query("opencypher", query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, query)) {
         while (resultSet.hasNext()) {
           final Result row = resultSet.next();
           final List<String> cells = new ArrayList<>();
@@ -465,7 +482,7 @@ class CypherVariableLengthTraversalTest {
             for (final int key : new int[] { 0, 3, 5, 12, 20, 30, 39 }) {
               final String hop = dir[0] + "[:DEP*" + min + ".." + max + "]" + dir[1];
               final String eligible = "MATCH (a:Pkg)" + hop + "(b:Pkg) WHERE a.id = $key RETURN DISTINCT b.id AS v ORDER BY v";
-              final String reference = "MATCH p = (a:Pkg)" + hop + "(b:Pkg) WHERE a.id = $key RETURN DISTINCT b.id AS v ORDER BY v";
+              final String reference = MARK + "MATCH p = (a:Pkg)" + hop + "(b:Pkg) WHERE a.id = $key RETURN DISTINCT b.id AS v ORDER BY v";
               assertThat(planOf(eligible)).as(eligible).contains(ENDPOINTS);
               assertThat(planOf(reference)).as(reference).doesNotContain(ENDPOINTS);
               assertThat(column(eligible, "v", Map.of("key", key))).as("%s key=%d", hop, key)
@@ -480,7 +497,7 @@ class CypherVariableLengthTraversalTest {
           for (final int key : new int[] { 0, 3, 12, 30, 39 }) {
             final String hop = "-[:DEP*" + min + ".." + max + "]->";
             final String eligible = "MATCH (a {id: $key})" + hop + "(b) RETURN DISTINCT b.id AS v ORDER BY v";
-            final String reference = "MATCH p = (a {id: $key})" + hop + "(b) RETURN DISTINCT b.id AS v ORDER BY v";
+            final String reference = MARK + "MATCH p = (a {id: $key})" + hop + "(b) RETURN DISTINCT b.id AS v ORDER BY v";
             assertThat(planOf(eligible)).as(eligible).contains(ENDPOINTS);
             assertThat(column(eligible, "v", Map.of("key", key))).as("%s key=%d", hop, key)
                 .isEqualTo(column(reference, "v", Map.of("key", key)));
@@ -511,7 +528,7 @@ class CypherVariableLengthTraversalTest {
             { "RETURN DISTINCT a.id AS s, b.id AS v ORDER BY s, v", "v" },
             { "RETURN DISTINCT b.grp AS v ORDER BY v", "v" } }) {
           final String eligible = "MATCH (a:Pkg)" + hop + "(b:Pkg) " + keys + form[0];
-          final String reference = "MATCH p = (a:Pkg)" + hop + "(b:Pkg) " + keys + form[0];
+          final String reference = MARK + "MATCH p = (a:Pkg)" + hop + "(b:Pkg) " + keys + form[0];
           assertThat(planOf(eligible)).as(eligible).contains(ENDPOINTS);
           assertThat(rows(eligible)).as(eligible).isEqualTo(rows(reference));
         }
@@ -529,7 +546,7 @@ class CypherVariableLengthTraversalTest {
             "RETURN a.id AS s, min(DISTINCT b.grp) AS lo, max(DISTINCT b.grp) AS hi, count(DISTINCT b) AS n ORDER BY s",
             "RETURN collect(DISTINCT b.id) AS c, count(DISTINCT a) AS n" }) {
           final String eligible = "MATCH (a:Pkg)" + hop + "(b:Pkg) " + keys + form;
-          final String reference = "MATCH p = (a:Pkg)" + hop + "(b:Pkg) " + keys + form;
+          final String reference = MARK + "MATCH p = (a:Pkg)" + hop + "(b:Pkg) " + keys + form;
           assertThat(planOf(eligible)).as(eligible).contains(ENDPOINTS);
           assertThat(sortedRows(eligible)).as(eligible).isEqualTo(sortedRows(reference));
         }
@@ -543,7 +560,7 @@ class CypherVariableLengthTraversalTest {
     void inlineEdgeFiltersAreAppliedToEveryHop() {
       for (final String hop : new String[] { "-[:DEP*1..4 {w: 1}]->", "-[:DEP*0..4 {w: 0}]-", "<-[:DEP|OTHER*0..3 {w: 2}]-" }) {
         final String eligible = "MATCH (a:Pkg)" + hop + "(b:Pkg) WHERE a.id IN [0, 3, 20, 39] RETURN DISTINCT a.id AS s, b.id AS v ORDER BY s, v";
-        final String reference = "MATCH p = (a:Pkg)" + hop + "(b:Pkg) WHERE a.id IN [0, 3, 20, 39] RETURN DISTINCT a.id AS s, b.id AS v ORDER BY s, v";
+        final String reference = MARK + "MATCH p = (a:Pkg)" + hop + "(b:Pkg) WHERE a.id IN [0, 3, 20, 39] RETURN DISTINCT a.id AS s, b.id AS v ORDER BY s, v";
         assertThat(planOf(eligible)).as(eligible).contains(ENDPOINTS);
         assertThat(rows(eligible)).as(eligible).isEqualTo(rows(reference));
       }
@@ -552,7 +569,7 @@ class CypherVariableLengthTraversalTest {
     @Test
     void targetLabelAndPropertyFiltersAreAppliedToEveryEndVertex() {
       final String eligible = "MATCH (a:Pkg)-[:DEP*1..5]->(b:Pkg {grp: 1}) WHERE a.id = 39 RETURN DISTINCT b.id AS v ORDER BY v";
-      final String reference = "MATCH p = (a:Pkg)-[:DEP*1..5]->(b:Pkg {grp: 1}) WHERE a.id = 39 RETURN DISTINCT b.id AS v ORDER BY v";
+      final String reference = MARK + "MATCH p = (a:Pkg)-[:DEP*1..5]->(b:Pkg {grp: 1}) WHERE a.id = 39 RETURN DISTINCT b.id AS v ORDER BY v";
       assertThat(planOf(eligible)).contains(ENDPOINTS);
       assertThat(column(eligible, "v", Map.of())).isNotEmpty().isEqualTo(column(reference, "v", Map.of()));
       assertThat(column("MATCH (a:Pkg)-[:DEP*1..5]->(b:Missing) WHERE a.id = 39 RETURN DISTINCT b.id AS v", "v", Map.of())).isEmpty();
@@ -565,14 +582,14 @@ class CypherVariableLengthTraversalTest {
           for (final int key : new int[] { 3, 12, 30 }) {
             // WALK needs an upper bound, which every hop here has
             final String eligible = "MATCH " + mode + " (a:Pkg)" + hop + "(b:Pkg) WHERE a.id = $key RETURN DISTINCT b.id AS v ORDER BY v";
-            final String reference = "MATCH p = " + mode + " (a:Pkg)" + hop + "(b:Pkg) WHERE a.id = $key RETURN DISTINCT b.id AS v ORDER BY v";
+            final String reference = MARK + "MATCH p = " + mode + " (a:Pkg)" + hop + "(b:Pkg) WHERE a.id = $key RETURN DISTINCT b.id AS v ORDER BY v";
             assertThat(planOf(eligible)).as(eligible).contains(ENDPOINTS);
             assertThat(column(eligible, "v", Map.of("key", key))).as("%s %s key=%d", mode, hop, key)
                 .isEqualTo(column(reference, "v", Map.of("key", key)));
           }
       // an undirected WALK may go back along the relationship it came by, so a lower bound of 1 is decided by the visited set
       final String walk = "MATCH WALK (a:Pkg)-[:DEP*1..2]-(b:Pkg) WHERE a.id = $key RETURN DISTINCT b.id AS v ORDER BY v";
-      final String walkPaths = "MATCH p = WALK (a:Pkg)-[:DEP*1..2]-(b:Pkg) WHERE a.id = $key RETURN DISTINCT b.id AS v ORDER BY v";
+      final String walkPaths = MARK + "MATCH p = WALK (a:Pkg)-[:DEP*1..2]-(b:Pkg) WHERE a.id = $key RETURN DISTINCT b.id AS v ORDER BY v";
       assertThat(planOf(walk)).contains(ENDPOINTS);
       assertThat(column(walk, "v", Map.of("key", 0))).isEqualTo(column(walkPaths, "v", Map.of("key", 0))).contains(0);
     }
@@ -594,7 +611,7 @@ class CypherVariableLengthTraversalTest {
           "MATCH (a:Pkg)-[:DEP*1..3]->(b:Pkg) WHERE a.id = 39 RETURN count(*) AS v",
           "MATCH (a:Pkg)-[:DEP*1..3]->(b:Pkg) WHERE a.id = 39 RETURN b.id AS v, count(DISTINCT a) AS c, sum(b.id) AS s",
           // the path or the relationships are read
-          "MATCH p = (a:Pkg)-[:DEP*1..3]->(b:Pkg) WHERE a.id = 39 RETURN DISTINCT b.id AS v",
+          "MATCH p = (a:Pkg)-[:DEP*1..3]->(b:Pkg) WHERE a.id = 39 RETURN DISTINCT b.id AS v, length(p) AS n",
           "MATCH (a:Pkg)-[r:DEP*1..3]->(b:Pkg) WHERE a.id = 39 RETURN DISTINCT b.id AS v, size(r) AS n",
           "MATCH (a:Pkg)-[r:DEP*1..3]->(b:Pkg) WHERE a.id = 39 AND size(r) > 1 RETURN DISTINCT b.id AS v",
           "MATCH (a:Pkg)-[r:DEP*1..3 WHERE r.w < 2]->(b:Pkg) WHERE a.id = 39 RETURN DISTINCT b.id AS v",
@@ -616,7 +633,7 @@ class CypherVariableLengthTraversalTest {
     }
 
     private String planOf(final String query) {
-      try (final ResultSet resultSet = database.query("opencypher", "EXPLAIN " + query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, "EXPLAIN " + query)) {
         assertThat(resultSet.hasNext()).isTrue();
         return String.valueOf(resultSet.next().<Object>getProperty("executionPlan"));
       }
@@ -624,7 +641,7 @@ class CypherVariableLengthTraversalTest {
 
     private List<Object> column(final String query, final String name, final Map<String, Object> params) {
       final List<Object> values = new ArrayList<>();
-      try (final ResultSet resultSet = database.query("opencypher", query, params)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, query, params)) {
         while (resultSet.hasNext())
           values.add(resultSet.next().<Object>getProperty(name));
       }
@@ -634,7 +651,7 @@ class CypherVariableLengthTraversalTest {
     /** Like {@link #rows}, with the elements of every list value sorted: a collected list has no order the statement promised. */
     private List<String> sortedRows(final String query) {
       final List<String> rows = new ArrayList<>();
-      try (final ResultSet resultSet = database.query("opencypher", query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, query)) {
         while (resultSet.hasNext()) {
           final Result row = resultSet.next();
           final List<String> cells = new ArrayList<>();
@@ -657,7 +674,7 @@ class CypherVariableLengthTraversalTest {
 
     private List<String> rows(final String query) {
       final List<String> rows = new ArrayList<>();
-      try (final ResultSet resultSet = database.query("opencypher", query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, query)) {
         while (resultSet.hasNext()) {
           final Result row = resultSet.next();
           final List<String> cells = new ArrayList<>();
@@ -707,8 +724,11 @@ class CypherVariableLengthTraversalTest {
           vertices.get(i).newEdge("E", vertices.get(i == 4 ? 1 : i + 1)).save();
         vertices.get(3).newEdge("F", vertices.get(5)).save();
       });
-      final String query = "MATCH (a:V {id: 1})-[:E*1..5]->(b) WHERE b <> a RETURN count(DISTINCT b) AS c";
-      final String reference = query.replace("MATCH ", "MATCH p = ");
+      final String optimized = "MATCH (a:V {id: 1})-[:E*1..5]->(b) WHERE b <> a RETURN count(DISTINCT b) AS c";
+      assertThat(profileOf(optimized)).contains(FUSED_COUNT).contains("VarLengthExpand").doesNotContainIgnoringCase("aggregat");
+      assertThat(rows(optimized)).containsExactly("c=3");
+      final String query = MARK + optimized;
+      final String reference = MARK + optimized.replace("MATCH ", "MATCH p = ");
 
       assertThat(profileOf(query)).contains(FUSED_COUNT).contains(STEP_WALK).doesNotContainIgnoringCase("aggregat");
       assertThat(rows(query)).isEqualTo(rows(reference)).containsExactly("c=3");
@@ -716,6 +736,41 @@ class CypherVariableLengthTraversalTest {
       createView();
       assertThat(profileOf(query)).contains(FUSED_COUNT);
       assertThat(rows(query)).isEqualTo(rows(reference));
+    }
+
+    /** Issue #15730: the optimizer plans an unlabelled end too, and counts it while the walk runs, with no view to walk. */
+    @Test
+    void aDistinctCountOverAnUnlabelledEndBuildsNoRowPerEnd() {
+      buildGraph(1);
+      for (final String query : new String[] { "MATCH (a)-[:E*1..3]->(b) RETURN count(DISTINCT b) AS c",
+          "MATCH (a)-[:E*0..2]-(b) WHERE b <> a RETURN count(DISTINCT b) AS c",
+          "MATCH (a)<-[:E*1..3]-(b) WHERE a <> b RETURN count(DISTINCT a) AS c" }) {
+        assertThat(profileOf(query)).as(query).contains(FUSED_COUNT).contains("VarLengthExpand").doesNotContain(STEP_WALK)
+            .doesNotContainIgnoringCase("aggregat");
+        assertThat(rows(query)).as(query).isEqualTo(rows(MARK + query.replace("MATCH ", "MATCH p = ")));
+      }
+    }
+
+    /** Both ends are bound before the walk runs: it reaches other vertices too, and no row has them. */
+    @Test
+    void aWalkBetweenTwoBoundEndsCountsOnlyTheBoundOne() {
+      // 0 -F-> 1, and 0 -E-> 1 -E-> 2 -E-> 3
+      database.transaction(() -> {
+        final List<MutableVertex> vertices = new ArrayList<>();
+        for (int i = 0; i < 4; i++)
+          vertices.add(database.newVertex("V").set("id", i).save());
+        vertices.get(0).newEdge("F", vertices.get(1)).save();
+        for (int i = 0; i < 3; i++)
+          vertices.get(i).newEdge("E", vertices.get(i + 1)).save();
+      });
+      for (final boolean withView : new boolean[] { false, true }) {
+        if (withView)
+          createView();
+        for (final String pattern : new String[] { "(a:V)-[:F]->(b:V), (a)-[:E*1..3]->(b)", "(a)-[:F]->(b), (a)-[:E*1..3]->(b)" })
+          for (final String counted : new String[] { "a", "b" })
+            assertThat(rows("MATCH " + pattern + " RETURN count(DISTINCT " + counted + ") AS c")).as(pattern + " " + counted + " " + withView)
+                .containsExactly("c=1");
+      }
     }
 
     /**
@@ -759,7 +814,7 @@ class CypherVariableLengthTraversalTest {
                             assertThat(profile.contains(STEP_WALK) && profile.contains("DISTINCT ENDPOINTS"))
                                 .as("a distinct-endpoint ExpandPathStep counted by an aggregation: %s%n%s", query, profile).isFalse();
                           assertThat(rows(query)).as("seed=%d view=%s %s", seed, withView, query)
-                              .isEqualTo(rows(query.replace("MATCH ", "MATCH p = ")));
+                              .isEqualTo(rows(MARK + query.replace("MATCH ", "MATCH p = ")));
                           compared++;
                         }
           if (withView)
@@ -781,21 +836,22 @@ class CypherVariableLengthTraversalTest {
       createView();
       final String[] fused = {
           "MATCH (a:V)-[r:E*1..3]->(b) RETURN count(DISTINCT b) AS c",
-          "MATCH (a:V)-[:E*0..2]-(b {id: 2}) WHERE a <> b RETURN count(DISTINCT a) AS c" };
+          "MATCH (a:V)-[:E*0..2]-(b {id: 2}) WHERE a <> b RETURN count(DISTINCT a) AS c",
+          // a condition that reads only the end the walk reaches is tested on it, wherever it is written (issue #15730)
+          "MATCH (a:V)-[:E*1..3]->(b) WHERE b <> a AND b.id > 1 RETURN count(DISTINCT b) AS c" };
       // planned either way, depending on which end the planner anchors: b is bound by the first pattern before the walk reaches it
       final String[] either = {
           "MATCH (b:V)-[:F]->(c), (a:V)-[:E*1..3]->(b) RETURN count(DISTINCT b) AS c",
           "MATCH (b:V)-[:F]->(c), (a:V)-[:E*1..3]->(b) RETURN count(DISTINCT a) AS c" };
       for (final String query : either)
-        assertThat(rows(query)).as(query).isEqualTo(rows(query.replace("(a:V)-", "p = (a:V)-")));
+        assertThat(rows(query)).as(query).isEqualTo(rows(MARK + query.replace("(a:V)-", "p = (a:V)-")));
 
       // a subquery body is run once per outer row: each run counts its own walks, whatever the plan
       final String correlated =
           "MATCH (x:V) CALL { WITH x MATCH (x)-[:E*1..3]->(b) RETURN count(DISTINCT b) AS c } RETURN x.id AS s, c ORDER BY s";
-      assertThat(rows(correlated)).isEqualTo(rows(correlated.replace("MATCH (x)-", "MATCH p = (x)-")))
+      assertThat(rows(correlated)).isEqualTo(rows(MARK + correlated.replace("MATCH (x)-", "MATCH p = (x)-")))
           .anyMatch(row -> !row.endsWith("c=0"));
       final String[] notFused = {
-          "MATCH (a:V)-[:E*1..3]->(b) WHERE b <> a AND b.id > 1 RETURN count(DISTINCT b) AS c",
           "MATCH (a:V)-[:E*1..3]->(b) WHERE b.id <> a.id RETURN count(DISTINCT b) AS c",
           "MATCH (a:V)-[:E*1..3]->(b) RETURN count(DISTINCT b) AS c, count(DISTINCT a) AS d",
           "MATCH (a:V)-[:E*1..3]->(b) RETURN count(b) AS c",
@@ -803,11 +859,11 @@ class CypherVariableLengthTraversalTest {
           "OPTIONAL MATCH (a:V)-[:E*1..3]->(b) RETURN count(DISTINCT b) AS c" };
       for (final String query : fused) {
         assertThat(profileOf(query)).as(query).contains(FUSED_COUNT);
-        assertThat(rows(query)).as(query).isEqualTo(rows(query.replace("(a:V)-", "p = (a:V)-")));
+        assertThat(rows(query)).as(query).isEqualTo(rows(MARK + query.replace("(a:V)-", "p = (a:V)-")));
       }
       for (final String query : notFused) {
         assertThat(profileOf(query)).as(query).doesNotContain(FUSED_COUNT);
-        assertThat(rows(query)).as(query).isEqualTo(rows(query.replace("(a:V)-", "p = (a:V)-")));
+        assertThat(rows(query)).as(query).isEqualTo(rows(MARK + query.replace("(a:V)-", "p = (a:V)-")));
       }
     }
 
@@ -842,7 +898,7 @@ class CypherVariableLengthTraversalTest {
     }
 
     private String profileOf(final String query) {
-      try (final ResultSet resultSet = database.query("opencypher", "PROFILE " + query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, "PROFILE " + query)) {
         while (resultSet.hasNext())
           resultSet.next();
         return resultSet.getExecutionPlan().get().prettyPrint(0, 2);
@@ -851,7 +907,7 @@ class CypherVariableLengthTraversalTest {
 
     private List<String> rows(final String query) {
       final List<String> rows = new ArrayList<>();
-      try (final ResultSet resultSet = database.query("opencypher", query)) {
+      try (final ResultSet resultSet = LegacySteps.queryAsMarked(database, query)) {
         while (resultSet.hasNext()) {
           final Result row = resultSet.next();
           final List<String> cells = new ArrayList<>();
@@ -974,6 +1030,369 @@ class CypherVariableLengthTraversalTest {
         }
       }
       return values;
+    }
+  }
+
+  /**
+   * Issue #5358: variable-length MATCH patterns are native physical operators rather than a reason
+   * for the cost-based planner to decline the whole statement.
+   */
+  @Nested
+  class VarLengthExpand {
+    private static final String DATABASE_PATH = "./target/databases/cypher-var-length-expand-5358";
+
+    private Database database;
+
+    @BeforeEach
+    void setUp() {
+      database = new DatabaseFactory(DATABASE_PATH).create();
+      database.getSchema().createVertexType("Node").createProperty("id", Type.STRING);
+      database.getSchema().createEdgeType("LINK");
+
+      database.transaction(() -> {
+        final Map<String, MutableVertex> nodes = new HashMap<>();
+        for (final String id : List.of("a", "b", "c", "d", "hub"))
+          nodes.put(id, database.newVertex("Node").set("id", id).save());
+
+        link(nodes, "a", "b", "a-b", "ok");
+        link(nodes, "a", "c", "a-c", "bad");
+        link(nodes, "b", "d", "b-d", "ok");
+        link(nodes, "c", "d", "c-d", "ok");
+        link(nodes, "d", "hub", "d-hub", "ok");
+        link(nodes, "hub", "a", "hub-a", "ok");
+
+        for (int i = 0; i < 64; i++)
+          database.newVertex("Node").set("id", "decoy-" + i).save();
+      });
+
+      database.transaction(() -> database.getSchema().createTypeIndex(
+          Schema.INDEX_TYPE.LSM_TREE, true, "Node", "id"));
+    }
+
+    @AfterEach
+    void tearDown() {
+      if (database != null)
+        database.drop();
+    }
+
+    // Regression: #5358
+    @Test
+    void boundedUnboundedAndZeroHopPatternsUseThePhysicalOperator() {
+      for (final String range : List.of("*1..3", "*1..", "*", "*0..0"))
+        assertThat(planOf("MATCH (a:Node {id:'a'})-[:LINK" + range + "]->(b:Node) RETURN b.id AS id"))
+            .contains("VarLengthExpand")
+            .doesNotContain("Traditional Execution");
+    }
+
+    // Regression: #5358
+    @Test
+    void reversedIndexedAnchorPreservesNamedPathAndRelationshipOrder() {
+      final String query = """
+          MATCH p = (start:Node)-[relationships:LINK*1..3]->(target:Node {id:'hub'})
+          RETURN start.id AS start,
+                 [n IN nodes(p) | n.id] AS nodeIds,
+                 [r IN relationships | r.step] AS steps
+          ORDER BY start, nodeIds
+          """;
+
+      assertThat(planOf(query)).contains("VarLengthExpand").contains("NodeIndexSeek");
+      assertThat(rows(query)).containsExactly(
+          "a|[a, b, d, hub]|[a-b, b-d, d-hub]",
+          "a|[a, c, d, hub]|[a-c, c-d, d-hub]",
+          "b|[b, d, hub]|[b-d, d-hub]",
+          "c|[c, d, hub]|[c-d, d-hub]",
+          "d|[d, hub]|[d-hub]");
+    }
+
+    // Regression: #5358
+    @Test
+    void inlineRelationshipPredicatesRunInsideThePhysicalTraversal() {
+      final String query = """
+          MATCH (a:Node {id:'a'})-[relationships:LINK*1..3 WHERE relationships.tag = 'ok']->(b:Node)
+          RETURN b.id AS id
+          ORDER BY id
+          """;
+
+      assertThat(planOf(query)).contains("VarLengthExpand").doesNotContain("Traditional Execution");
+      assertThat(singleColumn(query, "id")).containsExactly("b", "d", "hub");
+    }
+
+    // Regression: #5358
+    @Test
+    void inlineRelationshipPropertyMapsRunInsideThePhysicalTraversal() {
+      final String query = """
+          MATCH (a:Node {id:'a'})-[relationships:LINK*1..3 {tag:'ok'}]->(b:Node)
+          RETURN b.id AS id
+          ORDER BY id
+          """;
+
+      assertThat(planOf(query)).contains("VarLengthExpand").doesNotContain("Traditional Execution");
+      assertThat(singleColumn(query, "id")).containsExactly("b", "d", "hub");
+    }
+
+    // Regression: #5358
+    @Test
+    void relationshipReuseAcrossMatchClausesRemainsValid() {
+      final String query = """
+          MATCH (a:Node {id:'a'})-[first:LINK*1..1]->(b:Node)
+          MATCH (a)-[second:LINK]->(b)
+          RETURN b.id AS id
+          ORDER BY id
+          """;
+
+      assertThat(planOf(query)).contains("VarLengthExpand").contains("ExpandInto");
+      assertThat(singleColumn(query, "id")).containsExactly("b", "c");
+    }
+
+    // Regression: #5358
+    @Test
+    void explicitPathModesMatchTheTraditionalTraversal() {
+      for (final String mode : List.of("TRAIL", "ACYCLIC", "WALK")) {
+        final String match = "MATCH " + mode
+            + " (a:Node {id:'a'})-[relationships:LINK*1..6]->(b:Node)";
+        final String optimized = match + " RETURN b.id AS id ORDER BY id";
+        final String traditional = "CALL { " + match + " RETURN b.id AS id } RETURN id ORDER BY id";
+
+        assertThat(planOf(optimized)).contains("VarLengthExpand").doesNotContain("Traditional Execution");
+        assertThat(singleColumn(optimized, "id")).isEqualTo(singleColumn(traditional, "id"));
+      }
+    }
+
+    // Regression: #5358
+    @Test
+    void disconnectedInlineRelationshipPredicatesRemainAnExplicitFallback() {
+      assertThat(planOf("""
+          MATCH (a:Node {id:'a'})-[r:LINK*1..2 WHERE r.tag = 'ok']->(b:Node),
+                (p:Node {id:'a'})-[:LINK]->(q:Node)
+          RETURN b.id AS id
+          """))
+          .contains("Traditional Execution")
+          .doesNotContain("VarLengthExpand");
+    }
+
+    // Regression: #5358
+    @Test
+    void shortestPathRemainsAnExplicitTraditionalFallback() {
+      assertThat(planOf("""
+          MATCH p = shortestPath((a:Node {id:'a'})-[:LINK*1..3]->(b:Node {id:'hub'}))
+          RETURN length(p) AS hops
+          """))
+          .contains("Traditional Execution")
+          .doesNotContain("VarLengthExpand");
+    }
+
+    private void link(final Map<String, MutableVertex> nodes, final String from, final String to,
+        final String step, final String tag) {
+      nodes.get(from).newEdge("LINK", nodes.get(to), true, (Object[]) null)
+          .set("step", step)
+          .set("tag", tag)
+          .save();
+    }
+
+    private String planOf(final String query) {
+      try (final ResultSet resultSet = database.query("opencypher", "EXPLAIN " + query)) {
+        assertThat(resultSet.hasNext()).isTrue();
+        return String.valueOf(resultSet.next().<Object>getProperty("executionPlan"));
+      }
+    }
+
+    private List<String> rows(final String query) {
+      final List<String> rows = new ArrayList<>();
+      try (final ResultSet resultSet = database.query("opencypher", query)) {
+        while (resultSet.hasNext()) {
+          final Result row = resultSet.next();
+          rows.add(row.<Object>getProperty("start") + "|" + row.<Object>getProperty("nodeIds") + "|"
+              + row.<Object>getProperty("steps"));
+        }
+      }
+      return rows;
+    }
+
+    private List<String> singleColumn(final String query, final String column) {
+      final List<String> values = new ArrayList<>();
+      try (final ResultSet resultSet = database.query("opencypher", query)) {
+        while (resultSet.hasNext())
+          values.add(String.valueOf(resultSet.next().<Object>getProperty(column)));
+      }
+      return values;
+    }
+  }
+
+  /**
+   * Issue #14149: every frame of the depth-first walk behind a variable-length pattern owned a copy of the whole path to it, so a
+   * walk {@code d} hops deep held {@code d * (d + 1) / 2} vertex and edge references at once and a chain of 16,000 vertices
+   * exhausted a 1 GB heap. The frames now share one working path, and a path is copied only when it is emitted.
+   */
+  @Nested
+  class VarLengthDeepChainMemory extends TestHelper {
+    private static final int CHAIN = 12_000;
+
+    private void buildChain() {
+      database.getSchema().createVertexType("V");
+      database.getSchema().createEdgeType("E");
+      database.transaction(() -> {
+        MutableVertex previous = database.newVertex("V").set("id", 0);
+        previous.save();
+        for (int i = 1; i < CHAIN; i++) {
+          final MutableVertex current = database.newVertex("V").set("id", i);
+          current.save();
+          previous.newEdge("E", current).save();
+          previous = current;
+        }
+      });
+    }
+
+    // Regression: #14149
+    /** What the walk must keep: every prefix of the chain is a path, in the order of the walk, whichever hop count the pattern asks for. */
+    @Test
+    void pathsAreTheSameAsBefore() {
+      database.getSchema().createVertexType("V");
+      database.getSchema().createEdgeType("E");
+      database.command("opencypher", "CREATE (a:V {id: 0})-[:E]->(b:V {id: 1})-[:E]->(c:V {id: 2}), (b)-[:E]->(d:V {id: 3})");
+
+      final List<List<Integer>> paths = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher",
+          "MATCH p = (a:V {id: 0})-[:E*1..5]->(b) RETURN [x IN nodes(p) | x.id] AS ids ORDER BY size(ids), ids")) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          paths.add(row.getProperty("ids"));
+        }
+      }
+      assertThat(paths).containsExactly(List.of(0, 1), List.of(0, 1, 2), List.of(0, 1, 3));
+    }
+
+    // Regression: #14149
+    /**
+     * The paths a walk emits are kept by the consumer while the walk goes on (the result buffer of the expansion step holds them
+     * across fetches), so each must be a copy: here ALL of them are collected before any is read, for every path mode and for a
+     * hop range that starts at 0, at 1 and above 1, over a graph with a cycle, a self loop, parallel relationships and branches.
+     * The emitted paths are compared, in order, with the ones a plain recursive enumeration of the same graph gives.
+     */
+    @Test
+    void everyEmittedPathIsAnIndependentCopyInEveryPathMode() {
+      database.getSchema().createVertexType("V");
+      database.getSchema().createEdgeType("E");
+      final RID[] start = new RID[1];
+      database.transaction(() -> {
+        final MutableVertex v0 = database.newVertex("V").set("id", 0).save();
+        final MutableVertex v1 = database.newVertex("V").set("id", 1).save();
+        final MutableVertex v2 = database.newVertex("V").set("id", 2).save();
+        final MutableVertex v3 = database.newVertex("V").set("id", 3).save();
+        v0.newEdge("E", v1).save();
+        v0.newEdge("E", v1).save(); // a parallel relationship: a second path to the same vertex
+        v0.newEdge("E", v3).save();
+        v1.newEdge("E", v2).save();
+        v1.newEdge("E", v3).save();
+        v2.newEdge("E", v0).save(); // closes the cycle 0-1-2-0
+        v3.newEdge("E", v3).save(); // a self loop
+        start[0] = v0.getIdentity();
+      });
+
+      final Vertex root = database.lookupByRID(start[0], true).asVertex();
+      int comparedPaths = 0;
+      for (final PathMode mode : PathMode.values())
+        for (final int[] range : new int[][] { { 0, 4 }, { 1, 4 }, { 2, 4 }, { 3, 5 }, { 0, 0 }, { 5, 5 } }) {
+          final List<String> expected = new ArrayList<>();
+          enumerate(root, new ArrayList<>(List.of(root)), new ArrayList<>(), range[0], range[1], mode, expected);
+
+          final DepthFirstTraverser traverser = new DepthFirstTraverser(Direction.OUT, new String[] { "E" }, null, range[0], range[1],
+              true, mode);
+          final List<TraversalPath> emitted = new ArrayList<>();
+          traverser.traversePaths(root).forEachRemaining(emitted::add);
+
+          final List<String> actual = new ArrayList<>(emitted.size());
+          for (final TraversalPath path : emitted) {
+            actual.add(describe(path.getVertices(), path.getEdges()));
+            assertThat(path.length()).as("%s %s", mode, List.of(range[0], range[1])).isBetween(range[0], range[1]);
+          }
+          assertThat(actual).as("paths of %s with hops %d..%d", mode, range[0], range[1]).isEqualTo(expected);
+          comparedPaths += actual.size();
+        }
+
+      // the check above is not vacuous: the graph has walks of every length, and a cycle lets WALK and TRAIL go further than ACYCLIC
+      assertThat(comparedPaths).isGreaterThan(100);
+    }
+
+    /** The paths of {@code vertex}, in the pre-order a depth-first walk gives them, as plain recursion writes them. */
+    private static void enumerate(final Vertex vertex, final List<Vertex> vertices, final List<Edge> edges, final int minHops,
+        final int maxHops, final PathMode mode, final List<String> out) {
+      final int depth = edges.size();
+      if (depth >= minHops && depth <= maxHops)
+        out.add(describe(vertices, edges));
+      if (depth >= maxHops)
+        return;
+
+      for (final Edge edge : vertex.getEdges(Vertex.DIRECTION.OUT, "E")) {
+        if (mode != PathMode.WALK && containsRid(edges, edge.getIdentity()))
+          continue;
+        final Vertex next = edge.getInVertex();
+        if (mode == PathMode.ACYCLIC && containsRid(vertices, next.getIdentity()))
+          continue;
+        vertices.add(next);
+        edges.add(edge);
+        enumerate(next, vertices, edges, minHops, maxHops, mode, out);
+        edges.remove(edges.size() - 1);
+        vertices.remove(vertices.size() - 1);
+      }
+    }
+
+    private static boolean containsRid(final List<? extends Document> records, final RID rid) {
+      for (final Document record : records)
+        if (record.getIdentity().equals(rid))
+          return true;
+      return false;
+    }
+
+    private static String describe(final List<? extends Vertex> vertices, final List<? extends Edge> edges) {
+      final StringBuilder text = new StringBuilder();
+      for (int i = 0; i < vertices.size(); i++) {
+        text.append(vertices.get(i).getIdentity());
+        if (i < edges.size())
+          text.append('-').append(edges.get(i).getIdentity()).append("->");
+      }
+      return text.toString();
+    }
+
+    // Regression: #14149
+    /**
+     * The case of the issue: {@code *1..} emits EVERY prefix of the chain, each a copy that is dropped once counted. All of them
+     * are counted, and the walk back up leaves the working path with nothing but the start vertex.
+     */
+    @Test
+    void everyPrefixOfTheChainIsCounted() {
+      buildChain();
+      try (final ResultSet rs = database.query("opencypher", "MATCH (a:V {id: 0})-[:E*1..100000]->(b) RETURN count(b) AS c")) {
+        assertThat(((Number) rs.next().getProperty("c")).longValue()).isEqualTo(CHAIN - 1);
+      }
+    }
+
+    // Regression: #14149
+    /**
+     * {@code *N..} on a chain of N vertices emits ONE path (the last one) and discards the others. The frames used to allocate a
+     * copy of the path to each vertex on the way (about 1.2 GB here); now only the emitted path is copied. Measured as bytes
+     * allocated by this thread, which does not depend on the pace of the collector.
+     */
+    @Test
+    void aWalkThatEmitsOnePathDoesNotAllocateAPathPerFrame() {
+      buildChain();
+      assumeTrue(ManagementFactory.getThreadMXBean() instanceof ThreadMXBean bean && bean.isThreadAllocatedMemorySupported()
+          && bean.isThreadAllocatedMemoryEnabled(), "per-thread allocation accounting is not available on this JVM");
+      final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+      final long thread = Thread.currentThread().threadId();
+
+      final long before = threads.getThreadAllocatedBytes(thread);
+      final long count;
+      try (final ResultSet rs = database.query("opencypher", "MATCH (a:V {id: 0})-[:E*" + (CHAIN - 1) + "..]->(b) RETURN count(b) AS c")) {
+        count = ((Number) rs.next().getProperty("c")).longValue();
+      }
+      final long after = threads.getThreadAllocatedBytes(thread);
+
+      // -1 is what the counter answers when it cannot measure: a difference of two of them would pass any bound
+      assertThat(before).isNotNegative();
+      assertThat(after).isGreaterThanOrEqualTo(before);
+      assertThat(count).isEqualTo(1);
+      assertThat(after - before).as("bytes allocated by a walk %d hops deep that emits a single path", CHAIN)
+          .isLessThan(150L * 1024 * 1024);
     }
   }
 }

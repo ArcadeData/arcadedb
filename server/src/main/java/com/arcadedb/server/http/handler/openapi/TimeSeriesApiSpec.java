@@ -70,7 +70,9 @@ public class TimeSeriesApiSpec implements OpenApiContributor {
             The body may be gzip-compressed by sending Content-Encoding: gzip, in which case it is \
             bounded twice: by arcadedb.server.httpBodyContentMaxSize on the wire, and by \
             arcadedb.server.httpBodyContentDecompressedMaxSize once decoded. A body that decodes past \
-            the second answers 413 naming that setting and the ceiling. A fully accepted \
+            the second answers 413 naming that setting and the ceiling. gzip is the only coding \
+            decoded: a body declaring any other Content-Encoding, or gzip more than once, answers 415 \
+            and nothing of it is ingested. A fully accepted \
             request answers 204 with no body; a request whose samples could not all be applied \
             answers 400 with the counts of what was written and dropped, so a client can tell a total \
             rejection from a partial one.
@@ -97,13 +99,16 @@ public class TimeSeriesApiSpec implements OpenApiContributor {
     final ApiResponses responses = new ApiResponses();
     responses.addApiResponse("204", SpecBuilders.emptyResponse("All samples ingested"));
     responses.addApiResponse("400",
-        SpecBuilders.jsonResponse("Samples rejected, with the counts written and dropped",
-            "TimeSeriesWriteError"));
+        SpecBuilders.jsonResponse("Samples rejected, with the counts written and dropped. A request refused before any "
+            + "sample is read carries only 'error': an empty body, or a 'precision' that is none of ns, us (or u), ms and s "
+            + "in any case, where 'error' names the accepted values", "TimeSeriesWriteError"));
     responses.addApiResponse("401", SpecBuilders.errorResponse("Unauthorized"));
     responses.addApiResponse("403", SpecBuilders.errorResponse("Forbidden"));
     responses.addApiResponse("404", SpecBuilders.errorResponse(WRITE_STALE_SESSION_DESCRIPTION));
     responses.addApiResponse("413", SpecBuilders.errorResponse(
         "The gzip body decodes past arcadedb.server.httpBodyContentDecompressedMaxSize"));
+    responses.addApiResponse("415", SpecBuilders.errorResponse(
+        "The body declares a Content-Encoding other than gzip, or gzip more than once"));
     responses.addApiResponse("500", SpecBuilders.errorResponse("Internal server error"));
     responses.get("204").addHeaderObject(SESSION_HEADER, SpecBuilders.stringHeader(SESSION_RESPONSE_DESCRIPTION));
     post.setResponses(responses);
@@ -242,7 +247,7 @@ public class TimeSeriesApiSpec implements OpenApiContributor {
     schema.addProperty("aggregation", aggregation);
     schema.addProperty("limit", SpecBuilders.integer(
         "Maximum rows to return for a raw (non-aggregated) query. Defaults to 20000. Ignored when "
-            + "'aggregation' is present."));
+            + "'aggregation' is present. The 'resultSetLimit' of the user's groups applies when it is lower."));
     schema.setRequired(List.of("type"));
     return schema;
   }
@@ -279,6 +284,8 @@ public class TimeSeriesApiSpec implements OpenApiContributor {
         "Aliases of the computed aggregations, in bucket value order"));
     schema.addProperty("buckets", SpecBuilders.arrayOf(bucket, "Buckets, ordered by timestamp"));
     schema.addProperty("count", SpecBuilders.integer("Number of buckets returned"));
+    schema.addProperty("truncated", SpecBuilders.bool(
+        "Whether the 'resultSetLimit' of the user's groups cut the answer to its oldest buckets"));
     schema.setRequired(List.of("type", "aggregations", "buckets", "count"));
     return schema;
   }

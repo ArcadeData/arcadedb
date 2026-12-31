@@ -77,15 +77,13 @@ class AlgoProcedureGuardCensusTest {
       Map.entry(ALGO + "AlgoDijkstraSingleSource", "single priority-queue search from one source, O((V + E) log V)"),
       Map.entry(ALGO + "AlgoGraphColoring", "single greedy pass, one node's own adjacency scanned once each, O(V + E)"),
       Map.entry(ALGO + "AlgoGraphSummary", "a handful of O(V) / O(V + E) aggregate passes over the loaded graph"),
-      Map.entry(ALGO + "AlgoKCore", "bucket-queue peeling, each vertex removed once and each edge relaxed once, O(V + E)"),
       Map.entry(ALGO + "AlgoLongestPathDAG", "topological order plus one relaxation pass over each vertex's own adjacency, O(V + E)"),
       Map.entry(ALGO + "AlgoModularityScore", "a handful of O(V) / O(V + E) passes over precomputed degree and community arrays"),
       Map.entry(ALGO + "AlgoPreferentialAttachment", "O(1) product of two precomputed degrees"),
       Map.entry(ALGO + "AlgoSameCommunity", "O(1) lookup of two precomputed community labels"),
       Map.entry(ALGO + "AlgoSCC", "single Tarjan/Kosaraju pass, O(V + E)"),
       Map.entry(ALGO + "AlgoTopologicalSort", "single Kahn's-algorithm pass, O(V + E)"),
-      Map.entry(ALGO + "AlgoTotalNeighbors", "one node's own adjacency plus one other node's own adjacency: O(deg(a) + deg(b))"),
-      Map.entry(ALGO + "AlgoWCC", "single union-find pass over every edge, O(V + E)")));
+      Map.entry(ALGO + "AlgoTotalNeighbors", "one node's own adjacency plus one other node's own adjacency: O(deg(a) + deg(b))")));
 
   @Test
   void everyAlgoProcedureIsEitherGuardedOrAJustifiedSinglePassExemption() throws Exception {

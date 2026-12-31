@@ -113,8 +113,38 @@ final class PeerCapabilityMonitor {
         t.setDaemon(true);
         return t;
       });
-      capabilityMonitorExecutor.scheduleWithFixedDelay(this::refreshPeerCapabilities, 0,
+      capabilityMonitorExecutor.scheduleWithFixedDelay(this::scheduledRound, 0,
           PeerCapabilityRegistry.REFRESH_PERIOD_MS, TimeUnit.MILLISECONDS);
+    }
+  }
+
+  /**
+   * One round of the schedule: the refresh, and then what waits for its answers.
+   * <p>
+   * A security seed the capability gate refused is run again here (issue #13447), because this is the moment the leader
+   * learns that the peer it was refused for advertises its capabilities again. Only on the schedule, not in
+   * {@link #refreshPeerCapabilities} itself: the gate runs that round synchronously, on the seed's own worker and under
+   * the security monitor, which is no place to start another seed from.
+   */
+  private void scheduledRound() {
+    refreshPeerCapabilities();
+    try {
+      ha.reviewClusterToken();
+    } catch (final Exception e) {
+      // Never let the scheduled task die, for the reason refreshPeerCapabilities gives for its own catch
+      LogManager.instance().log(ha, Level.WARNING, "Could not review the cluster token of this node: %s", e.getMessage());
+    }
+    try {
+      ha.rerunOwedSecuritySeedIfDue();
+    } catch (final Exception e) {
+      // Never let the scheduled task die, for the reason refreshPeerCapabilities gives for its own catch
+      LogManager.instance().log(ha, Level.WARNING, "Could not run the owed security seed again: %s", e.getMessage());
+    }
+    try {
+      ha.askAgainIfSecurityUnconfirmed();
+    } catch (final Exception e) {
+      LogManager.instance().log(ha, Level.WARNING, "Could not ask the leader to confirm the security documents: %s",
+          e.getMessage());
     }
   }
 
@@ -385,7 +415,8 @@ final class PeerCapabilityMonitor {
   private void recordPeerCapabilities(final long generation, final String peerId,
       final PeerCapabilityQuery.Advertisement advertisement) {
     if (ha.peerCapabilities.record(generation, peerId, advertisement.capabilities(), advertisement.version(),
-        advertisement.serviceGap(), advertisement.quarantined(), advertisement.appliedIndex()))
+        advertisement.serviceGap(), advertisement.quarantined(), advertisement.appliedIndex(),
+        advertisement.applyBacklogBudget()))
       LogManager.instance().log(ha, Level.INFO,
           "Peer '%s' (version %s) advertises the cluster capabilities %s", peerId, advertisement.version(),
           new TreeSet<>(advertisement.capabilities()));
@@ -529,6 +560,15 @@ final class PeerCapabilityMonitor {
    */
   public boolean canWriteFixedWidthFloatArrays() {
     return ha.fixedWidthFloatArraysCapability.isCapable();
+  }
+
+  /**
+   * Whether every peer reads a sealed TimeSeries file holding a block that records its downsampling granularity (issue #12669). Asked
+   * once per downsampled block a rewrite writes and not on every commit, so it is not cached: a peer that comes back on an older build
+   * is a "no" as soon as the registry knows.
+   */
+  public boolean canWriteDownsampledGranularity() {
+    return allPeersSupportOnceAsked(PeerCapabilities.TS_DOWNSAMPLED_GRANULARITY, false);
   }
 
   /** Substitutes how a capability probe is made, so the fan-out can be driven without a network. */

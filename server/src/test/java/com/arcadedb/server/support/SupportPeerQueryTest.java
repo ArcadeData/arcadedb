@@ -20,6 +20,7 @@ package com.arcadedb.server.support;
 
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.HAServerPlugin.ClusterPeer;
 import com.arcadedb.server.PeerRequest;
 import com.sun.net.httpserver.HttpServer;
@@ -86,6 +87,11 @@ class SupportPeerQueryTest {
   }
 
   private static SupportPeerQuery.Cluster cluster(final List<ClusterPeer> list, final String token, final boolean ssl) {
+    return cluster(list, token, ssl, null);
+  }
+
+  private static SupportPeerQuery.Cluster cluster(final List<ClusterPeer> list, final String token, final boolean ssl,
+      final String forwardRefusal) {
     return new SupportPeerQuery.Cluster() {
       @Override
       public List<ClusterPeer> peers() {
@@ -111,6 +117,11 @@ class SupportPeerQueryTest {
       public HttpClient plainClient() {
         return HttpClient.newHttpClient();
       }
+
+      @Override
+      public String forwardRefusal() {
+        return forwardRefusal;
+      }
     };
   }
 
@@ -124,6 +135,18 @@ class SupportPeerQueryTest {
       if (node.equals(nodes.getJSONObject(i).getString("node")))
         return nodes.getJSONObject(i);
     throw new AssertionError("no row for " + node + " in " + result);
+  }
+
+  @Test
+  void aServerOutsideTheClusterAsksNoPeer() throws Exception {
+    final String address = start(b -> ok("b"));
+    final SupportPeerQuery query = new SupportPeerQuery(cluster(List.of(peer("b", address)), TOKEN, false, "it left the cluster"));
+
+    final JSONObject row = byNode(query.run("root", "orders", "sql", "SELECT count(*) AS c FROM V", "all"), "b");
+
+    assertThat(row.getString("status")).isEqualTo("failed");
+    assertThat(row.getString("error")).contains("it left the cluster");
+    assertThat(seen).isEmpty();
   }
 
   @Test
@@ -289,6 +312,44 @@ class SupportPeerQueryTest {
     assertThat(seen).isEmpty();
   }
 
+  // Regression: #15643 the peer query refused database names the server accepts
+  /**
+   * Issue #15643: the relay matched the database name against a pattern of its own, so a database the server serves under a name
+   * with a space, a '#', a ';', a '%', a '+' or a letter outside ASCII could not be asked of the other nodes. The peer is asked
+   * for exactly the database named: the name is one encoded segment of the path, never cut at a '#' or decoded twice.
+   */
+  @Test
+  void aDatabaseNameTheServerAcceptsIsAskedOfThePeerAsItIs() throws Exception {
+    final String a = start(b -> ok("b"));
+    final SupportPeerQuery query = new SupportPeerQuery(cluster(List.of(peer("b", a)), TOKEN, false));
+
+    final String[] names = { "a b", "a#b", "a;b", "x%20y", "a+b", "caff\u00e8", " a", "y".repeat(300) };
+    for (final String name : names) {
+      assertThat(ArcadeDBServer.isDatabaseNameWellFormed(name)).as("the server accepts '%s'", name).isTrue();
+      seen.clear();
+
+      final JSONObject result = query.run("root", name, "sql", "SELECT 1", "all");
+
+      assertThat(byNode(result, "b").getString("status")).as("database '%s'", name).isEqualTo("ok");
+      // getPath() is the decoded path: what the peer's own HTTP server resolves the database from
+      assertThat(seen).singleElement().satisfies(s -> assertThat(s.path()).isEqualTo("/api/v1/query/" + name));
+    }
+  }
+
+  // Regression: #15643 what the server refuses is still refused before any peer is dialled
+  @Test
+  void aDatabaseNameTheServerRefusesIsNeverSentToAPeer() throws Exception {
+    final String a = start(b -> ok("b"));
+    final SupportPeerQuery query = new SupportPeerQuery(cluster(List.of(peer("b", a)), TOKEN, false));
+
+    for (final String name : new String[] { "../etc", "..", ".", "a/b", "a\\b", "a\u0000b", "a*b", "", "  " }) {
+      assertThat(ArcadeDBServer.isDatabaseNameWellFormed(name)).as("the server refuses '%s'", name).isFalse();
+      assertThatThrownBy(() -> query.run("root", name, "sql", "SELECT 1", "all")).as(name).isInstanceOf(SupportException.class);
+    }
+    assertThatThrownBy(() -> query.run("root", null, "sql", "SELECT 1", "all")).isInstanceOf(SupportException.class);
+    assertThat(seen).isEmpty();
+  }
+
   /**
    * A peer that declares no https endpoint is asked over the plain listener even on an SSL cluster, which puts the cluster token on
    * the wire in clear text: the notice every peer dial owes the operator for that (issue #10068), said once, with the pair intact.
@@ -336,5 +397,43 @@ class SupportPeerQueryTest {
     assertThat(peers.getBoolean("ha")).isTrue();
     assertThat(peers.getJSONArray("peers").getString(0)).isEqualTo("b");
     assertThat(peers.toString()).doesNotContain(a).doesNotContain(TOKEN);
+  }
+
+  // ------------------------------------------------------------------------------------------------------------
+  // Regression: #9314
+  // Issue #9314: a peer's refusal ending in a DEL character threw inside the detail formatter, because the slice was bounded by
+  // the length of a different string than the one it cut, and the admin was told only "HTTP 500".
+  //
+  // @author Luca Garulli (l.garulli@arcadedata.com)
+  // ------------------------------------------------------------------------------------------------------------
+
+  private static String detail(final String text) {
+    return SupportPeerQuery.detailOf(new JSONObject().put("detail", text).toString());
+  }
+
+  // Regression: #9314 a peer refusal ending in DEL threw in the detail formatter
+  @Test
+  void aTrailingDelKeepsTheText() {
+    assertThat(detail("abc\u007f")).isEqualTo(": abc");
+  }
+
+  // Regression: #9314 a peer refusal ending in DEL threw in the detail formatter
+  @Test
+  void aLeadingDelKeepsTheText() {
+    assertThat(detail("\u007fleading")).isEqualTo(": leading");
+  }
+
+  // Regression: #9314 a peer refusal ending in DEL threw in the detail formatter
+  @Test
+  void aDelInsideBecomesASpace() {
+    assertThat(detail("msg with \u007f DEL inside")).isEqualTo(": msg with   DEL inside");
+  }
+
+  // Regression: #9314 a peer refusal ending in DEL threw in the detail formatter
+  @Test
+  void plainTextAndTheLengthCapAreUnchanged() {
+    assertThat(detail("plain message")).isEqualTo(": plain message");
+    assertThat(detail("x".repeat(500))).isEqualTo(": " + "x".repeat(300));
+    assertThat(detail("\u007f" + "x".repeat(500) + "\u007f")).isEqualTo(": " + "x".repeat(300));
   }
 }

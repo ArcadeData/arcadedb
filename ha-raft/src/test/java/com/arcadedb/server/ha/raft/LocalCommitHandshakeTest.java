@@ -129,7 +129,26 @@ class LocalCommitHandshakeTest {
 
     @AfterEach
     void tearDown() {
+      // A commit records the index it was acknowledged at on its thread (issue #11742): leave none for the next test
+      database.clearReadConsistencyContext();
       DatabaseContext.INSTANCE.removeContext(dbPath);
+    }
+
+    /**
+     * Issue #11742: the bookmark of the response covers the entry the cluster acknowledged the write at, even though this node
+     * has not applied it (here the state machine and Ratis are both at index 3 while the entry is 7): a read that waited for the
+     * applied index alone would not see the write.
+     */
+    // Regression for #11742: AcknowledgedWriteBookmark
+    @Test
+    void theBookmarkOfACommitCoversTheIndexTheClusterAcknowledgedItAt() {
+      raftServer.lastAppliedIndex(3L);
+      stateMachine.lastAppliedIndex.set(3L);
+      broker.on("replicateTransaction", args -> 7L);
+
+      database.replicateAndCommitLocally(payload, true, stateMachine);
+
+      assertThat(database.getCommitIndexBookmark()).as("the entry the write was acknowledged at, not the applied index").isEqualTo(7L);
     }
 
     /**
@@ -428,17 +447,41 @@ class LocalCommitHandshakeTest {
       verify(tx).concludeCommitWithoutPublishing();
     }
 
-    /** Issue #8781: a shutdown in progress stops the state machine applying, so the committing thread publishes. */
+    /** Issue #8781: a shutdown that closed the state machine stops every apply, so the committing thread publishes. */
     // Regression for #6965: LocalCommitHandshake
     @Test
-    void anUnclaimedEntryIsPublishedByTheCommittingThreadWhenAShutdownIsRequested() {
+    void anUnclaimedEntryIsPublishedByTheCommittingThreadOnceAShutdownClosedTheStateMachine() {
+      final FakeArcadeStateMachine closed = new FakeArcadeStateMachine().closed(true);
+      raftServer.stateMachine(closed);
+      broker.returns("replicateTransaction", 7L);
+      raftServer.shutdownRequested(true);
+
+      database.replicateAndCommitLocally(payload, true, closed);
+
+      verify(tx).commit2ndPhase(any());
+      verify(tx, never()).concludeCommitWithoutPublishing();
+    }
+
+    /**
+     * Issue #15487: a requested shutdown is not a stopped apply. The flag goes up before the leadership hand-off, and Ratis
+     * keeps applying (and drains the log) until it closes the state machine, so the live apply thread applies the unclaimed
+     * entry from its WAL bytes: the committing thread must leave the pages to it, or the two fold the record delta twice.
+     */
+    // Regression for #15487: COUNT_DRIFT on the leader stopped by the chaos run
+    @Test
+    void anUnclaimedEntryIsNeverPublishedByTheCommittingThreadWhileAShuttingDownStateMachineStillApplies() {
       broker.returns("replicateTransaction", 7L);
       raftServer.shutdownRequested(true);
 
       database.replicateAndCommitLocally(payload, true, stateMachine);
 
-      verify(tx).commit2ndPhase(any());
-      verify(tx, never()).concludeCommitWithoutPublishing();
+      assertThat(waitedFor()).containsExactly(List.of(DB_NAME, 7L));
+      verify(tx, never()).commit2ndPhase(any());
+      verify(tx, never()).publishCommittedPages(any());
+      verify(tx, never()).publishReplicatedCommittedPages(any());
+      verify(tx).concludeCommitWithoutPublishing();
+      verify(proxied, never()).rollback();
+      assertThat(stateMachine.pendingLocalCommits()).isZero();
     }
 
     /** Issue #8785, MAJORITY-committed variant: the replacement state machine applies the entry, this thread only releases. */
@@ -459,18 +502,40 @@ class LocalCommitHandshakeTest {
       assertThat(stateMachine.pendingLocalCommits()).isZero();
     }
 
-    /** MAJORITY committed, ALL watch failed, nobody claimed it and a shutdown stops every apply: the committing thread publishes. */
+    /**
+     * MAJORITY committed, ALL watch failed, nobody claimed it and a shutdown closed the state machine, which stops every apply:
+     * the committing thread publishes.
+     */
     // Regression for #6965: LocalCommitHandshake
     @Test
-    void aMajorityCommitNobodyClaimedIsPublishedByTheCommittingThreadDuringAShutdown() {
+    void aMajorityCommitNobodyClaimedIsPublishedByTheCommittingThreadOnceAShutdownClosedTheStateMachine() {
+      final FakeArcadeStateMachine closed = new FakeArcadeStateMachine().closed(true);
+      raftServer.stateMachine(closed);
+      broker.fails("replicateTransaction", new MajorityCommittedAllFailedException("ALL quorum not reached", null, 7L));
+      raftServer.shutdownRequested(true);
+
+      assertThatThrownBy(() -> database.replicateAndCommitLocally(payload, true, closed))
+          .isInstanceOf(MajorityCommittedAllFailedException.class);
+
+      verify(tx).commit2ndPhase(any());
+      verify(tx, never()).completeCommit();
+      verify(proxied, never()).rollback();
+      assertThat(closed.pendingLocalCommits()).isZero();
+    }
+
+    /** Issue #15487, MAJORITY-committed variant: during a shutdown the live state machine still applies the entry. */
+    // Regression for #15487: COUNT_DRIFT on the leader stopped by the chaos run
+    @Test
+    void aMajorityCommitNobodyClaimedIsNeverPublishedWhileAShuttingDownStateMachineStillApplies() {
       broker.fails("replicateTransaction", new MajorityCommittedAllFailedException("ALL quorum not reached", null, 7L));
       raftServer.shutdownRequested(true);
 
       assertThatThrownBy(() -> database.replicateAndCommitLocally(payload, true, stateMachine))
           .isInstanceOf(MajorityCommittedAllFailedException.class);
 
-      verify(tx).commit2ndPhase(any());
-      verify(tx, never()).completeCommit();
+      assertThat(waitedFor()).containsExactly(List.of(DB_NAME, 7L));
+      verify(tx, never()).commit2ndPhase(any());
+      verify(tx).concludeCommitWithoutPublishing();
       verify(proxied, never()).rollback();
       assertThat(stateMachine.pendingLocalCommits()).isZero();
     }
@@ -973,17 +1038,22 @@ class LocalCommitHandshakeTest {
       verify(tx, never()).commit2ndPhase(any());
     }
 
-    /** Unclaimed during a shutdown: the committing thread publishes the pages itself, without a context. */
+    /**
+     * Unclaimed during a shutdown that closed the state machine: the committing thread publishes the pages itself, without a
+     * context. Only a closed one stops applying (#15487): a live one would apply the entry and the commit would wait for it.
+     */
     // Regression for #9548: CommitTailAfterContextRemoved
     @Test
     void anUnclaimedCommitPublishedByTheCommittingThreadDuringAShutdownCompletesWithoutAContext() {
+      final FakeArcadeStateMachine closed = new FakeArcadeStateMachine().closed(true);
+      raftServer.stateMachine(closed);
       raftServer.shutdownRequested(true);
       broker.on("replicateTransaction", args -> {
         databaseClosedOnAnotherThread();
         return 7L;
       });
 
-      database.replicateAndCommitLocally(payload, true, stateMachine);
+      database.replicateAndCommitLocally(payload, true, closed);
 
       verify(tx).commit2ndPhase(any());
       verify(tx).setRemotelyCommitted(true);

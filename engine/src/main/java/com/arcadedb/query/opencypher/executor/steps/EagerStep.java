@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
@@ -96,8 +97,12 @@ public class EagerStep extends AbstractExecutionStep {
 
     // Drained on the first pull, not on the first hasNext(): a consumer that never reads a row (a LIMIT 0 above the
     // barrier) must still see the writes behind it run for every row (issues #8826, #8827)
-    if (materialized == null)
+    if (materialized == null) {
       materialize(context);
+      // Every row before the barrier has made its writes by now: the records the rows hold are read as those writes left
+      // them (issue #12565)
+      WrittenCopy.resolveRows(context, materialized);
+    }
 
     return new ResultSet() {
       @Override
@@ -135,9 +140,10 @@ public class EagerStep extends AbstractExecutionStep {
       // deadline per row only starts once this one has finished - so a TIMEOUT clause could not end a
       // long barrier before this guard. Same reason CypherExecutionPlan.execute() carries one (#6266).
       final WorkGuard guard = WorkGuard.forCommandDeadline(context);
-      // Integer.MAX_VALUE rather than nRecords: a partial drain would leave the upstream cursor open
-      // across the writes, which is the very interleaving this step exists to prevent.
-      final ResultSet prevResults = prev.syncPull(context, Integer.MAX_VALUE);
+      // The loop below drains the input whatever the batch size, so no upstream cursor stays open across the writes: a step
+      // hands on its whole input however small its batch is. The batch is only what each step buffers per pull, and it is a
+      // bounded one so that an upstream step does not fill its buffer with the whole input before the first row is counted
+      final ResultSet prevResults = prev.syncPull(context, DEFAULT_FETCH_RECORDS_PER_PULL);
       heapLimit = OperationHeapLimit.of(context, "eager read/write barrier");
       try {
         while (prevResults.hasNext()) {

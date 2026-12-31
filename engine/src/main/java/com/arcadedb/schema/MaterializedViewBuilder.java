@@ -25,10 +25,13 @@ import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.event.AfterRecordCreateListener;
 import com.arcadedb.event.AfterRecordDeleteListener;
 import com.arcadedb.event.AfterRecordUpdateListener;
+import com.arcadedb.event.BeforeRecordDeleteListener;
+import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.List;
 import java.util.logging.Level;
@@ -241,6 +244,9 @@ public class MaterializedViewBuilder {
       throw new SchemaException("Cannot create the materialized view '" + name + "' in place: "
           + database.getClass().getSimpleName() + " is not an embedded database. Use the builder returned by its own Schema");
 
+    // The schema permission is required to create, also when the view is already there and ignored
+    databaseInternal.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+
     final LocalSchema schema = (LocalSchema) databaseInternal.getSchema();
 
     // Check if view already exists
@@ -307,6 +313,7 @@ public class MaterializedViewBuilder {
       final MaterializedViewImpl view = new MaterializedViewImpl(
           databaseInternal, name, query, name, sourceTypeNames,
           refreshMode, simple, refreshInterval);
+      view.setCreator(CreatorScope.current(databaseInternal));
       view.setStatus(MaterializedViewStatus.BUILDING);
 
       // The source link is created with the backing type, before the first save and the initial refresh, so the schema that
@@ -346,6 +353,12 @@ public class MaterializedViewBuilder {
         schema.getMaterializedViewScheduler().schedule(databaseInternal, view);
 
       return view;
+    }, () -> {
+      long size = 2L * SchemaDocumentSize.TYPE_SIZE + SchemaValueSize.of(query) + SchemaDocumentSize.ofNewType(databaseInternal, name, buckets,
+          null);
+      for (final String sourceTypeName : sourceTypeNames)
+        size += SchemaValueSize.of(sourceTypeName) + 1L;
+      return size;
     });
   }
 
@@ -362,7 +375,9 @@ public class MaterializedViewBuilder {
   /**
    * Registers the view's listener on the polymorphic registry of every source type, the one triggers use too: a record of a
    * subtype fires it, including a subtype created after the view, the way {@code SELECT FROM <source>} returns that record
-   * (issue #10205). Registered once per view: a second registration of the same view is a no-op.
+   * (issue #10205). Registered once per view: a second registration of the same view is a no-op. A grouped view maintained by delta
+   * (issue #11937) also listens before updates and deletes, for the state a record had before; no other view does, as a
+   * before-update listener on a vertex type costs every edge append the merge of edge lists (see {@code LocalDatabase.updateRecord}).
    */
   static void registerListeners(final LocalSchema schema, final MaterializedViewImpl view,
       final List<String> sourceTypeNames) {
@@ -372,12 +387,20 @@ public class MaterializedViewBuilder {
         new MaterializedViewChangeListener((DatabaseInternal) schema.getDatabase(), view);
     view.setChangeListener(listener);
     schema.polymorphicListenerRegistered();
+    final boolean grouped = view.isGroupedDelta();
     for (final String srcType : sourceTypeNames) {
       final RecordEventsRegistry events = ((LocalDocumentType) schema.getType(srcType)).getTriggerEvents();
       events.registerListener((AfterRecordCreateListener) listener);
       events.registerListener((AfterRecordUpdateListener) listener);
       events.registerListener((AfterRecordDeleteListener) listener);
+      if (grouped) {
+        events.registerListener((BeforeRecordUpdateListener) listener);
+        events.registerListener((BeforeRecordDeleteListener) listener);
+      }
     }
+    // Once registered on every source type (issue #15582): a transaction open now that wrote to a source type before this point
+    // captured nothing for the view, and its commit hands the view the pass that reads its writes
+    listener.registered(((DatabaseInternal) schema.getDatabase()).getTransactionManager().materializedViewListenersRegistered());
   }
 
   static void unregisterListeners(final LocalSchema schema, final MaterializedViewImpl view) {
@@ -391,6 +414,8 @@ public class MaterializedViewBuilder {
       events.unregisterListener((AfterRecordCreateListener) listener);
       events.unregisterListener((AfterRecordUpdateListener) listener);
       events.unregisterListener((AfterRecordDeleteListener) listener);
+      events.unregisterListener((BeforeRecordUpdateListener) listener);
+      events.unregisterListener((BeforeRecordDeleteListener) listener);
     }
     view.setChangeListener(null);
     schema.polymorphicListenerUnregistered();

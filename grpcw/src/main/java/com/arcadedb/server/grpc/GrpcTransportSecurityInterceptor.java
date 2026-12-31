@@ -108,6 +108,9 @@ public class GrpcTransportSecurityInterceptor implements ServerInterceptor {
 
   private static final TrustedProxies NO_TRUSTED_PROXIES = new TrustedProxies("", IPAddressBlocklist.parse(null));
 
+  /** The address of the calling peer as the transport reports it, for the log lines that name it (issue #15716). */
+  static final Context.Key<SocketAddress> PEER_ADDRESS_KEY = Context.key("peer-address");
+
   private final Supplier<String>   trustedProxiesSetting;
   private volatile TrustedProxies trustedProxies = NO_TRUSTED_PROXIES;
 
@@ -145,9 +148,11 @@ public class GrpcTransportSecurityInterceptor implements ServerInterceptor {
       final Metadata headers, final ServerCallHandler<ReqT, RespT> next) {
 
     final boolean encrypted = call.getAttributes().get(Grpc.TRANSPORT_ATTR_SSL_SESSION) != null;
-    final boolean safe = encrypted || isSafePeer(call.getAttributes().get(Grpc.TRANSPORT_ATTR_REMOTE_ADDR), headers);
+    final SocketAddress peer = call.getAttributes().get(Grpc.TRANSPORT_ATTR_REMOTE_ADDR);
+    final boolean safe = encrypted || isSafePeer(peer, headers);
 
-    return Contexts.interceptCall(Context.current().withValue(SECRET_SAFE_TRANSPORT_KEY, safe), call, headers, next);
+    return Contexts.interceptCall(Context.current().withValues(SECRET_SAFE_TRANSPORT_KEY, safe, PEER_ADDRESS_KEY, peer), call,
+        headers, next);
   }
 
   /**

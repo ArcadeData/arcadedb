@@ -40,10 +40,14 @@ import java.util.function.Function;
  *   from the {@link QueryHeapBudget} every query in the JVM shares (issue #8591). The operation gives them back with
  *   {@link #release()} when its buffer goes - on close, when it is exhausted, or when it fails.</li>
  * </ul>
- * The size of an element is estimated by {@link HeapEstimator} for the first {@link #EXACT_SAMPLES} elements and for one
- * in {@link #SAMPLE_EVERY} after them, the others being charged the average of those: the elements of one operation
- * share a shape, and a sort of millions of rows then pays for a fraction of the estimates. Charges reach the tracker
- * in batches of {@link #FORWARD_BYTES}, so the tracker's monitor is taken once per several kilobytes, not per row.
+ * The size of every element is estimated by {@link HeapEstimator}: an element says nothing about the size of the next one. Charges
+ * reach the tracker in batches of {@link #FORWARD_BYTES}, so the tracker's monitor is taken once per several kilobytes, not per row.
+ * <p>
+ * A large collection, map or array that several elements of the operation hold - the same object, not an equal one - is
+ * charged once, to the first element that holds it, and as a reference to every other (issue #11812): a list collected once and
+ * carried by every row of an UNWIND is in memory once. The operation remembers those containers, which keeps them reachable, until
+ * the buffer lets go of them: every owner must call {@link #release()} when its buffer goes. What an element gives back is worked
+ * out from the container as it is then, so a container is not to be changed while an operation holds an element that holds it.
  * <p>
  * An operation nested in another one - the list a collect() gathers inside a GROUP BY - is a {@link #child(String)}:
  * it counts its own elements, and charges its bytes to its parent, which releases them with its own.
@@ -53,23 +57,19 @@ import java.util.function.Function;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public final class OperationHeapLimit {
-  /** Elements whose size is always estimated, before the sampling starts. */
-  static final int EXACT_SAMPLES = 64;
-  /** Past {@link #EXACT_SAMPLES}, one element in this many is estimated and the others charged the average. */
-  static final int SAMPLE_EVERY  = 16;
   /** Charges accumulate on the operation up to this many bytes before they reach the tracker. */
   static final int FORWARD_BYTES = 16 * 1024;
 
-  private final long               maxElements;
-  private final String             elementsName;
-  private final String             operation;
-  private final QueryHeapTracker   tracker;
-  private final OperationHeapLimit parent;
-  private       long               charged;
-  private       long               pending;
-  private       long               estimatedElements;
-  private       long               estimatedBytes;
-  private       int                sampleCountdown;
+  private final long                 maxElements;
+  private final String               elementsName;
+  private final String               operation;
+  private final QueryHeapTracker     tracker;
+  private final OperationHeapLimit   parent;
+  private       long                 charged;
+  private       long                 pending;
+  // The large containers this operation's elements share, charged once rather than once per element that holds them. Created when
+  // the first element is estimated, and dropped by every release: an operation that charges nothing allocates nothing for it
+  private       HeapEstimator.Shared shared;
 
   private OperationHeapLimit(final long maxElements, final String elementsName, final String operation,
       final QueryHeapTracker tracker, final OperationHeapLimit parent) {
@@ -97,8 +97,11 @@ public final class OperationHeapLimit {
     final long maxElements = database == null ?
         GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getValueAsLong() :
         database.getConfiguration().getValueAsLong(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP);
-    final QueryHeapTracker tracker = context != null && QueryHeapBudget.isEnabled() ? context.getQueryHeapTracker() : null;
-    return new OperationHeapLimit(maxElements, elementsName, operation, tracker, null);
+    return new OperationHeapLimit(maxElements, elementsName, operation, trackerOf(context), null);
+  }
+
+  private static QueryHeapTracker trackerOf(final CommandContext context) {
+    return context != null && QueryHeapBudget.isEnabled() ? context.getQueryHeapTracker() : null;
   }
 
   /**
@@ -110,6 +113,23 @@ public final class OperationHeapLimit {
         GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getValueAsLong() :
         database.getConfiguration().getValueAsLong(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP);
     return new OperationHeapLimit(maxElements, "elements", operation, null, null);
+  }
+
+  /**
+   * For a buffer whose element count is capped elsewhere: only bytes are charged, through {@link #charge(long)}, to
+   * {@code tracker}. A null tracker charges nothing.
+   */
+  public static OperationHeapLimit ofBytes(final QueryHeapTracker tracker, final String operation) {
+    return new OperationHeapLimit(0L, "elements", operation, tracker, null);
+  }
+
+  /**
+   * Like {@link #of(CommandContext, String)} with no element cap: whatever the number of elements, only their estimated bytes are
+   * charged to the query of {@code context}. For a buffer that a statement working as it should fills past the cap: the rows of
+   * the calls of a bulk load that writes through a procedure (issue #15808).
+   */
+  public static OperationHeapLimit ofBytes(final CommandContext context, final String operation) {
+    return ofBytes(trackerOf(context), operation);
   }
 
   /**
@@ -287,40 +307,64 @@ public final class OperationHeapLimit {
   /**
    * Adjusts the charge, in one step, to what {@code elements} - everything the operation holds now - are estimated to
    * take: a buffer that dropped some of its elements (a top-N sort keeping its best rows) gives back what the dropped
-   * ones took, whatever their size. Every element is estimated, not sampled: the ones kept are the exception, not the
-   * average of what went through.
+   * ones took, whatever their size.
    */
   public void rechargeAll(final Collection<?> elements) {
     if (tracker == null)
       return;
     long bytes = 0L;
+    // Counted afresh: what the operation holds now shares each large container once, whichever elements held it before
+    final HeapEstimator.Shared counted = new HeapEstimator.Shared();
+    shared = counted;
     for (final Object element : elements)
-      bytes += HeapEstimator.estimate(element) + HeapEstimator.REFERENCE_BYTES;
+      bytes += counted.add(element) + HeapEstimator.REFERENCE_BYTES;
     if (bytes < charged)
-      release(charged - bytes);
+      giveBack(charged - bytes);
     else
       charge(bytes - charged);
   }
 
-  /** Adjusts the charge for {@code added} taking the place of {@code removed}: a full top-K heap keeping a better row. */
+  /**
+   * Adjusts the charge for {@code added} taking the place of {@code removed}: a full top-K heap keeping a better row. A large
+   * container {@code removed} was the last element to hold is given back with it, and one that another element still holds
+   * stays charged once.
+   */
   public void replace(final Object removed, final Object added) {
+    replace(removed, added, 0L);
+  }
+
+  /**
+   * Like {@link #replace(Object, Object)}, with {@code besideDelta} bytes the operation holds beside the two elements and that change
+   * with them (the sort keys a top-K heap keeps with each row), adjusted in the same step.
+   */
+  public void replace(final Object removed, final Object added, final long besideDelta) {
     if (tracker == null)
       return;
-    final long delta = HeapEstimator.estimate(added) - HeapEstimator.estimate(removed);
+    final HeapEstimator.Shared counted = shared();
+    // Added first: a container both hold keeps a holder, so it is neither given back nor charged again
+    final long delta = counted.add(added) - counted.remove(removed) + besideDelta;
     if (delta > 0)
       charge(delta);
     else
-      release(-delta);
+      giveBack(-delta);
   }
 
-  /** Gives back {@code bytes} of what the operation charged: its buffer shrank. */
+  /**
+   * Gives back {@code bytes} of what the operation charged: its buffer shrank. The large containers its elements share are
+   * forgotten, as which elements went is not known: the elements held afterwards are charged for them again.
+   */
   public void release(final long bytes) {
+    shared = null;
+    giveBack(bytes);
+  }
+
+  private void giveBack(final long bytes) {
     final long released = Math.min(bytes, charged);
     if (released <= 0)
       return;
     charged -= released;
     if (parent != null) {
-      parent.release(released);
+      parent.giveBack(released);
       return;
     }
     final long fromPending = Math.min(released, pending);
@@ -344,6 +388,7 @@ public final class OperationHeapLimit {
     pending += other.pending;
     other.charged = 0L;
     other.pending = 0L;
+    other.shared = null;
     return true;
   }
 
@@ -367,14 +412,18 @@ public final class OperationHeapLimit {
     return maxElements;
   }
 
+  /** The number of large containers the operation remembers, which it keeps reachable until their last holder goes or it is released. */
+  int sharedContainers() {
+    return shared == null ? 0 : shared.containers();
+  }
+
+  private HeapEstimator.Shared shared() {
+    if (shared == null)
+      shared = new HeapEstimator.Shared();
+    return shared;
+  }
+
   private long estimate(final Object element) {
-    if (estimatedElements < EXACT_SAMPLES || ++sampleCountdown == SAMPLE_EVERY) {
-      sampleCountdown = 0;
-      final long bytes = HeapEstimator.estimate(element) + HeapEstimator.REFERENCE_BYTES;
-      estimatedBytes += bytes;
-      ++estimatedElements;
-      return bytes;
-    }
-    return estimatedBytes / estimatedElements;
+    return shared().add(element) + HeapEstimator.REFERENCE_BYTES;
   }
 }

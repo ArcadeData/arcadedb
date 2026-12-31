@@ -22,12 +22,14 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.utility.FailPoints;
 
 import java.util.logging.Level;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -106,7 +108,9 @@ public abstract class PaginatedComponent extends Component {
     // TimeSeriesTagDictionary.openOrCreate() does.
     // The id newFileId() reserved for a construction that ends here is abandoned: nothing fills that slot and
     // nothing reclaims it. Deliberate - this is a programming error on a path that no legitimate caller takes,
-    // and one leaked slot in the file table costs far less than a reclaim protocol racing concurrent creations.
+    // and one leaked slot in the file table costs far less than a reclaim protocol racing concurrent creations. The same holds
+    // for a construction that fails before this point (the file cannot be opened, or one is already at its path): the slot
+    // stays reserved, and FileManager.getFiles() lists it as an empty slot, so no walk over the files meets it.
     if (file.getFileId() != fileId)
       throw new IllegalStateException(
           "Component '" + name + "' was built on file id " + fileId + " but the file registered under that name has id "
@@ -198,19 +202,57 @@ public abstract class PaginatedComponent extends Component {
     return pages;
   }
 
+  /** Renames the component and moves its file. A failure leaves both under the former name. */
   public void rename(final String newComponentName) throws IOException {
+    try {
+      moveComponentFile(database, file, componentName, newComponentName);
+    } catch (final IOException | RuntimeException e) {
+      // The former name, unless the file could not go back to it: the component follows its file either way (issue #15871)
+      componentName = file.getComponentName();
+      throw e;
+    }
+    componentName = newComponentName;
+  }
+
+  /**
+   * Moves a component file under another component name, as {@link #rename} does. To be called on its own only for a file no
+   * component is built on yet: one a replica created from an entry of a schema change still being delivered.
+   * <p>
+   * A failure after the move takes the file back (issue #15871). When it cannot go back, the file manager knows it by the name it has.
+   */
+  public static void moveComponentFile(final DatabaseInternal database, final PaginatedComponentFile file,
+      final String componentName, final String newComponentName) throws IOException {
     // #4928: the bounded wait can give up on a wedged flush. Renaming with pages still in flight would let
     // the flush thread write to the file under its old identity: abort loudly instead, the rename can be
     // retried once the flush recovers.
     if (!PageManager.INSTANCE.waitAllPagesOfDatabaseAreFlushed(database))
       throw new IOException("Cannot rename component '" + componentName
           + "': pages are still pending flush after the no-progress timeout (see arcadedb.flushAllPagesTimeout)");
+    final String formerFileName = file.getFileName();
+    // LISTED BEFORE IT MOVES (ISSUE #15775): THE SCHEMA ON DISK NAMES THE FILE BY ITS OLD NAME UNTIL THE RENAME IS SAVED, AND THE OPEN
+    // THAT FOLLOWS A CRASH IN BETWEEN MOVES IT BACK
+    final Path formerPath = Path.of(file.getFilePath());
+    database.getSchema().getEmbedded().journalFileRename(formerPath, formerPath.resolveSibling(file.fileNameOfComponent(newComponentName)));
     // The argument is the new component name, not a type name and not a file name: the file layer recomposes the
     // '.fileId.pageSize.vVersion.ext' tail itself, so nothing here has to locate where the name ends.
     file.renameComponent(newComponentName);
+    try {
+      FailPoints.hit(FailPoints.TYPE_RENAME_AFTER_FILE_MOVED);
+    } catch (final RuntimeException e) {
+      try {
+        file.renameComponent(componentName);
+      } catch (final IOException | RuntimeException moveBack) {
+        e.addSuppressed(moveBack);
+        database.getFileManager().renameFile(componentName, file.getComponentName());
+      }
+      throw e;
+    }
 
     database.getFileManager().renameFile(componentName, newComponentName);
-    componentName = newComponentName;
+
+    // Saved with the schema that names the file anew (issue #14585)
+    if (!formerFileName.equals(file.getFileName()))
+      database.getSchema().getEmbedded().addFormerFileName(file.getFileId(), formerFileName);
   }
 
   public PaginatedComponentFile getComponentFile() {

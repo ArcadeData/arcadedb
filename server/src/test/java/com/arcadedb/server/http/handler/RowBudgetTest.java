@@ -27,7 +27,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Issue #7663: the hard row ceiling spread across a response that answers SEVERAL reads - one Grafana target per
  * panel query, one Prometheus {@code Query} per selector.
  * <p>
- * {@code Issue7663GrafanaPrometheusRowCeilingIT} pins the same arithmetic end to end, over HTTP. This class exists
+ * {@code GrafanaPrometheusRowCeilingIT} pins the same arithmetic end to end, over HTTP. This class exists
  * for the edges that are awkward to reach through a running server: a ceiling of exactly
  * {@link Integer#MAX_VALUE}, and the exhausted-budget boundary between the last read that fits and the first that
  * does not.
@@ -122,5 +122,47 @@ class RowBudgetTest {
 
     assertThat(budget.fetchLimit()).isEqualTo(Integer.MAX_VALUE);
     assertThat(budget.charge(10)).isTrue();
+  }
+
+  /** The limit of the groups cuts where the ceiling refuses, and like the ceiling it belongs to the response. */
+  @Test
+  void theLimitOfTheGroupsCutsWhatTheCeilingWouldRefuse() {
+    final RowBudget budget = new RowBudget(20, 7);
+
+    assertThat(budget.groupDecides()).isTrue();
+    assertThat(budget.fetchLimit()).isEqualTo(8);
+    assertThat(budget.take(5)).isEqualTo(5);
+    assertThat(budget.fetchLimit()).isEqualTo(3);
+    assertThat(budget.take(3)).isEqualTo(2);
+    assertThat(budget.take(3)).isZero();
+    assertThat(budget.fetchLimit()).as("the row that proves there were more").isEqualTo(1);
+  }
+
+  @Test
+  void aCeilingTighterThanTheLimitOfTheGroupsRefuses() {
+    final RowBudget budget = new RowBudget(20, 21);
+
+    assertThat(budget.groupDecides()).isFalse();
+    assertThat(budget.fetchLimit()).isEqualTo(21);
+    assertThat(budget.take(20)).isEqualTo(20);
+    assertThat(budget.take(1)).isEqualTo(-1);
+  }
+
+  @Test
+  void bucketsPastTheCeilingAreRefusedWhateverTheLimitOfTheGroups() {
+    final RowBudget budget = new RowBudget(20, 7);
+
+    assertThat(budget.bucketCeiling()).isEqualTo(21);
+    assertThat(budget.takeBuckets(20)).isEqualTo(7);
+    assertThat(new RowBudget(20, 7).takeBuckets(21)).isEqualTo(-1);
+    assertThat(new RowBudget(0, 7).takeBuckets(1_000)).isEqualTo(7);
+  }
+
+  @Test
+  void aLimitOfTheGroupsPastWhatAListHoldsReadsEveryRow() {
+    final RowBudget budget = new RowBudget(0, Long.MAX_VALUE);
+
+    assertThat(budget.fetchLimit()).isZero();
+    assertThat(budget.take(1_000)).isEqualTo(1_000);
   }
 }

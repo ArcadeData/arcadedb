@@ -76,6 +76,13 @@ public class CachedPage {
     this.size = size;
   }
 
+  /** A page read into {@code buffer}, which the read overwrites whole: the array a scan reuses (issue #16310). */
+  CachedPage(final PageId pageId, final byte[] buffer) {
+    this.pageId = pageId;
+    this.content = new Binary(buffer);
+    this.size = buffer.length;
+  }
+
   public void loadMetadata() {
     assert sharedView == null : "metadata of " + pageId + " reloaded after its shared view captured it (#10654)";
     version = content.getInt(BasePage.PAGE_VERSION_OFFSET);
@@ -126,9 +133,23 @@ public class CachedPage {
   }
 
   public MutablePage useAsMutable() {
+    return useAsMutable(null);
+  }
+
+  /**
+   * The same private copy, written into {@code recycled} when that is an array of the page's length, instead of into a new one: for a
+   * caller that owns an array nothing reads any more, such as the stale image of a page it is about to replace.
+   */
+  public MutablePage useAsMutable(final byte[] recycled) {
     final byte[] array = this.content.getByteBuffer().array();
-    // COPY THE CONTENT, SO CHANGES DOES NOT AFFECT IMMUTABLE COPY
-    return new MutablePage(pageId, size, Arrays.copyOf(array, array.length), version, content.size());
+    final byte[] copy;
+    if (recycled != null && recycled.length == array.length) {
+      System.arraycopy(array, 0, recycled, 0, array.length);
+      copy = recycled;
+    } else
+      // COPY THE CONTENT, SO CHANGES DOES NOT AFFECT IMMUTABLE COPY
+      copy = Arrays.copyOf(array, array.length);
+    return new MutablePage(pageId, size, copy, version, content.size());
   }
 
   public long getLastAccessed() {

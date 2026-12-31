@@ -29,8 +29,10 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.function.node.NodeRelationshipExists;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -276,8 +278,9 @@ class UnidirectionalEdgeTest {
       loadWithNewEdge();
       database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 100L);
       try {
+        // WITH pins the walk to the tag: without it the plan starts from the sources and needs no lookup (issue #15730)
         assertThatThrownBy(() -> sum("opencypher",
-            "MATCH (t:Tag) WHERE t.name = 't3' MATCH (t)<-[:TAGGED_WITH]-(q) RETURN count(q) AS n"))
+            "MATCH (t:Tag) WHERE t.name = 't3' WITH t MATCH (t)<-[:TAGGED_WITH]-(q) RETURN count(q) AS n"))
             .hasMessageContaining("incoming-edge lookup over the unidirectional edge type TAGGED_WITH")
             .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey());
       } finally {
@@ -524,8 +527,9 @@ class UnidirectionalEdgeTest {
       final RID tag = database.query("sql", "SELECT FROM Tag WHERE name = 't3'").next().getIdentity().get();
       final long scansBefore = IncomingEdgeLookup.getScansTaken();
       long rows = 0;
+      // WITH pins the walk to the tag: without it the plan starts from the sources and needs no lookup (issue #15730)
       try (final ResultSet rs = database.query("opencypher",
-          "MATCH (t:Tag) MATCH (t)<-[:TAGGED_WITH]-(q) RETURN t.name AS tag, q.qid AS qid")) {
+          "MATCH (t:Tag) WITH t MATCH (t)<-[:TAGGED_WITH]-(q) RETURN t.name AS tag, q.qid AS qid")) {
         while (rs.hasNext()) {
           rs.next();
           if (++rows == 1) {
@@ -557,15 +561,16 @@ class UnidirectionalEdgeTest {
       database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 100L);
       try {
         // FOLLOWS_ONE_WAY (5 edges) fits, TAGGED_WITH (800) does not: the whole walk fails, loudly
+        // WITH pins the walk to the tag: without it the plan starts from the sources and needs no lookup (issue #15730)
         assertThatThrownBy(() -> sum("opencypher",
-            "MATCH (t:Tag) WHERE t.name = 't3' MATCH (t)<-[:FOLLOWS_ONE_WAY|TAGGED_WITH]-(q) RETURN count(q) AS n"))
+            "MATCH (t:Tag) WHERE t.name = 't3' WITH t MATCH (t)<-[:FOLLOWS_ONE_WAY|TAGGED_WITH]-(q) RETURN count(q) AS n"))
             .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey());
       } finally {
         database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, -1L);
       }
       // And the next query, with no cap, answers both types
       assertThat(sum("opencypher",
-          "MATCH (t:Tag) WHERE t.name = 't3' MATCH (t)<-[:FOLLOWS_ONE_WAY|TAGGED_WITH]-(q) RETURN count(q) AS n"))
+          "MATCH (t:Tag) WHERE t.name = 't3' WITH t MATCH (t)<-[:FOLLOWS_ONE_WAY|TAGGED_WITH]-(q) RETURN count(q) AS n"))
           .isEqualTo(tagDegree("t3") + 5);
     }
 
@@ -880,7 +885,13 @@ class UnidirectionalEdgeTest {
       assertSame("opencypher", "MATCH (n:N) RETURN n, node.degree(n, 'R') AS d", true);
       assertSame("opencypher", "MATCH (n:N) RETURN n, node.degree.in(n, 'R') AS d", true);
       assertSame("opencypher", "MATCH (n:N) RETURN n, node.relationship.exists(n, 'R', 'IN') AS d", true);
+      // the direction is the third argument since #12103, '<' the APOC pattern for every incoming relationship, and a
+      // direction word written for the old signature is still read as the direction
       assertSame("opencypher", "MATCH (n:N) RETURN n, node.relationship.types(n, 'IN') AS d", true);
+      assertSame("opencypher", "MATCH (n:N) RETURN n, node.relationship.types(n, null, 'IN') AS d", true);
+      assertSame("opencypher", "MATCH (n:N) RETURN n, node.relationship.types(n, '<') AS d", true);
+      assertSame("opencypher", "MATCH (n:N) RETURN n, node.degree.in(n, '<R') AS d, node.degree.out(n, 'R>') AS e", true);
+      assertSame("opencypher", "MATCH (n:N) RETURN n, node.degree(n, '<R') AS d, node.relationship.exists(n, 'R>') AS e", true);
     }
 
     @Test
@@ -1676,6 +1687,74 @@ class UnidirectionalEdgeTest {
       } finally {
         otherThread.shutdown();
       }
+    }
+  }
+
+  /**
+   * Issue #12103: {@code node.relationship.exists} answers at the first alternative of the relationship pattern that has a
+   * relationship, as it did when it looped over the types, and does not count the ones behind it: counting the incoming side
+   * of a unidirectional type takes a scan of the whole type, which an answer already known must not pay.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class RelationshipExistsStopsAtTheFirstAlternative extends TestHelper {
+    private Vertex a;
+    private Vertex b;
+
+    @Override
+    public void beginTest() {
+      database.getSchema().createVertexType("V");
+      database.getSchema().createEdgeType("K");
+      database.command("sql", "CREATE EDGE TYPE U UNIDIRECTIONAL");
+      database.transaction(() -> {
+        final MutableVertex va = database.newVertex("V").set("name", "a").save();
+        final MutableVertex vb = database.newVertex("V").set("name", "b").save();
+        va.newEdge("K", vb).save();
+        va.newEdge("U", vb).save();
+        a = va;
+        b = vb;
+      });
+    }
+
+    @Test
+    void aLaterAlternativeIsNotCountedOnceAnEarlierOneHasARelationship() {
+      final long scansBefore = IncomingEdgeLookup.getScansTaken();
+      assertThat(exists(b, "<K|<U")).isTrue();
+      assertThat(IncomingEdgeLookup.getScansTaken() - scansBefore)
+          .as("the incoming K answers, so the scan of the unidirectional type U is never taken").isZero();
+    }
+
+    @Test
+    void aLaterAlternativeIsReadWhenTheEarlierOnesHaveNone() {
+      // the control: the scan the test above must not take is taken when it is the only way to the answer
+      long scansBefore = IncomingEdgeLookup.getScansTaken();
+      assertThat(exists(b, "<U")).isTrue();
+      assertThat(IncomingEdgeLookup.getScansTaken() - scansBefore).isEqualTo(1L);
+
+      scansBefore = IncomingEdgeLookup.getScansTaken();
+      assertThat(exists(b, "NOPE|<U")).isTrue();
+      assertThat(IncomingEdgeLookup.getScansTaken() - scansBefore).isEqualTo(1L);
+
+      assertThat(exists(a, "<K|<U")).as("a has no incoming relationship").isFalse();
+      assertThat(exists(a, "<K|U>")).as("the outgoing U is one").isTrue();
+    }
+
+    @Test
+    void anEmptyPatternAndTheDirectionArgumentAnswerAsBefore() {
+      assertThat(exists(b, "")).isTrue();
+      assertThat(exists(a, "", "IN")).isFalse();
+      assertThat(exists(a, "", "OUT")).isTrue();
+      assertThat(exists(b, "K|U", "IN")).isTrue();
+      assertThat(exists(b, "K>|U", "IN")).as("K is marked outgoing, U follows the direction argument").isTrue();
+      assertThat(exists(b, "K>|U>", "IN")).as("both are marked the other way").isFalse();
+    }
+
+    private boolean exists(final Vertex vertex, final String pattern, final String... direction) {
+      final BasicCommandContext context = new BasicCommandContext();
+      context.setDatabase(database);
+      final Object[] args = direction.length == 0 ? new Object[] { vertex, pattern } : new Object[] { vertex, pattern, direction[0] };
+      return (Boolean) new NodeRelationshipExists().execute(args, context);
     }
   }
 }

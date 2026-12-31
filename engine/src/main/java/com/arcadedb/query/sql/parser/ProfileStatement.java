@@ -138,12 +138,18 @@ public class ProfileStatement extends Statement {
   /**
    * Delegates to the wrapped statement. Same gap and same fix as
    * {@link ExplainStatement#refersToParent()}: without this override, {@code
-   * LET $x = (PROFILE <statement>)} inside a SELECT's LET clause throws
-   * {@code UnsupportedOperationException} out of {@code Statement.refersToParent()}'s default.
+   * LET $x = (PROFILE <statement>)} inside a SELECT's LET clause is refused as a sub-query by
+   * {@code Statement.refersToParent()}'s default.
    */
   @Override
   public boolean refersToParent() {
     return statement.refersToParent();
+  }
+
+  /** PROFILE runs the wrapped statement, so a wrapped BEGIN, COMMIT or ROLLBACK is a transaction control (issue #12202). */
+  @Override
+  public boolean isTransactionControl() {
+    return statement.isTransactionControl();
   }
 }
 /* JavaCC - OriginalChecksum=9fdd24510993cbee32e38a51c838bdb4 (do not edit this line) */

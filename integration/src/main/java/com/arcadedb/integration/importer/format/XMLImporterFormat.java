@@ -21,6 +21,8 @@ package com.arcadedb.integration.importer.format;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.integration.importer.AnalyzedEntity;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.integration.importer.AnalyzedSchema;
 import com.arcadedb.integration.importer.ImportException;
@@ -39,6 +41,7 @@ import javax.xml.stream.XMLStreamReader;
 import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.logging.Level;
 
 public class XMLImporterFormat implements FormatImporter {
@@ -49,12 +52,18 @@ public class XMLImporterFormat implements FormatImporter {
     try {
       final int objectNestLevel = settings.getIntValue("objectNestLevel", 1);
 
-      final XMLInputFactory xmlFactory = XMLInputFactory.newInstance();
-      xmlFactory.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "");
-      xmlFactory.setProperty(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-      // DISABLE DTD PROCESSING AND EXTERNAL ENTITIES TO PREVENT XXE AND ENTITY-EXPANSION (BILLION LAUGHS) ATTACKS
-      xmlFactory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
-      xmlFactory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+      // THE ROUTE'S -*SkipEntries AND -*PropertiesInclude, RESOLVED ONCE: -vertices READS THE VERTEX ONES, -documents AND THE
+      // -url ROUTE (DATABASE, WHICH STORES VERTICES FOR BACKWARD COMPATIBILITY) THE DOCUMENT ONES, AS CSVImporterFormat.skipEntries()
+      // MAPS DOCUMENT, DATABASE TO -documentsSkipEntries (ISSUE #14277)
+      final boolean vertexRoute = entityType == AnalyzedEntity.EntityType.VERTEX;
+      final Long skipEntries = vertexRoute ? settings.verticesSkipEntries : settings.documentsSkipEntries;
+      final Set<String> includedProperties = ImporterSettings.includedProperties(
+          vertexRoute ? settings.vertexPropertiesInclude : settings.documentPropertiesInclude);
+
+      if (entityType == AnalyzedEntity.EntityType.DATABASE)
+        replacePlaceholderTypes(database, context);
+
+      final XMLInputFactory xmlFactory = newXmlInputFactory();
       final XMLStreamReader xmlReader = xmlFactory.createXMLStreamReader(parser.getInputStream());
 
       int nestLevel = 0;
@@ -125,6 +134,16 @@ public class XMLImporterFormat implements FormatImporter {
           if (nestLevel == objectNestLevel) {
             context.parsed.incrementAndGet();
 
+            // -documentsSkipEntries / -verticesSkipEntries DROP THE FIRST N OBJECTS, COUNTED IN skippedRecords. A SKIPPED OBJECT
+            // IS STILL PARSED, SO IT COUNTS TOWARDS -parsingLimitEntries BELOW, AS A SKIPPED JSON RECORD DOES. THE break LEAVES
+            // ONLY THE switch: THE LIMIT CHECK STILL RUNS, AND THE NEXT OBJECT'S START_ELEMENT CLEARS object AND lastName
+            if (skipEntries != null && context.parsed.get() <= skipEntries) {
+              context.skippedRecords.incrementAndGet();
+              break;
+            }
+            // IN PLACE: object IS CLEARED AT THE NEXT OBJECT'S START_ELEMENT, AND fromMap() BELOW COPIES IT
+            ImporterSettings.retainIncluded(object, includedProperties);
+
             // Create record based on entityType
             final MutableDocument record;
             if (entityType == AnalyzedEntity.EntityType.DOCUMENT) {
@@ -137,15 +156,10 @@ public class XMLImporterFormat implements FormatImporter {
               database.async().createRecord(record, newDocument -> context.createdDocuments.incrementAndGet());
             } else if (entityType == AnalyzedEntity.EntityType.VERTEX || entityType == AnalyzedEntity.EntityType.DATABASE) {
               // DATABASE creates vertices for backward compatibility
-              // Ensure vertex type exists (DATABASE entityType is handled as DOCUMENT in updateDatabaseSchema,
-              // so we need to ensure it's a vertex type here)
-              if (!database.getSchema().existsType(entityName)) {
+              if (!database.getSchema().existsType(entityName))
                 database.getSchema().createVertexType(entityName);
-              } else if (!(database.getSchema().getType(entityName) instanceof VertexType)) {
-                // Type exists but is not a VertexType - drop and recreate as VertexType
-                database.getSchema().dropType(entityName);
-                database.getSchema().createVertexType(entityName);
-              }
+              else
+                checkIsVertexType(database, entityName);
 
               record = database.newVertex(entityName);
               record.fromMap(object);
@@ -208,6 +222,12 @@ public class XMLImporterFormat implements FormatImporter {
       database.async().waitCompletion();
 
     } catch (final Exception e) {
+      // THE RECORDS ALREADY HANDED TO THE ASYNC WORKERS SETTLE BEFORE THE FAILURE REACHES THE CALLER
+      try {
+        database.async().waitCompletion();
+      } catch (final Exception completionFailure) {
+        e.addSuppressed(completionFailure);
+      }
       throw new ImportException("Error on importing from source '" + parser.getSource() + "'", e);
     }
   }
@@ -236,12 +256,7 @@ public class XMLImporterFormat implements FormatImporter {
     try {
       parser.reset();
 
-      final XMLInputFactory xmlFactory = XMLInputFactory.newInstance();
-      xmlFactory.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "");
-      xmlFactory.setProperty(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-      // DISABLE DTD PROCESSING AND EXTERNAL ENTITIES TO PREVENT XXE AND ENTITY-EXPANSION (BILLION LAUGHS) ATTACKS
-      xmlFactory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
-      xmlFactory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+      final XMLInputFactory xmlFactory = newXmlInputFactory();
 
       final XMLStreamReader xmlReader = xmlFactory.createXMLStreamReader(parser.getInputStream());
 
@@ -388,6 +403,44 @@ public class XMLImporterFormat implements FormatImporter {
     return "XML";
   }
 
+  @Override
+  public void checkSchema(final AnalyzedSchema analyzedSchema, final AnalyzedEntity.EntityType entityType, final DatabaseInternal database,
+      final ImporterContext context) {
+    if (entityType != AnalyzedEntity.EntityType.VERTEX && entityType != AnalyzedEntity.EntityType.DATABASE)
+      return;
+
+    // THE ANALYZED SCHEMA IS SHARED BY THE SOURCES OF THE IMPORT: ONLY THE ENTITIES OF THIS ROUTE BECOME VERTICES
+    for (final AnalyzedEntity entity : analyzedSchema.getEntities())
+      if (entity.getType() == entityType && database.getSchema().existsType(entity.getName()))
+        checkIsVertexType(database, entity.getName());
+  }
+
+  private static void checkIsVertexType(final DatabaseInternal database, final String typeName) {
+    if (!(database.getSchema().getType(typeName) instanceof VertexType))
+      throw new ImportException("Type '" + typeName + "' already exists and is not a vertex type");
+  }
+
+  /**
+   * {@code updateDatabaseSchema()} declares the entities of a {@code DATABASE} source as document types, while this format loads
+   * vertices: the ones it has just created, still empty, become vertex types before anything is loaded. All of them, so the types
+   * of elements a parsing limit leaves out can be loaded by a later import.
+   */
+  private static void replacePlaceholderTypes(final DatabaseInternal database, final ImporterContext context) {
+    for (final String typeName : context.placeholderTypes) {
+      if (!database.getSchema().existsType(typeName))
+        continue;
+
+      // ONLY WHAT IS STILL AN EMPTY PLAIN DOCUMENT TYPE, AS IT WAS CREATED
+      final DocumentType type = database.getSchema().getType(typeName);
+      if (type instanceof VertexType || type instanceof EdgeType || database.countType(typeName, true) > 0)
+        continue;
+
+      database.getSchema().dropType(typeName);
+      database.getSchema().createVertexType(typeName);
+    }
+    context.placeholderTypes.clear();
+  }
+
   /**
    * An element that was opened and closed without any character content has the empty string as its text content, not
    * the previous sibling's value (issue #6813) and not {@code null}: {@code <b></b>} and {@code <b/>} both become an
@@ -413,5 +466,22 @@ public class XMLImporterFormat implements FormatImporter {
       return prefix + "_" + localPart;
     }
     return localPart;
+  }
+
+  /**
+   * The factory both passes read the source with. Coalescing: without it the JDK parser hands the text of one element over as
+   * several events, split at every entity or character reference ({@code &amp;}, {@code &#233;}) and around a CDATA section,
+   * and the passes, which keep the text of the last event, stored {@code Al &amp; Bo &lt;3} as {@code 3} (issue #12044). The
+   * graph route's {@code XmlRowSource} already coalesces.
+   */
+  private static XMLInputFactory newXmlInputFactory() {
+    final XMLInputFactory xmlFactory = XMLInputFactory.newInstance();
+    xmlFactory.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+    xmlFactory.setProperty(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+    // DISABLE DTD PROCESSING AND EXTERNAL ENTITIES TO PREVENT XXE AND ENTITY-EXPANSION (BILLION LAUGHS) ATTACKS
+    xmlFactory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+    xmlFactory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+    xmlFactory.setProperty(XMLInputFactory.IS_COALESCING, true);
+    return xmlFactory;
   }
 }

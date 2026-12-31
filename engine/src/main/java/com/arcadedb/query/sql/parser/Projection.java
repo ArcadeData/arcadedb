@@ -194,10 +194,15 @@ public class Projection extends SimpleNode {
         // element's names back over the top of it, until #5613 removed that union and left the filter exposed.
         // Do not reinstate it here: hiding a property from a projection but not from the record that backs it is
         // not a security boundary, it only makes the two spellings of "give me everything" return different rows.
-        for (final String alias : record.getPropertyNames()) {
+        // One pass over the record behind the row, not one per property (issue #12558): asking the row for each name in
+        // turn reads a row backed by a stored record once per property, since ImmutableDocument.get(name) walks the record
+        // header from its first byte until it meets the name - so a row of P properties cost P walks of the same record,
+        // and the time per row grew with P squared. The row's properties are read once here, an excluded one not at all.
+        for (final Map.Entry<String, Object> property : ResultInternal.propertiesOf(record, excludedAliases).entrySet()) {
+          final String alias = property.getKey();
           if (excludedAliases.contains(alias))
             continue;
-          Object value = item.convert(record.getProperty(alias));
+          Object value = item.convert(property.getValue());
           if (item.nestedProjection != null) {
             value = item.nestedProjection.apply(item.expression, value, context);
           }
@@ -224,7 +229,10 @@ public class Projection extends SimpleNode {
     // Two reference writes, so a column-list projection's non-element row can still say which column each value
     // came from (issue #7638). Skipped entirely when there is nothing to say - an untyped source, or a projection
     // with no plain column reference in it.
-    if (!projectedColumns.isEmpty()) {
+    final ResultInternal inner = record instanceof ResultInternal ri && ri.getProjectionSourceColumns() != null ? ri : null;
+    if (inner != null) {
+      result.setProjectionSource(inner.getProjectionSourceType(), composeSourceColumns(inner, projectedColumns, excludedAliases));
+    } else if (!projectedColumns.isEmpty()) {
       final Document sourceElement = record.isElement() ? record.toElement() : null;
       if (sourceElement != null && sourceElement.getType() != null)
         result.setProjectionSource(sourceElement.getType(), projectedColumns);
@@ -235,6 +243,29 @@ public class Projection extends SimpleNode {
         result.setMetadata(key, record.getMetadata(key));
     }
     return result;
+  }
+
+  /**
+   * The provenance of this row's columns when the input row has its own (issue #13129): a column's entry is the input row's entry for
+   * its source column, null marker included, so a computed or renamed column keeps what the input row said about it. A column copied
+   * by {@code *} keeps the input row's entry; the explicit columns override. Runs only for an input row that carries a provenance.
+   */
+  private Map<String, String> composeSourceColumns(final ResultInternal inner, final Map<String, String> columns,
+      final Set<String> excludedAliases) {
+    final Map<String, String> innerColumns = inner.getProjectionSourceColumns();
+    final Map<String, String> composed = new HashMap<>();
+    for (final ProjectionItem item : items)
+      if (item.isAll()) {
+        for (final Map.Entry<String, String> entry : innerColumns.entrySet())
+          if (!excludedAliases.contains(entry.getKey()))
+            composed.put(entry.getKey(), entry.getValue());
+        break;
+      }
+    for (final Map.Entry<String, String> column : columns.entrySet()) {
+      final String source = column.getValue();
+      composed.put(column.getKey(), source != null && innerColumns.containsKey(source) ? innerColumns.get(source) : source);
+    }
+    return composed;
   }
 
   /**

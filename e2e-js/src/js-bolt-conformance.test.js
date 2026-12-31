@@ -31,12 +31,13 @@ const os = require("os");
 const { execFileSync } = require("child_process");
 const neo4j = require("neo4j-driver");
 const { GenericContainer, Wait } = require("testcontainers");
+const { BEER_DATASET_URL, BEER_DATASET_FILES } = require("./beer-dataset");
 
 const ROOT_PASSWORD = "playwithdata";
 const IMAGE = process.env.ARCADEDB_DOCKER_IMAGE || "arcadedata/arcadedb:latest";
 const BASE_JAVA_OPTS =
   `-Darcadedb.server.rootPassword=${ROOT_PASSWORD}` +
-  " -Darcadedb.server.defaultDatabases=beer[root]{import:https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz}" +
+  ` -Darcadedb.server.defaultDatabases=beer[root]{import:${BEER_DATASET_URL}}` +
   " -Darcadedb.server.plugins=BoltProtocolPlugin";
 const TLS_STORE_PASSWORD = "changeit";
 // neo4j:// routing (CONN-003) makes the driver connect to the address
@@ -233,6 +234,7 @@ describe("Bolt conformance (issue #4888)", () => {
     container = await new GenericContainer(IMAGE)
       .withExposedPorts(2480, 7687)
       .withEnvironment({ JAVA_OPTS: BASE_JAVA_OPTS })
+      .withCopyFilesToContainer(BEER_DATASET_FILES)
       .withStartupTimeout(120000)
       .withWaitStrategy(
         Wait.forHttp("/api/v1/ready", 2480).forStatusCodeMatching(
@@ -332,6 +334,7 @@ describe("Bolt conformance (issue #4888)", () => {
       tlsRequired = await new GenericContainer(tlsImageTag)
         .withExposedPorts(2480, 7687)
         .withEnvironment({ JAVA_OPTS: tlsJavaOpts("REQUIRED") })
+        .withCopyFilesToContainer(BEER_DATASET_FILES)
         .withStartupTimeout(120000)
         .withWaitStrategy(
           Wait.forHttp("/api/v1/ready", 2480).forStatusCodeMatching(
@@ -362,6 +365,7 @@ describe("Bolt conformance (issue #4888)", () => {
       tlsOptional = await new GenericContainer(tlsImageTag)
         .withExposedPorts(2480, 7687)
         .withEnvironment({ JAVA_OPTS: tlsJavaOpts("OPTIONAL") })
+        .withCopyFilesToContainer(BEER_DATASET_FILES)
         .withStartupTimeout(120000)
         .withWaitStrategy(
           Wait.forHttp("/api/v1/ready", 2480).forStatusCodeMatching(

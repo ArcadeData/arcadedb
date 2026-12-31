@@ -49,6 +49,8 @@ public class FunctionCall extends SimpleNode {
   /** {@code count(DISTINCT x)}: the aggregate sees each distinct value of its arguments once (issue #8889) */
   public boolean          distinct = false;
   private   SQLFunction      cachedFunction;
+  /** Memo of {@link #isAggregateCall()}, null until first asked. */
+  private   Boolean          aggregateCall;
 
   public FunctionCall() {
   }
@@ -117,7 +119,12 @@ public class FunctionCall extends SimpleNode {
       record = targetObjects;
     }
 
-    if (record == null) {
+    if (record == null && SuffixIdentifier.probesEveryRead(context)) {
+      // Asked what the call reads with no record: the implicit $current (in a sub-query, the row of the enclosing statement) is not
+      // the record, and a traversal reads the record it starts from (issue #13423)
+      if (isTraverseFunction(context))
+        throw SuffixIdentifier.needsARecord("traversal '" + name + "()'");
+    } else if (record == null) {
       final Object current = context == null ? null : context.getVariable("current");
       if (current != null) {
         if (current instanceof Identifiable) {
@@ -145,6 +152,15 @@ public class FunctionCall extends SimpleNode {
     if (function != null) {
       final Object[] functionParams = paramValues.toArray();
       function.checkArity(functionParams);
+      if (isAggregateCall()) {
+        // AN AGGREGATE REACHED HERE IS OUTSIDE ANY AGGREGATION (INSERT/UPDATE SET, LET, WHERE...): ITS PER-ROW STEP ONLY ACCUMULATES
+        // FOR median(), percentile(), variance()..., WHICH STORED NULL (ISSUE #15024). getFunction() HANDS OUT A FRESH INSTANCE, SO
+        // IT IS FED THIS ONE INPUT THROUGH THE SAME AGGREGATION CONTEXT SELECT WITHOUT FROM USES, AND ANSWERS WHAT THAT ANSWERS
+        final FunctionAggregationContext aggregation = new FunctionAggregationContext(function.config(params.toArray()), params, false);
+        aggregation.applyEvaluated(targetObjects instanceof Result result ? result : null, functionParams, context);
+        return aggregation.getFinalValue();
+      }
+
       if (record instanceof Identifiable identifiable) {
         return function.execute(targetObjects, identifiable, null, functionParams, context);
       } else if (record instanceof Result result) {
@@ -475,7 +491,67 @@ public class FunctionCall extends SimpleNode {
       if (!param.isFoldable())
         return false;
 
-    return true;
+    // a deterministic aggregate (count(1), sum(1)) is still an accumulator over the rows: evaluated once at plan time it would answer
+    // with the first row's state, not with a constant (issue #13059)
+    return !isAggregateCall();
+  }
+
+  /**
+   * Whether this is a call to a built-in, not an aggregate, whose every argument is a literal or a parameter: the shape a condition
+   * may evaluate once per execution, when the function says so for the values of that execution
+   * ({@link #isConstantForArguments(CommandContext)}, issue #13523). Decided from the shape and the built-in registry alone, as
+   * {@link #isFoldable()} is, so a node asks it once.
+   */
+  boolean isCallOverConstants() {
+    if (distinct || isGraphFunction())
+      return false;
+
+    for (final Expression param : params)
+      if (param == null || !param.isLiteral(true))
+        return false;
+
+    try {
+      if (DefaultSQLFunctionFactory.getInstance().getFunctionInstance(name.getStringValue().toLowerCase(Locale.ENGLISH)) == null)
+        return false;
+    } catch (final CommandExecutionException e) {
+      return false;
+    }
+    return !isAggregateCall();
+  }
+
+  /**
+   * Whether this call, with the values its arguments have in the execution {@code context} runs, answers the same value for every
+   * record of that execution ({@link SQLFunction#isConstantForArguments(Object[])}). Meant for a call
+   * {@link #isCallOverConstants() over constants}: it evaluates the arguments without a record.
+   */
+  boolean isConstantForArguments(final CommandContext context) {
+    final SQLFunction function = ((SQLQueryEngine) context.getDatabase().getQueryEngine("sql")).getFunction(name.getStringValue());
+    if (function == null)
+      return false;
+
+    final Object[] arguments = new Object[params.size()];
+    for (int i = 0; i < arguments.length; i++)
+      arguments[i] = params.get(i).execute((Result) null, context);
+    return function.isConstantForArguments(arguments);
+  }
+
+  /**
+   * Whether this call aggregates the rows it sees, as the function answers it for these arguments: {@code max(a)} does,
+   * {@code max(a, b)} does not. Memoized on the call site, which the statement cache shares across executions.
+   */
+  private boolean isAggregateCall() {
+    Boolean result = aggregateCall;
+    if (result == null) {
+      try {
+        final SQLFunction function = DefaultSQLFunctionFactory.getInstance().getFunctionInstance(name.getStringValue().toLowerCase(Locale.ENGLISH));
+        result = function != null && function.config(params.toArray()).aggregateResults();
+      } catch (final CommandExecutionException e) {
+        // not resolvable without a database: treated as an aggregate, the conservative answer for folding
+        result = Boolean.TRUE;
+      }
+      aggregateCall = result;
+    }
+    return result;
   }
 
   /**

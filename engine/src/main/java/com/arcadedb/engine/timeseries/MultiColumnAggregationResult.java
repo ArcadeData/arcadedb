@@ -101,6 +101,10 @@ public final class MultiColumnAggregationResult {
   private int bucketCeiling;
   private int flatUsedBuckets;
 
+  // --- Heap of the query (see setReadAccount) ---
+  private TimeSeriesReadBounds.Account account;
+  private long                         bucketBytes;
+
   /**
    * Map-mode constructor (original behavior).
    */
@@ -340,6 +344,7 @@ public final class MultiColumnAggregationResult {
     }
     double[] vals = valuesByBucket.get(bucketTs);
     if (vals == null) {
+      chargeBucket();
       vals = newInitializedValues();
       valuesByBucket.put(bucketTs, vals);
       countsByBucket.put(bucketTs, new long[requestCount]);
@@ -481,6 +486,19 @@ public final class MultiColumnAggregationResult {
   }
 
   /**
+   * The answer of a request as a wire protocol serializes it (issue #11983): the {@link #getExactValue exact} number of an exact
+   * request - MIN/MAX/SUM of an integral column past 2^53 is not the nearest double of it - and {@link #getValue} otherwise. A
+   * request no sample contributed to answers {@link TimeSeriesNaN#ABSENT} on both arms, so a caller has one absent test for
+   * either.
+   */
+  public Number getWireValue(final long bucketTs, final int requestIndex) {
+    if (!isExact(requestIndex))
+      return getValue(bucketTs, requestIndex);
+    final Number value = getExactValue(bucketTs, requestIndex);
+    return value != null ? value : TimeSeriesNaN.ABSENT;
+  }
+
+  /**
    * The exact answer of an exact request in a bucket (issues #9718, #9720), or {@code null} when no sample contributed to it
    * (or the bucket does not exist): MIN/MAX as the {@link Long} sample, SUM as a {@link Long} when the total fits one and an exact
    * {@link java.math.BigDecimal} otherwise, AVG as the {@link Double} the generic {@code avg()} computes from that total.
@@ -560,6 +578,42 @@ public final class MultiColumnAggregationResult {
    */
   public void setBucketCeiling(final int bucketCeiling) {
     this.bucketCeiling = bucketCeiling;
+  }
+
+  /**
+   * Charges every bucket created from now on to {@code account}, before its arrays are allocated: a bucket holds a value and a count for
+   * each request, so what the answer takes is the buckets TIMES the requests, which the ceiling on the buckets alone does not see.
+   *
+   * @param account may be {@code null}, which charges nothing
+   */
+  void setReadAccount(final TimeSeriesReadBounds.Account account) {
+    this.account = account;
+    // The two arrays of the bucket with their headers, the third one of the exact requests, and its timestamp as the answer lists it
+    long bytes = 32L + 2 * (16L + 8L * requestCount);
+    if (exact != null)
+      bytes += 16L + 16L * requestCount;
+    if (!flatMode)
+      bytes += (exact != null ? 3L : 2L) * TimeSeriesReadBounds.MAP_ENTRY_BYTES;
+    this.bucketBytes = bytes;
+    if (flatMode && account != null)
+      // The slots of the window, there whatever the number of buckets that get used
+      account.charge((exact != null ? 25L : 17L) * maxBuckets);
+  }
+
+  /** The account the buckets are charged to, {@code null} when they are not. */
+  TimeSeriesReadBounds.Account getReadAccount() {
+    return account;
+  }
+
+  /** The buckets were folded into another result and this one is dropped: what they took is given back. */
+  void releaseReadAccount() {
+    if (account != null)
+      account.release();
+  }
+
+  private void chargeBucket() {
+    if (account != null)
+      account.charge(bucketBytes);
   }
 
   /**
@@ -706,6 +760,7 @@ public final class MultiColumnAggregationResult {
     }
     double[] vals = overflowValues.get(bucketTs);
     if (vals == null) {
+      chargeBucket();
       vals = newInitializedValues();
       overflowValues.put(bucketTs, vals);
       overflowCounts.put(bucketTs, new long[requestCount]);
@@ -727,6 +782,7 @@ public final class MultiColumnAggregationResult {
     if (idx < 0 || idx >= maxBuckets)
       return false;
     if (!bucketUsed[idx]) {
+      chargeBucket();
       bucketUsed[idx] = true;
       flatUsedBuckets++;
       flatValues[idx] = newInitializedValues();

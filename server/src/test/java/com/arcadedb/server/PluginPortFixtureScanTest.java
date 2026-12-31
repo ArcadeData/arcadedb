@@ -44,7 +44,7 @@ class PluginPortFixtureScanTest {
   Path root;
 
   @Test
-  void aSingleServerFixtureOnTheEphemeralBaseIsClean() throws IOException {
+  void aSingleServerFixtureOnTheSingleServerBaseIsClean() throws IOException {
     write("FooIT", "class FooIT extends BaseFooServerTest {\n  void c() { PLUGINS.setValue(" + ENTRY + "); }\n}");
 
     final PluginPortFixtureScan.Result result = scan();
@@ -89,14 +89,29 @@ class PluginPortFixtureScanTest {
   }
 
   @Test
-  void aHandPickedPortSettingIsFlaggedEvenOnTheEphemeralBase() throws IOException {
+  void aHandPickedPortSettingIsFlaggedEvenOnTheSingleServerBase() throws IOException {
     write("SetIT", "class SetIT extends BaseFooServerTest {\n  void c() { PLUGINS.setValue(" + ENTRY + "); FOO_PORT.setValue(51000); }\n}");
     write("KeyIT", "class KeyIT extends BaseFooServerTest {\n  void c() { PLUGINS.setValue(" + ENTRY + "); c.setValue(FOO_PORT.getKey(), \"51000\"); }\n}");
-    write("ZeroIT", "class ZeroIT extends BaseFooServerTest {\n  void c() { PLUGINS.setValue(" + ENTRY + "); FOO_PORT.setValue(0); }\n}");
+    write("DrawnIT", "class DrawnIT extends BaseFooServerTest {\n  void c() { PLUGINS.setValue(" + ENTRY
+        + "); FOO_PORT.setValue(allocateFreePorts(1)[0]); }\n}");
 
     assertThat(scan().offenders()).containsExactlyInAnyOrder(
         "KeyIT.java: sets FOO_PORT to a hand-picked number",
         "SetIT.java: sets FOO_PORT to a hand-picked number");
+  }
+
+  @Test
+  void anEphemeralPortIsFlaggedUnlessTheListenerIsBoundToTheLoopbackAddress() throws IOException {
+    // Issue #16324: on macOS a program on 127.0.0.1:<port> coexists with a wildcard listener and answers its clients.
+    write("ZeroIT", "class ZeroIT extends BaseFooServerTest {\n  void c() { PLUGINS.setValue(" + ENTRY + "); FOO_PORT.setValue(0); }\n}");
+    write("ZeroKeyIT", "class ZeroKeyIT extends BaseFooServerTest {\n  void c() { PLUGINS.setValue(" + ENTRY + "); c.setValue(FOO_PORT.getKey(), \"0\"); }\n}");
+    write("WildcardIT", "class WildcardIT extends BaseFooServerTest {\n  void c() { PLUGINS.setValue(" + ENTRY
+        + "); FOO_HOST.setValue(\"0.0.0.0\"); FOO_PORT.setValue(0); }\n}");
+    write("LoopbackIT", "class LoopbackIT extends BaseFooServerTest {\n  void c() { PLUGINS.setValue(" + ENTRY
+        + "); FOO_HOST.setValue(\"127.0.0.1\"); FOO_PORT.setValue(0); }\n}");
+
+    final String rule = ": sets FOO_PORT to 0 on a listener that is not bound to the loopback address";
+    assertThat(scan().offenders()).containsExactlyInAnyOrder("ZeroIT.java" + rule, "ZeroKeyIT.java" + rule, "WildcardIT.java" + rule);
   }
 
   @Test

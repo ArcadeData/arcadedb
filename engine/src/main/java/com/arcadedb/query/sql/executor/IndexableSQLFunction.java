@@ -18,11 +18,15 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
+import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.parser.BinaryCompareOperator;
 import com.arcadedb.query.sql.parser.EqualsCompareOperator;
 import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.query.sql.parser.FromClause;
+import com.arcadedb.query.sql.parser.SuffixIdentifier;
 import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
 
 @ExcludeFromJacocoGeneratedReport
@@ -99,6 +103,15 @@ public interface IndexableSQLFunction {
   }
 
   /**
+   * Whether a limit handed over in {@link IndexedFunctionPushdown} is only where the answer starts: past those rows, best first,
+   * it goes on in the same order until every match is answered. A filter after the fetch can then reject rows without the
+   * statement coming up short, so the plan may hand the limit over although a filter follows.
+   */
+  default boolean continuesPastLimit() {
+    return false;
+  }
+
+  /**
    * Whether a condition {@code function(...) <operator> <right>} selects the records a boolean predicate function MATCHES,
    * which is all an index of matches can answer: {@code = true}. Any other comparison ({@code = false}, {@code <> true})
    * selects the records it does not match, and answering it with the matches returns the wrong rows, so a predicate
@@ -106,6 +119,30 @@ public interface IndexableSQLFunction {
    */
   static boolean selectsMatches(final BinaryCompareOperator operator, final Object right) {
     return operator instanceof EqualsCompareOperator && Boolean.TRUE.equals(right);
+  }
+
+  /**
+   * Whether an argument reads the record: a record attribute ({@code @type}) or a property ({@code term}). The indexed fetch
+   * resolves its arguments once, with no record, where what the argument reads is null: the null itself is then searched for and
+   * answers no rows, or an expression turns it into a value no record holds ({@code ifnull(@type, 'Other') + '[name]'}, issues
+   * #12795 and #13423), and the fetch answers from what no record names. A call with such an argument is a different search for
+   * each record, so it refuses indexed execution and is evaluated per record. What is known when the statement runs without being
+   * read from the record (a parameter, {@code $parent.$current.term} in a sub-query) is not a read of the record. An argument that
+   * reads nothing costs one more evaluation of it, once per plan.
+   */
+  static boolean readsTheRecord(final Expression expr, final CommandContext context) {
+    if (expr == null)
+      return false;
+    context.setCachedValue(SuffixIdentifier.RECORD_ATTRIBUTE_NEEDS_RECORD, SuffixIdentifier.IN_EVERY_READ);
+    try {
+      expr.execute((Identifiable) null, context);
+      return false;
+    } catch (final CommandExecutionException | CommandSemanticException e) {
+      // the read was refused, or the argument fails for a reason the per-record evaluation reports
+      return true;
+    } finally {
+      context.setCachedValue(SuffixIdentifier.RECORD_ATTRIBUTE_NEEDS_RECORD, null);
+    }
   }
 
   /**

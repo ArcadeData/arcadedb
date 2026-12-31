@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.parser;
 
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.literal.LiteralScan;
 import com.arcadedb.query.opencypher.ast.CypherAdminStatement;
@@ -80,6 +81,11 @@ public class CypherLiteralParameterizer extends LiteralParameterizer<ParsedQuery
   }
 
   @Override
+  protected void checkLength(final String text) {
+    StatementLengthLimit.checkCypher(parser.getDatabase(), text);
+  }
+
+  @Override
   protected LiteralScan scan(final String text) {
     final Cypher25Lexer lexer = new Cypher25Lexer(CharStreams.fromString(text));
     lexer.removeErrorListeners();
@@ -105,7 +111,8 @@ public class CypherLiteralParameterizer extends LiteralParameterizer<ParsedQuery
     return scan;
   }
 
-  private static boolean isCandidate(final Token token) {
+  /** Whether a token is a literal the scan records; the parser counts the same ones (issue #12605). */
+  static boolean isCandidate(final Token token) {
     return switch (token.getType()) {
       case Cypher25Lexer.UNSIGNED_DECIMAL_INTEGER, Cypher25Lexer.DECIMAL_DOUBLE, Cypher25Lexer.UNSIGNED_HEX_INTEGER,
            Cypher25Lexer.UNSIGNED_OCTAL_INTEGER -> true;

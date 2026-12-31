@@ -18,7 +18,7 @@
  */
 package com.arcadedb.function.convert;
 
-import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.query.sql.executor.CommandContext;
 
@@ -27,7 +27,7 @@ import java.util.Locale;
 /**
  * toBoolean() function - converts a value to a boolean.
  * Numbers: 0 is false, non-zero is true.
- * Strings: "true" is true, "false" is false (case-insensitive).
+ * Strings: "true" is true, "false" is false (case-insensitive), with the surrounding whitespace ignored.
  */
 public class ToBooleanFunction implements StatelessFunction {
   @Override
@@ -53,22 +53,26 @@ public class ToBooleanFunction implements StatelessFunction {
     if (args[0] instanceof Boolean)
       return args[0];
     if (args[0] instanceof Float || args[0] instanceof Double)
-      // Neo4j's toBoolean() rejects FLOAT: a client-side type error, so surface it as a 400 via
-      // CommandSemanticException instead of a 500 transaction-commit failure. See issue #5294.
-      throw new CommandSemanticException("TypeError: InvalidArgumentValue - toBoolean() cannot convert " + args[0].getClass().getSimpleName());
+      // Neo4j's toBoolean() rejects FLOAT: a client-side type error, Neo4j's TypeError (HTTP 400 as well), not a 500
+      // transaction-commit failure. See issues #5294 and #13726.
+      throw new TypeMismatchException("TypeError: InvalidArgumentValue - toBoolean() cannot convert " + args[0].getClass().getSimpleName());
     if (args[0] instanceof Number)
       return ((Number) args[0]).longValue() != 0L;
-    if (args[0] instanceof String) {
-      final String str = ((String) args[0]).toLowerCase(Locale.ROOT);
+    if (args[0] instanceof String s) {
+      // Neo4j 5 trims a boolean text before reading it (issue #12400): ' true ' is true there, while
+      // toInteger() reads a text as it is written, so ' 12 ' is not a number. It trims by Character.isWhitespace, which is what
+      // strip() does: a NUL or other control character around the text is not whitespace (null), where trim() removes every
+      // character up to U+0020 (true), and a no-break space is not whitespace but an em space is
+      final String str = s.strip().toLowerCase(Locale.ROOT);
       if ("true".equals(str))
         return Boolean.TRUE;
       else if ("false".equals(str))
         return Boolean.FALSE;
       return null;
     }
-    // Unsupported types: List, Map, Node, Relationship, Path. A client-side type error, so throw a
-    // CommandSemanticException to surface it as a 400 client error instead of a 500 transaction-commit
-    // failure. Same pattern as toString() (see issue #5203). See issue #5294.
-    throw new CommandSemanticException("TypeError: InvalidArgumentValue - toBoolean() cannot convert " + args[0].getClass().getSimpleName());
+    // Unsupported types: List, Map, Node, Relationship, Path. A client-side type error: a TypeMismatchException, which
+    // every protocol answers as a client error (HTTP 400, Neo4j's Statement.TypeError over Bolt, issue #13726) instead of
+    // a 500 transaction-commit failure. Same pattern as toString() (see issue #5203). See issue #5294.
+    throw new TypeMismatchException("TypeError: InvalidArgumentValue - toBoolean() cannot convert " + args[0].getClass().getSimpleName());
   }
 }

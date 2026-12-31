@@ -32,15 +32,23 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.EmbeddedDocument;
 import com.arcadedb.database.EmbeddedModifier;
 import com.arcadedb.database.EmbeddedModifierProperty;
+import com.arcadedb.database.LinkedBinary;
 import com.arcadedb.database.ExternalValueRecord;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.Dictionary;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.engine.PageManager;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ConfigurationException;
 import com.arcadedb.exception.DatabaseIsClosedException;
+import com.arcadedb.exception.DatabaseLinkException;
+import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.exception.ExternalBucketNotFoundException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.ValidationException;
@@ -51,6 +59,8 @@ import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.StripeDirectory;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
+import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.index.hash.HashIndexBucket;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.sql.executor.Result;
@@ -63,6 +73,7 @@ import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.DateUtils;
+import com.arcadedb.utility.Interruptions;
 
 import org.locationtech.spatial4j.context.SpatialContext;
 import org.locationtech.spatial4j.io.ShapeWriter;
@@ -75,17 +86,20 @@ import org.locationtech.spatial4j.shape.Shape;
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
+import java.time.Period;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
@@ -151,6 +165,12 @@ public class BinarySerializer {
   }
 
   private static final BooleanSupplier ALWAYS = () -> true;
+
+  /**
+   * How long the read of an EXTERNAL value waits for a commit caught half published, before it is refused as a conflict: the time a
+   * lock is waited for by default. A publication takes microseconds unless the storage stalls under it.
+   */
+  private static final long EXTERNAL_VALUE_WAIT_NANOS = TimeUnit.SECONDS.toNanos(5);
 
   /**
    * {@link GlobalConfiguration#SERIALIZER_FIXED_WIDTH_FLOAT_ARRAYS}: false keeps every float and double array in the varint
@@ -296,7 +316,11 @@ public class BinarySerializer {
     final DatabaseContext.DatabaseContextTL context = database.getContext();
 
     final boolean serializeProperties;
-    if (header == null || (vertex instanceof MutableVertex mutableVertex && mutableVertex.isDirty())) {
+    // A vertex whose properties were never decoded has them as its buffer holds them (reading or changing one decodes them first),
+    // so what made it dirty is an edge-list head: the serialization copies the buffer and writes the two heads below, instead of
+    // decoding the properties of the record (a 1,024-float embedding among them) to encode them again, unchanged
+    if (header == null || (vertex instanceof MutableVertex mutableVertex && mutableVertex.isDirty()
+        && mutableVertex.arePropertiesLoaded())) {
       header = context.getTemporaryBuffer1();
       header.putByte(vertex.getRecordType()); // RECORD TYPE
       serializeProperties = true;
@@ -364,8 +388,8 @@ public class BinarySerializer {
     }
 
     // WRITE OUT AND IN EDGES POINTER FIRST, THEN SERIALIZE THE VERTEX PROPERTIES (AS A DOCUMENT)
-    serializeValue(database, header, BinaryTypes.TYPE_COMPRESSED_RID, out);
-    serializeValue(database, header, BinaryTypes.TYPE_COMPRESSED_RID, in);
+    writeGraphPointer(header, out);
+    writeGraphPointer(header, in);
 
     if (serializeProperties)
       return serializeProperties(database, edge, header, context.getTemporaryBuffer2(), readOnly);
@@ -384,16 +408,22 @@ public class BinarySerializer {
       final int headerEndOffset = buffer.getInt(); // HEADER-SIZE
       final int properties = checkPropertyCount(buffer, headerEndOffset, initialPosition);
 
+      if (properties == 0)
+        // EMPTY: NO NAME, AND NO NEED TO REACH THE DICTIONARY
+        return result;
+
+      final Dictionary dictionary = dictionaryOf(database);
       for (int i = 0; i < properties; ++i) {
         final int nameId = (int) buffer.getUnsignedNumber();
         buffer.getUnsignedNumber(); //contentPosition
-        final String name = database.getSchema().getDictionary().getNameById(nameId);
+        final String name = dictionary.getNameById(nameId);
         result.add(name);
       }
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException e) {
       // A CLOSED DATABASE IS NOT A DAMAGED RECORD: LET THE CALLER SEE IT, AS db.query() DOES (SAME AT EVERY CATCH BELOW)
       throw e;
     } catch (Exception e) {
+      Interruptions.rethrowIfInterruption(e);
       LogManager.instance().log(this, Level.WARNING, "Possible corrupted record %s, returning %d names read so far", e, rid,
           result.size());
     }
@@ -447,9 +477,14 @@ public class BinarySerializer {
 
       final int[] fieldIds = new int[fieldNames.length];
 
-      final Dictionary dictionary = database.getSchema().getDictionary();
+      final Dictionary dictionary = dictionaryOf(database);
       for (int i = 0; i < fieldNames.length; ++i)
         fieldIds[i] = dictionary.getIdByName(fieldNames[i], false);
+      // A wide filter (every property of a wide record but the few a projection excludes, issue #12558) is searched, not
+      // scanned, so the filter does not cost the number of properties times the number of names
+      final boolean searchFilter = fieldIds.length > 8;
+      if (searchFilter)
+        Arrays.sort(fieldIds);
 
       // RESOLVED ONCE PER RECORD, NOT PER PROPERTY (#9997): THE OWNER AND THE TYPE THAT DECIDES WHETHER ITS STRINGS ARE
       // CONVERTED (#8572) ARE THE SAME FOR EVERY PROPERTY OF THE RECORD
@@ -463,13 +498,19 @@ public class BinarySerializer {
         final int lastHeaderPosition = buffer.position();
 
         if (fieldIds.length > 0) {
-          boolean found = false;
-          // FILTER BY FIELD
-          for (final int f : fieldIds)
-            if (f == nameId) {
-              found = true;
-              break;
-            }
+          final boolean found;
+          if (searchFilter)
+            found = Arrays.binarySearch(fieldIds, nameId) >= 0;
+          else {
+            boolean scanned = false;
+            // FILTER BY FIELD
+            for (final int f : fieldIds)
+              if (f == nameId) {
+                scanned = true;
+                break;
+              }
+            found = scanned;
+          }
 
           if (!found)
             continue;
@@ -493,19 +534,19 @@ public class BinarySerializer {
 
           final Object propertyValue;
           if (isExternalType(type)) {
-            final int extBucketId = (int) buffer.getNumber();
-            final long extPosition = buffer.getNumber();
-            propertyValue = readExternalValue((DatabaseInternal) database, extBucketId, extPosition, propertyModifier,
-                isExternalCompressedType(type));
+            propertyValue = readExternalPointer((DatabaseInternal) database, buffer, propertyModifier, type);
           } else {
             propertyValue = convertStoredString(database, conversionType, propertyName,
                 deserializeValue(database, buffer, type, propertyModifier));
           }
 
           values.put(propertyName, propertyValue);
-        } catch (final DatabaseIsClosedException e) {
+        } catch (final DatabaseIsClosedException | DatabaseLinkException | ConcurrentModificationException | ExternalBucketNotFoundException e) {
+          // NOR IS A VALUE A COMMIT IS CHANGING UNDER THE READ: THE CALLER RETRIES (ISSUE #15897, SAME AT THE CATCHES OF THE OTHER READS).
+          // NOR IS ONE WHOSE BUCKET WAS NOT FOUND, WHICH null WOULD HIDE AND A LATER WRITE OF THE RECORD WOULD LOSE (ISSUE #16270)
           throw e;
         } catch (Exception e) {
+          Interruptions.rethrowIfInterruption(e);
           if (strict)
             throw new SerializationException("Property '" + propertyName + "' of record " + rid + " cannot be decoded: "
                 + e.getMessage(), e);
@@ -521,9 +562,10 @@ public class BinarySerializer {
           // ALL REQUESTED PROPERTIES ALREADY FOUND
           break;
       }
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException | ConcurrentModificationException | ExternalBucketNotFoundException e) {
       throw e;
     } catch (Exception e) {
+      Interruptions.rethrowIfInterruption(e);
       if (strict)
         throw e instanceof SerializationException serializationException ?
             serializationException :
@@ -545,7 +587,7 @@ public class BinarySerializer {
         // EMPTY: NOT FOUND
         return false;
 
-      final int fieldId = database.getSchema().getDictionary().getIdByName(fieldName, false);
+      final int fieldId = dictionaryOf(database).getIdByName(fieldName, false);
       if (fieldId < 0)
         // A PROPERTY NAME IS ALWAYS WRITTEN THROUGH THE DICTIONARY: ONE IT DOES NOT KNOW IS IN NO RECORD
         return false;
@@ -555,9 +597,10 @@ public class BinarySerializer {
           return true;
         buffer.getUnsignedNumber(); // contentPosition
       }
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException e) {
       throw e;
     } catch (Exception e) {
+      Interruptions.rethrowIfInterruption(e);
       LogManager.instance().log(this, Level.SEVERE, "Possible corrupted record %s", e, rid);
     }
 
@@ -602,7 +645,7 @@ public class BinarySerializer {
         // EMPTY: NOT FOUND
         return absentValue;
 
-      final Dictionary dictionary = database.getSchema().getDictionary();
+      final Dictionary dictionary = dictionaryOf(database);
       final int fieldId = dictionary.getIdByName(fieldName, false);
       if (fieldId < 0)
         // A PROPERTY NAME IS ALWAYS WRITTEN THROUGH THE DICTIONARY: ONE IT DOES NOT KNOW IS IN NO RECORD
@@ -619,9 +662,10 @@ public class BinarySerializer {
         buffer.position(headerEndOffset + contentPosition);
         return readPropertyValue(database, buffer, owner, fieldName);
       }
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException | ConcurrentModificationException | ExternalBucketNotFoundException e) {
       throw e;
     } catch (final Exception e) {
+      Interruptions.rethrowIfInterruption(e);
       LogManager.instance().log(this, Level.SEVERE, "Possible corrupted record %s", e, rid);
       return found ? null : absentValue;
     }
@@ -662,9 +706,10 @@ public class BinarySerializer {
         }
       }
       return true;
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException e) {
       throw e;
     } catch (final Exception e) {
+      Interruptions.rethrowIfInterruption(e);
       // NOT LOGGED HERE: THE CALLER READS EVERY PROPERTY ON ITS OWN, WHICH LOGS THE DAMAGED RECORD AS A SINGLE READ ALWAYS DID
       return false;
     }
@@ -679,9 +724,10 @@ public class BinarySerializer {
     try {
       buffer.position(position);
       return readPropertyValue(database, buffer, owner, fieldName);
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException | ConcurrentModificationException | ExternalBucketNotFoundException e) {
       throw e;
     } catch (final Exception e) {
+      Interruptions.rethrowIfInterruption(e);
       LogManager.instance().log(this, Level.SEVERE, "Possible corrupted record %s", e, rid);
       return null;
     }
@@ -697,12 +743,8 @@ public class BinarySerializer {
     final EmbeddedModifierProperty propertyModifier = owner != null && (type == BinaryTypes.TYPE_EMBEDDED || type == BinaryTypes.TYPE_LIST
         || type == BinaryTypes.TYPE_MAP || isExternalType(type)) ? new EmbeddedModifierProperty(owner, fieldName) : null;
 
-    if (isExternalType(type)) {
-      final int extBucketId = (int) buffer.getNumber();
-      final long extPosition = buffer.getNumber();
-      return readExternalValue((DatabaseInternal) database, extBucketId, extPosition, propertyModifier,
-          isExternalCompressedType(type));
-    }
+    if (isExternalType(type))
+      return readExternalPointer((DatabaseInternal) database, buffer, propertyModifier, type);
 
     return convertStoredString(database, owner, fieldName, deserializeValue(database, buffer, type, propertyModifier));
   }
@@ -756,14 +798,36 @@ public class BinarySerializer {
    * it is serialized under the provisional identity the bucket gives it ({@code #<bucket>:-1}) before its position exists, so
    * the stored link pointed nowhere. Its RID exists once it is saved, so the link is written by an update of it. A RID with no
    * bucket ({@code #-1:-1}, the null link of an edge segment) and a bare RID (an edge list's entries) are written as they are.
+   * A record object with no bucket is a virtual element ({@code create.vNode}, {@code create.vRelationship},
+   * {@code meta.graph}): it is never stored, so a link to it would dangle (issue #15017).
    */
   private static void checkLinkTarget(final Object value, final RID rid) {
     // only a record OBJECT held by a property: the graph engine writes the RIDs of its edge lists as RIDs, the provisional one
     // of an edge being created included, and resolves them itself
-    if (value instanceof Document && rid.getBucketId() > -1 && rid.getPosition() < 0)
+    if (!(value instanceof Document))
+      return;
+    if (rid.getBucketId() < 0)
+      throw new ValidationException("Cannot store a link to " + rid
+          + ": it is a virtual element that exists only in a query result and is never stored. Store its properties instead");
+    if (rid.getPosition() < 0)
       throw new ValidationException(
           "Cannot store a link to record " + rid + ": the record is being created and has no position yet. A record cannot hold "
               + "a link to itself before it is saved: save it first, then set the link with an update");
+  }
+
+  /**
+   * Writes a pointer of the graph structure (an entry of an edge list, the {@code @out}/{@code @in} of an edge record): a compressed RID
+   * whose bucket may belong to a linked database, written in the short form of {@link RID#toStoredBucketId(int)}. Only these pointers
+   * use that form: the negative bucket ids of the generic compressed RID mean something else to the indexes (their deleted entries).
+   */
+  public static void writeGraphPointer(final Binary content, final RID rid) {
+    content.putNumber(RID.toStoredBucketId(rid.getBucketId()));
+    content.putNumber(rid.getPosition());
+  }
+
+  /** Reads what {@link #writeGraphPointer} wrote. */
+  public static RID readGraphPointer(final Database database, final Binary content) {
+    return storedRID(database, content, RID.fromStoredBucketId(content.getNumber()), content.getNumber());
   }
 
   public void serializeValue(final Database database, final Binary serialized, final byte type, Object value) {
@@ -886,7 +950,7 @@ public class BinarySerializer {
       break;
     }
     case BinaryTypes.TYPE_DURATION: {
-      final CypherDuration duration = (CypherDuration) value;
+      final CypherDuration duration = toCypherDuration(database, value);
       content.putNumber(duration.getMonths());
       content.putNumber(duration.getDays());
       content.putNumber(duration.getSeconds());
@@ -936,7 +1000,7 @@ public class BinarySerializer {
         for (int i = 0; i < length; ++i) {
           final Object entryValue = Array.get(value, i);
           try {
-            byte entryType = BinaryTypes.getTypeFromValue(entryValue, null);
+            byte entryType = BinaryTypes.getTypeFromValueOrUnknown(entryValue, null);
             Object valueToWrite = entryValue;
             if (entryType == -1) {
               LogManager.instance()
@@ -978,10 +1042,12 @@ public class BinarySerializer {
       final byte[] keyTypes = new byte[mapSize];
       final byte[] valueTypes = new byte[mapSize];
       int validCount = 0;
+      boolean nonStringTextKey = false;
+      boolean nonCypherDurationKey = false;
       for (final Map.Entry<Object, Object> entry : map.entrySet()) {
         try {
           Object entryKey = entry.getKey();
-          byte entryKeyType = BinaryTypes.getTypeFromValue(entryKey, null);
+          byte entryKeyType = BinaryTypes.getTypeFromValueOrUnknown(entryKey, null);
           if (entryKeyType == -1) {
             LogManager.instance()
                 .log(BinaryTypes.class, Level.WARNING,
@@ -991,7 +1057,7 @@ public class BinarySerializer {
           }
 
           Object entryValue = entry.getValue();
-          byte entryValueType = BinaryTypes.getTypeFromValue(entryValue, null);
+          byte entryValueType = BinaryTypes.getTypeFromValueOrUnknown(entryValue, null);
           if (entryValueType == -1) {
             LogManager.instance()
                 .log(BinaryTypes.class, Level.WARNING,
@@ -1001,14 +1067,20 @@ public class BinarySerializer {
             entryValue = null;
           }
 
-          if (entryKey != null && entryKeyType == BinaryTypes.TYPE_STRING) {
-            final int id = dictionary.getIdByName((String) entryKey, false);
-            if (id > -1) {
-              // COMPRESSED STRING AS MAP KEY
-              entryKeyType = BinaryTypes.TYPE_COMPRESSED_STRING;
-              entryKey = id;
-            }
-          }
+          // NOT EVERY KEY LABELLED TYPE_STRING IS A String: A Character AND AN ENUM CONSTANT ARE TOO, AND THEY ARE WRITTEN AS THEIR
+          // TEXT (ISSUES #12021, #12624)
+          if (entryKeyType == BinaryTypes.TYPE_STRING) {
+            if (entryKey instanceof String stringKey) {
+              final int id = dictionary.getIdByName(stringKey, false);
+              if (id > -1) {
+                // COMPRESSED STRING AS MAP KEY
+                entryKeyType = BinaryTypes.TYPE_COMPRESSED_STRING;
+                entryKey = id;
+              }
+            } else
+              nonStringTextKey = true;
+          } else if (entryKeyType == BinaryTypes.TYPE_DURATION && !(entryKey instanceof CypherDuration))
+            nonCypherDurationKey = true;
 
           keys[validCount] = entryKey;
           values[validCount] = entryValue;
@@ -1022,6 +1094,10 @@ public class BinarySerializer {
               "Error on serializing map value for key '" + entry.getKey() + "' = '" + entry.getValue() + "'", e);
         }
       }
+      if (nonStringTextKey)
+        checkTextKeysDoNotCollide(map);
+      if (nonCypherDurationKey)
+        checkDurationKeysDoNotCollide(database, map);
       content.putUnsignedNumber(validCount);
       for (int i = 0; i < validCount; ++i) {
         content.putByte(keyTypes[i]);
@@ -1034,9 +1110,12 @@ public class BinarySerializer {
     }
     case BinaryTypes.TYPE_EMBEDDED: {
       final Document document = (Document) value;
-      final long schemaId = database.getSchema().getDictionary().getIdByName(document.getTypeName(), false);
+      // The name the type has now: the document can be older than a rename a follower got from its leader, and under the former name the
+      // value reads as null (issue #16329)
+      final String typeName = document.getType() instanceof LocalDocumentType local ? local.getCurrent(null).getName() : document.getTypeName();
+      final long schemaId = database.getSchema().getDictionary().getIdByName(typeName, false);
       if (schemaId == -1)
-        throw new SchemaException("Cannot find type '" + document.getTypeName() + "' declared in embedded document");
+        throw new SchemaException("Cannot find type '" + typeName + "' declared in embedded document");
       content.putUnsignedNumber(schemaId);
 
       final Binary header = new Binary(8192);
@@ -1148,6 +1227,40 @@ public class BinarySerializer {
   }
 
   /**
+   * A Character or an enum key is stored as its text, the same key a String of that text is: a map holding both would be read
+   * back with one of the two values, so it is refused instead of losing one silently (issues #12021, #12624). The same holds
+   * for two constants of different enums with the same name. Only a map that has a key of that kind pays this pass, and it
+   * never calls {@code containsKey()}, which a sorted map of one key class refuses for the other.
+   */
+  private static void checkTextKeysDoNotCollide(final Map<Object, Object> map) {
+    final Set<String> texts = new HashSet<>();
+    for (final Object key : map.keySet())
+      if ((key instanceof String || key instanceof Character || key instanceof Enum<?>) && !texts.add(key.toString()))
+        throw new SerializationException("Cannot serialize a map with two keys of the same text '" + key
+            + "': a Character or an enum key is stored as its text, as a String key is");
+  }
+
+  /**
+   * A java.time.Duration or Period key is stored as the CypherDuration it converts to (issue #13935), so it can be the same key
+   * as another one of the map ({@code Duration.ZERO} and {@code Period.ZERO}, {@code Period.ofYears(1)} and
+   * {@code Period.ofMonths(12)}): the map is refused, as for two keys of the same text, instead of coming back with one value.
+   * Only a map that has a key of that kind pays this pass.
+   */
+  private static void checkDurationKeysDoNotCollide(final Database database, final Map<Object, Object> map) {
+    final Set<CypherDuration> durations = new HashSet<>();
+    for (final Object key : map.keySet())
+      if ((key instanceof CypherDuration || key instanceof Duration || key instanceof Period) && !durations.add(
+          toCypherDuration(database, key)))
+        throw new SerializationException("Cannot serialize a map with two keys of the same duration '" + key
+            + "': a java.time.Duration or Period key is stored as a duration");
+  }
+
+  /** A java.time.Duration or Period is stored as the CypherDuration a declared DURATION property converts it to (issue #13935). */
+  private static CypherDuration toCypherDuration(final Database database, final Object value) {
+    return value instanceof CypherDuration duration ? duration : (CypherDuration) Type.convert(database, value, CypherDuration.class);
+  }
+
+  /**
    * Serialize an ordered sequence of entries as a list. Preserves positions: entries whose type can't
    * be determined are written as TYPE_NULL (and logged) so the deserialized list keeps the same size
    * and index layout.
@@ -1156,7 +1269,7 @@ public class BinarySerializer {
       final int expectedSize, final String kind, final boolean applyEncryption) {
     content.putUnsignedNumber(expectedSize);
     for (final Object entryValue : entries) {
-      byte entryType = BinaryTypes.getTypeFromValue(entryValue, null);
+      byte entryType = BinaryTypes.getTypeFromValueOrUnknown(entryValue, null);
       Object valueToWrite = entryValue;
       if (entryType == -1) {
         LogManager.instance()
@@ -1182,7 +1295,7 @@ public class BinarySerializer {
     final Binary content = applyEncryption && dataEncryption != null &&
         type != BinaryTypes.TYPE_NULL &&
         type != BinaryTypes.TYPE_COMPRESSED_RID &&
-        type != BinaryTypes.TYPE_RID ? new Binary(dataEncryption.decrypt(deserialized.getBytes())) : deserialized;
+        type != BinaryTypes.TYPE_RID ? decrypted(deserialized) : deserialized;
 
     final Object value;
     switch (type) {
@@ -1198,7 +1311,7 @@ public class BinarySerializer {
       value = content.getString();
       break;
     case BinaryTypes.TYPE_COMPRESSED_STRING:
-      value = database.getSchema().getDictionary().getNameById((int) content.getUnsignedNumber());
+      value = dictionaryOf(database).getNameById((int) content.getUnsignedNumber());
       break;
     case BinaryTypes.TYPE_BINARY:
       value = content.getBytes();
@@ -1266,10 +1379,10 @@ public class BinarySerializer {
       value = new BigDecimal(new BigInteger(unscaledValue), scale);
       break;
     case BinaryTypes.TYPE_COMPRESSED_RID:
-      value = RID.create(database, (int) deserialized.getNumber(), deserialized.getNumber());
+      value = storedRID(database, deserialized, (int) deserialized.getNumber(), deserialized.getNumber());
       break;
     case BinaryTypes.TYPE_RID:
-      value = RID.create(database, deserialized.getInt(), deserialized.getLong());
+      value = storedRID(database, deserialized, deserialized.getInt(), deserialized.getLong());
       break;
     case BinaryTypes.TYPE_UUID:
       value = new UUID(content.getNumber(), content.getNumber());
@@ -1300,7 +1413,7 @@ public class BinarySerializer {
       break;
     }
     case BinaryTypes.TYPE_EMBEDDED: {
-      final String typeName = database.getSchema().getDictionary().getNameById((int) content.getUnsignedNumber());
+      final String typeName = dictionaryOf(database).getNameById((int) content.getUnsignedNumber());
 
       final int embeddedObjectSize = (int) content.getUnsignedNumber();
 
@@ -1377,6 +1490,14 @@ public class BinarySerializer {
       throw new SerializationException("Invalid element count " + count + " in buffer of size " + buffer.size()
           + " (corrupted record or misaligned read)");
     return (int) count;
+  }
+
+  /**
+   * The dictionary a read resolves property names through, by {@link DatabaseInternal#getDictionary()}: asked once or more
+   * per property read, so it must not cost the transaction-context lookup {@code getSchema()} makes (#12356).
+   */
+  private static Dictionary dictionaryOf(final Database database) {
+    return database instanceof DatabaseInternal internal ? internal.getDictionary() : database.getSchema().getDictionary();
   }
 
   /**
@@ -1511,7 +1632,7 @@ public class BinarySerializer {
       byte type = storageTypeOf(validTypes[i]);
 
       // WRITE PROPERTY ID FROM THE DICTIONARY
-      header.putUnsignedNumber(dictionary.getIdByName(propertyName, true));
+      header.putUnsignedNumber(dictionary.getIdByNameForRecord(propertyName));
 
       final int startContentPosition = content.position();
 
@@ -1541,6 +1662,15 @@ public class BinarySerializer {
           final Integer extBucketId = documentType instanceof LocalDocumentType localType ?
               localType.getExternalBucketIdFor(primaryBucketId) :
               null;
+          final String missingBucket = extBucketId == null && documentType instanceof LocalDocumentType localType ?
+              localType.getMissingExternalBucketFor(primaryBucketId) :
+              null;
+          if (missingBucket != null)
+            throw new ExternalBucketNotFoundException(
+                "Cannot write EXTERNAL property '" + propertyName + "' on type '" + documentType.getName() + "': external bucket '"
+                    + missingBucket + "' was not found when the database was opened. If the bucket was tiered to a secondary path, set '"
+                    + GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.getKey()
+                    + "' to the same value used at creation time and reopen the database.");
           if (extBucketId == null)
             throw new SerializationException(
                 "Cannot serialize EXTERNAL property '" + propertyName + "' on type '" + documentType.getName()
@@ -1558,6 +1688,11 @@ public class BinarySerializer {
           content.putByte(written.typeByte);
           content.putNumber(written.rid.getBucketId());
           content.putNumber(written.rid.getPosition());
+          // The slot of the blob is kept across updates, so without this the main record would hold the same bytes whatever the
+          // value is, and no check that compares them could see that a concurrent transaction changed it (issue #15897). A
+          // decoder finds each property by its offset in the header, so a version that does not know the fingerprint skips it
+          content.putByte(BinaryTypes.EXTERNAL_FINGERPRINT_MARKER);
+          content.putLong(written.fingerprint);
         }
       } else {
         if (value instanceof String stringValue && type == BinaryTypes.TYPE_STRING) {
@@ -1597,6 +1732,7 @@ public class BinarySerializer {
         final LocalBucket externalBucket = database.getSchema().getEmbedded().getBucketById(orphanRid.getBucketId(), false);
         if (externalBucket != null) {
           externalBucket.deleteRecord(orphanRid);
+          ((DatabaseInternal) database).getTransaction().trackExternalValueWrite(orphanRid);
           ((DatabaseInternal) database).getTransaction().updateBucketRecordDelta(externalBucket.getFileId(), -1);
         }
       }
@@ -1606,18 +1742,19 @@ public class BinarySerializer {
   }
 
   /**
-   * Holder for {@link #writeExternalPropertyValue}: the RID where the value blob lives and the type byte the
-   * caller should embed in the main record. Field order matches the conceptual weight (the RID is the bulk of
-   * the pointer; the type byte is the 1-byte discriminator). Package-private along with the writer; tests
-   * reach it via {@code BinarySerializerTestHelper}.
+   * Holder for {@link #writeExternalPropertyValue}: the RID where the value blob lives, the type byte and the fingerprint
+   * of the blob the caller should embed in the main record. Package-private along with the writer; tests reach it via
+   * {@code BinarySerializerTestHelper}.
    */
   static final class ExternalWriteResult {
     final RID  rid;
     final byte typeByte;
+    final long fingerprint;
 
-    ExternalWriteResult(final RID rid, final byte typeByte) {
+    ExternalWriteResult(final RID rid, final byte typeByte, final long fingerprint) {
       this.rid = rid;
       this.typeByte = typeByte;
+      this.fingerprint = fingerprint;
     }
   }
 
@@ -1731,9 +1868,12 @@ public class BinarySerializer {
   }
 
   /**
-   * Inserts or updates the given blob in the paired external bucket and returns the type byte + RID for the
-   * caller to embed in the main record. Extracted from {@link #writeExternalPropertyValue} to keep the two
-   * write paths (raw / compressed) short and to avoid duplicating the bucket-side accounting.
+   * Inserts or updates the given blob in the paired external bucket and returns the type byte, the RID and the fingerprint of
+   * the blob for the caller to embed in the main record. The fingerprint is of the bytes as stored, so of an encrypted value it
+   * tells nothing about the plain one. An update keeps the slot, on purpose: a reader holding an older image of the main record
+   * resolves the value through it, and a slot freed under that reader may hold the value of another record (issue #15897).
+   * Extracted from {@link #writeExternalPropertyValue} to keep the two write paths (raw / compressed) short and to avoid
+   * duplicating the bucket-side accounting.
    */
   private ExternalWriteResult finalizeExternalWrite(final DatabaseInternal database, final int externalBucketId,
       final RID existingExternalRid, final Binary blob, final byte typeByte) {
@@ -1749,7 +1889,9 @@ public class BinarySerializer {
       externalBucket.updateRecord(rec, true);
       rid = existingExternalRid;
     }
-    return new ExternalWriteResult(rid, typeByte);
+    database.getTransaction().trackExternalValueWrite(rid);
+    // AFTER THE WRITE, WHICH CAN PAD THE BLOB TO THE MINIMUM SIZE OF A RECORD: THE FINGERPRINT IS OF THE BYTES A READ GETS BACK
+    return new ExternalWriteResult(rid, typeByte, fingerprintOf(blob));
   }
 
   /**
@@ -1769,11 +1911,21 @@ public class BinarySerializer {
       // arcadedb.externalPropertyBucketPath) and the database was reopened with that config unset or
       // pointing elsewhere, so FileManager's secondary scan never picked the file up. The schema still
       // references the old bucket id, but the file isn't loaded -> we'd otherwise NPE on getRecord.
-      throw new SerializationException(
+      throw new ExternalBucketNotFoundException(
           "Cannot " + operation + " EXTERNAL property: external bucket id=" + externalBucketId + " is not loaded. "
               + "If the bucket was tiered to a secondary path, set 'arcadedb.externalPropertyBucketPath' "
               + "to the same value used at creation time and reopen the database.");
     return externalBucket;
+  }
+
+  /** A RID stored in a record: one of a record read through a database link is translated to what the source database sees. */
+  private static RID storedRID(final Database database, final Binary content, final int bucketId, final long position) {
+    return content instanceof LinkedBinary linked ? linked.rid(bucketId, position) : RID.create(database, bucketId, position);
+  }
+
+  private Binary decrypted(final Binary encrypted) {
+    final Binary content = new Binary(dataEncryption.decrypt(encrypted.getBytes()));
+    return encrypted instanceof LinkedBinary linked ? linked.wrap(content) : content;
   }
 
   public Object readExternalValue(final DatabaseInternal database, final int externalBucketId, final long position,
@@ -1789,9 +1941,165 @@ public class BinarySerializer {
    */
   public Object readExternalValue(final DatabaseInternal database, final int externalBucketId, final long position,
       final EmbeddedModifier embeddedModifier, final boolean compressed) {
-    final LocalBucket externalBucket = resolveExternalBucket(database, externalBucketId, "read");
+    return decodeExternalValue(database, readExternalBlob(database, externalBucketId, position), embeddedModifier, compressed, null);
+  }
+
+  private Binary readExternalBlob(final DatabaseInternal database, final int externalBucketId, final long position) {
+    return resolveExternalBucket(database, externalBucketId, "read").getRecord(RID.create(database, externalBucketId, position))
+        .copyOfContent();
+  }
+
+  private static long fingerprintOf(final Binary blob) {
+    return HashIndexBucket.murmurHash64(blob.getContent(), blob.getContentBeginOffset(), blob.size());
+  }
+
+  /**
+   * Reads the value of an EXTERNAL property, {@code buffer} positioned right after its type byte.
+   * <p>
+   * The pages of a commit become visible one by one: read into that, the blob can be the one BEFORE the main record that led here,
+   * and an update computed from it would find the main record unchanged at its commit (issue #15897). With no publication open when
+   * the blob is read, it is at least as recent as the main record. With one open the fingerprint tells whether it is the blob the
+   * main record was written with, and only one that is not waits for the publication to end and is read again: a replica under
+   * write load has a publication open almost all the time. A blob that still differs once no publication is open is newer than the
+   * main record the caller holds, which its write is refused for.
+   * <p>
+   * A {@code REPEATABLE_READ} transaction can hold the page of the blob since it read ANOTHER value on it, and the main record only
+   * from now: the two are of different commits with no publication involved. The fingerprint tells that too, and the committed blob
+   * is answered when it is the one the main record names ({@link #committedBlobOf}). When it is not, another commit replaced it:
+   * the value of the main record is nowhere to be read, and the transaction was promised no mix of the two.
+   * <p>
+   * A main record without fingerprint was written before it existed, so no commit under way wrote it, and is read as it always was.
+   *
+   * @throws ConcurrentModificationException when the publication does not end in time, or under {@code REPEATABLE_READ} when the
+   *                                         value the main record was written with was replaced since
+   */
+  private Object readExternalPointer(final DatabaseInternal database, final Binary buffer, final EmbeddedModifier embeddedModifier,
+      final byte type) {
+    final LinkedBinary linked = buffer instanceof LinkedBinary linkedBuffer ? linkedBuffer : null;
+    final Binary blob = linked != null ? linked.readAsCaller(() -> readPointedBlob(database, buffer)) : readPointedBlob(database, buffer);
+    return decodeExternalValue(database, blob, embeddedModifier, isExternalCompressedType(type), linked);
+  }
+
+  private Binary readPointedBlob(final DatabaseInternal database, final Binary buffer) {
+    final int externalBucketId = (int) buffer.getNumber();
+    final long position = buffer.getNumber();
+
+    final TransactionContext tx = database.getTransactionIfExists();
+    final boolean repeatableRead = tx != null && tx.isRepeatableRead();
+    final boolean publishing = (database.getPageManager().getPublicationSequence() & 1) != 0;
+    // UNDER READ_COMMITTED TOO, WHEN THE TRANSACTION WROTE ANOTHER VALUE ON THE PAGE AND READS IT FROM ITS OWN COPY SINCE
+    final boolean canBeHeld = repeatableRead || tx != null && tx.holdsPages() && isBlobPageHeld(database, tx, externalBucketId, position);
+    if (!publishing && !canBeHeld)
+      return readExternalBlob(database, externalBucketId, position);
+
+    if (buffer.size() - buffer.position() < Binary.BYTE_SERIALIZED_SIZE + Binary.LONG_SERIALIZED_SIZE
+        || buffer.getByte() != BinaryTypes.EXTERNAL_FINGERPRINT_MARKER)
+      return readExternalBlob(database, externalBucketId, position);
+    final long fingerprint = buffer.getLong();
+
+    // THE FIRST READ PINS THE PAGES OF THE BLOB UNDER REPEATABLE_READ, AND THE SECOND ONE WOULD GET THEM BACK
+    final int mark = repeatableRead ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
+    try {
+      Binary blob = readExternalBlobIfExists(database, externalBucketId, position);
+      if (blob == null && !resolveExternalBucket(database, externalBucketId, "read").fireBeforeReadEvents(
+          RID.create(database, externalBucketId, position)))
+        // HIDDEN BY A LISTENER, NOT MISSING: IT STAYS HIDDEN, THE COMMITTED PAGE BELOW IS READ WITHOUT ASKING THE LISTENERS
+        throw new RecordNotFoundException("External value #" + externalBucketId + ":" + position + " not found",
+            RID.create(database, externalBucketId, position));
+      if (publishing && !isBlobOf(blob, fingerprint)) {
+        awaitNoPublication(database, externalBucketId, position);
+        if (repeatableRead)
+          tx.releasePinsSince(mark);
+        blob = readExternalBlobIfExists(database, externalBucketId, position);
+      }
+      if (canBeHeld && !isBlobOf(blob, fingerprint)) {
+        final Binary committed = committedBlobOf(database, tx, externalBucketId, position, fingerprint);
+        if (committed != null)
+          blob = committed;
+        else if (repeatableRead && tx.getStatus() == TransactionContext.STATUS.BEGUN
+            && !tx.isSlotWrittenInTransaction(RID.create(database, externalBucketId, position)))
+          // NOT THE TRANSACTION'S OWN WRITE. THE ONES OF ITS COMMIT ARE NOT TRACKED, AND THE COMMIT CHECKS WHAT IT WRITES
+          throw new ConcurrentModificationException("The external value #" + externalBucketId + ":" + position
+              + " was changed by a concurrent transaction after its record was read. Please retry the operation");
+      }
+      if (blob == null)
+        throw new RecordNotFoundException("External value #" + externalBucketId + ":" + position + " not found",
+            RID.create(database, externalBucketId, position));
+      return blob;
+    } finally {
+      if (repeatableRead)
+        tx.endPinRecording(mark);
+    }
+  }
+
+  /**
+   * The committed blob the main record was written with, for a transaction that holds an older page of it, or null when the
+   * committed one is not that either. Under {@code REPEATABLE_READ} it is kept in the transaction, as the content of a multi-page
+   * record served the same way is (#9620), so every later read answers it. The older page stays held: the value it was pinned for
+   * repeats, and an update of this one is refused.
+   */
+  private static Binary committedBlobOf(final DatabaseInternal database, final TransactionContext tx, final int externalBucketId,
+      final long position, final long fingerprint) {
     final RID rid = RID.create(database, externalBucketId, position);
-    final Binary buffer = externalBucket.getRecord(rid).copyOfContent();
+    final LocalBucket externalBucket = database.getSchema().getEmbedded().getBucketByIdIfExists(externalBucketId);
+    final byte[] served = tx.getSnapshotRecordContent(rid);
+    if (served != null) {
+      final Binary blob = new Binary(served);
+      if (isBlobOf(blob, fingerprint))
+        return blob;
+    }
+    final Binary committed = externalBucket != null ? externalBucket.getRecordFromCommittedPage(rid) : null;
+    if (committed == null)
+      return null;
+    final Binary blob = committed.copyOfContent();
+    if (!isBlobOf(blob, fingerprint))
+      return null;
+    if (tx.isRepeatableRead())
+      tx.setSnapshotRecordContent(rid, blob.toByteArray());
+    return blob;
+  }
+
+  private static boolean isBlobPageHeld(final DatabaseInternal database, final TransactionContext tx, final int externalBucketId,
+      final long position) {
+    final LocalBucket externalBucket = database.getSchema().getEmbedded().getBucketByIdIfExists(externalBucketId);
+    return externalBucket != null && externalBucket.isPageHeldInTransaction(tx, position);
+  }
+
+  private static boolean isBlobOf(final Binary blob, final long fingerprint) {
+    return blob != null && fingerprintOf(blob) == fingerprint;
+  }
+
+  /** The blob, or null when there is none: during a publication, the one of a value the commit creates is not visible yet. */
+  private Binary readExternalBlobIfExists(final DatabaseInternal database, final int externalBucketId, final long position) {
+    try {
+      return readExternalBlob(database, externalBucketId, position);
+    } catch (final RecordNotFoundException e) {
+      return null;
+    }
+  }
+
+  /**
+   * Returns after an instant with no publication open. One that is open is waited out; publications that overlap each other, as on a
+   * replica under write load, can keep one open for as long as they come, so the next ones are then held off for that instant.
+   */
+  private static void awaitNoPublication(final DatabaseInternal database, final int externalBucketId, final long position) {
+    final PageManager pageManager = database.getPageManager();
+    if ((pageManager.awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS) & 1) == 0)
+      return;
+    try {
+      if (pageManager.callWithPublicationsHeld(EXTERNAL_VALUE_WAIT_NANOS, () -> Boolean.TRUE) != null)
+        return;
+    } catch (final Exception e) {
+      throw new DatabaseOperationException("Error on reading the external value #" + externalBucketId + ":" + position, e);
+    }
+    throw new ConcurrentModificationException("The external value #" + externalBucketId + ":" + position
+        + " is being changed by a concurrent transaction. Please retry the operation");
+  }
+
+  /** @param linked the record the value belongs to when it was read through a database link, whose mark the value takes, or null */
+  private Object decodeExternalValue(final DatabaseInternal database, final Binary stored, final EmbeddedModifier embeddedModifier,
+      final boolean compressed, final LinkedBinary linked) {
+    final Binary buffer = linked != null ? linked.wrap(stored) : stored;
     buffer.position(Binary.BYTE_SERIALIZED_SIZE); // SKIP RECORD TYPE BYTE
     final byte valueType = buffer.getByte();
     if (!compressed)
@@ -1802,7 +2110,8 @@ public class BinarySerializer {
     // ignored, leaving the format extensible to a future footer/checksum without a migration.
     final byte[] compressedBytes = buffer.getBytes();
     final byte[] decompressed = CompressionFactory.getLZ4().decompress(compressedBytes, uncompressedSize);
-    return deserializeValue(database, new Binary(decompressed), valueType, embeddedModifier);
+    final Binary value = new Binary(decompressed);
+    return deserializeValue(database, linked != null ? linked.wrap(value) : value, valueType, embeddedModifier);
   }
 
   /**
@@ -1978,9 +2287,12 @@ public class BinarySerializer {
     if (implementation instanceof Class<?> c)
       return c;
     try {
-      return Class.forName(implementation.toString());
+      // not initialized: naming a class in a setting must not run its static initializer
+      return Class.forName(implementation.toString(), false, BinarySerializer.class.getClassLoader());
     } catch (final ClassNotFoundException e) {
       throw new ConfigurationException("Date implementation '" + implementation + "' not found", e);
+    } catch (final LinkageError e) {
+      throw new ConfigurationException("Date implementation '" + implementation + "' cannot be loaded");
     }
   }
 

@@ -619,6 +619,22 @@
       ]
     },
     {
+      "type": "com.arcadedb.integration.backup.Backup",
+      "methods": [
+        {
+          "name": "<init>",
+          "parameterTypes": [
+            "com.arcadedb.database.Database",
+            "java.lang.String"
+          ]
+        },
+        {
+          "name": "backupDatabase",
+          "parameterTypes": []
+        }
+      ]
+    },
+    {
       "type": "com.arcadedb.log.LogFormatter",
       "methods": [
         {
@@ -635,6 +651,12 @@
     },
     {
       "type": "com.arcadedb.metrics.prometheus.PrometheusMetricsPlugin"
+    },
+    {
+      "type": "com.arcadedb.mongo.MongoConnectionAdmission"
+    },
+    {
+      "type": "com.arcadedb.mongo.MongoDBListener$ConnectionInitializer"
     },
     {
       "type": "com.arcadedb.mongo.MongoDBProtocolPlugin"
@@ -817,6 +839,10 @@
       "allDeclaredFields": true
     },
     {
+      "type": "com.arcadedb.query.sql.parser.CastExpression",
+      "allDeclaredFields": true
+    },
+    {
       "type": "com.arcadedb.query.sql.parser.CheckDatabaseStatement",
       "allDeclaredFields": true
     },
@@ -993,11 +1019,23 @@
       "allDeclaredFields": true
     },
     {
+      "type": "com.arcadedb.query.sql.parser.CreateDatabaseLinkStatement",
+      "allDeclaredFields": true
+    },
+    {
+      "type": "com.arcadedb.query.sql.parser.DropDatabaseLinkStatement",
+      "allDeclaredFields": true
+    },
+    {
       "type": "com.arcadedb.query.sql.parser.DropTriggerStatement",
       "allDeclaredFields": true
     },
     {
       "type": "com.arcadedb.query.sql.parser.DropTypeStatement",
+      "allDeclaredFields": true
+    },
+    {
+      "type": "com.arcadedb.query.sql.parser.EmptyStatement",
       "allDeclaredFields": true
     },
     {
@@ -1839,9 +1877,6 @@
       "type": "com.sun.management.internal.VirtualThreadSchedulerImpls$VirtualThreadSchedulerImpl"
     },
     {
-      "type": "de.bwaldvogel.mongo.MongoServer$1"
-    },
-    {
       "type": "de.bwaldvogel.mongo.wire.MongoDatabaseHandler"
     },
     {
@@ -1873,6 +1908,9 @@
     },
     {
       "type": "io.grpc.internal.SerializingExecutor"
+    },
+    {
+      "type": "com.arcadedb.server.grpc.GrpcUnauthenticatedConnectionLimit$Acceptor"
     },
     {
       "type": "io.grpc.netty.shaded.io.grpc.netty.NettyServer$1"
@@ -4428,6 +4466,15 @@
       ]
     },
     {
+      "type": "com.arcadedb.index.fulltext.TextTrigramAnalyzer",
+      "methods": [
+        {
+          "name": "<init>",
+          "parameterTypes": []
+        }
+      ]
+    },
+    {
       "type": "org.apache.lucene.analysis.standard.StandardAnalyzer",
       "methods": [
         {
@@ -4760,6 +4807,17 @@
       "fields": [
         {
           "name": "cacheEviction"
+        },
+        {
+          "name": "fileLogWorker"
+        }
+      ]
+    },
+    {
+      "type": "org.apache.ratis.server.raftlog.segmented.SegmentedRaftLogWorker",
+      "fields": [
+        {
+          "name": "safeCacheEvictIndex"
         }
       ]
     },

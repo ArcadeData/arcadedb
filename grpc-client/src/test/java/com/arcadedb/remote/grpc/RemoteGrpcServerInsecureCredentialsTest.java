@@ -18,6 +18,7 @@
  */
 package com.arcadedb.remote.grpc;
 
+import com.arcadedb.serializer.json.JSONObject;
 import io.grpc.CallCredentials;
 import org.junit.jupiter.api.Test;
 
@@ -68,6 +69,21 @@ class RemoteGrpcServerInsecureCredentialsTest {
     assertThatThrownBy(() -> server.createCallCredentials("root", "secret"))
         .isInstanceOf(SecurityException.class)
         .hasMessageContaining("Refusing to send credentials");
+  }
+
+  /** Issue #15716: the document carries the password hashes, so it is not sent for or with cleartext credentials. */
+  @Test
+  void remotePlaintextSecurityDocumentCallsRefused() {
+    final RemoteGrpcServer server = server(REMOTE_HOST, true, false);
+    server.start();
+    try {
+      assertThatThrownBy(server::exportSecurity).isInstanceOf(SecurityException.class)
+          .hasMessageContaining("Refusing to send credentials");
+      assertThatThrownBy(() -> server.importSecurity(new JSONObject(), "merge", false)).isInstanceOf(SecurityException.class)
+          .hasMessageContaining("Refusing to send credentials");
+    } finally {
+      server.close();
+    }
   }
 
   @Test

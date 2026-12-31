@@ -21,20 +21,36 @@ package com.arcadedb.query.sql.method;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.SQLMethod;
+import com.arcadedb.schema.Type;
 import com.arcadedb.utility.NumberUtils;
 
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
 
 /**
  * @author Johann Sorel (Geomatys)
  */
 public abstract class AbstractSQLMethod implements SQLMethod {
+  /**
+   * The built-in methods that are pure functions of the value and arguments (#12466). Listed by name here, in one place, so that
+   * adding a method to the plan cache is a visible decision: the conversions that read the database's date and time settings
+   * ({@code asString}, {@code asDate}, {@code format}) and everything that reads the schema or the context are deliberately absent.
+   * <p>
+   * It is a list of names, so a subclass that reuses one of them inherits {@code true}: harmless, because the planner asks only the
+   * implementations the method factory registered itself ({@code DefaultSQLMethodFactory#isBuiltInDeterministic}). The census
+   * test {@code SqlParameterPlanCacheTest#theDeterministicBuiltInsAreExactlyTheReviewedList} pins the resulting set.
+   */
+  private static final Set<String> DETERMINISTIC = Set.of("size", "length", "tolowercase", "touppercase", "trim", "left", "right",
+      "substring", "charat", "indexof", "lastindexof", "prefix", "append", "capitalize", "first", "last", "keys", "values");
+
   private final String name;
   private final int    minParams;
   private final int    maxParams;
@@ -56,6 +72,11 @@ public abstract class AbstractSQLMethod implements SQLMethod {
   @Override
   public String getName() {
     return name;
+  }
+
+  @Override
+  public boolean isDeterministic() {
+    return DETERMINISTIC.contains(name);
   }
 
   @Override
@@ -156,6 +177,56 @@ public abstract class AbstractSQLMethod implements SQLMethod {
       return null;
     final String text = value.toString().trim();
     return text.isEmpty() ? null : text;
+  }
+
+  /**
+   * Converts a value to {@code targetClass} by the one rule that {@code convert()} and the four methods narrowing a number to an
+   * integral type ({@code asInteger()}, {@code asShort()}, {@code asByte()} and {@code asLong()}) share: {@link Type#convertOrNull}
+   * with the range of a LONG target held. A value the target cannot hold answers {@code null}: a conversion asked for inside a
+   * query is an ordinary miss, never a wrong number and never a refusal of the whole query.
+   * <p>
+   * The plain conversion has no range check for LONG, which it keeps for the comparison callers that rely on it, so a BigInteger or
+   * BigDecimal beyond 64 bits would wrap to its low 64 bits and a Double or Float would saturate, where INTEGER, SHORT and BYTE
+   * answer null (issue #13029). The range is the one a LONG property holds ({@link Type#isBeyondLongRange}).
+   * <p>
+   * The four methods used to take the raw {@code intValue()} of the number, so a value outside the target range answered its low
+   * bits ({@code 3000000000.asInteger()} was {@code -1294967296}) where {@code convert('INTEGER')} and the same number spelled as a
+   * string answered {@code null} (issue #13933).
+   * <p>
+   * The context can be {@code null}: a number needs no database to be narrowed, so a method called on its own converts it all the same.
+   */
+  protected static Object convertOrNull(final CommandContext context, final Object value, final Class<?> targetClass) {
+    if ((targetClass == Long.class || targetClass == Long.TYPE) && value instanceof Number number && Type.isBeyondLongRange(number))
+      return null;
+    return Type.convertOrNull(context != null ? context.getDatabase() : null, value, targetClass);
+  }
+
+  /**
+   * Parses the receiver of a numeric conversion method as the number {@code parser} reads, answering {@code null} when there is
+   * nothing to parse ({@link #numericTextOrNull}) and when the text is not a number of that width: {@code 'abc'},
+   * {@code '12abc'}, {@code '1e'}, or {@code '300'} as a byte.
+   * <p>
+   * The seven conversion methods each handed the text to {@code Integer.valueOf} and friends, and none caught the
+   * {@link NumberFormatException}: one non-numeric value in a column threw it out of the executor and aborted the whole
+   * ResultSet, although {@code asDecimal()}'s contract is "if the conversion is not possible, null is returned" (issue #12527).
+   * A receiver is data, not an argument the caller got wrong, so the value that cannot be converted is answered as null, like
+   * the blank one (#6825), and the other rows convert. One helper is what keeps the next hardening from reaching only one of
+   * the seven.
+   *
+   * @param value  the value the method was invoked on
+   * @param parser reads the trimmed text, throwing {@link NumberFormatException} for a text it cannot read
+   *
+   * @return the parsed number, or {@code null} when the value is null, blank or not a number of the width asked for
+   */
+  protected <T extends Number> T parseNumberOrNull(final Object value, final Function<String, T> parser) {
+    final String text = numericTextOrNull(value);
+    if (text == null)
+      return null;
+    try {
+      return parser.apply(text);
+    } catch (final NumberFormatException e) {
+      return null;
+    }
   }
 
   /**

@@ -26,7 +26,10 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.RunningQuery;
@@ -42,9 +45,12 @@ import org.apache.tinkerpop.gremlin.language.grammar.GremlinParserException;
 import org.apache.tinkerpop.gremlin.process.traversal.Path;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
+import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.IoStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.BulkSet;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.MutablePath;
+import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.apache.tinkerpop.gremlin.structure.T;
+import org.apache.tinkerpop.gremlin.structure.util.CloseableIterator;
 
 import javax.script.ScriptException;
 import javax.script.SimpleBindings;
@@ -62,8 +68,22 @@ public class ArcadeGremlin extends ArcadeQuery {
   private static final String RID_KEY  = "@rid";
   private static final String TYPE_KEY = "@type";
 
+  // WHETHER THIS RUNS FOR A STATEMENT OF THE QUERY ENGINE, SEE runAsStatement()
+  private boolean statement;
+
   protected ArcadeGremlin(final ArcadeGraph graph, final String query) {
     super(graph, query);
+  }
+
+  /**
+   * Tells that this runs for a statement of the query engine ({@code Database.command("gremlin", ...)}), which runs in the transaction
+   * of its caller or in the one the engine opens for it and commits once. Nothing in such a statement commits on its own account: an
+   * {@code io().read()} leaves to that transaction the commits its bulk reader would issue every batch (issue #13162, see
+   * {@link ArcadeIoRegistrationStrategy#forStatement()}). Run directly, as the graph API is, the reader keeps them.
+   */
+  public ArcadeGremlin runAsStatement() {
+    statement = true;
+    return this;
   }
 
   @Override
@@ -98,6 +118,7 @@ public class ArcadeGremlin extends ArcadeQuery {
               runningQuery.checkNotTerminated("the gremlin traversal");
             return resultSet.hasNext();
           } catch (final RuntimeException e) {
+            closeAfterFailure(resultSet, e);
             refuseCommitOfHalfAppliedTraversal(internalDatabase, txAtStart, writesBefore, e);
             // a traversal TinkerPop refuses while it runs is the request's fault, not the server's (issue #11886)
             throw GremlinTraversalErrors.translate(e);
@@ -120,6 +141,7 @@ public class ArcadeGremlin extends ArcadeQuery {
             // A list, a path or a set can hold maps (fold(), path().by(elementMap())), which follow the naming of the row's own (#9781)
             return new ResultInternal(CollectionUtils.singletonMap("result", normalizeNested(next)));
           } catch (final RuntimeException e) {
+            closeAfterFailure(resultSet, e);
             refuseCommitOfHalfAppliedTraversal(internalDatabase, txAtStart, writesBefore, e);
             throw GremlinTraversalErrors.translate(e);
           } catch (final Error e) {
@@ -128,6 +150,12 @@ public class ArcadeGremlin extends ArcadeQuery {
           }
         }
       }) {
+        /** Ends the traversal, read to its end or not: what its steps hold is given back. */
+        @Override
+        public void close() {
+          CloseableIterator.closeIterator(resultSet);
+        }
+
         @Override
         public Optional<ExecutionPlan> getExecutionPlan() {
           return executionPlan != null && executionPlan.isAvailable() ?
@@ -138,14 +166,21 @@ public class ArcadeGremlin extends ArcadeQuery {
 
       return result;
 
-    } catch (final QueryTerminatedException e) {
+    } catch (final QueryTerminatedException | TimeoutException e) {
       throw e;
     } catch (final ScriptException e) {
-      // An eager terminal step stopped by a terminate: the termination, not a gremlin failure (issue #9689)
+      // An eager terminal step stopped by a terminate or by the time limit: the termination or the timeout, not a gremlin failure
+      // (issue #9689)
       int depth = 0;
-      for (Throwable t = e.getCause(); t != null && depth++ < 16; t = t.getCause())
+      for (Throwable t = e.getCause(); t != null && depth++ < 16; t = t.getCause()) {
         if (t instanceof QueryTerminatedException terminated)
           throw terminated;
+        if (t instanceof TimeoutException timeout)
+          throw timeout;
+        // NOR IS WHAT IT WAS NOT ALLOWED TO COLLECT: THE REFUSAL KEEPS ITS TYPE, AS WHEN A ROW OF A TRAVERSAL RAISES IT
+        if (t instanceof HeapLimitExceededException || t instanceof QueryHeapBudgetExceededException)
+          throw (CommandExecutionException) t;
+      }
       // eval() both builds the traversal and, for eager terminal steps such as .next()/.value(), iterates it.
       // A ScriptException can therefore be either a genuine parse/build failure (e.g. a Groovy closure like
       // `filter { ... }` or any syntax the secure gremlin-lang engine rejects, root cause GremlinParserException)
@@ -171,6 +206,15 @@ public class ArcadeGremlin extends ArcadeQuery {
       if (clientError != null)
         throw clientError;
       throw new CommandExecutionException("Error on executing command", e);
+    }
+  }
+
+  /** Ends a traversal that failed, so what its steps hold is given back. The failure is what the caller hears of. */
+  private static void closeAfterFailure(final Iterator<?> traversal, final RuntimeException failure) {
+    try {
+      CloseableIterator.closeIterator(traversal);
+    } catch (final RuntimeException e) {
+      failure.addSuppressed(e);
     }
   }
 
@@ -408,6 +452,11 @@ public class ArcadeGremlin extends ArcadeQuery {
    * act. A script the gremlin-lang grammar cannot read is a parsing error for the {@code java} engine, which would refuse it too, and
    * Groovy for the engines that fall back to it.
    * <p>
+   * The verdict is for the language the script runs in, which the engine and the text decide, here as in {@link #executeStatement()}:
+   * the {@code groovy} engine runs every script as Groovy, and the {@code auto} engine only the scripts the gremlin-lang grammar
+   * cannot read. A script the grammar reads is gremlin-lang for the {@code auto} engine also when it is refused, which is then a
+   * parsing error.
+   * <p>
    * Groovy is code: only running it tells what it does, and it can write through any API it reaches ({@code g.getGraph().addVertex()},
    * the database itself, a closure in a step), not only through the traversals a guarded source could stop. The analysis runs nothing,
    * so such a script may do anything, a schema change or an administrative operation included, and every caller that analyses before
@@ -417,13 +466,16 @@ public class ArcadeGremlin extends ArcadeQuery {
    */
   public QueryEngine.AnalyzedQuery parse() {
     try {
+      final String gremlinEngine = getEffectiveEngine();
+      if ("groovy".equals(gremlinEngine))
+        return analysisOfGroovy();
+
       try {
         return GremlinStatementAnalyzer.analyze(graph.traversal(), query, parameters);
       } catch (final GremlinParserException e) {
-        if ("java".equals(getEffectiveEngine()))
+        if ("java".equals(gremlinEngine) || GremlinStatementAnalyzer.isReadByGrammar(query))
           throw new CommandParsingException("Error on parsing gremlin query: " + e.getMessage(), e);
-        GremlinHostAccessGuard.checkServerAdministrator(graph.getDatabase(), "evaluate Groovy");
-        return GremlinStatementAnalyzer.anyOperation();
+        return analysisOfGroovy();
       }
     } catch (final LinkageError error) {
       // THE SAME ANTLR ATN MISMATCH THE EXECUTION REPORTS, SEE evaluate() (#5937)
@@ -433,6 +485,11 @@ public class ArcadeGremlin extends ArcadeQuery {
     } catch (final Exception e) {
       throw new CommandParsingException("Error on parsing command", e);
     }
+  }
+
+  private QueryEngine.AnalyzedQuery analysisOfGroovy() {
+    GremlinHostAccessGuard.checkServerAdministrator(graph.getDatabase(), "evaluate Groovy");
+    return GremlinStatementAnalyzer.anyOperation();
   }
 
   protected String getEffectiveEngine() {
@@ -456,7 +513,9 @@ public class ArcadeGremlin extends ArcadeQuery {
       try {
         return executeStatement("java");
       } catch (ScriptException e) {
-        if ("java".equals(gremlinEngine))
+        // 'auto' RUNS AS GROOVY ONLY THE SCRIPTS THE gremlin-lang GRAMMAR CANNOT READ, THE RULE parse() APPLIES. A SCRIPT THE GRAMMAR
+        // READS RUNS ONCE, AS gremlin-lang, AND ITS FAILURE IS ITS ANSWER
+        if ("java".equals(gremlinEngine) || GremlinStatementAnalyzer.isReadByGrammar(query))
           // STRICT JAVA MODE (THE SECURE DEFAULT): NEVER FALL BACK TO THE INSECURE GROOVY ENGINE, REGARDLESS OF
           // PARAMETERS. THE GROOVY ENGINE IS VULNERABLE TO RCE (SEE GHSA-wcm5-4wjm-9wj3): A QUERY THE GREMLIN-LANG
           // PARSER REJECTS (E.G. A GROOVY CLOSURE `filter { ... }`) MUST SURFACE AS A PARSING ERROR, NOT BE
@@ -476,9 +535,13 @@ public class ArcadeGremlin extends ArcadeQuery {
   }
 
   private Iterator<?> executeStatement(final String gremlinEngine) throws ScriptException {
-    final Object result = evaluate(gremlinEngine, graph.traversal());
-    if (result instanceof GraphTraversal<?,?> traversal)
+    final Object result = evaluate(gremlinEngine, statement ? graph.statementTraversal() : graph.traversal());
+    if (result instanceof GraphTraversal<?,?> traversal) {
+      // The traversal runs while it is read, which can be by somebody else: who may use io() is asked of the one who executes it too
+      if (TraversalHelper.hasStepOfAssignableClassRecursively(IoStep.class, traversal.asAdmin()))
+        GremlinHostAccessGuard.checkServerAdministrator(graph.getDatabase(), "use the io() step");
       return traversal;
+    }
 
     // THE VALUE OF AN EAGER TERMINAL STEP (next(), toList(), ...) IS ONE ROW, AS IT IS WITHOUT THE STEP, AND NULL IS A VALUE A ROW
     // CARRIES THERE: Set.of() REFUSED IT, SO A TRAVERSAL ENDING IN A NULL WAS ANSWERED AS A SERVER FAULT (#10770). tryNext() ANSWERS
@@ -497,6 +560,7 @@ public class ArcadeGremlin extends ArcadeQuery {
     if ("java".equals(gremlinEngine)) {
       // USE THE NATIVE GREMLIN PARSER
       final GremlinLangScriptEngine gremlinEngineImpl = graph.getGremlinJavaEngine();
+      GremlinTailLimit.check(graph.getDatabase() instanceof Database local ? local : null, query, parameters);
 
       final SimpleBindings bindings = new SimpleBindings();
       bindings.put("g", source);

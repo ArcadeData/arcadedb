@@ -20,9 +20,11 @@
 /* ParserGeneratorCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_CLASS_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.LocalOnlyScope;
 import com.arcadedb.database.OutsideCallerTransaction;
 import com.arcadedb.engine.BackupDirectoryResolver;
 import com.arcadedb.engine.MaintenanceCoordinator;
@@ -30,16 +32,22 @@ import com.arcadedb.engine.MaintenanceCoordinator.Operation;
 import com.arcadedb.engine.MaintenanceCoordinator.Reservation;
 import com.arcadedb.engine.OperationProgress;
 import com.arcadedb.engine.OperationProgressRegistry;
+import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.OperationType;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.SecurityDatabaseUser.DATABASE_ACCESS;
 import com.arcadedb.utility.FileUtils;
 
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -74,11 +82,13 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
 
   @Override
   public ResultSet executeSimple(final CommandContext context) {
+    LocalOnlyScope.check("BACKUP DATABASE");
     // BACKUP DATABASE reads the ENTIRE database - every type and bucket - bypassing the per-type read grants the
-    // identity actually holds, and writes the archive to the server filesystem (data exfiltration). Like its sibling
-    // whole-database operation IMPORT DATABASE (which requires UPDATE_SECURITY), it is restricted to administrative
-    // users (GHSA / arcadedb-operations#654). In embedded mode (no security configured) this check is a no-op.
-    checkWholeDatabaseStatementAllowed(context, "BACKUP DATABASE");
+    // identity actually holds, and writes the archive to the server filesystem (data exfiltration), so it takes an explicit
+    // grant (GHSA / arcadedb-operations#654): BACKUP_DATABASE, which allows nothing else (issue #11334), or UPDATE_SECURITY,
+    // the one its sibling IMPORT DATABASE requires. In embedded mode (no security configured) this check is a no-op.
+    checkWholeDatabaseStatementAllowed(context, "BACKUP DATABASE", DATABASE_ACCESS.BACKUP_DATABASE,
+        DATABASE_ACCESS.UPDATE_SECURITY);
 
     final String targetUrl = this.url != null ? this.url.getUrlString() : null;
     final ResultInternal result = new ResultInternal(context.getDatabase());
@@ -111,8 +121,7 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
         // archive written here out of reach of 'list backups', 'delete backup', 'restore backup' and retention
         // pruning whenever config/backup.json named a different directory - the #7392 symptom on this entry
         // point. With no server bound (embedded, or a RemoteDatabase) the global setting still decides.
-        String backupDirectory = BackupDirectoryResolver.resolveFor(context.getDatabase(),
-            context.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_BACKUP_DIRECTORY));
+        String backupDirectory = BackupDirectoryResolver.resolveFor(context.getDatabase(), configuredBackupDirectory(context));
         LogManager.instance().log(this, Level.INFO,
             String.format("Backing up database '%s' to directory '%s'", context.getDatabase().getName(), backupDirectory));
         // EITHER SEPARATOR CONVENTION (ISSUE #7588)
@@ -120,6 +129,16 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
 
         clazz.getMethod("setDirectory", String.class).invoke(backup, backupDirectory + context.getDatabase().getName());
         clazz.getMethod("setVerboseLevel", Integer.TYPE).invoke(backup, 0);
+
+        // A REQUEST TO STOP THIS STATEMENT IS HONOURED AT THE NEXT CHUNK THE BACKUP READS. THE ENTRY IS TAKEN HERE, ON THE
+        // CALLING THREAD: THE ARCHIVE MAY BE WRITTEN ON A THREAD OF ITS OWN (SEE OutsideCallerTransaction), WHICH HAS NO ENTRY
+        // PUBLISHED, AND THE CHECK ITSELF TOUCHES NO THREAD STATE. A STATEMENT THAT NOBODY REGISTERED - EVERY EMBEDDED CALL -
+        // HAS NOTHING TO ASK, SO THE BACKUP IS HANDED NO CHECK AND PAYS NOTHING
+        final RunningQuery runningQuery = context.getRunningQuery();
+        if (runningQuery != null) {
+          final Runnable stopCheck = () -> runningQuery.checkNotTerminated("BACKUP DATABASE");
+          clazz.getMethod("setAbortCheck", Runnable.class).invoke(backup, stopCheck);
+        }
 
         if (!settings.isEmpty()) {
           for (Map.Entry<Expression, Expression> entry : settings.entrySet()) {
@@ -146,7 +165,7 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
               // ABOVE AND JUST AS DANGEROUS: 'WITH encryptionkey = ...' (WRONG CASE, OR ANY TYPO) WOULD HAVE WRITTEN A
               // CLEARTEXT ARCHIVE WHILE LOOKING LIKE IT ASKED FOR AN ENCRYPTED ONE. NOTHING IS LOST BY REFUSING: UNTIL
               // THE FIX ABOVE, EVERY SETTING WAS IGNORED, SO NO WORKING STATEMENT DEPENDS ON ONE BEING ACCEPTED
-              default -> throw new CommandExecutionException(
+              default -> throw new InvalidArgumentException(
                   "Unsupported backup setting '%s'. Supported settings are: compressionLevel, compressionThreads, encryptionAlgorithm, encryptionKey, maxMBPerSecond".formatted(
                       settingName));
               }
@@ -154,7 +173,7 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
               // A SETTER REJECTING ITS VALUE IS A MISTAKE IN THE STATEMENT, SO SAY WHAT IT WAS. WITHOUT THIS THE OUTER
               // HANDLER REPORTS THE USELESS 'Error on backing up database' AND BURIES THE REASON IN THE CAUSE CHAIN
               final String reason = e.getTargetException().getMessage();
-              throw new CommandExecutionException(
+              throw new InvalidArgumentException(
                   reason != null ? reason : "Invalid value for backup setting '%s'".formatted(settingName),
                   e.getTargetException());
             }
@@ -164,8 +183,11 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
         try {
           // The archive holds the database as committed, never the caller's pending changes, so it is written outside the
           // caller's transaction, which stays as it was (issue #11781): it used to be rolled back first, losing its writes
+          // Looked up here, not inside the lambda: native-image only registers a reflective lookup it can fold, and it
+          // cannot fold one whose Class arrives as a captured lambda field, so the method was missing from the image
+          final Method backupDatabase = clazz.getMethod("backupDatabase");
           final String backupFile = OutsideCallerTransaction.call(context.getDatabase(), "BackupDatabase", false,
-              () -> (String) clazz.getMethod("backupDatabase").invoke(backup));
+              () -> (String) backupDatabase.invoke(backup));
 
           // PRUNE THE DIRECTORY JUST WRITTEN INTO (issue #9844). The statement is the other on-demand entry point next to the
           // control plane's 'trigger backup', which prunes since #7472, and it wrote into the same directory without ever
@@ -182,6 +204,12 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
           rs.add(result);
           return rs;
         } catch (Exception e) {
+          // A BACKUP THAT WAS ASKED TO STOP REPORTS THAT, AS EVERY OTHER STATEMENT THAT IS STOPPED DOES, AND NOT AS A FAILURE OF
+          // THE BACKUP: ITS PARTIAL ARCHIVE IS ALREADY REMOVED, AND THE SLOT AND THE PROGRESS ENTRY ARE RELEASED BELOW
+          final QueryTerminatedException stopped = CauseChain.find(e, QueryTerminatedException.class);
+          if (stopped != null)
+            throw stopped;
+
           LogManager.instance().log(this, Level.SEVERE,
               String.format("Error on backup database '%s' to directory '%s'",
                   context.getDatabase().getName(), backupDirectory), e);
@@ -203,14 +231,32 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
   }
 
   /**
-   * A non-numeric value here is a client mistake in the statement, so it must surface as a plain
-   * {@link CommandExecutionException} rather than as an opaque reflection failure from the integration module.
+   * The {@code arcadedb.server.backupDirectory} setting. Its default is {@code ${arcadedb.server.rootPath}/backups}, and an embedded
+   * process has no server to set the root path: the placeholder expanded to nothing and the default to {@code /backups}, so
+   * the first {@code BACKUP DATABASE} of an application with no root path configured tried to write into the root of the file
+   * system. The documented default of the root path is the current directory, which is also what the console and the server
+   * give it when they start, so it is used here without changing the configuration the database carries.
+   */
+  private static String configuredBackupDirectory(final CommandContext context) {
+    final ContextConfiguration configuration = context.getConfiguration();
+    if (configuration.getValueAsString(GlobalConfiguration.SERVER_ROOT_PATH) != null)
+      return configuration.getValueAsString(GlobalConfiguration.SERVER_BACKUP_DIRECTORY);
+
+    final ContextConfiguration withRootPath = new ContextConfiguration(configuration);
+    withRootPath.setValue(GlobalConfiguration.SERVER_ROOT_PATH, ".");
+    return withRootPath.getValueAsString(GlobalConfiguration.SERVER_BACKUP_DIRECTORY);
+  }
+
+  /**
+   * A non-numeric value here is a client mistake in the statement, so it must surface as a
+   * {@link InvalidArgumentException} (a client error that is still a {@link CommandExecutionException}) rather than as an opaque
+   * reflection failure from the integration module.
    */
   private static int parseIntSetting(final String name, final String value) {
     try {
       return Integer.parseInt(value.trim());
     } catch (final NumberFormatException e) {
-      throw new CommandExecutionException(
+      throw new InvalidArgumentException(
           "Backup setting '%s' requires an integer, found '%s'".formatted(name, value), e);
     }
   }

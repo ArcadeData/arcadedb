@@ -114,6 +114,11 @@ final class RaftStorageFiles {
           databaseName);
       return;
     }
+    // The data files are forced here first, on the installer's thread, as the compaction does on its own (issues #11989,
+    // #12587): the checkpoint runs on the apply thread, where every commit of the node waits for what it forces, and finds
+    // only what was written in between. It waits at most SNAPSHOT_DATA_FLUSH_WAIT_MS for the pending pages, which the apply
+    // thread would otherwise wait for itself while this request queued behind it
+    sm.syncDataFilesAheadOfCheckpoint(RaftLogCompactionScheduler.DISK_PRESSURE_CREATION_GAP);
     final long index = ha.takeLocalSnapshot(RaftLogCompactionScheduler.DISK_PRESSURE_CREATION_GAP,
         PRE_INSTALL_SNAPSHOT_REQUEST_TIMEOUT_MS);
     if (index >= 0)
@@ -162,6 +167,14 @@ final class RaftStorageFiles {
   }
 
   /**
+   * The marker saying every peer has advertised {@link PeerCapabilities#DERIVED_TOKEN_CHECK}, a sibling of the Raft storage
+   * directory like {@link #clusterTokenFingerprintFile}: a restarted node applies the rule before it has asked anyone.
+   */
+  static File derivedTokenCheckFile(final File raftStorageDir) {
+    return new File(raftStorageDir.getAbsoluteFile().getParentFile(), raftStorageDir.getName() + ".derived-token-check");
+  }
+
+  /**
    * Wipes the Raft storage of a node that does not persist it across starts ({@code arcadedb.ha.raftPersistStorage}
    * false), together with the crash-loop escalation record kept beside it: that record describes a crash loop on the
    * storage being discarded, and the fresh log this start formats has not crash-looped yet. Before issue #8380 the
@@ -175,6 +188,10 @@ final class RaftStorageFiles {
     if (fingerprint.exists() && !fingerprint.delete() && fingerprint.exists())
       LogManager.instance().log(RaftHAServer.class, Level.WARNING,
           "Cannot delete the cluster token fingerprint '%s' of the discarded Raft storage", fingerprint.getAbsolutePath());
+    final File tokenCheck = derivedTokenCheckFile(raftStorageDir);
+    if (tokenCheck.exists() && !tokenCheck.delete() && tokenCheck.exists())
+      LogManager.instance().log(RaftHAServer.class, Level.WARNING,
+          "Cannot delete the derived token marker '%s' of the discarded Raft storage", tokenCheck.getAbsolutePath());
     final File record = crashLoopEscalationMarkerFile(raftStorageDir);
     if (record.exists() && !record.delete() && record.exists())
       LogManager.instance().log(RaftHAServer.class, Level.WARNING,

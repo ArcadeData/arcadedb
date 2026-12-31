@@ -29,7 +29,6 @@ import com.arcadedb.graph.NeighborView;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.index.IndexException;
-import com.arcadedb.query.opencypher.optimizer.CypherOptimizer;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
@@ -280,9 +279,9 @@ public final class PropagateChainOp implements CountOp {
 
   /**
    * The pairs of adjacent hops that can bind one relationship, which is then a self loop (issue #11918): entry {@code i} is
-   * true when hops {@code i} and {@code i + 1} are walked the same way, both outgoing or both incoming, over types that may
-   * overlap. Such hops share a relationship only as {@code (v)-[e]->(v)-[e]->(v)}: the source of the one is the source of
-   * the other and likewise the targets, so the three positions are one vertex. Null when no pair can.
+   * true when hops {@code i} and {@code i + 1} are walked the same way, both outgoing or both incoming, over one type or a
+   * type and one that extends it. Such hops share a relationship only as {@code (v)-[e]->(v)-[e]->(v)}: the source of the
+   * one is the source of the other and likewise the targets, so the three positions are one vertex. Null when no pair can.
    * <p>
    * Relationship uniqueness forbids those paths and the propagation counts them, so the level after hop {@code i + 1}
    * loses, for each vertex {@code v}, the paths reaching it at position {@code i} times its self loops that match both
@@ -294,19 +293,29 @@ public final class PropagateChainOp implements CountOp {
    * <p>
    * Two adjacent hops walked against each other, or undirected, share an ordinary edge too ({@code (a)-[e]->(b)<-[e]-(a)}):
    * the planner declines them. A pair the chain's inequality rescues is no pair here: the planner declines a chain with
-   * an inequality and a pair this would correct.
+   * an inequality and a pair this would correct. Two types that only a third type extends ({@code KL EXTENDS K, L}) are no
+   * pair either: the self loops both hops match are those of the third type, which {@link #sharedSelfLoopType} does not
+   * name, so the planner declines that chain.
    */
   public static boolean[] sharedSelfLoopPairs(final Schema schema, final String[] edgeTypes,
       final Vertex.DIRECTION[] directions) {
     boolean[] pairs = null;
     for (int i = 0; i + 1 < edgeTypes.length; i++)
       if (directions[i] == directions[i + 1] && directions[i] != Vertex.DIRECTION.BOTH
-          && CypherOptimizer.edgeTypesMayOverlap(schema, edgeTypes[i], edgeTypes[i + 1])) {
+          && oneTypeIsOrExtendsTheOther(schema, edgeTypes[i], edgeTypes[i + 1])) {
         if (pairs == null)
           pairs = new boolean[edgeTypes.length - 1];
         pairs[i] = true;
       }
     return pairs;
+  }
+
+  private static boolean oneTypeIsOrExtendsTheOther(final Schema schema, final String first, final String second) {
+    if (first.equals(second))
+      return true;
+    final DocumentType firstType = schema.getTypeOrNull(first);
+    final DocumentType secondType = schema.getTypeOrNull(second);
+    return firstType != null && secondType != null && (firstType.instanceOf(second) || secondType.instanceOf(first));
   }
 
   /**
@@ -1296,8 +1305,10 @@ public final class PropagateChainOp implements CountOp {
         return;
       }
     }
-    // OLTP fallback
-    expandLoaded((Vertex) db.lookupByRID(vertexRid, true), direction, edgeType, targetBuckets, consumer);
+    // OLTP fallback: a vertex a commit deleted since the scan or the adjacency named it adds no path
+    final Vertex vertex = CSRCountUtils.lookupVertexOrNull(db, vertexRid);
+    if (vertex != null)
+      expandLoaded(vertex, direction, edgeType, targetBuckets, consumer);
   }
 
   /** The same expansion, from a vertex the caller already holds. */

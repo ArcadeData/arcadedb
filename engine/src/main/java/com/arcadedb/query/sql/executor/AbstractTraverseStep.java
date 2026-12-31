@@ -24,6 +24,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.EdgeIdentitySet;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.query.sql.parser.PInteger;
 import com.arcadedb.query.sql.parser.TraverseProjectionItem;
 import com.arcadedb.query.sql.parser.WhereClause;
@@ -60,12 +61,43 @@ public abstract class AbstractTraverseStep extends AbstractExecutionStep {
    */
   static final int VISITED_ENTRY_BYTES = 24;
 
-  // The visited set is the buffer a TRAVERSE holds for its whole life: one entry per record reached, released only when
-  // the step closes. Its bytes are charged to the heap budget all queries share (issue #9792); the frontier is not counted
-  // apart, as it never holds a record the visited set does not. It is not capped in number by
-  // queryMaxHeapElementsAllowedPerOp: an entry is a couple of primitives, not the ~2KB element that cap is sized on, so a
-  // traversal of a large graph would fail it with heap to spare.
-  private OperationHeapLimit visitedLimit;
+  /**
+   * What one record visited costs the heap when the walk also keeps the smallest depth it reached it at and whether it was
+   * emitted: the slot in {@link #traversed}, an entry of {@link #bestDepthByRid} (a hash entry, its RID, its depth) and a slot
+   * of the strategy's emitted set.
+   */
+  static final int DEPTH_TRACKED_ENTRY_BYTES = 2 * VISITED_ENTRY_BYTES + HeapEstimator.HASH_ENTRY_BYTES + 3 * HeapEstimator.OBJECT_BYTES;
+
+  /**
+   * Whether the depth a record is reached at decides what the walk expands from it: a MAXDEPTH, or a WHILE or a projection that
+   * reads a variable ({@code $depth}, {@code $path}, {@code $stack}, or any other, to stay on the safe side). Such a walk walks a
+   * record again whenever a shorter path reaches it (issue #5159). The entry points arrive
+   * from the previous step in blocks, and a record an earlier block reached through a path of d hops is still an entry point of
+   * its own block, where it starts at depth 0: in such a walk what lies within the bound of it but beyond the bound of the first
+   * path is reached only if it is walked again (issue #15109). In any other walk the first visit of a record expanded everything
+   * it reaches, so walking it again finds nothing new and only costs: a record visited already is skipped, whether a path or a
+   * later block's entry point reaches it (issue #14763).
+   */
+  protected final boolean depthSensitive;
+
+  // The smallest depth each record was reached at, for the walks that re-walk a record a shorter path reaches (see
+  // improvesDepth). Allocated on first use, so a walk that never needs it pays nothing. Keyed by depthKey(): twin
+  // lightweight edges (same type and endpoints) are RID.equals, and a plain RID key refused the second twin as "no
+  // better depth" while traversed and the emitted sets, both EdgeIdentitySet, tell the twins apart (issue #14764).
+  private Map<Object, Integer> bestDepthByRid;
+
+  // What a TRAVERSE holds is charged to the heap budget all queries share, in two parts:
+  // - the visited set, the buffer it holds for its whole life: one entry per record reached, released only when the step
+  //   closes (issue #9792);
+  // - the frontier, the rows queued to expand (entryPoints) and the rows expanded but not handed downstream yet (results). It
+  //   never holds a record the visited set does not, but that holds in count, not in bytes: a row holds its record and its
+  //   own $path and $stack, one identity per hop, far more than the visited entry of the same record. Each row is charged
+  //   when it is queued and given back when it leaves: handed downstream, dropped as stale or filtered out, or when the step
+  //   closes (issue #10115).
+  // Neither is capped in number by queryMaxHeapElementsAllowedPerOp: a visited entry is a couple of primitives, not the ~2KB
+  // element that cap is sized on, so a traversal of a large graph would fail it with heap to spare, and the frontier holds
+  // no record the visited set does not.
+  private OperationHeapLimit heapLimit;
 
   public AbstractTraverseStep(final List<TraverseProjectionItem> projections, final WhereClause whileClause,
       final WhereClause postFilter,
@@ -77,6 +109,71 @@ public abstract class AbstractTraverseStep extends AbstractExecutionStep {
     this.postFilter = postFilter;
     this.maxDepth = maxDepth;
     this.projections = projections.stream().map(TraverseProjectionItem::copy).collect(Collectors.toList());
+    this.depthSensitive = maxDepth != null || (whileClause != null && readsAVariable(whileClause.toString())) || readsAVariable(
+        this.projections.toString());
+  }
+
+  /**
+   * Whether the rendered SQL reads a variable. A back-tick quoted name that starts with the sigil counts too: it is a property
+   * name, which {@link SelectExecutionPlanner#variableNamesIn} skips, but {@link TraverseResult} answers {@code `$depth`} with the
+   * depth.
+   */
+  private static boolean readsAVariable(final String rendered) {
+    return rendered.indexOf('$') >= 0 && (rendered.contains("`$") || !SelectExecutionPlanner.variableNamesIn(rendered).isEmpty());
+  }
+
+  /**
+   * Whether a row of the previous step holding the record {@code rid} starts a walk of its own, at depth 0. A depth-sensitive
+   * walk starts one whenever no path reached the record at depth 0 yet, even one visited already (see {@link #depthSensitive});
+   * any other walk only from a record not visited yet.
+   */
+  protected final boolean startsAWalk(final RID rid) {
+    return startsAHop(rid, 0);
+  }
+
+  /**
+   * Whether the record {@code rid}, reached at {@code depth}, is queued: in a depth-sensitive walk when no path reached it as near
+   * before, in any other one when it was not visited yet.
+   */
+  protected final boolean startsAHop(final RID rid, final int depth) {
+    return depthSensitive ? improvesDepth(rid, depth) : !traversed.contains(rid);
+  }
+
+  /**
+   * Records {@code depth} as the smallest depth {@code rid} was reached at and returns true when it strictly improves on any
+   * depth recorded before, so the caller queues the record to be walked (again). Returns false when a path of equal or smaller
+   * depth was recorded already.
+   */
+  protected final boolean improvesDepth(final RID rid, final int depth) {
+    if (bestDepthByRid == null)
+      bestDepthByRid = new HashMap<>();
+    final Object key = depthKey(rid);
+    final Integer previous = bestDepthByRid.get(key);
+    if (previous != null && previous <= depth)
+      return false;
+    bestDepthByRid.put(key, depth);
+    return true;
+  }
+
+  /** The smallest depth {@code rid} was reached at, or {@code null} when none was recorded. */
+  protected final Integer bestDepth(final RID rid) {
+    return bestDepthByRid == null ? null : bestDepthByRid.get(depthKey(rid));
+  }
+
+  /** Records {@code depth} as the depth {@code rid} was reached at, whatever was recorded before. */
+  protected final void setBestDepth(final RID rid, final int depth) {
+    if (bestDepthByRid == null)
+      bestDepthByRid = new HashMap<>();
+    bestDepthByRid.put(depthKey(rid), depth);
+  }
+
+  /**
+   * The key of {@code rid} in the best-depth map: the identity {@link EdgeIdentitySet} and DISTINCT tell edges apart by,
+   * so the three agree on what one record is. A record-backed RID is its own key; a lightweight edge is keyed by
+   * {@link LightEdgeRID#distinctKey()}, which tells twins apart and costs its occurrence only when two twins meet.
+   */
+  private static Object depthKey(final RID rid) {
+    return rid instanceof LightEdgeRID light ? light.distinctKey() : rid;
   }
 
   @Override
@@ -110,6 +207,7 @@ public abstract class AbstractTraverseStep extends AbstractExecutionStep {
         }
         localFetched++;
         final Result result = results.removeFirst();
+        releaseFrontier(result);
         if (result.isElement())
           markTraversed(result.getElement().get().getIdentity());
         return result;
@@ -127,15 +225,7 @@ public abstract class AbstractTraverseStep extends AbstractExecutionStep {
   protected final boolean markTraversed(final RID rid) {
     if (!traversed.add(rid))
       return false;
-    if (visitedLimit == null)
-      visitedLimit = OperationHeapLimit.of(context, "visited records", "TRAVERSE");
-    try {
-      visitedLimit.charge(visitedEntryBytes());
-    } catch (final RuntimeException e) {
-      // THE QUERY FAILS, POSSIBLY BEFORE ITS CALLER HOLDS A RESULT SET TO CLOSE: GIVE THE HEAP BACK NOW
-      visitedLimit.release();
-      throw e;
-    }
+    charge(heapLimit(), visitedEntryBytes());
     return true;
   }
 
@@ -144,10 +234,53 @@ public abstract class AbstractTraverseStep extends AbstractExecutionStep {
     return VISITED_ENTRY_BYTES;
   }
 
+  /**
+   * Charges the heap budget for {@code entry}, just queued in the frontier: past the budget the query fails rather than the
+   * frontier growing until the heap is exhausted. The row keeps what it was charged, which {@link #releaseFrontier(Result)}
+   * gives back when it leaves.
+   */
+  protected final void chargeFrontier(final Result entry) {
+    final OperationHeapLimit limit = heapLimit();
+    if (!limit.isCharging() || !(entry instanceof TraverseResult row))
+      return;
+    // THE ROW AND THE SLOT OF THE DEQUE OR THE LIST THAT HOLDS IT
+    final long bytes = HeapEstimator.estimateTraverseEntry(row) + HeapEstimator.REFERENCE_BYTES;
+    charge(limit, bytes);
+    row.frontierBytes += bytes;
+  }
+
+  /**
+   * Gives back what {@code entry} was charged when it was queued in the frontier, which it has now left: handed downstream,
+   * dropped as stale, or filtered out.
+   */
+  protected final void releaseFrontier(final Result entry) {
+    if (heapLimit != null && entry instanceof TraverseResult row && row.frontierBytes > 0L) {
+      heapLimit.release(row.frontierBytes);
+      row.frontierBytes = 0L;
+    }
+  }
+
+  private OperationHeapLimit heapLimit() {
+    if (heapLimit == null)
+      // THE LIMIT COVERS THE VISITED SET AND THE FRONTIER, SO IT IS NOT NAMED AFTER THE FIRST ALONE
+      heapLimit = OperationHeapLimit.of(context, "records", "TRAVERSE");
+    return heapLimit;
+  }
+
+  private static void charge(final OperationHeapLimit limit, final long bytes) {
+    try {
+      limit.charge(bytes);
+    } catch (final RuntimeException e) {
+      // THE QUERY FAILS, POSSIBLY BEFORE ITS CALLER HOLDS A RESULT SET TO CLOSE: GIVE THE HEAP BACK NOW
+      limit.release();
+      throw e;
+    }
+  }
+
   @Override
   public void close() {
-    if (visitedLimit != null)
-      visitedLimit.release();
+    if (heapLimit != null)
+      heapLimit.release();
     super.close();
   }
 

@@ -23,6 +23,7 @@ import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.NodePattern;
+import com.arcadedb.query.opencypher.ast.PathMode;
 import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
@@ -80,8 +81,13 @@ final class ParenthesizedPathLowering {
     if (inner.getRelationshipCount() < 1)
       throw new CommandParsingException(
           "InvalidSyntax: a quantified path pattern must contain at least one relationship");
+    // Neither form below checks the vertices of one repetition on their own: named rather than dropped (issue #14826). WALK and
+    // TRAIL add nothing to the relationship uniqueness the whole clause already has
+    if (inner.getPathMode() == PathMode.ACYCLIC)
+      throw new FeatureNotImplementedException(
+          "the ACYCLIC path mode inside a quantified path pattern is not supported; write it before the whole pattern");
 
-    final BooleanExpression innerWhere = pCtx.WHERE() != null ? booleans.parseBooleanExpression(pCtx.expression()) : null;
+    final BooleanExpression innerWhere = pCtx.WHERE() != null ? booleans.parsePredicate(pCtx.expression()) : null;
 
     // Determine quantifier (defaults to 1..1 when absent, which collapses to a plain triplet)
     final Integer min;
@@ -169,16 +175,17 @@ final class ParenthesizedPathLowering {
     if (inner instanceof ShortestPathPattern)
       throw new FeatureNotImplementedException(
           "shortestPath() / allShortestPaths() inside a parenthesized path pattern is not supported");
-    if (inner.hasPathVariable())
-      throw new FeatureNotImplementedException("a path variable inside a parenthesized path pattern is not supported");
+    // The mode first: an unnamed ACYCLIC pattern carries a path variable the query did not write (issue #14826)
     if (inner.getPathMode() != null)
       throw new FeatureNotImplementedException("a path mode inside a parenthesized path pattern is not supported");
+    if (inner.hasPathVariable())
+      throw new FeatureNotImplementedException("a path variable inside a parenthesized path pattern is not supported");
 
     final List<NodePattern> innerNodes = new ArrayList<>(inner.getNodes());
     if (pCtx.WHERE() != null) {
       final int last = innerNodes.size() - 1;
       final NodePattern lastNode = innerNodes.get(last);
-      innerNodes.set(last, withWhere(lastNode, and(lastNode.getWhereExpression(), booleans.parseBooleanExpression(pCtx.expression()))));
+      innerNodes.set(last, withWhere(lastNode, and(lastNode.getWhereExpression(), booleans.parsePredicate(pCtx.expression()))));
     }
 
     if (outerNodes.size() == outerRels.size() + 1)
@@ -337,7 +344,8 @@ final class ParenthesizedPathLowering {
 
   /**
    * Apply a Cypher 25 quantifier ({@code +}, {@code *}, {@code {n}}, {@code {n,m}}) to a
-   * relationship pattern, returning a new pattern with minHops/maxHops populated.
+   * relationship pattern, returning a new pattern with minHops/maxHops populated. The inline {@code WHERE} of the relationship
+   * is kept: it filters every relationship of the repetition (issue #14345).
    */
   RelationshipPattern applyQuantifier(final RelationshipPattern rel, final Cypher25Parser.QuantifierContext q) {
     final Integer min;
@@ -349,14 +357,15 @@ final class ParenthesizedPathLowering {
       min = 0;
       max = null;
     } else if (q.from != null || q.to != null) {
-      min = q.from != null ? Integer.parseInt(q.from.getText()) : 0;
-      max = q.to != null ? Integer.parseInt(q.to.getText()) : null;
+      min = q.from != null ? ParserUtils.parseHopBound(q.from.getText()) : 0;
+      max = q.to != null ? ParserUtils.parseHopBound(q.to.getText()) : null;
     } else {
-      final int exact = Integer.parseInt(q.UNSIGNED_DECIMAL_INTEGER(0).getText());
+      final int exact = ParserUtils.parseHopBound(q.UNSIGNED_DECIMAL_INTEGER(0).getText());
       min = exact;
       max = exact;
     }
     return new RelationshipPattern(rel.getVariable(), rel.getTypes().isEmpty() ? null : rel.getTypes(), rel.getDirection(),
-        rel.getProperties().isEmpty() ? null : rel.getProperties(), rel.getPropertiesParameterName(), min, max);
+        rel.getProperties().isEmpty() ? null : rel.getProperties(), rel.getPropertiesParameterName(), min, max,
+        rel.getWhereExpression());
   }
 }

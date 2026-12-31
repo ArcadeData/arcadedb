@@ -214,7 +214,9 @@ class Issue11060BackupFailureLeavesNoArchiveTest {
 
       assertThat(midArchive).as("the fixture must have reached the sealed store, or this proves nothing").isNotEmpty();
       assertThat(midArchive).doesNotContain(new File(BACKUP_FILE).getName());
-      assertThat(new File(BACKUP_DIR).list()).containsExactly(new File(BACKUP_FILE).getName());
+      final String archiveName = new File(BACKUP_FILE).getName();
+      assertThat(new File(BACKUP_DIR).list()).as("the archive and its digest file (issue #15629), and nothing else")
+          .containsExactlyInAnyOrder(archiveName, archiveName + FullBackupFormat.DIGEST_SUFFIX);
       try (final ZipFile archive = new ZipFile(BACKUP_FILE)) {
         assertThat(archive.getEntry("schema.json")).as("the published archive is the complete one").isNotNull();
       }

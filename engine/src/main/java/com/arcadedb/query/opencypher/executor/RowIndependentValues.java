@@ -19,14 +19,21 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.query.opencypher.ast.ChainedPropertyAccessExpression;
+import com.arcadedb.query.opencypher.ast.ClauseEntry;
+import com.arcadedb.query.opencypher.ast.CollectExpression;
+import com.arcadedb.query.opencypher.ast.CountExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.ExistsExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
+import com.arcadedb.query.opencypher.ast.ListExpression;
 import com.arcadedb.query.opencypher.ast.ListIndexExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PathPattern;
+import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
+import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
@@ -94,6 +101,25 @@ public final class RowIndependentValues {
     return false;
   }
 
+  /**
+   * Whether {@code expression}, the whole right side of an IN, is a list the statement computes ({@code range(0, $max)}, a list
+   * comprehension, a variable bound to one) rather than one the caller wrote out or passed: a parameter or a part of one, or a list
+   * literal of such values ({@code ['a', $b]}). A computed list can be far longer than the type it is matched against, and is read
+   * by a scan of the type rather than built into one key per item when it is (issues #11890, #13966); the caller's list is already
+   * in memory, and is sought.
+   */
+  public static boolean isComputedList(final Expression expression) {
+    if (isParameterDerived(expression))
+      return false;
+    if (expression instanceof ListExpression literal) {
+      for (final Expression element : literal.getElements())
+        if (!isParameterDerived(element))
+          return true;
+      return false;
+    }
+    return true;
+  }
+
   /** Whether {@code expression} can be evaluated once, without a row, and stand for its value on every row of the statement. */
   public static boolean isRowIndependent(final Expression expression) {
     if (expression == null)
@@ -114,27 +140,24 @@ public final class RowIndependentValues {
    * graph at the moment it is evaluated. A value evaluated once for a seek and once more by a filter must be one.
    */
   public static boolean isDeterministic(final Expression expression) {
+    return isDeterministic(expression, false);
+  }
+
+  /**
+   * {@link #isDeterministic(Expression)}, for a caller that knows the graph cannot change between the two evaluations, because
+   * the statement writes nothing ({@code graphIsStable}). A pattern or a nested read-only statement then reads the same answer
+   * both times, so only a non-deterministic function (also inside the nested statement), an aggregation of the expression itself,
+   * or a procedure {@code CALL}, whose answer nothing here can vouch for, still makes the two differ (issue #14827).
+   */
+  public static boolean isDeterministic(final Expression expression, final boolean graphIsStable) {
+    // The shapes nearly every predicate value is written with (a literal, $param, e.src_id): a leaf has nothing to walk, and this runs
+    // once per input row of UNWIND ... MATCH (a:T) WHERE a.id = e.src_id, so it must not allocate a visitor for them
+    if (expression instanceof LiteralExpression || expression instanceof ParameterExpression
+        || expression instanceof VariableExpression || expression instanceof PropertyAccessExpression)
+      return true;
+
     final boolean[] dependent = new boolean[1];
-    CypherExpressionWalker.walk(expression, new CypherExpressionWalker.Visitor() {
-      @Override
-      public void visit(final Expression node) {
-        if (node instanceof FunctionCallExpression call
-            && (call.isAggregation() || !ExpressionOptimizer.isDeterministicFunction(call.getFunctionName())))
-          dependent[0] = true;
-      }
-
-      @Override
-      public void visitPattern(final PathPattern pattern) {
-        // A pattern reads the graph, which the statement itself may be changing between two evaluations
-        dependent[0] = true;
-      }
-
-      @Override
-      public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
-        dependent[0] = true;
-        return null;
-      }
-    });
+    CypherExpressionWalker.walk(expression, new DependenceCheck(dependent, graphIsStable, false));
     return !dependent[0];
   }
 
@@ -157,5 +180,59 @@ public final class RowIndependentValues {
     if (value instanceof Expression expression)
       return OpenCypherQueryEngine.getExpressionEvaluator().evaluate(expression, NO_ROW, context);
     return value;
+  }
+
+  /** Flags what makes two evaluations of an expression differ, see {@link #isDeterministic(Expression, boolean)}. */
+  private static final class DependenceCheck implements CypherExpressionWalker.Visitor {
+    private final boolean[] dependent;
+    private final boolean   graphIsStable;
+    // Inside a nested statement an aggregation is part of what the statement computes, not an aggregation of the outer row
+    private final boolean   nested;
+
+    private DependenceCheck(final boolean[] dependent, final boolean graphIsStable, final boolean nested) {
+      this.dependent = dependent;
+      this.graphIsStable = graphIsStable;
+      this.nested = nested;
+    }
+
+    @Override
+    public void visit(final Expression node) {
+      switch (node) {
+      case FunctionCallExpression call when (call.isAggregation() && !nested) || (!call.isAggregation()
+          && !ExpressionOptimizer.isDeterministicFunction(call.getFunctionName())) -> dependent[0] = true;
+      // A subquery with no parsed body runs from its text, which the walk cannot enter to vouch for what it calls
+      case ExistsExpression exists when exists.getParsedSubquery() == null -> dependent[0] = true;
+      case CountExpression count when count.getParsedSubquery() == null -> dependent[0] = true;
+      case CollectExpression collect when collect.getParsedSubquery() == null -> dependent[0] = true;
+      default -> {
+        // Nothing else this visit sees can answer differently on a second evaluation
+      }
+      }
+    }
+
+    @Override
+    public void visitPattern(final PathPattern pattern) {
+      // A pattern reads the graph, which the statement itself may be changing between two evaluations
+      if (!graphIsStable)
+        dependent[0] = true;
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
+      if (!graphIsStable || !statement.isReadOnly()) {
+        dependent[0] = true;
+        return null;
+      }
+      // Already nested, this check is the read-only, nested one (graphIsStable holds here, or the test above returned), so it
+      // serves a deeper body as it is
+      return nested ? this : new DependenceCheck(dependent, true, true);
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forClauseEntry(final ClauseEntry entry) {
+      if (entry.getType() == ClauseEntry.ClauseType.CALL)
+        dependent[0] = true;
+      return this;
+    }
   }
 }

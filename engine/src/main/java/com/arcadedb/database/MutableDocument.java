@@ -18,17 +18,25 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.CollectionUtils;
 
 import java.lang.reflect.Array;
+import java.time.Duration;
+import java.time.Period;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -38,6 +46,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.logging.Level;
 
 import static com.arcadedb.schema.Property.CAT_PROPERTY;
 import static com.arcadedb.schema.Property.RID_PROPERTY;
@@ -57,12 +66,20 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   // edge list, so that a save can tell a property write computed from an earlier read from an edge-list-only change. An
   // in-place change to a container got from this record is not tracked: it changes this record's own, reloaded content
   protected boolean             propertiesAssigned;
+  // #11751: the same assignments, counted from the last save() the transaction queued this record with. That save diffs the indexes
+  // against the values the record holds then, and the commit writes the record as it is THEN, so what is assigned after it reaches the
+  // record and not the indexes unless the commit indexes it: the commit asks this flag which records to look at. Cleared by that save
+  // (LocalDatabase.applyUpdate), whereas propertiesAssigned stays set for the whole transaction. A change made in place to a container got
+  // from this record assigns nothing, exactly as for propertiesAssigned: it has to be saved
+  private   boolean             assignedAfterSave;
   // #8610: built by modify() from content reloaded because a concurrent commit changed it after this transaction read it.
   // Deliberately not reset by a save: an edge-list-only save leaves the read just as stale for a later property write
   private   boolean             basedOnStaleRead;
   // #10955: set when the properties were loaded from stored content that did not fully decode, so the map lacks what could not be
   // read. Saving such a record would rewrite it without that data: the update is refused instead. Null when nothing was lost
   private   String              undecodableContent;
+  // What the running transaction accounts this record for, see TransactionHeap: it means nothing once that transaction ended
+  int                           transactionHeap;
 
   protected MutableDocument(final Database database, final DocumentType type, final RID rid) {
     super(database, type, rid, null);
@@ -108,6 +125,31 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   }
 
   /**
+   * Whether the properties were decoded into this instance. Reading a property and changing one both decode them first, so an
+   * instance that has not has them exactly as its buffer holds them: a write of it that moved only an edge-list head changes nothing
+   * a validation, an index or the serialization of the properties has to look at, and the vertex update leaves them alone.
+   */
+  public boolean arePropertiesLoaded() {
+    return map != null;
+  }
+
+  /**
+   * Whether a property was assigned or removed since the last {@code save()} that queued this record for its transaction's commit, or
+   * since the record was loaded when there was none (issue #11751). Such a change is written by the commit but was not seen by the
+   * indexes, which follow the {@code save()}: the commit indexes it.
+   */
+  boolean isAssignedAfterSave() {
+    return assignedAfterSave;
+  }
+
+  /**
+   * Called by the save that has just brought the indexes to what this record holds (issue #11751).
+   */
+  void clearAssignedAfterSave() {
+    assignedAfterSave = false;
+  }
+
+  /**
    * Whether this record was built by {@code modify()} from content reloaded because a concurrent transaction committed
    * a change to it after this transaction read it (issue #8610). Assigning a property then is refused at save as a
    * retryable conflict: the value is presumably computed from the older read.
@@ -143,6 +185,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     super.setBuffer(buffer);
     dirty = false;
     propertiesAssigned = false;
+    assignedAfterSave = false;
     //map = null; // AVOID RESETTING HERE FOR INDEXES THAT CAN LOOKUP UP FOR FIELDS CAUSING AN UNMARSHALLING
   }
 
@@ -151,6 +194,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     //map = null;
     dirty = false;
     propertiesAssigned = false;
+    assignedAfterSave = false;
   }
 
   public MutableDocument fromMap(final Map<String, Object> map) {
@@ -161,7 +205,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       putFromMap(entry.getKey(), entry.getValue());
 
     dirty = true;
-    propertiesAssigned = true;
+    propertiesAssigned = assignedAfterSave = true;
     return this;
   }
 
@@ -244,7 +288,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     checkPropertyName(name);
     checkForLazyLoadingProperties();
     dirty = true;
-    propertiesAssigned = true;
+    propertiesAssigned = assignedAfterSave = true;
     putProperty(name, value);
     return this;
   }
@@ -257,7 +301,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     checkPropertyName(name2);
     checkForLazyLoadingProperties();
     dirty = true;
-    propertiesAssigned = true;
+    propertiesAssigned = assignedAfterSave = true;
     putProperty(name1, value1);
     putProperty(name2, value2);
     return this;
@@ -273,7 +317,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     checkPropertyName(name3);
     checkForLazyLoadingProperties();
     dirty = true;
-    propertiesAssigned = true;
+    propertiesAssigned = assignedAfterSave = true;
     putProperty(name1, value1);
     putProperty(name2, value2);
     putProperty(name3, value3);
@@ -301,7 +345,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
 
     checkForLazyLoadingProperties();
     dirty = true;
-    propertiesAssigned = true;
+    propertiesAssigned = assignedAfterSave = true;
 
     for (int p = 0; p < properties.length; p += 2)
       putProperty((String) properties[p], properties[p + 1]);
@@ -330,13 +374,12 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   public MutableEmbeddedDocument newEmbeddedDocument(final String embeddedTypeName, final String propertyName) {
     final Object old = get(propertyName);
 
-    final MutableEmbeddedDocument emb = database.newEmbeddedDocument(new EmbeddedModifierProperty(this, propertyName),
-        embeddedTypeName);
+    final MutableEmbeddedDocument emb = createEmbeddedDocument(embeddedTypeName, propertyName);
     if (old instanceof Collection<?> collection) {
       try {
         ((Collection<EmbeddedDocument>) old).add(emb);
         dirty = true;
-        propertiesAssigned = true;
+        propertiesAssigned = assignedAfterSave = true;
       } catch (final UnsupportedOperationException e) {
         // THE STORED COLLECTION IS IMMUTABLE (E.G. A List.of() THE CALLER SET, WHICH A LIST PROPERTY KEEPS AS-IS BECAUSE
         // IT IS ALREADY A List): REPLACE IT WITH A MUTABLE COPY THAT CARRIES THE NEW ELEMENT (ISSUE #7777). TRY/CATCH
@@ -366,8 +409,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
                                                      final String mapKey) {
     final Object old = get(propertyName);
 
-    final MutableEmbeddedDocument emb = database.newEmbeddedDocument(new EmbeddedModifierProperty(this, propertyName),
-        embeddedTypeName);
+    final MutableEmbeddedDocument emb = createEmbeddedDocument(embeddedTypeName, propertyName);
 
     if (old == null) {
       final Map<String, EmbeddedDocument> embMap = new HashMap<>();
@@ -407,11 +449,18 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       throw new IllegalArgumentException(
           "Cannot store an embedded document in a map because another value was found instead of a Map");
 
-    final MutableEmbeddedDocument emb = database.newEmbeddedDocument(new EmbeddedModifierProperty(this, propertyName),
-        embeddedTypeName);
+    final MutableEmbeddedDocument emb = createEmbeddedDocument(embeddedTypeName, propertyName);
     putInStoredMap(propertyName, (Map<Object, EmbeddedDocument>) old, propertyMapKey, emb);
 
     return emb;
+  }
+
+  /**
+   * Creates the embedded document the {@code newEmbeddedDocument()} methods store in {@code propertyName}. A record with no
+   * {@link Database} behind it, the remote client's, builds it itself (issue #12190).
+   */
+  protected MutableEmbeddedDocument createEmbeddedDocument(final String embeddedTypeName, final String propertyName) {
+    return database.newEmbeddedDocument(new EmbeddedModifierProperty(this, propertyName), embeddedTypeName);
   }
 
   /**
@@ -423,7 +472,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     try {
       stored.put(key, emb);
       dirty = true;
-      propertiesAssigned = true;
+      propertiesAssigned = assignedAfterSave = true;
     } catch (final UnsupportedOperationException e) {
       // THE STORED MAP IS IMMUTABLE (E.G. A Map.of() THE CALLER SET): REPLACE IT WITH A MUTABLE COPY THAT CARRIES THE
       // NEW ENTRY. TRY/CATCH RATHER THAN A CHECK UP FRONT BECAUSE THE JDK EXPOSES NO "IS IT MUTABLE" QUERY
@@ -445,7 +494,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
 
     checkForLazyLoadingProperties();
     dirty = true;
-    propertiesAssigned = true;
+    propertiesAssigned = assignedAfterSave = true;
 
     for (final Map.Entry<String, Object> entry : properties.entrySet())
       putFromMap(entry.getKey(), entry.getValue());
@@ -504,12 +553,15 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   private void putProperty(final String name, final Object value) {
     if (isReservedName(name))
       setMetadata(name, value);
-    else
+    else {
+      // the value is converted to the type the property is declared as now (issue #16329)
+      useCurrentType();
       // a primitive array nested in a list or a map (what the HTTP params parser leaves at any depth) is stored as the list it
       // stands for, like the same value written as a literal or from Java (issue #10488); a query Result, as the value or nested
       // in it, as the record or the map it stands for, before the schema conversion sees it, so a declared property takes what an
       // undeclared one takes (issue #10737)
       map.put(name, convertValueToSchemaType(name, setTransformValue(Type.toRecordValue(value), name), type));
+    }
   }
 
   /**
@@ -527,7 +579,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   public Object remove(final String name) {
     checkForLazyLoadingProperties();
     dirty = true;
-    propertiesAssigned = true;
+    propertiesAssigned = assignedAfterSave = true;
     return map.remove(name);
   }
 
@@ -605,12 +657,59 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
           result.append(Array.getLength(v));
           result.append(']');
         } else
-          result.append(v);
+          appendValue(result, v);
         i++;
       }
     }
     result.append(']');
     return result.toString();
+  }
+
+  /**
+   * Appends a property value to the text of the record. A record held in a property is a link and is named by its identity,
+   * also inside a list, a set or a map, which are written here in the format of the JDK collections because their own
+   * {@code toString()} would print the record whole: a record that refers to itself (SET n.z = n, SET n.z = [n]) recursed
+   * without end and ended in a StackOverflowError (issue #14031). A record not saved yet has no identity and is named by its
+   * type. An embedded document never has one: it is content of its owner and is printed whole.
+   */
+  private static void appendValue(final StringBuilder result, final Object value) {
+    if (value instanceof Document nested) {
+      final RID identity = nested.getIdentity();
+      if (identity != null)
+        result.append(identity);
+      else if (nested instanceof EmbeddedDocument)
+        result.append(nested);
+      else
+        result.append("<unsaved ").append(nested.getTypeName()).append('>');
+    } else if (value instanceof Collection<?> collection) {
+      result.append('[');
+      boolean first = true;
+      for (final Object element : collection) {
+        if (!first)
+          result.append(", ");
+        first = false;
+        if (element == collection)
+          result.append("(this Collection)");
+        else
+          appendValue(result, element);
+      }
+      result.append(']');
+    } else if (value instanceof Map<?, ?> nestedMap) {
+      result.append('{');
+      boolean first = true;
+      for (final Map.Entry<?, ?> entry : nestedMap.entrySet()) {
+        if (!first)
+          result.append(", ");
+        first = false;
+        result.append(entry.getKey() == nestedMap ? "(this Map)" : entry.getKey()).append('=');
+        if (entry.getValue() == nestedMap)
+          result.append("(this Map)");
+        else
+          appendValue(result, entry.getValue());
+      }
+      result.append('}');
+    } else
+      result.append(value);
   }
 
   /**
@@ -631,9 +730,41 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     return this;
   }
 
+  /**
+   * This record as it is now, in an immutable record of the same identity that no later change of this one reaches: for who has to
+   * answer the content of this moment while the transaction goes on writing its working copy (issue #16124). The values of the EXTERNAL
+   * properties are in it too, not in a record of the paired bucket a later write can rewrite.
+   * <p>
+   * It is the same record to whoever compares identities, reads its edges or writes to it: {@link #modify()} on it answers the working
+   * copy of the transaction, and never builds on this content, which its bucket may never have held. It is neither cached by the
+   * transaction nor saved.
+   */
+  public ImmutableDocument snapshot() {
+    final boolean dirtyBefore = dirty;
+    final Binary content;
+    try {
+      if (type instanceof LocalDocumentType localType && localType.hasExternalProperties()) {
+        // The buffer names the records of the paired bucket: rendering the decoded properties writes the values instead
+        checkForLazyLoadingProperties();
+        dirty = true;
+      }
+      content = database.getSerializer().serializeForRead(database, this).getNotReusable();
+    } finally {
+      dirty = dirtyBefore;
+    }
+    content.rewind();
+    final ImmutableDocument snapshot = (ImmutableDocument) database.getRecordFactory()
+        .newImmutableRecord(database, type, rid, ListenerRewrittenBinary.of(content, null), null);
+    snapshot.markNotStoredContent();
+    return snapshot;
+  }
+
   @Override
   public void reload() {
     dirty = false;
+    // #11751: the content is replaced by what the page holds, which is not what the last save() brought the indexes to when this record
+    // is queued for the commit: the commit compares the two
+    assignedAfterSave = true;
     map = null;
     undecodableContent = null;
     buffer = null;
@@ -657,6 +788,54 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     parseRecordPrefix(snapshot);
     dirty = dirtyBefore;
     propertiesAssigned = assignedBefore;
+    // #11751: the content from before the statement can hold assignments no save brought to the indexes, and which ones is not kept:
+    // the commit compares the record with what the indexes hold, which finds nothing to queue when they agree
+    assignedAfterSave = true;
+  }
+
+  /**
+   * Gives a record an earlier statement of the transaction queued for its commit the content it held before a statement that changed it
+   * was taken back (issue #10346), and keeps the buffer it was read with. That buffer is the image of the record the transaction
+   * started from: it stays frozen until the commit because the write is deferred, and everything that asks "what was this record read
+   * as" compares with it - the delete refusing a record changed by a concurrent commit since its read (#12472), the pre-update image
+   * the indexes are diffed against, the commit's own checks. Installing the snapshot as the buffer, as {@link #restoreContent} does,
+   * made the record look read from a slot that never held that content, and a later delete of it was refused as a conflict with a
+   * transaction that does not exist (issue #12747). The properties are decoded from the snapshot here, the record having no
+   * buffer to decode them from afterwards.
+   * <p>
+   * The buffer given back is the one the record held when the snapshot was taken, not the one it holds now: the failed statement may
+   * have replaced it (a reload against a slot a concurrent commit has changed since), and that newer image would silently become
+   * "what the record was read as". The prefix of the snapshot has the length of the one of the read image (a vertex prefix has a fixed
+   * length, the endpoints of an edge never change), so the offset of the properties parsed from it describes both.
+   *
+   * @param snapshot       the content of the record before the statement
+   * @param readBuffer     the buffer the record held when the snapshot was taken, null if it held none
+   * @param dirtyBefore    whether the record was dirty then
+   * @param assignedBefore whether a property had been assigned or removed then
+   * @param assignedAfterSaveBefore whether that had happened since the last save. One that had not is as its save left it, and so are the
+   *                                indexes, which the statement gave back: the commit has nothing to compare
+   */
+  void restoreQueuedContent(final Binary snapshot, final Binary readBuffer, final boolean dirtyBefore, final boolean assignedBefore,
+      final boolean assignedAfterSaveBefore) {
+    // The prefix (the heads of a vertex, the endpoints of an edge) and the properties are read from the snapshot
+    restoreContent(snapshot, dirtyBefore, assignedBefore);
+    if (readBuffer == null)
+      // A record with no image it was read with: the snapshot is the only content it has
+      return;
+
+    try {
+      checkForLazyLoadingProperties();
+    } catch (final RuntimeException e) {
+      // The snapshot stays the buffer: the record keeps the content of the earlier statements, at worst a later delete of it is refused
+      // as a conflict. Giving the read image back with no decoded properties would make the next read decode the image from before
+      // the transaction and silently drop those changes
+      map = null;
+      return;
+    }
+    if (map != null && undecodableContent == null) {
+      buffer = readBuffer;
+      assignedAfterSave = assignedAfterSaveBefore;
+    }
   }
 
   protected void checkForLazyLoadingProperties() {
@@ -687,14 +866,53 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    * Refuses to write back a record whose stored content did not fully decode (issue #10955): the properties that could not be
    * read are missing from this instance, so saving it would erase them for good, turning a read-time corruption that may be
    * recoverable from the stored bytes into silent data loss.
+   * <p>
+   * An EXTERNAL value that is gone because a concurrent transaction deleted the record, or removed the value, is no damage: the image
+   * this record was read as, from a page the transaction holds, still points to it. The caller can retry that one (issue #15897).
    *
-   * @throws SerializationException naming the record and the property that cannot be decoded
+   * @throws SerializationException          naming the record and the property that cannot be decoded
+   * @throws ConcurrentModificationException when the committed record is no longer the one that was read
    */
   void checkContentIsComplete() {
     final String damage = undecodableContent;
-    if (damage != null)
-      throw new SerializationException("Cannot save the record: " + damage
-          + ": saving would erase what could not be read. Restore the record from its source or overwrite its whole content");
+    if (damage == null)
+      return;
+    if (isCommittedRecordChanged())
+      throw new ConcurrentModificationException("Record " + rid + " was modified by a concurrent transaction after it was read ("
+          + damage + "). Please retry the operation");
+    throw new SerializationException("Cannot save the record: " + damage
+        + ": saving would erase what could not be read. Restore the record from its source or overwrite its whole content");
+  }
+
+  /**
+   * Whether another transaction deleted this record, or changed it, since it was read. The committed page is asked, not the one the
+   * transaction holds, which can be as old as the image. A slot this transaction wrote itself proves nothing about the others.
+   */
+  private boolean isCommittedRecordChanged() {
+    final Binary readImage = getStoredBuffer();
+    if (rid == null || readImage == null)
+      return false;
+    final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
+    if (tx != null && tx.isSlotWrittenInTransaction(rid))
+      return false;
+    final LocalBucket bucket = database.getSchema().getEmbedded().getBucketByIdIfExists(rid.getBucketId());
+    if (bucket == null)
+      return false;
+
+    final Binary committed;
+    try {
+      committed = bucket.getRecordFromCommittedPage(rid);
+    } catch (final ConcurrentModificationException e) {
+      throw e;
+    } catch (final RuntimeException e) {
+      // THE STORED RECORD CANNOT BE READ EITHER: THAT IS THE DAMAGE THE CALLER REPORTS
+      LogManager.instance().log(this, Level.FINE, "Cannot read the committed record %s", e, rid);
+      return false;
+    }
+    if (committed == null)
+      return true;
+    final int size = committed.size();
+    return size != readImage.size() || !readImage.isSameRegionAs(0, committed, 0, size);
   }
 
   protected Object convertValueToSchemaType(final String name, final Object value, final DocumentType type) {
@@ -727,12 +945,45 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       }
     }
 
+    // An undeclared property stores a java.time.Duration or Period as the CypherDuration a declared DURATION property converts it
+    // to (issue #13935): converting it here, where the declared one is converted, keeps the record and the keys of an index on the
+    // property (a STRING key is the text of the value) what is stored, instead of "P12M" indexed for a record that reads "P1Y"
+    if (value instanceof Duration || value instanceof Period)
+      return Type.convert(database, value, CypherDuration.class);
+
     return value;
+  }
+
+  /**
+   * The value an element written in place into the {@code LIST OF} or {@code MAP OF} property {@code name} (SQL
+   * {@code SET l[0] = v}, {@code SET m.k = v}) is stored as. That write lands in the collection the record already holds and never
+   * reaches {@link #set}, so the element is converted here, through the same path as an element of a whole-value write: a
+   * LIST OF DATE element at its precision, a number widened or narrowed to the declared one, a map into an embedded document of the
+   * declared type (issue #14979). Only the written element is converted, never the rest of the collection.
+   */
+  public Object convertCollectionElement(final String name, final Object element) {
+    useCurrentType();
+    final Property property = type != null ? type.getPolymorphicPropertyIfExists(name) : null;
+    if (element == null || property == null || property.getOfType() == null)
+      return element;
+
+    if (property.getType() == Type.LIST) {
+      final List<Object> wrapper = new ArrayList<>(1);
+      wrapper.add(Type.toRecordValue(element));
+      return ((List<?>) convertValueToSchemaType(name, setTransformValue(wrapper, name), type)).getFirst();
+    }
+    if (property.getType() == Type.MAP) {
+      // the key is a placeholder: only the value is converted, and "" cannot be read as the map's own "@type" entry
+      final Map<String, Object> wrapper = new LinkedHashMap<>(1);
+      wrapper.put("", Type.toRecordValue(element));
+      return ((Map<?, ?>) convertValueToSchemaType(name, setTransformValue(wrapper, name), type)).get("");
+    }
+    return element;
   }
 
   private Object setTransformValue(final Object value, final String propertyName) {
     if (value instanceof EmbeddedDocument document) {
-      if (!document.getDatabase().getName().equals(database.getName())) {
+      if (fromAnotherDatabase(document)) {
         // SET DIRTY TO FORCE RE-MARSHALL. IF THE RECORD COMES FROM ANOTHER DATABASE WITHOUT A FULL RE-MARSHALL, IT
         // WILL HAVE THE DICTIONARY IDS OF THE OTHER DATABASE
         ((BaseDocument) value).buffer.rewind();
@@ -749,7 +1000,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       final List<Object> list = (List<Object>) value;
       for (int i = 0; i < list.size(); i++) {
         final Object v = list.get(i);
-        if (v instanceof Document document && !document.getDatabase().getName().equals(database.getName())) {
+        if (v instanceof Document document && fromAnotherDatabase(document)) {
           ((BaseDocument) v).buffer.rewind();
           final MutableDocument newRecord = (MutableDocument) database.getRecordFactory()
               .newMutableRecord(database, ((EmbeddedDocument) v).getType(), null, ((BaseDocument) v).buffer,
@@ -766,7 +1017,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       final Map<String, Object> map = (Map<String, Object>) value;
       for (final Map.Entry<String, Object> entry : map.entrySet()) {
         final Object v = entry.getValue();
-        if (v instanceof Document document && !document.getDatabase().getName().equals(database.getName())) {
+        if (v instanceof Document document && fromAnotherDatabase(document)) {
           ((BaseDocument) v).buffer.rewind();
           final MutableDocument newRecord = (MutableDocument) database.getRecordFactory()
               .newMutableRecord(database, ((EmbeddedDocument) v).getType(), null, ((BaseDocument) v).buffer,
@@ -782,6 +1033,14 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       return transformMapToEmbedded(materialiseMapValues(map, propertyName), propertyName);
     }
     return value;
+  }
+
+  /**
+   * Whether {@code document} was read from another database than this record's, so it has to be re-marshalled with the dictionary
+   * of this one. A record with no {@link Database} behind it, the remote client's, holds no dictionary ids (issue #12190).
+   */
+  private boolean fromAnotherDatabase(final Document document) {
+    return database != null && !document.getDatabase().getName().equals(database.getName());
   }
 
   /**
@@ -830,14 +1089,16 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    * Same as {@link #materialiseListElements} for the values of a {@code MAP OF <document type>}.
    */
   @SuppressWarnings("unchecked")
-  private Map<String, Object> materialiseMapValues(final Map<String, Object> map, final String propertyName) {
+  private <K> Map<K, Object> materialiseMapValues(final Map<K, Object> map, final String propertyName) {
     final String ofType = map.isEmpty() ? null : documentTypeOfCollectionElements(propertyName);
     if (ofType == null)
       return map;
 
-    Map<String, Object> result = map;
+    // GENERIC IN THE KEY ON PURPOSE: THE KEYS ARE THE CALLER'S AND ARE NOT ALWAYS STRINGS (A Character IS STORED AS ITS TEXT, #12021),
+    // SO THEY MUST NEVER BE READ AS ONE HERE (#12590)
+    Map<K, Object> result = map;
     boolean copied = false;
-    for (final Map.Entry<String, Object> entry : map.entrySet())
+    for (final Map.Entry<K, Object> entry : map.entrySet())
       if (entry.getValue() instanceof Map<?, ?> element) {
         if (!copied) {
           result = new LinkedHashMap<>(map);
@@ -882,7 +1143,9 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       // subclasses override convertValueToSchemaType() to a pass-through
       return map;
 
-    final Object explicitType = map.get("@type");
+    // A MAP THAT CANNOT BE ASKED FOR A STRING KEY (A SORTED MAP OF Character OR Integer KEYS) CANNOT CARRY THE "@type" ENTRY: IT IS A PLAIN
+    // MAP, AS THE SAME ENTRIES IN A LinkedHashMap ARE (#12590)
+    final Object explicitType = CollectionUtils.getOrNullIfKeyRefused(map, TYPE_PROPERTY);
 
     final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
     final boolean embeddedProperty = property != null && property.getType() == Type.EMBEDDED;
@@ -908,10 +1171,12 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   }
 
   private MutableEmbeddedDocument mapToEmbedded(final Map<String, Object> map, final String propertyName, final String ofType) {
-    final Object explicitType = map.get("@type");
+    final Object explicitType = CollectionUtils.getOrNullIfKeyRefused(map, TYPE_PROPERTY);
     final String embType = explicitType != null ? explicitType.toString() : ofType;
     requireEmbeddedTypeCompatible(embType, ofType, propertyName);
-    final MutableEmbeddedDocument embedded = newEmbeddedDocument(embType, propertyName);
+    // created, not attached: the caller places it in the collection it is building. newEmbeddedDocument() would also add it to
+    // the collection the property holds now, which an in-place SET l[0] = {...} writes into too (issue #14979)
+    final MutableEmbeddedDocument embedded = createEmbeddedDocument(embType, propertyName);
     embedded.fromMap(map);
     return embedded;
   }

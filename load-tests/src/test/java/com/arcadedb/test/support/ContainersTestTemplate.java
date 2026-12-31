@@ -762,8 +762,9 @@ public abstract class ContainersTestTemplate {
    * Checks the health status of all containers and logs diagnostics for any that have stopped.
    */
   protected void diagnoseContainers() {
-    for (final GenericContainer<?> container : containers) {
-      final String name = container.getContainerName();
+    for (int i = 0; i < containers.size(); i++) {
+      final GenericContainer<?> container = containers.get(i);
+      final String name = containerLabel(container, i);
       final boolean running = container.isRunning();
 
       if (!running) {
@@ -775,12 +776,8 @@ public abstract class ContainersTestTemplate {
           logger.error("Container {} state: Status={}, ExitCode={}, OOMKilled={}, Error={}",
               name, state.getStatus(), state.getExitCodeLong(), state.getOOMKilled(), state.getError());
 
-          final String logs = container.getLogs();
-          final String[] logLines = logs.split("\n");
-          final int start = Math.max(0, logLines.length - 50);
           logger.error("Last 50 log lines for container {}:", name);
-          for (int i = start; i < logLines.length; i++)
-            logger.error("  {}", logLines[i]);
+          ContainerLogs.forEachLastLine(container, 50, line -> logger.error("  {}", line));
         } catch (final Exception e) {
           logger.error("Failed to get diagnostics for container {}: {}", name, e.getMessage());
         }
@@ -794,7 +791,7 @@ public abstract class ContainersTestTemplate {
    * Writes each container's stdout to {@code target/container-logs/<label>-<name>.log} while the containers are still
    * up. Testcontainers removes them during teardown, taking the logs with them, so anything not written out here
    * cannot be examined after the run - which matters when a count printed at the end raises a question the raw log is
-   * the only thing that can answer.
+   * the only thing that can answer. Of a log over {@link ContainerLogs#MAX_FILE_BYTES} the middle is left out (#16106).
    *
    * @param label prefix identifying the scenario, so arms of the same comparison do not overwrite each other
    */
@@ -806,11 +803,17 @@ public abstract class ContainersTestTemplate {
       logger.warn("Could not create {}: {}", target, e.getMessage());
       return;
     }
-    for (final GenericContainer<?> container : containers) {
-      final String name = containerLabel(container);
+    for (int i = 0; i < containers.size(); i++) {
+      final GenericContainer<?> container = containers.get(i);
+      final String name = containerLabel(container, i);
+      // a stopped container is removed with its log: nothing left to write
+      if (!container.isRunning()) {
+        logger.info("Container {} is not running, no log to write", name);
+        continue;
+      }
       final Path file = target.resolve(label + "-" + name + ".log");
       try {
-        Files.writeString(file, container.getLogs());
+        ContainerLogs.writeTo(container, file);
         logger.info("Wrote container log to {}", file.toAbsolutePath());
       } catch (final Exception e) {
         logger.warn("Could not write log of container {}: {}", name, e.getMessage());
@@ -853,11 +856,11 @@ public abstract class ContainersTestTemplate {
   /**
    * Counts several markers in one pass over each container's stdout.
    * <p>
-   * {@code getLogs()} pulls the container's entire stdout over the Docker API and materializes it as a String, which
-   * on a diverging run is megabytes. Counting markers one call at a time re-fetches and re-scans all of it per marker,
-   * so every marker a caller wants belongs in a single call.
+   * Each call pulls the container's entire stdout over the Docker API, which on a diverging run is megabytes and has been
+   * more than a gigabyte (#16106). Counting markers one call at a time re-fetches and re-scans all of it per marker, so
+   * every marker a caller wants belongs in a single call.
    *
-   * @param markers substrings to look for, each matched literally
+   * @param markers substrings to look for, each matched literally within a line
    *
    * @return per-marker total occurrences across every container, in the order given
    */
@@ -866,21 +869,19 @@ public abstract class ContainersTestTemplate {
     for (final String marker : markers)
       totals.put(marker, 0);
 
-    for (final GenericContainer<?> container : containers) {
-      final String name = containerLabel(container);
-      final String logs;
+    for (int i = 0; i < containers.size(); i++) {
+      final GenericContainer<?> container = containers.get(i);
+      final String name = containerLabel(container, i);
+      final int[] occurrences;
       try {
-        logs = container.getLogs();
+        occurrences = ContainerLogs.count(container, markers);
       } catch (final Exception e) {
         logger.warn("Could not read logs of container {}: {}", name, e.getMessage());
         continue;
       }
-      for (final String marker : markers) {
-        int occurrences = 0;
-        for (int from = logs.indexOf(marker); from >= 0; from = logs.indexOf(marker, from + marker.length()))
-          ++occurrences;
-        logger.info("Container {}: '{}' x{}", name, marker, occurrences);
-        totals.merge(marker, occurrences, Integer::sum);
+      for (int m = 0; m < markers.length; m++) {
+        logger.info("Container {}: '{}' x{}", name, markers[m], occurrences[m]);
+        totals.merge(markers[m], occurrences[m], Integer::sum);
       }
     }
     return totals;
@@ -888,10 +889,26 @@ public abstract class ContainersTestTemplate {
 
   /**
    * Container name without the leading slash Docker prefixes it with, so log lines and dumped file names agree.
+   * <p>
+   * Never throws: a container that was never started, or that a test stopped ({@code stop()} removes it), has no inspect
+   * info, and {@link GenericContainer#getContainerName()} then fails with a NullPointerException. The label is used in
+   * the diagnostics a test writes from its finally block, right after it killed a node on purpose, where a throw would
+   * replace the test's real failure. Such a container is labelled by its network alias (the node name the harness gives
+   * it), else by its position.
+   *
+   * @param index position of the container in {@link #containers}, the last-resort label
    */
-  private String containerLabel(final GenericContainer<?> container) {
-    final String name = container.getContainerName();
-    return name != null && name.startsWith("/") ? name.substring(1) : name;
+  static String containerLabel(final GenericContainer<?> container, final int index) {
+    if (container.getContainerInfo() != null) {
+      final String name = container.getContainerName();
+      if (name != null)
+        return name.startsWith("/") ? name.substring(1) : name;
+    }
+    // Testcontainers adds a random "tc-" alias of its own to every container
+    for (final String alias : container.getNetworkAliases())
+      if (!alias.startsWith("tc-"))
+        return alias;
+    return "container-" + index;
   }
 
   /**

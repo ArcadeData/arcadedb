@@ -19,12 +19,14 @@
 package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
@@ -37,7 +39,9 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.serializer.json.JSONObject;
@@ -86,6 +90,70 @@ class RaftReplicatedDatabaseTest {
       assertThat(database.getDeclaredMethod("saveConfiguration", String.class).getDeclaringClass()).isEqualTo(database);
   }
 
+  /**
+   * Issue #16072: the record is replicated as the whole array, so an array longer than the record would ship the bytes past its
+   * end to every node. A record that fills its array is handed over without a copy.
+   */
+  @Test
+  void theWalRecordOfACommitIsReplicatedWithoutTheUnusedTailOfItsBuffer() {
+    final byte[] record = { 1, 2, 3, 4, 5 };
+
+    final byte[] longer = { 1, 2, 3, 4, 5, 99, 99, 99 };
+    assertThat(walBytes(new Binary(longer, record.length))).as("buffer longer than the record").isEqualTo(record);
+
+    final Binary grown = new Binary(2);
+    grown.putByteArray(record);
+    assertThat(grown.getContent().length).as("a buffer that grew keeps spare room").isGreaterThan(record.length);
+    assertThat(walBytes(grown)).as("buffer that grew").isEqualTo(record);
+
+    final Binary reusable = new Binary(record.length, true);
+    reusable.putByteArray(record);
+    final byte[] detached = walBytes(reusable);
+    reusable.getContent()[0] = 99;
+    assertThat(detached).as("buffer its owner writes again").isEqualTo(record);
+
+    final Binary view = new Binary(ByteBuffer.wrap(new byte[] { 99, 1, 2, 3, 4, 5 }, 1, record.length).slice());
+    assertThat(walBytes(view)).as("view that does not start at the beginning of its array").isEqualTo(record);
+
+    assertThat(walBytes(new Binary(record))).as("exact buffer").isSameAs(record);
+  }
+
+  private static byte[] walBytes(final Binary record) {
+    return RaftReplicatedDatabase.walBytes(new TransactionContext.TransactionPhase1(record, List.of()));
+  }
+
+  /** The leader could not tell that a function or a trigger sent the script, so a replica does not hand it over. */
+  @Test
+  void aScriptOfUserCodeIsNotForwarded() {
+    final QueryEngine script = mock(QueryEngine.class);
+    when(script.analysisEvaluatesQuery()).thenReturn(true);
+    when(script.getLanguage()).thenReturn("js");
+    final QueryEngine sql = mock(QueryEngine.class);
+
+    RaftReplicatedDatabase.refuseScriptOfUserCode(script);
+
+    final int outer = UserCodeNesting.enter(null, "JavaScript trigger", "test");
+    try {
+      RaftReplicatedDatabase.refuseScriptOfUserCode(sql);
+      assertThatThrownBy(() -> RaftReplicatedDatabase.refuseScriptOfUserCode(script)).isInstanceOf(SecurityException.class);
+    } finally {
+      UserCodeNesting.exit(outer);
+    }
+  }
+
+  /** Issue #15589: engine code reads the manager through the interface, whatever wrapper it holds. */
+  @Test
+  void theColumnarManagerIsReachedThroughTheWrapper(@TempDir final Path directory) {
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("columnar").toString());
+        final LocalDatabase local = (LocalDatabase) factory.create()) {
+      final DatabaseInternal replicated = new RaftReplicatedDatabase(null, local, null);
+
+      assertThat(local.getColumnarIndexManager()).isNotNull();
+      assertThat(replicated.getColumnarIndexManager()).isSameAs(local.getColumnarIndexManager());
+      assertThat(new ServerDatabase(null, replicated).getColumnarIndexManager()).isSameAs(local.getColumnarIndexManager());
+    }
+  }
+
   @Test
   void parseResultSetFromJsonWithRecords() {
     final String json = "{\"result\":[{\"name\":\"Alice\",\"age\":30},{\"name\":\"Bob\",\"age\":25}]}";
@@ -131,6 +199,28 @@ class RaftReplicatedDatabaseTest {
     assertThat(results).hasSize(2);
     assertThat((int) results.get(0).getProperty("value")).isEqualTo(42);
     assertThat((String) results.get(1).getProperty("value")).isEqualTo("hello");
+  }
+
+  /**
+   * Issue #12519: a row rebuilt from the leader's JSON is plain data whatever it stood for there, so the gRPC service cannot tell
+   * the record it was (its {@code @type} column) from a local projection with a column of that name, except by the mark this
+   * method puts on every row it builds.
+   */
+  @Test
+  void parseResultSetFromJsonMarksEveryRowItBuilds() {
+    final String json = "{\"result\":[{\"@rid\":\"#1:0\",\"@type\":\"P\",\"@cat\":\"v\",\"name\":\"a\"},{\"name\":\"b\"},42]}";
+
+    final ResultSet rs = RaftReplicatedDatabase.parseResultSetFromJson(json);
+    final List<Result> results = new ArrayList<>();
+    while (rs.hasNext())
+      results.add(rs.next());
+
+    assertThat(results).hasSize(3);
+    for (final Result result : results) {
+      assertThat(result.isElement()).isFalse();
+      assertThat(result.getMetadata(ResultInternal.FORWARDED_ROW_METADATA)).isEqualTo(Boolean.TRUE);
+    }
+    assertThat((String) results.get(0).getProperty("@type")).isEqualTo("P");
   }
 
   // reconstructLeaderException tests

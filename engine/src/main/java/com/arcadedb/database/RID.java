@@ -41,19 +41,110 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
   protected final int  bucketId;
   protected final long offset;
 
+  private static final int MAX_BUCKET_DIGITS   = 9;
+  private static final int MAX_POSITION_DIGITS = 18;
+
+  /**
+   * A bucket id of another database carries the number of the database link in its high bits, so a local RID (link 0) keeps the value
+   * it always had. File ids of the target database must fit the low {@value #LINK_SHIFT} bits.
+   */
+  public static final int LINK_SHIFT      = 23;
+  public static final int MAX_LINK        = 255;
+  public static final int MAX_LINK_BUCKET = (1 << LINK_SHIFT) - 1;
+
+  /** Number of the database link of a bucket id, 0 for a local one (and for the negative ids of null and virtual RIDs). */
+  public static int linkOf(final int bucketId) {
+    return bucketId > MAX_LINK_BUCKET ? bucketId >>> LINK_SHIFT : 0;
+  }
+
+  public static int localBucketOf(final int bucketId) {
+    return bucketId > MAX_LINK_BUCKET ? bucketId & MAX_LINK_BUCKET : bucketId;
+  }
+
+  /** Takes longs, so a number that comes from a text is refused when it does not fit instead of being cut. */
+  public static int linkedBucketId(final long link, final long bucketId) {
+    if (link < 0 || link > MAX_LINK)
+      throw new IllegalArgumentException("Database link " + link + " is out of range (0-" + MAX_LINK + ")");
+    if (link > 0 && (bucketId < 0 || bucketId > MAX_LINK_BUCKET) || bucketId > Integer.MAX_VALUE)
+      throw new IllegalArgumentException("Bucket " + bucketId + " cannot be addressed through a database link");
+    return (int) link << LINK_SHIFT | (int) bucketId;
+  }
+
+  /**
+   * The number a compressed RID writes for its bucket. A local bucket id is written as it is. A linked one, whose high bits would cost
+   * 4-5 bytes, is written as the small negative {@code -((bucket << 8 | link) + 1)}: 2-3 bytes, and never -1, the null RID.
+   */
+  public static long toStoredBucketId(final int bucketId) {
+    return bucketId <= MAX_LINK_BUCKET ? bucketId : -(((long) (bucketId & MAX_LINK_BUCKET) << 8 | bucketId >>> LINK_SHIFT) + 1);
+  }
+
+  public static int fromStoredBucketId(final long stored) {
+    if (stored >= -1)
+      return (int) stored;
+    final long value = -stored - 1;
+    return (int) ((value & MAX_LINK) << LINK_SHIFT | value >>> 8);
+  }
+
   public RID(final int bucketId, final long offset) {
     this.bucketId = bucketId;
     this.offset = offset;
   }
 
   public RID(final String value) {
+    // THE CANONICAL FORM, #<bucket>:<position> WITH PLAIN ASCII DIGITS, IS READ IN PLACE: NO SUBSTRING, NO LIST, NO BOXED PARTS (A FILTER OF
+    // THOUSANDS OF RID STRINGS PAID ABOUT 370 BYTES PER RID FOR THE GENERAL PATH BELOW, TWICE). ANYTHING ELSE TAKES THE GENERAL PATH, SO
+    // THE SIGNS, THE NON-ASCII DIGITS, THE EXTRA PARTS AND EVERY WAY A STRING CAN BE MALFORMED KEEP THEIR RESULT AND THEIR EXCEPTION, WHICH IS
+    // ALWAYS AN IllegalArgumentException (NumberFormatException IS ONE)
+    final int colon = value.indexOf(':');
+    final long bucket = colon > 1 && colon <= 1 + MAX_BUCKET_DIGITS && value.charAt(0) == '#' ? plainDigits(value, 1, colon) : -1;
+    final long position = bucket >= 0 ? plainDigits(value, colon + 1, value.length()) : -1;
+    if (position >= 0) {
+      this.bucketId = (int) bucket;
+      this.offset = position;
+      return;
+    }
+
     if (!value.startsWith("#"))
       throw new IllegalArgumentException("The RID '" + value + "' is not valid");
 
     final String stripped = value.substring(1);
-    final List<String> parts = CodeUtils.split(stripped, ':', 2);
+    final List<String> parts = CodeUtils.split(stripped, ':', 3);
+    if (parts.size() == 3) {
+      this.bucketId = parseLinkedBucketId(value, parts);
+      this.offset = Long.parseLong(parts.get(2));
+      return;
+    }
+    // A TEXT WITH NO SEPARATOR OR WITH NOTHING AFTER IT ("#", "#1", "#1:") IS REFUSED AS THE MALFORMED RID IT IS. IT USED TO ESCAPE AS THE
+    // LIST'S OWN NoSuchElementException OR IndexOutOfBoundsException, WHICH NO CALLER READS AS A BAD ARGUMENT (ISSUE #14048)
+    if (parts.size() != 2)
+      throw new IllegalArgumentException("The RID '" + value + "' is not valid");
     this.bucketId = Integer.parseInt(parts.getFirst());
     this.offset = Long.parseLong(parts.get(1));
+  }
+
+  /** Numbers out of range are a NumberFormatException, as the ones of the two-part form are: the callers read it as "no such record". */
+  private static int parseLinkedBucketId(final String value, final List<String> parts) {
+    final int link = Integer.parseInt(parts.getFirst());
+    final int bucket = Integer.parseInt(parts.get(1));
+    if (link < 0 || link > MAX_LINK || link > 0 && (bucket < 0 || bucket > MAX_LINK_BUCKET))
+      throw new NumberFormatException("The RID '" + value + "' is out of range");
+    return linkedBucketId(link, bucket);
+  }
+
+  /**
+   * The value of {@code text[from, to)} when it is one to 18 plain ASCII digits (so it fits a long, and 9 of them fit an int), else -1.
+   */
+  private static long plainDigits(final String text, final int from, final int to) {
+    if (to <= from || to - from > MAX_POSITION_DIGITS)
+      return -1;
+    long value = 0;
+    for (int i = from; i < to; i++) {
+      final int digit = text.charAt(i) - '0';
+      if (digit < 0 || digit > 9)
+        return -1;
+      value = value * 10 + digit;
+    }
+    return value;
   }
 
   /**
@@ -82,8 +173,17 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
 
   public static boolean is(final String valueAsString) {
     if (valueAsString.length() > 3 && valueAsString.charAt(0) == '#') {
-      final List<String> parts = CodeUtils.split(valueAsString.substring(1), ':', 3);
-      return parts.size() == 2 && NumberUtils.isIntegerNumber(parts.getFirst()) && NumberUtils.isIntegerNumber(parts.get(1));
+      final int colon = valueAsString.indexOf(':');
+      if (colon > 1 && colon <= 1 + MAX_BUCKET_DIGITS && plainDigits(valueAsString, 1, colon) >= 0
+          && plainDigits(valueAsString, colon + 1, valueAsString.length()) >= 0)
+        return true;
+      final List<String> parts = CodeUtils.split(valueAsString.substring(1), ':', 4);
+      if (parts.size() < 2 || parts.size() > 3)
+        return false;
+      for (int i = 0; i < parts.size(); i++)
+        if (parts.size() == 3 && parts.get(i).isEmpty() || !NumberUtils.isIntegerNumber(parts.get(i)))
+          return false;
+      return true;
     }
     return false;
   }
@@ -100,7 +200,12 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
   public String toString() {
     final StringBuilder buffer = new StringBuilder(12);
     buffer.append('#');
-    buffer.append(bucketId);
+    final int link = linkOf(bucketId);
+    if (link > 0) {
+      buffer.append(link);
+      buffer.append(':');
+    }
+    buffer.append(localBucketOf(bucketId));
     buffer.append(':');
     buffer.append(offset);
     return buffer.toString();
@@ -178,7 +283,8 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
       return false;
 
     final RID o = ((Identifiable) obj).getIdentity();
-    if (bucketId != o.bucketId || offset != o.offset)
+    // A RECORD THAT WAS NOT SAVED YET IS AN Identifiable WITH NO RID
+    if (o == null || bucketId != o.bucketId || offset != o.offset)
       return false;
 
     // A negative offset means "no record": the bucket/offset pair is then a type marker rather than an address, so
@@ -193,7 +299,11 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
 
   @Override
   public int hashCode() {
-    final int base = bucketId * 31 + Long.hashCode(offset);
+    // Fibonacci hashing of the (bucket, offset) pair. The offsets of a bucket are page * 2048 + slot with a few dozen slots in use, and
+    // a HashMap picks its bin from the low bits of the hash: "bucketId * 31 + offset" left only (page mod 32) * 2048 + slot of them, so a
+    // map of one bucket's RIDs (what a full-text search builds per bucket and term) used about 3 % of its bins, most of them trees.
+    // The high half of the product depends on every bit of the offset.
+    final int base = (int) (((offset + ((long) bucketId << 40)) * 0x9E3779B97F4A7C15L) >>> 32);
     if (offset >= 0)
       return base;
     // Record-less RID: mirror equals() and fold the endpoints in, otherwise every lightweight edge of a type would

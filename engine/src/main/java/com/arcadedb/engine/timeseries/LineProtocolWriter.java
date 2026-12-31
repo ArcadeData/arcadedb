@@ -101,9 +101,8 @@ public final class LineProtocolWriter {
   }
 
   /**
-   * Escapes a measurement name, tag key, tag value or field key. {@link LineProtocolParser} decodes any
-   * {@code \x} back to {@code x}, so backslash-escaping the four characters that would otherwise terminate the
-   * token round-trips exactly.
+   * Escapes a measurement name, tag key, tag value or field key. {@link LineProtocolParser} removes a backslash
+   * before the same four characters and keeps it before any other, so the token round-trips exactly.
    */
   private static void escapeKey(final StringBuilder out, final String value) {
     for (int i = 0; i < value.length(); i++) {

@@ -185,6 +185,14 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
    */
   private final    SessionPartialCommitInterceptor                   partialCommitInterceptor =
       new SessionPartialCommitInterceptor(this);
+  /**
+   * The packed array negotiation (issue #11714): asks for {@code float[]} / {@code double[]} results packed, and learns from
+   * the responses whether the server decodes packed requests, which an older one reads as nulls. Applied in
+   * {@link #rebuildStubs()} for the reason {@link #partialCommitInterceptor} is, but one per channel generation: what the
+   * server behind one channel announced says nothing about the server a reconnect reaches, so a new channel starts with
+   * lists, and a call of the replaced channel that answers late only informs the instance nothing reads any more.
+   */
+  private          PackedArraysNegotiationInterceptor                packedArrays;
 
   public RemoteGrpcDatabase(final RemoteGrpcServer remoteGrpcServer, final String server, final int grpcPort,
                             final int httpPort,
@@ -217,8 +225,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
    * single place a subclass customises stub construction.
    */
   private ArcadeDbServiceGrpc.ArcadeDbServiceBlockingV2Stub blockingStub() {
-    if (stubChannelGeneration != remoteGrpcServer.channelGeneration())
-      rebuildStubs();
+    followChannelGeneration();
     return blockingStub;
   }
 
@@ -234,9 +241,13 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
 
   /** @see #blockingStub() */
   private ArcadeDbServiceGrpc.ArcadeDbServiceStub asyncStub() {
+    followChannelGeneration();
+    return asyncStub;
+  }
+
+  private void followChannelGeneration() {
     if (stubChannelGeneration != remoteGrpcServer.channelGeneration())
       rebuildStubs();
-    return asyncStub;
   }
 
   /**
@@ -246,12 +257,25 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
    */
   private void rebuildStubs() {
     final long generation = remoteGrpcServer.channelGeneration();
+    // #11714: a new channel may reach another server, so the negotiation starts over with it
+    packedArrays = new PackedArraysNegotiationInterceptor();
     // #8134: the partial-commit interceptor is attached HERE rather than inside createBlockingStub() /
     // createAsyncStub(), which exist to be overridden - a subclass customising stub construction would
     // otherwise drop the guard and silently go back to replaying a block whose earlier half is durable.
-    blockingStub = createBlockingStub().withInterceptors(partialCommitInterceptor);
-    asyncStub = createAsyncStub().withInterceptors(partialCommitInterceptor);
+    blockingStub = createBlockingStub().withInterceptors(partialCommitInterceptor, packedArrays);
+    asyncStub = createAsyncStub().withInterceptors(partialCommitInterceptor, packedArrays);
     stubChannelGeneration = generation;
+  }
+
+  /**
+   * Whether this database sends a {@code float[]} / {@code double[]} packed: only once a response on the CURRENT channel
+   * announced that its server decodes the packed kinds (issue #11714), lists until then. Called while a request is being
+   * encoded, so it follows a channel change first, as {@link #blockingStub()} does when the request is sent: an answer the
+   * replaced channel gave must not decide the encoding of the first request on the new one.
+   */
+  boolean sendsPackedArrays() {
+    followChannelGeneration();
+    return packedArrays.serverDecodesPackedArrays();
   }
 
   /**
@@ -1187,7 +1211,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
             // Create QueryBatch with Results instead of Records
             // FACETS queries: the facets ride on the terminal batch only, which is yielded even when it holds no records
             nextBatch = new QueryBatch(convertedResults, totalInBatch, qr.getRunningTotalEmitted(),
-                qr.getIsLastBatch(), qr.hasFacets() ? FacetProtocol.fromProto(qr.getFacets(), ProtoUtils::fromGrpcValue) : null);
+                qr.getIsLastBatch(), qr.hasFacets() ? FacetProtocol.fromProto(qr.getFacets(), RemoteGrpcDatabase.this::grpcValueToObject) : null);
 
             if (qr.getIsLastBatch()) {
               drained = true;
@@ -1389,7 +1413,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
   }
 
   public boolean updateRecord(String rid, Record dbRecord, long timeoutMs) {
-    GrpcRecord record = ProtoUtils.toProtoRecord(dbRecord);
+    GrpcRecord record = ProtoUtils.toProtoRecord(dbRecord, sendsPackedArrays());
     return updateRecordFull(rid, record, timeoutMs);
   }
 
@@ -2075,15 +2099,15 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
   // Domain Record (storage) -> GrpcRecord
   private GrpcRecord toProtoRecordFromDbRecord(Record rec) {
     // Use ProtoUtils for proper conversion
-    GrpcRecord out = ProtoUtils.toProtoRecord(rec);
+    GrpcRecord out = ProtoUtils.toProtoRecord(rec, sendsPackedArrays());
     if (LogManager.instance().isLoggable(this, Level.FINE))
       LogManager.instance().log(this, Level.FINE, "CLIENT toProtoRecordFromDbRecord: %s", summarize(out));
     return out;
   }
 
-  // Convert Java object -> GrpcValue (extend as needed)
-  private GrpcValue objectToGrpcValue(Object v) {
-    return ProtoUtils.toGrpcValue(v);
+  // Convert Java object -> GrpcValue, a float[] / double[] packed only for a server that announced it decodes it
+  GrpcValue objectToGrpcValue(final Object v) {
+    return ProtoUtils.toGrpcValue(v, sendsPackedArrays());
   }
 
   public DatabaseCredentials buildCredentials() {
@@ -2252,19 +2276,21 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     // the cheap tests first: the schema answers a miss with a reload from the server, so it is asked only for a map shaped like a
     // record, and once per response for a type it does not have
     final Object rid = map.get(Property.RID_PROPERTY);
-    if (!isRid(rid) || !(map.get(Property.TYPE_PROPERTY) instanceof String typeName) || absentTypes.contains(typeName))
+    if (!isRid(rid) || !(map.get(Property.TYPE_PROPERTY) instanceof String typeName) || (absentTypes.contains(typeName) && !RemoteImmutableDocument.isLinked(rid)))
       return null;
 
     final Object propertyTypes = map.get(Property.PROPERTY_TYPES_PROPERTY);
     if (propertyTypes != null && !(propertyTypes instanceof String))
       return null;
 
-    if (!getSchema().existsType(typeName)) {
+    // Not asked for a record of a linked database (issue #15819): its type is not in the schema of this one, and @cat tells what it is
+    final boolean linked = RemoteImmutableDocument.isLinked(rid);
+    if (!linked && !getSchema().existsType(typeName)) {
       absentTypes.add(typeName);
       return null;
     }
 
-    final String cat = map.get(Property.CAT_PROPERTY) instanceof String c ? c : mapRecordType(typeName);
+    final String cat = map.get(Property.CAT_PROPERTY) instanceof String c ? c : linked ? null : mapRecordType(typeName);
     if (cat == null)
       return null;
 
@@ -2297,12 +2323,10 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     if (!(value instanceof String text) || !RID.is(text))
       return false;
 
-    final int colon = text.indexOf(':');
     try {
-      Integer.parseInt(text, 1, colon, 10);
-      Long.parseLong(text, colon + 1, text.length(), 10);
+      new RID(text);
       return true;
-    } catch (final NumberFormatException e) {
+    } catch (final IllegalArgumentException e) {
       return false;
     }
   }
@@ -2330,7 +2354,8 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     // trusting the wire for the category must not remove that safety net. Checked once, up front, so the
     // @cat-absent fallback below can reuse the confirmed type instead of resolving it a second time.
     final String typeName = grpcRecord.getType();
-    if (typeName.isEmpty() || !getSchema().existsType(typeName))
+    // Not asked for a record of a linked database (issue #15819): its type is not in the schema of this one
+    if (typeName.isEmpty() || (!RemoteImmutableDocument.isLinked(grpcRecord.getRid()) && !getSchema().existsType(typeName)))
       return null;
 
     final GrpcValue catFromGrpcRecord = grpcRecord.getPropertiesMap().get("@cat");
@@ -2373,8 +2398,9 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     return grpcParams;
   }
 
-  private Object grpcValueToObject(final GrpcValue grpcValue) {
-    Object out = ProtoUtils.fromGrpcValue(grpcValue);
+  /** A value of a response, its links bound to this database (issue #12603). */
+  Object grpcValueToObject(final GrpcValue grpcValue) {
+    Object out = ProtoUtils.fromGrpcValue(grpcValue, this);
     if (LogManager.instance().isLoggable(this, Level.FINE))
       LogManager.instance()
           .log(this, Level.FINE, "CLIENT decode grpcValueToObject: %s -> %s", summarize(grpcValue), summarize(out));
@@ -2470,6 +2496,8 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
       case BYTES_VALUE -> "BYTES[" + v.getBytesValue().size() + "]";
       case TIMESTAMP_VALUE -> "TIMESTAMP";
       case LIST_VALUE -> "LIST[" + v.getListValue().getValuesCount() + "]";
+      case FLOAT_ARRAY_VALUE -> "FLOAT_ARRAY[" + v.getFloatArrayValue().getValuesCount() + "]";
+      case DOUBLE_ARRAY_VALUE -> "DOUBLE_ARRAY[" + v.getDoubleArrayValue().getValuesCount() + "]";
       case MAP_VALUE -> "MAP[" + v.getMapValue().getEntriesCount() + "]";
       case EMBEDDED_VALUE -> "EMBEDDED";
       case LINK_VALUE -> "LINK(" + v.getLinkValue().getRid() + ")";

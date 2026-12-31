@@ -19,12 +19,19 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.database;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.graph.StripedEdgeList;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.InternalBucketNaming;
 import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.IntHashSet;
 
 import java.util.ArrayList;
@@ -58,15 +65,17 @@ public class LocalTransactionExplicitLock implements TransactionExplicitLock {
 
   @Override
   public LocalTransactionExplicitLock bucket(final String bucketName) {
-    bucketNames.add(bucketName);
+    // Collected first: a bucket the user may not write leaves nothing behind in this request, so a caller that catches the refusal
+    // can go on naming other buckets and types on it
     collectBucketFileIds(bucketName);
+    bucketNames.add(bucketName);
     return this;
   }
 
   @Override
   public LocalTransactionExplicitLock type(final String typeName) {
-    typeNames.add(typeName);
     collectTypeFileIds(typeName);
+    typeNames.add(typeName);
     return this;
   }
 
@@ -107,9 +116,13 @@ public class LocalTransactionExplicitLock implements TransactionExplicitLock {
 
   private void collectBucketFileIds(final String bucketName) {
     final Bucket bucket = transactionContext.getDatabase().getSchema().getBucketByName(bucketName);
-    addNonNegative(bucket.getFileId());
     final DocumentType associatedType = transactionContext.getDatabase().getSchema().getInvolvedTypeByBucketId(bucket.getFileId());
+    final SecurityDatabaseUser user = SecurityHelper.currentUser(transactionContext.getDatabase());
+    if (user != null && !canWriteFile(user, bucket.getFileId()))
+      throw refusal(user, associatedType != null ? "type '" + associatedType.getName() + "'" : "bucket '" + bucketName + "'");
+    addNonNegative(bucket.getFileId());
     addExternalBucketOf(associatedType, bucket.getFileId());
+    addVertexCompanionsOf(bucket);
     if (associatedType != null)
       for (final var typeIndex : associatedType.getAllIndexes(true))
         for (final IndexInternal idx : typeIndex.getIndexesOnBuckets())
@@ -119,6 +132,11 @@ public class LocalTransactionExplicitLock implements TransactionExplicitLock {
   private void collectTypeFileIds(final String typeName) {
     final DocumentType type = transactionContext.getDatabase().getSchema().getType(typeName);
 
+    // Before anything is collected: the lock takes the files of the type and of every subtype
+    final SecurityDatabaseUser user = SecurityHelper.currentUser(transactionContext.getDatabase());
+    if (user != null)
+      checkWriteGrantsPolymorphic(user, type, new HashSet<>());
+
     // Lock all indexes for this type
     for (final var typeIndex : type.getAllIndexes(true))
       for (final IndexInternal idx : typeIndex.getIndexesOnBuckets())
@@ -127,12 +145,52 @@ public class LocalTransactionExplicitLock implements TransactionExplicitLock {
     // Lock all currently involved buckets for this type and for every subtype: locking a type locks its subtypes' records,
     // and with them every file a subtype writes on their behalf - its primary buckets, their paired external buckets, the
     // edge-list buckets of its vertices and the stripe pool of its promoted ones. Taking only the subtypes' primary buckets
-    // failed the commit of any edge appended to a subtype vertex under the parent's lock (issue #9780)
+    // failed the commit of any edge appended to a subtype vertex under the parent's lock (issue #9780). A pool that does not
+    // exist yet is not here: the promotion that creates it, or finds it created since, takes it into the lock (issue #15542)
     collectInvolvedBucketsPolymorphic(type, new HashSet<>());
 
     LogManager.instance().log(this, Level.FINE,
       "Explicit lock for type '%s' will lock %d bucket files (threadId=%d)",
       typeName, filesToLock.size(), Thread.currentThread().threadId());
+  }
+
+  /**
+   * The lock takes the files a write to the type touches, so it is for a user who may write them: a create, an update or a delete
+   * grant on each primary bucket of the type and of its subtypes. The files that follow a primary bucket - its paired external
+   * bucket, the edge-list buckets, the files of the indexes - carry the grants of the type, or none of their own.
+   */
+  private void checkWriteGrantsPolymorphic(final SecurityDatabaseUser user, final DocumentType type, final Set<String> visited) {
+    if (!visited.add(type.getName()))
+      return;
+
+    final List<Integer> bucketIds = type.getBucketIds(false);
+    if (bucketIds.isEmpty()) {
+      // A type with no bucket of its own (a time series) is gated by name
+      if (!canWriteType(user, type.getName()))
+        throw refusal(user, "type '" + type.getName() + "'");
+    } else
+      for (int i = 0; i < bucketIds.size(); i++)
+        if (!canWriteFile(user, bucketIds.get(i)))
+          throw refusal(user, "type '" + type.getName() + "'");
+
+    for (final DocumentType subType : type.getSubTypes())
+      checkWriteGrantsPolymorphic(user, subType, visited);
+  }
+
+  private static boolean canWriteFile(final SecurityDatabaseUser user, final int fileId) {
+    return user.requestAccessOnFile(fileId, SecurityDatabaseUser.ACCESS.CREATE_RECORD) || //
+        user.requestAccessOnFile(fileId, SecurityDatabaseUser.ACCESS.UPDATE_RECORD) || //
+        user.requestAccessOnFile(fileId, SecurityDatabaseUser.ACCESS.DELETE_RECORD);
+  }
+
+  private static boolean canWriteType(final SecurityDatabaseUser user, final String typeName) {
+    return user.requestAccessOnType(typeName, SecurityDatabaseUser.ACCESS.CREATE_RECORD) || //
+        user.requestAccessOnType(typeName, SecurityDatabaseUser.ACCESS.UPDATE_RECORD) || //
+        user.requestAccessOnType(typeName, SecurityDatabaseUser.ACCESS.DELETE_RECORD);
+  }
+
+  private static SecurityException refusal(final SecurityDatabaseUser user, final String resource) {
+    return new SecurityException("User '" + user.getName() + "' is not allowed to create, update or delete records on " + resource);
   }
 
   private void collectInvolvedBucketsPolymorphic(final DocumentType type, final Set<String> visited) {
@@ -155,6 +213,31 @@ public class LocalTransactionExplicitLock implements TransactionExplicitLock {
       if (externalBucketId != null)
         addNonNegative(externalBucketId);
     }
+  }
+
+  /**
+   * A write of a vertex of a primary vertex bucket writes its edge lists too: the edge-list buckets of that bucket and, for a
+   * vertex promoted to a super-node, the stripe pool of its type, as a {@code LOCK TYPE} takes them for the whole type (issues
+   * #9780, #15542). Without them an edge created from or to a vertex of the locked bucket failed the commit-time lock coverage
+   * check. A pool that does not exist yet is taken by the promotion that creates it.
+   */
+  private void addVertexCompanionsOf(final Bucket bucket) {
+    final Schema schema = transactionContext.getDatabase().getSchema();
+    if (!(schema.getTypeByBucketId(bucket.getFileId()) instanceof VertexType vertexType))
+      return;
+
+    addBucketIfExists(schema, InternalBucketNaming.outEdgesBucketName(bucket.getName()));
+    addBucketIfExists(schema, InternalBucketNaming.inEdgesBucketName(bucket.getName()));
+    for (final Bucket stripe : StripedEdgeList.getStripePool(schema, vertexType.getName(),
+        transactionContext.getDatabase().getConfiguration().getValueAsInteger(GlobalConfiguration.GRAPH_SUPERNODE_STRIPES)))
+      if (stripe != null)
+        addNonNegative(stripe.getFileId());
+  }
+
+  private void addBucketIfExists(final Schema schema, final String bucketName) {
+    final Bucket bucket = schema.getBucketByNameIfExists(bucketName);
+    if (bucket != null)
+      addNonNegative(bucket.getFileId());
   }
 
   private void addNonNegative(final int fileId) {

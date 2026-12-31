@@ -75,13 +75,14 @@ public class ArcadeEdge extends ArcadeElement<com.arcadedb.graph.Edge> implement
   public <V> Property<V> property(final String key, final V value) {
     ElementHelper.validateProperty(key, value);
     ArcadeProperty.validateValue(value);
+    final Object stored = ArcadeProperty.storedForm(value);
     this.graph.tx().readWrite();
     checkNotRemoved();
 
     final MutableEdge mutableElement = baseElement.modify();
     // The key and value come from the traversal, not from the record read: no stale-read refusal (#8610, #8707)
     mutableElement.clearBasedOnStaleRead();
-    mutableElement.set(key, value);
+    mutableElement.set(key, graph.storedValue(stored));
     mutableElement.save();
 
     if (mutableElement != baseElement)
@@ -115,8 +116,9 @@ public class ArcadeEdge extends ArcadeElement<com.arcadedb.graph.Edge> implement
           props.add(new ArcadeProperty<>(this, p, value));
       }
     } else {
-      props = new ArrayList<>(propertyKeys.length);
-      for (final String p : propertyKeys) {
+      final String[] keys = distinctKeys(propertyKeys);
+      props = new ArrayList<>(keys.length);
+      for (final String p : keys) {
         final V value = (V) baseElement.get(p);
         if (value != null)
           props.add(new ArcadeProperty<>(this, p, value));

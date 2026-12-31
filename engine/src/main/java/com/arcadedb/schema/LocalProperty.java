@@ -30,6 +30,8 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.*;
+import java.util.function.BiConsumer;
+import java.util.function.LongSupplier;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -51,8 +53,26 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   // see keepUnrestoredAttributes(): null on every property the load restored whole
   private volatile JSONObject unrestoredAttributes;
 
+  // The sequences TransactionManager#constraintDeclared gave the declaration of this property and the last MANDATORY, NOTNULL, MIN, MAX or
+  // REGEXP set on it (issue #14770), 0 when that was before the database was opened. Written under the schema's write lock
+  private volatile long declaredAt;
+  private volatile long constrainedAt;
+
   public LocalProperty(final LocalDocumentType owner, final String name, final Type type) {
     super(owner, name, type, owner.schema.dictionaryIdOfPropertyName(name));
+  }
+
+  private LocalProperty(final LocalDocumentType owner, final String name, final Type type, final int id) {
+    super(owner, name, type, id);
+  }
+
+  /**
+   * Resolved on demand when the schema was read while the dictionary did not hold the name (issue #16334): the replicated log, or
+   * the first record that uses the property, adds it later.
+   */
+  @Override
+  public int getId() {
+    return id >= 0 ? id : owner.getSchema().getEmbedded().getDictionary().getIdByName(name, false);
   }
 
   /**
@@ -73,6 +93,103 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   }
 
   /**
+   * Called once the property is visible in its type. The transactions still open that wrote records of the type cannot be seen from here:
+   * each of them holds what it wrote to this declaration at its commit (issue #14770). Nothing to do while the schema is read from its
+   * file, see {@link #takeDeclarationSequences}.
+   */
+  void declared() {
+    if (!owner.getSchema().getEmbedded().isReadingFromFile())
+      declaredAt = nextDeclarationSequence();
+  }
+
+  /** As {@link #declared()}, for a constraint set on the property. One taken away asks nothing of the open transactions. */
+  private void constrained(final boolean set) {
+    if (set && !owner.getSchema().getEmbedded().isReadingFromFile())
+      constrainedAt = nextDeclarationSequence();
+  }
+
+  private long nextDeclarationSequence() {
+    return ((DatabaseInternal) owner.getSchema().getEmbedded().getDatabase()).getTransactionManager().constraintDeclared();
+  }
+
+  /** The sequence of the declaration of this property, see {@code TransactionManager#constraintDeclared()}. */
+  public long getDeclaredAt() {
+    return declaredAt;
+  }
+
+  /** The sequence of the last constraint set on this property, see {@code TransactionManager#constraintDeclared()}. */
+  public long getConstrainedAt() {
+    return constrainedAt;
+  }
+
+  /** Whether a value this property admits is one {@code previous}, its instance before a schema reload, can refuse, or the reverse. */
+  boolean declaresOtherThan(final LocalProperty previous) {
+    return previous == null || isOfAnotherKind(previous) || isConstrainedUnlike(previous);
+  }
+
+  /**
+   * Takes over what {@code previous}, the instance of this property a schema reload replaces, knows of its declaration, and gives
+   * {@code sequence} to what the reload changed: a replica receives a schema change this way (issue #14770).
+   */
+  void takeDeclarationSequences(final LocalProperty previous, final long sequence) {
+    declaredAt = previous == null || isOfAnotherKind(previous) ? sequence : previous.declaredAt;
+    constrainedAt = previous == null || isConstrainedUnlike(previous) ? sequence : previous.constrainedAt;
+  }
+
+  private boolean isOfAnotherKind(final LocalProperty previous) {
+    return type != previous.type || !Objects.equals(ofType, previous.ofType);
+  }
+
+  private boolean isConstrainedUnlike(final LocalProperty previous) {
+    return mandatory != previous.mandatory || notNull != previous.notNull || !Objects.equals(min, previous.min)
+        || !Objects.equals(max, previous.max) || !Objects.equals(getRegexp(), previous.getRegexp());
+  }
+
+  /** @param documentGrowth see the method of the same argument in {@link LocalSchema} */
+  private void publish(final Runnable change, final LongSupplier documentGrowth) {
+    owner.getSchema().getEmbedded().recordChange(change, documentGrowth);
+  }
+
+  /** What replacing a text attribute adds to the schema document. Either text is {@code null} when the attribute is not set. */
+  private static long growthOfText(final String text, final String previous) {
+    return SchemaValueSize.of(text) - SchemaValueSize.of(previous);
+  }
+
+  /** What replacing the default {@code previous} by {@code replacement} adds to the schema document. */
+  private static long growthOfDefault(final DefaultValue replacement, final DefaultValue previous) {
+    return SchemaValueSize.ofEntry("default", definedValue(replacement)) + SchemaValueSize.ofEntry(DEFAULT_CREATOR, replacement.creator())
+        - SchemaValueSize.ofEntry("default", definedValue(previous)) - SchemaValueSize.ofEntry(DEFAULT_CREATOR, previous.creator());
+  }
+
+  private static Object definedValue(final DefaultValue value) {
+    return value.value() == DEFAULT_NOT_SET ? null : value.value();
+  }
+
+  /**
+   * Refuses, naming it, a default or a custom value the schema would not accept again (one a database already held, see
+   * {@link SchemaValueSize}), or a schema document with no room for it: asked before the property is dropped to be created again from
+   * its declaration.
+   */
+  public void requireValuesCanBeSetAgain() {
+    SchemaValueSize.requireWithinLimit("the default value of property '" + owner.getName() + "." + name + "'", null,
+        definedValue(defaultValue), null);
+    for (final Map.Entry<String, Object> entry : custom.entrySet())
+      requireCustomValueSize(entry.getKey(), entry.getValue(), null);
+    owner.getSchema().getEmbedded().requireRoomInDocument(2L * SchemaDocumentSize.PROPERTY_SIZE + SchemaValueSize.of(name));
+  }
+
+  private void requireDefaultValueSize(final Object value) {
+    if (!owner.getSchema().getEmbedded().isReadingFromFile() && value != DEFAULT_NOT_SET)
+      SchemaValueSize.requireWithinLimit("the default value of property '" + owner.getName() + "." + name + "'", null, value,
+          definedValue(this.defaultValue));
+  }
+
+  private void requireCustomValueSize(final String key, final Object value, final Object previous) {
+    SchemaValueSize.requireWithinLimit("the custom value '" + key + "' of property '" + owner.getName() + "." + name + "'", key, value,
+        previous);
+  }
+
+  /**
    * A {@link Property} object outlives the DROP PROPERTY that removed it, so a caller can hold one that the type no
    * longer declares. Writing a default through such a handle would put the dropped name back into the type's
    * default-property cache and break the next record create - issue #6799 reached from the other side. Identity and
@@ -84,8 +201,33 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
           + "' because the property is no longer declared in the type");
   }
 
+  /** Whoever sets a default is its creator, also when the value does not change: see {@link DefaultValue#creator}. */
   @Override
   public Property setDefaultValue(final Object defaultValue) {
+    return setDefaultValue(defaultValue, CreatorScope.current(owner.getSchema().getEmbedded().getDatabase()), false);
+  }
+
+  /**
+   * Sets the default of a property created again from the declaration {@code declared} (a change of its type): it keeps the creator it
+   * has there, none included, whoever runs the statement.
+   */
+  public Property setDefaultValueOf(final Property declared, final Object defaultValue) {
+    return setDefaultValue(defaultValue, declared.toJSON().getString(DEFAULT_CREATOR, null), false);
+  }
+
+  /** Sets the default the schema file holds, with the creator it holds. */
+  Property restoreDefaultValue(final Object defaultValue, final String creator) {
+    return setDefaultValue(defaultValue, creator, true);
+  }
+
+  /** Whether the default runs with the permissions of a creator (see {@link DefaultValue#runsAsCreator}) and none is recorded. */
+  boolean isDefaultWithoutCreator() {
+    final DefaultValue current = defaultValue;
+    return current.runsAsCreator() && !CreatorScope.isRecorded(current.creator());
+  }
+
+  /** @param restored whether the schema file is read: the creator is kept as it is there, even for a default that needs none */
+  private Property setDefaultValue(final Object defaultValue, final String creator, final boolean restored) {
     checkForSchemaMutation();
     final LocalDocumentType ownerType = (LocalDocumentType) owner;
 
@@ -112,6 +254,11 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
               + "': " + e.getMessage(), e);
     }
 
+    // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
+    if (!owner.getSchema().getEmbedded().isReadingFromFile() && SchemaValueNesting.isTooDeep(convertedValue))
+      throw SchemaValueNesting.refusal("the default value of property '" + owner.getName() + "." + name + "'");
+    requireDefaultValueSize(convertedValue);
+
     if (convertedValue != DEFAULT_NOT_SET && Property.fillsInAValue(convertedValue))
       checkTimeSeriesAttributeHonoured("DEFAULT", "no write path of a TIMESERIES type fills in an absent column: the line protocol, "
           + "gRPC and Prometheus remote write store an absent value as null, and so does INSERT");
@@ -121,8 +268,14 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     // by an earlier release is loaded without validation, so re-setting one to the same invalid text is the one case
     // where new == old and the caller still has to be told it is invalid.
     final Expression compiled = compileDefaultValue(convertedValue, database);
+    final boolean runsCode = runsCode(compiled);
+    final DefaultValue candidate = new DefaultValue(convertedValue, compiled, runsCode, runsCode || restored ? creator : null);
+    // fails fast, before the write lock is taken and whether or not the value changed; the check that counts is repeated under it
+    requireDefaultWithin(candidate, min, max, usableRegexp());
 
-    if (!Objects.equals(this.defaultValue.value(), convertedValue)) {
+    // One set again as it is by another user has a new creator, which is how a default whose creator was dropped is put right
+    final DefaultValue previous = this.defaultValue;
+    if (!Objects.equals(previous.value(), convertedValue) || !Objects.equals(previous.creator(), candidate.creator())) {
       // The property's own default and the owner type's default-property cache are two views of one fact, and the
       // other statement that changes them, DROP PROPERTY, mutates both under the schema write lock (recordFileChanges).
       // Publishing them outside that lock let a concurrent DROP PROPERTY on the same type interleave between the two
@@ -143,14 +296,28 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         if (convertedValue != DEFAULT_NOT_SET && Property.fillsInAValue(convertedValue))
           ownerType.checkNoLightweightEdgeTypeBelow(this, "default-valued");
 
+        // and again under the write lock, against the bounds and the pattern as they are now: a concurrent ALTER PROPERTY of
+        // one of them checked itself against the default this one replaces (#9976, #14482)
+        requireDefaultWithin(candidate, min, max, usableRegexp());
+        requireDefaultValueSize(convertedValue);
+
         // One publication, so no reader can see the new value with the old (or no) compiled expression.
-        this.defaultValue = new DefaultValue(convertedValue, compiled);
+        this.defaultValue = candidate;
         ownerType.setPropertyHasDefault(name, convertedValue != DEFAULT_NOT_SET);
         return null;
-      });
+      }, () -> growthOfDefault(candidate, this.defaultValue));
     }
     forgetUnrestoredAttribute("default");
     return this;
+  }
+
+  /**
+   * The REGEXP a default can be checked against: none when the stored schema carries a pattern that does not compile, which
+   * every write of the property reports already.
+   */
+  private String usableRegexp() {
+    final Regexp current = regexp;
+    return current != null && current.compiled() != null ? current.source() : null;
   }
 
   @Override
@@ -159,21 +326,41 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     final boolean changed = !Objects.equals(this.ofType, ofType);
     if (changed) {
       final LocalSchema schema = (LocalSchema) owner.getSchema();
-      String resolved = ofType;
-      if (type == Type.LIST || type == Type.MAP) {
-        // a scalar is normalised whenever it is set, the load included: the load depends on it
-        if (Type.getTypeByName(ofType) != null)
-          resolved = ofType.toUpperCase(Locale.ENGLISH);
-        else
-          checkOfTypeExists(schema, ofType);
-      } else if (type == Type.LINK || type == Type.EMBEDDED)
-        checkOfTypeExists(schema, ofType);
-
-      final String newOfType = resolved;
-      publish(() -> this.ofType = newOfType);
+      final String newOfType = resolveOfType(schema, owner.getName(), name, type, ofType);
+      publish(() -> {
+        // Inside the schema frame, which the hierarchy walk needs: a declaration of the name elsewhere in the hierarchy keeps its OF
+        // type, so the two cannot drift apart (issue #12732). The load restores what the file says
+        if (!schema.isReadingFromFile() && owner instanceof LocalDocumentType localOwner) {
+          final Property otherKind = localOwner.findDeclarationOfAnotherKind(name, type, newOfType, this);
+          if (otherKind != null)
+            throw new SchemaException("Cannot set the OF type of the property '" + owner.getName() + "." + name + "' to " + newOfType
+                + LocalDocumentType.otherKindReason(otherKind));
+        }
+        this.ofType = newOfType;
+      }, () -> growthOfText(newOfType, this.ofType));
     }
     forgetUnrestoredAttribute("of");
     return this;
+  }
+
+  /**
+   * Validates and normalises the OF of a property of {@code type} named {@code ownerName.propertyName}, returning the value to store.
+   * Static, and not tied to a property instance, so that {@code CREATE PROPERTY} can refuse an OF naming no type BEFORE it builds the
+   * property: the constructor registers the property name in the dictionary, which commits a transaction of its own, and on a Raft
+   * leader that commit is a change the session's refusal then leaves on this node only (issue #12958).
+   */
+  static String resolveOfType(final LocalSchema schema, final String ownerName, final String propertyName, final Type type,
+      final String ofType) {
+    String resolved = ofType;
+    if (type == Type.LIST || type == Type.MAP) {
+      // a scalar is normalised whenever it is set, the load included: the load depends on it
+      if (Type.getTypeByName(ofType) != null)
+        resolved = ofType.toUpperCase(Locale.ENGLISH);
+      else
+        checkOfTypeExists(schema, ownerName, propertyName, type, ofType);
+    } else if (type == Type.LINK || type == Type.EMBEDDED)
+      checkOfTypeExists(schema, ownerName, propertyName, type, ofType);
+    return resolved;
   }
 
   /**
@@ -183,19 +370,20 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
    * exemption and the LIST/MAP branch did not, so one LIST OF a dropped type aborted the load of every property after it
    * (issue #11301).
    */
-  private void checkOfTypeExists(final LocalSchema schema, final String ofType) {
+  private static void checkOfTypeExists(final LocalSchema schema, final String ownerName, final String propertyName, final Type type,
+      final String ofType) {
     if (schema.existsType(ofType))
       return;
 
     if (!schema.isSchemaLoaded()) {
       if (schema.isReadingFromFile())
-        LogManager.instance().log(this, Level.WARNING,
+        LogManager.instance().log(LocalProperty.class, Level.WARNING,
             "Property '%s.%s' is declared %s OF '%s', a type the schema does not define: a record or document stored in the "
-                + "property is refused until the type exists again", owner.getName(), name, type, ofType);
+                + "property is refused until the type exists again", ownerName, propertyName, type, ofType);
       return;
     }
 
-    throw new SchemaException("Error on set property " + owner.getName() + "." + name + " " + type + " type to '" + ofType
+    throw new SchemaException("Error on set property " + ownerName + "." + propertyName + " " + type + " type to '" + ofType
         + "' because the type is not defined");
   }
 
@@ -263,6 +451,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         if (mandatory)
           ((LocalDocumentType) owner).checkNoLightweightEdgeTypeBelow(this, "MANDATORY");
         this.mandatory = mandatory;
+        constrained(mandatory);
       });
     forgetUnrestoredAttribute("mandatory");
     return this;
@@ -276,7 +465,10 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     checkForSchemaMutation();
     final boolean changed = !Objects.equals(this.notNull, notNull);
     if (changed)
-      publish(() -> this.notNull = notNull);
+      publish(() -> {
+        this.notNull = notNull;
+        constrained(notNull);
+      });
     forgetUnrestoredAttribute("notNull");
     return this;
   }
@@ -317,7 +509,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
           this.external = external;
           localOwner.ownExternalPropertyCount.decrementAndGet();
         }
-      });
+      }, () -> external ? localOwner.sizeOfMissingExternalBuckets() : 0L);
     }
     forgetUnrestoredAttribute("external");
     return this;
@@ -352,11 +544,17 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     final boolean changed = !Objects.equals(this.max, max);
     if (changed) {
       checkBound(max, "Maximum");
+      // only the bound being set is asked: clearing it asks nothing, and a MIN an older release let disagree with the default
+      // does not stand in the way of changing the MAX (#14482)
+      requireDefaultWithin(defaultValue, null, max, null);
       publish(() -> {
-        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976)
+        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976), or of
+        // the default it is checked against
         checkBound(max, "Maximum");
+        requireDefaultWithin(defaultValue, null, max, null);
         this.max = max;
-      });
+        constrained(max != null);
+      }, () -> growthOfText(max, this.max));
     }
     forgetUnrestoredAttribute("max");
     return this;
@@ -368,11 +566,16 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     final boolean changed = !Objects.equals(this.min, min);
     if (changed) {
       checkBound(min, "Minimum");
+      // only the bound being set is asked, as in setMax
+      requireDefaultWithin(defaultValue, min, null, null);
       publish(() -> {
-        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976)
+        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976), or of
+        // the default it is checked against
         checkBound(min, "Minimum");
+        requireDefaultWithin(defaultValue, min, null, null);
         this.min = min;
-      });
+        constrained(min != null);
+      }, () -> growthOfText(min, this.min));
     }
     forgetUnrestoredAttribute("min");
     return this;
@@ -423,12 +626,19 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       final Class<?> heldWhenChecked = type.getJavaImplementation(database);
       checkRegexp(regexp);
       final Regexp compiled = Regexp.of(regexp);
+      // only the pattern being set is asked, as in setMax, and only one that compiles: an invalid one is refused above, or
+      // warned about when it comes from the stored schema
+      final String usable = compiled != null && compiled.compiled() != null ? regexp : null;
+      requireDefaultWithin(defaultValue, null, null, usable);
       publish(() -> {
         // a concurrent ALTER DATABASE may have changed that class meanwhile, and only takes effect under this lock (#9976)
         if (type.getJavaImplementation(database) != heldWhenChecked)
           checkRegexp(regexp);
+        // and so may the default the pattern is checked against
+        requireDefaultWithin(defaultValue, null, null, usable);
         this.regexp = compiled;
-      });
+        constrained(compiled != null);
+      }, () -> growthOfText(regexp, getRegexp()));
     }
     forgetUnrestoredAttribute("regexp");
     return this;
@@ -533,6 +743,9 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   public Object setCustomValue(final String key, final Object value) {
     checkForSchemaMutation();
     checkTimeSeriesRoleNotCustomised(key, value);
+    // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
+    if (!owner.getSchema().getEmbedded().isReadingFromFile() && SchemaValueNesting.isTooDeep(value))
+      throw SchemaValueNesting.refusal("the custom value '" + key + "' of property '" + owner.getName() + "." + name + "'");
 
     // An unchanged value is not a schema change: answered here, without a recording session (under HA, a Raft round
     // trip) for nothing
@@ -541,10 +754,106 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       forgetUnrestoredCustomValue(key);
       return current;
     }
+    if (!owner.getSchema().getEmbedded().isReadingFromFile())
+      requireCustomValueSize(key, value, current);
 
-    final Object previous = owner.getSchema().getEmbedded().recordFileChanges(() -> replaceCustomValue(key, value));
+    final Object previous = owner.getSchema().getEmbedded().recordFileChanges(() -> {
+          // Again under the lock: the value it replaces may be another one by now
+          if (!owner.getSchema().getEmbedded().isReadingFromFile())
+            requireCustomValueSize(key, value, custom.get(key));
+          return replaceCustomValue(key, value);
+        },
+        () -> SchemaValueSize.ofEntry(key, value) - SchemaValueSize.ofEntry(key, custom.get(key)));
     forgetUnrestoredCustomValue(key);
     return previous;
+  }
+
+  /**
+   * Sets every custom value of {@code values}, a null value removing its key, as {@link #setCustomValue} called on each entry
+   * would, in one copy of the map and at most one schema frame: called per value, each call copies the whole map and opens a frame
+   * of its own, so n values cost n^2 / 2 map insertions, under the database write lock when a statement sets them (issue #14831).
+   * <p>
+   * Every value is checked before the first one is set. A value that is refused is handed to {@code onRefused} with its key and
+   * the refusal, and the others are set unless the handler throws; without a handler the refusal is thrown. A refusal that is
+   * thrown leaves the custom values as they were.
+   * <p>
+   * A refusal of the whole change (the schema permission, the schema frame that publishes it) is handed to {@code onRefused} for
+   * every key it takes, as {@link #setCustomValue} called on each entry would have refused each of them: the schema load restores
+   * every other attribute of the property and keeps these values as read (issue #11301), instead of losing the property.
+   *
+   * @param onRefused takes each refused value, or {@code null} to have the first refusal thrown
+   */
+  public void setCustomValues(final Map<String, Object> values, final BiConsumer<String, RuntimeException> onRefused) {
+    try {
+      checkForSchemaMutation();
+    } catch (final RuntimeException e) {
+      refuseAll(values.keySet(), e, onRefused);
+      return;
+    }
+    // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
+    final boolean checkValue = !owner.getSchema().getEmbedded().isReadingFromFile();
+
+    Set<String> refused = null;
+    for (final Map.Entry<String, Object> entry : values.entrySet()) {
+      final String key = entry.getKey();
+      try {
+        checkTimeSeriesRoleNotCustomised(key, entry.getValue());
+        if (checkValue && SchemaValueNesting.isTooDeep(entry.getValue()))
+          throw SchemaValueNesting.refusal("the custom value '" + key + "' of property '" + owner.getName() + "." + name + "'");
+        if (checkValue)
+          requireCustomValueSize(key, entry.getValue(), custom.get(key));
+      } catch (final RuntimeException e) {
+        if (onRefused == null)
+          throw e;
+        onRefused.accept(key, e);
+        if (refused == null)
+          refused = new HashSet<>();
+        refused.add(key);
+      }
+    }
+
+    final Map<String, Object> accepted;
+    if (refused == null)
+      accepted = values;
+    else {
+      accepted = new LinkedHashMap<>(values);
+      accepted.keySet().removeAll(refused);
+    }
+    if (accepted.isEmpty())
+      return;
+
+    // Unchanged values are not a schema change: answered without a recording session (under HA, a Raft round trip) for nothing
+    final Map<String, Object> current = custom;
+    boolean changed = false;
+    for (final Map.Entry<String, Object> entry : accepted.entrySet())
+      if (!Objects.equals(current.get(entry.getKey()), entry.getValue())) {
+        changed = true;
+        break;
+      }
+
+    if (changed)
+      try {
+        owner.getSchema().getEmbedded().recordFileChanges(() -> {
+          if (checkValue)
+            for (final Map.Entry<String, Object> entry : accepted.entrySet())
+              requireCustomValueSize(entry.getKey(), entry.getValue(), custom.get(entry.getKey()));
+          replaceCustomValues(accepted);
+          return null;
+        }, () -> growthOfCustomValues(custom, accepted));
+      } catch (final RuntimeException e) {
+        refuseAll(accepted.keySet(), e, onRefused);
+        return;
+      }
+    forgetUnrestoredCustomValues(accepted.keySet());
+  }
+
+  /** Throws {@code refusal} without a handler, otherwise hands it to {@code onRefused} once per key of {@code keys}. */
+  private static void refuseAll(final Set<String> keys, final RuntimeException refusal,
+      final BiConsumer<String, RuntimeException> onRefused) {
+    if (onRefused == null)
+      throw refusal;
+    for (final String key : keys)
+      onRefused.accept(key, refusal);
   }
 
   /**
@@ -560,8 +869,12 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   public JSONObject toJSON() {
     final JSONObject json = super.toJSON();
     final JSONObject unrestored = unrestoredAttributes;
-    if (unrestored != null)
+    if (unrestored != null) {
+      final boolean defaultSetAgain = json.has("default");
       for (final String key : unrestored.keySet()) {
+        if (defaultSetAgain && DEFAULT_CREATOR.equals(key))
+          // of the default not restored, not of the one set since
+          continue;
         if (CUSTOM_KEY.equals(key)) {
           final JSONObject customJSON = json.getJSONObject(CUSTOM_KEY, null);
           final JSONObject kept = unrestored.getJSONObject(CUSTOM_KEY);
@@ -571,6 +884,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         } else if (!json.has(key))
           json.put(key, unrestored.get(key));
       }
+    }
     return json;
   }
 
@@ -584,6 +898,8 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       return;
     final JSONObject remaining = unrestored.copy();
     remaining.remove(attribute);
+    if ("default".equals(attribute))
+      remaining.remove(DEFAULT_CREATOR);
     unrestoredAttributes = remaining.isEmpty() ? null : remaining;
     publish(() -> {
     });
@@ -596,6 +912,30 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     final JSONObject remaining = unrestored.copy();
     final JSONObject customKept = remaining.getJSONObject(CUSTOM_KEY).copy();
     customKept.remove(key);
+    if (customKept.isEmpty())
+      remaining.remove(CUSTOM_KEY);
+    else
+      remaining.put(CUSTOM_KEY, customKept);
+    unrestoredAttributes = remaining.isEmpty() ? null : remaining;
+    publish(() -> {
+    });
+  }
+
+  /** {@link #forgetUnrestoredCustomValue} for every key of {@code keys}, with one copy of the kept values and one save. */
+  private void forgetUnrestoredCustomValues(final Set<String> keys) {
+    final JSONObject unrestored = unrestoredAttributes;
+    if (unrestored == null || !unrestored.has(CUSTOM_KEY))
+      return;
+    JSONObject customKept = null;
+    for (final String key : unrestored.getJSONObject(CUSTOM_KEY).keySet())
+      if (keys.contains(key)) {
+        if (customKept == null)
+          customKept = unrestored.getJSONObject(CUSTOM_KEY).copy();
+        customKept.remove(key);
+      }
+    if (customKept == null)
+      return;
+    final JSONObject remaining = unrestored.copy();
     if (customKept.isEmpty())
       remaining.remove(CUSTOM_KEY);
     else
@@ -620,7 +960,20 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
    * its own, which is what makes a write under the new name land under a different key than the old one ever did.
    */
   LocalProperty copyWithName(final String newName) {
-    final LocalProperty copy = new LocalProperty((LocalDocumentType) owner, newName, type);
+    return copyAttributesTo(new LocalProperty((LocalDocumentType) owner, newName, type));
+  }
+
+  /**
+   * The property as {@link #copyWithName} would build it, for the checks a rename asks BEFORE it changes anything (issue
+   * #12930): the name is not registered in the dictionary (its id is -1), because registering it commits a page change of
+   * its own that a refused rename would leave behind (issues #12958, #13092). Never published in a type, never written:
+   * nothing in the checks reads the id, they look the values up by name.
+   */
+  LocalProperty unregisteredCopyWithName(final String newName) {
+    return copyAttributesTo(new LocalProperty((LocalDocumentType) owner, newName, type, -1));
+  }
+
+  private LocalProperty copyAttributesTo(final LocalProperty copy) {
     // unmodifiable, so the two properties can share it
     copy.custom = custom;
     copy.readonly = readonly;

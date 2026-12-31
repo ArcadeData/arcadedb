@@ -31,6 +31,7 @@ import com.arcadedb.query.facet.FacetMemoryBudget;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.IntHashSet;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
@@ -38,6 +39,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -515,8 +517,8 @@ class HierarchyManagerTest extends TestHelper {
   }
 
   @Test
-  void sharedViewIgnoresTheCallerResultSetLimit() {
-    // a database with a security manager, so the context user's limits apply to the scans
+  void sharedViewIsBuiltWithoutTheCallerUser() {
+    // a database with a security manager, so the context user's quotas apply
     database.close();
     factory.setSecurity(db -> {
     });
@@ -526,8 +528,8 @@ class HierarchyManagerTest extends TestHelper {
       final SecurityDatabaseUser limited = limitedUser(2);
       context.setCurrentUser(limited);
       try {
-        // the limit is real: a plain scan of the tags stops at 2
-        assertThat(countIterated(ColumnarTestData.TAG_TYPE)).isEqualTo(2);
+        // a quota caps the rows of a query, not a scan: a plain scan of the tags reads all 5 (issue #12888)
+        assertThat(countIterated(ColumnarTestData.TAG_TYPE)).isEqualTo(5);
 
         final HierarchyView view = columnar().hierarchy(ColumnarTestData.TYPE, "tags").view();
         // the shared view is every user's: built with no user, all 5 tags and their links
@@ -1049,6 +1051,24 @@ class HierarchyManagerTest extends TestHelper {
     }
   }
 
+  /** A pass whose schema read missed the index recreated since must still retire the manager of the index it replaced. */
+  @Test
+  void aDeferredReconcileStillRetiresTheManagerOfTheReplacedIndex() throws Exception {
+    final ColumnarIndexManager columnar = columnar();
+    // the first reconcile has recorded the bucket before the pass is held, so the deferred one has something to defer
+    assertThat(columnar.awaitCaughtUp(HANG_MS)).isTrue();
+    try (final AutoCloseable ignored = columnar.suspendApply()) {
+      database.command("sql", "DROP INDEX `" + INDEX_NAME + "`");
+      database.command("sql",
+          "CREATE INDEX ON " + ColumnarTestData.TYPE + " (tags BY ITEM) COLUMNAR METADATA " + new JSONObject().put("hierarchy", hierarchyJSON()));
+      // the pass read the schema between the drop and the create: no COLUMNAR index, and nothing registered
+      columnar.reconcile(Map.of(), Map.of(), new IntHashSet());
+      final HierarchyManager current = columnar.hierarchy(ColumnarTestData.TYPE, "tags");
+      assertThat(current).isNotNull().isNotSameAs(manager);
+      assertThat(manager.isAvailable()).isFalse();
+    }
+  }
+
   @Test
   void managerIsClosedWithItsIndexAndItsDatabase() throws Exception {
     final ColumnarIndexManager columnar = columnar();
@@ -1129,7 +1149,7 @@ class HierarchyManagerTest extends TestHelper {
     }
   }
 
-  /** The records a plain polymorphic scan of the type hands out (the context user's result-set limit applies). */
+  /** The records a plain polymorphic scan of the type hands out. */
   private long countIterated(final String type) {
     long count = 0;
     for (final Iterator<?> it = database.iterateType(type, true); it.hasNext(); it.next())
@@ -1155,7 +1175,7 @@ class HierarchyManagerTest extends TestHelper {
     return ((Number) ((LocalDatabase) ((DatabaseInternal) database).getEmbedded()).getStats().get("txRollbacks")).longValue();
   }
 
-  /** A user that may do everything and whose scans stop after {@code limit} records. */
+  /** A user that may do everything, under a {@code resultSetLimit} of {@code limit} rows a query. */
   private static SecurityDatabaseUser limitedUser(final long limit) {
     return new SecurityDatabaseUser() {
       @Override
