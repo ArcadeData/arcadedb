@@ -369,6 +369,23 @@ class CypherMatchDynamicLabelTest extends TestHelper {
     }
   }
 
+  /** Each line of the file has a label of its own, after a WITH that hands its number on too. */
+  @Test
+  void aLabelThatDiffersPerLineOfACsv(@TempDir final Path directory) throws IOException {
+    final Path csv = Files.writeString(directory.resolve("rows.csv"), "x\ny\n");
+    final String query = "LOAD CSV FROM '" + csv.toUri() + "' AS row WITH row, linenumber() AS line "
+        + "MATCH (n:$(CASE WHEN linenumber() = 1 THEN 'A' ELSE 'B' END)) RETURN line, count(n) AS c ORDER BY line";
+    final List<List<Object>> lines = new ArrayList<>();
+    try (final ResultSet rows = database.query("opencypher", query)) {
+      while (rows.hasNext()) {
+        final Result row = rows.next();
+        lines.add(List.of(row.<Number>getProperty("line").intValue(), row.<Number>getProperty("c").intValue()));
+      }
+    }
+    assertThat(lines).containsExactly(List.of(1, count("MATCH (n:A) RETURN count(n) AS c", "")),
+        List.of(2, count("MATCH (n:B) RETURN count(n) AS c", "")));
+  }
+
   @ParameterizedTest
   @ValueSource(strings = { "MATCH (n:$($l)) RETURN count(n) AS c", "WITH $l AS l MATCH (n:$(l)) RETURN count(n) AS c",
       "UNWIND [$l] AS l MATCH (n:$(l) {id: 1}) RETURN count(n) AS c", "CALL () { MATCH (n:$($l)) RETURN count(n) AS c } RETURN c" })
