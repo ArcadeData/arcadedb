@@ -76,6 +76,11 @@ public class RelationshipPattern implements PatternElement {
     return variable;
   }
 
+  /** The names it binds on a row, in the order they are written: its own variable, or the variables inside a quantified group. */
+  public List<String> getBoundNames() {
+    return variable == null || variable.isEmpty() ? List.of() : List.of(variable);
+  }
+
   /**
    * Returns the list of relationship types.
    *

@@ -66,7 +66,7 @@ final class ParenthesizedPathLowering {
    *       existing traversal machinery executes. A one-edge group is functionally identical to
    *       {@code -[:R*]->}, so this loses nothing and keeps the faster path.</li>
    *   <li><b>Phase B</b> (issue #4531) - everything else becomes a {@link QuantifiedPathPattern}
-   *       occupying one hop of the outer chain, executed by {@code QuantifiedPathStep}: multi-hop
+   *       occupying one hop of the outer chain, executed by {@code QuantifiedPathWalk}: multi-hop
    *       inner patterns, inner {@code WHERE} predicates evaluated per repetition, and inner
    *       variables that surface outside the group as {@code LIST<NODE>} / {@code LIST<RELATIONSHIP>}
    *       group variables.</li>

@@ -42,7 +42,7 @@ import java.util.Set;
  *
  * <p>The synthesised hop always reports a non-null minimum, so {@link #isVariableLength()} is true
  * and every shape-matching fast path that already declines a variable-length hop declines this one
- * too. Execution belongs to {@code QuantifiedPathStep}; callers that cannot honour the repetition
+ * too. Execution belongs to {@code QuantifiedPathWalk}; callers that cannot honour the repetition
  * semantics must test for this type explicitly rather than treat it as a plain hop.
  *
  * <p>Phase A - a single-relationship inner pattern with anonymous endpoints and no inner
@@ -112,6 +112,11 @@ public class QuantifiedPathPattern extends RelationshipPattern {
       }
     }
     return variables.isEmpty() ? Collections.emptyList() : new ArrayList<>(variables);
+  }
+
+  @Override
+  public List<String> getBoundNames() {
+    return getGroupVariables();
   }
 
   @Override
