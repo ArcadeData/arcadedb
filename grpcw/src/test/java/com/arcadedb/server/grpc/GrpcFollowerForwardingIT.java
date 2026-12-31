@@ -274,8 +274,10 @@ class GrpcFollowerForwardingIT extends BaseRaftHATest {
       final int followerIndex = leaderIndex == 0 ? 1 : 0;
       createType(leaderIndex);
 
-      // arcadedb.ha.readConsistency is what an HTTP read without headers gets; a gRPC read ignored it
-      final ContextConfiguration followerConfig = getServerDatabase(followerIndex, getDatabaseName()).getConfiguration();
+      // arcadedb.ha.readConsistency is what an HTTP read without headers gets; a gRPC read ignored it. It is a SCOPE.SERVER
+      // setting, so it is set where an operator can put it: on the configuration of the server, which the configuration of
+      // a database never inherits (issue #14725)
+      final ContextConfiguration followerConfig = getServer(followerIndex).getConfiguration();
       final String before = followerConfig.getValueAsString(GlobalConfiguration.HA_READ_CONSISTENCY);
       followerConfig.setValue(GlobalConfiguration.HA_READ_CONSISTENCY, "linearizable");
       try {

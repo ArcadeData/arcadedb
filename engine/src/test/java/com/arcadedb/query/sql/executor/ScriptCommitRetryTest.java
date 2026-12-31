@@ -18,7 +18,11 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.database.Document;
+import com.arcadedb.database.TransactionRetryAndRollbackTest;
+import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.schema.Type;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -30,12 +34,15 @@ import com.arcadedb.exception.TransactionException;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -405,6 +412,107 @@ class ScriptCommitRetryTest {
     /** As the server runs a script: inside the request's transaction. */
     private void script(final String script) {
       database.transaction(() -> database.command("sqlscript", script).close());
+    }
+  }
+
+  /**
+   * A {@code BEGIN ... COMMIT} block nested in a script committed its writes, but the retry loops around the script did not count
+   * that commit as published work, because the commit popped the context whose count moved. A conflict after the block ran the whole
+   * script again and committed the block a second time: the retry of {@code Database.transaction()} (the HTTP and gRPC auto-commit),
+   * and a {@code COMMIT RETRY} block holding the inner block, which also ran its {@code ELSE} over the durable half.
+   */
+  @Nested
+  class InnerCommitNotReplayed extends TestHelper {
+    private final AtomicInteger              attempts = new AtomicInteger();
+    // Fails every update of a Conflicted document: the conflict that comes after the block committed
+    private final BeforeRecordUpdateListener conflict = record -> {
+      if (record instanceof Document document && "Conflicted".equals(document.getTypeName())) {
+        attempts.incrementAndGet();
+        throw new ConcurrentModificationException("simulated conflict after the block committed");
+      }
+      return true;
+    };
+
+    @BeforeEach
+    void createSchema() {
+      database.getSchema().createDocumentType("L").createProperty("a", Type.INTEGER);
+      database.getSchema().createDocumentType("Conflicted").createProperty("seq", Type.INTEGER);
+      database.transaction(() -> database.newDocument("Conflicted").set("seq", 0).save());
+      database.getEvents().registerListener(conflict);
+    }
+
+    @AfterEach
+    void unregisterListener() {
+      database.getEvents().unregisterListener(conflict);
+    }
+
+    // Regression: #14780
+    @Test
+    void theTransactionRetryDoesNotReplayAScriptWhoseBlockCommitted() {
+      assertThatThrownBy(() -> database.transaction(() -> database.command("sqlscript",
+          "BEGIN; INSERT INTO L SET a = 1; COMMIT; UPDATE Conflicted SET seq = seq + 1;"), true, 3))
+          .satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).as("the script must run once: its block is durable").isEqualTo(1);
+      assertThat(values()).containsExactly(1);
+    }
+
+    // Regression: #14780
+    @Test
+    void aCommitRetryBlockWhoseInnerBlockCommittedIsNotRetried() {
+      assertThatThrownBy(() -> database.command("sqlscript", """
+          BEGIN;
+          BEGIN; INSERT INTO L SET a = 1; COMMIT;
+          UPDATE Conflicted SET seq = seq + 1;
+          COMMIT RETRY 3 ELSE { INSERT INTO L SET a = 99; } AND CONTINUE;
+          """)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).as("the block must run once and its ELSE never").isEqualTo(1);
+      assertThat(values()).containsExactly(1);
+    }
+
+    // Regression: #14780
+    @Test
+    void aCommitRetryBlockUnderACallerTransactionIsNotRetriedEither() {
+      // The inner block's COMMIT sits two levels above the caller's transaction, which the COMMIT RETRY samples
+      assertThatThrownBy(() -> database.transaction(() -> database.command("sqlscript", """
+          BEGIN;
+          BEGIN; INSERT INTO L SET a = 1; COMMIT;
+          UPDATE Conflicted SET seq = seq + 1;
+          COMMIT RETRY 3 ELSE { INSERT INTO L SET a = 99; } AND CONTINUE;
+          """), true, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).isEqualTo(1);
+      assertThat(values()).containsExactly(1);
+    }
+
+    // Regression: #14780
+    @Test
+    void aBlockThatWroteNothingKeepsTheScriptReplayable() {
+      database.getEvents().unregisterListener(conflict);
+      final AtomicInteger runs = new AtomicInteger();
+      final BeforeRecordUpdateListener transientConflict = record -> {
+        if (record instanceof Document document && "Conflicted".equals(document.getTypeName()) && runs.incrementAndGet() < 2)
+          throw new ConcurrentModificationException("simulated transient conflict");
+        return true;
+      };
+      database.getEvents().registerListener(transientConflict);
+      try {
+        database.transaction(() -> database.command("sqlscript", "BEGIN; COMMIT; UPDATE Conflicted SET seq = seq + 1;"), true, 3);
+      } finally {
+        database.getEvents().unregisterListener(transientConflict);
+      }
+
+      assertThat(runs.get()).as("nothing was durable, so the script was run again").isEqualTo(2);
+    }
+
+    private List<Integer> values() {
+      final List<Integer> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", "SELECT a FROM L ORDER BY a")) {
+        while (rs.hasNext())
+          values.add(rs.next().<Integer>getProperty("a"));
+      }
+      return values;
     }
   }
 }

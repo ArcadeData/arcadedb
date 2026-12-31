@@ -291,7 +291,7 @@ public class OptionalMatchStep extends AbstractExecutionStep {
               foundMatchForCurrent = false;
 
               if (memo) {
-                final Object[] values = keyValues(currentInputRow);
+                final Object[] values = keyValues(currentInputRow, memoKey);
                 if (memoMatches != null && sameKey(values, memoValues)) {
                   if (context.isProfiling())
                     remembered++;
@@ -391,7 +391,7 @@ public class OptionalMatchStep extends AbstractExecutionStep {
    * What a match added to its input row: the names the chain bound. The names the input row held are left out, so the
    * match can be handed to another input row with the same key without carrying the first row's other values.
    */
-  private static ResultInternal addedBy(final Result input, final Result match) {
+  static ResultInternal addedBy(final Result input, final Result match) {
     final ResultInternal added = new ResultInternal();
     for (final String name : match.getPropertyNames())
       if (!input.hasProperty(name))
@@ -400,7 +400,7 @@ public class OptionalMatchStep extends AbstractExecutionStep {
   }
 
   /** The row a remembered match produces for {@code input}. */
-  private static ResultInternal withMatch(final Result input, final ResultInternal added) {
+  static ResultInternal withMatch(final Result input, final ResultInternal added) {
     final Set<String> names = added.getPropertyNames();
     final ResultInternal row = ResultInternal.copyBindings(input, names.size());
     for (final String name : names)
@@ -408,14 +408,15 @@ public class OptionalMatchStep extends AbstractExecutionStep {
     return row;
   }
 
-  private Object[] keyValues(final Result row) {
+  /** The values {@code row} holds for the names of {@code memoKey}. */
+  static Object[] keyValues(final Result row, final String[] memoKey) {
     final Object[] values = new Object[memoKey.length];
     for (int i = 0; i < memoKey.length; i++)
       values[i] = row.hasProperty(memoKey[i]) ? row.getProperty(memoKey[i]) : ABSENT;
     return values;
   }
 
-  private static boolean sameKey(final Object[] values, final Object[] other) {
+  static boolean sameKey(final Object[] values, final Object[] other) {
     for (int i = 0; i < values.length; i++)
       if (!sameValue(values[i], other[i]))
         return false;

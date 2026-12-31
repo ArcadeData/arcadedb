@@ -18,6 +18,7 @@
  */
 package com.arcadedb.graph.olap;
 
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.RID;
 
 import java.util.*;
@@ -64,6 +65,10 @@ class TxDelta {
   // property update buffered during a compaction needs (#4513). It stands for no edge in particular, so it
   // marks the columns out of date outright rather than being resolved against the overlay's own additions.
   boolean                          forceEdgePropertyRebuild = false;
+
+  // Who committed the change: the triggers a compaction it makes necessary fires run as that user, whatever thread merges it.
+  // Null with no security manager, and for a delta no transaction made
+  LinkedCommit.TriggerUser         committer;
 
   // The position in addedEdges of each record-backed edge the transaction created, built by cancelAddedEdge() on the first deletion
   // of a transaction that created edges, and kept up to date by addEdge() from then on. Null until then

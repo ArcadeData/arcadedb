@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 /**
  * What the settings of a connection write to the log about the texts a client sends in its startup packet: one line per
@@ -49,7 +50,7 @@ class PostgresStartupParameterLogTest {
 
     final List<String> records;
     try (final LogCapture capture = new LogCapture()) {
-      settings.setFromStartup("role",
+      settings.setFromStartup("server_version",
           "marker-line-one\r\nmarker-line-two" + LINE_SEPARATOR + "marker-line-three" + NEXT_LINE + "marker-line-four" + ESCAPE + "[0m");
       records = recordsContaining(capture, "marker-line-one");
     }
@@ -68,7 +69,7 @@ class PostgresStartupParameterLogTest {
 
     final List<String> records;
     try (final LogCapture capture = new LogCapture()) {
-      settings.setFromStartupOptions("-c role=marker-option-one\\\nmarker-option-two");
+      settings.setFromStartupOptions("-c server_version=marker-option-one\\\nmarker-option-two");
       records = recordsContaining(capture, "marker-option-one");
     }
 
@@ -145,7 +146,7 @@ class PostgresStartupParameterLogTest {
     final PostgresSessionSettings settings = new PostgresSessionSettings();
     final StringBuilder options = new StringBuilder();
     for (int i = 0; i < 500; i++)
-      options.append("-c role=marker-switch-").append(i).append(' ');
+      options.append("-c server_version=marker-switch-").append(i).append(' ');
 
     final List<String> records = new ArrayList<>();
     try (final LogCapture capture = new LogCapture()) {
@@ -157,6 +158,26 @@ class PostgresStartupParameterLogTest {
       records.addAll(capture.messages(Level.INFO, "DateStyle output"));
     }
 
+    assertThat(records).isEmpty();
+  }
+
+  @Test
+  void aRefusedIdentityRequestNeitherLogsNorEchoesTheTextTheClientSent() {
+    final PostgresSessionSettings settings = new PostgresSessionSettings();
+    settings.setSessionUser("marker-user");
+
+    final List<String> records;
+    final PostgresSessionSettings.SettingException refusal;
+    try (final LogCapture capture = new LogCapture()) {
+      settings.setFromStartup("role", "marker-identity-one\r\nmarker-identity-two");
+      settings.setFromStartupOptions("-c session_authorization=marker-identity-three");
+      settings.setFromStartup("default_transaction_isolation", "marker-identity-four");
+      refusal = catchThrowableOfType(PostgresSessionSettings.SettingException.class, settings::checkStartupRequests);
+      records = recordsContaining(capture, "marker-identity-");
+    }
+
+    assertThat(refusal).isNotNull();
+    assertThat(refusal.getMessage()).isNotEmpty().doesNotContain("marker-identity-");
     assertThat(records).isEmpty();
   }
 

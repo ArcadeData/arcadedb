@@ -22,6 +22,8 @@ import com.arcadedb.database.RID;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import io.github.jbellis.jvector.util.Bits;
 
+import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Set;
 
 /**
@@ -96,6 +98,13 @@ public class LiveVectorBitsFilter implements Bits {
   private final int                 listedWalkMaxCandidates;
   private       int                 calls;
   private       int                 accepted;
+  /**
+   * The candidates the walk needs before it may stop, or 0 when nobody asks {@link #ranDry}. JVector stops a walk of level 0
+   * only once its beam is full, so one that accepted fewer has met every node it could reach (issue #16286).
+   */
+  private final int                 beam;
+  /** The ordinals accepted so far, in the first {@link #accepted} positions; null without a beam, or once it is full. */
+  private       int[]               acceptedOrdinals;
 
   /**
    * What a candidate the walk considers costs against a candidate the pre-filter plan scores (issue #10921): the walk loads
@@ -149,18 +158,21 @@ public class LiveVectorBitsFilter implements Bits {
   }
 
   /**
-   * @param listedWalkBeam          for a predicate an index can list, the members the walk needs before it ends: the walk is
-   *                                then given up with a {@link SelectiveWalkException} once the listing costs less than the
-   *                                rest of it. 0 for a walk never given up
+   * @param beam                    the members the walk needs before it ends. A walk that ends with fewer {@linkplain #ranDry ran
+   *                                dry}. For a predicate an index can list, the walk is given up with a
+   *                                {@link SelectiveWalkException} once the listing costs less than the rest of it. 0 for a walk
+   *                                never given up nor asked whether it ran dry
    * @param listedWalkVectors       the vectors of the index, of which the selectivity the walk measures is a fraction
    * @param listedWalkMaxCandidates the most candidates the pre-filter plan takes (its selectivity threshold): a predicate
    *                                expected to keep more is walked
    */
   LiveVectorBitsFilter(final Set<RID> allowedRIDs, final int[] ordinalToVectorIdSnapshot,
-      final VectorLocationIndex vectorIndex, final Set<RID> supersededRIDs, final WorkGuard guard, final int listedWalkBeam,
+      final VectorLocationIndex vectorIndex, final Set<RID> supersededRIDs, final WorkGuard guard, final int beam,
       final int listedWalkVectors, final int listedWalkMaxCandidates) {
     this.guard = guard;
-    this.listedWalkBeam = listedWalkMaxCandidates > 0 ? listedWalkBeam : 0;
+    this.beam = beam;
+    this.acceptedOrdinals = beam > 0 ? new int[Math.min(beam, 16)] : null;
+    this.listedWalkBeam = listedWalkMaxCandidates > 0 ? beam : 0;
     this.listedWalkVectors = listedWalkVectors;
     this.listedWalkMaxCandidates = listedWalkMaxCandidates;
     this.allowedRIDs = allowedRIDs != null && !allowedRIDs.isEmpty() ? allowedRIDs : null;
@@ -192,14 +204,42 @@ public class LiveVectorBitsFilter implements Bits {
     ++calls;
     if (guard != null)
       guard.checkPeriodically(calls);
-    if (listedWalkBeam == 0)
-      return accepts(ordinal);
     final boolean accept = accepts(ordinal);
     if (accept)
-      ++accepted;
-    if (calls % ESTIMATE_EVERY == 0)
+      recordAccepted(ordinal);
+    if (listedWalkBeam > 0 && calls % ESTIMATE_EVERY == 0)
       giveUpForTheListingIfCheaper();
     return accept;
+  }
+
+  private void recordAccepted(final int ordinal) {
+    if (acceptedOrdinals != null) {
+      if (accepted + 1 >= beam)
+        // The beam is full: the walk may stop before it met every node, and which ones it met is no longer asked
+        acceptedOrdinals = null;
+      else {
+        if (accepted == acceptedOrdinals.length)
+          acceptedOrdinals = Arrays.copyOf(acceptedOrdinals, (int) Math.min(beam, accepted * 2L));
+        acceptedOrdinals[accepted] = ordinal;
+      }
+    }
+    ++accepted;
+  }
+
+  /**
+   * Whether the walk ended with its beam not full (issue #16286): it met every node it could reach, so a row this filter accepts
+   * that is not among {@link #acceptedOrdinals()} is one the graph could not lead it to.
+   */
+  boolean ranDry() {
+    return acceptedOrdinals != null;
+  }
+
+  /** The ordinals a walk that {@linkplain #ranDry ran dry} accepted. */
+  BitSet acceptedOrdinals() {
+    final BitSet ordinals = new BitSet(ordinalToVectorIdSnapshot.length);
+    for (int i = 0; i < accepted; i++)
+      ordinals.set(acceptedOrdinals[i]);
+    return ordinals;
   }
 
   /**

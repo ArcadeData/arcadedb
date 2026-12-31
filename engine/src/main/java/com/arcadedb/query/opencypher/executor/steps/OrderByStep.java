@@ -40,6 +40,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.HeapEstimator;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -121,14 +122,17 @@ public class OrderByStep extends AbstractExecutionStep {
    * once per row, although the row already held it under {@code external_id}; a key that only contains a projected expression
    * ({@code ORDER BY coalesce(rel.confidence, -1.0)} next to {@code rel.confidence AS confidence}) reads that part from its column.
    * <p>
-   * The value is the same: the projection evaluated the same expression against the same input row. Where the two could differ
-   * - a projected name that shadows a variable the expression reads, as in {@code RETURN n.y AS n, n.x AS x ORDER BY n.x}, where
-   * the {@code n} of the ORDER BY is the column {@code n} - the key is evaluated as written, so the mapping never changes what a
-   * key means. This is done here, at execution, and not in the parsed ORDER BY, which the planner reads to answer the sort from an
-   * index and EXPLAIN prints as written.
+   * The value is the same: the projection evaluated the same expression against the same input row. A key that repeats a whole
+   * projected expression is read from its column also when a projected name shadows a variable the expression reads (issue
+   * #13806): in {@code RETURN n.y AS n, n.x AS x ORDER BY n.x} the key is the column {@code x}, as the reference implementation
+   * reads it. Only a projected expression found <em>inside</em> a key keeps the shadowing exclusion
+   * ({@link ProjectedOrderByNormalizer#newPlainProjectionSubstituter}): there the rest of the key reads the shadowing column, so
+   * the substitution is skipped and the key is evaluated as written. This is done here, at execution, and not in the parsed ORDER
+   * BY, which the planner reads to answer the sort from an index and EXPLAIN prints as written.
    * <p>
    * A collapsing projection (DISTINCT, aggregation) had its ORDER BY rewritten at parse time already
-   * ({@link ProjectedOrderByNormalizer}), so for it this finds nothing more to do.
+   * ({@link ProjectedOrderByNormalizer}), except a key that contains an aggregate, left as written for the validator: here each
+   * of its aggregates reads the column that projects it (issue #14543).
    *
    * @param projected the items of the RETURN or WITH projection whose rows this step sorts, may be null
    *
@@ -142,9 +146,10 @@ public class OrderByStep extends AbstractExecutionStep {
     String[] columns = null;
     Expression[] expressions = null;
     ProjectedExpressionSubstituter substituter = null;
+    ProjectedExpressionSubstituter aggregateSubstituter = null;
     for (int i = 0; i < items.size(); i++) {
       final OrderByClause.OrderByItem item = items.get(i);
-      final String column = ProjectedOrderByNormalizer.findPlainProjectedOutputName(projected, item.getExpression());
+      final String column = ProjectedOrderByNormalizer.findProjectedOutputName(projected, item.getExpression());
       if (column != null) {
         if (columns == null)
           columns = new String[items.size()];
@@ -153,12 +158,21 @@ public class OrderByStep extends AbstractExecutionStep {
       }
 
       final Expression ast = item.getExpressionAST();
-      // an aggregation in a key is refused by the validator before this, and a key with none is evaluated per row as written
-      if (ast == null || evaluator == null || ast.containsAggregation())
+      if (ast == null || evaluator == null)
         continue;
-      if (substituter == null)
-        substituter = ProjectedOrderByNormalizer.newPlainProjectionSubstituter(projected);
-      final Object substituted = substituter.rewrite(ast);
+      final Object substituted;
+      if (ast.containsAggregation()) {
+        // Only after an aggregating projection, the validator refuses one anywhere else: each aggregate reads the column of the
+        // item that computes it, which the validator checked there is. Evaluated after the projection, an aggregate has no
+        // group value, and ORDER BY count(*) + 0 sorted every row on the same value (issue #14543)
+        if (aggregateSubstituter == null)
+          aggregateSubstituter = ProjectedOrderByNormalizer.newAggregateKeySubstituter(projected);
+        substituted = aggregateSubstituter.rewrite(ast);
+      } else {
+        if (substituter == null)
+          substituter = ProjectedOrderByNormalizer.newPlainProjectionSubstituter(projected);
+        substituted = substituter.rewrite(ast);
+      }
       if (substituted != ast && substituted instanceof Expression expression) {
         if (expressions == null)
           expressions = new Expression[items.size()];
@@ -293,8 +307,6 @@ public class OrderByStep extends AbstractExecutionStep {
         final List<Result> inParallel = topKInParallel(k, comparator);
         if (inParallel != null)
           return inParallel;
-        // The heap lets rows go one at a time: each row it keeps is estimated, so a row that leaves gives back what it held
-        heapLimit.estimateEachElement();
 
         // Priority queue with reversed comparator: worst elements bubble to top. Each entry carries the keys of its row,
         // evaluated once when the row was read: re-evaluated at every offer, ORDER BY rand() LIMIT k drew new keys for the
@@ -333,8 +345,7 @@ public class OrderByStep extends AbstractExecutionStep {
           rowCount += consumed;
 
         final List<Result> results = sortedRows(new ArrayList<>(topK), k, comparator);
-        // The rows kept past the first ones were charged a sampled size and adjusted per replacement, and every kept row its
-        // keys, which are gone now: charge exactly the rows held
+        // Every kept row was charged with its keys, which are gone now: charge exactly the rows held
         heapLimit.rechargeAll(results);
         return results;
       }
@@ -383,7 +394,7 @@ public class OrderByStep extends AbstractExecutionStep {
         try {
           final List<PartialTopK> partials = scan.aggregate(context, workerContext -> {
             final PartialTopK partial = new PartialTopK(k, comparator,
-                OperationHeapLimit.of(workerContext, "ORDER BY").estimateEachElement());
+                OperationHeapLimit.of(workerContext, "ORDER BY"));
             workerPartials.add(partial);
             return partial;
           }, (partial, row, position, workerContext) -> {
@@ -439,6 +450,7 @@ public class OrderByStep extends AbstractExecutionStep {
       private Keyed withKeys(final Result row, final CommandContext evaluationContext, final long arrival, final boolean charging) {
         final List<OrderByClause.OrderByItem> items = orderByClause.getItems();
         final Object[] keys = new Object[items.size()];
+        final QueryHeapTracker tracker = charging ? evaluationContext.getQueryHeapTracker() : null;
         long bytes = charging ? KEYED_BYTES + (long) keys.length * HeapEstimator.REFERENCE_BYTES : 0L;
         for (int i = 0; i < keys.length; i++) {
           final OrderByClause.OrderByItem item = items.get(i);
@@ -457,11 +469,11 @@ public class OrderByStep extends AbstractExecutionStep {
             keys[i] = convertFromStorage(stored);
             // the very value of the column is charged with the row; a converted one is the sort's own memory
             if (charging && keys[i] != stored)
-              bytes += HeapEstimator.estimate(keys[i]);
+              bytes += tracker.sizeOf(keys[i]);
           } else {
             keys[i] = evaluateKey(row, item, keyExpressions != null ? keyExpressions[i] : null, evaluationContext);
             if (charging && keys[i] != null)
-              bytes += HeapEstimator.estimate(keys[i]);
+              bytes += tracker.sizeOf(keys[i]);
           }
         }
         return new Keyed(row, keys, bytes, arrival);

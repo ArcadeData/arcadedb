@@ -105,7 +105,7 @@ class LeaderFacingBootstrapStateIdentityTest {
   @Test
   void theQueryRefusesAStrangerOverTheWire() throws Exception {
     try (final Peer peer = new Peer(ANSWER_OF_A_STRANGER)) {
-      assertThatThrownBy(() -> LeaderDatabaseQuery.fetch("leader", peer.address(), null, "token", 5_000L, null))
+      assertThatThrownBy(() -> LeaderDatabaseQuery.fetchDatabaseNames("leader", peer.address(), null, "token", 5_000L, null))
           .isInstanceOf(LeaderDatabaseQuery.WrongPeerAnsweredException.class);
       assertThatThrownBy(() -> LeaderDatabaseQuery.fetchSnapshotMarker("leader", peer.address(), null, "token", 5_000L, null))
           .isInstanceOf(LeaderDatabaseQuery.WrongPeerAnsweredException.class);
@@ -116,7 +116,7 @@ class LeaderFacingBootstrapStateIdentityTest {
   @Test
   void theQueryAcceptsTheLeaderOverTheWire() throws Exception {
     try (final Peer peer = new Peer(ANSWER_OF_THE_LEADER)) {
-      assertThat(LeaderDatabaseQuery.fetch("leader", peer.address(), null, "token", 5_000L, null).databases()).hasSize(1);
+      assertThat(LeaderDatabaseQuery.fetchDatabaseNames("leader", peer.address(), null, "token", 5_000L, null).databases()).hasSize(1);
     }
   }
 
@@ -135,7 +135,7 @@ class LeaderFacingBootstrapStateIdentityTest {
     private int markerCalls;
 
     @Override
-    LeaderDatabaseQuery.BootstrapState fetchBootstrapState(final String leaderPeerId, final String leaderHttpAddr,
+    LeaderDatabaseQuery.BootstrapState fetchLeaderDatabases(final String leaderPeerId, final String leaderHttpAddr,
         final String leaderHttpsAddr, final String clusterToken) throws IOException {
       fullCalls++;
       throw new LeaderDatabaseQuery.WrongPeerAnsweredException("answered by peer 'stranger'");

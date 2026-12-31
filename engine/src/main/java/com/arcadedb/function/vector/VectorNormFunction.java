@@ -24,7 +24,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
 
 /**
  * vector.norm(vector) - returns the L2 norm (magnitude) of a vector.
- * Delegates to {@link VectorUtils#magnitude(float[])} for computation.
+ * Delegates to {@link VectorUtils#magnitudeAsDouble(float[])} for computation.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -50,7 +50,9 @@ public class VectorNormFunction implements StatelessFunction {
     if (args[0] == null)
       return null;
 
+    // The norm answers a double, so it is not taken from the float magnitude (issue #13608): narrowed to a float, a norm beyond
+    // Float.MAX_VALUE was Infinity, and every other norm was rounded to float precision before it was widened back
     final float[] v = VectorUtils.toFloatArrayOfCoordinates(args[0]);
-    return (double) VectorUtils.magnitude(v);
+    return VectorUtils.magnitudeAsDouble(v);
   }
 }

@@ -9,6 +9,7 @@ import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.FunctionLibraryDefinition;
 import com.arcadedb.function.FunctionLibraryFactory;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.DDLExecutionPlan;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -107,7 +108,13 @@ public class DefineFunctionStatement extends SimpleExecStatement {
     // Registered through the schema, which persists the definition so it survives a restart (issue #5121) and, under
     // HA, replicates it to every node (issue #8404). A definition the library rejects is neither persisted nor
     // replicated.
-    ((LocalSchema) database.getSchema()).defineFunction(libraryName.getStringValue(), newLibrary, f);
+    final long schemaChanges = DDLExecutionPlan.schemaChangesOf(database);
+    try {
+      ((LocalSchema) database.getSchema()).defineFunction(libraryName.getStringValue(), newLibrary, f);
+    } finally {
+      // The definition is a schema save no rollback takes back, so a retry must not replay the block (issue #15233, as #14550)
+      DDLExecutionPlan.reportSchemaChangeSince(database, schemaChanges);
+    }
 
     return new InternalResultSet().add(
         new ResultInternal(context.getDatabase()).setProperty("operation", "create function").setProperty("libraryName", libraryName.getStringValue())

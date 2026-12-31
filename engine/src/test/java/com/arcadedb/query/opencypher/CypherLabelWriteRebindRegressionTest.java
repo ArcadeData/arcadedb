@@ -922,11 +922,8 @@ class CypherLabelWriteRebindRegressionTest extends TestHelper {
    * pinning: an aggregating body emits a single row that carries none of the inner bindings, so the outer alias is
    * the only surviving reference to the moved node.
    * <p>
-   * Plan coverage: every {@code CALL { }} shape here is declined by {@code CypherOptimizer} today - {@code EXPLAIN}
-   * reports "Using Traditional Execution (Non-Optimized) / Reason: Query pattern not yet supported by optimizer" for
-   * all of them - so the legacy pipeline is the only path these queries can take, and {@code SubqueryStep} is the only
-   * place the redirect can live. Should the optimizer ever learn correlated subqueries, these assertions are what say
-   * whether the new path kept the guarantee.
+   * Plan coverage: the optimizer plans the MATCH clauses around a {@code CALL { }} (#15593) and {@code SubqueryStep} runs the body,
+   * so the step is the place the redirect lives.
    */
   // Regression: #7022
   @Test
@@ -1030,14 +1027,11 @@ class CypherLabelWriteRebindRegressionTest extends TestHelper {
 
   // Regression: #7022
   @Test
-  void theReportedShapeStillTakesTheLegacyPipeline() {
+  void theReportedShapeIsPlannedAndItsBodyIsRunByTheStep() {
     cypher("CREATE (:l11:l1 {id: 1})");
 
-    // A tripwire, not a requirement: nothing here wants the optimizer to keep declining correlated subqueries. It
-    // fires the day CypherOptimizer learns them, which is precisely when the four assertions above stop covering
-    // the path the reported query actually runs on - the redirect lives in SubqueryStep, and an optimized plan for
-    // a CALL { } body would need its own. Answering it means re-running this class against the new plan and then
-    // relaxing this assertion, never the other way round.
+    // The optimizer plans the OPTIONAL MATCH (#15593), and SubqueryStep still runs the body: the four assertions above cover the
+    // plan the reported query runs on, with the outer row pointed at the replacement vertex by the step
     final String plan = rowsScopedCall("""
         EXPLAIN OPTIONAL MATCH (n0)
         WITH * WHERE n0 IS NOT NULL
@@ -1047,12 +1041,7 @@ class CypherLabelWriteRebindRegressionTest extends TestHelper {
         }
         RETURN n0""", false, row -> String.valueOf(row.<Object>getProperty("executionPlanAsString"))).getFirst();
 
-    assertThat(plan)
-        .as("CypherOptimizer declines every correlated CALL { } today, so SubqueryStep is the only place the "
-            + "label-write redirect can live and the legacy pipeline is the only path this class covers. If this "
-            + "fails the optimizer has learnt the shape: check that the optimized plan still points the outer row "
-            + "at the replacement vertex, then update this assertion")
-        .contains("Non-Optimized");
+    assertThat(plan).contains("OPTIMIZED OPTIONAL MATCH").contains("CALL SUBQUERY");
   }
 
   private List<String> rowsScopedCall(final String query) {
@@ -1272,5 +1261,104 @@ class CypherLabelWriteRebindRegressionTest extends TestHelper {
       }
     });
     return out;
+  }
+
+  /*
+   * Issue #13881: a CREATE that follows a label write used a node as the end of the relationship it created through the record the row
+   * read, which the label write of a LATER row had already replaced, so the statement failed with "source vertex ... was deleted".
+   * The MERGE, SET, REMOVE, FOREACH, DELETE and RETURN steps followed a replaced record to its live copy; the CREATE step did not.
+   */
+  // Regression: #13881
+  /** The first row creates the node, the second one matches it and relabels it: the first row's node is replaced after the fact. */
+  @Test
+  void mergeOnMatchLabelThenCreateRelationshipFromTheNode() {
+    final long created = countInTransaction(
+        "UNWIND [0, 0] AS i MERGE (m:C {id: i}) ON MATCH SET m:B CREATE (m)-[:R]->(:X) RETURN count(*) AS c");
+
+    assertThat(created).isEqualTo(2);
+    assertThat(labelsOf("MATCH (m {id: 0}) RETURN labels(m) AS l")).containsExactly("B", "C");
+    assertThat(countInTransaction("MATCH (m:C {id: 0})-[:R]->(:X) RETURN count(*) AS c")).isEqualTo(2);
+    assertThat(countInTransaction("MATCH (n:C) RETURN count(*) AS c")).isEqualTo(1);
+    assertThat(countInTransaction("MATCH (n:X) RETURN count(*) AS c")).isEqualTo(2);
+  }
+
+  // Regression: #13881
+  @Test
+  void mergeOnMatchLabelThenCreateRelationshipToTheNode() {
+    final long created = countInTransaction(
+        "UNWIND [0, 0] AS i MERGE (m:C {id: i}) ON MATCH SET m:B CREATE (:X)-[:R]->(m) RETURN count(*) AS c");
+
+    assertThat(created).isEqualTo(2);
+    assertThat(countInTransaction("MATCH (:X)-[:R]->(m:B:C {id: 0}) RETURN count(*) AS c")).isEqualTo(2);
+    assertThat(countInTransaction("MATCH (n:C) RETURN count(*) AS c")).isEqualTo(1);
+  }
+
+  // Regression: #13881
+  @Test
+  void mergeOnMatchLabelThenCreateRelationshipWithoutAReturn() {
+    database.transaction(() -> database.command("opencypher",
+        "UNWIND [0, 0] AS i MERGE (m:C {id: i}) ON MATCH SET m:B CREATE (m)-[:R]->(:X)").close());
+
+    assertThat(countInTransaction("MATCH (m:B:C {id: 0})-[:R]->(:X) RETURN count(*) AS c")).isEqualTo(2);
+  }
+
+  // Regression: #13881
+  /** The node is relabelled by the second row only: a SET with a dynamic label that does not write for the first row. */
+  @Test
+  void setLabelOfTheSecondRowOnlyThenCreateRelationship() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:C {id: 9})").close());
+
+    final long created = countInTransaction("UNWIND [0, 1] AS i MATCH (m:C {id: 9}) SET m:$(CASE WHEN i = 1 THEN 'B' ELSE 'C' END) "
+        + "CREATE (m)-[:R]->(:X) RETURN count(*) AS c");
+
+    assertThat(created).isEqualTo(2);
+    assertThat(labelsOf("MATCH (m {id: 9}) RETURN labels(m) AS l")).containsExactly("B", "C");
+    assertThat(countInTransaction("MATCH (m:B:C {id: 9})-[:R]->(:X) RETURN count(*) AS c")).isEqualTo(2);
+  }
+
+  // Regression: #13881
+  @Test
+  void setLabelOfTheSecondRowOnlyThenWithThenCreateRelationship() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:C {id: 9})").close());
+
+    final long created = countInTransaction("UNWIND [0, 1] AS i MATCH (m:C {id: 9}) SET m:$(CASE WHEN i = 1 THEN 'B' ELSE 'C' END) "
+        + "WITH m CREATE (m)-[:R]->(:X) RETURN count(*) AS c");
+
+    assertThat(created).isEqualTo(2);
+    assertThat(countInTransaction("MATCH (m:B:C {id: 9})-[:R]->(:X) RETURN count(*) AS c")).isEqualTo(2);
+  }
+
+  // Regression: #13881
+  /** Control: a node that no later row relabels, and a label every row writes, were never a problem. */
+  @Test
+  void relabelledByEveryRowThenCreateRelationship() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:C {id: 9})").close());
+
+    final long created = countInTransaction("UNWIND [0, 1] AS i MATCH (m:C {id: 9}) SET m:B CREATE (m)-[:R]->(:X) RETURN count(*) AS c");
+
+    assertThat(created).isEqualTo(2);
+    assertThat(countInTransaction("MATCH (m:B:C {id: 9})-[:R]->(:X) RETURN count(*) AS c")).isEqualTo(2);
+  }
+
+  private long countInTransaction(final String query) {
+    final List<Long> counts = new ArrayList<>();
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("opencypher", query)) {
+        while (rs.hasNext())
+          counts.add(((Number) rs.next().getProperty("c")).longValue());
+      }
+    });
+    return counts.isEmpty() ? 0 : counts.getFirst();
+  }
+
+  private List<String> labelsOf(final String query) {
+    final List<String> labels = new ArrayList<>();
+    try (final ResultSet rs = database.query("opencypher", query)) {
+      final Result row = rs.next();
+      for (final Object label : (List<?>) row.getProperty("l"))
+        labels.add(label.toString());
+    }
+    labels.sort(String::compareTo);
+    return labels;
   }
 }

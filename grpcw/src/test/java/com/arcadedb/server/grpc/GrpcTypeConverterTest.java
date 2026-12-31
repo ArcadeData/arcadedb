@@ -242,6 +242,29 @@ class GrpcTypeConverterTest {
     @SuppressWarnings("unchecked")
     Map<String, Object> mapResult = (Map<String, Object>) result;
     assertThat(mapResult).containsEntry("city", "Rome");
+    // Issue #14733: the type travels as the "@type" entry the engine builds the embedded document from
+    assertThat(mapResult).containsEntry("@type", "Address");
+  }
+
+  @Test
+  void fromGrpcValueEmbeddedTypeWinsOverAFieldNamedType() {
+    // Issue #14733: the type the message declares is the one the engine checks, whatever a field named "@type" says
+    final GrpcEmbedded embedded = GrpcEmbedded.newBuilder()
+        .setType("Address")
+        .putFields("@type", GrpcValue.newBuilder().setStringValue("Other").build())
+        .putFields("city", GrpcValue.newBuilder().setStringValue("Rome").build())
+        .build();
+
+    @SuppressWarnings("unchecked")
+    final Map<String, Object> withType = (Map<String, Object>) GrpcTypeConverter.fromGrpcValue(
+        GrpcValue.newBuilder().setEmbeddedValue(embedded).build());
+    assertThat(withType).containsEntry("@type", "Address").containsEntry("city", "Rome").hasSize(2);
+
+    // no declared type: the fields are the map, as they are for a map_value
+    @SuppressWarnings("unchecked")
+    final Map<String, Object> withoutType = (Map<String, Object>) GrpcTypeConverter.fromGrpcValue(
+        GrpcValue.newBuilder().setEmbeddedValue(embedded.toBuilder().clearType()).build());
+    assertThat(withoutType).containsEntry("@type", "Other").containsEntry("city", "Rome").hasSize(2);
   }
 
   @Test

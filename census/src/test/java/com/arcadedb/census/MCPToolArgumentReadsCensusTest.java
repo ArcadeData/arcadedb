@@ -115,6 +115,7 @@ class MCPToolArgumentReadsCensusTest {
       Map.entry("query/search/VectorLeg#readFloatArray", VALIDATOR),//
       Map.entry("query/search/VectorLeg#buildSparseQuery", VALIDATOR),//
       Map.entry("query/search/VectorLeg#build", VALIDATED),//
+      Map.entry("query/search/VectorLeg#validateQueryAgainstIndex", VALIDATED),//
       Map.entry("query/search/VectorSearch#validateArguments", VALIDATOR),//
       Map.entry("query/search/VectorSearch#search", VALIDATED)));
 

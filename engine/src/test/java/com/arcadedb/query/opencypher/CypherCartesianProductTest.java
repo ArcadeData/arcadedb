@@ -39,6 +39,8 @@ import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -241,7 +243,9 @@ class CypherCartesianProductTest {
       rs.close();
 
       assertThat(left.closeCount).isEqualTo(1);
-      assertThat(right.closeCount).isEqualTo(1);
+      // Issue #15455: the cheaper left side is asked first, and its emptiness ends the product before the right is opened
+      assertThat(right.executeCount).as("a side that is never needed is never opened").isZero();
+      assertThat(right.closeCount).isZero();
     }
 
     // Regression: #7010
@@ -254,7 +258,9 @@ class CypherCartesianProductTest {
       assertThat(rs.hasNext()).isFalse();
       rs.close();
 
-      assertThat(left.closeCount).isEqualTo(1);
+      // Issue #15455: the cheaper right side is asked first, and its emptiness ends the product before the left is opened
+      assertThat(left.executeCount).as("a side that is never needed is never opened").isZero();
+      assertThat(left.closeCount).isZero();
       assertThat(right.closeCount).isEqualTo(1);
     }
 
@@ -332,13 +338,19 @@ class CypherCartesianProductTest {
     private static final class RecordingOperator implements PhysicalOperator {
       private final String propertyName;
       private final int    rowCount;
+      private final double estimatedCost;
       int rowsProduced;
       int closeCount;
       int executeCount;
 
       RecordingOperator(final String propertyName, final int rowCount) {
+        this(propertyName, rowCount, rowCount);
+      }
+
+      RecordingOperator(final String propertyName, final int rowCount, final double estimatedCost) {
         this.propertyName = propertyName;
         this.rowCount = rowCount;
+        this.estimatedCost = estimatedCost;
       }
 
       @Override
@@ -371,7 +383,7 @@ class CypherCartesianProductTest {
 
       @Override
       public double getEstimatedCost() {
-        return rowCount;
+        return estimatedCost;
       }
 
       @Override
@@ -654,6 +666,169 @@ class CypherCartesianProductTest {
       final ResultInternal row = new ResultInternal();
       row.setProperty(name, value);
       return row;
+    }
+
+    private BasicCommandContext context() {
+      final BasicCommandContext context = new BasicCommandContext();
+      context.setDatabase(database);
+      return context;
+    }
+  }
+
+  /**
+   * Issue #15455: the product took the first row of its left side before it asked the right side for any. With an
+   * expensive filtered scan on the left (an {@code EXISTS} nesting a {@code COUNT}, one candidate in a hundred passing)
+   * and a right side that is empty at run time (an indexed range no value falls in), the whole left scan ran, and every
+   * subquery in it, for an answer the empty right side alone already gave. The side the planner estimates cheaper is now
+   * asked first, and the other side is opened only once the first one has a row.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class EmptySideAskedFirst extends TestHelper {
+    private static final int SESSIONS  = 122;
+    private static final int RESOURCES = 40;
+
+    private static final String NESTED_EXISTS = """
+        MATCH (w:Session_3)
+        WHERE EXISTS {
+          MATCH (w:Session_3)-[:CONNECTS_5]->(sc_e1:Resource_2)
+          WHERE EXISTS {
+            MATCH (w:Session_3)-[:CONNECTS_5]->(sc_e2:Resource_2)-[:BELONGS_3]->(sc_e3:Session_3)
+            WHERE (COUNT { MATCH (sc_e3:Session_3) WHERE (sc_e3.token_5 = "state_2") } = 0)
+          }
+        }
+        """;
+
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> {
+        database.getSchema().createVertexType("Session_3").createProperty("state_2", Type.INTEGER);
+        database.getSchema().getType("Session_3").createProperty("token_5", Type.STRING);
+        database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "Session_3", "state_2");
+        database.getSchema().createVertexType("Resource_2");
+        database.getSchema().createEdgeType("CONNECTS_5");
+        database.getSchema().createEdgeType("BELONGS_3");
+      });
+      database.transaction(() -> {
+        final List<Vertex> sessions = new ArrayList<>();
+        for (int i = 0; i < SESSIONS; i++)
+          sessions.add(database.newVertex("Session_3").set("state_2", i).set("token_5", "t" + (i % 7)).save());
+        final List<Vertex> resources = new ArrayList<>();
+        for (int i = 0; i < RESOURCES; i++)
+          resources.add(database.newVertex("Resource_2").set("id", i).save());
+        for (int i = 0; i < SESSIONS; i++)
+          for (int j = 0; j < 10; j++)
+            ((MutableVertex) sessions.get(i)).newEdge("CONNECTS_5", resources.get((i * 7 + j) % RESOURCES));
+        for (int r = 0; r < RESOURCES; r++)
+          for (int k = 0; k < 5; k++)
+            ((MutableVertex) resources.get(r)).newEdge("BELONGS_3", sessions.get((r * 3 + k) % SESSIONS));
+      });
+    }
+
+    // Regression: #15455
+    @Test
+    void anAnchorEmptyAtRunTimeEndsTheProductBeforeTheFilteredScanRuns() {
+      final String query = "MATCH (a:Session_3) WHERE (a.state_2 > 1000) " + NESTED_EXISTS + "RETURN 0 AS c";
+
+      // The shape of the report, or the test measures nothing: the expensive scan drives, the empty range is buffered
+      final String plan = explain(query);
+      assertThat(plan).contains("CartesianProduct");
+      assertThat(plan.indexOf("NodeByLabelScan(w:Session_3)")).as(plan).isPositive()
+          .isLessThan(plan.indexOf("(a:Session_3)"));
+
+      final long before = readRecords();
+      assertThat(count(query)).isZero();
+      assertThat(readRecords() - before).as("records read by a product whose anchor side is empty").isZero();
+    }
+
+    // Regression: #15455
+    @Test
+    void theSameProductWithAnchorRowsStillCrossesThemAll() {
+      // The anchor side is asked first and buffered: the pairs it then crosses must be every pair, as before
+      final long scanRows = count(NESTED_EXISTS + "RETURN w");
+      assertThat(scanRows).as("the filtered scan has rows, or the product below is vacuous").isPositive();
+      assertThat(count("MATCH (a:Session_3) WHERE (a.state_2 >= 100) " + NESTED_EXISTS + "RETURN a, w"))
+          .isEqualTo(scanRows * (SESSIONS - 100));
+    }
+
+    // Regression: #15455
+    @Test
+    void anEmptyRightSideEstimatedCheaperIsAskedBeforeTheLeftPaysForARow() {
+      final ProductCloseAndStreaming.RecordingOperator left = new ProductCloseAndStreaming.RecordingOperator("a", 500, 500);
+      final ProductCloseAndStreaming.RecordingOperator right = new ProductCloseAndStreaming.RecordingOperator("b", 0, 10);
+      try (final ResultSet rs = new CartesianProduct(left, right, 510, 1L).execute(context(), -1)) {
+        assertThat(rs.hasNext()).isFalse();
+      }
+      assertThat(left.executeCount).as("the left side is not even opened").isZero();
+      assertThat(left.rowsProduced).isZero();
+      assertThat(right.executeCount).isEqualTo(1);
+      assertThat(right.closeCount).isEqualTo(1);
+    }
+
+    // Regression: #15455
+    @Test
+    void anEmptyLeftSideEstimatedCheaperIsStillAskedFirst() {
+      // The symmetric case the report left open: the left side is the cheap one, so it is the one asked first
+      final ProductCloseAndStreaming.RecordingOperator left = new ProductCloseAndStreaming.RecordingOperator("a", 0, 10);
+      final ProductCloseAndStreaming.RecordingOperator right = new ProductCloseAndStreaming.RecordingOperator("b", 500, 500);
+      try (final ResultSet rs = new CartesianProduct(left, right, 510, 1L).execute(context(), -1)) {
+        assertThat(rs.hasNext()).isFalse();
+      }
+      assertThat(right.executeCount).as("the right side is not even opened").isZero();
+      assertThat(left.executeCount).isEqualTo(1);
+      assertThat(left.closeCount).isEqualTo(1);
+    }
+
+    // Regression: #15455
+    @Test
+    void theRightRowAskedFirstIsTheFirstOneTheFirstLeftRowCrosses() {
+      final ProductCloseAndStreaming.RecordingOperator left = new ProductCloseAndStreaming.RecordingOperator("a", 3, 100);
+      final ProductCloseAndStreaming.RecordingOperator right = new ProductCloseAndStreaming.RecordingOperator("b", 2, 1);
+      final List<String> pairs = new ArrayList<>();
+      try (final ResultSet rs = new CartesianProduct(left, right, 101, 6L).execute(context(), -1)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          pairs.add(row.<Object>getProperty("a") + "/" + row.<Object>getProperty("b"));
+        }
+      }
+      assertThat(pairs).containsExactly("0/0", "0/1", "1/0", "1/1", "2/0", "2/1");
+      assertThat(right.rowsProduced).as("the right side is pulled once and replayed from the buffer").isEqualTo(2);
+      assertThat(left.closeCount).isEqualTo(1);
+      assertThat(right.closeCount).isEqualTo(1);
+    }
+
+    // Regression: #15455
+    @Test
+    void aLimitStillPullsOnlyTheRightRowsItConsumes() {
+      final ProductCloseAndStreaming.RecordingOperator left = new ProductCloseAndStreaming.RecordingOperator("a", 500, 500);
+      final ProductCloseAndStreaming.RecordingOperator right = new ProductCloseAndStreaming.RecordingOperator("b", 500, 1);
+      try (final ResultSet rs = new CartesianProduct(left, right, 501, 1L).execute(context(), -1)) {
+        rs.next();
+      }
+      assertThat(right.rowsProduced).as("asking the right side first takes one row, not the side").isEqualTo(1);
+      assertThat(left.rowsProduced).isEqualTo(1);
+    }
+
+    private String explain(final String query) {
+      try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {
+        return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+      }
+    }
+
+    private long count(final String query) {
+      long rows = 0;
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext()) {
+          rs.next();
+          ++rows;
+        }
+      }
+      return rows;
+    }
+
+    private long readRecords() {
+      return (long) database.getStats().get("readRecord");
     }
 
     private BasicCommandContext context() {

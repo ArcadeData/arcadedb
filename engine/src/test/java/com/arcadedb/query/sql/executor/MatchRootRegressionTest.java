@@ -22,6 +22,8 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.Document;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.parser.FromClause;
@@ -42,6 +44,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -158,7 +161,8 @@ class MatchRootRegressionTest {
     // Regression: #12743
     /**
      * An untyped source whose {@code where:} reads the target through {@code $matched} starts nothing before the target is
-     * bound, so the recursive edge must not wait for it: the walk from the target is what answers the match.
+     * bound, so the recursive edge must not wait for it: the target is bound first and the source, joined to it, walks the edge
+     * forward into it (issue #13415).
      */
     @Test
     void recursiveEdgeDoesNotWaitForAnUntypedSourceThatReadsItsTarget() {
@@ -248,6 +252,199 @@ class MatchRootRegressionTest {
     private List<String> pairs(final String language, final String match) {
       final List<String> result = new ArrayList<>();
       try (final ResultSet rs = database.query(language, match)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          result.add(row.getProperty("a") + "-" + row.getProperty("b"));
+        }
+      }
+      return result;
+    }
+  }
+
+  /**
+   * Regression test for #13415: a recursive item ({@code while:}) is walked only forward, so its target waits for its source when
+   * the source can be a root. A source with a {@code type:}, a {@code bucket:} or a {@code rid:} counted as one even when its
+   * {@code where:} reads the target through {@code $matched}, although it cannot start before the target is bound: the statement
+   * answered no rows (later it was refused as a circular dependency), where the same statement with an untyped source, which
+   * #12743 already kept out of the roots, answered the matches.
+   */
+  @Nested
+  class SourceReadingItsTargetThroughMatched extends TestHelper {
+    // VERTEX 3 IS THE ONLY MC REACHED THROUGH MR WITH A SMALLER id: FROM 1 (1 -> 2 -> 3) AND FROM 2. VERTEX 4 IS AN MD, SO BOTH AN MA
+    // AND AN MC, BUT NO MC IT REACHES HAS A GREATER id
+    private final List<String> expected = List.of("1-3", "2-3");
+
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> {
+        database.getSchema().createVertexType("MA");
+        database.getSchema().createVertexType("MB").addSuperType("MA");
+        database.getSchema().createVertexType("MC");
+        database.getSchema().createVertexType("MD").addSuperType("MB").addSuperType("MC");
+        database.getSchema().createEdgeType("MR");
+
+        database.command("opencypher", """
+            CREATE (a:MA {id: 1}), (b:MB {id: 2}), (c:MC {id: 3}), (d:MD {id: 4})
+            CREATE (a)-[:MR]->(b), (b)-[:MR]->(c), (d)-[:MR]->(a)""");
+      });
+    }
+
+    // Regression: #13415
+    @Test
+    void untypedSourceAnswersTheMatches() {
+      assertThat(pairs("""
+          MATCH {as: n0, where: (id < $matched.n1.id)}.out('MR'){type: MC, as: n1, while: (id < 9)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""")).isEqualTo(expected);
+    }
+
+    // Regression: #13415
+    @Test
+    void typedSourceAnswersWhatTheUntypedOneDoes() {
+      assertThat(pairs("""
+          MATCH {type: MA, as: n0, where: (id < $matched.n1.id)}.out('MR'){type: MC, as: n1, while: (id < 9)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""")).isEqualTo(expected);
+      // THE TARGET NAMED FIRST, SO IT IS THE FIRST START THE SCHEDULE CONSIDERS
+      assertThat(pairs("""
+          MATCH {type: MC, as: n1}, {type: MA, as: n0, where: (id < $matched.n1.id)}.out('MR'){as: n1, while: (id < 9)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""")).isEqualTo(expected);
+      // AN UNTYPED TARGET: EVERY VERTEX REACHED, NOT ONLY THE MCs
+      assertThat(pairs("""
+          MATCH {type: MA, as: n0, where: (id < $matched.n1.id)}.out('MR'){as: n1, while: (id < 9)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""")).isEqualTo(List.of("1-2", "1-3", "2-3"));
+    }
+
+    // Regression: #13415
+    @Test
+    void bucketSourceAnswersTheMatchesOfItsBucket() {
+      final String bucket = bucketOf(1);
+      assertThat(pairs("""
+          MATCH {bucket: %s, as: n0, where: (id < $matched.n1.id)}.out('MR'){type: MC, as: n1, while: (id < 9)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""".formatted(bucket))).isEqualTo(List.of("1-3"));
+    }
+
+    // Regression: #13415
+    @Test
+    void ridSourceAnswersTheMatchesOfItsRecord() {
+      final String rid = ridOf(1);
+      assertThat(pairs("""
+          MATCH {rid: %s, as: n0, where: (id < $matched.n1.id)}.out('MR'){type: MC, as: n1, while: (id < 9)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""".formatted(rid))).isEqualTo(List.of("1-3"));
+    }
+
+    // Regression: #13415
+    /**
+     * An alias bound by another disjoint sub-pattern is supplied by the outer tuple, so a typed source that reads it still starts,
+     * and the recursive edge, whose target reads {@code $depth}, still waits for it and is walked forward.
+     */
+    @Test
+    void typedSourceThatReadsAnotherSubPatternIsStillWaitedFor() {
+      assertThat(pairs("""
+          MATCH {type: MB, as: seed, where: (id = 2)},
+                {type: MA, as: n0, where: (id < $matched.seed.id)}.out('MR'){type: MC, as: n1, while: ($depth < 2), where: ($depth = 2)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""")).isEqualTo(List.of("1-3"));
+    }
+
+    // Regression: #13415
+    /**
+     * A {@code while:} that reads a property is evaluated on the vertices the walk expands from, so the edge is walked forward from
+     * the source even when the source reads the target through {@code $matched}: the target is bound first, the source is joined to
+     * it and walks into it. Walked backwards from the target, the {@code while:} was evaluated on vertex 3 instead of on 1 and 2, and
+     * the untyped source answered no rows as well.
+     */
+    @Test
+    void whileIsEvaluatedFromTheSourceThatReadsTheTarget() {
+      // WITHOUT THE $matched READ: FROM 1 AND 2 THE WALK EXPANDS AND REACHES 3, FROM 3 AND 4 IT STOPS AT DEPTH 0
+      assertThat(pairs("""
+          MATCH {as: n0}.out('MR'){type: MC, as: n1, while: (id < 3)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""")).isEqualTo(List.of("1-3", "2-3", "3-3", "4-4"));
+      for (final String source : new String[] { "", "type: MA, " })
+        assertThat(pairs("""
+            MATCH {%sas: n0, where: (id < $matched.n1.id)}.out('MR'){type: MC, as: n1, while: (id < 3)}
+            RETURN n0.id AS a, n1.id AS b ORDER BY a, b""".formatted(source))).as(source).isEqualTo(expected);
+    }
+
+    // Regression: #13415
+    /**
+     * The source is fetched again for every row of the target, and the workers of a parallel scan read the records of that row
+     * concurrently: every run must answer the same rows. Before, a run in about six answered a part of them.
+     */
+    @Test
+    void correlatedRootAnswersTheSameRowsOnEveryRun() {
+      final String match = """
+          MATCH {type: MA, as: n0, where: (id < $matched.n1.id)}.out('MR'){type: MC, as: n1, while: (id < 3)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""";
+      for (int i = 0; i < 200; i++)
+        assertThat(pairs(match)).as("run %d", i).isEqualTo(expected);
+    }
+
+    // Regression: #13415
+    @Test
+    void boundMatchedRowIsAnEnclosingRow() {
+      final BasicCommandContext statement = new BasicCommandContext();
+      statement.setDatabase(database);
+      assertThat(statement.isUnderEnclosingRow()).isFalse();
+
+      final BasicCommandContext perRow = new BasicCommandContext();
+      perRow.setDatabase(database);
+      perRow.setParent(statement);
+      statement.setVariable(MatchBindMatchedStep.MATCHED_VARIABLE, new ResultInternal(database));
+      assertThat(statement.isUnderEnclosingRow()).isTrue();
+      assertThat(perRow.isUnderEnclosingRow()).isTrue();
+
+      statement.setVariable(MatchBindMatchedStep.MATCHED_VARIABLE, null);
+      assertThat(perRow.isUnderEnclosingRow()).isFalse();
+    }
+
+    // Regression: #15917
+    /**
+     * The root of a correlated level with an edge runs two contexts below the one that binds {@code $matched}, and the one in between
+     * is the tracking context of the level's result cache: the scan must stay on the thread that holds the row, whose records its
+     * workers would otherwise read concurrently, answering no rows once in a while. Asserted on who reads the candidates, the parallel
+     * scan (in a worker or on the consumer) or the sequential one, so it depends neither on the interleaving nor on the load.
+     */
+    @Test
+    void correlatedLevelIsNotScannedInParallel() {
+      final AtomicInteger parallelReads = new AtomicInteger();
+      final AfterRecordReadListener listener = record -> {
+        // THE ONE VERTEX THAT IS AN MA AND NOTHING ELSE: ONLY THE SCAN OF THE SOURCE READS IT, THE INDEPENDENT SEED MAY SCAN IN PARALLEL
+        if (record instanceof Document document && "MA".equals(document.getTypeName()) && StackWalker.getInstance()
+            .walk(frames -> frames.anyMatch(frame -> frame.getClassName().equals(ParallelTypeScan.class.getName()))))
+          parallelReads.incrementAndGet();
+        return record;
+      };
+      database.getEvents().registerListener(listener);
+      try {
+        // THE SAME SCAN IN A STATEMENT OF ITS OWN IS PARALLEL, SO THE LISTENER WOULD SEE IT
+        try (final ResultSet rs = database.query("sql", "SELECT FROM MA WHERE id < 2")) {
+          assertThat(rs.stream().count()).isEqualTo(1);
+        }
+        assertThat(parallelReads.getAndSet(0)).as("the scan of the type is parallel on its own").isPositive();
+
+        assertThat(pairs("""
+            MATCH {type: MB, as: seed, where: (id = 2)},
+                  {type: MA, as: n0, where: (id < $matched.seed.id)}.out('MR'){type: MC, as: n1, while: ($depth < 2), where: ($depth = 2)}
+            RETURN n0.id AS a, n1.id AS b ORDER BY a, b""")).isEqualTo(List.of("1-3"));
+        assertThat(parallelReads.get()).as("the source that reads $matched").isZero();
+      } finally {
+        database.getEvents().unregisterListener(listener);
+      }
+    }
+
+    private String ridOf(final int id) {
+      try (final ResultSet rs = database.query("sql", "SELECT FROM MA WHERE id = ?", id)) {
+        return rs.next().getIdentity().get().toString();
+      }
+    }
+
+    private String bucketOf(final int id) {
+      try (final ResultSet rs = database.query("sql", "SELECT FROM MA WHERE id = ?", id)) {
+        return database.getSchema().getBucketById(rs.next().getIdentity().get().getBucketId()).getName();
+      }
+    }
+
+    private List<String> pairs(final String match) {
+      final List<String> result = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", match)) {
         while (rs.hasNext()) {
           final Result row = rs.next();
           result.add(row.getProperty("a") + "-" + row.getProperty("b"));
@@ -569,6 +766,90 @@ class MatchRootRegressionTest {
         }
         assertThat(plan).contains("FETCH FROM INDEX");
       }
+    }
+  }
+
+  /**
+   * When the typed source of an {@code outE().inV()} (or {@code inE().outV()}, {@code bothE().bothV()}) hop reads its untyped target through
+   * {@code $matched}, the source cannot start the pattern, and the planner took the next dependency-free node in pattern order: the untyped node
+   * between the two hops. An untyped root scans the vertex buckets (#12743), and that node only ever binds an edge, so the MATCH answered no rows.
+   * The vertex at the other end now starts it.
+   */
+  // Regression: #14712
+  @Nested
+  class EdgeNodeIsNotTheRoot extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> {
+        database.getSchema().createVertexType("V");
+        database.getSchema().createEdgeType("F");
+        database.command("sql", "CREATE VERTEX V SET k = 1");
+        database.command("sql", "CREATE VERTEX V SET k = 2");
+        database.command("sql", "CREATE EDGE F FROM (SELECT FROM V WHERE k = 1) TO (SELECT FROM V WHERE k = 2) SET i = 7");
+      });
+    }
+
+    @Test
+    void anonymousEdgeNodeIsNotTheRoot() {
+      assertThat(rows("MATCH {type:V, as:v, where:(k < $matched.w.k)}.outE('F').inV(){as:w} RETURN v.k AS a, w.k AS b"))
+          .containsExactly("1-2");
+    }
+
+    @Test
+    void namedEdgeNodeIsNotTheRoot() {
+      assertThat(rows("MATCH {type:V, as:v, where:(k < $matched.w.k)}.outE('F'){as:e}.inV(){as:w} RETURN v.k AS a, e.i AS b, w.k AS c"))
+          .containsExactly("1-7-2");
+    }
+
+    @Test
+    void incomingEdgeNodeIsNotTheRoot() {
+      assertThat(rows("MATCH {type:V, as:v, where:(k > $matched.w.k)}.inE('F').outV(){as:w} RETURN v.k AS a, w.k AS b"))
+          .containsExactly("2-1");
+    }
+
+    @Test
+    void bothEdgeNodeIsNotTheRoot() {
+      assertThat(rows("MATCH {type:V, as:v, where:(k < $matched.w.k)}.bothE('F').bothV(){as:w} RETURN v.k AS a, w.k AS b"))
+          .containsExactly("1-2");
+    }
+
+    @Test
+    void shapesThatAlreadyWorkedAreUnchanged() {
+      assertThat(rows("MATCH {type:V, as:v}.outE('F').inV(){as:w, where:(k > $matched.v.k)} RETURN v.k AS a, w.k AS b"))
+          .containsExactly("1-2");
+      assertThat(rows("MATCH {type:V, as:v, where:(k < $matched.w.k)}.out('F'){as:w} RETURN v.k AS a, w.k AS b"))
+          .containsExactly("1-2");
+      assertThat(rows("MATCH {type:V, as:v, where:(k < $matched.w.k)}.outE('F').inV(){as:w, type:V} RETURN v.k AS a, w.k AS b"))
+          .containsExactly("1-2");
+      assertThat(rows("MATCH {as:w}.inE('F'){as:e} RETURN e.i AS a, w.k AS b")).containsExactly("7-2");
+    }
+
+    /**
+     * An untyped node written as the source of {@code inV()} is a vertex by the #12743 rule: it is not the target of an edge hop,
+     * so it may still start the pattern, and a vertex has no {@code inV()}.
+     */
+    @Test
+    void untypedSourceOfAVertexHopIsStillAVertex() {
+      assertThat(rows("MATCH {as:e, where:(i = 7)}.inV(){as:w} RETURN e.i AS a, w.k AS b")).isEmpty();
+      assertThat(rows("MATCH {as:e}.inV(){as:w, where:(k = 2)} RETURN e.i AS a, w.k AS b")).isEmpty();
+    }
+
+    private List<String> rows(final String match) {
+      final List<String> result = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", match)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          final StringBuilder line = new StringBuilder();
+          for (final String column : new String[] { "a", "b", "c" })
+            if (row.hasProperty(column)) {
+              if (!line.isEmpty())
+                line.append('-');
+              line.append(row.<Object>getProperty(column));
+            }
+          result.add(line.toString());
+        }
+      }
+      return result;
     }
   }
 }

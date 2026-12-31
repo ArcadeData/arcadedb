@@ -27,8 +27,6 @@ import com.arcadedb.graph.EdgeWeight;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.olap.ShortestPathFinder;
 import com.arcadedb.query.sql.executor.CommandContext;
-import com.arcadedb.query.sql.executor.MultiValue;
-import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.utility.FileUtils;
 
@@ -86,8 +84,8 @@ public class SQLFunctionCCHShortestPath extends SQLFunctionMathAbstract {
   public List<RID> execute(final Object self, final Identifiable currentRecord, final Object currentResult,
       final Object[] params, final CommandContext context) {
     final Document record = currentRecord != null ? (Document) currentRecord.getRecord() : null;
-    final RID source = vertexOf(params[0], record, "sourceVertex");
-    final RID destination = vertexOf(params[1], record, "destinationVertex");
+    final RID source = SQLFunctionPathFinder.toVertex(params[0], record, "sourceVertex").getIdentity();
+    final RID destination = SQLFunctionPathFinder.toVertex(params[1], record, "destinationVertex").getIdentity();
     final String weightProperty = params.length > 2 && params[2] != null ? FileUtils.getStringContent(params[2]) : "weight";
 
     Vertex.DIRECTION direction = Vertex.DIRECTION.OUT;
@@ -106,22 +104,6 @@ public class SQLFunctionCCHShortestPath extends SQLFunctionMathAbstract {
     final ShortestPathFinder.Result result = ShortestPathFinder.find(context.getDatabase(), source, destination,
         weightProperty, direction, edgeTypes, WorkGuard.forCommand(context, getName() + "()"), context);
     return result == null ? new ArrayList<>() : new ArrayList<>(result.vertices());
-  }
-
-  private static RID vertexOf(final Object param, final Document record, final String name) {
-    Object value = param;
-    if (MultiValue.isMultiValue(value)) {
-      if (MultiValue.getSize(value) > 1)
-        throw new IllegalArgumentException("Only one " + name + " is allowed");
-      value = MultiValue.getFirstValue(value);
-      if (value instanceof Result result && result.isElement())
-        value = result.getElement().get();
-    }
-    if (record != null && value instanceof String field)
-      value = record.get(field);
-    if (value instanceof Identifiable identifiable && identifiable.getRecord() instanceof Vertex vertex)
-      return vertex.getIdentity();
-    throw new IllegalArgumentException("The " + name + " must be a vertex record");
   }
 
   private static Vertex.DIRECTION toDirection(final Object value, final String functionName) {

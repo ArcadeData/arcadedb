@@ -23,6 +23,8 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.query.sql.executor.HeapEstimator;
+import com.arcadedb.schema.Property;
 import com.arcadedb.utility.NumberUtils;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Timestamp;
@@ -30,6 +32,7 @@ import com.google.protobuf.Timestamp;
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -75,10 +78,15 @@ class GrpcTypeConverter {
   }
 
   /**
-   * Convert a protobuf Timestamp to milliseconds since epoch.
+   * Convert a protobuf Timestamp to milliseconds since epoch. A timestamp whose milliseconds do not fit a long is refused as a
+   * mistake of the caller instead of wrapping around to another date.
    */
   static long tsToMillis(final Timestamp ts) {
-    return ts.getSeconds() * 1000L + ts.getNanos() / 1_000_000L;
+    try {
+      return Math.addExact(Math.multiplyExact(ts.getSeconds(), 1000L), ts.getNanos() / 1_000_000L);
+    } catch (final ArithmeticException e) {
+      throw timestampOutOfRange(ts, e);
+    }
   }
 
   /**
@@ -89,7 +97,29 @@ class GrpcTypeConverter {
   static Instant tsToInstant(final Timestamp ts) {
     if (ts == null)
       return null;
-    return Instant.ofEpochSecond(ts.getSeconds(), ts.getNanos());
+    try {
+      return Instant.ofEpochSecond(ts.getSeconds(), ts.getNanos());
+    } catch (final DateTimeException | ArithmeticException e) {
+      throw timestampOutOfRange(ts, e);
+    }
+  }
+
+  /**
+   * Decodes a {@code timestamp_value}, as {@link GrpcTemporalCodec#decodeTimestamp} does, and refuses one that {@code java.time}
+   * cannot hold as a mistake of the caller ({@code INVALID_ARGUMENT}): the {@code DateTimeException} it throws is not an
+   * {@link IllegalArgumentException}, so it used to answer {@code INTERNAL}, as if the server had failed.
+   */
+  static Object decodeTimestamp(final Timestamp ts, final String logicalType) {
+    try {
+      return GrpcTemporalCodec.decodeTimestamp(ts, logicalType);
+    } catch (final DateTimeException | ArithmeticException e) {
+      throw timestampOutOfRange(ts, e);
+    }
+  }
+
+  private static IllegalArgumentException timestampOutOfRange(final Timestamp ts, final RuntimeException cause) {
+    return new IllegalArgumentException(
+        "A timestamp_value of " + ts.getSeconds() + " seconds and " + ts.getNanos() + " nanos is out of range: " + cause.getMessage(), cause);
   }
 
   /**
@@ -99,6 +129,51 @@ class GrpcTypeConverter {
     final long seconds = Math.floorDiv(ms, 1000L);
     final int nanos = (int) Math.floorMod(ms, 1000L) * 1_000_000;
     return Timestamp.newBuilder().setSeconds(seconds).setNanos(nanos).build();
+  }
+
+  /**
+   * The approximate heap the properties of a record take once {@link #fromGrpcValue} has converted them, for a caller that bounds
+   * the records it buffers. Every value is counted, none is sampled: the number and the size of the values are the caller's.
+   */
+  static long heapSizeOf(final Map<String, GrpcValue> properties) {
+    long bytes = 0;
+    for (final Map.Entry<String, GrpcValue> entry : properties.entrySet())
+      bytes += 2 * HeapEstimator.REFERENCE_BYTES + heapSizeOf(entry.getKey()) + heapSizeOf(entry.getValue());
+    return bytes;
+  }
+
+  /** The approximate heap a text takes: the String, its byte array and one byte a character. */
+  static long heapSizeOf(final String text) {
+    return 40L + text.length();
+  }
+
+  private static long heapSizeOf(final GrpcValue value) {
+    return switch (value.getKindCase()) {
+      case STRING_VALUE -> heapSizeOf(value.getStringValue());
+      case BYTES_VALUE -> 16L + value.getBytesValue().size();
+      case DECIMAL_VALUE -> 80L + value.getDecimalValue().getUnscaledBytes().size();
+      case FLOAT_ARRAY_VALUE -> 16L + 4L * value.getFloatArrayValue().getValuesCount();
+      case DOUBLE_ARRAY_VALUE -> 16L + 8L * value.getDoubleArrayValue().getValuesCount();
+      case LIST_VALUE -> {
+        // An ArrayList, and the ten slots of its first growth
+        long bytes = 64L;
+        for (final GrpcValue element : value.getListValue().getValuesList())
+          bytes += HeapEstimator.REFERENCE_BYTES + heapSizeOf(element);
+        yield bytes;
+      }
+      case MAP_VALUE -> heapSizeOfMap(value.getMapValue().getEntriesMap());
+      case EMBEDDED_VALUE -> heapSizeOf(value.getEmbeddedValue().getType()) + heapSizeOfMap(value.getEmbeddedValue().getFieldsMap());
+      case BOOL_VALUE, KIND_NOT_SET -> 0L;
+      default -> 24L;
+    };
+  }
+
+  private static long heapSizeOfMap(final Map<String, GrpcValue> entries) {
+    // A LinkedHashMap, and the sixteen slots of its table
+    long bytes = 128L;
+    for (final Map.Entry<String, GrpcValue> entry : entries.entrySet())
+      bytes += HeapEstimator.HASH_ENTRY_BYTES + heapSizeOf(entry.getKey()) + heapSizeOf(entry.getValue());
+    return bytes;
   }
 
   /**
@@ -127,7 +202,7 @@ class GrpcTypeConverter {
     case TIMESTAMP_VALUE:
       // Issue #4149: an Instant keeps the full nanosecond precision, which Type.convert() truncates to a DATETIME_MICROS /
       // DATETIME_NANOS column's precision when storing. Issue #11956: a timestamp tagged "date" is a LocalDate
-      return GrpcTemporalCodec.decodeTimestamp(v.getTimestampValue(), v.getLogicalType());
+      return decodeTimestamp(v.getTimestampValue(), v.getLogicalType());
     case LINK_VALUE:
       return new RID(v.getLinkValue().getRid());
     case DECIMAL_VALUE: {
@@ -152,7 +227,16 @@ class GrpcTypeConverter {
     }
     case EMBEDDED_VALUE: {
       final var out = new LinkedHashMap<String, Object>();
+      // Issue #14733: the type travels as the "@type" entry an HTTP client sends, from which the engine builds the embedded
+      // document and checks it against the property's ofType. Without it the map was stored as a plain map, or as the ofType.
+      // Reserved first, so it leads the map as it does in the JSON of HTTP, and set again after the fields: the type the message
+      // declares wins over a field that happens to be named "@type", as it does on a CreateRecord of a declared EMBEDDED property
+      final String type = v.getEmbeddedValue().getType();
+      if (!type.isEmpty())
+        out.put(Property.TYPE_PROPERTY, type);
       v.getEmbeddedValue().getFieldsMap().forEach((k, vv) -> out.put(k, fromGrpcValue(vv)));
+      if (!type.isEmpty())
+        out.put(Property.TYPE_PROPERTY, type);
       return out;
     }
     case KIND_NOT_SET:
@@ -254,7 +338,7 @@ class GrpcTypeConverter {
       return temporal;
 
     if (o instanceof RID rid)
-      return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(rid.toString()).build()).setLogicalType("rid")
+      return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(GrpcLinkedRIDsInterceptor.text(rid)).build()).setLogicalType("rid")
           .build();
 
     if (o instanceof BigDecimal v)

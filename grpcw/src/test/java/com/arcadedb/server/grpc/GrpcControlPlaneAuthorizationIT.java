@@ -19,8 +19,11 @@
 package com.arcadedb.server.grpc;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.engine.OperationProgress;
+import com.arcadedb.engine.OperationProgressRegistry;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.security.ServerSecurity;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
@@ -672,6 +675,37 @@ public class GrpcControlPlaneAuthorizationIT extends BaseGrpcServerTest {
     void getProgressIsAllowedForANonRootUserOnADatabaseItIsGranted() {
       assertThatCode(() -> progress(limited(), ALLOWED_DB)).doesNotThrowAnyException();
       assertThat(progress(limited(), ALLOWED_DB).getOperationsList()).isEmpty();
+    }
+
+    @Test
+    void getProgressOmitsTheStepDetailForAUserWhoCannotReadEveryType() {
+      final ServerDatabase db = getServer(0).getOrCreateDatabase(ALLOWED_DB);
+      db.command("sql", "CREATE DOCUMENT TYPE ProgressClosed IF NOT EXISTS");
+      final ServerSecurity security = getServer(0).getSecurity();
+      security.saveGroup(ALLOWED_DB, "progressSomeTypes", new JSONObject().put("types", new JSONObject()
+          .put("*", new JSONObject().put("access", new JSONArray().put("readRecord")))
+          .put("ProgressClosed", new JSONObject().put("access", new JSONArray()))));
+      security.createUser(new JSONObject()
+          .put("name", "progresssometypes")
+          .put("password", security.encodePassword("progresssometypes1"))
+          .put("databases", new JSONObject().put(ALLOWED_DB, new JSONArray().put("progressSomeTypes"))));
+      final OperationProgress operation = OperationProgressRegistry.instance().register(ALLOWED_DB, "rebuild index");
+      try {
+        operation.onProgress("Rebuilding index 'ProgressClosed[id]'", 1, 1, 7, 4321);
+
+        final var partial = progress(DatabaseCredentials.newBuilder().setUsername("progresssometypes")
+            .setPassword("progresssometypes1").build(), ALLOWED_DB).getOperations(0);
+        assertThat(partial.getStepName()).isEmpty();
+        assertThat(partial.getTotal()).isEqualTo(-1L);
+
+        final var full = progress(limited(), ALLOWED_DB).getOperations(0);
+        assertThat(full.getStepName()).isEqualTo("Rebuilding index 'ProgressClosed[id]'");
+        assertThat(full.getTotal()).isEqualTo(4321L);
+      } finally {
+        OperationProgressRegistry.instance().unregister(operation);
+        security.dropUser("progresssometypes");
+        security.deleteGroup(ALLOWED_DB, "progressSomeTypes");
+      }
     }
 
     @Test

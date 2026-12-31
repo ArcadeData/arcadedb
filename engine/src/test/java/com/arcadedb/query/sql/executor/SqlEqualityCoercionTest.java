@@ -1190,8 +1190,10 @@ class SqlEqualityCoercionTest extends TestHelper {
     assertThat(QueryOperatorEquals.equals(new ArrayList<>(List.of(STORED)), new LinkedHashSet<>(List.of(date)))).isTrue();
     assertThat(QueryOperatorEquals.equals(new LinkedHashSet<>(List.of(date)), new ArrayList<>(List.of(STORED)))).isTrue();
     assertThat(QueryOperatorEquals.equals(new ArrayList<>(List.of(STORED)), List.of(date))).isTrue();
-    // a list against the scalar it holds converts the scalar into a list: that list is compared under the same rule
-    assertThat(QueryOperatorEquals.equals(new ArrayList<>(List.of(STORED)), date)).isTrue();
+    // a list of the record against a constant scalar it holds converts the scalar into a list: that list is compared under the same
+    // rule. Two values compared by themselves are no pair: a list is not its element (issue #14487)
+    assertThat(QueryOperatorEquals.equalsAgainstConstant(null, new ArrayList<>(List.of(STORED)), date, null)).isTrue();
+    assertThat(QueryOperatorEquals.equals(new ArrayList<>(List.of(STORED)), date)).isFalse();
   }
 
   /** Regression test for issue #10736. */

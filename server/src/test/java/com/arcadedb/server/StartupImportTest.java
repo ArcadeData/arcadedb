@@ -225,6 +225,7 @@ class StartupImportTest {
 
     private static File writeCsv() throws Exception {
       final File file = new File("./target/import-7454-rti.csv").getAbsoluteFile();
+      java.nio.file.Files.createDirectories(file.getParentFile().toPath());
       java.nio.file.Files.writeString(file.toPath(), "id,name\n1,a\n2,b\n3,c\n");
       return file;
     }
@@ -313,6 +314,8 @@ class StartupImportTest {
     @Test
     void aRefusedWithSettingAbortsStartupWithTheReason() throws Exception {
       final Path csv = Path.of("target", "import-7484-badsetting.csv").toAbsolutePath();
+      // In a forked lane the working directory starts without "target": only an earlier test would have made it
+      Files.createDirectories(csv.getParent());
       Files.writeString(csv, "id,name\n1,a\n", StandardCharsets.UTF_8);
 
       try {

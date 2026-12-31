@@ -19,6 +19,7 @@
 package com.arcadedb.graph;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -124,6 +125,8 @@ public final class LocalAdjacency implements EdgeListScanner.EntryVisitor {
   private int resolve(final RID rid) {
     if (rid == null || rid.getBucketId() < 0 || rid.getPosition() < 0)
       return -1;
+    if (rid.getBucketId() > RID.MAX_LINK_BUCKET)
+      throw DatabaseLinks.notInAlgorithms(rid);
     final Integer known = nodes.get(rid);
     if (known != null)
       return known;

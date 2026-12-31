@@ -20,10 +20,10 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.StringMatchExpression;
@@ -503,7 +503,7 @@ class CypherTextIndexTest {
           new LiteralExpression("llo", "'llo'"), "no_such_index", 1.0, 1L);
       final BasicCommandContext context = new BasicCommandContext();
       context.setDatabase(database);
-      assertThatThrownBy(() -> search.execute(context, 10).hasNext()).isInstanceOf(CommandExecutionException.class)
+      assertThatThrownBy(() -> search.execute(context, 10).hasNext()).isInstanceOf(StaleIndexException.class)
           .hasMessageContaining("no_such_index");
     }
 

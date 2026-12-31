@@ -19,6 +19,7 @@
 package com.arcadedb.integration.backup;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.FileUtils;
@@ -94,5 +95,20 @@ class BackupDatabaseTest extends TestHelper {
     Result result = resultSet.next();
     assertThat(result.<String>getProperty("result")).isEqualTo("OK");
     assertThat(result.<String>getProperty("backupFile")).isEqualTo("file://test-backup.zip");
+  }
+
+  // Regression: #15032
+  @Test
+  void aSettingTheStatementGetsWrongIsAnInvalidArgument() {
+    // the caller's mistake, so a client error (HTTP 400), not the plain CommandExecutionException a failed backup answers
+    assertThatThrownBy(() -> database.command("sql", "backup database file://test-backup.zip with nope = 1"))
+        .isInstanceOf(InvalidArgumentException.class).hasMessageContaining("Unsupported backup setting 'nope'");
+    assertThatThrownBy(() -> database.command("sql", "backup database file://test-backup.zip with compressionLevel = 'high'"))
+        .isInstanceOf(InvalidArgumentException.class).hasMessageContaining("requires an integer")
+        .hasCauseInstanceOf(NumberFormatException.class);
+    // the setter of the integration module rejects the value: its reason is the message and it stays in the cause chain
+    assertThatThrownBy(() -> database.command("sql", "backup database file://test-backup.zip with compressionLevel = 42"))
+        .isInstanceOf(InvalidArgumentException.class).hasMessageContaining("compressionLevel").hasCauseInstanceOf(
+            IllegalArgumentException.class);
   }
 }

@@ -22,6 +22,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.Iterator;
 import java.util.List;
@@ -130,6 +131,13 @@ final class PhysicalOrderSliceStep extends AbstractExecutionStep {
         return result;
     }
     return null;
+  }
+
+  @Override
+  public void close() {
+    // A SCAN STOPPED BEFORE ITS END (A LIMIT, A FAILURE) GIVES ITS READ-AHEAD BACK TO THE POOL NOW, NOT WHEN IT IS COLLECTED
+    ScanPressureReporter.release(records);
+    super.close();
   }
 
   @Override

@@ -52,6 +52,12 @@ final class QuantizedBuildVectors {
    */
   private static final int TARGET_CHUNK_BYTES = 8 * 1024 * 1024;
 
+  /**
+   * The largest magnitude an INT8 row's bounds may have for {@link #dequantizeInt8} to reconstruct it in float without
+   * overflowing (issue #13597).
+   */
+  private static final float FLOAT_DEQUANTIZATION_BOUND = Float.MAX_VALUE / 4;
+
   private final VectorQuantizationType type;
   private final int                    dimensions;
   private final int                    rowBytes;
@@ -208,6 +214,14 @@ final class QuantizedBuildVectors {
    * {@code min} exactly. The faster {@code q * step + base} is NOT an option: it adds {@code min} to a term of the
    * size of the range and loses the range entirely when {@code |min|} dwarfs it (a vector of 1000.000 .. 1000.001
    * came back with an error of the whole range), where this form adds the two once, at the end.
+   * <p>
+   * <b>Rows of huge magnitude</b> (issue #13597). In float, {@code max - min} of two finite floats overflows when they
+   * span more than {@link Float#MAX_VALUE} ({@code -3e38 .. 3e38}), and even a finite range near it can overflow at the
+   * top code once the rounding of the step and the addition of {@code min} add up ({@code 3e33 .. Float.MAX_VALUE}
+   * rebuilt its maximum as infinity). A row whose bounds stay within a quarter of {@code Float.MAX_VALUE} cannot do
+   * either: its range is at most half of it and every partial result stays below three quarters. Only a row beyond
+   * that, which an embedding never is, takes the same formula in double, so the float loop stays the one ordinary rows
+   * run, at the cost of one test per row.
    *
    * @param source       the array holding the quantized bytes
    * @param sourceOffset where the row starts in it
@@ -215,6 +229,10 @@ final class QuantizedBuildVectors {
    */
   static void dequantizeInt8(final byte[] source, final int sourceOffset, final int length, final float min, final float max,
       final float[] destination) {
+    if (Math.abs(min) > FLOAT_DEQUANTIZATION_BOUND || Math.abs(max) > FLOAT_DEQUANTIZATION_BOUND) {
+      dequantizeInt8InDouble(source, sourceOffset, length, min, max, destination);
+      return;
+    }
     final float range = max - min;
     if (range == 0.0f) {
       // All values were the same
@@ -225,6 +243,22 @@ final class QuantizedBuildVectors {
     for (int i = 0; i < length; i++)
       // The signed byte [-128, 127] shifted to [0, 255] in float, which is exact, then onto the original range
       destination[i] = (source[sourceOffset + i] + 128.0f) * step + min;
+  }
+
+  /**
+   * {@link #dequantizeInt8} for a row whose bounds the float form could overflow on: the same reconstruction in double,
+   * narrowed to float per component. The result lies within the row's own finite bounds, so the narrowing is finite too.
+   */
+  private static void dequantizeInt8InDouble(final byte[] source, final int sourceOffset, final int length, final float min,
+      final float max, final float[] destination) {
+    final double range = (double) max - min;
+    if (range == 0.0) {
+      Arrays.fill(destination, 0, length, min);
+      return;
+    }
+    final double step = range / 255.0;
+    for (int i = 0; i < length; i++)
+      destination[i] = (float) ((source[sourceOffset + i] + 128.0) * step + min);
   }
 
   /**

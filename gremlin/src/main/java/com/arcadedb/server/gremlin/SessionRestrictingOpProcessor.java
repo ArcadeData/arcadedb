@@ -39,9 +39,8 @@ import java.util.Map;
  * The {@code session} processor of the Gremlin Server, served to the server administrator only.
  * <p>
  * Every other user is refused in {@link #select}, before TinkerPop creates the session: it is the single point every request
- * of a session goes through, whatever its operation is. This covers the channelizers that select a processor by name from
- * TinkerPop's processor table, the default WebSocket one and {@code WsAndHttpChannelizer} included. TinkerPop's
- * {@code UnifiedChannelizer} has its own session handling, which this class does not change.
+ * of a session goes through, whatever its operation is. This covers the WebSocket channelizers, the only ones
+ * {@link GremlinServerPlugin} accepts, which select a processor by name from TinkerPop's processor table.
  * <p>
  * TinkerPop fills that table from the {@code ServiceLoader} when {@link OpLoader} is first used, and offers no way to
  * change it, so the entry is replaced through its field. The plugin does not start when that is not possible, which is how

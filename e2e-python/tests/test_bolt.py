@@ -39,6 +39,9 @@ import requests
 from neo4j import GraphDatabase, basic_auth
 from testcontainers.core.container import DockerContainer
 
+from beer_dataset import BEER_DATASET_URL, with_beer_dataset
+from container_startup import wait_until_ready
+
 ROOT_PASSWORD = "playwithdata"
 TLS_STORE_PASSWORD = "changeit"
 
@@ -47,34 +50,12 @@ TLS_STORE_PASSWORD = "changeit"
 # append their own arcadedb.bolt.ssl/arcadedb.ssl.* sysprops to this.
 BASE_JAVA_OPTS = (
     "-Darcadedb.server.rootPassword=" + ROOT_PASSWORD + " "
-    "-Darcadedb.server.defaultDatabases=beer[root]{import:https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz} "
+    "-Darcadedb.server.defaultDatabases=beer[root]{import:" + BEER_DATASET_URL + "} "
     "-Darcadedb.server.plugins=BoltProtocolPlugin"
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TYPE_MATRIX_FIXTURE = REPO_ROOT / "bolt" / "conformance" / "fixtures" / "type-matrix.cypher"
-
-
-def wait_for_http_endpoint(container, path, port, expected_status, timeout=60):
-    """Wait for an HTTP endpoint to return the expected status code."""
-    host = container.get_container_host_ip()
-    url = f"http://{host}:{container.get_exposed_port(port)}{path}"
-
-    start_time = time.time()
-    while time.time() - start_time < timeout:
-        try:
-            response = requests.get(url, timeout=2)
-            if response.status_code == expected_status:
-                return True
-        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
-            pass
-        time.sleep(1)
-    stdout, stderr = container.get_logs()
-    raise TimeoutError(
-        f"Container didn't respond with status {expected_status} at {url} within "
-        f"{timeout} seconds\n--- container stdout ---\n{stdout.decode(errors='replace')}\n"
-        f"--- container stderr ---\n{stderr.decode(errors='replace')}"
-    )
 
 
 def bolt_uri(container, scheme="bolt"):
@@ -210,14 +191,14 @@ def bolt_container():
     # this suite after an explicit `docker pull arcadedata/arcadedb:latest`
     # (overwriting the local tag with the published Hub image) will behave
     # differently, since that image may lag behind this branch's fixes.
-    container = (
+    container = with_beer_dataset(
         DockerContainer("arcadedata/arcadedb:latest")
         .with_exposed_ports(2480, 7687)
         .with_env("JAVA_OPTS", BASE_JAVA_OPTS)
     )
     container.start()
     try:
-        wait_for_http_endpoint(container, "/api/v1/ready", 2480, 204, 60)
+        wait_until_ready(container)
         create_database(container, "boltscratch")
         seed_type_matrix(container)
         yield container
@@ -258,7 +239,7 @@ def tls_certs(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def bolt_container_tls_required(tls_certs):
-    container = (
+    container = with_beer_dataset(
         DockerContainer(tls_certs)
         .with_exposed_ports(2480, 7687)
         .with_env(
@@ -273,9 +254,7 @@ def bolt_container_tls_required(tls_certs):
     )
     container.start()
     try:
-        # TLS keystore/truststore loading adds startup latency beyond the default
-        # container's margin, especially on shared CI runners - give it more room.
-        wait_for_http_endpoint(container, "/api/v1/ready", 2480, 204, 120)
+        wait_until_ready(container)
         yield container
     finally:
         container.stop()
@@ -283,7 +262,7 @@ def bolt_container_tls_required(tls_certs):
 
 @pytest.fixture(scope="module")
 def bolt_container_tls_optional(tls_certs):
-    container = (
+    container = with_beer_dataset(
         DockerContainer(tls_certs)
         .with_exposed_ports(2480, 7687)
         .with_env(
@@ -298,8 +277,7 @@ def bolt_container_tls_optional(tls_certs):
     )
     container.start()
     try:
-        # See bolt_container_tls_required's comment: TLS startup needs extra margin.
-        wait_for_http_endpoint(container, "/api/v1/ready", 2480, 204, 120)
+        wait_until_ready(container)
         yield container
     finally:
         container.stop()

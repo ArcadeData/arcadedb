@@ -149,13 +149,13 @@ class LSMVectorIndexSearchCacheTest {
 
         // -1 disables the cache entirely: no cache is ever allocated
         index.findNeighborsFromVector(vectors[0], K, EF_SEARCH);
-        assertThat(index.getSearchVectorCache()).isNull();
+        assertThat(index.searchCaches().getSearchVectorCache()).isNull();
         assertThat(index.getStats().get("searchVectorCacheCapacity")).isZero();
 
         // Back to automatic sizing: the cache appears and answers subsequent queries
         GlobalConfiguration.VECTOR_INDEX_SEARCH_CACHE_SIZE.setValue(0);
         index.findNeighborsFromVector(vectors[0], K, EF_SEARCH);
-        final FlatVectorCache cache = index.getSearchVectorCache();
+        final FlatVectorCache cache = index.searchCaches().getSearchVectorCache();
         assertThat(cache).isNotNull();
         assertThat(cache.size()).isPositive();
 

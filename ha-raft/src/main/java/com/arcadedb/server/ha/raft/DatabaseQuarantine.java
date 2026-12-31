@@ -24,6 +24,8 @@ import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.ha.raft.ArcadeStateMachine.DivergedAcceptance;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -90,14 +92,26 @@ final class DatabaseQuarantine {
       // The resync restored this database, so its read floor is satisfied (issue #6760). Dropped in the same write
       // as the quarantine, so the file never keeps one without the other (issue #8137)
       final boolean floorRemoved = sm.staleDatabaseAppliedFloors.remove(dbName) != null;
-      if (sm.divergedDatabases.remove(dbName) != null || floorRemoved)
+      final DivergenceCause cause = sm.divergedDatabases.remove(dbName);
+      if (cause != null || floorRemoved)
         sm.appliedIndexes.persistAppliedIndexFile();
+      releaseSchemaSessionMarker(dbName, cause);
     }
     lastDivergedResyncLogByDb.remove(dbName);
     // The resync brought the leader's copy, configuration.json included (issue #10086)
     sm.configurationEntries.releaseHeldConfiguration(dbName);
     if (sm.divergedDatabases.isEmpty())
       divergedSwallowedErrors.set(0);
+  }
+
+  /**
+   * Removes the marker a refused schema session left because its quarantine could not be written (issue #15900), now that the
+   * quarantine is lifted: an install removes it with the copy, but a quarantine is lifted without one too, and the marker would
+   * bring it back at the next start. For that cause only: under any other, the marker can be the one of a session still open.
+   */
+  private void releaseSchemaSessionMarker(final String dbName, final DivergenceCause lifted) {
+    if (lifted == DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE)
+      sm.appliedIndexes.closeSchemaSession(dbName);
   }
 
   /**
@@ -139,6 +153,7 @@ final class DatabaseQuarantine {
             + ", so the quarantine would come back at the next restart: check that the .raft directory is writable and "
             + "has free space");
       }
+      releaseSchemaSessionMarker(dbName, cause);
       final Long applied = sm.appliedIndexes.appliedIndexByDb.get(dbName);
       acceptance = new DivergedAcceptance(cause, floor != null ? floor : -1L, applied != null ? applied : -1L);
     }
@@ -172,6 +187,65 @@ final class DatabaseQuarantine {
     if (last != null && now - last < DIVERGED_RESYNC_LOG_THROTTLE_MS)
       return false;
     lastDivergedResyncLogByDb.put(dbName, now);
+    return true;
+  }
+
+  /**
+   * Quarantines every database the previous run of this node left a schema-session marker for (issue #14592, see
+   * {@link SchemaSessionMarker}): the process ended inside a schema session, which changes the local copy before its entry is
+   * published, or after one whose {@code schema.json} was still waiting for the end of its transaction. The copy may hold a change
+   * the cluster does not (a type or an index that is only here), or lack one the cluster committed (files deleted, schema document
+   * not yet rewritten), and the replay that follows the restart cannot tell either from a copy it already applied (issue #11946),
+   * so the divergence would stay for good. The database is re-installed from the cluster, like any copy that holds an unpublished
+   * schema change.
+   * <p>
+   * A sole voter is left alone, as {@link #quarantineUnpublishedSchemaChange} does: there is no copy to resync from. The marker is
+   * removed once the quarantine is on disk, or when there is nothing to quarantine (a dropped database, a sole voter). The write
+   * of a quarantine is best effort, and nothing in the log brings this one back, since no entry may ever have been published: while
+   * the quarantine stands in memory only, the marker stays, so a restart before the resync reads it again. The install that
+   * replaces the copy removes it (see {@link DatabaseReplacement#runUnderInstallGate}).
+   *
+   * @return the databases quarantined by this call
+   */
+  List<String> quarantineDatabasesWithAnOpenSchemaSession() {
+    final List<String> quarantined = new ArrayList<>();
+    final Path raftDir = sm.appliedIndexes.getRaftDir();
+    for (final String dbName : sm.appliedIndexes.databasesWithOpenSchemaSession()) {
+      // The directory, not the registry: a database this node has not opened yet is as much a copy that may be ahead of the log
+      if (raftDir != null && Files.isDirectory(raftDir.resolveSibling(dbName))) {
+        if (quarantineCopyLeftInsideASchemaSession(dbName))
+          quarantined.add(dbName);
+        if (sm.isDatabaseDiverged(dbName) && !sm.appliedIndexes.isQuarantineOnDisk(dbName))
+          continue;
+      }
+      sm.appliedIndexes.closeSchemaSession(dbName);
+    }
+    return quarantined;
+  }
+
+  /**
+   * The decisions of {@link #quarantineUnpublishedSchemaChange}, for a copy found at start with the marker of a schema session:
+   * nothing was refused here, the process ended, and the log line has to say so.
+   */
+  private boolean quarantineCopyLeftInsideASchemaSession(final String dbName) {
+    final RaftHAServer raftHA = sm.raftHAServer;
+    if (raftHA != null && !sm.isDatabaseDiverged(dbName) && raftHA.isSoleVoter()) {
+      LogManager.instance().log(sm, Level.SEVERE,
+          "The previous run of this server ended during a schema change of database '%s', or before its schema file was "
+              + "written, so nothing says whether the copy matches the Raft log. This node is the only voter, so there is no "
+              + "peer to resync it from and it is NOT quarantined: check the database (CHECK DATABASE) (issue #14592)", dbName);
+      return false;
+    }
+
+    if (!quarantineDatabase(dbName, DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE))
+      return false;
+
+    LogManager.instance().log(sm, Level.SEVERE,
+        "The previous run of this server ended during a schema change of database '%s', or before its schema file was written, "
+            + "so nothing says whether the copy matches the Raft log: quarantining the database and resyncing it from the leader "
+            + "(issue #14592)", dbName);
+    sm.triggerDatabaseResync(dbName);
+    sm.resync.handOffLeadershipIfLeader(dbName);
     return true;
   }
 

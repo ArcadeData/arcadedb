@@ -23,7 +23,9 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TransactionException;
@@ -31,9 +33,12 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.StoredCodeUser;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ForwardedRequestIdContext;
+import com.arcadedb.server.HAReadConsistency;
 import com.arcadedb.server.HAReplicatedDatabase;
+import com.arcadedb.server.UndeclaredLinkedRIDs;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.HttpSession;
 import com.arcadedb.server.http.HttpSessionEndedException;
@@ -47,12 +52,14 @@ import io.undertow.util.HeaderValues;
 import io.undertow.util.HttpString;
 
 import java.util.Deque;
-import java.util.Locale;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 
 public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler {
   private static final HttpString SESSION_ID_HEADER = new HttpString(HttpSessionManager.ARCADEDB_SESSION_ID);
+
+  /** Sent by a client that reads the RIDs of linked databases, {@code #link:bucket:position} (issue #15819). */
+  public static final String LINKED_RIDS_HEADER = "X-ArcadeDB-Linked-RIDs";
 
   /**
    * Response header naming a session id this server could not resolve, on a request that ran ANYWAY (issue
@@ -120,6 +127,42 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
 
   protected DatabaseAbstractHandler(final HttpServer httpServer) {
     super(httpServer);
+  }
+
+  /**
+   * Whether {@code json}, part of an answer, must be refused: the client did not declare that it reads the RIDs of linked databases, and it
+   * holds one. Asked after the command ran, which can be the one that created the first link. The rows for a client with typed values are
+   * checked one by one before they become JSON, see {@link UndeclaredLinkedRIDs#checked}.
+   */
+  protected static boolean refusesLinkedRIDs(final Database database, final Object json) {
+    return UndeclaredLinkedRIDs.isSet() && !UndeclaredLinkedRIDs.isTyped() && hasLinks(database) && DatabaseLinks.containsLinkedRID(json.toString());
+  }
+
+  private static boolean hasLinks(final Database database) {
+    try {
+      return DatabaseLinks.hasLinks(database);
+    } catch (final DatabaseIsClosedException e) {
+      // THIS COPY IS BEING REPLACED, AND THE ANSWER CAN BE THE ONE OF THE LEADER
+      return true;
+    }
+  }
+
+  /** Checks the answer inside the transaction of the request, so a refused command writes nothing. A streamed one checks each row. */
+  private ExecutionResponse executeForClient(final HttpServerExchange exchange, final ServerSecurityUser user, final Database database,
+      final JSONObject payload) throws Exception {
+    final String declared = exchange.getRequestHeaders().getFirst(LINKED_RIDS_HEADER);
+    if (database == null || "true".equalsIgnoreCase(declared))
+      return execute(exchange, user, database, payload);
+    if (UndeclaredLinkedRIDs.REFUSE_TYPED.equals(declared))
+      return UndeclaredLinkedRIDs.callTyped(database, () -> execute(exchange, user, database, payload));
+
+    // WHETHER THE DATABASE HAS LINKS OR NOT: THE COMMAND CAN CREATE THE FIRST ONE, AND A REPLICA MAY NOT HAVE APPLIED IT YET
+    return UndeclaredLinkedRIDs.call(database, () -> {
+      final ExecutionResponse response = execute(exchange, user, database, payload);
+      if (response != null && response.getResponse() != null && refusesLinkedRIDs(database, response.getResponse()))
+        throw UndeclaredLinkedRIDs.refusal();
+      return response;
+    });
   }
 
   protected abstract ExecutionResponse execute(HttpServerExchange exchange, ServerSecurityUser user, Database database,
@@ -198,6 +241,8 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
         final SecurityDatabaseUser currentUser = current.getCurrentUser();
         if (currentUser == null || !currentUser.equals(user.getDatabaseUser(database)))
           current.setCurrentUser(user != null ? user.getDatabaseUser(database) : null);
+        if (exchange.getAttachment(FORWARDED_STORED_CODE) != null)
+          current.setCurrentUser(StoredCodeUser.of(current.getCurrentUser()));
 
         // A session request attaches its QuerySession in setTransactionInThreadLocal above. A non-session
         // request must never inherit a stale session from a thread-context reused on this pooled thread,
@@ -264,8 +309,7 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
       // once, because the window lasts until the HA plugin has started Raft
       if (database != null && haDbForRead == null && haWrapperPending
           && asksForAConsistentRead(exchange.getRequestHeaders(), httpServer.getServer().getConfiguration()))
-        throw new RetryLaterException("This server is starting: its database is not part of the Raft cluster yet, so a read that asks for "
-            + "LINEARIZABLE or READ_YOUR_WRITES consistency cannot be answered. Retry in a moment", 1L);
+        throw new RetryLaterException(HAReadConsistency.STARTING_REFUSAL, HAReadConsistency.STARTING_RETRY_AFTER_SECONDS);
       // Set read consistency context for HA follower reads.
       // Must be inside the try block so the finally always clears the ThreadLocal.
       if (haDbForRead != null) {
@@ -307,7 +351,7 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
             if (finalAtomicTransaction)
               executeInTransaction(exchange, user, database, payload, response, retries);
             else
-              response.set(execute(exchange, user, database, payload));
+              response.set(executeForClient(exchange, user, database, payload));
             return null;
           }, rollsBackSessionTransactionOnFailure(), endsSession(), participatesInSessionTransaction());
         } catch (final HttpSessionEndedException e) {
@@ -321,7 +365,7 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
         if (finalAtomicTransaction)
           executeInTransaction(exchange, user, database, payload, response, retries);
         else
-          response.set(execute(exchange, user, database, payload));
+          response.set(executeForClient(exchange, user, database, payload));
       }
 
       if (database != null && atomicTransaction && database.isTransactionActive())
@@ -507,7 +551,7 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
       // deduplicated there against the attempt that may already have applied it (issue #8323).
       ForwardedRequestIdContext.restartOrdinals();
       try {
-        response.set(execute(exchange, user, database, payload));
+        response.set(executeForClient(exchange, user, database, payload));
       } catch (final RuntimeException e) {
         throw e;
       } catch (final Exception e) {
@@ -577,39 +621,26 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
    * served as EVENTUAL. The one definition of the level, shared by the HA branch of {@link #execute} and by the gate that refuses a
    * read while the databases are not wrapped yet, so the two cannot disagree. Package-private for direct unit testing.
    * <p>
-   * The default is a SCOPE.SERVER setting: {@code ALTER DATABASE} refuses it, and the configuration file and
-   * {@code SET SERVER SETTING} write the configuration of the server, which the configuration of a database never inherits. So it is
-   * read from {@code serverConfiguration}, which falls back to the process-wide value a system property or an environment variable
-   * sets, and not from {@code database.getConfiguration()}, which holds nothing an operator can put there. It is read only when the
-   * request carries no header, so a request that names its level pays no lookup.
+   * This method only reads the header: the default and the reason it comes from the configuration of the server, never from the
+   * one of the database, are {@link HAReadConsistency#serverDefault}, which gRPC reads too (issue #14725). The default is read only
+   * when the request carries no header, so a request that names its level pays no lookup.
    */
   static Database.READ_CONSISTENCY requestedReadConsistency(final HeaderMap headers, final ContextConfiguration serverConfiguration) {
     final HeaderValues header = headers.get("X-ArcadeDB-Read-Consistency");
-    final String level = header != null && !header.isEmpty() ? header.getFirst()
-        : serverConfiguration.getValueAsString(GlobalConfiguration.HA_READ_CONSISTENCY);
-    if (level == null)
-      return null;
-    try {
-      return Database.READ_CONSISTENCY.valueOf(level.toUpperCase(Locale.ROOT));
-    } catch (final IllegalArgumentException e) {
-      return null;
-    }
+    return header != null && !header.isEmpty() ? HAReadConsistency.levelOf(header.getFirst())
+        : HAReadConsistency.serverDefault(serverConfiguration);
   }
 
   /**
    * Whether the request needs the Raft log to be answered correctly, which a database that is not wrapped by the HA plugin cannot do:
    * its effective consistency (see {@link #requestedReadConsistency}) is LINEARIZABLE, or READ_YOUR_WRITES with a bookmark to wait
-   * for. READ_YOUR_WRITES without a bookmark names no write to read, and EVENTUAL promises nothing about recency, even with a
-   * bookmark: the wrapped database waits for neither, so they are served. Package-private for direct unit testing.
+   * for. The rule itself is {@link HAReadConsistency#needsTheRaftLog}, the one gRPC decides on too (issue #14725): this method only
+   * reads the two headers it is asked about. Package-private for direct unit testing.
    */
   static boolean asksForAConsistentRead(final HeaderMap headers, final ContextConfiguration serverConfiguration) {
-    final Database.READ_CONSISTENCY consistency = requestedReadConsistency(headers, serverConfiguration);
-    if (consistency == Database.READ_CONSISTENCY.LINEARIZABLE)
-      return true;
-    if (consistency != Database.READ_CONSISTENCY.READ_YOUR_WRITES)
-      return false;
     final HeaderValues bookmark = readBookmarkHeader(headers);
-    return bookmark != null && !bookmark.isEmpty() && !bookmark.getFirst().isBlank();
+    return HAReadConsistency.needsTheRaftLog(requestedReadConsistency(headers, serverConfiguration),
+        bookmark != null && !bookmark.isEmpty() && !bookmark.getFirst().isBlank());
   }
 
   /**

@@ -74,10 +74,7 @@ public class AlterDatabaseStatement extends DDLStatement {
     // scope advertises, so `ALTER DATABASE `arcadedb.server.logFormat`` would have swapped the console log
     // format of the entire server, and saved a SCOPE.SERVER setting into one database's configuration where
     // nothing would ever read it back.
-    if (cfg.getScope() != GlobalConfiguration.SCOPE.DATABASE)
-      throw new IllegalArgumentException(
-          "Setting '" + settingNameAsString + "' has " + cfg.getScope() + " scope and cannot be set per database"
-              + (cfg.getScope() == GlobalConfiguration.SCOPE.SERVER ? ": use SET SERVER SETTING instead" : ""));
+    cfg.checkSettablePerDatabase(settingNameAsString);
 
     // A database administrator holds updateDatabaseSettings for tuning. The settings that guard what a query may
     // reach (LOAD CSV remote/file access and the SSRF block list) are security controls: clearing the block list
@@ -90,7 +87,12 @@ public class AlterDatabaseStatement extends DDLStatement {
     // Externalized on the way into the result row for the same reason the new value is: for a Class-typed
     // setting the stored value may be the Class itself, and reporting it as "class java.time.LocalDate" would
     // make oldValue and newValue two different spellings of the same thing (issue #7163).
-    final Object oldValue = GlobalConfiguration.externalizeValue(db.getConfiguration().getValue(cfg));
+    // The two formats live in the schema, not in the database configuration, which only ever held the global default (issue #14883)
+    final Object oldValue = switch (cfg) {
+      case DATE_FORMAT -> db.getSchema().getDateFormat();
+      case DATE_TIME_FORMAT -> db.getSchema().getDateTimeFormat();
+      default -> GlobalConfiguration.externalizeValue(db.getConfiguration().getValue(cfg));
+    };
     Object finalValue = PropertyAttributeValues.evaluateConstant(settingValue, context);
 
     boolean saveInDatabaseConfiguration = false;
@@ -290,7 +292,8 @@ public class AlterDatabaseStatement extends DDLStatement {
   private void applyDatabaseSideEffect(final DatabaseInternal db, final GlobalConfiguration cfg,
       final Class<?> resolvedClass) {
     switch (cfg) {
-    case SQL_MAX_EXPRESSION_DEPTH, CYPHER_MAX_EXPRESSION_DEPTH, CYPHER_MAX_CLAUSES, QUERY_LITERAL_PARAMETERIZATION -> {
+    case SQL_MAX_EXPRESSION_DEPTH, CYPHER_MAX_EXPRESSION_DEPTH, CYPHER_MAX_CLAUSES, QUERY_LITERAL_PARAMETERIZATION,
+         QUERY_MAX_STATEMENT_LENGTH -> {
       // The parse limits are checked when a text is parsed, and a cached statement is never parsed again: without this a
       // lowered limit would not reach a statement parsed under the old one - nor any text of the same shape, which the
       // statement caches serve from one parsed statement since issue #8307

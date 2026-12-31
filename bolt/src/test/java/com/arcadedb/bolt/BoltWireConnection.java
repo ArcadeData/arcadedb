@@ -54,7 +54,7 @@ public final class BoltWireConnection implements AutoCloseable {
 
   /**
    * Connects to {@code port} and authenticates as root. Pass the port the listener actually bound (see
-   * {@link BaseBoltServerTest#getServerBoltPort()}), never a fixed one: the tests run the listener on an ephemeral port
+   * {@link BaseBoltServerTest#getServerBoltPort()}), never a fixed one: the tests run the listener on a port of their own
    * (issue #8209).
    */
   public BoltWireConnection(final int port, final String database) throws IOException {
@@ -177,13 +177,28 @@ public final class BoltWireConnection implements AutoCloseable {
     out.writeMessage(writer.toByteArray());
   }
 
+  /** Writes a RUN whose statement field is {@code statement} as given, null or not a string included, for a test whose subject is the refusal. */
+  public void runWithStatementField(final Object statement) throws IOException {
+    final PackStreamWriter writer = new PackStreamWriter();
+    writer.writeStructureHeader(BoltMessage.RUN, 3);
+    writer.writeValue(statement);
+    writer.writeMap(Map.of());
+    writer.writeMap(Map.of());
+    out.writeMessage(writer.toByteArray());
+  }
+
   /** Writes a Bolt 4.4+ ROUTE: an empty routing context, {@code bookmarks}, and the extra map naming {@code database}. */
   public void sendRoute(final List<?> bookmarks, final String database) throws IOException {
+    sendRoute(bookmarks, Map.of("db", database));
+  }
+
+  /** Writes a Bolt 4.4+ ROUTE: an empty routing context, {@code bookmarks}, and {@code extra} as the map of the third field. */
+  public void sendRoute(final List<?> bookmarks, final Map<String, Object> extra) throws IOException {
     final PackStreamWriter writer = new PackStreamWriter();
     writer.writeStructureHeader(BoltMessage.ROUTE, 3);
     writer.writeMap(Map.of());
     writer.writeList(bookmarks);
-    writer.writeMap(Map.of("db", database));
+    writer.writeMap(extra);
     out.writeMessage(writer.toByteArray());
   }
 

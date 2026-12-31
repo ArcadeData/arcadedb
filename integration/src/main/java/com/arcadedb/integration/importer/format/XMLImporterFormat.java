@@ -21,6 +21,8 @@ package com.arcadedb.integration.importer.format;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.integration.importer.AnalyzedEntity;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.integration.importer.AnalyzedSchema;
 import com.arcadedb.integration.importer.ImportException;
@@ -57,6 +59,9 @@ public class XMLImporterFormat implements FormatImporter {
       final Long skipEntries = vertexRoute ? settings.verticesSkipEntries : settings.documentsSkipEntries;
       final Set<String> includedProperties = ImporterSettings.includedProperties(
           vertexRoute ? settings.vertexPropertiesInclude : settings.documentPropertiesInclude);
+
+      if (entityType == AnalyzedEntity.EntityType.DATABASE)
+        replacePlaceholderTypes(database, context);
 
       final XMLInputFactory xmlFactory = newXmlInputFactory();
       final XMLStreamReader xmlReader = xmlFactory.createXMLStreamReader(parser.getInputStream());
@@ -151,15 +156,10 @@ public class XMLImporterFormat implements FormatImporter {
               database.async().createRecord(record, newDocument -> context.createdDocuments.incrementAndGet());
             } else if (entityType == AnalyzedEntity.EntityType.VERTEX || entityType == AnalyzedEntity.EntityType.DATABASE) {
               // DATABASE creates vertices for backward compatibility
-              // Ensure vertex type exists (DATABASE entityType is handled as DOCUMENT in updateDatabaseSchema,
-              // so we need to ensure it's a vertex type here)
-              if (!database.getSchema().existsType(entityName)) {
+              if (!database.getSchema().existsType(entityName))
                 database.getSchema().createVertexType(entityName);
-              } else if (!(database.getSchema().getType(entityName) instanceof VertexType)) {
-                // Type exists but is not a VertexType - drop and recreate as VertexType
-                database.getSchema().dropType(entityName);
-                database.getSchema().createVertexType(entityName);
-              }
+              else
+                checkIsVertexType(database, entityName);
 
               record = database.newVertex(entityName);
               record.fromMap(object);
@@ -222,6 +222,12 @@ public class XMLImporterFormat implements FormatImporter {
       database.async().waitCompletion();
 
     } catch (final Exception e) {
+      // THE RECORDS ALREADY HANDED TO THE ASYNC WORKERS SETTLE BEFORE THE FAILURE REACHES THE CALLER
+      try {
+        database.async().waitCompletion();
+      } catch (final Exception completionFailure) {
+        e.addSuppressed(completionFailure);
+      }
       throw new ImportException("Error on importing from source '" + parser.getSource() + "'", e);
     }
   }
@@ -395,6 +401,44 @@ public class XMLImporterFormat implements FormatImporter {
   @Override
   public String getFormat() {
     return "XML";
+  }
+
+  @Override
+  public void checkSchema(final AnalyzedSchema analyzedSchema, final AnalyzedEntity.EntityType entityType, final DatabaseInternal database,
+      final ImporterContext context) {
+    if (entityType != AnalyzedEntity.EntityType.VERTEX && entityType != AnalyzedEntity.EntityType.DATABASE)
+      return;
+
+    // THE ANALYZED SCHEMA IS SHARED BY THE SOURCES OF THE IMPORT: ONLY THE ENTITIES OF THIS ROUTE BECOME VERTICES
+    for (final AnalyzedEntity entity : analyzedSchema.getEntities())
+      if (entity.getType() == entityType && database.getSchema().existsType(entity.getName()))
+        checkIsVertexType(database, entity.getName());
+  }
+
+  private static void checkIsVertexType(final DatabaseInternal database, final String typeName) {
+    if (!(database.getSchema().getType(typeName) instanceof VertexType))
+      throw new ImportException("Type '" + typeName + "' already exists and is not a vertex type");
+  }
+
+  /**
+   * {@code updateDatabaseSchema()} declares the entities of a {@code DATABASE} source as document types, while this format loads
+   * vertices: the ones it has just created, still empty, become vertex types before anything is loaded. All of them, so the types
+   * of elements a parsing limit leaves out can be loaded by a later import.
+   */
+  private static void replacePlaceholderTypes(final DatabaseInternal database, final ImporterContext context) {
+    for (final String typeName : context.placeholderTypes) {
+      if (!database.getSchema().existsType(typeName))
+        continue;
+
+      // ONLY WHAT IS STILL AN EMPTY PLAIN DOCUMENT TYPE, AS IT WAS CREATED
+      final DocumentType type = database.getSchema().getType(typeName);
+      if (type instanceof VertexType || type instanceof EdgeType || database.countType(typeName, true) > 0)
+        continue;
+
+      database.getSchema().dropType(typeName);
+      database.getSchema().createVertexType(typeName);
+    }
+    context.placeholderTypes.clear();
   }
 
   /**

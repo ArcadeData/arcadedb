@@ -21,12 +21,16 @@ package com.arcadedb.query.opencypher.parser;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.function.CypherBuiltinFunctions;
 import com.arcadedb.function.CypherFunctionRegistry;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.grammar.Cypher25Lexer;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
+import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.opencypher.rewriter.ExpressionRewriter;
 import com.arcadedb.utility.StringUtils;
 import org.antlr.v4.runtime.BailErrorStrategy;
@@ -74,6 +78,11 @@ public class Cypher25AntlrParser {
     this.database = database;
   }
 
+  /** The database this parser belongs to, or null for a syntax-only parse. */
+  Database getDatabase() {
+    return database;
+  }
+
   /**
    * A parsed query: its AST plus the names of every parameter the query text references.
    * <p>
@@ -91,12 +100,17 @@ public class Cypher25AntlrParser {
    *                                user-defined function, so they are resolved before every execution, where an
    *                                unknown one is refused as an unknown plain function is at parse time (issue #11115);
    *                                empty for the common query that calls none
+   * @param calledProcedures        the procedure names of every {@code CALL} of the query, nested ones and every branch
+   *                                included, as written: resolved before every execution, so an unknown one is refused when
+   *                                the statement is planned, whether or not a row reaches it (issue #13919); empty for the
+   *                                common query that has no {@code CALL}
    * @param bulk                    whether the text holds more literals than a shape records
    *                                ({@link LiteralParameterizer#MAX_LITERALS}): the data of a bulk write written in, kept out of
    *                                the statement cache (issue #12350) and out of the plan cache, whose key would be the whole
    *                                text (issue #12605)
    */
-  public record ParsedQuery(CypherStatement statement, Set<String> parameters, List<String> namespacedFunctionCalls, boolean bulk) {
+  public record ParsedQuery(CypherStatement statement, Set<String> parameters, List<String> namespacedFunctionCalls,
+                            List<String> calledProcedures, boolean bulk) {
   }
 
   /**
@@ -141,6 +155,7 @@ public class Cypher25AntlrParser {
   public ParsedTree parseQueryWithTree(final String query) {
     if (query == null || query.trim().isEmpty())
       throw new CommandParsingException("Query cannot be empty");
+    StatementLengthLimit.checkCypher(database, query);
 
     // CYPHER_MAX_EXPRESSION_DEPTH is SCOPE.DATABASE, so it is read off this parser's database rather than off the
     // enum (issue #7922), and bound for the whole parse: the guard installed on the ANTLR parser below is only
@@ -158,14 +173,14 @@ public class Cypher25AntlrParser {
     try {
       final Cypher25Lexer lexer = new Cypher25Lexer(CharStreams.fromString(query));
 
-      // Custom error handling, shared by lexer and parser (CypherErrorListener is stateless). Attached to the
+      // Custom error handling, shared by lexer and parser (CypherErrorListener holds only the text it is attached to). Attached to the
       // lexer BEFORE checkDeprecatedSyntax below, which calls tokens.fill() and so eagerly lexes the whole input
       // up front: without a listener here, a lexer-level error (an unterminated string, a malformed escape
       // sequence, an unrecognized character) is handled by ANTLR's default ConsoleErrorListener - prints to
       // stderr, never throws - and default lexer recovery drops the offending token and carries on, which can
       // silently produce a different CypherStatement instead of a clear syntax error (issue #5958, same failure
       // class fixed for the SQL engine in #5957/#5951).
-      final CypherErrorListener errorListener = new CypherErrorListener();
+      final CypherErrorListener errorListener = new CypherErrorListener(query);
       lexer.removeErrorListeners();
       lexer.addErrorListener(errorListener);
 
@@ -217,20 +232,36 @@ public class Cypher25AntlrParser {
 
       // Build AST using visitor
       final CypherASTBuilder astBuilder = new CypherASTBuilder();
-      final CypherStatement statement = astBuilder.visitStatement(statementContext);
+      final CypherStatement statement;
+      try {
+        statement = astBuilder.visitStatement(statementContext);
+      } catch (final UnconfirmedSubqueryCallException e) {
+        throw unknownNameOrRefusal(e, statementContext);
+      }
 
       CypherSemanticValidator.validate(statement);
+      // After validation, which refuses a statement before anything is marked: an IN over a variable bound to a stored value
+      // compares a scalar there as a one-element list, like an IN over the property itself (issue #14912)
+      RunTimeTypedInOperands.mark(statement);
       // After validation too, which reports what the query wrote; the star of RETURN *, expr AS alias becomes the variables it
       // stands for, so no execution path has to know a star can share a RETURN with other items (issue #11556)
       ReturnScope.expandStarMixedWithItems(statement);
 
       // After validation, so that an error names the query as written (issue #9598)
-      return new ParsedTree(new ParsedQuery(OptionalMatchAntiJoinRewriter.rewrite(statement), collectParameterNames(statementContext, query),
-          collectNamespacedFunctionCalls(statementContext), holdsMoreLiteralsThanAShape(tokens)), statementContext);
+      final CypherStatement rewritten = OptionalMatchAntiJoinRewriter.rewrite(statement);
+      // Only a CALL token makes a CallClause, so the common statement with none skips the walk of the AST
+      final List<String> calledProcedures = containsToken(tokens, Cypher25Lexer.CALL) ?
+          CypherFunctionFactory.collectCalledProcedures(rewritten) :
+          List.of();
+      return new ParsedTree(new ParsedQuery(rewritten, collectParameterNames(statementContext, query),
+          collectNamespacedFunctionCalls(statementContext), calledProcedures, isKeptOutOfCaches(query, tokens)), statementContext);
 
     } catch (final CommandParsingException e) {
       // semantic-validation and explicit parse errors already carry a clear, actionable message
       // (e.g. AmbiguousAggregationExpression, UndefinedVariable, "Unexpected input ...") - surface it
+      throw e;
+    } catch (final UnknownProcedureException e) {
+      // the procedure a refused subquery body names, which nothing answers: reported as CallStep reports it (issue #13808)
       throw e;
     } catch (final StackOverflowError e) {
       // Safety net for a nesting the guard does not count: a client error, never a raw Error out of db.query() (issue #9051)
@@ -243,12 +274,13 @@ public class Cypher25AntlrParser {
   }
 
   /**
-   * Whether the query holds more literals than a shape records, counted as the openCypher literal scan counts them (see
-   * {@link LiteralParameterizer#holdsMoreLiteralsThanAShape}, issue #12605). Called once the parser has read the whole query, so
-   * every token is in the stream.
+   * Whether the query is longer than {@link LiteralParameterizer#MAX_CACHED_TEXT_LENGTH}, or holds more literals than a shape
+   * records, counted as the openCypher literal scan counts them (see {@link LiteralParameterizer#holdsMoreLiteralsThanAShape},
+   * issue #12605). Called once the parser has read the whole query, so every token is in the stream.
    */
-  private static boolean holdsMoreLiteralsThanAShape(final CommonTokenStream tokens) {
-    return LiteralParameterizer.holdsMoreLiteralsThanAShape(tokens.getTokens(), CypherLiteralParameterizer::isCandidate);
+  private static boolean isKeptOutOfCaches(final String query, final CommonTokenStream tokens) {
+    return query.length() > LiteralParameterizer.MAX_CACHED_TEXT_LENGTH
+        || LiteralParameterizer.holdsMoreLiteralsThanAShape(tokens.getTokens(), CypherLiteralParameterizer::isCandidate);
   }
 
   /**
@@ -261,11 +293,12 @@ public class Cypher25AntlrParser {
    * @throws CommandParsingException if the text is not that clause
    */
   public void checkShowCommandYield(final String tail) {
+    StatementLengthLimit.checkCypher(database, tail);
     final int maxExpressionDepth = ExpressionRewriter.maxExpressionDepth(database);
     final int maxClauses = maxClauses(database);
 
     try {
-      final CypherErrorListener errorListener = new CypherErrorListener();
+      final CypherErrorListener errorListener = new CypherErrorListener(tail);
       final Cypher25Lexer lexer = new Cypher25Lexer(CharStreams.fromString(tail));
       lexer.removeErrorListeners();
       lexer.addErrorListener(errorListener);
@@ -304,11 +337,12 @@ public class Cypher25AntlrParser {
    * @throws CommandParsingException if the text is not that command
    */
   public ShowDatabaseTarget parseShowDatabaseHead(final String head) {
+    StatementLengthLimit.checkCypher(database, head);
     final int maxExpressionDepth = ExpressionRewriter.maxExpressionDepth(database);
     final int maxClauses = maxClauses(database);
 
     try {
-      final CypherErrorListener errorListener = new CypherErrorListener();
+      final CypherErrorListener errorListener = new CypherErrorListener(head);
       final Cypher25Lexer lexer = new Cypher25Lexer(CharStreams.fromString(head));
       lexer.removeErrorListeners();
       lexer.addErrorListener(errorListener);
@@ -491,6 +525,24 @@ public class Cypher25AntlrParser {
       for (int i = 0; i < node.getChildCount(); i++)
         pending.push(node.getChild(i));
     }
+  }
+
+  /**
+   * What refuses a statement whose {@code EXISTS}, {@code COUNT} or {@code COLLECT} body holds no update clause but names a
+   * function or a procedure no built-in answers (issue #13808). A name nothing answers in this database is reported as the
+   * unknown function or procedure it is, as it is outside a subquery. A name that resolves is a user-defined function, whose
+   * body may write (issue #6418): the body keeps the refusal of an update clause.
+   * <p>
+   * The function names are read off the whole statement, in the order they are written, so the first unknown one is
+   * reported wherever it is. With no database (a syntax-only parse) nothing can be resolved and the refusal stands.
+   */
+  private CommandParsingException unknownNameOrRefusal(final UnconfirmedSubqueryCallException refusal,
+      final Cypher25Parser.StatementContext statementContext) {
+    if (database != null)
+      // throws when a name does not resolve
+      OpenCypherQueryEngine.checkCalledNamesResolve(collectNamespacedFunctionCalls(statementContext), refusal.getBody(),
+          database);
+    return new CommandParsingException(refusal.getMessage());
   }
 
   private static int maxClauses(final Database database) {

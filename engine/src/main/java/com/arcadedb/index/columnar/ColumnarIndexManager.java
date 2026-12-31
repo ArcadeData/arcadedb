@@ -68,6 +68,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntConsumer;
+import java.util.function.IntPredicate;
 import java.util.function.LongSupplier;
 import java.util.logging.Level;
 
@@ -501,7 +502,7 @@ public final class ColumnarIndexManager {
   }
 
   /**
-   * Asks for the projections to be reconciled with the COLUMNAR indexes of the schema (spec 6.4, see {@link #reconcile(Map, Map)}): the
+   * Asks for the projections to be reconciled with the COLUMNAR indexes of the schema (spec 6.4, see {@link #reconcile(Map, Map, IntHashSet)}): the
    * next apply pass does it, before it applies. Called by the schema after every change it publishes or persists (V-B5).
    */
   public void requestReconcile() {
@@ -612,20 +613,23 @@ public final class ColumnarIndexManager {
       for (final HierarchyManager manager : hierarchies.values())
         manager.onSchemaEvent(event);
     }
-    case DROP_COLUMN, DROP_PROJECTION, RENAME -> {
-      synchronized (hierarchyLock) {
-        for (final Iterator<HierarchyManager> it = hierarchies.values().iterator(); it.hasNext(); ) {
-          final HierarchyManager manager = it.next();
-          if (!manager.indexExists()) {
-            it.remove();
-            manager.close();
-          }
-        }
-      }
-    }
+    case DROP_COLUMN, DROP_PROJECTION, RENAME -> retireHierarchiesOfGoneIndexes();
     default -> {
       // no hierarchy reads the other kinds
     }
+    }
+  }
+
+  /** Closes the hierarchy managers whose index is no longer in the schema (judged by the schema now, not by an event). */
+  private void retireHierarchiesOfGoneIndexes() {
+    synchronized (hierarchyLock) {
+      for (final Iterator<HierarchyManager> it = hierarchies.values().iterator(); it.hasNext(); ) {
+        final HierarchyManager manager = it.next();
+        if (!manager.indexExists()) {
+          it.remove();
+          manager.close();
+        }
+      }
     }
   }
 
@@ -679,7 +683,9 @@ public final class ColumnarIndexManager {
     if (requested == reconciledRequests)
       return;
     ColumnarTestHooks.reach(RECONCILE);
-    final boolean complete = reconcile(schemaDefinitions(), schemaFingerprints());
+    // read before the schema: an index registered after it is missing from the schema snapshot because it is newer, and stays
+    final IntHashSet registeredBefore = registeredFileIds();
+    final boolean complete = reconcile(schemaDefinitions(), schemaFingerprints(), registeredBefore);
     // only now, and not after a reconcile that threw (the next tick retries it): a reconcile is due (awaitCaughtUp waits) until its
     // events reached the listeners
     reconciledRequests = requested;
@@ -687,9 +693,25 @@ public final class ColumnarIndexManager {
       reconcileRequests.incrementAndGet();
   }
 
-  /** {@link #reconcile(Map, Map)} with the definitions given and the hierarchy fingerprints of the schema. */
+  /** {@link #reconcile(Map, Map, IntHashSet)} with the definitions given and the hierarchy fingerprints of the schema. */
   void reconcile(final Map<Integer, ColumnDefinition[]> fromSchema) {
-    reconcile(fromSchema, schemaFingerprints());
+    reconcile(fromSchema, schemaFingerprints(), null);
+  }
+
+  /** The file ids of the registered indexes and of the failed opens, taken under {@link #registryLock}. */
+  private IntHashSet registeredFileIds() {
+    registryLock.lock();
+    try {
+      final IntHashSet fileIds = new IntHashSet();
+      for (final int fileId : indexes.keySet())
+        fileIds.add(fileId);
+      for (final List<ColumnDefinition> failed : failedOpens.values())
+        for (final ColumnDefinition column : failed)
+          fileIds.add(column.indexFileId());
+      return fileIds;
+    } finally {
+      registryLock.unlock();
+    }
   }
 
   /**
@@ -707,13 +729,17 @@ public final class ColumnarIndexManager {
    * </ul>
    * A projection whose bucket or type was renamed takes the new names ({@code RENAME} with no index file id). The registered indexes
    * the schema no longer has are forgotten, and the extractor cache is dropped (a supertype change changes the columns of a type).
+   * A bucket that got an index, or a failed open, after {@code registeredBefore} was taken (the schema was read after it) is newer than the
+   * schema it is compared with: none of its events is applied, its previous definitions are kept, and the reconcile is incomplete, so the next
+   * one, which takes the larger {@code registeredBefore}, handles the bucket. A bucket with no previous definitions is not deferred.
    * A bucket the schema projects and this node did not open yet is left out of the recorded definitions, so a later reconcile sees it
    * as new.
    *
    * @return false when a projection could not take its new columns (its maintenance slot was busy): its events are reported by the
    * reconcile that applies them
    */
-  private boolean reconcile(final Map<Integer, ColumnDefinition[]> fromSchema, final Map<String, String> fingerprints) {
+  boolean reconcile(final Map<Integer, ColumnDefinition[]> fromSchema, final Map<String, String> fingerprints,
+      final IntHashSet registeredBefore) {
     final List<ColumnarSchemaEvent> delivered = new ArrayList<>();
     final List<Slot> dropped = new ArrayList<>();
     boolean complete = true;
@@ -725,6 +751,18 @@ public final class ColumnarIndexManager {
       for (final Map.Entry<Integer, ColumnDefinition[]> entry : fromSchema.entrySet())
         if (slotsByBucket.containsKey(entry.getKey()))
           applied.put(entry.getKey(), entry.getValue().clone());
+
+      // a bucket that got an index (or a failed open) after the schema was read is newer than the snapshot: whatever the snapshot says
+      // about it (no index, a column less) is stale, so none of its events is applied. Its previous definitions stay, it counts as
+      // incomplete, and the next reconcile, which reads the schema with that index, handles the bucket. A bucket with no previous
+      // definitions (its first index) has nothing to defer. A bucket with no slot (its open failed) is deferred too, so its failed open is
+      // kept for the retry. registeredBefore of the next pass includes the index, so a bucket is deferred once per registration.
+      final IntHashSet newerBuckets = bucketsRegisteredSince(registeredBefore);
+      for (final Map.Entry<Integer, ColumnDefinition[]> previous : lastDefinitions.entrySet())
+        if (newerBuckets.contains(previous.getKey())) {
+          applied.put(previous.getKey(), previous.getValue());
+          complete = false;
+        }
 
       final List<ColumnarSchemaEvent> events = ColumnarReconciler.diff(lastDefinitions, applied, this::isBucketEmpty);
       final Set<Integer> redefined = new TreeSet<>();
@@ -779,7 +817,7 @@ public final class ColumnarIndexManager {
       }
 
       renameProjections(delivered);
-      forgetIndexesNotIn(fromSchema);
+      forgetIndexesNotIn(fromSchema, registeredBefore);
       publishRegistry();
 
       delivered.addAll(ColumnarReconciler.hierarchyDiff(lastFingerprints, fingerprints));
@@ -793,6 +831,9 @@ public final class ColumnarIndexManager {
       fenceAndDrop(slot);
     for (final ColumnarSchemaEvent event : delivered)
       notifyListeners(event);
+    // a deferred bucket delivers no DROP event, but the index a hierarchy manager belongs to may be gone: the schema says so, not the events
+    if (!complete)
+      retireHierarchiesOfGoneIndexes();
     return complete;
   }
 
@@ -812,6 +853,24 @@ public final class ColumnarIndexManager {
       if (result.stream().noneMatch(c -> c.indexFileId() == defined.indexFileId()))
         result.add(defined);
     return result.toArray(new ColumnDefinition[0]);
+  }
+
+  /**
+   * Under {@link #registryLock}, one traversal: the buckets that have an index, or a failed open, that is not in {@code registeredBefore}
+   * (null: none has).
+   */
+  private IntHashSet bucketsRegisteredSince(final IntHashSet registeredBefore) {
+    final IntHashSet buckets = new IntHashSet();
+    if (registeredBefore == null)
+      return buckets;
+    for (final ColumnarIndex index : indexes.values())
+      if (!registeredBefore.contains(index.getFileId()))
+        buckets.add(index.getAssociatedBucketId());
+    for (final Map.Entry<Integer, List<ColumnDefinition>> failed : failedOpens.entrySet())
+      for (final ColumnDefinition column : failed.getValue())
+        if (!registeredBefore.contains(column.indexFileId()))
+          buckets.add(failed.getKey());
+    return buckets;
   }
 
   /**
@@ -840,16 +899,21 @@ public final class ColumnarIndexManager {
     }
   }
 
-  /** Under {@link #registryLock}: forgets the registered indexes, and the failed opens, of columns the schema does not have. */
-  private void forgetIndexesNotIn(final Map<Integer, ColumnDefinition[]> fromSchema) {
+  /**
+   * Under {@link #registryLock}: forgets the registered indexes, and the failed opens, of columns the schema does not have. Only those
+   * in {@code registeredBefore} (null: every one): the schema was read after that set was, so an index registered since is missing
+   * from {@code fromSchema} because it is newer, not because it is gone, and the next reconcile sees it.
+   */
+  private void forgetIndexesNotIn(final Map<Integer, ColumnDefinition[]> fromSchema, final IntHashSet registeredBefore) {
     final IntHashSet known = new IntHashSet();
     for (final ColumnDefinition[] columns : fromSchema.values())
       for (final ColumnDefinition column : columns)
         known.add(column.indexFileId());
-    indexes.keySet().removeIf(fileId -> !known.contains(fileId));
+    final IntPredicate gone = fileId -> !known.contains(fileId) && (registeredBefore == null || registeredBefore.contains(fileId));
+    indexes.keySet().removeIf(gone::test);
     for (final Iterator<List<ColumnDefinition>> it = failedOpens.values().iterator(); it.hasNext(); ) {
       final List<ColumnDefinition> failed = it.next();
-      failed.removeIf(column -> !known.contains(column.indexFileId()));
+      failed.removeIf(column -> gone.test(column.indexFileId()));
       if (failed.isEmpty())
         it.remove();
     }

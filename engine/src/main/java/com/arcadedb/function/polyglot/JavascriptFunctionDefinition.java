@@ -19,8 +19,10 @@ package com.arcadedb.function.polyglot;/*
 
 import com.arcadedb.database.ReadOnlyScope;
 import com.arcadedb.database.UserCodeNesting;
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.function.FunctionExecutionException;
+import com.arcadedb.function.FunctionMemberWithCreator;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import org.graalvm.polyglot.PolyglotException;
@@ -43,7 +45,7 @@ import java.util.logging.Level;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition {
+public class JavascriptFunctionDefinition extends FunctionMemberWithCreator implements PolyglotFunctionDefinition {
   /**
    * Words that cannot name a function or a parameter in any script. The words that are reserved in strict mode or in
    * modules only ({@code let}, {@code static}, {@code yield}, {@code await}...) are names in a plain script, so a
@@ -155,6 +157,9 @@ public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition 
         return null;
       } catch (final Exception e) {
         final String detail = e.getMessage() != null ? e.getMessage() : e.toString();
+        // A BODY THAT DOES NOT PARSE IS A MISTAKE OF THE STATEMENT THAT DEFINES IT, AS FOR A TRIGGER (ISSUES #14692, #12904)
+        if (e instanceof PolyglotException polyglot && polyglot.isSyntaxError())
+          throw new CommandParsingException("Error on definition of function '" + functionName + "': " + detail, e);
         throw new FunctionExecutionException("Error on definition of function '" + functionName + "': " + detail, e);
       }
     });

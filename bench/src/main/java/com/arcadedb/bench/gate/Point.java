@@ -36,6 +36,14 @@ public record Point(String trigger, String ref, String commit, String tag, Insta
     this(trigger, ref, commit, tag, t, runAt, runId, benchCommit, status, median, values, unit, better, false);
   }
 
+  /**
+   * The values of a baseline known by its median and spread only: their {@link Rule#spread} is the given one, the one thing
+   * {@link Rule#band} reads of them.
+   */
+  static double[] valuesOfSpread(final double median, final double spread) {
+    return spread > 0 ? new double[] { median, median + spread * Math.abs(median) } : new double[] { median };
+  }
+
   public boolean valid() {
     return "ok".equals(status) && !hostNotQuiet;
   }

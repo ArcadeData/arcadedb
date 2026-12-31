@@ -323,6 +323,59 @@ class VectorFunctionPrecisionTest extends TestHelper {
     }
   }
 
+  /*
+   * Issue #13608: the Cypher {@code vector.norm} answers a double, but took it from the float magnitude, so a norm beyond
+   * Float.MAX_VALUE answered Infinity and every other norm was rounded to float precision before it was widened back.
+   */
+  // Regression: #13608
+  @Test
+  void cypherVectorNormBeyondTheFloatRangeIsFinite() {
+    // the norm of [3e38, 3e38] is about 4.24e38, a finite double
+    final double norm = cypherNorm("RETURN vector.norm([3e38, 3e38]) AS r");
+    assertThat(Double.isFinite(norm)).isTrue();
+    assertThat(norm).isCloseTo(Math.sqrt(2.0) * 3.0e38f, withinPercentage(1.0e-12));
+    assertThat(cypherNorm("RETURN vector.norm($v) AS r", new float[] { Float.MAX_VALUE, Float.MAX_VALUE }))
+        .isCloseTo(Math.sqrt(2.0) * Float.MAX_VALUE, withinPercentage(1.0e-12));
+  }
+
+  // Regression: #13608
+  @Test
+  void cypherVectorNormKeepsTheDoublePrecision() {
+    // the float magnitude widened back answered 1.4142135381698608
+    assertThat(cypherNorm("RETURN vector.norm([1.0, 1.0]) AS r")).isEqualTo(Math.sqrt(2.0));
+    assertThat(cypherNorm("RETURN vector.norm([3, 4]) AS r")).isEqualTo(5.0);
+    assertThat(cypherNorm("RETURN vector.norm([0.0, 0.0]) AS r")).isEqualTo(0.0);
+    assertThat(cypherNorm("RETURN vector.norm($v) AS r", new float[] { 1.0e-40f, 1.0e-40f }))
+        .isCloseTo(Math.sqrt(2.0) * 1.0e-40f, withinPercentage(1.0e-12));
+    try (final ResultSet rs = database.query("opencypher", "RETURN vector.norm(null) AS r")) {
+      assertThat(rs.next().<Object>getProperty("r")).isNull();
+    }
+  }
+
+  // Regression: #13608
+  @Test
+  void theDoubleMagnitudeOfAFloatVectorIsNotRoundedToAFloat() {
+    assertThat(VectorUtils.magnitudeAsDouble(new float[] { 1f, 1f })).isEqualTo(Math.sqrt(2.0));
+    assertThat(VectorUtils.magnitudeAsDouble(new float[] { 3.0e38f, -3.0e38f })).isCloseTo(Math.sqrt(2.0) * 3.0e38f,
+        withinPercentage(1.0e-12));
+    assertThat(VectorUtils.magnitudeAsDouble(new float[0])).isEqualTo(0.0);
+    assertThat(VectorUtils.magnitudeAsDouble(new float[] { Float.NaN, 1f })).isNaN();
+    // the float overload is unchanged: SQL vector.magnitude answers a float on purpose
+    assertThat(VectorUtils.magnitude(new float[] { 1f, 1f })).isEqualTo((float) Math.sqrt(2.0));
+  }
+
+  private double cypherNorm(final String query) {
+    try (final ResultSet rs = database.query("opencypher", query)) {
+      return rs.next().<Double>getProperty("r");
+    }
+  }
+
+  private double cypherNorm(final String query, final float[] vector) {
+    try (final ResultSet rs = database.query("opencypher", query, Map.of("v", vector))) {
+      return rs.next().<Double>getProperty("r");
+    }
+  }
+
   private Object sql(final String query, final Object... args) {
     try (final ResultSet rs = database.query("sql", query, args)) {
       return rs.next().getProperty("r");

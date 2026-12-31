@@ -208,7 +208,7 @@ class DateUtilsTimestampModelTest {
   }
 
   @Test
-  void aMillisecondClassIsNarrowedTowardZeroToSecondsAndWidenedExactlyToTheFinerUnits() {
+  void aMillisecondClassIsFlooredToSecondsAndWidenedExactlyToTheFinerUnits() {
     final long[] millis = { 0L, 1L, -1L, 999L, 1_000L, 1_001L, -999L, -1_000L, -1_001L, -1_500L, 1_500L, 1_700_000_123_456L,
         -1_700_000_123_456L, Long.MAX_VALUE, Long.MIN_VALUE };
     for (final long ms : millis) {
@@ -217,8 +217,10 @@ class DateUtilsTimestampModelTest {
       calendar.setTimeInMillis(ms);
       for (final Object value : new Object[] { date, calendar })
         for (final ChronoUnit precision : PRECISIONS) {
-          final BigInteger exact = BigInteger.valueOf(ms).multiply(BigInteger.valueOf(unitsPerSecond(precision)))
-              .divide(BigInteger.valueOf(1_000L));
+          final BigInteger scaled = BigInteger.valueOf(ms).multiply(BigInteger.valueOf(unitsPerSecond(precision)));
+          final BigInteger thousand = BigInteger.valueOf(1_000L);
+          // floor, as every other narrowing of an instant: BigInteger.divide truncates toward zero
+          final BigInteger exact = scaled.subtract(scaled.mod(thousand)).divide(thousand);
           final String what = value.getClass().getSimpleName() + " " + ms + " at " + precision;
           if (fits(exact))
             assertThat(DateUtils.dateTimeToTimestampExact(null, value, precision)).as(what).isEqualTo(exact.longValueExact());

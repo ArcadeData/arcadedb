@@ -36,7 +36,7 @@ class MoreLikeThisQueryBuilderTest {
     final MoreLikeThisConfig config = new MoreLikeThisConfig();
     config.setMinTermFreq(2);
     config.setMinDocFreq(1);
-    config.setMaxDocFreqPercent(50.0f);
+    config.setMaxDocFreqPercent(0.5f);
     config.setMinWordLen(3);
     config.setBoostByScore(true);
 
@@ -53,7 +53,7 @@ class MoreLikeThisQueryBuilderTest {
     final Map<String, Integer> docFreqs = new HashMap<>();
     docFreqs.put("java", 10);
     docFreqs.put("database", 5);
-    docFreqs.put("the", 60);  // 60/100 = 60% > maxDocFreqPercent
+    docFreqs.put("the", 60);  // 60/100 = 0.6 > maxDocFreqPercent 0.5
     docFreqs.put("a", 70);
     docFreqs.put("query", 2);
 

@@ -39,8 +39,12 @@ public class SQLMethodAsInteger extends AbstractSQLMethod {
   @Override
   public Object execute(final Object value, final Identifiable currentRecord, final CommandContext context,
       final Object[] params) {
+    if (value instanceof Integer)
+      return value;
+    // The range convert('INTEGER') holds, not the low 32 bits of the number: a number the type cannot hold answers null, as the
+    // same number spelled as a string does (issue #13933)
     if (value instanceof Number number)
-      return number.intValue();
+      return convertOrNull(context, number, Integer.class);
     return parseNumberOrNull(value, Integer::valueOf);
   }
 }

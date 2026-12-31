@@ -85,8 +85,19 @@ class CypherIndexSeekAclTest {
       new Shape("MATCH (p:Secret)-[e:K]->(q) WHERE e.w = $v RETURN id(q) AS r", 13, 100),
       new Shape("MATCH (q)<-[e:K]-(p:Secret) WHERE e.w = $v RETURN id(q) AS r", 13, 100),
       new Shape("MATCH (q:Open)-[e:K {w: $v}]->(p:Secret) RETURN id(q) AS r", 3, 100),
-      // the range, a control: that step walks the label, so it is refused for both
-      new Shape("MATCH (p:Secret) WHERE p.id < $v RETURN id(p) AS r", 100, -100));
+      // the same seek of an undirected relationship, which binds each edge in both orders of its endpoints (issue #13268)
+      new Shape("MATCH (q)-[e:K]-(p:Secret) WHERE e.w = $v RETURN id(q) AS r", 3, 100),
+      new Shape("MATCH (p:Secret)-[e:K]-(q) WHERE e.w = $v RETURN id(q) AS r", 13, 100),
+      new Shape("MATCH (q:Open)-[e:K {w: $v}]-(p:Secret) RETURN id(q) AS r", 3, 100),
+      // the range: read from the index by the optimizer's scan and, since issue #12664, by the step, behind the same permission
+      new Shape("MATCH (p:Secret) WHERE p.id < $v RETURN id(p) AS r", 100, -100),
+      // a label written as an expression, known when the plan is made or told by the input row (#15593)
+      new Shape("MATCH (p:$('Secret') {id: $v}) RETURN id(p) AS r", 3, 100),
+      new Shape("MATCH (p:$any(['Open', 'Secret']) {id: $v}) RETURN id(p) AS r", 3, 100),
+      new Shape("MATCH (q:Open)-[:K]->(p:$('Secret') {id: $v}) RETURN id(q) AS r", 3, 100),
+      new Shape("UNWIND [1] AS x CALL (x) { MATCH (p:$('Secret') {id: $v}) RETURN count(p) AS c } RETURN c AS r", 3, 100),
+      new Shape("UNWIND ['Secret'] AS l MATCH (p:$(l) {id: $v}) RETURN id(p) AS r", 3, 100),
+      new Shape("UNWIND ['Secret'] AS l MATCH (p:$(l)) WHERE p.id IN [$v] RETURN id(p) AS r", 3, 100));
 
   private DatabaseFactory factory;
 
@@ -174,6 +185,7 @@ class CypherIndexSeekAclTest {
     deny("K");
 
     for (final String statement : new String[] { "MATCH (q)-[e:K]->(p) WHERE e.w = $v RETURN id(q) AS r",
+        "MATCH (q)-[e:K]-(p) WHERE e.w = $v RETURN id(q) AS r",
         "MATCH (q:Open)-[e:K]->(p:Secret) WHERE e.w = $v RETURN id(q) AS r" })
       for (final int value : new int[] { 3, 100 })
         assertThat(refused(statement, value)).as(statement + " with $v = " + value).isTrue();
@@ -192,6 +204,26 @@ class CypherIndexSeekAclTest {
     assertThat(drain("MATCH (q:Open)-[e:K]->(p:Open) WHERE e.w = $v RETURN id(q) AS r", 100)).isZero();
   }
 
+  /** A label the row tells names one type: the others are not read, nor asked for, to find the node by its key (#15593). */
+  @Test
+  void aLabelOfTheRowAsksForItsTypeOnly() {
+    database.transaction(() -> {
+      // it has no label to tell, and leads to the denied type
+      database.command("opencypher", "MATCH (o:Open {id: 1}) DETACH DELETE o").close();
+      final MutableVertex to = database.newVertex("Open").set("id", 200).set("lab", "Open").save();
+      for (int i = 100; i < 150; i++)
+        database.newVertex("Open").set("id", i).set("lab", "Open").save().newEdge("K", to, "w", 1000 + i);
+    });
+    deny("Secret", "SecretPair");
+
+    for (final String statement : List.of("MATCH (a:Open)-[:K]->(n:$(a.lab) {id: $v}) RETURN n.id",
+        "MATCH (a:Open) WHERE a.lab IS NOT NULL MATCH (n:$(a.lab) {id: $v}) WITH DISTINCT n, a LIMIT 50 RETURN n.id",
+        "MATCH (a:Open {id: 100}) WITH a MATCH (n:$(a.lab) {id: $v}) UNWIND range(1, 50) AS x RETURN n.id",
+        "UNWIND [100] AS k MATCH (a:Open)-[:K]->(n:$(a.lab) {id: $v}) RETURN n.id",
+        "MATCH (b:Open {id: 100}), (n:$(a.lab) {id: $v}), (a:Open) WHERE a.lab IS NOT NULL WITH n, a LIMIT 50 RETURN n.id"))
+      assertThat(drain(statement, 200)).as(statement).isEqualTo(50);
+  }
+
   // Regression: #12663
   @Test
   void aUserWhoMayReadEveryTypeIsAnswered() {
@@ -205,7 +237,33 @@ class CypherIndexSeekAclTest {
     assertThat(drain("MATCH (q)-[e:K]->(p:Secret) WHERE e.w = $v RETURN id(q) AS r", 3)).isEqualTo(1);
     assertThat(drain("MATCH (q)-[e:K]->(p:Secret) WHERE e.w = $v RETURN id(q) AS r", 100)).isZero();
     assertThat(drain("MATCH (p:Secret)-[e:K]->(q) WHERE e.w = $v RETURN id(q) AS r", 13)).isEqualTo(1);
+    // undirected: the edge of the key is bound in both orders, and a labelled endpoint keeps the order that carries the label
+    assertThat(drain("MATCH (q)-[e:K]-(p:Secret) WHERE e.w = $v RETURN id(q) AS r", 3)).isEqualTo(1);
+    assertThat(drain("MATCH (q)-[e:K]-(p:Secret) WHERE e.w = $v RETURN id(q) AS r", 100)).isZero();
+    assertThat(drain("MATCH (q)-[e:K]-(p) WHERE e.w = $v RETURN id(q) AS r", 3)).isEqualTo(2);
     assertThat(drain("MATCH (p:Base {id: $v}) RETURN id(p) AS r", 8)).isEqualTo(1);
+  }
+
+  // Regression: #15432
+  @Test
+  void aConstantFalseWhereStillRefusesATypeTheUserMayNotRead() {
+    // the plan of a WHERE that no row satisfies reads nothing, and must refuse the user as the scan of the type did
+    final String[] statements = { "MATCH (p:Secret) WHERE false RETURN id(p) AS r",
+        "MATCH (p:Open) WHERE false MATCH (q:Secret) RETURN id(q) AS r",
+        "MATCH (p:Secret) MATCH (q:Open) WHERE 1 = 2 RETURN id(q) AS r",
+        "MATCH (p:Secret)-[:K]->(q:Open) WHERE false RETURN id(q) AS r",
+        // the steps of the ordinary pipeline
+        "UNWIND [1] AS x MATCH (p:Secret) WHERE false RETURN id(p) AS r", "OPTIONAL MATCH (p:Secret) WHERE false RETURN id(p) AS r" };
+
+    deny("Secret", "SecretPair");
+    final List<String> notRefused = new ArrayList<>();
+    for (final String statement : statements)
+      if (!refused(statement, 1))
+        notRefused.add(statement);
+    assertThat(notRefused).as("a denied type refuses the statement even when the WHERE cannot hold").isEmpty();
+
+    // a type the user may read, and a statement of it alone, are answered (empty)
+    assertThat(drain("MATCH (p:Open) WHERE false RETURN id(p) AS r", 1)).isZero();
   }
 
   // Regression: #12663

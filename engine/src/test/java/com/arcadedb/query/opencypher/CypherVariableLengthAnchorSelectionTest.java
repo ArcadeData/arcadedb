@@ -274,6 +274,8 @@ class CypherVariableLengthAnchorSelectionTest {
 
   @Test
   void preservesAdditionalLabelsOnIndexedInListAnchor() {
+    // a node of both labels, which the list does not name: with no type under both there is nothing to seek
+    database.transaction(() -> database.command("opencypher", "CREATE (:Area:Selected {id: 'other'})"));
     final String query = """
         MATCH (place:Area)-[:PART_OF*0..3]->(country:Area:Selected)
         WHERE country.id IN $countryIds
@@ -284,13 +286,15 @@ class CypherVariableLengthAnchorSelectionTest {
     try (ResultSet resultSet = database.query("opencypher", query, parameters)) {
       assertThat(resultSet.stream()).isEmpty();
     }
+    try (ResultSet resultSet = database.query("opencypher", query, Map.of("countryIds", List.of("country", "other")))) {
+      assertThat(resultSet.stream().map(row -> row.getProperty("place"))).containsExactly("other");
+    }
 
     try (ResultSet resultSet = database.query("opencypher", "PROFILE " + query, parameters)) {
       while (resultSet.hasNext())
         resultSet.next();
       assertThat(resultSet.getExecutionPlan().orElseThrow().prettyPrint(0, 2))
-          .contains("MATCH NODE (place:Area)")
-          .doesNotContain("INDEX SEEK (country:Area)");
+          .contains("NodeIndexSeek(country:Area");
     }
   }
 

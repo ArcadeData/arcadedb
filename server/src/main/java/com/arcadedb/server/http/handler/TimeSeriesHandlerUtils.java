@@ -594,19 +594,31 @@ final class TimeSeriesHandlerUtils {
    * "the maximum number of rows a single HTTP response may carry", and a per-read ceiling would let a request with
    * twenty targets return twenty times it - which is the hole, not a narrower version of it.
    * <p>
+   * The {@code resultSetLimit} of the user's groups is spread the same way, but it cuts the answer where the ceiling refuses it, as it
+   * does for a SQL query: see {@link #take} and {@link #takeBuckets}.
+   * <p>
    * Not thread-safe, and it does not need to be: both handlers walk their reads sequentially on the request
    * thread.
    */
   static final class RowBudget {
-    private final int ceiling;
-    private       int used;
+    private final int  ceiling;
+    private final long groupLimit;
+    private       int  used;
 
     /**
      * @param ceiling the configured maximum; {@code <= 0} disables the budget, exactly as everywhere else this
      *                setting is read
      */
     RowBudget(final int ceiling) {
+      this(ceiling, -1L);
+    }
+
+    /**
+     * @param groupLimit the most rows the groups of the user let the response carry, negative for no limit
+     */
+    RowBudget(final int ceiling, final long groupLimit) {
       this.ceiling = ceiling;
+      this.groupLimit = groupLimit;
     }
 
     int ceiling() {
@@ -633,10 +645,53 @@ final class TimeSeriesHandlerUtils {
      * direction, and {@code RowBudgetTest} covers the edges directly.
      */
     int fetchLimit() {
+      if (groupDecides()) {
+        final long remaining = remainingOfGroup();
+        return remaining >= Integer.MAX_VALUE ? 0 : (int) remaining + 1;
+      }
+      return bucketCeiling();
+    }
+
+    /**
+     * {@link #fetchLimit()} for an aggregation, where only the ceiling can stop the scan: a bucket is complete once the whole range was
+     * read, so the limit of the groups is applied to the finished answer.
+     */
+    int bucketCeiling() {
       if (ceiling <= 0)
         return 0;
       final int remaining = ceiling - used;
       return remaining == Integer.MAX_VALUE ? 0 : remaining + 1;
+    }
+
+    /** Whether the limit of the groups is reached before the ceiling, or with it: the answer is then cut and never refused. */
+    boolean groupDecides() {
+      return groupLimit >= 0 && (ceiling <= 0 || groupLimit <= ceiling);
+    }
+
+    /** How many more rows the limit of the groups lets the response carry. Meaningful when there is one. */
+    long remainingOfGroup() {
+      return groupLimit - used;
+    }
+
+    /**
+     * Charges what the response can carry of the {@code rows} one read returned.
+     *
+     * @return how many of them to answer, or {@code -1} when the response would exceed the ceiling
+     */
+    int take(final int rows) {
+      if (!groupDecides())
+        return charge(rows) ? rows : -1;
+      final int served = (int) Math.min(rows, remainingOfGroup());
+      used += served;
+      return served;
+    }
+
+    /**
+     * {@link #take} for the buckets of an aggregation: past the ceiling the scan stopped before they were complete, so they are refused
+     * whatever the limit of the groups is.
+     */
+    int takeBuckets(final int buckets) {
+      return ceiling > 0 && buckets > ceiling - used ? -1 : take(buckets);
     }
 
     /**
