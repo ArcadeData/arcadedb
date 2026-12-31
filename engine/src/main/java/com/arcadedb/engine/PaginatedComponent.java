@@ -147,7 +147,9 @@ public abstract class PaginatedComponent extends Component {
               + "' has version " + file.getVersion());
 
     // `fileSize == 0` is not a special case: 0 / pageSize is already 0, so the division below covers it too.
-    final long fileSize = file.getSize();
+    // Asked between two appends: a component built on a live database can meet the flush thread in the middle of one, and
+    // the part of the page written so far would be reported as a torn tail below (issue #16357).
+    final long fileSize = file.getSizeBetweenAppends();
     pageCount.set((int) (fileSize / pageSize));
 
     // A file killed part way through writing a page leaves a tail shorter than one whole page, which the division
