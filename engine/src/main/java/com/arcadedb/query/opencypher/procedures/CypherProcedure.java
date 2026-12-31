@@ -18,11 +18,13 @@
  */
 package com.arcadedb.query.opencypher.procedures;
 
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.function.procedure.Procedure;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.opencypher.ast.Expression;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -78,5 +80,16 @@ public interface CypherProcedure extends Procedure {
     operations.add(OperationType.CREATE);
     operations.add(OperationType.UPDATE);
     operations.add(OperationType.DELETE);
+  }
+
+  /**
+   * {@link #optionalMapArg} whose refusal is a {@link CommandSemanticException}: an {@code OPTIONAL CALL} answers a null row for an {@link IllegalArgumentException},
+   * which would hide a wrong argument behind a result that looks legitimately empty, and rethrows a {@link CommandSemanticException}.
+   */
+  default Map<String, Object> optionalMapArgOrRefuse(final Object[] args, final int index, final String paramName) {
+    final Object value = argOrDefault(args, index, null);
+    if (value != null && !(value instanceof Map))
+      throw new CommandSemanticException(getName() + "(): " + paramName + " must be a map, got " + value.getClass().getSimpleName());
+    return optionalMapArg(args, index, paramName);
   }
 }

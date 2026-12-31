@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.TransactionRetryPolicy;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
@@ -44,6 +45,8 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
   // too, the same as DatabaseAsyncCommand. Null in embedded/internal use, where no user is bound and the gates
   // are a no-op.
   public final SecurityDatabaseUser requestUser;
+  // How deep inside functions and triggers the transaction was submitted, continued on the worker that runs it
+  private final int nesting = UserCodeNesting.current();
 
   public DatabaseAsyncTransaction(final Database.TransactionScope tx, final int retries, final OkCallback okCallback, final ErrorCallback errorCallback) {
     this(tx, retries, okCallback, errorCallback, null);
@@ -83,10 +86,12 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
     final SecurityDatabaseUser previousUser = dbContext != null ? dbContext.getCurrentUser() : null;
     if (dbContext != null)
       dbContext.setCurrentUser(requestUser);
+    final int previousNesting = UserCodeNesting.resume(nesting);
 
     try {
       executeTransaction(async, database);
     } finally {
+      UserCodeNesting.exit(previousNesting);
       if (dbContext != null)
         dbContext.setCurrentUser(previousUser);
     }
@@ -95,30 +100,26 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
   private void executeTransaction(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
     ArcadeDBException lastException = null;
 
-    if (database.isTransactionActive()) {
-      try {
-        database.commit();
-        // #6470/#7673: the flush above is a real, durable commit of the worker's shared batch (not of THIS
-        // task's own transaction, which reports through onOkCallback below), so the executor-wide durability
-        // signal fires here too, exactly as at the periodic boundary (commitBatch()).
-        async.onOk();
-        // #7615: those commands are durably committed now - drop the stale references so a LATER periodic
-        // boundary commit that fails and retries by replay (commitBatch()) cannot replay them a second time.
-        async.clearPendingBatchCommands();
-      } catch (final Throwable e) {
-        // #7615: this commit flushes out whatever DatabaseAsyncCommand tasks this worker had already run
-        // against its shared batch transaction before this transaction() task arrived - none of them are
-        // this task's own doing, so their failure must not become an implicit CME retry of THIS task's
-        // tx.execute() below. Told individually instead of vanishing silently; propagates unchanged
-        // otherwise, exactly as an uncaught commit failure here always has.
-        async.notifyPendingBatchCommandsAndAbandon(e);
-        throw e;
-      }
+    try {
+      // The tasks this worker ran before this one are still in its open batch. A failure to commit them is theirs: it must
+      // not become a retry of THIS block, nor drop this task, which used to end here without running and without telling
+      // its callbacks (#14450). The block runs in a transaction of its own right after
+      async.flushBatchBeforeTask();
+    } catch (final Error e) {
+      async.notifyPendingBatchCommandsAndAbandon(e);
+      // An Error ends this task, which the rethrow below hands to the worker loop (it rolls back and tells the executor-wide
+      // callback): its own callback is told here, as the retry loop does for an Error of the block (#9575), or its submitter
+      // takes a transaction that never ran for one that committed. A callback that fails must not replace the Error
+      reportToTask(e);
+      throw e;
     }
 
     final ContextConfiguration configuration = database.getConfiguration();
     final TransactionRetryPolicy retryPolicy = TransactionRetryPolicy.onThisNode();
-    for (int retry = 0; retry < retries + 1; ++retry) {
+    // The block always gets its first attempt, whatever was asked: `retries + 1` was zero for -1 and wrapped negative for
+    // Integer.MAX_VALUE ("retry until it commits"), and the loop then never ran, so the block was dropped without a word
+    final int lastRetry = Math.max(0, retries);
+    for (int retry = 0; retry <= lastRetry; ++retry) {
       // Declared OUTSIDE the try so the catch can read them; sampled just after begin(), so they refer to the
       // transaction this attempt's block actually runs in. See the guard in the catch below (#7916).
       TransactionContext txAtStart = null;
@@ -165,7 +166,7 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
           break;
         }
 
-        // THE SAME RULES AS LocalDatabase.transaction: ONE RETRY FOR A DUPLICATED KEY (#4959), NONE FOR A REFUSAL THAT HOLDS ON
+        // THE SAME RULES AS LocalDatabase.transaction: ONE RETRY PER DUPLICATED KEY (#4959, #14189), NONE FOR A REFUSAL THAT HOLDS ON
         // THIS NODE (#9995). THE CONFLICT GOES TO THE CALLER THROUGH THE TAIL BELOW, AS AN EXHAUSTED BUDGET DOES
         if (!retryPolicy.mayRetry(e))
           break;
@@ -173,7 +174,7 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
         // AND THE SAME JITTERED BACKOFF: RETRYING AT ONCE RACES THE WORKERS THAT HAVE JUST CAUSED THE CONFLICT (#9529). IT IS
         // SLEPT ON THIS WORKER, SO THE TASKS QUEUED BEHIND THIS ONE WAIT TOO, AT MOST arcadedb.txRetryDelay PER RETRY, AS THEY
         // ALREADY WAIT OUT THE BATCH COMMIT'S REPLAY BACKOFF
-        if (retry < retries)
+        if (retry < lastRetry)
           RetryBackoff.sleep(retry, configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY_BASE),
               configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY));
 
@@ -184,10 +185,10 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
         if (database.getTransaction().isActive())
           database.rollback();
 
-        async.onError(e);
+        // NOT reported to the executor-wide onError() here: the exception is rethrown below and the worker loop reports it
+        // there (AsyncThread#runTask), so calling it here too told that callback about the one failure twice
 
-        if (onErrorCallback != null)
-          onErrorCallback.call(e);
+        reportToTask(e);
 
         throw e;
       }
@@ -196,9 +197,23 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
     if (lastException != null) {
       if (database.isTransactionActive())
         database.rollback();
-      if (onErrorCallback != null)
-        onErrorCallback.call(lastException);
+      reportToTask(lastException);
       throw lastException;
+    }
+  }
+
+  /**
+   * Tells the task's own callback about the failure. A callback that throws must not replace the failure: the caller rethrows
+   * it for the worker loop to report to the executor-wide onError. The callback's own exception is logged, as the record tasks
+   * and DatabaseAsyncCommand do, and never attached to the failure: that may be an instance the application reuses.
+   */
+  private void reportToTask(final Throwable failure) {
+    if (onErrorCallback == null)
+      return;
+    try {
+      onErrorCallback.call(failure);
+    } catch (final Throwable callbackError) {
+      LogManager.instance().log(this, Level.WARNING, "Error on invoking the error callback of %s", callbackError, this);
     }
   }
 

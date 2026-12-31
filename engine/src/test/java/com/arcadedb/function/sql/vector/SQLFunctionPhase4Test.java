@@ -42,9 +42,9 @@ class SQLFunctionPhase4Test extends TestHelper {
     context.setDatabase(database);
 
     // Create sparse vector from indices [0, 2] and values [0.5, 0.3]
-    final SparseVector result = (SparseVector) function.execute(null, null, null,
+    final SparseVector result = SparseVector.of(function.execute(null, null, null,
         new Object[] { new int[] { 0, 2 }, new float[] { 0.5f, 0.3f } },
-        context);
+        context));
 
     assertThat(result).isNotNull();
     assertThat(result.getDimensions()).isEqualTo(3); // max index = 2, so dimension = 3
@@ -61,9 +61,9 @@ class SQLFunctionPhase4Test extends TestHelper {
     context.setDatabase(database);
 
     // Create sparse vector with explicit dimensions
-    final SparseVector result = (SparseVector) function.execute(null, null, null,
+    final SparseVector result = SparseVector.of(function.execute(null, null, null,
         new Object[] { new int[] { 1, 3 }, new float[] { 0.2f, 0.8f }, 5 },
-        context);
+        context));
 
     assertThat(result).isNotNull();
     assertThat(result.getDimensions()).isEqualTo(5);
@@ -142,9 +142,9 @@ class SQLFunctionPhase4Test extends TestHelper {
     context.setDatabase(database);
 
     // Convert dense vector [0.5, 0.0, 0.3, 0.0] to sparse
-    final SparseVector sparse = (SparseVector) function.execute(null, null, null,
+    final SparseVector sparse = SparseVector.of(function.execute(null, null, null,
         new Object[] { new float[] { 0.5f, 0.0f, 0.3f, 0.0f } },
-        context);
+        context));
 
     assertThat(sparse).isNotNull();
     assertThat(sparse.getDimensions()).isEqualTo(4);
@@ -160,9 +160,9 @@ class SQLFunctionPhase4Test extends TestHelper {
     context.setDatabase(database);
 
     // Convert with threshold 0.2: filters out 0.1
-    final SparseVector sparse = (SparseVector) function.execute(null, null, null,
+    final SparseVector sparse = SparseVector.of(function.execute(null, null, null,
         new Object[] { new float[] { 0.5f, 0.1f, 0.3f }, 0.2f },
-        context);
+        context));
 
     assertThat(sparse).isNotNull();
     assertThat(sparse.getNonZeroCount()).isEqualTo(2); // Only 0.5 and 0.3 are > 0.2
@@ -407,9 +407,9 @@ class SQLFunctionPhase4Test extends TestHelper {
     final float[] original = new float[] { 0.5f, 0.0f, 0.3f, 0.0f, 0.2f };
 
     // Dense -> Sparse
-    final SparseVector sparse = (SparseVector) toSparse.execute(null, null, null,
+    final SparseVector sparse = SparseVector.of(toSparse.execute(null, null, null,
         new Object[] { original },
-        context);
+        context));
 
     // Sparse -> Dense
     final float[] recovered = (float[]) toDense.execute(null, null, null,

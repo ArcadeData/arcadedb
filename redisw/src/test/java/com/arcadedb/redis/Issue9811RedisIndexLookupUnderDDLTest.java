@@ -20,6 +20,7 @@ package com.arcadedb.redis;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import org.junit.jupiter.api.Tag;
@@ -80,6 +81,37 @@ public class Issue9811RedisIndexLookupUnderDDLTest extends BaseRedisServerTest {
       assertThat(jedis.hget(name, "7")).contains("\"k\":7");
       assertThat(jedis.hexists(name, "7")).isTrue();
       assertThat(jedis.hget(name, "999999")).as("a key that is not there is still nil").isNull();
+    }
+  }
+
+  /** An index created after the transaction wrote to the type misses what it wrote (issue #14689): refused, not a missing key. */
+  @Test
+  void anIndexCreatedAfterTheTransactionWroteIsARetryableErrorNotAMissingKey() throws Exception {
+    final Database database = createType();
+    database.begin();
+    try {
+      database.command("sql", "INSERT INTO K SET k = 999999").close();
+      final AtomicReference<Throwable> failure = new AtomicReference<>();
+      final Thread otherSession = new Thread(() -> {
+        try {
+          database.command("sql", "CREATE INDEX ON K (k) UNIQUE").close();
+        } catch (final Throwable t) {
+          failure.set(t);
+        }
+      });
+      otherSession.start();
+      otherSession.join();
+      assertThat(failure.get()).isNull();
+
+      assertThatThrownBy(() -> database.query("redis", "HGET K[k] 999999")).isInstanceOf(NeedRetryException.class)
+          .hasStackTraceContaining("Please retry the transaction");
+      database.commit();
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+    try (final Jedis jedis = newClient()) {
+      assertThat(jedis.hget(getDatabaseName() + ".K[k]", "999999")).contains("\"k\":999999");
     }
   }
 

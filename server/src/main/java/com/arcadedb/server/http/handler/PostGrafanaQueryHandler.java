@@ -20,6 +20,7 @@ package com.arcadedb.server.http.handler;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.timeseries.AggregationLimits;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
 import com.arcadedb.engine.timeseries.AggregationType;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
@@ -28,6 +29,8 @@ import com.arcadedb.engine.timeseries.MultiColumnAggregationResult;
 import com.arcadedb.engine.timeseries.TagFilter;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
+import com.arcadedb.engine.timeseries.TimeSeriesReadBounds;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Type;
@@ -111,8 +114,15 @@ public class PostGrafanaQueryHandler extends AbstractObservabilityHandler {
     // The hard ceiling this endpoint never consulted (issue #7663). One budget for the WHOLE response: a
     // dashboard sends one target per panel query, and a per-target ceiling would let twenty of them return twenty
     // times the maximum a single response may carry.
-    final TimeSeriesHandlerUtils.RowBudget budget = new TimeSeriesHandlerUtils.RowBudget(getMaxResultRows());
+    // The resultSetLimit of the user's groups is one for the response as well, and so is their readTimeout.
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(database)) {
+      return executeTargets(database, targets, fromTs, toTs, maxDataPoints,
+          new TimeSeriesHandlerUtils.RowBudget(getMaxResultRows(), bounds.getRowLimit()), bounds);
+    }
+  }
 
+  private ExecutionResponse executeTargets(final DatabaseInternal database, final JSONArray targets, final long fromTs, final long toTs,
+      final int maxDataPoints, final TimeSeriesHandlerUtils.RowBudget budget, final TimeSeriesReadBounds bounds) throws Exception {
     final JSONObject results = new JSONObject();
 
     for (int t = 0; t < targets.length(); t++) {
@@ -129,7 +139,7 @@ public class PostGrafanaQueryHandler extends AbstractObservabilityHandler {
         return TimeSeriesHandlerUtils.badRequest(e);
       }
 
-      results.put(refId, buildTargetFrame(database, target, targetPath, fromTs, toTs, maxDataPoints, budget));
+      results.put(refId, buildTargetFrame(database, target, targetPath, fromTs, toTs, maxDataPoints, budget, bounds));
     }
 
     final JSONObject response = new JSONObject();
@@ -152,7 +162,7 @@ public class PostGrafanaQueryHandler extends AbstractObservabilityHandler {
    */
   private JSONObject buildTargetFrame(final DatabaseInternal database, final JSONObject target,
       final String targetPath, final long fromTs, final long toTs, final int maxDataPoints,
-      final TimeSeriesHandlerUtils.RowBudget budget) throws Exception {
+      final TimeSeriesHandlerUtils.RowBudget budget, final TimeSeriesReadBounds bounds) throws Exception {
 
     final String typeName;
     try {
@@ -202,16 +212,16 @@ public class PostGrafanaQueryHandler extends AbstractObservabilityHandler {
 
     if (!target.isNull("aggregation"))
       return executeAggregation(target, targetPath, engine, database.getName(), typeName, columns, fromTs, toTs,
-          maxDataPoints, tagFilter, budget);
+          maxDataPoints, tagFilter, budget, bounds);
 
     return executeRawQuery(target, targetPath, engine, database.getName(), typeName, columns, fromTs, toTs,
-        tagFilter, budget);
+        tagFilter, budget, bounds);
   }
 
   private JSONObject executeRawQuery(final JSONObject target, final String targetPath,
       final TimeSeriesEngine engine, final String databaseName, final String typeName,
       final List<ColumnDefinition> columns, final long fromTs, final long toTs, final TagFilter tagFilter,
-      final TimeSeriesHandlerUtils.RowBudget budget) throws Exception {
+      final TimeSeriesHandlerUtils.RowBudget budget, final TimeSeriesReadBounds bounds) throws Exception {
 
     // The try covers the PROJECTION ONLY, never engine.queryAscending below. An IllegalArgumentException raised
     // inside the engine is a broken engine invariant, not a caller mistake, and folding it into an error frame
@@ -237,13 +247,14 @@ public class PostGrafanaQueryHandler extends AbstractObservabilityHandler {
     final AggregationMetrics readMetrics = TimeSeriesReadMetrics.start();
     final List<Object[]> rows;
     try {
-      rows = engine.queryAscending(fromTs, toTs, columnIndices, tagFilter, budget.fetchLimit(), readMetrics);
+      rows = engine.queryAscending(fromTs, toTs, columnIndices, tagFilter, budget.fetchLimit(), readMetrics, bounds);
     } finally {
       TimeSeriesReadMetrics.publish(readMetrics, databaseName, typeName, TimeSeriesReadMetrics.SURFACE_GRAFANA);
     }
     // Thrown rather than rendered as this target's error frame: a 413 is a refusal of the REQUEST, and a frame
     // would answer 200 with a truncated series a dashboard cannot tell from a complete one.
-    if (!budget.charge(rows.size()))
+    final int served = budget.take(rows.size());
+    if (served < 0)
       throw resultSetTooLarge(budget.ceiling());
 
     // Build schema fields and columnar data. The projection's indices count NON-timestamp columns and the
@@ -266,7 +277,7 @@ public class PostGrafanaQueryHandler extends AbstractObservabilityHandler {
     for (int c = 0; c < numCols; c++)
       columnArrays[c] = new JSONArray();
 
-    for (final Object[] row : rows) {
+    for (final Object[] row : rows.subList(0, served)) {
       for (int c = 0; c < numCols; c++)
         // Same treatment as the aggregation branch below: a non-finite raw sample is a gap, and it must not
         // reach a dashboard as a number - nor as a JSON literal the response writer refuses to emit.
@@ -277,13 +288,14 @@ public class PostGrafanaQueryHandler extends AbstractObservabilityHandler {
     for (final JSONArray col : columnArrays)
       valuesArray.put(col);
 
-    return buildFrame(schemaFields, valuesArray);
+    return buildFrame(schemaFields, valuesArray, served < rows.size());
   }
 
   private JSONObject executeAggregation(final JSONObject target, final String targetPath,
       final TimeSeriesEngine engine, final String databaseName, final String typeName,
       final List<ColumnDefinition> columns, final long fromTs, final long toTs, final int maxDataPoints,
-      final TagFilter tagFilter, final TimeSeriesHandlerUtils.RowBudget budget) throws Exception {
+      final TagFilter tagFilter, final TimeSeriesHandlerUtils.RowBudget budget, final TimeSeriesReadBounds bounds)
+      throws Exception {
 
     final String aggPath = targetPath + ".aggregation";
 
@@ -326,7 +338,7 @@ public class PostGrafanaQueryHandler extends AbstractObservabilityHandler {
 
       // As on /ts/query: an empty array used to answer a bucket per interval whose 'values' array was empty,
       // which a Grafana panel renders as a frame with a time column and nothing to plot (issue #7675).
-      TimeSeriesGateway.requireAggregationRequests(requestsJson.length(), aggPath + ".requests");
+      TimeSeriesGateway.requireAggregationRequests(requestsJson.length(), columns, aggPath + ".requests");
 
       for (int i = 0; i < requestsJson.length(); i++) {
         // Every refusal below is an IllegalArgumentException naming the member, rendered as this target's error
@@ -361,16 +373,16 @@ public class PostGrafanaQueryHandler extends AbstractObservabilityHandler {
     try {
       // The budget is carried INTO the scan, not merely checked on its result (issue #7724): the engine stops
       // once the bucket count passes what the response can still carry, so a request that will be refused no
-      // longer pays for the whole range first. fetchLimit() is the same number the raw branch hands
-      // queryAscending - what the budget can still carry, plus the row that proves it carried more - which as a
+      // longer pays for the whole range first. bucketCeiling() is the number the raw branch hands
+      // queryAscending when the ceiling is what bounds it - what the budget can still carry, plus the row that proves it carried more - which as a
       // stopping point is one bucket wider than strictly needed and cannot stop a request that fits.
-      aggResult = engine.aggregateMulti(fromTs, toTs, requests, bucketInterval, bucketOffset, tagFilter, readMetrics,
-          budget.fetchLimit());
+      aggResult = engine.aggregateMulti(fromTs, toTs, requests, bucketInterval, bucketOffset, tagFilter, null, readMetrics,
+          new AggregationLimits(budget.bucketCeiling(), bounds));
     } finally {
       TimeSeriesReadMetrics.publish(readMetrics, databaseName, typeName, TimeSeriesReadMetrics.SURFACE_GRAFANA);
     }
 
-    final List<Long> timestamps = aggResult.getBucketTimestamps();
+    final List<Long> computed = aggResult.getBucketTimestamps();
 
     // The same ceiling the raw branch above enforces, on the same budget (issue #7663), and for the same reason
     // the sibling /ts/{database}/query aggregation branch enforces it: a small 'bucketInterval' - or a large
@@ -381,8 +393,10 @@ public class PostGrafanaQueryHandler extends AbstractObservabilityHandler {
     // point and not a count: the engine stops once it is PAST the ceiling, so this is the check that turns the
     // over-sized result it hands back into the refusal, and it is also what charges the budget the raw branch
     // shares.
-    if (!budget.charge(timestamps.size()))
+    final int served = budget.takeBuckets(computed.size());
+    if (served < 0)
       throw resultSetTooLarge(budget.ceiling());
+    final List<Long> timestamps = TimeSeriesReadBounds.earliest(computed, served);
 
     // Schema: time + one field per aggregation
     final JSONArray schemaFields = new JSONArray();
@@ -419,10 +433,10 @@ public class PostGrafanaQueryHandler extends AbstractObservabilityHandler {
     for (final JSONArray col : aggColumns)
       valuesArray.put(col);
 
-    return buildFrame(schemaFields, valuesArray);
+    return buildFrame(schemaFields, valuesArray, served < computed.size());
   }
 
-  private static JSONObject buildFrame(final JSONArray schemaFields, final JSONArray values) {
+  private static JSONObject buildFrame(final JSONArray schemaFields, final JSONArray values, final boolean truncated) {
     final JSONObject schema = new JSONObject();
     schema.put("fields", schemaFields);
 
@@ -438,6 +452,9 @@ public class PostGrafanaQueryHandler extends AbstractObservabilityHandler {
 
     final JSONObject result = new JSONObject();
     result.put("frames", frames);
+    if (truncated)
+      // An answer cut by the resultSetLimit of the user's groups must not look like a complete one
+      result.put("truncated", true);
     return result;
   }
 

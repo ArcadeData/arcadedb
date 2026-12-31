@@ -18,13 +18,17 @@
  */
 package com.arcadedb.postgres;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.SuspendedCursor;
 import com.arcadedb.query.sql.parser.Statement;
 import com.arcadedb.schema.DocumentType;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +36,11 @@ import java.util.Map;
 public class PostgresPortal {
   public String                    query;
   public String                    language;
+  /**
+   * How the literals of {@link #query} are read: {@code standard_conforming_strings} as it stood when the statement was parsed. A
+   * SET between the Parse and an Execute does not change what a text already received means.
+   */
+  boolean                          standardConformingStrings = true;
   public Statement                 sqlStatement;
   public List<Long>                parameterTypes;
   public List<Integer>             parameterFormats;
@@ -170,6 +179,8 @@ public class PostgresPortal {
    * columns are fixed before its first row is read is served from {@link #cursor} instead (issue #6659).
    */
   public List<Result>              fullResultSet;
+  /** True when {@link #fullResultSet} was read by this portal alone, so its rows can be let go one by one. */
+  boolean                          ownsRows;
   /**
    * The live result set an Execute pulls this portal's rows from, when its columns were fixed before its first row was
    * read (issue #6659): kept open across Execute calls, so each one pulls only the rows it asks for instead of the whole
@@ -198,6 +209,52 @@ public class PostgresPortal {
    */
   public boolean                   suspended            = false;
 
+  /**
+   * True once the last row of {@link #fullResultSet} was sent and the rows were let go: the portal has nothing more to give, and
+   * {@link #resultCursor} still says how many it sent.
+   */
+  public boolean                   drained              = false;
+  /** The records a write with no RETURN changed, kept for its command tag once its rows were let go; -1 until it answered. */
+  public int                       affectedRecords      = -1;
+  /** What a prepared statement holds (its text, its parsed form, an answer fixed at Parse), shared by the portals bound from it. */
+  PostgresSessionHeap.Charge       statementCharge;
+  /** What this portal holds besides its rows: its bound values. */
+  PostgresSessionHeap.Charge       portalCharge;
+  /** What the rows this portal materialized itself hold, null for the ones its statement holds. */
+  PostgresSessionHeap.Charge       rowsCharge;
+  /** What the portal is to the other queries while it waits for its next Execute with rows left, null until it first does. */
+  private Suspension               suspension;
+
+  /**
+   * The rows of the portal - {@link #cursor}, or {@link #fullResultSet} and its charge - while no message is using them (see
+   * {@link SuspendedCursor}). Only these change hands: everything else of the portal is the connection's at any time.
+   */
+  private final class Suspension extends SuspendedCursor {
+    private final    RunningQuery statement = cursorStatement;
+    private volatile long         rowsBytes;
+
+    @Override
+    protected long getReservedBytes() {
+      return rowsBytes + (statement != null ? statement.getReservedHeap() : 0L);
+    }
+
+    @Override
+    protected void closeResources(final boolean terminated) {
+      if (terminated)
+        try {
+          // The statement ends here for the request to stop: said to whoever asked
+          statement.checkNotTerminated("the fetch");
+        } catch (final QueryTerminatedException e) {
+          // What the next Execute is answered, see closedFailure()
+        }
+      try {
+        PostgresNetworkExecutor.closePortalCursor(PostgresPortal.this);
+      } finally {
+        releaseRows();
+      }
+    }
+  }
+
   public PostgresPortal(final String query, String language) {
     this.query = query;
     this.language = language;
@@ -225,6 +282,7 @@ public class PostgresPortal {
    */
   public static PostgresPortal bindFrom(final PostgresPortal template) {
     final PostgresPortal portal = new PostgresPortal(template.query, template.language);
+    portal.standardConformingStrings = template.standardConformingStrings;
     portal.sqlStatement = template.sqlStatement;
     portal.parameterTypes = template.parameterTypes;
     portal.ignoreExecution = template.ignoreExecution;
@@ -259,6 +317,101 @@ public class PostgresPortal {
    */
   public boolean promisedNoData() {
     return !rowsDescribed && (describedNoData || statement != null && statement.describedNoData);
+  }
+
+  /**
+   * Holds {@code rows} as the answer of this portal, in place of the one it held.
+   *
+   * @param charge what the rows were charged, given back with them
+   */
+  void holdRows(final List<Result> rows, final PostgresSessionHeap.Charge charge) {
+    releaseRows();
+    fullResultSet = rows;
+    rowsCharge = charge;
+    drained = false;
+  }
+
+  /** The last row was sent: the rows go, and a further Execute answers none. */
+  void drain() {
+    releaseRows();
+    drained = true;
+  }
+
+  /** The rows from {@code start} to {@code end}, in a list of their own. The portal lets go of the ones it alone holds. */
+  List<Result> takeRows(final int start, final int end) {
+    if (start >= end)
+      return Collections.emptyList();
+    final List<Result> slice = fullResultSet.subList(start, end);
+    final List<Result> rows = new ArrayList<>(slice);
+    if (ownsRows)
+      Collections.fill(slice, null);
+    return rows;
+  }
+
+  /** The message that used the portal is answered: the rows it still holds may be closed until {@link #resume()} takes them back. */
+  void suspend() {
+    if (cursorStatement == null && rowsCharge == null)
+      return;
+    if (suspension == null) {
+      suspension = new Suspension();
+      if (cursorStatement != null)
+        cursorStatement.onTerminate(suspension::terminate);
+    }
+    // Read before the rows can change hands
+    final RunningQuery statement = cursorStatement;
+    suspension.rowsBytes = rowsCharge != null ? rowsCharge.getReservedBytes() : 0L;
+    suspension.suspend(Thread.currentThread());
+    if (statement != null && statement.isTerminated())
+      // Asked to stop while the portal was in use: nobody told the suspension
+      suspension.terminate();
+  }
+
+  /** Takes the rows back for a message, or answers false when they were closed meanwhile and must not be touched. */
+  boolean resume() {
+    return suspension == null || suspension.resume();
+  }
+
+  /** Whether the rows were closed because their statement was asked to stop. */
+  boolean wasTerminated() {
+    return suspension != null && suspension.isTerminated();
+  }
+
+  /** What an Execute of a portal {@link #resume()} did not take back is answered. */
+  RuntimeException closedFailure() {
+    if (wasTerminated())
+      return new QueryTerminatedException("the fetch has been terminated (query " + suspension.statement.getId() + ", terminated by "
+          + suspension.statement.getTerminatedBy() + ")");
+    return new PostgresSessionHeap.NoRoomException(
+        "The cursor was closed while it waited for its next fetch, as the queries running then needed the heap its rows held. Run its "
+            + "statement again. Set " + GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey() + " to increase the budget the queries share");
+  }
+
+  private void releaseRows() {
+    cachedResultSet = null;
+    if (fullResultSet != null)
+      fullResultSet = Collections.emptyList();
+    if (rowsCharge != null) {
+      rowsCharge.release();
+      rowsCharge = null;
+    }
+  }
+
+  /**
+   * The portal is gone: gives back everything it was charged. Idempotent.
+   *
+   * @param withRows false when {@link #resume()} answered that the rows were closed already
+   */
+  void releaseHeap(final boolean withRows) {
+    if (withRows)
+      releaseRows();
+    if (portalCharge != null) {
+      portalCharge.release();
+      portalCharge = null;
+    }
+    if (statementCharge != null) {
+      statementCharge.release();
+      statementCharge = null;
+    }
   }
 
   /** A read-only view of a list portals share, without copying it (the JDK hands back a list that already is one as is). */

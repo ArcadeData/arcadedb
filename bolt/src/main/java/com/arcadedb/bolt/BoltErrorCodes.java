@@ -102,11 +102,13 @@ public final class BoltErrorCodes {
   // (e.g. dbms.killTransaction()) and both the Neo4j driver and Spring Data Neo4j explicitly EXCLUDE
   // it from their retry predicates for exactly that reason - retrying a transaction the user killed on
   // purpose is never correct (code review on issue #7123; see the two-title exclusion documented on
-  // TRANSIENT_CONFLICT_ERROR above, which already knew this). TransactionTimedOut is Neo4j's own code
-  // for this case and its own documentation says what to do with it: "You may want to retry with a
-  // longer timeout" - a caller decision, not an automatic driver retry, but still not the
-  // generic DatabaseError a driver reads as an unexplained server fault.
-  public static final String TRANSACTION_TIMED_OUT_ERROR = "Neo.ClientError.Transaction.TransactionTimedOut";
+  // TRANSIENT_CONFLICT_ERROR above, which already knew this). Neo4j's own code for this case says what to
+  // do with it: "You may want to retry with a longer timeout" - a caller decision, not an automatic driver
+  // retry, but still not the generic DatabaseError a driver reads as an unexplained server fault.
+  // The code is TransactionTimedOutClientConfiguration, not the plain TransactionTimedOut the documentation
+  // lists: a live Neo4j 5.26 answers it for the tx_timeout a client sent and for its own db.transaction.timeout
+  // alike (issue #13717).
+  public static final String TRANSACTION_TIMED_OUT_ERROR = "Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration";
 
   // A bookmark in BEGIN or an auto-commit RUN that this server did not issue (issue #13680): Neo4j refuses one it cannot parse with this code.
   public static final String INVALID_BOOKMARK_ERROR = "Neo.ClientError.Transaction.InvalidBookmark";

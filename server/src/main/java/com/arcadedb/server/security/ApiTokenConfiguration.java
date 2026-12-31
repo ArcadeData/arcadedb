@@ -42,8 +42,10 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -65,6 +67,9 @@ public class ApiTokenConfiguration {
   // clear()-then-repopulate leaves behind, which would read as "this token does not exist" and fail an
   // authentication that should have succeeded. Single-entry mutations still go through the live map.
   private volatile     ConcurrentHashMap<String, JSONObject> tokens       = new ConcurrentHashMap<>();
+  // Told the names of the tokens a change of the set removed. Called with the monitor held, on the thread that made the change
+  // (the Raft apply thread among them), so it must not block
+  private volatile     Consumer<List<String>>                onRemoved;
   // The reload policy and the watcher, shared with the users and group stores (issue #10404). Locked on THIS monitor, so
   // a reload serializes with every synchronized writer below.
   private final        Policy                                policy;
@@ -75,6 +80,31 @@ public class ApiTokenConfiguration {
   public ApiTokenConfiguration(final String configPath) {
     this.filePath = Paths.get(configPath, FILE_NAME).toString();
     this.policy = new Policy();
+  }
+
+  /**
+   * Has {@code listener} told the names of the tokens removed by every change of the token set: a deletion, a replicated
+   * document, a reload of the file. A token that had expired is reported as any other when a change retires it: the work it started before
+   * may still be running. The new set is in force by then. The listener runs under the monitor of this object, possibly on the Raft apply thread, so it must not block.
+   */
+  void onTokensRemoved(final Consumer<List<String>> listener) {
+    onRemoved = listener;
+  }
+
+  /** Puts {@code next} in force with one reference swap, and reports the tokens that are not in it. */
+  private void publishTokens(final ConcurrentHashMap<String, JSONObject> next) {
+    final ConcurrentHashMap<String, JSONObject> previous = tokens;
+    tokens = next;
+
+    final Consumer<List<String>> listener = onRemoved;
+    if (listener == null)
+      return;
+    final List<String> removed = new ArrayList<>();
+    for (final Map.Entry<String, JSONObject> entry : previous.entrySet())
+      if (!next.containsKey(entry.getKey()))
+        removed.add(entry.getValue().getString("name", ""));
+    if (!removed.isEmpty())
+      listener.accept(removed);
   }
 
   /**
@@ -241,7 +271,7 @@ public class ApiTokenConfiguration {
      */
     @Override
     protected boolean publish(final LoadedTokens loaded, final boolean isFallback) {
-      tokens = loaded.tokens();
+      publishTokens(loaded.tokens());
       if (loaded.migrated()) {
         // THE FILE ALREADY HOLDS THIS VERY TOKEN SET, ONLY IN THE LEGACY FORM: A FAILED REWRITE LEAVES THE DISK EQUIVALENT TO
         // MEMORY, NOT BEHIND IT, SO IT MUST NOT REFUSE EVERY LATER RELOAD (A READ-ONLY CONFIGMAP WOULD THEN IGNORE A
@@ -492,6 +522,41 @@ public class ApiTokenConfiguration {
   }
 
   /**
+   * The token document with the {@code imported} one combined into it - beside the document it was combined with (issue #15716).
+   * The cluster-wide half of {@link #importTokens}. Nothing local is mutated.
+   *
+   * @param imported a document {@link SecurityBackupDocument#problems} accepts
+   */
+  synchronized DocumentChange documentWithImported(final JSONObject imported, final SecurityImportMode mode, final long now) {
+    // Same pairing as mintToken: what expired leaves with the change, and the precondition is the unpruned document
+    final JSONObject after = SecurityBackupDocument.apiTokens(documentOf(pruneExpired(tokens.values())), imported, mode, now);
+    return new DocumentChange(documentOf(tokens.values()).toString(), after.toString());
+  }
+
+  /**
+   * Combines the {@code imported} tokens with the ones in force on THIS node only, with no replication (issue #15716). Saved
+   * BEFORE it is published, unlike {@link #createToken}: an import that did not reach the disk must not be reported as applied.
+   *
+   * @return why the file could not be written, in which case the tokens in force stay, or {@code null}. The file may have been
+   *     replaced all the same
+   */
+  synchronized Exception importTokens(final JSONObject imported, final SecurityImportMode mode, final long now) {
+    final JSONArray array = SecurityBackupDocument.apiTokens(documentOf(pruneExpired(tokens.values())), imported, mode, now)
+        .getJSONArray("tokens");
+    final ConcurrentHashMap<String, JSONObject> next = new ConcurrentHashMap<>();
+    for (int i = 0; i < array.length(); i++) {
+      final JSONObject token = array.getJSONObject(i);
+      next.put(token.getString("tokenHash"), token);
+    }
+
+    // A failure does not put the file behind the tokens in force: nothing was published
+    final Exception failure = persist(documentOf(next.values()), false);
+    if (failure == null)
+      publishTokens(next);
+    return failure;
+  }
+
+  /**
    * Installs a replicated token document: published in memory FIRST, then persisted, with the write failure
    * RETURNED rather than thrown (issue #7373).
    * <p>
@@ -531,7 +596,7 @@ public class ApiTokenConfiguration {
     }
 
     // Published in a single reference swap, so a concurrent authentication never sees a half-rebuilt store.
-    tokens = next;
+    publishTokens(next);
 
     return persist(documentOf(next.values()));
   }
@@ -550,7 +615,7 @@ public class ApiTokenConfiguration {
     for (final JSONObject live : pruneExpired(tokens.values()))
       next.put(live.getString("tokenHash"), live);
     next.put(minted.document().getString("tokenHash"), minted.document());
-    tokens = next;
+    publishTokens(next);
     save();
 
     // Return a response that includes the plaintext token (one-time display)
@@ -620,7 +685,7 @@ public class ApiTokenConfiguration {
     for (final JSONObject live : pruneExpired(tokens.values()))
       if (!tokenHash.equals(live.getString("tokenHash")))
         next.put(live.getString("tokenHash"), live);
-    tokens = next;
+    publishTokens(next);
     save();
     return true;
   }
@@ -692,6 +757,20 @@ public class ApiTokenConfiguration {
       if (!isExpired(tokenJson, now))
         live.add(tokenJson);
     return live;
+  }
+
+  /** The token issued under {@code name}, or {@code null} when there is none or it has expired. */
+  JSONObject getTokenByName(final String name) {
+    final long now = System.currentTimeMillis();
+    for (final JSONObject token : tokens.values())
+      if (name.equals(token.getString("name", "")) && !isExpired(token, now))
+        return token;
+    return null;
+  }
+
+  /** Whether {@code token}, a document this class answered, is still the one in force: neither replaced, nor revoked, nor expired. */
+  boolean isInForce(final JSONObject token) {
+    return tokens.get(token.getString("tokenHash")) == token && !isExpired(token, System.currentTimeMillis());
   }
 
   public List<JSONObject> listTokens() {

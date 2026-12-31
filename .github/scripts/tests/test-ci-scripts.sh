@@ -658,6 +658,74 @@ sed -i.bak 's/org.opentest4j.TestAbortedException/org.junit.AssumptionViolatedEx
 expect "rejects a suite whose every test failed a JUnit 4 assumption" 1 "every one of its 1 test(s) aborted" \
     "$RESULTS" failsafe-reports --root "$junit4"
 
+# Writes failsafe-summary.xml, the one report of a run whose test JVM died: the class that was running leaves no TEST*.xml.
+# The shape is copied from the run of #16106. A plain run has the same file with an empty failureMessage.
+failsafe_summary() {
+    local path="$1" timeout="$2" message="$3"
+    mkdir -p "$(dirname "$path")"
+    cat >"$path" <<XML
+<?xml version="1.0" encoding="UTF-8"?>
+<failsafe-summary xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" result="254" timeout="$timeout">
+    <completed>0</completed>
+    <errors>0</errors>
+    <failures>0</failures>
+    <skipped>0</skipped>
+    <flakes>0</flakes>
+    <failureMessage>$message</failureMessage>
+</failsafe-summary>
+XML
+}
+
+forkCrash="org.apache.maven.surefire.booter.SurefireBooterForkException: There was an error in the forked process
+java.lang.OutOfMemoryError: UTF16 String size is 1266063924, should be less than 1073741823
+	at org.testcontainers.containers.ContainerState.getLogs(ContainerState.java:218)"
+
+# #16106: the test JVM died in the third class. The two before it passed, and their reports were all the verdict read.
+crashed="$work/results/crashed"
+suite_report "$crashed/e2e-ha/target/failsafe-reports/TEST-com.arcadedb.GreenIT.xml" com.arcadedb.GreenIT 2 0 0
+failsafe_summary "$crashed/e2e-ha/target/failsafe-reports/failsafe-summary.xml" false "$forkCrash"
+expect "rejects a run whose test JVM crashed after some classes passed" 1 \
+    "e2e-ha/target/failsafe-reports/failsafe-summary.xml: the test run did not complete" \
+    "$RESULTS" failsafe-reports --root "$crashed"
+expect "says why the test JVM crashed" 1 "java.lang.OutOfMemoryError: UTF16 String size is 1266063924" \
+    "$RESULTS" failsafe-reports --root "$crashed"
+
+# The same crash in the first class leaves no TEST*.xml at all: the reason is still in the summary.
+crashedFirst="$work/results/crashed-first"
+failsafe_summary "$crashedFirst/e2e-ha/target/failsafe-reports/failsafe-summary.xml" false "$forkCrash"
+expect "says why when the first class already crashed" 1 "java.lang.OutOfMemoryError: UTF16 String size is 1266063924" \
+    "$RESULTS" failsafe-reports --root "$crashedFirst"
+
+timedOut="$work/results/timed-out"
+suite_report "$timedOut/e2e-ha/target/failsafe-reports/TEST-com.arcadedb.GreenIT.xml" com.arcadedb.GreenIT 2 0 0
+failsafe_summary "$timedOut/e2e-ha/target/failsafe-reports/failsafe-summary.xml" true ""
+expect "rejects a run failsafe stopped on its timeout" 1 "failsafe stopped it on its timeout" \
+    "$RESULTS" failsafe-reports --root "$timedOut"
+
+cutSummary="$work/results/cut-summary"
+suite_report "$cutSummary/e2e-ha/target/failsafe-reports/TEST-com.arcadedb.GreenIT.xml" com.arcadedb.GreenIT 2 0 0
+printf '<failsafe-summary result="254"' >"$cutSummary/e2e-ha/target/failsafe-reports/failsafe-summary.xml"
+expect "rejects a failsafe summary it cannot parse" 1 "failsafe-summary.xml: the test run did not complete: the summary is unreadable" \
+    "$RESULTS" failsafe-reports --root "$cutSummary"
+
+complete="$work/results/complete"
+suite_report "$complete/e2e-ha/target/failsafe-reports/TEST-com.arcadedb.GreenIT.xml" com.arcadedb.GreenIT 2 0 0
+failsafe_summary "$complete/e2e-ha/target/failsafe-reports/failsafe-summary.xml" false ""
+expect "accepts a run whose failsafe summary records no crash" 0 "2 test(s)" \
+    "$RESULTS" failsafe-reports --root "$complete"
+
+# The crash of the integration tests is not the verdict on the unit tests.
+suite_report "$crashed/e2e-ha/target/surefire-reports/TEST-com.arcadedb.GreenTest.xml" com.arcadedb.GreenTest 3 0 0
+expect "does not read the failsafe summary for the unit tests" 0 "3 test(s)" \
+    "$RESULTS" surefire-reports --root "$crashed"
+
+# #16106: the nightlies run Maven with --fail-never, so without this step only the reporter can fail them, and it reads
+# TEST*.xml alone. The guard below asks for a verdict step only where the reporter is exempt.
+for lane in ha-resilience-tests load-tests ha-integration-tests; do
+    expect "$lane.yml takes its verdict from check-test-results.py" 0 "check-test-results.py failsafe-reports" \
+        grep -E '^ +run: \./\.github/scripts/check-test-results\.py failsafe-reports$' ".github/workflows/$lane.yml"
+done
+
 echo
 echo "check-test-reporter-guards.py"
 
@@ -2823,10 +2891,21 @@ if not saves:
 for save in saves:
     if not always(save):
         problems.append("the save step does not run with if: always()")
-    if set((save.get("env") or {}).keys()) != {"DECISION"}:
-        problems.append("the save step takes more than the decision in its environment")
-    if "steps.classify.outputs.structured_output" not in str((save.get("env") or {}).get("DECISION", "")):
-        problems.append("the save step does not read the model step output")
+    env = save.get("env") or {}
+    if set(env.keys()) != {"EXECUTION_FILE", "DECISION_FILE", "WITHHOLD"}:
+        problems.append("the save step takes more than two paths and a flag in its environment")
+    if "steps.classify.outputs.execution_file" not in str(env.get("EXECUTION_FILE", "")):
+        problems.append("the save step does not read the result file of the model step")
+    if env.get("DECISION_FILE") != FILE:
+        problems.append("the save step does not write the file that is uploaded")
+    if "steps.context.outputs.withhold" not in str(env.get("WITHHOLD", "")):
+        problems.append("the save step does not know which reviews are limited")
+
+# The runner prints the environment and the inputs of a step in the log, before apply redacted anything.
+for name, job in jobs.items():
+    for step in job.get("steps") or []:
+        if "structured_output" in str([step.get(k) for k in ("name", "if", "env", "with", "run")]):
+            problems.append(f"a step of the job {name} takes the decision as a value")
 
 # The save step reads the model step output, so it must come after the model step.
 ids = [s.get("id") for s in (classify.get("steps") or [])]
@@ -2948,7 +3027,9 @@ problems="$(classify_pr_handoff_problems "$work/classify-pr-weak.yml")"
 for needle in "the decision upload does not run with if: always()" \
     "the decision upload path is not the single file" "no short retention-days" \
     "does not set overwrite: true" "the save step does not run with if: always()" \
-    "the save step takes more than the decision in its environment" "the save step runs before the model step" \
+    "the save step takes more than two paths and a flag in its environment" "the save step runs before the model step" \
+    "the save step does not read the result file of the model step" "the save step does not write the file that is uploaded" \
+    "the save step does not know which reviews are limited" "a step of the job classify takes the decision as a value" \
     "does not set continue-on-error: true" "download path is not the directory of the uploaded file" \
     "apply does not run when classify failed"; do
     if [[ $problems == *"$needle"* ]]; then
@@ -3035,10 +3116,20 @@ if grep -qE '^  merge_group:' .github/workflows/mvn-test.yml; then
 else
     fail "mvn-test.yml runs on merge_group so a merge queue tests the merge result (#9850)" "no merge_group trigger"
 fi
-if grep -qF "cancel-in-progress: \${{ github.event_name == 'pull_request' }}" .github/workflows/mvn-test.yml; then
+# cancel-in-progress may name only the events whose runs a newer commit supersedes (a PR's own pushes,
+# pushes to main since #14783): an expression made of nothing but `github.event_name == 'pull_request'`
+# and `github.event_name == 'push'` terms joined by `||`, so a merge_group entry is never cancelled.
+cancel_line=$(grep -E '^  cancel-in-progress:' .github/workflows/mvn-test.yml | head -n 1)
+cancel_expr=""
+if [[ $cancel_line == *'${{'*'}}'* ]]; then
+    cancel_expr=${cancel_line#*'${{'}
+    cancel_expr=${cancel_expr%'}}'*}
+fi
+cancel_rest=$(sed -E "s/github\.event_name == '(pull_request|push)'//g; s/\|\|//g; s/[[:space:]]//g" <<<"$cancel_expr")
+if [[ $cancel_expr == *"github.event_name == 'pull_request'"* && -z $cancel_rest ]]; then
     pass "merge_group runs are never cancelled in progress (#9850)"
 else
-    fail "merge_group runs are never cancelled in progress (#9850)" "cancel-in-progress is not limited to pull_request"
+    fail "merge_group runs are never cancelled in progress (#9850)" "cancel-in-progress is not limited to pull_request and push: $cancel_line"
 fi
 
 # The release SBOMs must carry the fields BSI TR-03183-2 and the NTIA minimum elements ask for. A

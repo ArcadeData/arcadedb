@@ -387,6 +387,20 @@ class PromQLHttpHandlerIT extends BaseGraphServerTest {
     });
   }
 
+  // Regression: #16263
+  @Test
+  void comparisonWithInf() throws Exception {
+    testEachServer(serverIndex -> {
+      ingestTestData(serverIndex);
+      final JSONObject result = getPromQL(serverIndex, "query",
+          "query=" + encode("prom_cpu / (prom_cpu - 50) < Inf") + "&time=5");
+      assertThat(result.getString("status")).isEqualTo("success");
+      final JSONArray resultArr = result.getJSONObject("data").getJSONArray("result");
+      assertThat(resultArr.length()).isEqualTo(1);
+      assertThat(resultArr.getJSONObject(0).getJSONObject("metric").getString("host")).isEqualTo("server2");
+    });
+  }
+
   @Test
   void aggregationSum() throws Exception {
     testEachServer(serverIndex -> {

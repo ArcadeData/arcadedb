@@ -19,8 +19,8 @@
 package com.arcadedb.function.polyglot;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
-import com.arcadedb.function.FunctionExecutionException;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -63,7 +63,7 @@ class JavascriptFunctionDeclarationTest extends TestHelper {
     for (final String body : new String[] { BODY_ENDING_EARLY, BODY_ENDING_INTO_AN_EXPRESSION, "}", "return 1; }", "{" }) {
       assertThatThrownBy(() -> library.registerFunction(new JavascriptFunctionDefinition("ending", body, "a")))
           .as("body '%s'", body)
-          .isInstanceOf(FunctionExecutionException.class);
+          .isInstanceOf(CommandParsingException.class);
 
       assertThat(library.hasFunction("ending")).isFalse();
     }
@@ -77,7 +77,7 @@ class JavascriptFunctionDeclarationTest extends TestHelper {
 
     assertThatThrownBy(() -> database.command("sql",
         "DEFINE FUNCTION decl.ending \"" + BODY_ENDING_EARLY + "\" PARAMETERS [a] LANGUAGE js"))
-        .isInstanceOf(FunctionExecutionException.class);
+        .isInstanceOf(CommandParsingException.class);
 
     assertThat(database.getSchema().getFunctionLibrary("decl").hasFunction("ending")).isFalse();
     assertThat(database.getSchema().getFunction("decl", "probe").execute()).isEqualTo("undefined");

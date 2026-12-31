@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -176,6 +177,36 @@ class Issue9977MongoOwnTransactionTest {
     database.commit();
 
     assertThat(count("Witness")).isEqualTo(1L);
+  }
+
+  /** An index created after the caller's transaction wrote to the type misses what it wrote (issue #14689): the filter reads the records. */
+  @Test
+  void aFilterDoesNotReadAnIndexCreatedAfterTheCallerWrote() throws Exception {
+    database.getSchema().getType("Coll").createProperty("v", Type.INTEGER);
+    final MongoDBDatabaseWrapper wrapper = new MongoDBDatabaseWrapper(database, null, null);
+    database.begin();
+    database.newDocument("Coll").set("_id", "a").set("v", 5).save();
+
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread otherSession = new Thread(() -> {
+      try {
+        database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "Coll", "v");
+      } catch (final Throwable t) {
+        failure.set(t);
+      }
+    });
+    otherSession.start();
+    otherSession.join();
+    assertThat(failure.get()).isNull();
+
+    assertThat(countByV(wrapper)).isEqualTo(1);
+    database.commit();
+    assertThat(countByV(wrapper)).isEqualTo(1);
+  }
+
+  private static int countByV(final MongoDBDatabaseWrapper wrapper) {
+    final Document reply = wrapper.handleCommand(null, "count", new Document("count", "Coll").append("query", new Document("v", 5)), null, null);
+    return ((Number) reply.get("n")).intValue();
   }
 
   private static int writeErrorCode(final Document reply) {

@@ -27,6 +27,8 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentCallback;
 import com.arcadedb.database.DocumentIndexer;
 import com.arcadedb.database.EmbeddedModifier;
+import com.arcadedb.database.GlobalVariableStore;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.LocalTransactionExplicitLock;
 import com.arcadedb.database.MutableDocument;
@@ -39,6 +41,7 @@ import com.arcadedb.database.RecordEvents;
 import com.arcadedb.database.RecordFactory;
 import com.arcadedb.database.RefusedBeforePublishingException;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.database.async.DatabaseAsyncExecutor;
 import com.arcadedb.database.async.ErrorCallback;
@@ -62,12 +65,16 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DeletedEntityException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ExternalResourceException;
+import com.arcadedb.exception.LeaderNotAvailableException;
+import com.arcadedb.exception.LinkedCommitIncompleteException;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.exception.ReadConsistencyNotConfirmedException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
@@ -84,13 +91,16 @@ import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.QuorumNotReachedException;
 import com.arcadedb.network.binary.ReplicatedEntryTooLargeException;
 import com.arcadedb.network.binary.ReplicationQueueFullException;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.facet.FacetResults;
@@ -107,9 +117,12 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.ExecutionPlanCache;
 import com.arcadedb.query.sql.parser.StatementCache;
 import com.arcadedb.remote.RemoteExceptionRebuilder;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.LocalSourceAccess;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
+import com.arcadedb.security.StoredCodeUser;
 import com.arcadedb.serializer.BinarySerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -120,9 +133,12 @@ import com.arcadedb.server.HAReplicatedDatabase;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.LeaderForwardContext;
 import com.arcadedb.server.PeerRequest;
+import com.arcadedb.server.UndeclaredLinkedRIDs;
+import com.arcadedb.server.http.handler.DatabaseAbstractHandler;
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.http.IdempotencyCache;
 import com.arcadedb.server.http.RequestStillInFlightException;
+import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
 import com.arcadedb.server.http.handler.LeaderDial;
 import com.arcadedb.utility.CallableNoReturn;
@@ -151,6 +167,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -160,6 +177,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntPredicate;
+import java.util.function.IntSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -190,6 +208,18 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     ReplicationPayload(final TransactionContext tx, final TransactionContext.TransactionPhase1 phase1, final byte[] walData,
         final Map<Integer, Integer> bucketDeltas) {
       this(tx, phase1, walData, bucketDeltas, Collections.emptyList());
+    }
+  }
+
+  /** A leader commit past its phase 1 (issue #15660): the thread that runs it, and its registration once it has one. */
+  private static final class PreparedCommit {
+    private final    Thread      committer = Thread.currentThread();
+    private volatile LocalCommit registered;
+
+    /** Whether the committed state of this node may still lack what the commit wrote, for want of its publication. */
+    private boolean isUnsettled() {
+      final LocalCommit local = registered;
+      return local == null || !local.isSettled();
     }
   }
 
@@ -229,6 +259,20 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    */
   private final AtomicInteger      commitsPastRecordingSessionGate = new AtomicInteger();
   private final ThreadLocal<int[]> gatedCommitsOfThisThread        = ThreadLocal.withInitial(() -> new int[1]);
+  /**
+   * The leader commits past their phase 1, by their transaction (issue #15660). Added under the database read lock and removed when
+   * the commit ends, so a schema session that holds the write lock sees every commit whose records the committed state may still
+   * lack, see {@link #awaitPublicationOfPreparedCommits}.
+   */
+  private final ConcurrentMap<TransactionContext, PreparedCommit> preparedCommits = new ConcurrentHashMap<>();
+  /**
+   * The outermost {@code recordFileChanges} sessions of this database whose callback has begun and whose outcome is not settled yet
+   * (issue #14576). The change a session makes is in this node's schema from the moment its callback runs, and it is the cluster's
+   * only once the entry publishing it is accepted. A session that is refused quarantines the database, and does so BEFORE it
+   * settles its ticket, so a ticket that is gone means that any quarantine its session earned is already standing. See
+   * {@link #refuseDdlAnsweredFromAnUnpublishedSchema}.
+   */
+  private final SchemaSessionTracker schemaSessions = new SchemaSessionTracker();
   /**
    * Non-null only while a {@code recordFileChanges} session on THIS thread is shipping its buffered WAL in
    * instalments (issue #6136). Thread-local for the same reason the buffers are, and null everywhere else - notably
@@ -314,6 +358,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   private static final long                                              CORPUS_DELTAS_WITHHELD_LOG_THROTTLE_MS = 5 * 60_000L;
   private volatile long                                                  lastCorpusDeltasWithheldLog;
 
+  private static final long                                              FORWARDED_ANSWER_CUT_LOG_THROTTLE_MS = 5 * 60_000L;
+  private volatile long                                                  lastForwardedAnswerCutLog;
+
   /**
    * Throttle window for the "releasing entry unpublished" warning (issue #9411): during a prolonged in-place restart
    * every in-flight commit reaches it, so it is said once per window, with the count of the commits it stood for.
@@ -331,6 +378,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    */
   private volatile     long                                              lastSchemaDeltaWithheldLog = 0L;
   private volatile     long                                              lastSchemaDeltaDeclinedLog = 0L;
+  private volatile     long                                              lastCompactionSkippedLog   = 0L;
 
   /**
    * Memoized unreferenced-file count behind the (file modification count, schema version) gate (issue #6168).
@@ -398,6 +446,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
      * ({@code QuorumNotReachedException} from {@code dispatchAware} on a PENDING or CANCELLED entry, from {@code stop()}
      * draining the queue, or from a send Ratis rejected synchronously) and one it never queued
      * ({@code ReplicationQueueFullException}). A dispatched entry with no answer is a {@code ReplicationDispatchedTimeoutException}.
+     * One more comes from {@code RaftTransactionBroker} (issue #15890): a chunk of a split change with no answer, after which the chunk
+     * that publishes the change was never sent.
      * <p>
      * Since issue #9558 also any other failure of an instalment's submit that is not indeterminate, such as a
      * {@code ReplicatedEntryTooLargeException} from the splitter: it leaves the instalment's pages just as unpublished,
@@ -487,6 +537,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // write to the leader - without this entry the 409 body would collapse to a generic
       // TransactionException on the follower and the client would lose the do-not-retry signal.
       Map.entry(TransactionCommittedRemotelyException.class.getName(), TransactionCommittedRemotelyException::new),
+      // #16109: the same contract, for a commit the leader is completing in a linked database
+      Map.entry(LinkedCommitIncompleteException.class.getName(), LinkedCommitIncompleteException::new),
       Map.entry(CommandExecutionException.class.getName(), CommandExecutionException::new),
       Map.entry(CommandParsingException.class.getName(), CommandParsingException::new),
       Map.entry(CommandSQLParsingException.class.getName(), CommandSQLParsingException::new),
@@ -497,6 +549,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       Map.entry(UnknownFunctionException.class.getName(), message -> new UnknownFunctionException(null, message)),
       // #11803: a statement refused for what the database holds now, the caller's to resolve and not a server fault
       Map.entry(ObjectInUseException.class.getName(), ObjectInUseException::new),
+      // #14115: an index build refused for the definition or a key the caller wrote (400); without an entry the forwarded refusal fell through
+      // to the plain TransactionException and this node answered its client 500
+      Map.entry(IndexBuildRefusedException.class.getName(), message -> new IndexBuildRefusedException(message, null)),
       // #11974: an openCypher statement that uses an entity it deleted itself (404), and a LOAD CSV URL that cannot be read (400):
       // the caller's to fix, where a TransactionException would answer the client 500 "Error on transaction commit"
       Map.entry(DeletedEntityException.class.getName(), DeletedEntityException::new),
@@ -680,6 +735,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   private final LocalDatabase  proxied;
   private final RaftHAServer   raftHAServer;
   private final HttpClient     httpClient;
+  /** The marker a schema session of this database leaves for the next start (issue #14592). */
+  private final SchemaSessionMarker schemaSessionMarker;
+  /** One instance for every transaction end, which asks it only while a marker stands. */
+  private final BooleanSupplier     schemaSessionMarkerStillOwed = this::isSchemaSessionMarkerStillOwed;
 
   public RaftReplicatedDatabase(final ArcadeDBServer server, final LocalDatabase proxied, final RaftHAServer raftHAServer) {
     this(server, proxied, raftHAServer, null);
@@ -713,6 +772,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           : HttpClient.newHttpClient();
     }
     this.proxied.setWrappedDatabaseInstance(this);
+    this.schemaSessionMarker = new SchemaSessionMarker(proxied.getName(), () -> {
+      final ArcadeStateMachine stateMachine = stateMachineOrNull();
+      return stateMachine != null ? stateMachine.appliedIndexes : null;
+    });
     // A peer of a build that predates the fixed-width float arrays could not read a record holding one (issue #10856)
     final BinarySerializer serializer = proxied.getSerializer();
     if (serializer != null)
@@ -726,6 +789,18 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   private boolean fixedWidthFloatArraysAllowed() {
     final RaftHAServer raft = raftHAServer;
     return raft != null && raft.canWriteFixedWidthFloatArrays();
+  }
+
+  /** Only once every peer has advertised that it reads the record (issue #12669): the sealed file is shipped to them as it is. */
+  @Override
+  public boolean canWriteDownsampledGranularity() {
+    final RaftHAServer raft = raftHAServer;
+    return raft != null && raft.canWriteDownsampledGranularity();
+  }
+
+  /** Whether a {@code recordFileChanges} session of this database has begun and its outcome is not settled yet. */
+  boolean isSchemaSessionInFlight() {
+    return schemaSessions.inFlight() > 0;
   }
 
   @Override
@@ -806,11 +881,123 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // schema session can wait for it before asking for the exclusive lock (issue #12098). A commit that passes this check
     // just before a compaction opens its session is ordered by the lock the compaction keeps on the files it creates until
     // its entry is accepted (issue #12236, keepLockedUntilCompactionIsPublished).
+    // The statements a nested transaction ran move to the one it is nested in before its after-commit callbacks run, as in
+    // LocalDatabase.commit(): a callback can begin this context again and end it, and pop it, itself (issue #15389)
+    final DatabaseContext.DatabaseContextTL statementsContext = DatabaseContext.INSTANCE.getContextIfExists(proxied.getDatabasePath());
+    if (statementsContext != null)
+      statementsContext.handStatementsToOuterTransaction();
+
+    if (statementsContext != null && LinkedCommit.isNeededBy(statementsContext.getLastTransaction())) {
+      commitOverLinkedDatabases(statementsContext, statementsContext.getLastTransaction());
+      return;
+    }
+
     final boolean gated = leader && !Boolean.TRUE.equals(isSchemaCommitThread.get());
     if (gated)
       commitCountedAtTheRecordingSessionGate(leader);
     else
       commitPastRecordingSessionGate(leader);
+  }
+
+  /**
+   * The commit of a transaction that changed edges between this database and linked ones (issue #15819), which {@link LinkedCommit} drives
+   * through {@link #linkedCommitReplication}. Its callbacks run after it left the gates and the locks, as the ones of any leader commit (issue
+   * #12251).
+   */
+  private void commitOverLinkedDatabases(final DatabaseContext.DatabaseContextTL context, final TransactionContext tx) {
+    tx.deferCallbacks();
+    try {
+      if (Boolean.TRUE.equals(isSchemaCommitThread.get()))
+        throw new TransactionException("Edges into a linked database cannot be changed by the commit of a schema change");
+      LinkedCommit.commitReplicated(proxied, tx);
+    } catch (final Throwable failure) {
+      if (tx.isActive())
+        rollbackRefusedCommit(tx, failure);
+      try {
+        runDeferredCallbacks(context, tx);
+      } catch (final Throwable fromCallbacks) {
+        if (fromCallbacks != failure)
+          failure.addSuppressed(fromCallbacks);
+      }
+      throw failure;
+    }
+    runDeferredCallbacks(context, tx);
+  }
+
+  /** What {@link LinkedCommit} needs of this database: the pieces {@link #commit()} is made of, one at a time. */
+  private final LinkedCommit.Replication linkedCommitReplication = new LinkedCommit.Replication() {
+    @Override
+    public void checkCanCommit() {
+      if (!isLeader()) {
+        final RaftHAServer raft = raftHAServer;
+        final String leader = raft != null ? raft.getLeaderForRefusal() : null;
+        throw new ServerIsNotTheLeaderException("Edges into a linked database must be changed on the leader server", leader != null ? leader : "",
+            true);
+      }
+      refuseClientWhileDirectoryIsReplaced();
+      refuseCommitWhileStateMachineIsClosed();
+    }
+
+    @Override
+    public void enter() {
+      passRecordingSessionGate();
+    }
+
+    @Override
+    public void leave() {
+      leaveRecordingSessionGate();
+    }
+
+    @Override
+    public Object prepare() {
+      return prepareReplication(true);
+    }
+
+    @Override
+    public RuntimeException publish(final Object prepared) {
+      try {
+        replicateAndCommitLocally((ReplicationPayload) prepared, true, stateMachineOrNull());
+        return null;
+      } catch (final TransactionCommittedRemotelyException e) {
+        return e;
+      } finally {
+        endPreparedCommit((ReplicationPayload) prepared);
+      }
+    }
+
+    @Override
+    public void abandon(final Object prepared) {
+      try {
+        final TransactionContext tx = ((ReplicationPayload) prepared).tx();
+        proxied.incrementStatsTxRollbacks();
+        if (tx.isActive())
+          tx.rollback();
+      } finally {
+        endPreparedCommit((ReplicationPayload) prepared);
+      }
+    }
+  };
+
+  @Override
+  public LinkedCommit.Replication getLinkedCommitReplication() {
+    return linkedCommitReplication;
+  }
+
+  /** The number of the link is in the RIDs the transactions replicate, see {@link PeerCapabilities#DATABASE_LINKS}. */
+  @Override
+  public void checkDatabaseLinksCanBeCreated() {
+    if (!isLeader())
+      throw schemaChangesNeedTheLeader();
+    refuseWhilePeersMiss(PeerCapabilities.DATABASE_LINKS, "Refusing to create a link in database '" + getName() + "'",
+        "so they would misread the records that use it (issue #15819). Nothing was created.", "to create it");
+  }
+
+  /**
+   * The WAL record of a commit as an array nobody writes any more. The record is built in a buffer of its exact size, whose array is
+   * handed over as it is; one that does not fill its array is copied.
+   */
+  static byte[] walBytes(final TransactionContext.TransactionPhase1 phase1) {
+    return phase1.result.getNotReusable().getContent();
   }
 
   /**
@@ -939,7 +1126,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             // adopt them (see FullTextIndexMetadata.adoptPersistedCounters). The session serializes the schema after this
             if (corpusDeltas != null)
               corpusDeltas.advanceEpochs();
-            final byte[] wal = phase1.result.toByteArray();
+            final byte[] wal = walBytes(phase1);
             schemaWalBuffer.get().add(wal);
             schemaBucketDeltaBuffer.get().add(new HashMap<>(tx.getBucketRecordDelta()));
             final SchemaInstalmentState state = schemaInstalments.get();
@@ -949,7 +1136,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             // Nothing to write, but still a commit: the same end commit() gives it off HA (issue #8784)
             tx.concludeCommitWithoutPublishing();
           // THIS ARM RUNS ONLY ON THE THREAD OF AN OPEN recordFileChanges FRAME, WHICH WRITES THE FILE ON ITS WAY OUT (#8635)
-          getSchema().getEmbedded().saveConfigurationAtTransactionEnd();
+          saveSchemaAtTransactionEnd();
         } catch (final ArcadeDBException e) {
           // Issue #8149: the same answer as the ordinary arm below. Without it a refused DDL commit left its
           // transaction ACTIVE - the pop in the finally removes nothing from a single-level stack - with the read
@@ -989,8 +1176,36 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       }
     }
 
-    // --- PHASE 1 (read lock): capture WAL bytes and delta ---
-    final ReplicationPayload payload = proxied.executeInReadLock(() -> {
+    final ReplicationPayload payload = prepareReplication(leader);
+
+    // Read-only transaction: nothing more to do.
+    if (payload == null)
+      return;
+
+    // The state machine publishes this node's own entry at its position in the Raft log (issue #6965): the prepared
+    // transaction is registered with it right before the entry is dispatched, and this thread finishes the commit once
+    // the entry is acknowledged. Only the leader has a state machine that applies its own entries this way.
+    try {
+      replicateAndCommitLocally(payload, leader, leader ? stateMachineOrNull() : null);
+    } finally {
+      endPreparedCommit(payload);
+    }
+  }
+
+  /** Ends what {@link #prepareReplication} registered: a schema change (issue #15660) and a restore (issue #10881) wait for it no more. */
+  private void endPreparedCommit(final ReplicationPayload payload) {
+    preparedCommits.remove(payload.tx());
+    proxied.endCommitInFlight();
+  }
+
+  /**
+   * Phase 1 of a replicated commit, under the read lock: captures the WAL bytes and the record deltas of the transaction of this thread.
+   *
+   * @return null for a read-only transaction, which is concluded here. Any other one is a commit in flight, to end with
+   * {@link #endPreparedCommit}
+   */
+  private ReplicationPayload prepareReplication(final boolean leader) {
+    return proxied.executeInReadLock(() -> {
       proxied.checkTransactionIsActive(false);
 
       final DatabaseContext.DatabaseContextTL current = DatabaseContext.INSTANCE.getContext(proxied.getDatabasePath());
@@ -1007,12 +1222,19 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             refuseClientWhileDirectoryIsReplaced();
             refuseCommitWhileStateMachineIsClosed();
           }
-          final byte[] walData = phase1.result.toByteArray();
+          // Issue #15256: only a commit that publishes an entry, so a transaction that wrote nothing (every read a request runs
+          // inside one) is served. Asked after the recording-session gate, which a failed session leaves only once it has
+          // quarantined, so a commit that waited for it finds the quarantine
+          refuseWriteWhileASchemaChangeIsUnpublished();
+          final byte[] walData = walBytes(phase1);
           final Map<Integer, Integer> bucketDeltas = new HashMap<>(tx.getBucketRecordDelta());
           // Read before the commit concludes: the accumulator is released with the transaction
           final FullTextCorpusDeltas corpusDeltas = FullTextCorpusDeltas.peek(tx);
           final ReplicationPayload prepared = new ReplicationPayload(tx, phase1, walData, bucketDeltas,
               corpusDeltas != null ? corpusDeltas.snapshot() : Collections.emptyList());
+          // Issue #15660: still under the lock, so a schema session that takes the write lock next sees this commit
+          if (leader)
+            preparedCommits.put(tx, new PreparedCommit());
           // Issue #10881: phase 1 checked the write refusal under this lock, and the rest of the commit - quorum, publication,
           // acknowledgement - runs after it is released. Registered here, still under the lock, so a restore that refuses
           // writes and then awaits the commits in flight waits for this one too, instead of swapping its target away after
@@ -1029,7 +1251,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         // BEFORE THE POP ON PURPOSE: A FAILED SAVE AFTER IT WOULD POP AGAIN IN THE CATCH BELOW, TAKING THE ENCLOSING
         // TRANSACTION WITH IT. THE SAVE TELLS A NESTED TRANSACTION FROM ITS STACK DEPTH, WHICHEVER SIDE OF THE POP (#8635)
         if (leader)
-          getSchema().getEmbedded().saveConfigurationAtTransactionEnd();
+          saveSchemaAtTransactionEnd();
         popEndedTransaction(current, tx);
         return null;
       } catch (final ArcadeDBException e) {
@@ -1043,19 +1265,6 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         throw refusal;
       }
     });
-
-    // Read-only transaction: nothing more to do.
-    if (payload == null)
-      return;
-
-    // The state machine publishes this node's own entry at its position in the Raft log (issue #6965): the prepared
-    // transaction is registered with it right before the entry is dispatched, and this thread finishes the commit once
-    // the entry is acknowledged. Only the leader has a state machine that applies its own entries this way.
-    try {
-      replicateAndCommitLocally(payload, leader, leader ? stateMachineOrNull() : null);
-    } finally {
-      proxied.endCommitInFlight();
-    }
   }
 
   /**
@@ -1122,6 +1331,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       rollback();
       throw new TransactionException("Transaction id " + local.walTxId() + " on database '" + getName()
           + "' is already being replicated; this indicates a WAL transaction id collision");
+    }
+    if (local != null) {
+      final PreparedCommit prepared = preparedCommits.get(payload.tx());
+      if (prepared != null)
+        prepared.registered = local;
     }
 
     try {
@@ -1280,8 +1494,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // entry re-sent to the new leader and acknowledged after THAT leader's apply, while this node's apply thread is
     // alive and entries behind: with the registration withdrawn it applies the entry from its WAL bytes, and a second
     // publication here would fold the record delta into the bucket counters twice. While a state machine will apply
-    // the entry - this one, or the replacement an in-place Ratis restart builds (#8785) - this thread never publishes,
-    // however long the apply takes: it waits like a replica does, then releases.
+    // the entry - this one, or the replacement an in-place Ratis restart builds (#8785), or this one still draining the
+    // log during a shutdown (#15487) - this thread never publishes, however long the apply takes: it waits like a replica
+    // does, then releases.
     if (!leader || (local != null && stateMachineWillApply())) {
       awaitLocalApplyAndRelease(payload,
           fallBackToCommitIndex ? committedLogIndexOrCommitIndex(committedLogIndex) : committedLogIndex);
@@ -1292,8 +1507,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           "Entry of tx %d on database '%s' was committed during a shutdown; publishing its pages on the committing "
               + "thread", local.walTxId(), getName());
 
-    // No state machine wired (the Raft server is still starting), or a shutdown stops every apply: nobody publishes the
-    // pages at the log position, so this thread does.
+    // No state machine wired (the Raft server is still starting), or a shutdown has already closed it (#15487: not merely
+    // been requested, the apply thread runs until Ratis closes it): nobody publishes the pages at the log position, so
+    // this thread does.
     commitLocallyWithoutStateMachine(payload);
   }
 
@@ -1431,8 +1647,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * which cannot be past an entry the old machine never applied, possibly while this thread is still in phase 2. A
    * machine closed without a shutdown is the restart window before {@code RaftHAServer.restartRatis} reassigns the field,
    * which it never clears. The caller's waits read the current division, so they track the replacement, and are bounded
-   * by the quorum timeout. Only a requested shutdown, after which no apply runs in this process, leaves the entry to
-   * the committing thread.
+   * by the quorum timeout. Only a requested shutdown whose state machine is closed, after which no apply runs in this
+   * process, leaves the entry to the committing thread.
    * <p>
    * Issue #9411: a closed machine is also what a division closed for good leaves behind - a dead division nobody
    * restarts (health monitor off or giving up short of a shutdown), or one removed from the server by a Ratis group
@@ -1440,10 +1656,25 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * this process, which nothing here can prove. What keeps that state from stalling every commit is
    * {@link #refuseCommitWhileStateMachineIsClosed()}, which refuses a new commit before it is prepared, so only the
    * commits already in flight when the division closed get here, each paying one quorum timeout.
+   * <p>
+   * Issue #15487: a requested shutdown is not yet a stopped apply. {@code RaftHAServer.prepareForShutdown()} raises the
+   * flag first, then hands the leadership off while Raft keeps running, and the Ratis server is closed only once the
+   * other plugins have stopped: until then the apply thread goes on applying, and Ratis drains every committed entry
+   * before it closes the state machine. The hand-off is exactly the leader change that leaves an acknowledged entry
+   * unclaimed (#8781), so publishing it here while the apply thread applies it from its WAL bytes folded its record
+   * delta twice when the two interleaved (the apply read the page version before this thread published, and wrote it
+   * after this thread validated it): a counter one record too high on identical pages, which the clean close then
+   * persists. During a shutdown this thread therefore publishes only once the state machine is CLOSED, which
+   * Ratis does on the apply thread itself after its last apply, or when none is wired at all.
    */
   private boolean stateMachineWillApply() {
     final RaftHAServer raft = raftHAServer;
-    return raft != null && !raft.isShutdownRequested() && raft.getStateMachine() != null;
+    if (raft == null)
+      return false;
+    final ArcadeStateMachine stateMachine = raft.getStateMachine();
+    if (stateMachine == null)
+      return false;
+    return !raft.isShutdownRequested() || !stateMachine.isClosed();
   }
 
   /**
@@ -1487,6 +1718,16 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       throw new NeedRetryException("Database '" + getName() + "' cannot " + operation + " on this server: it is not a "
           + "member of the Raft cluster's configuration any more (it left or was removed), so it receives no entries and "
           + "could not apply this one. Send the request to a server of the cluster, or add this server back to it");
+  }
+
+  /**
+   * Refuses, retryably, to send a command to the leader while this node cannot name a user of the cluster: it left or was removed, or
+   * was added back and has not received the user list since. The leader runs the command as the user this node names.
+   */
+  private void refuseForwardOutsideTheCluster(final RaftHAServer raft) {
+    final String refusal = raft.getForwardRefusal();
+    if (refusal != null)
+      throw new NeedRetryException("Database '" + getName() + "' cannot forward a command to the leader: " + refusal);
   }
 
   /** Upper bound on the wait for a refused page to catch up locally: a committed entry is a heartbeat away, not more. */
@@ -1602,7 +1843,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         if (outcome == LocalCommit.Outcome.PUBLISHED) {
           try {
             payload.tx().completeCommit();
-            getSchema().getEmbedded().saveConfigurationAtTransactionEnd();
+            saveSchemaAtTransactionEnd();
             return null;
           } catch (final Exception e) {
             // The pages are published: only the bookkeeping after them failed (completeCommit fenced and reset the
@@ -1668,7 +1909,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     try {
       // Same rule as the acknowledged path (issue #8781): an entry nobody claimed is applied from its WAL bytes by this
       // node's state machine - always on a replica, on a leader while its state machine or the replacement of a Ratis
-      // restart will (#8785) - so this thread only waits and releases; it publishes only during a shutdown.
+      // restart will (#8785) - so this thread only waits and releases; it publishes only once a shutdown closed the state
+      // machine (#15487).
       concludeCommittedEntry(local, leader, stateMachine, payload, committedLogIndex, true);
     } catch (final TransactionCommittedRemotelyException e) {
       LogManager.instance().log(this, Level.SEVERE,
@@ -1694,7 +1936,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
 
         payload.tx().commit2ndPhase(payload.phase1());
 
-        getSchema().getEmbedded().saveConfigurationAtTransactionEnd();
+        saveSchemaAtTransactionEnd();
       } catch (final Exception e) {
         // NOTE (#5075 review): this catch can fire after commit2ndPhase SUCCEEDED, when the failure came from the
         // bookkeeping after it (the schema save itself never throws). Reconciling then replays the payload WAL
@@ -1908,8 +2150,15 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   public ResultSet command(final String language, final String query, final ContextConfiguration configuration,
       final Object... args) {
     refuseClientWhileDirectoryIsReplaced();
+    // Before the statement runs: a session that ends unpublished from here on is one the statement may have met (issue #14576)
+    final long unpublishedBefore = schemaSessions.endedUnpublished();
+    refuseDdlWhileASchemaChangeIsUnpublished(language, query);
+    settleSchemaSessionsBeforeAScript(language, query);
     if (!isLeader()) {
       final QueryEngine queryEngine = proxied.getQueryEngineManager().getEngine(language, this);
+      // Before the analysis, which runs a script: refused after it, the script would have done its work already
+      if (!isInAClientBlock())
+        refuseScriptOfUserCode(queryEngine);
       final QueryEngine.AnalyzedQuery analyzed = queryEngine.analyze(query);
       if (analyzed.inspectsTheLocalNode())
         // A diagnostic of this node's own files (CHECK DATABASE without FIX): forwarded, it would answer for the leader's
@@ -1920,8 +2169,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // see issue #4039), where the local page cache lags behind the asynchronous state
       // machine apply and produces inconsistent IDs across the cluster.
       if (queryEngine.isExecutedByTheLeader() || analyzed.isDDL() || !analyzed.isIdempotent()) {
-        if (!runsInTheClientTransaction(queryEngine, analyzed))
+        if (!runsInTheClientTransaction(queryEngine, analyzed)) {
+          refuseScriptOfUserCode(queryEngine);
           return forwardCommandToLeaderViaRaft(language, query, null, args, analyzed.isDDL() || !analyzed.isIdempotent());
+        }
         ForwardedRequestIdContext.markExecutedLocally();
         return proxied.command(language, query, configuration, args);
       }
@@ -1939,7 +2190,29 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // analyze when a non-EVENTUAL read-consistency header is actually present, so the common write
     // path pays no extra parsing.
     applyReadConsistencyForReadOnlyCommandIfRequested(language, query);
-    return proxied.command(language, query, configuration, args);
+    return refuseDdlAnsweredFromAnUnpublishedSchema(language, query, proxied.command(language, query, configuration, args),
+        "sqlscript".equalsIgnoreCase(language), unpublishedBefore);
+  }
+
+  private boolean isUserNarrowed() {
+    final SecurityDatabaseUser user = LocalSourceAccess.currentUser(proxied);
+    return user != null && user.isNarrowed();
+  }
+
+  /** Whether the current transaction ends as one block of several statements, see {@link #runsInTheClientTransaction}. */
+  private boolean isInAClientBlock() {
+    final TransactionContext tx = proxied.getTransactionIfExists();
+    return tx != null && tx.isActive() && tx.isEndedAsOneBlock();
+  }
+
+  /**
+   * Refuses to forward a script (a polyglot command) that a function or a trigger issued on this replica. The leader would run it as
+   * a command the user sent, with nothing to tell it that user code did, so what user code may not do would be allowed there.
+   */
+  static void refuseScriptOfUserCode(final QueryEngine queryEngine) {
+    if (UserCodeNesting.current() > 0 && queryEngine.analysisEvaluatesQuery())
+      throw new SecurityException("A function or a trigger cannot run a '" + queryEngine.getLanguage()
+          + "' command on a replica server: run it on the leader");
   }
 
   /**
@@ -1969,6 +2242,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * <p>
    * Only a transaction that ends as one block of several statements counts ({@link TransactionContext#isEndedAsOneBlock()}): one
    * the CLIENT opened, or the implicit block of a Postgres pipeline, which its Sync commits or discards as a whole (issue #13760).
+   * A principal that holds less than the user of its name is the exception, see {@link #runsHereForANarrowedUser}.
    * The HTTP auto-commit wrapper and the gRPC auto-wrap open one around a single request too, and those keep forwarding, which is
    * what gives a retried request its exactly-once execution on the leader (#8323, #8347).
    * <p>
@@ -1979,8 +2253,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * be honoured either way: forwarded, its writes would escape the transaction; run here, its DDL could not.
    */
   private boolean runsInTheClientTransaction(final QueryEngine queryEngine, final QueryEngine.AnalyzedQuery analyzed) {
-    final TransactionContext tx = proxied.getTransactionIfExists();
-    if (tx == null || !tx.isActive() || !tx.isEndedAsOneBlock())
+    final SecurityDatabaseUser user = LocalSourceAccess.currentUser(proxied);
+    if (user != null && user.isNarrowed())
+      return runsHereForANarrowedUser(user, analyzed);
+    if (!isInAClientBlock())
       return false;
     if (queryEngine.isExecutedByTheLeader() && analyzed.isIdempotent())
       // A script that writes nothing has nothing to keep in the transaction, and may hold an operation that belongs on the
@@ -1992,6 +2268,26 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       throw new TransactionException("A script that changes the schema cannot run inside a transaction on a replica server: "
           + "its writes would commit outside the transaction. Run it outside the transaction, or send its schema changes "
           + "as separate commands");
+    return false;
+  }
+
+  /**
+   * Whether a statement of a principal that holds less than the user of its name ({@link SecurityDatabaseUser#isNarrowed()}) runs here.
+   * The leader is told the name only, so every such statement runs on this replica, under the principal, whether or not a transaction
+   * is open. The exceptions are the ones a replica cannot run, a schema change and the management of the server: these are still
+   * forwarded, once the principal has been checked here for the right to change the schema or to administer the server. What a script
+   * does besides is checked by the leader for the user: a principal that holds that right and is narrowed otherwise would need more.
+   */
+  private boolean runsHereForANarrowedUser(final SecurityDatabaseUser user, final QueryEngine.AnalyzedQuery analyzed) {
+    final Set<OperationType> operations = analyzed.getOperationTypes();
+    final boolean administers = operations.contains(OperationType.ADMIN);
+    final boolean changesSchema = analyzed.isDDL() || operations.contains(OperationType.SCHEMA);
+    if (!administers && !changesSchema)
+      return true;
+    if (changesSchema)
+      checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    if (administers && !user.isServerAdministrator())
+      throw new SecurityException("User '" + user.getName() + "' is not allowed to administer the server");
     return false;
   }
 
@@ -2015,7 +2311,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * refused at its commit, after the rest of its work, so it fails here, at once, with the retryable error the retry succeeds after:
    * the type exists now.
    * <p>
-   * Only inside a transaction the client opened: anywhere else a replica is refused a schema change, as before. The permission is
+   * Only inside a transaction the client opened, or one of a principal whose statements run here anyway (see
+   * {@link #runsHereForANarrowedUser}), such as each batch of a {@code CALL {} IN TRANSACTIONS}: anywhere else a replica is refused a
+   * schema change, as before. The permission is
    * checked here first, as the builder would on the node that creates the type; the leader checks it again for the user it is
    * forwarded as.
    *
@@ -2027,7 +2325,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       return false;
     final TransactionContext tx = proxied.getTransactionIfExists();
     final RaftHAServer raft = raftHAServer;
-    if (raft == null || tx == null || !tx.isActive() || !tx.isEndedAsOneBlock())
+    if (raft == null || tx == null || !tx.isActive() || !(tx.isEndedAsOneBlock() || isUserNarrowed()))
       return false;
 
     // Built only now that this node is going to send it; a description with no SQL form is left to the refusal that stands
@@ -2171,14 +2469,23 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   public ResultSet command(final String language, final String query, final ContextConfiguration configuration,
       final Map<String, Object> args) {
     refuseClientWhileDirectoryIsReplaced();
+    // Before the statement runs: a session that ends unpublished from here on is one the statement may have met (issue #14576)
+    final long unpublishedBefore = schemaSessions.endedUnpublished();
+    refuseDdlWhileASchemaChangeIsUnpublished(language, query);
+    settleSchemaSessionsBeforeAScript(language, query);
     if (!isLeader()) {
       final QueryEngine queryEngine = proxied.getQueryEngineManager().getEngine(language, this);
+      // Before the analysis, which runs a script: refused after it, the script would have done its work already
+      if (!isInAClientBlock())
+        refuseScriptOfUserCode(queryEngine);
       final QueryEngine.AnalyzedQuery analyzed = queryEngine.analyze(query);
       if (analyzed.inspectsTheLocalNode())
         return runInspectionOfThisNode(language, query, configuration, args);
       if (queryEngine.isExecutedByTheLeader() || analyzed.isDDL() || !analyzed.isIdempotent()) {
-        if (!runsInTheClientTransaction(queryEngine, analyzed))
+        if (!runsInTheClientTransaction(queryEngine, analyzed)) {
+          refuseScriptOfUserCode(queryEngine);
           return forwardCommandToLeaderViaRaft(language, query, args, null, analyzed.isDDL() || !analyzed.isIdempotent());
+        }
         ForwardedRequestIdContext.markExecutedLocally();
         return proxied.command(language, query, configuration, args);
       }
@@ -2190,7 +2497,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     }
 
     applyReadConsistencyForReadOnlyCommandIfRequested(language, query);
-    return proxied.command(language, query, configuration, args);
+    return refuseDdlAnsweredFromAnUnpublishedSchema(language, query, proxied.command(language, query, configuration, args),
+        "sqlscript".equalsIgnoreCase(language), unpublishedBefore);
   }
 
   @Override
@@ -2277,7 +2585,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * Not replicated in an HA cluster - see the caveat on {@link DatabaseInternal#getGlobalVariable(String)}.
    */
   @Override
-  public ConcurrentMap<String, Object> getGlobalVariableStore() {
+  public GlobalVariableStore getGlobalVariableStore() {
     return proxied.getGlobalVariableStore();
   }
 
@@ -2328,7 +2636,15 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
 
   @Override
   public void close() {
-    proxied.close();
+    // Read while the database is open: a closed one refuses to hand out its schema. The close writes a schema whose save a
+    // transaction postponed, which is what the marker of a schema session waits for (issue #14592)
+    final LocalSchema schema = schemaSessionMarker.isOnDisk() ? embeddedSchemaOrNull() : null;
+    try {
+      proxied.close();
+    } finally {
+      if (schema != null)
+        schemaSessionMarker.schemaSaved(() -> isSchemaSessionMarkerStillOwed(schema));
+    }
   }
 
   @Override
@@ -2359,6 +2675,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   @Override
   public TransactionManager getTransactionManager() {
     return proxied.getTransactionManager();
+  }
+
+  @Override
+  public ColumnarIndexManager getColumnarIndexManager() {
+    return proxied.getColumnarIndexManager();
   }
 
   @Override
@@ -2475,6 +2796,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   public DatabaseAsyncExecutor async() {
     // A client handing work to the async executor (POST /api/v1/command with awaitResponse=false): the work runs on
     // the executor's own threads, which read as the engine, so this is the last point it can be refused (#8363).
+    // A command or a query is the exception since #15079: it carries the protocol of its submitter onto the thread that
+    // runs it, so it is gated again there, as the client's request it is.
     refuseClientWhileDirectoryIsReplaced();
     return proxied.async();
   }
@@ -2671,10 +2994,16 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   private void rollbackLevels(final boolean allNested) {
-    if (allNested)
-      proxied.rollbackAllNested();
-    else
-      proxied.rollback();
+    try {
+      if (allNested)
+        proxied.rollbackAllNested();
+      else
+        proxied.rollback();
+    } finally {
+      // The engine's rollback writes a schema whose save the transaction postponed, as a commit does (issue #8635): a schema
+      // change is not transactional. The marker of the session that made it has nothing left to say then (issue #14592)
+      schemaSessionMarker.schemaSaved(schemaSessionMarkerStillOwed);
+    }
   }
 
   /**
@@ -2961,6 +3290,325 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   /**
+   * A leader whose schema change could not be published ({@link DivergenceCause#UNPUBLISHED_SCHEMA_CHANGE}) holds that change in its
+   * own schema until the resync it asked for replaces the copy. A DDL statement run meanwhile - typically the retry of the very
+   * statement that was refused - is judged against that schema: {@code CREATE ... IF NOT EXISTS} finds the unpublished object and
+   * {@code DROP ... IF EXISTS} misses one, they run no schema session, publish nothing and answer success, and the resync then
+   * removes what the client was told exists. The statement is refused instead, retryable, so the client's retry lands on the leader
+   * that follows. Reads are untouched, and so are the node's own calls ({@link ProtocolContext#INTERNAL}). Record writes are refused
+   * at the commit instead, and a schema session when it opens (issue #15256, see {@link #refuseWriteWhileASchemaChangeIsUnpublished}).
+   * A node that is not the leader forwards DDL and judges nothing locally.
+   * <p>
+   * The refusal lasts as long as the quarantine, which also follows a failed compaction: the leadership hand-off the quarantine asked
+   * for and the resync end it, and the health tick keeps asking for the hand-off. Where no peer can take over, the leader refuses
+   * client DDL (retryable) until one can, which is the price of not acknowledging a change nobody else holds.
+   * <p>
+   * This is the refusal BEFORE the statement runs, so that it changes nothing here. It cannot be the only one, see
+   * {@link #refuseDdlAnsweredFromAnUnpublishedSchema}.
+   * <p>
+   * A session whose entry timed out once dispatched earns no quarantine, since the entry may still commit, and leaves its change
+   * in this node's schema all the same (issue #15257). Until the log tells what became of that entry, a statement here would be
+   * judged against a change the cluster may never hold, so it waits for the outcome first ({@link #awaitUnsettledPublications}),
+   * bounded by the quorum timeout, and is refused, retryable, when the outcome is still unknown then. A committed entry lets it
+   * run as usual, and one the log does not hold has quarantined the database by the time the wait ends, which refuses it.
+   * <p>
+   * The statement is analyzed only while the quarantine stands or such an outcome is pending, so every other request pays one map
+   * read and one volatile read.
+   */
+  private void refuseDdlWhileASchemaChangeIsUnpublished(final String language, final String query) {
+    final boolean quarantined = schemaChangeIsUnpublished();
+    if (!quarantined && schemaSessions.unsettledPublications() == 0)
+      return;
+    if (!isLeader() || !isDdlOfAClient(language, query))
+      return;
+    // A command a schema callback issues runs inside a session its statement opened, after that statement waited
+    if (!quarantined && !proxied.getFileManager().isRecordingChangesOnCurrentThread())
+      awaitUnsettledPublications();
+    if (quarantined || schemaChangeIsUnpublished())
+      throw unpublishedSchemaChangeRefusal();
+  }
+
+  /**
+   * Records the publication of a schema session that timed out once dispatched (issue #15257), and settles it once the log tells
+   * what became of its entry: committed, it is forgotten, and the change stays as the one the cluster holds; truncated by a
+   * leadership change, or past the point where anything can tell any more, this node holds a change the log does not, and the
+   * database is quarantined like one whose entry was refused, so the resync replaces it with what the cluster holds. Never
+   * throws: it runs in the session's last finally.
+   */
+  private void leaveUnsettled(final ArcadeStateMachine.PendingPublication publication) {
+    try {
+      schemaSessions.leaveUnsettled(publication);
+      LogManager.instance().log(this, Level.WARNING,
+          "The schema change on database '%s' timed out after its entry was dispatched: until the log tells whether it holds the "
+              + "entry, schema statements on this leader wait for it and are refused as retryable (issue #15257)", null, getName());
+      // After it is on record: a settlement that came first would find nothing to remove, and the record would stay for good
+      publication.whenSettled(committed -> settlePublication(publication, committed));
+    } catch (final Throwable t) {
+      LogManager.instance().log(this, Level.SEVERE,
+          "Could not follow the outcome of the schema change on database '%s' that timed out once dispatched", t, getName());
+      settlePublication(publication, null);
+    }
+  }
+
+  /** See {@link #leaveUnsettled}. Runs off the apply thread, which settles the publication. */
+  private void settlePublication(final ArcadeStateMachine.PendingPublication publication, final Boolean committed) {
+    try {
+      final ArcadeStateMachine stateMachine = stateMachineOrNull();
+      if (stateMachine != null)
+        stateMachine.forgetPublication(publication);
+      if (Boolean.TRUE.equals(committed))
+        LogManager.instance().log(this, Level.INFO,
+            "The schema change on database '%s' that timed out once dispatched was committed by the log: schema statements on "
+                + "this leader are answered again (issue #15257)", null, getName());
+      else if (proxied.isOpen())
+        quarantineUnpublishedChange("schema change", new ReplicationException(committed == null ?
+            "the entry publishing the schema change timed out once dispatched, and nothing can tell any more whether the log "
+                + "holds it (issue #15257)" :
+            "the entry publishing the schema change timed out once dispatched and was then truncated by a leadership change "
+                + "(issue #15257)"), false);
+    } catch (final Throwable t) {
+      LogManager.instance().log(this, Level.SEVERE,
+          "Could not settle the outcome of the schema change on database '%s' that timed out once dispatched", t, getName());
+    } finally {
+      // After the quarantine: a statement the settlement wakes finds it
+      schemaSessions.settle(publication);
+    }
+  }
+
+  /**
+   * Waits, up to the quorum timeout, for the publications of the schema sessions that timed out once dispatched to settle (issue
+   * #15257), and refuses the statement, retryable, when they outlast the wait. A publication registered with a state machine an
+   * in-place restart has replaced since is settled by nothing any more: it is abandoned first, which quarantines the database.
+   */
+  private void awaitUnsettledPublications() {
+    final ArcadeStateMachine stateMachine = stateMachineOrNull();
+    if (stateMachine != null)
+      for (final Object pending : schemaSessions.unsettledPublicationList())
+        if (pending instanceof ArcadeStateMachine.PendingPublication publication && !publication.isSettled()
+            && !stateMachine.expectsPublication(publication))
+          publication.abandon();
+
+    final long started = System.nanoTime();
+    final boolean settled = schemaSessions.awaitPublicationsSettled(quorumTimeoutOrZero());
+    final long waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+    if (settled) {
+      HALog.log(this, HALog.DETAILED,
+          "A DDL statement on database '%s' waited %dms for the outcome of a schema change that timed out once dispatched",
+          getName(), waitedMs);
+      return;
+    }
+    HALog.log(this, HALog.BASIC,
+        "A DDL statement on database '%s' waited %dms for the outcome of a schema change that timed out once dispatched and gave "
+            + "up; refusing it as retryable, since nothing says yet whether the cluster holds that change", getName(), waitedMs);
+    throw unsettledSchemaChangeRefusal();
+  }
+
+  /**
+   * Whether {@code failure} leaves the publishing entry of a schema session dispatched with its outcome unknown (issue #15257): a
+   * {@link ReplicationDispatchedTimeoutException}, and not a {@link MajorityCommittedAllFailedException}, whose entry is committed.
+   */
+  // @VisibleForTesting
+  static boolean isUnknownPublishOutcome(final Throwable failure) {
+    return causeChainContains(failure, ReplicationDispatchedTimeoutException.class) && !isCommittedPublishFailure(failure);
+  }
+
+  /**
+   * The refusal AFTER a DDL statement ran on this leader, for a statement the one before it could not stop (issue #14576): the
+   * quarantine was not standing when it was admitted. Two orders put it there.
+   * <ul>
+   * <li>The statement waited for the schema session of another one, which then failed: it ran afterwards, found that session's
+   * change in the schema and answered from it ({@code IF NOT EXISTS} re-checks under the schema lock, and answers as if it had seen
+   * the object all along).</li>
+   * <li>The statement met the change while its session was still publishing. The change is in the schema from the moment the
+   * session's callback returns, long before its entry is accepted, and an existence check that takes no lock sees it. The statement
+   * is answered at once, and only the end of that session can say whether the cluster will hold what it saw.</li>
+   * </ul>
+   * So a DDL statement that returns while a session of this database is still in flight waits for it
+   * ({@link #awaitSchemaSessionsToSettle}), bounded by the quorum timeout, and the quarantine is read when the statement can no longer
+   * be told from one that ran afterwards. It waits only for the sessions whose callback had begun when it returned: a session that
+   * starts later cannot have put anything in front of it, so a stream of DDL from other clients cannot keep it waiting. A session
+   * that is refused quarantines the database before its ticket is removed. The statement is answered when nothing was earned, and
+   * refused, retryable, when something was: its client's retry is idempotent, and once the resync has landed it is judged against
+   * the schema the cluster holds. A statement that did publish while the quarantine stands is refused too, which is the same cost:
+   * an error for a change that exists, and a retry without {@code IF NOT EXISTS} then fails with "already exists".
+   * <p>
+   * The quarantine is not the whole outcome of a session, so the statement is also refused when any session ended without
+   * publishing after it started ({@link SchemaSessionTracker#endedUnpublished}, read before it runs): a session whose entry timed out
+   * once dispatched earns no quarantine, since the entry may still commit, and a resync can lift a quarantine before it is read
+   * here. A concurrent session that failed for its own reasons costs a statement a retry, which only a failing schema change pays.
+   * A statement that starts after such a session ended is held off before it runs instead, until the log tells what became of the
+   * entry ({@link #refuseDdlWhileASchemaChangeIsUnpublished}, issue #15257).
+   * <p>
+   * A wait that ends without the session settling (the timeout, an interrupt) establishes nothing, and the statement is refused, retryable,
+   * as well: a session can take several quorum timeouts to learn what became of its entry and to quarantine, so answering then would be
+   * the acknowledgement this method exists to prevent. A statement that opens a session of its own meets the same wall in
+   * {@link #acquireRecordingSession}, which gives up with a timeout.
+   * <p>
+   * Allocation-free and two volatile reads plus a map read when no session is in flight, none ended unpublished and nothing is
+   * quarantined, which is every request of a healthy leader. A statement is analyzed only while one of them holds, and a script is a
+   * DDL when any of its statements is.
+   *
+   * @return {@code result}, when it may be answered
+   */
+  private ResultSet refuseDdlAnsweredFromAnUnpublishedSchema(final String language, final String query, final ResultSet result,
+      final boolean script, final long unpublishedBefore) {
+    // A session of this very thread (a command a schema callback issues) is not waited for: it ends after this call returns.
+    // The horizon is read before anything else, so the sessions waited for are those that had begun when the statement returned
+    final boolean sessionInFlight = schemaSessions.inFlight() > 0 && !proxied.getFileManager().isRecordingChangesOnCurrentThread();
+    final long horizon = sessionInFlight ? schemaSessions.horizon() : 0L;
+    if (!sessionInFlight && schemaSessions.endedUnpublished() == unpublishedBefore && !schemaChangeIsUnpublished())
+      return result;
+    if (!isDdlOfAClient(language, query))
+      return result;
+    final boolean settled = !sessionInFlight || awaitSchemaSessionsToSettle(horizon);
+    // A session that ended unpublished while the statement ran or waited is refused on that outcome, not on the quarantine alone:
+    // a session whose entry timed out once dispatched earns no quarantine (the entry may still commit), and a resync can lift a
+    // quarantine before it is read here. Either way nothing says the cluster holds what the statement found
+    if (settled && schemaSessions.endedUnpublished() == unpublishedBefore && !schemaChangeIsUnpublished())
+      return result;
+    // Not answered, so not left open either
+    result.close();
+    // A script has run by now, the statements before its DDL included, and a retry would run them again: not retryable
+    if (script)
+      throw new CommandExecutionException("Database '" + getName() + "' held a schema change the cluster does not hold while this script ran: "
+          + "its statements were executed and are not repeated automatically, check what it did before running it again");
+    throw settled && schemaChangeIsUnpublished() ? unpublishedSchemaChangeRefusal() : unsettledSchemaChangeRefusal();
+  }
+
+  /**
+   * A script that holds DDL waits for the schema sessions in flight BEFORE it runs, and is refused, retryable, when they outlast the wait:
+   * refused after it ran, its statements ahead of the DDL (a record insert) would have committed and a client that retries the refusal
+   * would run them again.
+   */
+  private void settleSchemaSessionsBeforeAScript(final String language, final String script) {
+    if (!"sqlscript".equalsIgnoreCase(language) || schemaSessions.inFlight() == 0
+        || proxied.getFileManager().isRecordingChangesOnCurrentThread())
+      return;
+    final long horizon = schemaSessions.horizon();
+    if (isDdlOfAClient(language, script) && !awaitSchemaSessionsToSettle(horizon))
+      throw unsettledSchemaChangeRefusal();
+  }
+
+  /**
+   * Waits until no schema session with a ticket up to {@code horizon} is in flight, up to the quorum timeout. Sessions that began
+   * after the horizon are not waited for, so a stream of later ones cannot keep the caller waiting.
+   * <p>
+   * The price is latency, and it is paid only by a DDL statement that returns while a session of the same database is running: it
+   * waits for that session as a statement that opens a session of its own already does, and is refused, retryable, when the session
+   * is still running at the timeout (a long index build, a replication that is stuck): nothing says yet what became of what the
+   * statement found. The session signals its end ({@link SchemaSessionTracker#end}), so nothing polls. A session is ticketed only
+   * once its callback runs under the database write lock, so the sessions waited for never need a lock: they are past it.
+   * <p>
+   * Only a client DDL statement waits (reads and record writes never reach here), and only while a session it could have met is in
+   * flight, so a wire protocol's threads pile up here no more than they already do on {@link #acquireRecordingSession}, which a DDL
+   * that opens a session of its own waits on with the same bound. Each wait is logged at {@link HALog#DETAILED} with how long it
+   * took, and one that gives up at {@link HALog#BASIC}.
+   *
+   * @return {@code true} when every session up to the horizon has settled, {@code false} when the wait gave up or was interrupted
+   */
+  private boolean awaitSchemaSessionsToSettle(final long horizon) {
+    final RaftHAServer raft = raftHAServer;
+    final long timeout = raft != null ? raft.getQuorumTimeout() : 0L;
+    final long started = System.nanoTime();
+    final boolean settled = schemaSessions.awaitSettled(horizon, timeout);
+    final long waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+    if (settled)
+      HALog.log(this, HALog.DETAILED, "A DDL statement on database '%s' waited %dms for the schema changes in flight to settle",
+          getName(), waitedMs);
+    else
+      HALog.log(this, HALog.BASIC,
+          "A DDL statement on database '%s' waited %dms for a schema change still being published and gave up; refusing it as "
+              + "retryable, since nothing says yet whether the cluster will hold what it found", getName(), waitedMs);
+    return settled;
+  }
+
+  /** Whether this node holds a schema change of its own that the cluster refused to publish, and is waiting to be resynced for it. */
+  private boolean schemaChangeIsUnpublished() {
+    final RaftHAServer raft = raftHAServer;
+    if (raft == null)
+      return false;
+    final ArcadeStateMachine stateMachine = raft.getStateMachine();
+    return stateMachine != null && stateMachine.quarantineCause(getName()) == DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE;
+  }
+
+  /**
+   * Whether {@code query} is a client's DDL: not the node's own call, and a statement (or a script) that changes the schema. Asked only
+   * while a quarantine stands or a session is in flight. A statement that does not parse fails here with its parse error, which is
+   * the answer it gets when it runs.
+   */
+  private boolean isDdlOfAClient(final String language, final String query) {
+    return !ProtocolContext.INTERNAL.equals(ProtocolContext.get())
+        && proxied.getQueryEngineManager().getEngine(language, this).analyze(query).isDDL();
+  }
+
+  private NeedRetryException unpublishedSchemaChangeRefusal() {
+    return new NeedRetryException("Database '" + getName() + "' holds a schema change on this server that the cluster refused to "
+        + "publish, and this server will be resynced from the leader that takes over: a schema statement answered now would be "
+        + "judged against a schema the cluster does not hold. Retry shortly, the retry goes to the leader that follows");
+  }
+
+  /**
+   * A transaction that publishes an entry while this node holds a schema change the cluster refused to publish (issue #15256). Its
+   * pages are computed against a copy no other node holds: the files the change created (a type's buckets, an index), the
+   * dictionary entries it added, the page versions it moved. A follower skips the pages of a file it does not have and meets a
+   * version gap on the others, and the resync that follows replaces this copy, so the write would be acknowledged and then held by
+   * no node. The SQL DDL guards ({@link #refuseDdlWhileASchemaChangeIsUnpublished}) cannot see the routes that reach those files
+   * without a DDL statement: the Java schema API ({@code getOrCreateDocumentType} finds the refused type and opens no session) and
+   * an openCypher {@code CREATE}/{@code MERGE} of a label whose type exists only here. The commit is where they all meet.
+   * <p>
+   * Refused whoever commits, the node's own writers ({@link ProtocolContext#INTERNAL}: a server plugin, a scheduled job) included,
+   * since their pages are computed against the same copy, and whatever this node's role: a follower holding the quarantine (a
+   * restart inside a schema session) commits a client-managed transaction against it too. Retryable: the quarantine ends with the
+   * leadership hand-off and the resync it asked for. One map read on every commit that publishes, none on one that does not.
+   */
+  private void refuseWriteWhileASchemaChangeIsUnpublished() {
+    if (schemaChangeIsUnpublished())
+      throw new NeedRetryException("Database '" + getName() + "' holds a schema change on this server that the cluster refused to "
+          + "publish, and this server will be resynced: a transaction committed now would write pages computed against a copy no "
+          + "other server holds, and the resync would discard it. The transaction was rolled back. Retry shortly, the retry goes "
+          + "to the leader that follows");
+  }
+
+  private NeedRetryException unsettledSchemaChangeRefusal() {
+    return new NeedRetryException("Database '" + getName() + "' has a schema change that is still being published, and what became of "
+        + "it is not known yet: a schema statement answered now could be judged against a change the cluster does not hold. Retry "
+        + "shortly");
+  }
+
+  /**
+   * Whether {@code language} runs a script through {@link Database#execute}, which is SQL only. Whatever else is asked for is refused
+   * by the engine, and is none of the guards' business.
+   */
+  private static boolean isSqlScriptLanguage(final String language) {
+    return "sql".equalsIgnoreCase(language) || "sqlscript".equalsIgnoreCase(language);
+  }
+
+  /**
+   * The two refusals of {@link #refuseDdlWhileASchemaChangeIsUnpublished} and {@link #refuseDdlAnsweredFromAnUnpublishedSchema}
+   * around a script run through the deprecated {@code execute} entry points, which the engine runs as a {@code sqlscript} command.
+   */
+  private ResultSet executeScriptGuarded(final String language, final String script, final Supplier<ResultSet> execution) {
+    if (!isSqlScriptLanguage(language))
+      return execution.get();
+    final long unpublishedBefore = schemaSessions.endedUnpublished();
+    refuseDdlWhileASchemaChangeIsUnpublished("sqlscript", script);
+    settleSchemaSessionsBeforeAScript("sqlscript", script);
+    return refuseDdlAnsweredFromAnUnpublishedSchema("sqlscript", script, execution.get(), true, unpublishedBefore);
+  }
+
+  /** The schema sessions of this database that have begun and whose outcome is not settled yet (a gauge for the tests). */
+  // @VisibleForTesting
+  int schemaSessionsInFlight() {
+    return schemaSessions.inFlight();
+  }
+
+  /** The publications of schema sessions that timed out once dispatched and are not settled yet (issue #15257, for the tests). */
+  // @VisibleForTesting
+  int unsettledSchemaPublications() {
+    return schemaSessions.unsettledPublications();
+  }
+
+  /**
    * Refuses a CLIENT request on this database while its directory is being replaced from the leader's snapshot
    * (issue #8363), with a {@link NeedRetryException} - what every wire protocol already answers as retryable (HTTP
    * 503, Bolt {@code TransientError}, gRPC {@code ABORTED}, ...), not the {@code DatabaseIsClosedException} a client
@@ -3069,10 +3717,19 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       }
     } else if (consistency == Database.READ_CONSISTENCY.LINEARIZABLE) {
       refuseReadWhileRemovedFromConfiguration(consistency);
-      if (isLeader())
-        raftHAServer.ensureLinearizableRead(getName());
-      else
-        raftHAServer.ensureLinearizableFollowerRead(getName());
+      // A read index that could not be obtained, a leadership lost under the read and a local apply that timed out are
+      // ReplicationExceptions, which the HTTP layer answers 500 "Internal error". Nothing was served and the same read
+      // can succeed on the next try, so the caller is told to retry (503). Not a NeedRetryException: the transaction an
+      // HTTP request runs in retries those in place, and every attempt would wait the quorum timeout again
+      try {
+        if (isLeader())
+          raftHAServer.ensureLinearizableRead(getName());
+        else
+          raftHAServer.ensureLinearizableFollowerRead(getName());
+      } catch (final ReplicationException e) {
+        throw new ReadConsistencyNotConfirmedException(
+            "A LINEARIZABLE read of database '" + getName() + "' could not be confirmed against the quorum: " + e.getMessage(), e);
+      }
     }
   }
 
@@ -3094,14 +3751,14 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   @Override
   public ResultSet execute(final String language, final String script, final Object... args) {
     refuseClientWhileDirectoryIsReplaced();
-    return proxied.execute(language, script, args);
+    return executeScriptGuarded(language, script, () -> proxied.execute(language, script, args));
   }
 
   @Deprecated
   @Override
   public ResultSet execute(final String language, final String script, final Map<String, Object> args) {
     refuseClientWhileDirectoryIsReplaced();
-    return proxied.execute(language, script, server.getConfiguration(), args);
+    return executeScriptGuarded(language, script, () -> proxied.execute(language, script, server.getConfiguration(), args));
   }
 
   @Override
@@ -3195,6 +3852,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     if (proxied.getFileManager().isRecordingChangesOnCurrentThread())
       return proxied.recordFileChanges(callback);
 
+    // Issue #15256: a new session's entry carries this node's schema, the change the cluster refused included, to followers that
+    // hold none of its files. Refused before it changes anything, whoever asks: the Java schema API and an openCypher label that
+    // creates its type reach here without a statement the DDL guards could recognise
+    if (schemaChangeIsUnpublished())
+      throw unpublishedSchemaChangeRefusal();
+
     // Issue #9547: a freshly elected leader is a few applies away from ready. Wait for that here, BEFORE claiming the
     // recording session, so the wait does not hold off every other DDL and compaction on this database. The binding
     // itself happens under the session below, which is what makes it exclusive per database, and re-checks readiness
@@ -3211,6 +3874,13 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     if (!isLeader()) {
       proxied.getFileManager().stopRecordingChanges();
       throw schemaChangesNeedTheLeader();
+    }
+
+    // Issue #15256, asked again once the session is held: a session that failed while this caller waited for it quarantines
+    // before it releases the recording session, so the check above, made before the wait, did not see it
+    if (schemaChangeIsUnpublished()) {
+      proxied.getFileManager().stopRecordingChanges();
+      throw unpublishedSchemaChangeRefusal();
     }
 
     final long schemaVersionBefore = proxied.getSchema().getEmbedded().getVersion();
@@ -3258,6 +3928,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     boolean callbackReturned = false;
     // Set once the session registered itself as a commit in flight (issue #10881), so the finally below ends it exactly once
     final boolean[] sessionInFlight = { false };
+    // Set once the session told its marker it is open (issue #14592), so the finally below ends it exactly once
+    boolean sessionMarked = false;
+    // The ticket of this session once its callback runs (issue #14576), zero until then: see SchemaSessionTracker
+    final long[] schemaSessionTicket = { 0L };
+    // The publication of this session when its entry was dispatched and its outcome is unknown (issue #15257), see leaveUnsettled
+    ArcadeStateMachine.PendingPublication unsettledPublication = null;
 
     try {
       // Before the callback allocates a single file id (issue #9547): see bindSchemaSessionToTerm. The wait for
@@ -3272,9 +3948,15 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             + "every entry committed before its term yet (waited up to " + quorumTimeoutOrZero()
             + " ms), so a schema change cannot allocate file ids safely right now. Please retry");
       }
+      // Before the callback changes a file: a process that ends inside the session leaves a copy no entry accounts for, and the
+      // next start quarantines it on the strength of this marker (see SchemaSessionMarker). Before the wait below, too: a
+      // commit it waits for cannot remove the marker of an open session
+      sessionMarked = true;
+      schemaSessionMarker.sessionOpened();
 
       // Issue #12098: the commits that passed the gate before this session opened end first, while no writer is queued ahead
       // of the shared lock they re-enter to conclude. Their entries then apply ahead of the exclusive window below, too.
+      // Issue #15660: refused, retryably and with nothing changed, when they do not
       awaitCommitsPastRecordingSessionGate();
 
       // Inside the try so a refusal to start (entries still in flight) unwinds through the finally like any failure.
@@ -3283,7 +3965,14 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // refusal, and the entry that makes the change durable is shipped below, after the lock is released. Registered from
       // inside the lock, so a restore claiming the database waits for this session to publish rather than swapping its
       // target away under a schema change the caller is about to be told succeeded. Ended in the finally below.
+      final ArcadeStateMachine drainedOn = exclusiveOn;
       final RET result = proxied.recordFileChanges(() -> {
+        // Issue #15660: asked under the write lock, which no commit can pass its phase 1 against, and before anything changes
+        awaitPublicationOfPreparedCommits(drainedOn);
+        // Issue #14576: from here the change can be seen by a statement of another client, which then waits for this ticket.
+        // Settled in the last finally below, after the quarantine this session may earn. Taken under the write lock, so a
+        // statement waiting for it never waits for a session that still needs a lock
+        schemaSessionTicket[0] = schemaSessions.begin();
         proxied.beginCommitInFlight();
         sessionInFlight[0] = true;
         return callback.call();
@@ -3312,7 +4001,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
 
       reconcileInstalmentFiles(instalmentState.shippedFiles, addFiles, removeFiles);
 
-      // Issue #9762: the files a type rename moved before opening this session. A follower moves the same files before it
+      // Issue #9762: the files a type rename moved inside this session. A follower moves the same files before it
       // loads the schema below, which names them by their new names.
       final Map<Integer, String> renameFiles = proxied.getFileManager().getRecordedRenames();
 
@@ -3353,12 +4042,29 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         // once the session is wound down (issue #9555 for a refusal, #9558 for an entry too large to split or a broker
         // that is gone). A ReplicationDispatchedTimeoutException is left alone there: that entry may still commit.
         final RaftHAServer raft = requireRaftServer();
+        // Issue #15257: the publication the log settles for this session, registered BEFORE the entry is dispatched so an apply
+        // that races a timeout is not missed (the mechanism of issue #11240). Forgotten once the entry is accepted or refused;
+        // one whose outcome stays unknown is left behind instead, see leaveUnsettled
+        final ArcadeStateMachine publicationStateMachine = stateMachineOrNull();
+        final ArcadeStateMachine.PendingPublication publication = publicationStateMachine != null ?
+            publicationStateMachine.expectPublication(getName(), sessionTerm) : null;
+        if (publication != null) {
+          if (schemaDelta != null)
+            publication.identify(schemaDelta);
+          else
+            publication.identify(serializedSchema);
+        }
         try {
           RaftHAServer.requireTransactionBroker(raft).replicateSchema(getName(), serializedSchema, addFiles, removeFiles,
               walEntries, bucketDeltas, Collections.emptyList(), Collections.emptyList(), schemaDelta, renameFiles,
               () -> instalmentState.delivered = true);
         } catch (final RuntimeException e) {
+          if (publication != null && isUnknownPublishOutcome(e))
+            unsettledPublication = publication;
           throw refusedBeforePublishing(instalmentState, e);
+        } finally {
+          if (publication != null && unsettledPublication != publication)
+            publicationStateMachine.forgetPublication(publication);
         }
         // Set HERE, not after the logging below: the change is published the moment that call returns, and a
         // diagnostic that threw would otherwise send the finally block into retireAbandonedInstalments to report a
@@ -3463,7 +4169,16 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           // ending this binding after it would end that one (issue #9547).
           unbindSchemaSession(sessionTerm);
         } finally {
-          proxied.getFileManager().stopRecordingChanges();
+          try {
+            // After the quarantine above: a session that left an unpublished change has put it on record by now. The marker
+            // stays while schema.json is unsaved, see isSchemaSessionMarkerStillOwed
+            if (sessionMarked)
+              schemaSessionMarker.sessionEnded(schemaSessionMarkerStillOwed);
+          } finally {
+            proxied.getFileManager().stopRecordingChanges();
+            // The compactions this schema change kept from swapping, which an open session would skip (issue #14339)
+            proxied.scheduleRefusedCompactions();
+          }
         }
       } finally {
         try {
@@ -3471,11 +4186,106 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         } finally {
           // Last: the session's entry is published, or the session failed and was wound down, either way nothing of it is
           // still on its way to the cluster (issue #10881)
-          if (sessionInFlight[0])
-            proxied.endCommitInFlight();
+          try {
+            if (sessionInFlight[0])
+              proxied.endCommitInFlight();
+          } finally {
+            // Before the ticket ends: no statement may find this session settled and its unknown outcome not on record (issue
+            // #15257)
+            if (unsettledPublication != null)
+              leaveUnsettled(unsettledPublication);
+            // After the quarantine above: a DDL that waits for this ticket then finds the quarantine (issue #14576)
+            if (schemaSessionTicket[0] != 0L)
+              schemaSessions.end(schemaSessionTicket[0], published);
+          }
         }
       }
     }
+  }
+
+  @Override
+  public boolean limitsSchemaDocumentSize() {
+    return raftHAServer != null;
+  }
+
+  @Override
+  public String refuseSchemaDocumentSize(final long size, final long growth, final long sizeBefore, final boolean publishes) {
+    final RaftHAServer raft = raftHAServer;
+    final RaftTransactionBroker broker = raft != null ? raft.getTransactionBroker() : null;
+    if (broker == null || !isLeader())
+      // Nothing is published from here: the session reports it
+      return null;
+
+    final long entryCap = broker.maxEntrySize();
+    final long after = size + growth;
+    final long limit = maxSchemaDocumentSize(entryCap);
+    if (growth > 0L && after > limit && after > sizeBefore)
+      return schemaDocumentRefusal(after, limit);
+    // A document over what one entry carries, written before the limit or under a larger entry size: only a delta can publish it
+    if (publishes && after > maxPublishableSchemaDocumentSize(entryCap) && !baseIsUsable(schemaDeltaEnabled(), lastReplicatedSchema != null,
+        lastReplicatedSchemaTerm, currentRaftTerm()))
+      return schemaDocumentRefusal(after, maxPublishableSchemaDocumentSize(entryCap));
+    return null;
+  }
+
+  private String schemaDocumentRefusal(final long size, final long limit) {
+    return "Schema change refused: the schema document of database '" + getName() + "' would take " + size + " bytes, above the maximum of "
+        + limit + " bytes the servers of the cluster can replicate. Remove what the schema does not need, or raise "
+        + "arcadedb.ha.appendBufferSize - and with it arcadedb.ha.writeBufferSize, which must stay >= appendBufferSize + 8 bytes";
+  }
+
+  /**
+   * The size a schema change may not grow the schema document past. The whole document has to fit one Raft entry whatever the change was
+   * sent as: the first change of a new leader and every compaction send it whole. The rest of the entry is left to what goes with it
+   * (the file maps, the last slices of the sealed stores) and to what a change adds beyond its estimate.
+   */
+  // @VisibleForTesting
+  static long maxSchemaDocumentSize(final long entryCap) {
+    return entryCap - entryCap / 4;
+  }
+
+  /** The largest schema document one Raft entry is taken to carry, its header and its file maps aside. */
+  // @VisibleForTesting
+  static long maxPublishableSchemaDocumentSize(final long entryCap) {
+    return entryCap - entryCap / 16;
+  }
+
+  /**
+   * Whether the marker of a schema session must outlive it (issue #14592). A DDL run inside a transaction (every HTTP command is
+   * one) postpones the save of schema.json to the end of that transaction (issue #8635), which is AFTER the entry is published: a
+   * leader that dies in between keeps a file that lacks a change the log commits, and the replay after its restart takes the entry
+   * for one this copy already applied. Writing the file before publishing would write it once per DDL instead of once per
+   * transaction, so the marker stays instead while the schema is unsaved, and the save that writes it removes it: a crash in
+   * between quarantines the copy, which is re-installed from the cluster. A quarantine already on record says the same and more,
+   * but only once it is on disk: its write is best effort, and until it took the marker is all a restart has to read, whether
+   * the schema is saved or not (issue #15900).
+   */
+  private boolean isSchemaSessionMarkerStillOwed() {
+    final LocalSchema schema = embeddedSchemaOrNull();
+    // A database closed under the caller says nothing about its schema file: the marker stays, the safe side
+    return schema == null || isSchemaSessionMarkerStillOwed(schema);
+  }
+
+  private boolean isSchemaSessionMarkerStillOwed(final LocalSchema schema) {
+    final ArcadeStateMachine stateMachine = stateMachineOrNull();
+    if (stateMachine != null && stateMachine.quarantineCause(getName()) != null)
+      return !stateMachine.appliedIndexes.isQuarantineOnDisk(getName());
+    return schema.isDirty();
+  }
+
+  /** The schema of the proxied database, or {@code null} when it is closed. */
+  private LocalSchema embeddedSchemaOrNull() {
+    try {
+      return proxied.getSchema().getEmbedded();
+    } catch (final DatabaseIsClosedException e) {
+      return null;
+    }
+  }
+
+  /** The save of schema.json a transaction end owes (issue #8635), and the end of the marker a session left until it is written. */
+  private void saveSchemaAtTransactionEnd() {
+    getSchema().getEmbedded().saveConfigurationAtTransactionEnd();
+    schemaSessionMarker.schemaSaved(schemaSessionMarkerStillOwed);
   }
 
   /**
@@ -3811,10 +4621,14 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // operation's pages over versions the followers have been told are taken, the corruption the window exists to
       // prevent. Failing is the safe answer, and a retryable one - the entries apply or expire and the caller asks again.
       stateMachine.endLeaderExclusive(getName());
-      throw new NeedRetryException("Database '" + getName() + "' still has replicated transactions in flight on the "
-          + "leader, so a schema change, drop or install cannot start safely right now. Please retry");
+      throw entriesInFlightRefusal();
     }
     return stateMachine;
+  }
+
+  private NeedRetryException entriesInFlightRefusal() {
+    return new NeedRetryException("Database '" + getName() + "' still has replicated transactions in flight on the "
+        + "leader, so a schema change, drop or install cannot start safely right now. Please retry");
   }
 
   private void endLeaderExclusive(final ArcadeStateMachine stateMachine) {
@@ -4468,6 +5282,29 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     compactionSealedBuffer.get().add(new RaftLogEntryCodec.TsSealedBlob(typeName, shardIndex, sealedFileName, sealedBytes));
   }
 
+  /** Whether one Raft entry carries the schema document as it is. Reports, throttled, that it does not. */
+  private boolean canPublishWholeSchemaDocument() {
+    final RaftHAServer raft = raftHAServer;
+    final RaftTransactionBroker broker = raft != null ? raft.getTransactionBroker() : null;
+    if (broker == null)
+      return true;
+    final long size = proxied.getSchema().getEmbedded().getDocumentSize();
+    final long limit = maxPublishableSchemaDocumentSize(broker.maxEntrySize());
+    if (size <= limit)
+      return true;
+
+    final long now = System.currentTimeMillis();
+    if (now - lastCompactionSkippedLog >= SCHEMA_DELTA_WITHHELD_LOG_THROTTLE_MS) {
+      // Racy by design, as logSchemaDeltaWithheld: a duplicate line is cheaper than a lock on this path.
+      lastCompactionSkippedLog = now;
+      LogManager.instance().log(this, Level.WARNING,
+          "Compactions of database '%s' are skipped: its schema document takes %d bytes, above the maximum of %d bytes the servers of "
+              + "the cluster can replicate. Remove what the schema does not need, or raise arcadedb.ha.appendBufferSize - and with it "
+              + "arcadedb.ha.writeBufferSize, which must stay >= appendBufferSize + 8 bytes", null, getName(), size, limit);
+    }
+    return false;
+  }
+
   @Override
   public boolean runWithCompactionReplication(final Callable<Boolean> compaction) throws IOException, InterruptedException {
     if (!isLeader()) {
@@ -4498,6 +5335,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       return false;
     }
 
+    // The entry of a compaction carries the whole schema document. One it could not carry is known before the compaction swaps a file
+    if (!canPublishWholeSchemaDocument())
+      return false;
+
     if (!proxied.getFileManager().startRecordingChanges()) {
       // Another recordFileChanges/runWithCompactionReplication session is already active on this
       // node. Running the compaction now would either share the active session's recordedChanges
@@ -4513,6 +5354,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       HALog.log(this, HALog.DETAILED,
           "Skipping compaction for database '%s' because a recording session is in progress; will retry on next schedule",
           getName());
+      // Issue #14339: an index compaction is scheduled again when that session ends (it calls scheduleRefusedCompactions), not only
+      // by the next commit past its threshold, which may never come. A compaction retried after a schema change refused its swap was
+      // otherwise lost when a second session met its retry
+      proxied.deferCompactionToTheSessionEnd();
       return false;
     }
 
@@ -4646,6 +5491,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         unbindSchemaSession(sessionTerm);
       } finally {
         proxied.getFileManager().stopRecordingChanges();
+        proxied.scheduleRefusedCompactions();
       }
     }
   }
@@ -4969,57 +5815,121 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * the concluding commit cannot re-enter the shared lock behind the queued writer, the writer waits for the commits inside
    * phase 1, and those wait under the shared lock for the concluding commit's file locks, until {@code commitLockTimeout}
    * fails them. No commit passes the gate while the session is open, so the count only goes down; the commits of this very
-   * thread (a schema change run from inside a commit) are not waited for. Bounded by the quorum timeout, after which the
-   * session goes on as it did before.
+   * thread (a schema change run from inside a commit) are not waited for.
+   * <p>
+   * Bounded by the quorum timeout, after which the schema change is refused, retryably (issue #15660). It used to go on: a commit
+   * past its phase 1 has already asked which indexes and views were registered since it began, and what the schema change scans
+   * lacks its records until they are published, so the new index missed their entries (a UNIQUE one then accepted a duplicate) and
+   * the new view their rows, and nothing said so.
+   * <p>
+   * A caller that already holds the database write lock ({@code TypeBuilder.create}) does not wait here: a commit counted at the
+   * gate needs the read lock to end, so the wait could only run out. Under that lock no commit is inside phase 1, and
+   * {@link #awaitPublicationOfPreparedCommits} waits for those past it, which are published without any lock.
    */
   private void awaitCommitsPastRecordingSessionGate() {
+    if (proxied.isWriteLockedByCurrentThread())
+      return;
     final int own = gatedCommitsOfThisThread.get()[0];
     if (commitsPastRecordingSessionGate.get() <= own)
       return;
+    awaitCommitsOrRefuseSchemaChange(() -> Math.max(0, commitsPastRecordingSessionGate.get() - own));
+  }
+
+  /**
+   * Waits, holding the database write lock and before the schema change touches anything, until the committed state of this node has
+   * the records of every leader commit past its phase 1 (issue #15660). {@link #awaitCommitsPastRecordingSessionGate} normally
+   * leaves none. It leaves some to a caller that held the write lock already, and to a commit that gave up waiting at the gate for
+   * this very session and passed its phase 1 before the write lock was taken.
+   * <p>
+   * What is waited for is the publication of the pages, not the end of the commit: the apply thread publishes them without a
+   * database lock, while the committing thread needs the read lock to end. A commit that was withdrawn is not waited for: if the
+   * log has accepted its entry, its pages are still reserved, which is the second wait here, and if it has not, the leader refuses it
+   * from now on (see {@link ArcadeStateMachine#startTransaction}).
+   */
+  private void awaitPublicationOfPreparedCommits(final ArcadeStateMachine exclusiveOn) {
+    if (unsettledCommitsOfOtherThreads() > 0)
+      awaitCommitsOrRefuseSchemaChange(this::unsettledCommitsOfOtherThreads);
+    if (exclusiveOn != null && !exclusiveOn.awaitAcceptedEntriesApplied(getName(), RaftHAServer.CLIENT_REQUEST_TIMEOUT_MS))
+      throw entriesInFlightRefusal();
+  }
+
+  private int unsettledCommitsOfOtherThreads() {
+    if (preparedCommits.isEmpty())
+      return 0;
+    final Thread current = Thread.currentThread();
+    int unsettled = 0;
+    for (final PreparedCommit commit : preparedCommits.values())
+      if (commit.committer != current && commit.isUnsettled())
+        ++unsettled;
+    return unsettled;
+  }
+
+  /** Waits for {@code pending} to reach zero, at most the quorum timeout, or refuses the schema change with a retryable error. */
+  private void awaitCommitsOrRefuseSchemaChange(final IntSupplier pending) {
     final long started = System.currentTimeMillis();
     final long deadline = started + server.getConfiguration().getValueAsLong(GlobalConfiguration.HA_QUORUM_TIMEOUT);
-    while (commitsPastRecordingSessionGate.get() > own) {
-      if (System.currentTimeMillis() >= deadline) {
-        HALog.log(this, HALog.BASIC,
-            "Schema change on database '%s' waited %dms for %d commit(s) already past the recording-session gate and gave up; "
-                + "proceeding", getName(), System.currentTimeMillis() - started, commitsPastRecordingSessionGate.get() - own);
-        return;
-      }
-      try {
-        Thread.sleep(1);
-      } catch (final InterruptedException ie) {
-        Thread.currentThread().interrupt();
-        return;
-      }
+    int left;
+    while ((left = pending.getAsInt()) > 0) {
+      boolean interrupted = false;
+      if (System.currentTimeMillis() < deadline)
+        try {
+          Thread.sleep(1);
+          continue;
+        } catch (final InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          interrupted = true;
+        }
+      final long waited = System.currentTimeMillis() - started;
+      HALog.log(this, HALog.BASIC, "Schema change on database '%s' refused: %d commit(s) still in progress after %dms%s", getName(),
+          left, waited, interrupted ? " (interrupted)" : "");
+      throw new NeedRetryException("Database '" + getName() + "' still has " + left + " transaction(s) being committed on the leader "
+          + (interrupted ? "and the wait for them was interrupted" : "after waiting " + waited + " ms for them")
+          + ", so a schema change could miss their records. Nothing was changed. Please retry");
+    }
+  }
+
+  /** The schema session marker stands for the whole rename, not only for the session that publishes it (issue #14585). */
+  @Override
+  public void runFileRenames(final Runnable renames) {
+    schemaSessionMarker.fileRenamesStarted();
+    try {
+      renames.run();
+    } finally {
+      schemaSessionMarker.fileRenamesEnded(schemaSessionMarkerStillOwed);
     }
   }
 
   /**
-   * Issue #9762: a type rename moves its files before it opens the session that publishes them, so what that session would
-   * refuse is refused here, before anything moves. A replica cannot publish a schema change at all; and a peer that has
-   * not advertised {@link PeerCapabilities#SCHEMA_FILE_RENAMES} would receive a schema naming files it does not have,
-   * there being no form of the rename it could read instead. Asked of {@code peersMissingCapabilityNow}, not of the cache
-   * alone: the verdict has to be the same whichever node asks (see the module's CLAUDE.md), and a leader that has just
-   * started has not filled its cache yet.
+   * Issue #9762: what the session that publishes a type rename would refuse is refused here, before the rename drains the flush
+   * queue and opens it; the files move inside that session (issue #15037), so a refusal of the session finds nothing moved. A
+   * replica cannot publish a schema change at all; and a peer that has not advertised
+   * {@link PeerCapabilities#SCHEMA_FILE_RENAMES} would receive a schema naming files it does not have, there being no form of
+   * the rename it could read instead. Asked of {@code peersMissingCapabilityNow}, not of the cache alone: the verdict has to be
+   * the same whichever node asks (see the module's CLAUDE.md), and a leader that has just started has not filled its cache yet.
    */
   @Override
   public void checkFileRenamesCanBePublished() {
     if (!isLeader())
       throw schemaChangesNeedTheLeader();
 
+    refuseWhilePeersMiss(PeerCapabilities.SCHEMA_FILE_RENAMES, "Refusing to rename files of database '" + getName() + "'",
+        "so they could not move the renamed files and would lose the type's buckets on their next schema reload (issue #9762). Nothing was "
+            + "renamed.", "to rename");
+  }
+
+  /** Refuses a schema change that a peer without {@code capability} would misread. */
+  private void refuseWhilePeersMiss(final String capability, final String refusal, final String consequence, final String operation) {
     final RaftHAServer raft = raftHAServer;
     if (raft == null)
       return;
 
-    final List<String> missing = raft.peersMissingCapabilityNow(PeerCapabilities.SCHEMA_FILE_RENAMES);
+    final List<String> missing = raft.peersMissingCapabilityNow(capability);
     if (missing.isEmpty())
       return;
 
     final StringBuilder message = new StringBuilder(256);
-    message.append("Refusing to rename files of database '").append(getName()).append("': peer(s) ").append(missing)
-        .append(" have not advertised the '").append(PeerCapabilities.SCHEMA_FILE_RENAMES)
-        .append("' capability, so they could not move the renamed files and would lose the type's buckets on their next "
-            + "schema reload (issue #9762). Nothing was renamed.");
+    message.append(refusal).append(": peer(s) ").append(missing).append(" have not advertised the '").append(capability)
+        .append("' capability, ").append(consequence);
     final PeerCapabilityRegistry registry = raft.getPeerCapabilityRegistry();
     for (final String peer : missing) {
       final String reason = registry != null ? registry.unknownReasonOf(peer) : null;
@@ -5029,9 +5939,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // No override, unlike the security entries (issue #9891): see PeerCapabilities.SCHEMA_FILE_RENAMES. Said in the
     // refusal so an operator does not go looking for one, nor reach for arcadedb.ha.securityEntryCapabilityGate.
     message.append(" Finish the rolling upgrade - or restore contact with those peers - and reissue the request. There is "
-        + "no setting that overrides this refusal: to rename while a peer is gone for good, remove it from the Raft "
-        + "configuration first.");
-    throw new ClusterCapabilityNotReadyException(message.toString(), PeerCapabilities.SCHEMA_FILE_RENAMES, missing);
+        + "no setting that overrides this refusal: ").append(operation).append(
+        " while a peer is gone for good, remove it from the Raft configuration first.");
+    throw new ClusterCapabilityNotReadyException(message.toString(), capability, missing);
   }
 
   /**
@@ -5346,7 +6256,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       return;
 
     try {
-      final JSONObject root = new JSONObject(schemaJson);
+      final JSONObject root = LocalSchema.parseSchemaJSON(schemaJson);
       final JSONObject types = root.has("types") ? root.getJSONObject("types") : null;
       if (types == null)
         return;
@@ -5693,6 +6603,30 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     return raftHAServer != null && raftHAServer.isLeader();
   }
 
+  /**
+   * The term is read on both sides of the role (issue #14339): the role and the term are two reads of the division, and a term that
+   * did not move while this node was seen leading is a term it led in. Leading again after an election is another term, so a caller
+   * holding the earlier one sees the difference.
+   */
+  @Override
+  public long getLeadershipTerm() {
+    final RaftHAServer raft = raftHAServer;
+    if (raft == null)
+      return -1L;
+    final long term = raft.getCurrentTerm();
+    if (term < 0 || !raft.isLeader() || raft.getCurrentTerm() != term)
+      return -1L;
+    return term;
+  }
+
+  /** On the leader, queues the run that creates them (issue #14339); nothing on a node that does not lead. */
+  @Override
+  public void pendingIndexRebuildsLeftByATruncate() {
+    final RaftHAServer raft = raftHAServer;
+    if (raft != null)
+      raft.recoverPendingIndexRebuildsOfOpenedDatabase(proxied.getName(), proxied);
+  }
+
   @Override
   public String getLeaderHttpAddress() {
     return raftHAServer != null ? raftHAServer.getLeaderHttpAddress() : null;
@@ -5761,6 +6695,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * silently returning would hand out the "drop finished" guarantee on nothing but hope. Throwing surfaces a
    * clear failure instead of a directory that might still be there when the next operation starts.
    * <p>
+   * An entry the majority committed and not every peer confirmed ({@link MajorityCommittedAllFailedException}, the ALL
+   * quorum) is applied here like any other, so it is waited for too before the exception is rethrown (issue #15760): the
+   * restore that replaces the database goes on after it, and must not swap its files in ahead of the delete.
+   * <p>
    * The caller must hold this database's maintenance slot as an exclusive operation ({@code DROP}, or
    * {@code RESTORE} for the drop a restore performs): the local apply of the entry relies on it rather than
    * reserving the slot a second time (issue #8035, see {@link LocalDropVerbs}).
@@ -5788,6 +6726,15 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         committedLogIndex = RaftHAServer.requireTransactionBroker(raft).replicateDropDatabase(getName(),
             raft.restoreFenceTerm(getName()));
         raft.waitForAppliedIndex(getName(), committedLogIndex, true);
+      } catch (final MajorityCommittedAllFailedException e) {
+        if (e.getLogIndex() >= 0)
+          try {
+            raft.waitForAppliedIndex(getName(), e.getLogIndex(), true);
+          } catch (final RuntimeException notApplied) {
+            // Still committed, which is what the caller must be told
+            e.addSuppressed(notApplied);
+          }
+        throw e;
       } finally {
         localDropVerbs.release(getName(), registration);
       }
@@ -5843,6 +6790,34 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   /**
+   * The user a command is forwarded to the leader as: the one bound to this thread for the database, or the root user for an
+   * in-process caller that runs with none (an embedded application thread, a scheduler, an engine-internal task), which locally
+   * passes every permission check too. The forward itself is authenticated server-to-server with the cluster token.
+   * <p>
+   * Only an engine-internal caller of an OPEN database runs with no user. A close removes the context of every thread, the user a
+   * request bound included ({@code DatabaseContext.removeAllContexts}, after the open flag is cleared), and every wire listener binds
+   * a user and tags its thread with its protocol ({@link ProtocolContext}). A command that finds no user on a closed database, or on
+   * a thread serving a client, is therefore not forwarded: nothing was executed, so it is refused as retryable, and the retry
+   * resolves the database and binds its user again.
+   */
+  String resolveForwardedUser() {
+    final String user = proxied.getCurrentUserName();
+    if (user != null && !user.isBlank())
+      return user;
+
+    if (!proxied.isOpen() || !ProtocolContext.INTERNAL.equals(ProtocolContext.get()))
+      throw new NeedRetryException(
+          "Database '" + getName() + "' has no user bound to this request: the command was not executed, retry it");
+
+    if (forwardAsRootWarned.compareAndSet(false, true))
+      LogManager.instance().log(this, Level.WARNING,
+          "No authenticated user in the security context while forwarding a write to the leader (db=%s): "
+              + "this is expected for embedded/in-process callers and the command is forwarded as 'root'. "
+              + "This notice is logged only once.", getName());
+    return RaftHAServer.FORWARDED_ROOT_USER;
+  }
+
+  /**
    * @param clientRequest {@code true} when the forward IS the client's request (every statement a follower hands to the
    *                      leader), {@code false} for a command this node issues on its own account while it goes on running the
    *                      client's statement (the creation of a type that statement needs, issue #10067). The second kind
@@ -5857,6 +6832,14 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       final Map<String, Object> mapArgs, final Object[] positionalArgs, final boolean clientRequest, final boolean mayWrite,
       final AtomicLong commitIndexOut) {
     final RaftHAServer raft = requireRaftServer();
+
+    // Before the wait for a leader too: a statement accepted while this node is out of the cluster is not sent once it is back
+    refuseForwardOutsideTheCluster(raft);
+
+    // Resolved first, before the statement leaves this node or takes anything (an ordinal, the admission slot back)
+    // The flag before the name: a database closed in between leaves no name to resolve, so the name never travels without it
+    final boolean storedCode = StoredCodeUser.isBound(proxied);
+    final String proxiedUser = resolveForwardedUser();
 
     // The request waits on the leader from here on and does no work on this node: its query admission slot goes back now
     // (issue #9518), so it is not held for as long as the leader takes, nor taken from a leader sharing this JVM
@@ -5937,8 +6920,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       return raft.getLeaderHttpAddress();
     }, leaderWaitMs, LEADER_WAIT_POLL_INTERVAL_MS);
     if (leaderHttpAddress == null)
-      throw new TransactionException("Cannot forward command to leader: leader HTTP address is not available "
+      // Nothing was executed and an election clears the condition: retryable (503), not an internal error (500)
+      throw new LeaderNotAvailableException("Cannot forward command to leader: leader HTTP address is not available "
           + "(no leader elected within " + leaderWaitMs + "ms; tune " + GlobalConfiguration.HA_FORWARD_LEADER_WAIT_TIMEOUT_MS.getKey() + ")");
+    // Again after the wait, which may have been long enough for this node to leave the cluster
+    refuseForwardOutsideTheCluster(raft);
 
     // The scheme the write travels on: the leader's HTTPS endpoint when the cluster has one for it, the
     // plain-HTTP address awaited above otherwise (issue #7508). On an SSL cluster the plain branch puts the
@@ -6021,10 +7007,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // the client's request asks for - its 'serializer', 'limit', 'typeHints', 'profileExecution' - both for a retry
     // the client sends straight to the leader and for this forward when a direct attempt settled the key first. The
     // answer comes back in that rendering and is handed to the handler as it is, below. Under the cluster token only,
-    // like the key.
-    final ForwardedRequestIdContext.WholeRequest wholeRequest = relaysRequestId && ordinalTrusted ?
-        ForwardedRequestIdContext.wholeRequestForward(forwardOrdinal, language, query) :
-        null;
+    // like the key. A request with no id posts its own body too, with no key to relay (issue #16079).
+    // Never for stored code: what it runs is not the client's request, even when the text is the same
+    final ForwardedRequestIdContext.WholeRequest wholeRequest =
+        clientRequest && !storedCode && ordinalTrusted && (relaysRequestId || forwardOrdinal == 0) ?
+            ForwardedRequestIdContext.wholeRequestForward(forwardOrdinal, language, query) :
+            null;
 
     final String requestBody = wholeRequest != null ? wholeRequest.clientBody() : rebuildForwardBody(language, query, mapArgs,
         positionalArgs);
@@ -6032,9 +7020,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // Built once and used for both the request and the failure messages below: a TLS handshake error reported
     // against the plain-HTTP address the request was never sent to is the message an operator would take to a
     // truststore problem (PR #7554 review).
+    // The name as one segment of the path (issue #15630): as it is, a name with a space made a URL no request can be built
+    // from, and one with a '#', a ';' or a '%' had the leader apply the write to another database.
     final String leaderUrl = (leaderHttpsAddress != null
         ? "https://" + leaderHttpsAddress
-        : "http://" + leaderHttpAddress) + "/api/v1/command/" + getName();
+        : "http://" + leaderHttpAddress) + "/api/v1/command/" + PeerRequest.pathSegment(getName());
 
     // Captured once, ahead of the deadline that depends on it, so the headroom below and the catch blocks further
     // down both use the connect timeout THIS forward actually dials with, not necessarily this instance's own
@@ -6080,23 +7070,6 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     }
     final long deadlineMs = Math.max(resolvedTimeoutMs, LeaderDial.MIN_FORWARD_TIMEOUT_MS);
 
-    String proxiedUser = proxied.getCurrentUserName();
-    if (proxiedUser == null || proxiedUser.isBlank()) {
-      // No per-thread security context: this is an in-process, embedded call (e.g. an embedded
-      // scripting engine or an application background/worker thread) that bypassed the HTTP layer
-      // where the request user is normally bound to the thread-local DatabaseContext. Such callers
-      // are fully trusted: locally a null security context already grants full access (permission
-      // checks are skipped), so we represent the operation to the leader as the root user. The
-      // forwarding itself remains authenticated server-to-server via the shared cluster token, so
-      // this is not a remote privilege-escalation vector. Mirrors BootstrapElection, which also
-      // forwards server-internal operations as "root".
-      proxiedUser = RaftHAServer.FORWARDED_ROOT_USER;
-      if (forwardAsRootWarned.compareAndSet(false, true))
-        LogManager.instance().log(this, Level.WARNING,
-            "No authenticated user in the security context while forwarding a write to the leader (db=%s): "
-                + "this is expected for embedded/in-process callers and the command is forwarded as 'root'. "
-                + "This notice is logged only once.", getName());
-    }
     // The cluster token and the user it is forwarded as, together or not at all (issue #9999); and the one notice a plain
     // dial on an SSL cluster owes the operator, since this forward carries every client write that lands on a follower.
     final boolean sslEnabled = server.getConfiguration().getValueAsBoolean(GlobalConfiguration.NETWORK_USE_SSL);
@@ -6105,6 +7078,13 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         .timeout(Duration.ofMillis(deadlineMs))
         .header("Content-Type", "application/json")
         .POST(HttpRequest.BodyPublishers.ofString(requestBody));
+
+    // This node reads the RIDs of linked databases. The client whose command this is may not: the leader then refuses the answer before it
+    // commits, as this node does with a command it runs itself (issue #15819)
+    if (!clientRequest || !UndeclaredLinkedRIDs.isSet())
+      builder.header(DatabaseAbstractHandler.LINKED_RIDS_HEADER, "true");
+    else if (UndeclaredLinkedRIDs.isTyped())
+      builder.header(DatabaseAbstractHandler.LINKED_RIDS_HEADER, UndeclaredLinkedRIDs.REFUSE_TYPED);
 
     if (ordinalTrusted) {
       // One hop, and the receiving node knows it: if this address does not identify the leader, the node it
@@ -6159,6 +7139,17 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         LogManager.instance().log(this, Level.FINE, "Request id not relayed on the forward to the leader: %s", e.getMessage());
       }
     }
+
+    // A body rebuilt from the statement states no limit, and the leader's default one is not for it: a caller that is no HTTP
+    // client has none, and for one that is this node applies the limit, and must see the rows past it to report the cut (issue
+    // #16079). Said in a header, so the body, and with it the leader's replay key, does not depend on this node (issue #15996)
+    final boolean noDefaultLimit = wholeRequest == null;
+    if (noDefaultLimit)
+      builder.header(LeaderForwardContext.FORWARDED_NO_DEFAULT_LIMIT_HEADER, "true");
+
+    // The user travels by name, and the leader binds the user of that name: stored code stays stored code there
+    if (storedCode)
+      builder.header(LeaderForwardContext.FORWARDED_STORED_CODE_HEADER, "true");
 
     // The statement this forward is the work of, on this node (issue #9689). The leader records this node's id for it,
     // so a terminate here reaches the work there: relayed as "terminate query <this id>", which the leader resolves to
@@ -6223,7 +7214,13 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           }
         });
 
-      final ResultSet resultSet = parseResultSetFromJson(response.body());
+      final JSONObject answer = new JSONObject(response.body());
+      // Cut by the leader's ceiling (by its default limit on a leader that does not read the header), and the write may be
+      // committed: said in the log, not thrown (issue #15996)
+      if (noDefaultLimit && answer.getBoolean("truncated", false))
+        logForwardedAnswerCut(answer.getInt("returned", -1));
+
+      final ResultSet resultSet = parseResultSetFromJson(answer);
       // The answer to the client's own body, in the rendering it asked for (issue #8359): the handler sends it as it is.
       // Parsed as well, for a caller that reads the result set, but only a 'record'-shaped body parses to its rows.
       if (wholeRequest != null)
@@ -6329,6 +7326,18 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       LogManager.instance().log(this, Level.WARNING, "Cannot relay the termination of query %s to the leader at %s", e,
           runningQuery.getId(), leaderServerUrl);
     }
+  }
+
+  private void logForwardedAnswerCut(final int returned) {
+    final long now = System.currentTimeMillis();
+    if (now - lastForwardedAnswerCutLog < FORWARDED_ANSWER_CUT_LOG_THROTTLE_MS)
+      return;
+    lastForwardedAnswerCutLog = now;
+    LogManager.instance().log(this, Level.WARNING,
+        "The leader cut the answer to a command forwarded on database '%s' at %d rows, the command itself being applied in full"
+            + " (see '%s'; a leader older than this node cuts at '%s')", getName(), returned,
+        GlobalConfiguration.SERVER_HTTP_QUERY_MAX_RESULT_ROWS.getKey(),
+        GlobalConfiguration.SERVER_HTTP_QUERY_DEFAULT_LIMIT.getKey());
   }
 
   /**
@@ -6440,7 +7449,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * from a local projection with a column of that name, which the gRPC service needs (issues #4688, #12519).
    */
   static ResultSet parseResultSetFromJson(final String json) {
-    final JSONObject responseJson = new JSONObject(json);
+    return parseResultSetFromJson(new JSONObject(json));
+  }
+
+  private static ResultSet parseResultSetFromJson(final JSONObject responseJson) {
     final InternalResultSet resultSet = new InternalResultSet();
 
     if (responseJson.has("result")) {
@@ -6539,6 +7551,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     }
 
     if (exceptionClass == null) {
+      // The user was removed from the cluster, or is one this node alone knows: a refusal of the client, not a failure of the leader
+      if (httpStatus == 401 && AbstractServerHttpHandler.UNKNOWN_FORWARDED_USER.equals(reason))
+        return new SecurityException("The leader does not know the user of the forwarded command");
       if (httpStatus == 503 && RetryLaterException.SNAPSHOT_INSTALL_REFUSAL.equals(reason))
         return new RetryLaterException("The leader refused the forwarded command without executing it: " + reason,
             parseRetryAfterSeconds(retryAfterHeader));
@@ -6566,6 +7581,15 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // and answered it typed (issue #8355).
     if (RetryLaterException.class.getName().equals(exceptionClass))
       return new RetryLaterException(detail != null ? detail : message, parseRetryAfterSeconds(exceptionArgs));
+
+    // The answer the client asked for is over the leader's ceiling, and the leader rolled the command back: 413 with the ceiling
+    // here too, not a 500 (issue #16079)
+    if (ResultSetTooLargeException.class.getName().equals(exceptionClass))
+      try {
+        return new ResultSetTooLargeException(detail != null ? detail : message, Integer.parseInt(exceptionArgs));
+      } catch (final NumberFormatException ignored) {
+        // no ceiling to name: the generic fallback below
+      }
 
     // DuplicatedKeyException carries structured args (index name, keys, existing RID), so it is
     // reconstructed explicitly rather than from a plain message. The same parser the remote client uses, so a key value

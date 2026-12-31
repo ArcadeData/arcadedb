@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.http.handler;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
@@ -73,6 +74,9 @@ class PostCommandHandlerLargeContentTest extends BaseGraphServerTest {
 
     // Step 3: Insert document with large content
     final String command = "INSERT INTO doc CONTENT {'txt':'" + base64Data + "'}";
+
+    // The default maximum length of a statement follows the heap: a larger text needs a larger setting
+    getServerDatabase(0, getDatabaseName()).getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_STATEMENT_LENGTH, 4_000_000L);
 
     // Execute via HTTP POST to test the actual issue
     final JSONObject response = executeCommandViaHTTP(0, "sqlscript", command);

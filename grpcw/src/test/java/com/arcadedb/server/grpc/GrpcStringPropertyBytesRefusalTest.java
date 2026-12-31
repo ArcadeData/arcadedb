@@ -146,6 +146,70 @@ class GrpcStringPropertyBytesRefusalTest extends BaseGraphServerTest {
     }
   }
 
+  private static GrpcValue list(final GrpcValue... values) {
+    final GrpcList.Builder list = GrpcList.newBuilder();
+    for (final GrpcValue v : values)
+      list.addValues(v);
+    return GrpcValue.newBuilder().setListValue(list).build();
+  }
+
+  private static GrpcValue map(final String key, final GrpcValue value) {
+    return GrpcValue.newBuilder().setMapValue(GrpcMap.newBuilder().putEntries(key, value)).build();
+  }
+
+  private static GrpcValue embedded(final String key, final GrpcValue value) {
+    return GrpcValue.newBuilder().setEmbeddedValue(GrpcEmbedded.newBuilder().putFields(key, value)).build();
+  }
+
+  /**
+   * Issue #14919: a list_value, map_value or embedded_value holding a bytes_value was turned into text by the service itself, which
+   * embedded the array's identity hash ("[[B@7885776b]"). The engine applies the rule of the top-level bytes_value to it instead.
+   */
+  @Test
+  void bytesNestedInAListOrAMapForAStringPropertyAreRefusedByCreateRecord() {
+    assertRefused(create(GrpcRecord.newBuilder().putProperties("s", list(bytes("hello")))));
+    assertRefused(create(GrpcRecord.newBuilder().putProperties("s", map("a", bytes("hello")))));
+    assertRefused(create(GrpcRecord.newBuilder().putProperties("s", embedded("a", bytes("hello")))));
+    assertRefused(create(GrpcRecord.newBuilder().putProperties("s", list(list(bytes("hello"))))));
+
+    try (final ResultSet rs = getServerDatabase(0, getDatabaseName()).query("sql", "select count() as c from StringBytes")) {
+      assertThat(rs.next().<Long>getProperty("c")).as("nothing was stored").isEqualTo(0L);
+    }
+  }
+
+  @Test
+  void bytesNestedInAListForAStringPropertyAreRefusedByUpdateRecord() {
+    final String rid = created(GrpcRecord.newBuilder().putProperties("s", text("before")));
+
+    assertRefused(update(UpdateRecordRequest.newBuilder().setRid(rid).setPartial(PropertiesUpdate.newBuilder().putProperties("s", list(bytes("hello"))))));
+    assertRefused(update(UpdateRecordRequest.newBuilder().setRid(rid).setRecord(GrpcRecord.newBuilder().putProperties("s", map("a", bytes("hello"))))));
+
+    assertThat(storedText(rid)).as("the value is unchanged").isEqualTo("before");
+  }
+
+  @Test
+  void aListOrAMapWithoutBytesForAStringPropertyKeepsItsText() {
+    assertThat(storedText(created(GrpcRecord.newBuilder().putProperties("s", list(text("a"), text("b")))))).isEqualTo("[a, b]");
+    assertThat(storedText(created(GrpcRecord.newBuilder().putProperties("s", map("a", text("b")))))).isEqualTo("{a=b}");
+  }
+
+  /**
+   * A float_array_value or double_array_value nested in a list_value or map_value is the text of its content, as the top-level one
+   * is: the gRPC STRING rule does not depend on the array's element width or on its depth.
+   */
+  @Test
+  void aPackedFloatOrDoubleArrayNestedInAListOrAMapForAStringPropertyIsTheTextOfItsContent() {
+    final GrpcValue floats = GrpcPackedArrays.encode(new float[] { 1.1f, 2.0f });
+    final GrpcValue doubles = GrpcPackedArrays.encode(new double[] { 1.5, 2.0 });
+
+    assertThat(storedText(created(GrpcRecord.newBuilder().putProperties("s", floats)))).isEqualTo("[1.1, 2.0]");
+    assertThat(storedText(created(GrpcRecord.newBuilder().putProperties("s", list(floats))))).isEqualTo("[[1.1, 2.0]]");
+    assertThat(storedText(created(GrpcRecord.newBuilder().putProperties("s", list(list(floats)))))).isEqualTo("[[[1.1, 2.0]]]");
+    assertThat(storedText(created(GrpcRecord.newBuilder().putProperties("s", map("a", floats))))).isEqualTo("{a=[1.1, 2.0]}");
+    assertThat(storedText(created(GrpcRecord.newBuilder().putProperties("s", embedded("a", floats))))).isEqualTo("{a=[1.1, 2.0]}");
+    assertThat(storedText(created(GrpcRecord.newBuilder().putProperties("s", list(doubles))))).isEqualTo("[[1.5, 2.0]]");
+  }
+
   /** What a unary call answered: the response, or the error it ended with. */
   private static final class Outcome<T> implements StreamObserver<T> {
     private T         value;
