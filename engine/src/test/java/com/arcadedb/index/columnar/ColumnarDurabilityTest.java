@@ -517,7 +517,13 @@ class ColumnarDurabilityTest extends TestHelper {
     Files.write(recoveryFile(), "not a recovery set".getBytes(StandardCharsets.UTF_8));
     final AtomicInteger forces = new AtomicInteger();
     ColumnarTransactionManagerTestAccess.onWALForce(forces::incrementAndGet);
+    // the rebuild waits until the housekeeping of the reopened database is stopped: its first pass, a second after the open, drops the
+    // replayed file, and leaves a later publish nothing to force
+    holdRebuildPermits();
     database = factory.open();
+    cancelHousekeeping();
+    assertThat(walFiles()).as("the replayed file is kept").isNotEmpty();
+    releaseRebuildPermits();
     assertEquivalent();
     assertThat(forces.get()).as("the rebuild's publish forced the replayed file").isPositive();
   }
