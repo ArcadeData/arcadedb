@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.Type;
@@ -83,6 +84,8 @@ public final class InListMembership {
   private final boolean     containsNull;
   /** False when the left side is a record property, which is never converted to the item type; fixed for the whole execution. */
   private final boolean     convertOperand;
+  /** The database the execution runs in, which reads a string item compared with a date (issue #14885); null without one. */
+  private final Database    database;
   /**
    * The finite Doubles of the list narrowed to float, and its finite Floats: a FLOAT also equals the double that
    * narrows to it ({@code Type.numbersEqual}, issue #8882), a relation the decimal keys cannot hold, so a Float probe
@@ -98,13 +101,14 @@ public final class InListMembership {
   private volatile ConstantOperandConversion[] itemConversions;
 
   private InListMembership(final Object rightValue, final Set<Object> keys, final int kind, final boolean containsNull,
-      final boolean convertOperand) {
-    this(rightValue, keys, kind, containsNull, null, null, convertOperand);
+      final boolean convertOperand, final Database database) {
+    this(rightValue, keys, kind, containsNull, null, null, convertOperand, database);
   }
 
   private InListMembership(final Object rightValue, final Set<Object> keys, final int kind, final boolean containsNull,
-      final float[] narrowedDoubles, final float[] floats, final boolean convertOperand) {
+      final float[] narrowedDoubles, final float[] floats, final boolean convertOperand, final Database database) {
     this.convertOperand = convertOperand;
+    this.database = database;
     this.narrowedDoubles = narrowedDoubles;
     this.floats = floats;
     this.rightValue = rightValue;
@@ -119,27 +123,30 @@ public final class InListMembership {
    * one shape to handle and the memo entry is written once either way.
    */
   public static InListMembership build(final Object rightValue) {
-    return build(rightValue, true);
+    return build(rightValue, true, null);
   }
 
-  /** @param convertOperand false when the left side is a record property, which is never converted to the item type */
-  public static InListMembership build(final Object rightValue, final boolean convertOperand) {
+  /**
+   * @param convertOperand false when the left side is a record property, which is never converted to the item type
+   * @param database       the database the execution runs in, or null
+   */
+  public static InListMembership build(final Object rightValue, final boolean convertOperand, final Database database) {
     if (!(rightValue instanceof Collection) && (rightValue == null || !rightValue.getClass().isArray()))
       // Only the two re-readable shapes a constant list ever takes. A scalar right-hand side degrades to an
       // equality test anyway; a ResultSet or a bare Iterable is a one-shot cursor that indexing here would
       // consume out from under the linear evaluator; a Map's membership semantics are the evaluator's to define.
-      return new InListMembership(rightValue, null, KIND_NONE, false, convertOperand);
+      return new InListMembership(rightValue, null, KIND_NONE, false, convertOperand, database);
 
     final KeyCollector collector = new KeyCollector(new HashSet<>());
     for (final Object item : MultiValue.getMultiValueIterable(rightValue, false))
       if (!collector.add(item))
-        return new InListMembership(rightValue, null, KIND_NONE, false, convertOperand);
+        return new InListMembership(rightValue, null, KIND_NONE, false, convertOperand, database);
 
     if (collector.kind == KIND_NONE)
       // Empty, or nulls only: cheap either way, and the linear evaluator already answers both exactly.
-      return new InListMembership(rightValue, null, KIND_NONE, collector.containsNull, convertOperand);
+      return new InListMembership(rightValue, null, KIND_NONE, collector.containsNull, convertOperand, database);
 
-    return collector.toMembership(rightValue, convertOperand);
+    return collector.toMembership(rightValue, convertOperand, database);
   }
 
   /**
@@ -152,7 +159,7 @@ public final class InListMembership {
    * @return the probe, or {@code null} when the rows hold anything else (records, several columns, lists, mixed kinds), which only the
    * scan reads exactly
    */
-  public static InListMembership buildFromRows(final List<?> rows, final boolean convertOperand) {
+  public static InListMembership buildFromRows(final List<?> rows, final boolean convertOperand, final Database database) {
     final KeyCollector collector = new KeyCollector(HashSet.newHashSet(rows.size()));
     for (final Object item : rows) {
       if (!(item instanceof Result row))
@@ -164,7 +171,7 @@ public final class InListMembership {
 
     if (collector.kind == KIND_NONE)
       return null;
-    return collector.toMembership(rows, convertOperand);
+    return collector.toMembership(rows, convertOperand, database);
   }
 
   /** The keys of a list's items, gathered one item at a time; {@link #add} declines the first item no key can stand for. */
@@ -210,9 +217,9 @@ public final class InListMembership {
       return true;
     }
 
-    private InListMembership toMembership(final Object rightValue, final boolean convertOperand) {
+    private InListMembership toMembership(final Object rightValue, final boolean convertOperand, final Database database) {
       return new InListMembership(rightValue, keys, kind, containsNull, sortedFloats(narrowedDoubles), sortedFloats(floats),
-          convertOperand);
+          convertOperand, database);
     }
   }
 
@@ -235,7 +242,7 @@ public final class InListMembership {
       }
     }
     return InCondition.evaluateExpressionThreeValued(left, rightValue, convertOperand,
-        left == null || left instanceof String ? null : itemConversions());
+        left == null || left instanceof String ? null : itemConversions(), database);
   }
 
   private ConstantOperandConversion[] itemConversions() {

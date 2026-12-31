@@ -39,7 +39,6 @@ public class PostgresNetworkListener extends Thread {
   private final    AcceptFailureHandler   failureHandler = new AcceptFailureHandler("PSQL");
   private volatile MultiAddressServerSocket serverSocket;
   private volatile boolean                active          = true;
-  private final    int                    protocolVersion = -1;
   private final    PostgresSslHelper      sslHelper;
 
   public PostgresNetworkListener(final ArcadeDBServer server,
@@ -145,6 +144,11 @@ public class PostgresNetworkListener extends Thread {
     return socket != null ? String.valueOf(socket) : getName();
   }
 
+  /** The wire protocol version the server speaks, as announced in the startup log (issue #13773). */
+  static String protocolVersionLabel() {
+    return PostgresNetworkExecutor.PG_PROTOCOL_MAJOR + "." + PostgresNetworkExecutor.PG_PROTOCOL_MINOR;
+  }
+
   /**
    * Initialize a server socket for communicating with the client.
    *
@@ -160,7 +164,7 @@ public class PostgresNetworkListener extends Thread {
         if (serverSocket.getLocalPort() > 0) {
           LogManager.instance().log(this, Level.INFO,
               "Listening for incoming connections on $ANSI{green " + serverSocket + "} (protocol v."
-                  + protocolVersion + ", TLS: " + sslHelper.getTlsMode() + ")");
+                  + protocolVersionLabel() + ", TLS: " + sslHelper.getTlsMode() + ")");
 
           return;
         }

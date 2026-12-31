@@ -22,17 +22,20 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.LinkedVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
+import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.traversal.GraphTraverser;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
@@ -86,6 +89,11 @@ public class ShortestPathStep extends AbstractExecutionStep {
   private final String pathVariable;
   private final ShortestPathPattern pattern;
   private final BooleanExpression   pathPredicate;
+  // the variable of the pattern's variable-length relationship ([r:R*]): the list of the relationships of the path found (issue #13944)
+  private final String              relationshipVariable;
+  // which of the two variables the path predicate reads, so a candidate path builds only the values the predicate evaluates
+  private final boolean             predicateReadsPath;
+  private final boolean             predicateReadsRelationships;
 
   /**
    * Creates a shortest path step.
@@ -115,9 +123,44 @@ public class ShortestPathStep extends AbstractExecutionStep {
     this.targetVariable = targetVariable;
     this.pathVariable = pathVariable;
     this.pattern = pattern;
+    this.relationshipVariable = relationshipVariableOf(pattern);
+    final boolean hasPath = pathVariable != null && !pathVariable.isEmpty();
     // A MATCH ... WHERE of a SHORTEST 1 / ANY SHORTEST / ALL SHORTEST selector filters the paths the selector chose, where the
     // WHERE of a shortestPath() restricts the search (issue #13576)
-    this.pathPredicate = pathVariable == null || pathVariable.isEmpty() || pattern.isSelectorPrefix() ? null : pathPredicate;
+    this.pathPredicate = !hasPath && relationshipVariable == null || pattern.isSelectorPrefix() ? null : pathPredicate;
+    if (this.pathPredicate != null) {
+      final Set<String> read = WhereClause.collectVariables(this.pathPredicate);
+      // a predicate whose variables cannot be told (neither name found) is given both
+      final boolean readsPath = hasPath && read.contains(pathVariable);
+      final boolean readsRelationships = relationshipVariable != null && read.contains(relationshipVariable);
+      final boolean unknown = !readsPath && !readsRelationships;
+      this.predicateReadsPath = readsPath || unknown && hasPath;
+      this.predicateReadsRelationships = readsRelationships || unknown && relationshipVariable != null;
+    } else {
+      this.predicateReadsPath = false;
+      this.predicateReadsRelationships = false;
+    }
+  }
+
+  /** The variable of the variable-length relationship of {@code pattern}, or {@code null} when it names none. */
+  public static String relationshipVariableOf(final ShortestPathPattern pattern) {
+    return pattern != null && pattern.getRelationshipCount() == 1 && pattern.getRelationship(0).isVariableLength()
+        && pattern.getRelationship(0).getVariable() != null && !pattern.getRelationship(0).getVariable().isEmpty() ?
+        pattern.getRelationship(0).getVariable() : null;
+  }
+
+  /**
+   * {@link #relationshipVariableOf(ShortestPathPattern)}, refused when a clause before, or a pattern before in the same MATCH, already
+   * bound that name. The step binds it to the relationships of the path it finds, so it would silently replace the value bound before
+   * instead of being constrained by it; Neo4j refuses the query the same way (issue #13944).
+   */
+  public static String newRelationshipVariableOf(final ShortestPathPattern pattern, final Set<String> boundVariables,
+      final Set<String> matchVariables) {
+    final String variable = relationshipVariableOf(pattern);
+    if (variable != null && (boundVariables.contains(variable) || matchVariables.contains(variable)))
+      throw new CommandParsingException("VariableAlreadyBound: Variable '" + variable
+          + "' already declared, the relationship variable of shortestPath()/allShortestPaths() cannot refer to a bound variable");
+    return variable;
   }
 
   @Override
@@ -252,6 +295,9 @@ public class ShortestPathStep extends AbstractExecutionStep {
         if (pathVariable != null && !pathVariable.isEmpty()) {
           result.setProperty(pathVariable, TraversalPath.ofWalk(path));
         }
+        // [r:R*] names the relationships of the path, in path order, as a list
+        if (relationshipVariable != null)
+          result.setProperty(relationshipVariable, relationshipsOf(path));
         return result;
       }
 
@@ -427,7 +473,7 @@ public class ShortestPathStep extends AbstractExecutionStep {
       for (final Vertex v : currentLayer) {
         final RID vRid = v.getIdentity();
         // The incoming side of a unidirectional edge type comes from the query's lookup (issue #8625)
-        for (final Iterator<Vertex> neighbors = IncomingEdgeLookup.getVertices(context, v, direction, typesArray);
+        for (final Iterator<Vertex> neighbors = IncomingEdgeLookup.getVerticesOfPath(context, v, direction, typesArray);
             neighbors.hasNext(); ) {
           final Vertex neighbor = neighbors.next();
           final RID neighborRid = neighbor.getIdentity();
@@ -584,8 +630,19 @@ public class ShortestPathStep extends AbstractExecutionStep {
   }
 
   private boolean passes(final ResultInternal evalRow, final List<Object> path, final CommandContext context) {
-    evalRow.setProperty(pathVariable, TraversalPath.ofWalk(path));
+    if (predicateReadsPath)
+      evalRow.setProperty(pathVariable, TraversalPath.ofWalk(path));
+    if (predicateReadsRelationships)
+      evalRow.setProperty(relationshipVariable, relationshipsOf(path));
     return pathPredicate.evaluate(evalRow, context);
+  }
+
+  /** The relationships of a walk (vertex, edge, vertex, ...), the elements at its odd indexes, in path order. */
+  private static List<Object> relationshipsOf(final List<Object> path) {
+    final List<Object> relationships = new ArrayList<>(path.size() / 2);
+    for (int i = 1; i < path.size(); i += 2)
+      relationships.add(path.get(i));
+    return relationships;
   }
 
   private static Vertex.DIRECTION reverse(final Vertex.DIRECTION direction) {
@@ -649,7 +706,7 @@ public class ShortestPathStep extends AbstractExecutionStep {
       final Deque<Vertex> next = new ArrayDeque<>();
       for (final Vertex v : frontier) {
         for (final Vertex.DIRECTION dir : directions) {
-          for (final Iterator<Edge> edges = IncomingEdgeLookup.getEdges(context, v, dir, typesArray); edges.hasNext(); ) {
+          for (final Iterator<Edge> edges = IncomingEdgeLookup.getEdgesOfPath(context, v, dir, typesArray); edges.hasNext(); ) {
             final Edge edge = edges.next();
             if (constraint != null && !constraint.matches(edge))
               continue;
@@ -789,7 +846,7 @@ public class ShortestPathStep extends AbstractExecutionStep {
       while (directionIndex[level] < directions.length) {
         Iterator<Edge> cursor = cursors[level];
         if (cursor == null) {
-          cursor = IncomingEdgeLookup.getEdges(context, vertices[level], directions[directionIndex[level]], typesArray);
+          cursor = IncomingEdgeLookup.getEdgesOfPath(context, vertices[level], directions[directionIndex[level]], typesArray);
           cursors[level] = cursor;
         }
         // An undirected walk meets a self-loop on both of its lists: it is one relationship, so it is taken from the outgoing one only
@@ -1004,7 +1061,7 @@ public class ShortestPathStep extends AbstractExecutionStep {
       final Deque<Vertex> next = new ArrayDeque<>();
       for (final Vertex v : frontier) {
         for (final Vertex.DIRECTION dir : directions) {
-          for (final Iterator<Edge> edges = IncomingEdgeLookup.getEdges(context, v, dir, typesArray); edges.hasNext(); ) {
+          for (final Iterator<Edge> edges = IncomingEdgeLookup.getEdgesOfPath(context, v, dir, typesArray); edges.hasNext(); ) {
             final Edge edge = edges.next();
             if (!constraint.matches(edge))
               continue;
@@ -1122,7 +1179,7 @@ public class ShortestPathStep extends AbstractExecutionStep {
       for (final Vertex v : currentLayer) {
         final RID vRid = v.getIdentity();
         for (final Vertex.DIRECTION dir : directions) {
-          for (final Iterator<Edge> edges = IncomingEdgeLookup.getEdges(context, v, dir, typesArray); edges.hasNext(); ) {
+          for (final Iterator<Edge> edges = IncomingEdgeLookup.getEdgesOfPath(context, v, dir, typesArray); edges.hasNext(); ) {
             final Edge edge = edges.next();
             if (!constraint.matches(edge))
               continue;
@@ -1537,7 +1594,7 @@ public class ShortestPathStep extends AbstractExecutionStep {
 
     for (final Vertex.DIRECTION dir : expandDirections(direction)) {
       final boolean incomingSideMissing = dir == Vertex.DIRECTION.IN
-          && IncomingEdgeLookup.isIncomingSideMissing(from.getDatabase().getSchema(), dir, typesArray);
+          && (from instanceof LinkedVertex || IncomingEdgeLookup.isIncomingSideMissing(from.getDatabase().getSchema(), dir, typesArray));
 
       final Iterator<Edge> connecting;
       if (from instanceof VertexInternal internal)

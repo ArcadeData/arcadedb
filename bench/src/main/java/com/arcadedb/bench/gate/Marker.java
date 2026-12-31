@@ -69,10 +69,12 @@ public final class Marker {
       { "worseRunId", "wi" }, { "worseBench", "wc" }, { "worseStatus", "ws" }, { "worseMedian", "wm" }, { "worseChange", "wx" },
       { "worseBand", "wn" }, //
       { "lastRun", "lr" }, { "lastStatus", "ls" }, { "lastMedian", "lm" }, { "lastChange", "lx" }, { "lastBand", "ln" },
-      { "streak", "k" }, { "recovered", "v" } };
+      { "streak", "k" }, { "recovered", "v" }, //
+      { "baseRuns", "bn" } };
   private static final int[]      KINDS  = { SHARED, SHARED, SHARED, TEXT, NUMBER, NUMBER, TEXT, TEXT, FLAG, //
       SHARED, SHARED, TEXT, NUMBER, NUMBER, NUMBER, //
-      SHARED, TEXT, NUMBER, NUMBER, NUMBER, NUMBER, FLAG };
+      SHARED, TEXT, NUMBER, NUMBER, NUMBER, NUMBER, FLAG, //
+      NUMBER };
 
   private static final Map<String, Integer> BY_NAME = new HashMap<>();
   private static final Map<String, Integer> BY_KEY  = new HashMap<>();

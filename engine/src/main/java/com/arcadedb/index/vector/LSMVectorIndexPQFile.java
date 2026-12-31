@@ -18,12 +18,12 @@
  */
 package com.arcadedb.index.vector;
 
+import com.arcadedb.engine.FileManager;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.utility.FileUtils;
 import io.github.jbellis.jvector.disk.RandomAccessReader;
 import io.github.jbellis.jvector.disk.SimpleMappedReader;
-import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
 
@@ -75,7 +75,7 @@ public class LSMVectorIndexPQFile {
   static final long CODEBOOK_STATS_MAGIC = 0x5051434F44454231L; // "PQCODEB1"
   static final int  CODEBOOK_STATS_BYTES = 24;
 
-  private final Path pqFilePath;
+  private volatile Path pqFilePath;
 
   /**
    * What a codebook was trained on, which decides whether a rebuild may keep it (issue #10847).
@@ -113,6 +113,31 @@ public class LSMVectorIndexPQFile {
    */
   public LSMVectorIndexPQFile(final String indexFilePath) {
     this.pqFilePath = Path.of(indexFilePath + "." + FILE_EXT);
+  }
+
+  /**
+   * Follows the data file of the index to the name a compaction gave it: the file moves to the PQ path of {@code indexFilePath},
+   * when there is one, and the handler keeps what it has loaded. An open looks for the PQ under the name of the data file it
+   * finds, so a PQ left under the name of the file the compaction replaced was never found again: the first open after the
+   * compaction rebuilt the graph and trained a new codebook for want of it, and the file stayed on the disk for good.
+   * <p>
+   * A move that fails leaves the handler and the file where they were, which is what they did before the compaction.
+   *
+   * @param indexFilePath base path of the data file the index now writes, as the constructor takes it
+   */
+  public void relocate(final String indexFilePath) {
+    final Path source = pqFilePath;
+    final Path target = Path.of(indexFilePath + "." + FILE_EXT);
+    if (source.equals(target))
+      return;
+    try {
+      if (Files.exists(source))
+        FileUtils.publishAtomically(source, target, true);
+      pqFilePath = target;
+      deleteLeftoverTemporariesOf(source);
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING, "Could not move the PQ file %s to %s: %s", source, target, e.getMessage());
+    }
   }
 
   /**
@@ -232,10 +257,10 @@ public class LSMVectorIndexPQFile {
 
       // Write using JVector's native serialization with IndexWriter
       try (SimpleFileIndexWriter writer = new SimpleFileIndexWriter(temporary)) {
-        // Write ProductQuantization codebook first
-        pq.write(writer, OnDiskGraphIndex.CURRENT_VERSION);
-        // Write encoded vectors
-        vectors.write(writer, OnDiskGraphIndex.CURRENT_VERSION);
+        // Write ProductQuantization codebook first, then the encoded vectors, in the format the graph file is written in:
+        // pinned, never the library's current one (issue #15575)
+        pq.write(writer, LSMVectorIndexGraphFile.JVECTOR_FORMAT_VERSION);
+        vectors.write(writer, LSMVectorIndexGraphFile.JVECTOR_FORMAT_VERSION);
         // Before the identity, which stays the last 16 bytes of the file
         if (stats != null) {
           writer.writeLong(CODEBOOK_STATS_MAGIC);
@@ -412,7 +437,21 @@ public class LSMVectorIndexPQFile {
     }
   }
 
+  /**
+   * Deletes the PQ file of an index that is being dropped: in a schema change only once the schema without the index is on disk (issue
+   * #14339). The temporaries hold nothing an open reads, and go at once.
+   */
+  void drop(final FileManager fileManager) throws IOException {
+    deleteLeftoverTemporaries();
+    clearPQCache();
+    fileManager.deleteSideFile(pqFilePath);
+  }
+
   private void deleteLeftoverTemporaries() {
+    deleteLeftoverTemporariesOf(pqFilePath);
+  }
+
+  private void deleteLeftoverTemporariesOf(final Path pqFilePath) {
     final Path parent = pqFilePath.getParent();
     if (parent == null || !Files.isDirectory(parent))
       return;

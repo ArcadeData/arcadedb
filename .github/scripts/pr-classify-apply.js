@@ -41,6 +41,7 @@
 // Tested by .github/scripts/tests/test-pr-workflow-scripts.js.
 
 const fs = require("fs");
+const path = require("path");
 const {
   logSafe,
   SEVERITY_LEVELS,
@@ -218,6 +219,80 @@ const sanitizeReview = (text, prShas) => {
   return { text: out.slice(0, PR_REVIEW_LIMIT), redactions };
 };
 
+// The review of a PR whose head branch matches WITHHOLD_HEAD_REF (a regular expression, set as a repository variable; unset means
+// no branch) says what the code does and not why it matters: a line that names the purpose of the change is replaced by a neutral
+// one. The marker, the labels and every other line are untouched, so review-pr and resolve-issues read it as before. Only a branch
+// of this repository counts: a fork can name its branch anything.
+const withholdPattern = () => {
+  const text = String(process.env.WITHHOLD_HEAD_REF ?? "").trim();
+  if (!text || text.length > 200) return null;
+  try {
+    return new RegExp(text);
+  } catch {
+    return null;
+  }
+};
+const PURPOSE_WORDS = new RegExp(
+  [
+    "ghsa-", "cve-\\d", "cwe-\\d", "vulnerab", "exploit", "attack", "malicious", "embargo", "injection", "traversal", "ssrf", "csrf",
+    "xss", "bypass", "escalat", "remote code", "arbitrary (code|file|command)", "denial.of.service", "proof.of.concept",
+    "security (fix|issue|bug|flaw|hole|patch)", "advisory", "forg(e|ed|es|ing)\\b", "permission gap", "privilege", "unauthori[sz]ed",
+    "spoof", "hijack", "weakness", "rebinding", "toctou", "(information|data|existence|side.channel) leak", "leaks? (information|data)",
+    "untrusted", "crafted", "hostile", "exhaust", "out.?of.?memory", "\\boom\\b", "(may|can) ?not (read|see|access)",
+    "could (make|let|allow)", "security architecture",
+  ].join("|"),
+  "i",
+);
+const WITHHELD_LINE = "- (line withheld: it names the purpose of the change; read the diff)";
+
+/** `text` without the lines that name the purpose of the change, and how many lines that was. */
+const withholdPurpose = (text) => {
+  let withheld = 0;
+  const out = String(text ?? "")
+    .split("\n")
+    .map((line) => {
+      // A line saveDecision left out already still counts, so the comment says how many are missing
+      if (line !== WITHHELD_LINE && !PURPOSE_WORDS.test(line)) return line;
+      withheld++;
+      return WITHHELD_LINE;
+    });
+  return { text: out.join("\n"), withheld };
+};
+
+/** Whether the review of `pr` is limited to what the code does: its head branch matches and is in `repository` (owner/name). */
+const isLimited = (pr, repository) =>
+  !!withholdPattern()?.test(String(pr?.head?.ref ?? "")) && pr?.head?.repo?.full_name === repository;
+
+// The result file holds the whole conversation of the model, with the files it read.
+const MAX_EXECUTION_BYTES = 256 * 1024 * 1024;
+
+/**
+ * The last step of the classify job: writes the model's decision to DECISION_FILE and returns whether there was one. It reads
+ * EXECUTION_FILE, the result file of the action, because the runner prints a value passed to a step in the public log. The
+ * artifact of the decision is public too, so the lines that name the purpose of the change are left out here already, unless
+ * WITHHOLD is "false". Nothing of the content is logged, not even on an error, and parseDecision validates it later.
+ */
+const saveDecision = ({ EXECUTION_FILE: from, DECISION_FILE: to, WITHHOLD: withhold }) => {
+  try {
+    if (!from || !to || fs.statSync(from).size > MAX_EXECUTION_BYTES) return false;
+    const messages = JSON.parse(fs.readFileSync(from, "utf8"));
+    const decision = messages.filter((m) => m?.type === "result").pop()?.structured_output;
+    if (!decision || typeof decision !== "object" || Array.isArray(decision)) return false;
+    const saved = { ...decision };
+    if (withhold !== "false") {
+      if (typeof saved.review === "string") saved.review = withholdPurpose(saved.review).text;
+      // One line in the comment, so it is judged as one line
+      if (typeof saved.security_reason === "string")
+        saved.security_reason = withholdPurpose(saved.security_reason.replace(/\s+/g, " ").trim()).text;
+    }
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.writeFileSync(to, JSON.stringify(saved));
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 /** The first line of the comment, the one review-pr and resolve-issues parse. */
 const markerLine = (sha, verdict) => `${PR_MARKER_PREFIX} sha=${sha} verdict=${verdict} -->`;
 
@@ -249,6 +324,7 @@ const apply = async ({ github, context, core }) => {
     areas: "-",
     link: "-",
     redacted: 0,
+    withheld: 0,
   };
   const audit = (action) =>
     core.info(
@@ -268,8 +344,10 @@ const apply = async ({ github, context, core }) => {
   }
 
   // A newer push owns the new head, and its own run will label and comment.
+  let limited = false;
   try {
     const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+    limited = isLimited(pr, `${owner}/${repo}`);
     if (pr?.head?.sha !== headSha) {
       audit("moved");
       return;
@@ -391,13 +469,18 @@ const apply = async ({ github, context, core }) => {
         prShas,
       );
       state.redacted += reason.redactions;
-      lines.push(`**Security concern**: ${reason.text}`, "");
+      const concern = limited ? withholdPurpose(reason.text) : { text: reason.text, withheld: 0 };
+      state.withheld += concern.withheld;
+      lines.push(`**Security concern**: ${concern.text}`, "");
     }
     const review = sanitizeReview(decision.review, prShas);
     state.redacted += review.redactions;
-    lines.push(review.text);
+    const shown = limited ? withholdPurpose(review.text) : { text: review.text, withheld: 0 };
+    state.withheld += shown.withheld;
+    lines.push(shown.text);
   }
   if (state.redacted > 0) lines.push("", `_${state.redacted} value(s) redacted._`);
+  if (state.withheld > 0) lines.push("", `_${state.withheld} line(s) withheld: on this branch the review is limited to what the code does._`);
   const body = lines.join("\n");
 
   if (dryRun) {
@@ -456,4 +539,7 @@ module.exports.readDecision = readDecision;
 module.exports.noDecisionReason = noDecisionReason;
 module.exports.sanitizeReview = sanitizeReview;
 module.exports.markerLine = markerLine;
+module.exports.withholdPurpose = withholdPurpose;
+module.exports.isLimited = isLimited;
+module.exports.saveDecision = saveDecision;
 module.exports.isArea = isArea;

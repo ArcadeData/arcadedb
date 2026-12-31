@@ -48,6 +48,8 @@ public final class GroupedAggregationResult {
    * the shard count times this.
    */
   static final long MAX_FLAT_SLOTS = 2_000_000L;
+  /** What a group takes beside its tag values and its buckets: its entry, its key and its result object. */
+  private static final int GROUP_BYTES = 256;
 
   private final List<MultiColumnAggregationRequest>         requests;
   private final long                                        firstBucket;
@@ -58,6 +60,7 @@ public final class GroupedAggregationResult {
   private final Map<GroupKey, MultiColumnAggregationResult> groups = new LinkedHashMap<>();
   private final GroupKey                                    probe  = new GroupKey();
   private       int                                         bucketCeiling;
+  private       TimeSeriesReadBounds.Account                account;
 
   /**
    * @param window the number of buckets of the query window, {@code 0} when it is unknown or the query is not bucketed
@@ -113,10 +116,14 @@ public final class GroupedAggregationResult {
   MultiColumnAggregationResult groupFor(final String[] values) {
     MultiColumnAggregationResult result = groups.get(probe.set(values));
     if (result == null) {
+      if (account != null)
+        // The group itself; its buckets are charged as they are created
+        account.chargeValue(values, GROUP_BYTES);
       // Flat only while the groups so far still fit the slot budget; the first group to cross it, and every later one, is map mode
       result = window > 0 && (long) (groups.size() + 1) * window <= MAX_FLAT_SLOTS
           ? new MultiColumnAggregationResult(requests, firstBucket, bucketIntervalMs, window, exact)
           : new MultiColumnAggregationResult(requests, exact);
+      result.setReadAccount(account);
       groups.put(new GroupKey().set(values.clone()), result);
     }
     return result;
@@ -151,6 +158,15 @@ public final class GroupedAggregationResult {
   /** See {@link MultiColumnAggregationResult#setBucketCeiling(int)}: the ceiling bounds the rows of the whole answer. */
   void setBucketCeiling(final int bucketCeiling) {
     this.bucketCeiling = bucketCeiling;
+  }
+
+  /** See {@link MultiColumnAggregationResult#setReadAccount}: the groups and the buckets of every one of them go to one account. */
+  void setReadAccount(final TimeSeriesReadBounds.Account account) {
+    this.account = account;
+  }
+
+  TimeSeriesReadBounds.Account getReadAccount() {
+    return account;
   }
 
   boolean isOverBucketCeiling() {

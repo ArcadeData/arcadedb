@@ -25,14 +25,17 @@ import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.ComponentFactory;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
+import com.arcadedb.engine.PageApplyListener;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.schema.Type;
+import com.arcadedb.utility.FailPoints;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -83,7 +86,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-public class TimeSeriesBucket extends PaginatedComponent {
+public class TimeSeriesBucket extends PaginatedComponent implements PageApplyListener {
 
   public static final  String BUCKET_EXT       = "tstb";
   public static final  int    MAX_STRING_BYTES = 256;
@@ -301,11 +304,17 @@ public class TimeSeriesBucket extends PaginatedComponent {
     super.rename(newComponentName);
     try {
       final String directory = database.getDatabasePath() + File.separator;
+      // LISTED BEFORE IT MOVES, AS THE COMPONENT WAS (ISSUE #15775). NOTHING TO LIST FOR A SHARD THAT NEVER SEALED A BLOCK
+      final File sealedFile = new File(directory + oldComponentName + TimeSeriesSealedStore.FILE_EXTENSION);
+      if (sealedFile.exists())
+        database.getSchema().getEmbedded()
+            .journalFileRename(sealedFile.toPath(), Path.of(directory + newComponentName + TimeSeriesSealedStore.FILE_EXTENSION));
       final TimeSeriesSealedStore store = sealedStore;
       if (store != null)
         store.rename(directory + newComponentName);
       else
         TimeSeriesSealedStore.renameFile(directory + oldComponentName, directory + newComponentName);
+      FailPoints.hit(FailPoints.TYPE_RENAME_AFTER_FILE_MOVED);
     } catch (final IOException | RuntimeException e) {
       try {
         super.rename(oldComponentName);
@@ -609,6 +618,16 @@ public class TimeSeriesBucket extends PaginatedComponent {
    */
   public List<Object[]> scanRange(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final AggregationMetrics metrics) throws IOException {
+    return scanRange(fromTs, toTs, columnIndices, tagFilter, metrics, null);
+  }
+
+  /**
+   * Same as above, with every row it holds added to {@code account} as it is read.
+   *
+   * @param account may be {@code null}, which charges nothing and never ends the scan
+   */
+  List<Object[]> scanRange(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account) throws IOException {
     final List<Object[]> results = new ArrayList<>();
     final int dataPageCount = getDataPageCount();
 
@@ -620,6 +639,8 @@ public class TimeSeriesBucket extends PaginatedComponent {
       return results;
 
     for (int pageNum = 1; pageNum <= dataPageCount; pageNum++) {
+      if (account != null)
+        account.check();
       final BasePage page = database.getTransaction().getPage(new PageId(database, fileId, pageNum), pageSize);
 
       final int sampleCount = page.readShort(DATA_SAMPLE_COUNT_OFFSET) & 0xFFFF;
@@ -656,6 +677,8 @@ public class TimeSeriesBucket extends PaginatedComponent {
           continue;
 
         final Object[] sample = readRow(page, rowOffset, columnIndices);
+        if (account != null)
+          account.add(sample);
         results.add(sample);
         materialized++;
       }
@@ -688,6 +711,16 @@ public class TimeSeriesBucket extends PaginatedComponent {
    */
   public List<Object[]> scanRangeDescending(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final int limit, final AggregationMetrics metrics) throws IOException {
+    return scanRangeDescending(fromTs, toTs, columnIndices, tagFilter, limit, metrics, null);
+  }
+
+  /**
+   * Same as above, with every row it holds added to {@code account} as it is read.
+   *
+   * @param account may be {@code null}, which charges nothing and never ends the scan
+   */
+  List<Object[]> scanRangeDescending(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final int limit, final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account) throws IOException {
     final int need = limit > 0 ? limit : Integer.MAX_VALUE;
     final int dataPageCount = getDataPageCount();
 
@@ -712,6 +745,8 @@ public class TimeSeriesBucket extends PaginatedComponent {
     int held = 0;
 
     for (int pageNum = dataPageCount; pageNum >= 1; pageNum--) {
+      if (account != null)
+        account.check();
       final BasePage page = database.getTransaction().getPage(new PageId(database, fileId, pageNum), pageSize);
 
       final int sampleCount = page.readShort(DATA_SAMPLE_COUNT_OFFSET) & 0xFFFF;
@@ -759,6 +794,9 @@ public class TimeSeriesBucket extends PaginatedComponent {
           continue;
 
         final Object[] materialized = readRow(page, rowOffset, columnIndices);
+        // Once the limit is reached a row takes the place of another one, and what is held stays the same
+        if (account != null && held < need)
+          account.add(materialized);
         if (metrics != null)
           metrics.addMaterializedRows(1);
 
@@ -803,6 +841,16 @@ public class TimeSeriesBucket extends PaginatedComponent {
    */
   public List<Object[]> scanRangeAscending(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final int limit, final AggregationMetrics metrics) throws IOException {
+    return scanRangeAscending(fromTs, toTs, columnIndices, tagFilter, limit, metrics, null);
+  }
+
+  /**
+   * Same as above, with every row it holds added to {@code account} as it is read.
+   *
+   * @param account may be {@code null}, which charges nothing and never ends the scan
+   */
+  List<Object[]> scanRangeAscending(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final int limit, final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account) throws IOException {
     final int need = limit > 0 ? limit : Integer.MAX_VALUE;
     final int dataPageCount = getDataPageCount();
 
@@ -827,6 +875,8 @@ public class TimeSeriesBucket extends PaginatedComponent {
     int held = 0;
 
     for (int pageNum = 1; pageNum <= dataPageCount; pageNum++) {
+      if (account != null)
+        account.check();
       final BasePage page = database.getTransaction().getPage(new PageId(database, fileId, pageNum), pageSize);
 
       final int sampleCount = page.readShort(DATA_SAMPLE_COUNT_OFFSET) & 0xFFFF;
@@ -872,6 +922,9 @@ public class TimeSeriesBucket extends PaginatedComponent {
           continue;
 
         final Object[] materialized = readRow(page, rowOffset, columnIndices);
+        // Once the limit is reached a row takes the place of another one, and what is held stays the same
+        if (account != null && held < need)
+          account.add(materialized);
         if (metrics != null)
           metrics.addMaterializedRows(1);
 
@@ -1069,11 +1122,21 @@ public class TimeSeriesBucket extends PaginatedComponent {
     return true;
   }
 
+  @Override
+  public PageApplyListener getPageApplyListener() {
+    return this;
+  }
+
   /**
-   * Returns the tag summary of the page, building and caching it when the cached one is missing or describes
-   * another image of the page. {@code null} for a page modified by the current transaction: its version only moves
-   * at commit, so neither a cached summary nor one built from it could be told apart from the committed image.
+   * A replay can rewrite a page at its SAME version (a torn-write repair), so a tag summary cached for that version may describe bytes the
+   * page no longer holds (issue #8574). A newer version needs nothing: the summary is keyed on the version it was built from.
    */
+  @Override
+  public void pageApplied(final MutablePage page, final boolean sameVersion) {
+    if (sameVersion)
+      invalidatePageTagSummary(page.getPageId().getPageNumber());
+  }
+
   /**
    * Drops the cached tag summary of one data page. Called when the page is rewritten outside a transaction of this
    * process, by WAL recovery or HA replay: a torn-write repair rewrites a page at the version it already had, which
@@ -1088,6 +1151,11 @@ public class TimeSeriesBucket extends PaginatedComponent {
       cache[pageNum] = null;
   }
 
+  /**
+   * Returns the tag summary of the page, building and caching it when the cached one is missing or describes
+   * another image of the page. {@code null} for a page modified by the current transaction: its version only moves
+   * at commit, so neither a cached summary nor one built from it could be told apart from the committed image.
+   */
   private PageTagSummary pageTagSummary(final BasePage page, final int pageNum, final int sampleCount, final long generation) {
     if (page instanceof MutablePage)
       return null;
@@ -1783,7 +1851,7 @@ public class TimeSeriesBucket extends PaginatedComponent {
     final List<String> problems = new ArrayList<>();
     final List<String> repairs = new ArrayList<>();
 
-    final long fileSize = file.getSize();
+    final long fileSize = file.getSizeBetweenAppends();
     if (fileSize % pageSize != 0)
       problems.add("the file is " + fileSize + " bytes, which is not a whole number of " + pageSize
           + "-byte pages: it was written at a different page size, or its tail was truncated");

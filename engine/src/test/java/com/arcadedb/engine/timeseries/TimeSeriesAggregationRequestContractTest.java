@@ -92,7 +92,7 @@ class TimeSeriesAggregationRequestContractTest extends TestHelper {
 
   @Test
   void anEmptyAggregationRequestListIsRefused() {
-    assertThatThrownBy(() -> TimeSeriesGateway.requireAggregationRequests(0, "aggregation.requests"))
+    assertThatThrownBy(() -> TimeSeriesGateway.requireAggregationRequests(0, COLUMNS, "aggregation.requests"))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("aggregation.requests")
         .hasMessageContaining("at least one");
@@ -101,8 +101,18 @@ class TimeSeriesAggregationRequestContractTest extends TestHelper {
   // #7675
   @Test
   void oneOrMoreAggregationRequestsAreAccepted() {
-    TimeSeriesGateway.requireAggregationRequests(1, "aggregation.requests");
-    TimeSeriesGateway.requireAggregationRequests(5, "aggregation.requests");
+    TimeSeriesGateway.requireAggregationRequests(1, COLUMNS, "aggregation.requests");
+    TimeSeriesGateway.requireAggregationRequests(5, COLUMNS, "aggregation.requests");
+  }
+
+  @Test
+  void asManyAggregationRequestsAsTheTypeHasAreAcceptedAndNoMore() {
+    final int maximum = COLUMNS.size() * AggregationType.values().length;
+    TimeSeriesGateway.requireAggregationRequests(maximum, COLUMNS, "aggregation.requests");
+    assertThatThrownBy(() -> TimeSeriesGateway.requireAggregationRequests(maximum + 1, COLUMNS, "aggregation.requests"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("'aggregation.requests' must name at most " + maximum)
+        .hasMessageContaining("received " + (maximum + 1));
   }
 
   // #7675

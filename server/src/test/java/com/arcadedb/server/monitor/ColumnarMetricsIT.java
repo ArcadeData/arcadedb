@@ -132,8 +132,16 @@ class ColumnarMetricsIT extends BaseGraphServerTest {
     final LocalDatabase closed = local();
     closed.close();
 
-    eventually(() -> assertThat(metersOfDatabase()).isEmpty());
-    assertThat(closed.isOpen()).isFalse();
+    eventually(() -> {
+      // asked of the registry too: a reopen registers a new instance, and the one closed here stays closed (issue #16322)
+      // both read before either is asserted: a failure tells the two of them, whichever assertion it stops at
+      final boolean openInRegistry = openInRegistry();
+      final List<String> metersLeft = describe(metersOfDatabase());
+      assertThat(closed.isOpen()).as("the instance closed by the test").isFalse();
+      assertThat(openInRegistry).as("whether the registry of the server holds the database open (meters left: %s)", metersLeft)
+          .isFalse();
+      assertThat(metersLeft).as("the meters left for the closed database (open in the registry: %s)", openInRegistry).isEmpty();
+    });
     assertThatThrownBy(() -> server.getDatabase(getDatabaseName(), false, false)).isInstanceOf(RuntimeException.class);
 
     server.removeDatabase(getDatabaseName());
@@ -391,6 +399,20 @@ class ColumnarMetricsIT extends BaseGraphServerTest {
       if (tags[i].equals("database"))
         return true;
     return false;
+  }
+
+  /** Whether the registry of the server holds the database open, asked without opening it. */
+  private boolean openInRegistry() {
+    try {
+      return getServer(0).getDatabase(getDatabaseName(), false, false).isOpen();
+    } catch (final RuntimeException e) {
+      return false;
+    }
+  }
+
+  /** The meters by name and tags: a failure then says which series are left, not only their kinds. */
+  private static List<String> describe(final List<Meter> meters) {
+    return meters.stream().map(m -> m.getId().getName() + m.getId().getTags()).sorted().toList();
   }
 
   private List<Meter> metersOfDatabase() {

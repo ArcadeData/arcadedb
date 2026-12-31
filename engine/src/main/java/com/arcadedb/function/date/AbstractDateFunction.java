@@ -75,19 +75,32 @@ public abstract class AbstractDateFunction implements StatelessFunction {
       return ((Date) timestamp).getTime();
     }
     if (timestamp instanceof Instant) {
-      return ((Instant) timestamp).toEpochMilli();
+      return epochMillis((Instant) timestamp);
     }
     if (timestamp instanceof ZonedDateTime) {
-      return ((ZonedDateTime) timestamp).toInstant().toEpochMilli();
+      return epochMillis(((ZonedDateTime) timestamp).toInstant());
     }
     if (timestamp instanceof LocalDateTime) {
-      return ((LocalDateTime) timestamp).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+      return epochMillis(((LocalDateTime) timestamp).atZone(ZoneId.systemDefault()).toInstant());
     }
     // Try parsing as string
     try {
       return Long.parseLong(timestamp.toString());
     } catch (final NumberFormatException e) {
       throw new IllegalArgumentException("Cannot convert to timestamp: " + timestamp);
+    }
+  }
+
+  /**
+   * The milliseconds since the epoch of {@code instant}. A datetime past about year 292278994 has none that a long holds, and
+   * {@link Instant#toEpochMilli()} threw a bare ArithmeticException for it, a server fault for the caller's value (issue #14882).
+   */
+  protected long epochMillis(final Instant instant) {
+    try {
+      return instant.toEpochMilli();
+    } catch (final ArithmeticException e) {
+      throw new IllegalArgumentException(getName() + "() cannot represent " + instant
+          + " as milliseconds since the epoch: it is out of the range of a timestamp", e);
     }
   }
 

@@ -20,6 +20,7 @@ package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.TypeIndex;
@@ -469,6 +470,30 @@ class TypeRenameComponentNamingTest extends TestHelper {
 
     assertThat(database.getSchema().existsType(newName)).as("type survives reopen").isTrue();
     assertThat(database.countType(newName, true)).as("records survive reopen").isEqualTo((long) records);
+  }
+
+  /** The schema keeps the names a file carried before each rename, across a reopen (issue #14585). */
+  @Test
+  void theNamesAFileCarriedBeforeARenameSurviveAReopen() {
+    createVertexTypeWithRecords("First", 10);
+    final int fileId = database.getSchema().getType("First").getBuckets(false).getFirst().getFileId();
+    final String firstFileName = fileName(fileId);
+
+    database.getSchema().getType("First").rename("Second");
+    final String secondFileName = fileName(fileId);
+    database.getSchema().getType("Second").rename("Third");
+    final String written = database.getSchema().getEmbedded().toJSON().getJSONObject(LocalSchema.FORMER_FILE_NAMES).toString();
+    reopen();
+
+    final LocalSchema schema = database.getSchema().getEmbedded();
+    assertThat(schema.isFormerFileName(fileId, firstFileName)).isTrue();
+    assertThat(schema.isFormerFileName(fileId, secondFileName)).isTrue();
+    assertThat(schema.isFormerFileName(fileId, fileName(fileId))).as("the name it has now").isFalse();
+    assertThat(schema.toJSON().getJSONObject(LocalSchema.FORMER_FILE_NAMES).toString()).isEqualTo(written);
+  }
+
+  private String fileName(final int fileId) {
+    return ((DatabaseInternal) database).getFileManager().getFile(fileId).getFileName();
   }
 
   /**

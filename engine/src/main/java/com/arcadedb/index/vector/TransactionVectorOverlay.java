@@ -315,6 +315,21 @@ final class TransactionVectorOverlay {
   }
 
   /**
+   * How many of this transaction's rows are of a member of {@code rids} (issue #13149), counted up to {@code cap}: the rows a
+   * search restricted to {@code rids} can return from the transaction's own writes.
+   */
+  int pendingCountIn(final Set<RID> rids, final int cap) {
+    int count = 0;
+    for (final DeltaVectorEntry entry : pending) {
+      if (count >= cap)
+        break;
+      if (rids.contains(entry.rid))
+        count++;
+    }
+    return count;
+  }
+
+  /**
    * {@code committedDelta} with this transaction's view applied: its superseded rows dropped, its pending rows
    * appended. Returns the argument itself - no copy - when the overlay changes nothing about it, which is the case
    * whenever the transaction has only written rows the buffer never held.

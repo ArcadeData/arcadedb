@@ -56,7 +56,10 @@ public class CypherSubstringFunction implements StatelessFunction {
     // cast's ClassCastException, which used to escape as HTTP 500. Same treatment as the numeric family (#5484).
     // Issue #10850: a whole number or a type error - intValue() read 1.9 as 1 and 3000000000 as a negative start
     final long start = CypherFunctionHelper.requireWholeNumberArgument(args[1], getName(), "start");
-    if (start < 0)
+    // Issue #14089: every slice of the empty text is the empty text, so a negative start or length is refused only on a text with
+    // content, as Neo4j does. The arguments are still type-checked and a null one still answers null.
+    final boolean empty = str.isEmpty();
+    if (start < 0 && !empty)
       // Invalid user-supplied argument value: surface as a client error (HTTP 400), matching left()/right().
       // CommandSemanticException extends CommandParsingException, which the HTTP handler maps to 400. See issue #5793/#5296.
       throw new CommandSemanticException("substring(): negative start index is not supported: " + start);
@@ -67,10 +70,14 @@ public class CypherSubstringFunction implements StatelessFunction {
       return null;
     if (args.length == 3) {
       final long length = CypherFunctionHelper.requireWholeNumberArgument(args[2], getName(), "length");
+      if (empty)
+        return str;
       if (length < 0)
         throw new CommandSemanticException("substring(): negative length is not supported: " + length);
       return CypherFunctionHelper.substringCodePoints(str, startCodePoint(start), length);
     }
+    if (empty)
+      return str;
     return CypherFunctionHelper.substringCodePoints(str, startCodePoint(start), Long.MAX_VALUE);
   }
 

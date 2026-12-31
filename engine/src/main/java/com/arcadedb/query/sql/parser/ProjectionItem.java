@@ -39,6 +39,12 @@ public class ProjectionItem extends SimpleNode {
   public Expression       expression;
   public Boolean          aggregate;
   public NestedProjection nestedProjection;
+  /**
+   * Set by the planner alone, on an item it adds to read back a column an earlier projection of the same plan wrote: the value is the
+   * column of the row this item is named after, as it is. Evaluating the name instead resolves a {@code $} name to the context variable
+   * before the column of the row, so a LET key of a GROUP BY answered the last record's value for every group (#15990).
+   */
+  public boolean          readsRowColumn;
 
   // Cache for the default alias (no explicit `AS`), computed from `expression` on first use. `expression.getDefaultAlias()`
   // allocates and escapes a fresh Identifier on every call, so on a full-scan GROUP BY without an alias this is called once
@@ -118,12 +124,33 @@ public class ProjectionItem extends SimpleNode {
     if (all) {
       result = currentRecord;
     } else {
-      result = expression.execute(currentRecord, context);
+      result = executeExpression(currentRecord, context);
     }
     if (nestedProjection != null) {
       result = nestedProjection.apply(expression, result, context);
     }
     return convert(result);
+  }
+
+  /**
+   * The value of the expression. A nested projection reads the records it is applied to, and the parser takes it out of the expression:
+   * the expression is told, so that an edge endpoint ({@code @in:{name}}, {@code outE().in:{name}}) is answered as the vertex looked up
+   * through the graph and not as its RID (issue #15036, see {@link SuffixIdentifier#endpointVertex}).
+   */
+  private Object executeExpression(final Identifiable currentRecord, final CommandContext context) {
+    final BaseExpression base = nestedlyProjectedIdentifier();
+    return base != null ? base.execute(currentRecord, context, true) : expression.execute(currentRecord, context);
+  }
+
+  /** As {@link #executeExpression(Identifiable, CommandContext)}, off a row. */
+  private Object executeExpression(final Result currentRecord, final CommandContext context) {
+    final BaseExpression base = nestedlyProjectedIdentifier();
+    return base != null ? base.execute(currentRecord, context, true) : expression.execute(currentRecord, context);
+  }
+
+  /** The expression when a nested projection reads what an identifier of it answers, null otherwise. */
+  private BaseExpression nestedlyProjectedIdentifier() {
+    return nestedProjection != null && expression.mathExpression instanceof BaseExpression base && base.identifier != null ? base : null;
   }
 
   public Object convert(Object value) {
@@ -142,11 +169,13 @@ public class ProjectionItem extends SimpleNode {
   }
 
   public Object execute(final Result currentRecord, final CommandContext context) {
+    if (readsRowColumn)
+      return currentRecord.getProperty(getProjectionAliasAsString());
     Object result;
     if (all) {
       result = currentRecord;
     } else {
-      result = expression.execute(currentRecord, context);
+      result = executeExpression(currentRecord, context);
     }
     if (nestedProjection != null) {
       if (result instanceof Document document && document.getPropertyNames().isEmpty()) {
@@ -236,6 +265,7 @@ public class ProjectionItem extends SimpleNode {
     result.expression = expression == null ? null : expression.copy();
     result.nestedProjection = nestedProjection == null ? null : nestedProjection.copy();
     result.aggregate = aggregate;
+    result.readsRowColumn = readsRowColumn;
     return result;
   }
 
@@ -246,14 +276,14 @@ public class ProjectionItem extends SimpleNode {
     if (o == null || getClass() != o.getClass())
       return false;
     final ProjectionItem that = (ProjectionItem) o;
-    return exclude == that.exclude && all == that.all && Objects.equals(alias, that.alias) && Objects.equals(expression,
-        that.expression) && Objects.equals(
-        aggregate, that.aggregate) && Objects.equals(nestedProjection, that.nestedProjection);
+    return exclude == that.exclude && all == that.all && readsRowColumn == that.readsRowColumn && Objects.equals(alias, that.alias)
+        && Objects.equals(expression, that.expression) && Objects.equals(aggregate, that.aggregate) && Objects.equals(
+        nestedProjection, that.nestedProjection);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(exclude, all, alias, expression, aggregate, nestedProjection);
+    return Objects.hash(exclude, all, readsRowColumn, alias, expression, aggregate, nestedProjection);
   }
 
   public void extractSubQueries(final SubQueryCollector collector) {
@@ -283,6 +313,8 @@ public class ProjectionItem extends SimpleNode {
 
     json.put("exclude", exclude);
     json.put("all", all);
+    if (readsRowColumn)
+      json.put("readsRowColumn", true);
     if (alias != null) {
       json.put("alias", alias.toJSON());
     }

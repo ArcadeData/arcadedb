@@ -26,6 +26,7 @@ import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
 import org.apache.ratis.util.CodeInjectionForTesting;
 
 import java.lang.reflect.Field;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.logging.Level;
@@ -74,6 +75,8 @@ final class RaftNetworkPartition implements AutoCloseable {
   private final    Predicate<ByteString> intercepted;
   private final    AtomicInteger         held    = new AtomicInteger();
   private final    AtomicInteger         dropped = new AtomicInteger();
+  /** Whether the cut waits for the isolated peer's first intercepted request. */
+  private final    AtomicBoolean         armed   = new AtomicBoolean();
   private volatile ClientTraffic         clientTraffic;
 
   /**
@@ -100,19 +103,37 @@ final class RaftNetworkPartition implements AutoCloseable {
     return isolate(isolatedPeerId, intercepted, ClientTraffic.DROP);
   }
 
+  /**
+   * Isolates the leader {@code isolatedPeerId} at the moment it is about to append its first {@code intercepted} client request,
+   * so that everything it appended before still commits and that request never does, whatever the timing (issue #15716). From then
+   * on it is {@link #isolateDroppingClientRequests}.
+   */
+  static RaftNetworkPartition isolateWhenAppending(final String isolatedPeerId, final Predicate<ByteString> intercepted) {
+    final RaftNetworkPartition partition = new RaftNetworkPartition(isolatedPeerId, intercepted);
+    partition.clientTraffic = ClientTraffic.DROP;
+    partition.armed.set(true);
+    BlockRequestHandlingInjection.getInstance().unblockAll();
+    CodeInjectionForTesting.put(APPEND_TRANSACTION, partition::onAppendTransaction);
+    return partition;
+  }
+
   private static RaftNetworkPartition isolate(final String isolatedPeerId, final Predicate<ByteString> intercepted,
       final ClientTraffic clientTraffic) {
     final RaftNetworkPartition partition = new RaftNetworkPartition(isolatedPeerId, intercepted);
     partition.clientTraffic = clientTraffic;
     CodeInjectionForTesting.put(APPEND_TRANSACTION, partition::onAppendTransaction);
+    partition.cutServerTraffic();
+    return partition;
+  }
+
+  private void cutServerTraffic() {
     final BlockRequestHandlingInjection serverTraffic = BlockRequestHandlingInjection.getInstance();
     serverTraffic.unblockAll();
     // Nobody handles what the isolated peer sends, and the isolated peer handles nothing anybody sends
     serverTraffic.blockRequestor(isolatedPeerId);
     serverTraffic.blockReplier(isolatedPeerId);
-    LogManager.instance().log(RaftNetworkPartition.class, Level.INFO, "TEST: isolated Raft peer %s (client requests: %s)",
-        isolatedPeerId, clientTraffic);
-    return partition;
+    LogManager.instance().log(this, Level.INFO, "TEST: isolated Raft peer %s (client requests: %s)", isolatedPeerId,
+        clientTraffic);
   }
 
   private static String readRatisInjectionPoint(final String fieldName) {
@@ -137,6 +158,11 @@ final class RaftNetworkPartition implements AutoCloseable {
     clientTraffic = ClientTraffic.PASS;
   }
 
+  /** Whether {@link #isolateWhenAppending} has not met its request yet, so nothing is cut. */
+  boolean isArmed() {
+    return armed.get();
+  }
+
   /** How many intercepted client requests were parked so far. */
   int heldClientRequests() {
     return held.get();
@@ -157,7 +183,11 @@ final class RaftNetworkPartition implements AutoCloseable {
   public void close() {
     // Parked requests are refused, not let through: nothing the test held may commit behind its back
     clientTraffic = ClientTraffic.DROP;
-    healServerTraffic();
+    synchronized (this) {
+      // First, so that a request that comes now does not cut what is being healed
+      armed.set(false);
+      healServerTraffic();
+    }
     CodeInjectionForTesting.remove(APPEND_TRANSACTION);
   }
 
@@ -167,10 +197,18 @@ final class RaftNetworkPartition implements AutoCloseable {
    * request take its normal path; throwing is the only way to refuse it.
    */
   private boolean onAppendTransaction(final Object localId, final Object clientId, final Object... args) {
-    if (isolatedPeerId.equals(String.valueOf(localId)) || args.length == 0
-        || !(args[0] instanceof RaftClientRequest request) || !request.is(TypeCase.WRITE)
+    if (args.length == 0 || !(args[0] instanceof RaftClientRequest request) || !request.is(TypeCase.WRITE)
         || !intercepted.test(request.getMessage().getContent()))
       return false;
+
+    if (isolatedPeerId.equals(String.valueOf(localId))) {
+      // One step with the healing of close(), or a cut that starts before it would end after it
+      synchronized (this) {
+        if (armed.compareAndSet(true, false))
+          cutServerTraffic();
+      }
+      return false;
+    }
 
     if (clientTraffic == ClientTraffic.HOLD) {
       held.incrementAndGet();

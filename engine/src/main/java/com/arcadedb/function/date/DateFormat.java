@@ -62,7 +62,13 @@ public class DateFormat extends AbstractDateFunction {
 
     // The unit is validated for every argument. Only a count is scaled: a point in time is already in milliseconds
     final long unitMillis = unitToMillis(unit);
-    final long millis = isPointInTime(args[0]) ? timestamp : Math.multiplyExact(timestamp, unitMillis);
+    final long millis;
+    try {
+      millis = isPointInTime(args[0]) ? timestamp : Math.multiplyExact(timestamp, unitMillis);
+    } catch (final ArithmeticException e) {
+      // issue #14882: a count too large for its unit is the caller's mistake, as in date.add and date.convert
+      throw new IllegalArgumentException("Date arithmetic overflow: " + timestamp + " " + unit + " is out of the range of a timestamp", e);
+    }
 
     // Format the timestamp
     final ZonedDateTime dateTime = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault());

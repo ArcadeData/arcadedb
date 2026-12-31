@@ -20,6 +20,7 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.compression.CompressionFactory;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.network.binary.ReplicatedEntryTooLargeException;
 import com.arcadedb.utility.FileUtils;
@@ -42,6 +43,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -49,6 +51,33 @@ import static org.assertj.core.api.Assertions.assertThatNoException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RaftLogEntryCodecTest {
+
+  /**
+   * The bytes of a transaction entry are what every peer of a rolling upgrade decodes, so they are spelled out here field by
+   * field, for a WAL that compresses well (the buffer is copied) and one that does not (it is handed over as it is).
+   */
+  @Test
+  void theBytesOfATransactionEntryAreTheWireFormat() throws Exception {
+    final byte[] random = new byte[300_000];
+    new Random(42).nextBytes(random);
+    for (final byte[] wal : new byte[][] { {}, { 1, 2, 3 }, new byte[300_000], random }) {
+      final byte[] compressed = CompressionFactory.getDefault().compress(wal);
+      final ByteArrayOutputStream expected = new ByteArrayOutputStream();
+      final DataOutputStream dos = new DataOutputStream(expected);
+      dos.writeByte(RaftLogEntryType.TX_ENTRY.getId());
+      dos.writeUTF("wire-db");
+      dos.writeInt(wal.length);
+      dos.writeInt(compressed.length);
+      dos.write(compressed);
+      dos.writeInt(1);
+      dos.writeInt(5);
+      dos.writeInt(-2);
+
+      final ByteString entry = RaftLogEntryCodec.encodeTxEntry("wire-db", wal, Map.of(5, -2));
+      assertThat(entry.toByteArray()).isEqualTo(expected.toByteArray());
+      assertThat(RaftLogEntryCodec.decode(entry).walData()).isEqualTo(wal);
+    }
+  }
 
   @Test
   void roundTripTxEntry() {
@@ -875,17 +904,21 @@ class RaftLogEntryCodecTest {
     void effectiveEntrySizeIsTheSmallerOfTheTwoRatisLimits() {
       final ContextConfiguration cfg = new ContextConfiguration();
 
-      // Stock defaults: the appender byte limit binds, NOT grpcMessageSizeMax (128MB).
-      assertThat(GlobalConfiguration.maxReplicatedRaftEntrySize(cfg)).isEqualTo(32L * 1024 * 1024);
+      // Stock defaults: the appender byte limit binds, NOT grpcMessageSizeMax (128MB). The payload keeps clear of the
+      // framing Ratis wraps around it, which the log measures against the same limit.
+      assertThat(GlobalConfiguration.maxReplicatedRaftEntrySize(cfg))
+          .isEqualTo(32L * 1024 * 1024 - GlobalConfiguration.REPLICATED_ENTRY_FRAMING_BYTES);
 
       // Raising only the appender limit above the gRPC cap makes the gRPC cap bind again.
       cfg.setValue(GlobalConfiguration.HA_APPEND_BUFFER_SIZE, "256MB");
       assertThat(GlobalConfiguration.maxReplicatedRaftEntrySize(cfg))
-          .isEqualTo(cfg.getValueAsLong(GlobalConfiguration.HA_GRPC_MESSAGE_SIZE_MAX));
+          .isEqualTo(cfg.getValueAsLong(GlobalConfiguration.HA_GRPC_MESSAGE_SIZE_MAX)
+              - GlobalConfiguration.REPLICATED_ENTRY_FRAMING_BYTES);
 
       // Lowering it below the gRPC cap makes THAT the effective ceiling again.
       cfg.setValue(GlobalConfiguration.HA_APPEND_BUFFER_SIZE, "8MB");
-      assertThat(GlobalConfiguration.maxReplicatedRaftEntrySize(cfg)).isEqualTo(8L * 1024 * 1024);
+      assertThat(GlobalConfiguration.maxReplicatedRaftEntrySize(cfg))
+          .isEqualTo(8L * 1024 * 1024 - GlobalConfiguration.REPLICATED_ENTRY_FRAMING_BYTES);
 
       // RaftPropertiesBuilder must agree: one definition, no drift between engine and ha-raft.
       assertThat(RaftPropertiesBuilder.maxReplicatedEntrySize(cfg))

@@ -34,17 +34,21 @@ public class RidSetIterator implements Iterator<RID> {
   final CommandContext context;
   private final RidSet set;
 
-  // -1 when exhausted; otherwise currentBucket is the bucket id and currentWordAbs is the ABSOLUTE word index (block * maxArraySize + wordInBlock) whose
-  // unconsumed bits are tracked in remainingWord.
-  private int  currentBucket  = -1;
-  private int  currentBlock   = 0;
-  private int  currentWordPos = 0;
-  private long remainingWord  = 0L;
-  private int  nextBit        = -1;
+  // The word whose unconsumed bits are in remainingWord: content[currentBucket][currentPage][currentWord], where content is the one
+  // of the set itself (link 0) or of the set of the currentLink linked database
+  private long[][][] content;
+  private int  currentLink   = 0;
+  private int  currentBucket = 0;
+  private int  currentPage   = 0;
+  // -1 before the first word of a page is read
+  private int  currentWord   = -1;
+  private long remainingWord = 0L;
+  private int  nextBit       = -1;
 
   RidSetIterator(final CommandContext context, final RidSet set) {
     this.context = context;
     this.set = set;
+    this.content = set.content;
     advance();
   }
 
@@ -57,9 +61,9 @@ public class RidSetIterator implements Iterator<RID> {
   public RID next() {
     if (nextBit < 0)
       throw new NoSuchElementException();
-    final long absoluteWord = (long) currentBlock * set.maxArraySize + currentWordPos;
-    final long position = (absoluteWord << 6) | nextBit;
-    final RID result = RID.create(context != null ? context.getDatabase() : null, currentBucket, position);
+    final long position = ((long) currentPage * RidSet.PAGE_WORDS + currentWord) * Long.SIZE + nextBit;
+    final int bucket = currentLink == 0 ? currentBucket : RID.linkedBucketId(currentLink, currentBucket);
+    final RID result = RID.create(context != null ? context.getDatabase() : null, bucket, position);
     // Clear the bit we just returned, then advance to the next set bit.
     remainingWord &= remainingWord - 1;
     advance();
@@ -73,42 +77,48 @@ public class RidSetIterator implements Iterator<RID> {
       return;
     }
 
-    // Otherwise walk forward through words / blocks / buckets until we find a non-zero word.
-    if (currentBucket < 0) {
-      currentBucket = 0;
-      currentBlock = 0;
-      currentWordPos = 0;
-    } else {
-      // Move past the word we just finished.
-      currentWordPos++;
-    }
-
-    while (currentBucket < set.content.length) {
-      final long[][] bucketBlocks = set.content[currentBucket];
-      if (bucketBlocks != null) {
-        while (currentBlock < bucketBlocks.length) {
-          final long[] words = bucketBlocks[currentBlock];
-          if (words != null) {
-            while (currentWordPos < words.length) {
-              final long w = words[currentWordPos];
-              if (w != 0L) {
-                remainingWord = w;
-                nextBit = Long.numberOfTrailingZeros(w);
-                return;
+    // Otherwise walk forward through words / pages / buckets / linked databases until we find a non-zero word.
+    do {
+      while (currentBucket < content.length) {
+        final long[][] pages = content[currentBucket];
+        if (pages != null) {
+          while (currentPage < pages.length) {
+            final long[] words = pages[currentPage];
+            if (words != null) {
+              while (++currentWord < words.length) {
+                final long w = words[currentWord];
+                if (w != 0L) {
+                  remainingWord = w;
+                  nextBit = Long.numberOfTrailingZeros(w);
+                  return;
+                }
               }
-              currentWordPos++;
             }
+            currentPage++;
+            currentWord = -1;
           }
-          currentBlock++;
-          currentWordPos = 0;
         }
+        currentBucket++;
+        currentPage = 0;
+        currentWord = -1;
       }
-      currentBucket++;
-      currentBlock = 0;
-      currentWordPos = 0;
-    }
+    } while (nextLinkedSet());
 
-    currentBucket = -1;
     nextBit = -1;
+  }
+
+  private boolean nextLinkedSet() {
+    final RidSet[] linked = set.linked;
+    while (linked != null && currentLink + 1 < linked.length) {
+      final RidSet next = linked[++currentLink];
+      if (next != null) {
+        content = next.content;
+        currentBucket = 0;
+        currentPage = 0;
+        currentWord = -1;
+        return true;
+      }
+    }
+    return false;
   }
 }

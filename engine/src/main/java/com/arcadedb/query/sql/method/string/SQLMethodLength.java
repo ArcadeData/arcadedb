@@ -22,6 +22,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 
 /**
  * Returns the string length.
@@ -49,6 +50,6 @@ public class SQLMethodLength extends AbstractSQLMethod {
       return null;
 
     // Unicode characters, not UTF-16 code units: a character outside the BMP is one, as openCypher's size() counts it (issue #10248)
-    return CypherFunctionHelper.codePointLength(value.toString());
+    return CypherFunctionHelper.codePointLength(SQLMethodAsString.toText(value));
   }
 }

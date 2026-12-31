@@ -25,6 +25,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.TransactionIndexContext;
 import com.arcadedb.engine.BasePage;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexCursorEntry;
@@ -189,7 +190,12 @@ public class LSMTreeIndexCursor implements IndexCursor {
               currentPageBuffer, serializedFromKeys, ascendingOrder ? 2 : 3);
 
           if (!lookupResult.outside) {
-            pageCursors[cursorIdx] = index.newPageIterator(pageId, lookupResult.keyIndex, ascendingOrder);
+            final Runnable afterSeek = index.getAfterRangeSeekForTest();
+            if (afterSeek != null)
+              afterSeek.run();
+            // the walk starts where the seek landed, so it reads the same image of the page: a fresh read can hold an entry a
+            // commit added since, and the position would then point at another key (issue #13925)
+            pageCursors[cursorIdx] = index.newPageIterator(currentPage, lookupResult.keyIndex, ascendingOrder);
             cursorKeys[cursorIdx] = pageCursors[cursorIdx].getKeys();
 
             // #5932: cursorKeys[] comes from a full page-entry deserialization (PageIterator.getKeys()), so it is
@@ -217,7 +223,7 @@ public class LSMTreeIndexCursor implements IndexCursor {
         } else {
           final BasePage currentPage = database.getTransaction()
               .getPageForAbsoluteReads(new PageId(database, index.getFileId(), pageId), index.getPageSize());
-          pageCursors[cursorIdx] = index.newPageIterator(pageId, index.getCount(currentPage), false);
+          pageCursors[cursorIdx] = index.newPageIterator(currentPage, index.getCount(currentPage), false);
         }
 
         if (pageCursors[cursorIdx].hasNext()) {
@@ -439,9 +445,11 @@ public class LSMTreeIndexCursor implements IndexCursor {
   private void fetchNext() {
     try {
       mergeToNextValue();
-    } catch (final IllegalArgumentException e) {
+    } catch (final IllegalArgumentException | ConcurrentModificationException e) {
       // The pages are loaded lazily, so a scan can outlive the files it was created on: on an HA replica a replicated
-      // compaction retires them as soon as the generation that no longer reads them is published (issue #12358)
+      // compaction retires them as soon as the generation that no longer reads them is published (issue #12358). A page of a
+      // file met in the middle of its drop is a ConcurrentModificationException rather than an IllegalArgumentException
+      // (issues #12139, #13728)
       final LSMTreeIndex mainIndex = index.getMainIndex();
       throw LSMTreeIndex.replacedOrSelf(index, mainIndex != null ? mainIndex.getName() : index.getName(), e);
     }
@@ -791,7 +799,10 @@ public class LSMTreeIndexCursor implements IndexCursor {
             // FOUND A CANDIDATE (LIVE ADDS, PENDING REMOVES, OR BOTH). All entries of this batch share the single
             // overlay key just navigated to; cache it so fetchNext() can peek the batch key without consuming an
             // entry (#5055), and so a REMOVE-only batch is still visible to it at all (#6927).
-            txCursorKeys = tmpKeys;
+            // A copy: getKeys() hands this array to the caller, and the original keys the pending changes of the transaction. Made
+            // here, once for each pending key, not in getKeys(), which would have to track where its keys came from. The entries of
+            // txCursor keep the original: only their RIDs are read.
+            txCursorKeys = tmpKeys.clone();
             break;
           }
 

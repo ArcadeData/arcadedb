@@ -32,6 +32,7 @@ $(document).ready(function() {
 // Notification system using Bootstrap Toasts
 var isToastReady = false;
 var notificationQueue = [];
+var ERROR_TOAST_DELAY_MS = 15000;
 
 document.addEventListener('DOMContentLoaded', function() {
   isToastReady = true;
@@ -69,10 +70,14 @@ function showNotification(title, message, type, delay, tag) {
   toastEl.querySelector('.toast-body').textContent = message || '';
 
   container.appendChild(toastEl);
-  // Errors and warnings stay visible until the user dismisses them; informational toasts auto-hide.
-  var options = (isError || isWarning)
-    ? (delay ? { delay: delay } : { autohide: false })
-    : { delay: delay || 3500 };
+  // Errors stay for 15 seconds, long enough to read and copy; warnings stay until the user dismisses them (a "Session
+  // Expired" warning has to outlive the user's attention); informational toasts auto-hide quickly. hidden.bs.toast below
+  // removes the element once it is hidden.
+  var options = isError
+    ? { delay: delay || ERROR_TOAST_DELAY_MS }
+    : isWarning
+      ? (delay ? { delay: delay } : { autohide: false })
+      : { delay: delay || 3500 };
   var toast = new bootstrap.Toast(toastEl, options);
   toast.show();
   toastEl.addEventListener('hidden.bs.toast', function() { toastEl.remove(); });

@@ -94,6 +94,60 @@ class BenchMainTest {
     }
   }
 
+  private static Workload releaseExempt(final String name) {
+    return new Workload() {
+      @Override
+      public String name() {
+        return name;
+      }
+
+      @Override
+      public List<String> cases() {
+        return List.of("x1");
+      }
+
+      @Override
+      public boolean runsOn(final String trigger) {
+        return !trigger.equals("release");
+      }
+
+      @Override
+      public void prepare(final WorkloadContext ctx, final String caseName) {
+      }
+
+      @Override
+      public Measurement measure(final WorkloadContext ctx, final String caseName) {
+        return new Measurement(List.of());
+      }
+    };
+  }
+
+  @Test
+  void aWorkloadThatDoesNotRunOnTheTriggerIsLeftOut() throws Exception {
+    final List<Workload> registry = List.of(new Fake("alpha", List.of("a1")), releaseExempt("gamma"));
+    final ByteArrayOutputStream buf = new ByteArrayOutputStream();
+    final int code = BenchMain.run(new String[] { "run", "--workload", "all", "--scale", "XS", "--image", "img:1", "--variant", "jvm",
+        "--reps", "1", "--warmup", "0", "--skip-idle-check", "--server-cpus", "none", "--client-cpus", "none", "--trigger", "release",
+        "--out", tmp.toString() }, registry, (image, cpuset, mem, heap, settings) -> null, new PrintStream(buf, true, StandardCharsets.UTF_8));
+    assertThat(code).isZero();
+    try (final Stream<Path> files = Files.list(tmp)) {
+      final String json = Files.readString(files.filter(p -> p.toString().endsWith(".json")).toList().getFirst());
+      assertThat(json).contains("alpha").doesNotContain("gamma").doesNotContain("x1");
+    }
+  }
+
+  @Test
+  void aNamedWorkloadThatDoesNotRunOnTheTriggerIsRefused() throws Exception {
+    final ByteArrayOutputStream buf = new ByteArrayOutputStream();
+    final int code = BenchMain.run(new String[] { "run", "--workload", "gamma", "--scale", "XS", "--image", "img:1", "--variant", "jvm",
+        "--skip-idle-check", "--trigger", "release", "--out", tmp.toString() }, List.of(releaseExempt("gamma")),
+        (image, cpuset, mem, heap, settings) -> null, new PrintStream(buf, true, StandardCharsets.UTF_8));
+    assertThat(code).isEqualTo(2);
+    try (final Stream<Path> files = Files.list(tmp)) {
+      assertThat(files.toList()).isEmpty();
+    }
+  }
+
   @Test
   void runFileIsRewrittenAfterEachCase() throws Exception {
     final List<RunResult> seen = new ArrayList<>();
@@ -1012,10 +1066,13 @@ class BenchMainTest {
         + "\"unit\":\"ms\",\"better\":\"lower\",\"median\":" + median + ",\"values\":[" + median + "," + median + "]}]}]}";
   }
 
+  /** A quiet night, then two worse ones in a row (one alone is not reported), the second at commit bbbbbbbbbb. */
   private Path nightlyPairWorse() throws Exception {
     final Path data = Files.createDirectories(tmp.resolve("data"));
     Files.writeString(data.resolve("2026-11-20T03-00-00Z-aaaaaaaaaa-jvm.json"),
         nightlyRun("2026-11-20T03-00-00Z-aaaaaaaaaa-jvm", "aaaaaaaaaa", "2026-11-20T03:00:00Z", 100));
+    Files.writeString(data.resolve("2026-11-20T15-00-00Z-abababab00-jvm.json"),
+        nightlyRun("2026-11-20T15-00-00Z-abababab00-jvm", "abababab00", "2026-11-20T15:00:00Z", 200));
     Files.writeString(data.resolve("2026-11-21T03-00-00Z-bbbbbbbbbb-jvm.json"),
         nightlyRun("2026-11-21T03-00-00Z-bbbbbbbbbb-jvm", "bbbbbbbbbb", "2026-11-21T03:00:00Z", 200));
     return data;
@@ -1119,7 +1176,9 @@ class BenchMainTest {
 
     assertThat(run(buf, "gate-pairs", "--data", data.toString())).isZero();
 
-    assertThat(buf.toString(StandardCharsets.UTF_8)).isEqualTo("bench-aaaaaaaaaa bench-bbbbbbbbbb" + System.lineSeparator());
+    // the metric's baseline is the run before the two worse ones, the status line's is the previous run
+    assertThat(buf.toString(StandardCharsets.UTF_8).lines()).containsExactly("bench-aaaaaaaaaa bench-bbbbbbbbbb",
+        "bench-abababab00 bench-bbbbbbbbbb");
   }
 
   @Test

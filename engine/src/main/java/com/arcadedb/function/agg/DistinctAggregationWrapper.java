@@ -46,8 +46,17 @@ public class DistinctAggregationWrapper implements StatelessFunction, HeapBuffer
   // TRUE WHEN NO STEP HANDED AN OPERATION: THE CHARGE IS THEN THIS FUNCTION'S TO GIVE BACK
   private       boolean            ownLimit;
 
+  // HOW MANY LEADING ARGUMENTS ARE THE VALUE DISTINCT APPLIES TO: percentileDisc(DISTINCT x, p) removes the repeated x, not the repeated (x, p)
+  private final int                keyLength;
+
   public DistinctAggregationWrapper(final StatelessFunction delegate) {
+    this(delegate, Integer.MAX_VALUE);
+  }
+
+  /** @param keyLength the number of leading arguments that make up the value DISTINCT deduplicates; the others are read per row as they are. */
+  public DistinctAggregationWrapper(final StatelessFunction delegate, final int keyLength) {
     this.delegate = delegate;
+    this.keyLength = keyLength;
   }
 
   @Override
@@ -94,8 +103,8 @@ public class DistinctAggregationWrapper implements StatelessFunction, HeapBuffer
       return delegate.execute(args, context);
     }
 
-    final Object[] key = new Object[args.length];
-    for (int i = 0; i < args.length; i++)
+    final Object[] key = new Object[Math.min(keyLength, args.length)];
+    for (int i = 0; i < key.length; i++)
       key[i] = DistinctNumericKey.canonicalize(args[i]);
     if (!seenValues.add(Arrays.asList(key)))
       return null;

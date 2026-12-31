@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.Bucket;
+import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
@@ -74,6 +75,8 @@ public abstract class IndexBuilder<T extends Index> {
   Type[]                             keyTypes;
   int                                batchSize             = BUILD_BATCH_SIZE;
   int                                maxAttempts           = 1;
+  // Whether the index was just dropped to be created again, see withPuttingBack()
+  boolean                            puttingBack           = false;
   /**
    * The one and only metadata slot of the builder hierarchy. {@link TypeIndexBuilder} used to declare a field of the
    * same name, which SHADOWED this one: {@code withMetadata()} wrote here while {@code create()} read there, so every
@@ -127,6 +130,7 @@ public abstract class IndexBuilder<T extends Index> {
     this.keyTypes = source.keyTypes;
     this.batchSize = source.batchSize;
     this.maxAttempts = source.maxAttempts;
+    this.puttingBack = source.puttingBack;
     // The clause as written: shared rather than re-copied, because withUserMetadata() already deep-copied it on the
     // way in and neither builder mutates it afterwards.
     this.userMetadata = source.userMetadata;
@@ -253,7 +257,7 @@ public abstract class IndexBuilder<T extends Index> {
             + (inherited ? " on the parent type '" + existing.getTypeName() + "'" : "")
             + ". A type holds one index per property set, so the requested name cannot be added next to it: use '"
             + existing.getName() + "' to address the existing index, or drop it first to create the index under the "
-            + "requested name");
+            + "requested name", AlreadyExistsException.Kind.INDEX, true);
   }
 
   private static String describeDefinition(final Schema.INDEX_TYPE indexType, final boolean unique) {
@@ -427,6 +431,12 @@ public abstract class IndexBuilder<T extends Index> {
 
   public IndexBuilder<T> withMaxAttempts(final int maxAttempts) {
     this.maxAttempts = maxAttempts;
+    return this;
+  }
+
+  /** Says that the index was just dropped and is created again as it was: it takes the place it had in the schema document. */
+  public IndexBuilder<T> withPuttingBack(final boolean puttingBack) {
+    this.puttingBack = puttingBack;
     return this;
   }
 

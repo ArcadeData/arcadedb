@@ -153,8 +153,68 @@ class Issue9772MCPMalformedArgumentsInProductionTest extends BaseGraphServerTest
 
   @Test
   void vectorSearchWithAnAllZeroDenseQueryVectorIsAnsweredInFull() throws Exception {
+    // only a COSINE index refuses the zero vector (issue #14151), so the refusal is reached only with such an index there
+    getServerDatabase(0, getDatabaseName()).command("sqlscript", """
+        CREATE DOCUMENT TYPE Doc;
+        CREATE PROPERTY Doc.embedding ARRAY_OF_FLOATS;
+        CREATE INDEX ON Doc (embedding) LSM_VECTOR METADATA {"dimensions": 2, "similarity": "COSINE"};""").close();
     assertRefused("vector_search", new JSONObject().put("database", getDatabaseName()).put("indexName", "Doc[embedding]")
         .put("queryVector", new JSONArray().put(0.0f).put(0.0f)), "non-zero");
+  }
+
+  /** Issue #15496: {@code hybrid_search} builds its vector leg with the same builder, and conceals the same refusal. */
+  @Test
+  void hybridSearchWithAnAllZeroDenseQueryVectorIsAnsweredInFull() throws Exception {
+    createVectorIndex("COSINE");
+    assertRefused("hybrid_search", new JSONObject().put("database", getDatabaseName()).put("vectorIndexName", "Doc[embedding]")
+        .put("queryVector", new JSONArray().put(0.0f).put(0.0f)).put("k", 3), "non-zero");
+  }
+
+  /** Issue #14151 holds through the MCP tools too: under EUCLIDEAN the zero vector is the origin, a query like any other. */
+  @Test
+  void anAllZeroDenseQueryVectorIsAnsweredUnderEuclidean() throws Exception {
+    createVectorIndex("EUCLIDEAN");
+    getServerDatabase(0, getDatabaseName()).transaction(
+        () -> getServerDatabase(0, getDatabaseName()).command("sql", "INSERT INTO Doc SET embedding = [1.0, 0.0]").close());
+
+    final JSONObject vector = inProduction(() -> callTool("vector_search", new JSONObject().put("database", getDatabaseName())
+        .put("indexName", "Doc[embedding]").put("queryVector", new JSONArray().put(0.0f).put(0.0f)).put("k", 3)));
+    assertThat(vector.getBoolean("isError", false)).as(textOf(vector)).isFalse();
+    assertThat(new JSONObject(textOf(vector)).getInt("count")).isEqualTo(1);
+
+    final JSONObject hybrid = inProduction(() -> callTool("hybrid_search", new JSONObject().put("database", getDatabaseName())
+        .put("vectorIndexName", "Doc[embedding]").put("queryVector", new JSONArray().put(0.0f).put(0.0f)).put("k", 3)));
+    assertThat(hybrid.getBoolean("isError", false)).as(textOf(hybrid)).isFalse();
+    assertThat(new JSONObject(textOf(hybrid)).getInt("count")).isEqualTo(1);
+  }
+
+  /**
+   * Issue #15496: answering the zero-vector refusal must not un-conceal what the same request can be refused for by the schema.
+   * An index that does not exist, or one of another dimension count, is engine text that names schema objects.
+   */
+  @Test
+  void anAllZeroDenseQueryVectorDoesNotUnconcealTheSchemaRefusals() throws Exception {
+    createVectorIndex("COSINE");
+    for (final String tool : new String[] { "vector_search", "hybrid_search" }) {
+      final String indexField = "vector_search".equals(tool) ? "indexName" : "vectorIndexName";
+
+      final JSONObject missing = inProduction(() -> callTool(tool, new JSONObject().put("database", getDatabaseName())
+          .put(indexField, "Missing15496[embedding]").put("queryVector", new JSONArray().put(0.0f).put(0.0f)).put("k", 3)));
+      assertThat(missing.getBoolean("isError", false)).isTrue();
+      assertThat(textOf(missing)).as(tool).isEqualTo(ArcadeDBServer.CONCEALED_ERROR_MESSAGE);
+
+      final JSONObject wrongDimensions = inProduction(() -> callTool(tool, new JSONObject().put("database", getDatabaseName())
+          .put(indexField, "Doc[embedding]").put("queryVector", new JSONArray().put(0.0f).put(0.0f).put(0.0f)).put("k", 3)));
+      assertThat(wrongDimensions.getBoolean("isError", false)).isTrue();
+      assertThat(textOf(wrongDimensions)).as(tool).isEqualTo(ArcadeDBServer.CONCEALED_ERROR_MESSAGE);
+    }
+  }
+
+  private void createVectorIndex(final String similarity) {
+    getServerDatabase(0, getDatabaseName()).command("sqlscript", """
+        CREATE DOCUMENT TYPE Doc;
+        CREATE PROPERTY Doc.embedding ARRAY_OF_FLOATS;
+        CREATE INDEX ON Doc (embedding) LSM_VECTOR METADATA {"dimensions": 2, "similarity": "%s"};""".formatted(similarity)).close();
   }
 
   @Test

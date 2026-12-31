@@ -20,12 +20,14 @@ package com.arcadedb.graph;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
+import com.arcadedb.utility.LockManager;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -502,8 +504,7 @@ class SuperNodeStripingTest extends TestHelper {
     insertEdges(hubRID, 10);
 
     // SIMULATE CORRUPTION: the IN head chunk record vanishes
-    database.transaction(
-        () -> database.lookupByRID(((VertexInternal) hubRID.asVertex(true)).getInEdgesHeadChunk(), true).delete());
+    database.transaction(() -> deleteRecordAtLowLevel(database, ((VertexInternal) hubRID.asVertex(true)).getInEdgesHeadChunk()));
 
     // A WRITE must fail with a retryable exception, not silently rebuild the head
     assertThatThrownBy(() -> database.transaction(() -> {
@@ -541,7 +542,7 @@ class SuperNodeStripingTest extends TestHelper {
     // PICK A POST-PROMOTION SOURCE AND DROP ITS GEN-1 STRIPE HEAD (simulates the publication window)
     final RID victim = sources.getLast();
     final int slot = StripeDirectory.stripeOf(victim, directory.getStripes(1));
-    database.transaction(() -> database.lookupByRID(directory.getHead(1, slot), true).delete());
+    database.transaction(() -> deleteRecordAtLowLevel(database, directory.getHead(1, slot)));
 
     // NEIGHBOUR-KEYED LOOKUPS AND REMOVALS: RETRYABLE CONFLICT, NEVER A SILENT SKIP
     assertThatThrownBy(() -> database.transaction(() -> hubRID.asVertex(true).isConnectedTo(victim, Vertex.DIRECTION.IN)))
@@ -599,6 +600,81 @@ class SuperNodeStripingTest extends TestHelper {
       assertThat(hub.countEdges(Vertex.DIRECTION.IN, "LINK")).isEqualTo(total);
       assertThat(hub.isConnectedTo(sources.getFirst(), Vertex.DIRECTION.IN)).isTrue();
     });
+  }
+
+  /**
+   * The same collision seen by everything that finds the pool by name (PR #15546): a bucket another type owns is that type's data,
+   * never a stripe of the type it is named after. It is not among that type's involved buckets, a {@code LOCK BUCKET} of the
+   * type's bucket or a {@code LOCK TYPE} does not wait for it, a rename does not move it and a drop does not take it.
+   */
+  @Test
+  void aUserBucketNamedLikeAStripeIsNotPartOfThePool() throws Exception {
+    final String collisionName = StripedEdgeList.stripeBucketName("Hub", 0);
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Src", 8);
+      final Bucket collision = database.getSchema().createBucket(collisionName);
+      database.getSchema().getType("Src").addBucket(collision);
+      database.getSchema().createVertexType("Hub", 1);
+      database.getSchema().createEdgeType("LINK", 8);
+    });
+    final int collisionId = database.getSchema().getBucketByName(collisionName).getFileId();
+
+    assertThat(StripedEdgeList.getStripePool(database.getSchema(), "Hub", GlobalConfiguration.GRAPH_SUPERNODE_STRIPES.getValueAsInteger()))
+        .isEmpty();
+    assertThat(database.getSchema().getType("Hub").getInvolvedBuckets().stream().map(Bucket::getFileId)).doesNotContain(collisionId);
+
+    // Held by another transaction: a lock that took it would time out
+    final Object otherTransaction = new Object();
+    database.getConfiguration().setValue(GlobalConfiguration.EXPLICIT_LOCK_TIMEOUT, 200L);
+    assertThat(((DatabaseInternal) database).getTransactionManager().tryLockFile(collisionId, 1_000, otherTransaction)).isEqualTo(LockManager.LOCK_STATUS.YES);
+    try {
+      final String hubBucket = database.getSchema().getType("Hub").getBuckets(false).getFirst().getName();
+      database.transaction(() -> {
+        database.acquireLock().bucket(hubBucket).lock();
+        database.newVertex("Hub").save();
+      });
+      database.transaction(() -> {
+        database.acquireLock().type("Hub").lock();
+        database.newVertex("Hub").save();
+      });
+    } finally {
+      ((DatabaseInternal) database).getTransactionManager().unlockFile(collisionId, otherTransaction);
+    }
+
+    database.getSchema().getType("Hub").rename("Hub2");
+    assertThat(database.getSchema().getBucketByName(collisionName).getFileId()).as("the rename leaves it in place").isEqualTo(collisionId);
+
+    database.transaction(() -> database.command("sql", "DELETE FROM Hub2").close());
+    database.getSchema().dropType("Hub2");
+    assertThat(database.getSchema().existsBucket(collisionName)).as("the drop leaves it to its type").isTrue();
+    assertThat(database.getSchema().getTypeByBucketName(collisionName).getName()).isEqualTo("Src");
+  }
+
+  /**
+   * Once its type lets it go, a bucket carrying a stripe name is the named type's again, and every view says so at once: the pool
+   * walk, the type's involved buckets and the per-file permission map built from them. The map is rebuilt from the ownership the
+   * rebuild computes, never from the one it replaces, which still named the former owner (PR #15546 review).
+   */
+  @Test
+  void aStripeNamedBucketLetGoByItsTypeJoinsThePoolInEveryView() {
+    final String collisionName = StripedEdgeList.stripeBucketName("Hub", 0);
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Src", 8);
+      final Bucket collision = database.getSchema().createBucket(collisionName);
+      database.getSchema().getType("Src").addBucket(collision);
+      database.getSchema().createVertexType("Hub", 1);
+      database.getSchema().createEdgeType("LINK", 8);
+    });
+    final Bucket collision = database.getSchema().getBucketByName(collisionName);
+    assertThat(database.getSchema().getInvolvedTypeByBucketId(collision.getFileId()).getName()).isEqualTo("Src");
+
+    database.getSchema().getType("Src").removeBucket(collision);
+
+    final int stripes = GlobalConfiguration.GRAPH_SUPERNODE_STRIPES.getValueAsInteger();
+    assertThat(StripedEdgeList.getStripePool(database.getSchema(), "Hub", stripes)).containsExactly(collision);
+    assertThat(database.getSchema().getType("Hub").getInvolvedBuckets()).contains(collision);
+    assertThat(database.getSchema().getInvolvedTypeByBucketId(collision.getFileId()))
+        .as("the per-file permission map agrees with the pool walk").isSameAs(database.getSchema().getType("Hub"));
   }
 
   @Test
@@ -669,5 +745,94 @@ class SuperNodeStripingTest extends TestHelper {
     // edge must be present - the expected degree accounts for the failures exactly.
     database.transaction(() -> assertThat(hubRID.asVertex().countEdges(Vertex.DIRECTION.IN, "LINK"))
         .isEqualTo(warmup + threads * perThread - failures.get()));
+  }
+
+  /*
+   * A SQL DELETE on a LIGHTWEIGHT edge type that walks the striped list of a super-node deleted fewer twins (same
+   * type, same pair) than it matched when the twins were in more than one generation of the list. The walk gives the twins newest
+   * generation first, and the removal took the oldest twin first, so the walk missed the twin it gave.
+   */
+
+  // Large enough that the generation 0 chain has more than one segment, which is when the walk misses a twin
+  private static final int THRESHOLD = 64;
+  private static final int TWINS = 3;
+
+  private RID hub;
+  private RID x;
+  private RID other;
+
+  private void createTwinVertices() {
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, THRESHOLD);
+    database.command("sql", "CREATE VERTEX TYPE V").close();
+    database.command("sql", "CREATE EDGE TYPE L LIGHTWEIGHT").close();
+    database.transaction(() -> {
+      hub = database.newVertex("V").set("n", "hub").save().getIdentity();
+      x = database.newVertex("V").set("n", "x").save().getIdentity();
+      other = database.newVertex("V").set("n", "o").save().getIdentity();
+    });
+  }
+
+  // Regression: #14685
+  @Test
+  void deleteThroughTheStripedIncomingListRemovesEveryTwin() {
+    createTwinVertices();
+    createTwins(x, hub, Vertex.DIRECTION.IN);
+
+    assertDeletes("DELETE FROM L WHERE @in = " + hub + " AND @out = " + x, x, hub);
+  }
+
+  // Regression: #14685
+  @Test
+  void deleteThroughTheStripedOutgoingListRemovesEveryTwin() {
+    createTwinVertices();
+    createTwins(hub, x, Vertex.DIRECTION.OUT);
+
+    assertDeletes("DELETE FROM L WHERE @out = " + hub + " AND @in = " + x, hub, x);
+  }
+
+  // Regression: #14685
+  @Test
+  void deleteThroughTheOtherEndpointStillRemovesEveryTwin() {
+    createTwinVertices();
+    createTwins(x, hub, Vertex.DIRECTION.IN);
+
+    assertDeletes("DELETE FROM L WHERE @out = " + x + " AND @in = " + hub, x, hub);
+  }
+
+  /** TWINS twins from -> to, each followed by 4 x THRESHOLD other edges of the hub, so the hub list is striped with more than one generation. */
+  private void createTwins(final RID from, final RID to, final Vertex.DIRECTION stripedDirection) {
+    for (int g = 0; g < TWINS; g++)
+      database.transaction(() -> {
+        from.asVertex().newEdge("L", to.asVertex());
+        for (int i = 0; i < THRESHOLD * 4; i++)
+          if (stripedDirection == Vertex.DIRECTION.IN)
+            other.asVertex().newEdge("L", hub.asVertex());
+          else
+            hub.asVertex().newEdge("L", other.asVertex());
+      });
+
+    final VertexInternal vertex = (VertexInternal) hub.asVertex();
+    final RID head = stripedDirection == Vertex.DIRECTION.IN ? vertex.getInEdgesHeadChunk() : vertex.getOutEdgesHeadChunk();
+    assertThat(((StripeDirectory) database.lookupByRID(head, true)).getGenerationCount() > 1).isTrue();
+    assertThat(countTwins(from, to)).isEqualTo(TWINS);
+  }
+
+  private void assertDeletes(final String delete, final RID from, final RID to) {
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("sql", delete)) {
+        assertThat(rs.next().<Number>getProperty("count").longValue()).isEqualTo(TWINS);
+      }
+    });
+
+    assertThat(countTwins(from, to)).isZero();
+    // only the twins are gone: the other edges of the super-node stay
+    assertThat(from.asVertex().countEdges(Vertex.DIRECTION.OUT, "L") + to.asVertex().countEdges(Vertex.DIRECTION.IN, "L"))
+        .isEqualTo((long) TWINS * THRESHOLD * 4);
+  }
+
+  private long countTwins(final RID from, final RID to) {
+    try (final ResultSet rs = database.query("sql", "SELECT count(*) AS c FROM L WHERE @out = " + from + " AND @in = " + to)) {
+      return rs.next().<Number>getProperty("c").longValue();
+    }
   }
 }

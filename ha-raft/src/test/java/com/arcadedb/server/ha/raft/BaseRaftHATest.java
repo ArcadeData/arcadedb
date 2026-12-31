@@ -27,6 +27,7 @@ import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.BaseGraphServerTest;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.ServerPlugin;
+import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.utility.FileUtils;
 
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
@@ -41,15 +42,21 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.logging.Level;
+
+import static org.awaitility.Awaitility.await;
 
 /**
  * Base class for Raft HA integration tests.
@@ -337,6 +344,22 @@ public abstract class BaseRaftHATest extends BaseGraphServerTest {
       return;
     for (int i = 0; i < getServerCount(); i++)
       FileUtils.deleteRecursively(new File(rootPath, "raft-storage-" + peerIdForIndex(i)));
+  }
+
+  /**
+   * The teardown stops every server back to back, so the leader is typically stopped milliseconds after a follower,
+   * which still counts as reachable and is picked as the target of the shutdown hand-off (issue #12240): the transfer
+   * to a node that is gone costs its whole slice of the budget (2.5 s by default) per test. A test that stops a server
+   * itself, before the teardown, still gets the hand-off; only the teardown turns it off.
+   */
+  @Override
+  protected void stopServers() {
+    final ArcadeDBServer[] servers = getServers();
+    if (servers != null)
+      for (final ArcadeDBServer server : servers)
+        if (server != null)
+          server.getConfiguration().setValue(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN, false);
+    super.stopServers();
   }
 
   @Override
@@ -1180,5 +1203,32 @@ public abstract class BaseRaftHATest extends BaseGraphServerTest {
         found.add(i + ":" + type);
     }
     return found;
+  }
+
+  /** Whether the entry {@code appended} at its index and term is no longer what {@code server}'s log holds there. */
+  protected static boolean isTruncated(final RaftHAServer server, final LogEntryProto appended) {
+    try {
+      final LogEntryProto current = server.getRaftDivision().getRaftLog().get(appended.getIndex());
+      return current != null && current.getTerm() != appended.getTerm();
+    } catch (final Exception e) {
+      LogManager.instance().log(BaseRaftHATest.class, Level.FINE,
+          "TEST: cannot read Raft log entry %d: %s", appended.getIndex(), e.getMessage());
+      return false;
+    }
+  }
+
+  /** Waits until the security of every server satisfies {@code condition}. */
+  protected void awaitOnEveryServer(final Predicate<ServerSecurity> condition, final String what) {
+    await().alias(what).atMost(30, TimeUnit.SECONDS).until(() -> {
+      for (int i = 0; i < getServerCount(); i++)
+        if (!condition.test(getServer(i).getSecurity()))
+          return false;
+      return true;
+    });
+  }
+
+  /** The {@code Authorization} header of HTTP Basic. */
+  protected static String basicAuthorization(final String user, final String password) {
+    return "Basic " + Base64.getEncoder().encodeToString((user + ":" + password).getBytes(StandardCharsets.UTF_8));
   }
 }

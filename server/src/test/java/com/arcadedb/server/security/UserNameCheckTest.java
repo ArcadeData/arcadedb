@@ -67,7 +67,7 @@ class UserNameCheckTest {
 
   /** Storing is as open as it always was; only what a header cannot carry as written is closed to a peer request. */
   @Test
-  void aNameOutsidePrintableAsciiIsStorableButNotCarried() {
+  void aNameOutsidePrintableAsciiIsStorableButNotCarriedAsItIs() {
     for (final String name : new String[] { "Zo\u00eb", "\u30e6\u30fc\u30b6\u30fc", "\u0414\u043c\u0438\u0442\u0440\u0438\u0439", "re\u20acader" }) {
       assertThat(UserNameCheck.storedNameProblem(name)).as(name).isNull();
       assertThat(UserNameCheck.carriedNameProblem(name)).as(name).isEqualTo("contains a character outside printable ASCII");
@@ -87,6 +87,23 @@ class UserNameCheckTest {
     assertThat(UserNameCheck.storedNameProblem(null)).isEqualTo("is missing");
     assertThat(UserNameCheck.carriedNameProblem(null)).isEqualTo("is missing");
     assertThatThrownBy(() -> UserNameCheck.requireStorableName(null)).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  /**
+   * The prefix of the synthetic principals API tokens authenticate as is reserved (issue #14075): no user is stored under it,
+   * while a name carrying it is the token principal itself, which a node must still be able to name to a peer.
+   */
+  @Test
+  void theApiTokenPrefixIsRefusedForAStoredNameAndCarriedAsItIs() {
+    for (final String name : new String[] { "apitoken:reader", "apitoken:" }) {
+      assertThat(UserNameCheck.storedNameProblem(name)).as(name).isEqualTo("cannot start with 'apitoken:'");
+      assertThatThrownBy(() -> UserNameCheck.requireStorableName(name)).isInstanceOf(IllegalArgumentException.class)
+          .hasMessage("The user name cannot start with 'apitoken:'");
+      assertThat(UserNameCheck.carriedNameProblem(name)).as(name).isNull();
+    }
+    // Only the prefix is reserved, and only as written
+    for (final String name : new String[] { "apitoken", "my-apitoken:reader", "APITOKEN:reader" })
+      assertThat(UserNameCheck.storedNameProblem(name)).as(name).isNull();
   }
 
   @Test

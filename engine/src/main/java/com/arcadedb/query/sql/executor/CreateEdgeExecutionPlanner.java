@@ -78,10 +78,7 @@ public class CreateEdgeExecutionPlanner {
       }
     }
 
-    if (targetType.getStringValue().startsWith("$")) {
-      String variable = (String) context.getVariable(targetType.getStringValue());
-      targetType = new Identifier(variable);
-    }
+    targetType = InsertExecutionPlanner.resolveTypeVariable(targetType, context);
 
     final InsertExecutionPlan result = new InsertExecutionPlan(context);
 

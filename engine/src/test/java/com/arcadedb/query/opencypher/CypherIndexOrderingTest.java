@@ -19,8 +19,8 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.optimizer.RangePredicate;
@@ -1098,7 +1098,7 @@ class CypherIndexOrderingTest {
       context.setDatabase(database);
       final NodeIndexRangeScan scan = new NodeIndexRangeScan("c", "Ci", "s",
           List.of(new RangePredicate("s", ComparisonExpression.Operator.LESS_THAN, "a", false)), "Ci[s]", 1.0, 1L);
-      assertThatThrownBy(() -> scan.execute(context, -1).hasNext()).isInstanceOf(CommandExecutionException.class)
+      assertThatThrownBy(() -> scan.execute(context, -1).hasNext()).isInstanceOf(StaleIndexException.class)
           .hasMessageContaining("re-plan");
     }
   }

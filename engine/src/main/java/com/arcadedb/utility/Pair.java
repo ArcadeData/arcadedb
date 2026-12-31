@@ -49,10 +49,10 @@ public class Pair<V1, V2> implements Comparable<Pair<V1, V2>> {
   public boolean equals(final Object o) {
     if (this == o)
       return true;
-    if (o == null || getClass() != o.getClass())
+    // A pair is what it holds: a subclass that carries more than the two values (the neighbour of a vector search, which
+    // remembers the vector it was scored by) still equals the plain pair of the same values
+    if (!(o instanceof final Pair<?, ?> oRawPair))
       return false;
-
-    final Pair<?, ?> oRawPair = (Pair<?, ?>) o;
 
     if (!first.equals(oRawPair.first))
       return false;
