@@ -138,7 +138,8 @@ public class BindPath extends AbstractPhysicalOperator {
     PhysicalOperator maker = operator;
     while (maker instanceof FilterOperator)
       maker = maker.getChild();
-    return maker instanceof ExpandAll || maker instanceof ExpandInto || maker instanceof VarLengthExpand || maker instanceof SeekOrWalkExpand;
+    return maker instanceof ExpandAll || maker instanceof ExpandInto || maker instanceof VarLengthExpand || maker instanceof SeekOrWalkExpand
+        || maker instanceof QuantifiedExpand;
   }
 
   /** The row with its paths, or null when one of them is no match. */

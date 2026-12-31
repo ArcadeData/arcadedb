@@ -38,8 +38,6 @@ public enum LegacyRoute {
   DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE,
   /** shortestPath or allShortestPaths. */
   SHORTEST_PATH,
-  /** A quantified path pattern (#4531). */
-  QUANTIFIED_PATH,
   /** The property map or the WHERE of a relationship reads a name another part of the pattern binds (#15593). */
   RELATIONSHIP_FILTER_READS_THE_PATTERN,
   /**

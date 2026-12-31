@@ -657,13 +657,6 @@ public class CypherExecutionPlanner {
           // hop the plan may put after it.
           for (int ri = 0; ri < path.getRelationshipCount(); ri++) {
             final RelationshipPattern relP = path.getRelationship(ri);
-            // A GQL quantified path pattern (issue #4531) is a repeated sub-pattern with per-repetition
-            // group-variable bindings. The optimizer's LogicalPlan has no representation for it - it
-            // would flatten the hop into a plain variable-length expansion over untyped edges and
-            // silently return the wrong rows - so fall back to the legacy path, whose QuantifiedPathStep
-            // runs it.
-            if (relP instanceof QuantifiedPathPattern)
-              return LegacyRoute.QUANTIFIED_PATH;
             if (oneRun && readsAnotherNameOfThePattern(relP, path.getNode(ri), path.getNode(ri + 1), matches, boundNames))
               return LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN;
           }
@@ -739,15 +732,14 @@ public class CypherExecutionPlanner {
     return CypherReferencedVariables.freeOf(relationship.getWhereExpression()).referencesAny(others);
   }
 
-  static void addNamesOf(final PathPattern path, final Set<String> names) {
+  public static void addNamesOf(final PathPattern path, final Set<String> names) {
     if (path.hasPathVariable())
       names.add(path.getPathVariable());
     for (final NodePattern node : path.getNodes())
       if (node.getVariable() != null)
         names.add(node.getVariable());
     for (final RelationshipPattern relationship : path.getRelationships())
-      if (relationship.getVariable() != null)
-        names.add(relationship.getVariable());
+      names.addAll(relationship.getBoundNames());
   }
 
   static Set<String> pathVariables(final PathPattern path) {

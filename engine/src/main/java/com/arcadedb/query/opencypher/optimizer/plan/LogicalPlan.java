@@ -22,6 +22,7 @@ import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LabelCheckExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
@@ -31,6 +32,7 @@ import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.PathPattern;
+import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
@@ -45,6 +47,7 @@ import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.planner.KnownLabels;
 
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -299,8 +302,8 @@ public class LogicalPlan {
           variable,
           nodeVars[i],
           nodeVars[i + 1],
-          relPattern.getTypes(),
-          relPattern.getDirection(),
+          relPattern instanceof QuantifiedPathPattern group ? typesOf(group) : relPattern.getTypes(),
+          relPattern instanceof QuantifiedPathPattern group ? directionOf(group) : relPattern.getDirection(),
           relPattern.getProperties(),
           relPattern.getMinHops(),
           relPattern.getMaxHops(),
@@ -318,6 +321,26 @@ public class LogicalPlan {
     if (assembled)
       namedPaths.add(new NamedPath(path, List.of(nodeVars), List.copyOf(hops),
           pathPattern.needsAcyclicPathCheck(), List.copyOf(ownNames)));
+  }
+
+  /** Every type a relationship of the group can have, none when one of its hops takes any. */
+  private static List<String> typesOf(final QuantifiedPathPattern group) {
+    final Set<String> types = new LinkedHashSet<>();
+    for (final RelationshipPattern relationship : group.getInnerPattern().getRelationships()) {
+      if (!relationship.hasTypes())
+        return List.of();
+      types.addAll(relationship.getTypes());
+    }
+    return List.copyOf(types);
+  }
+
+  /** The direction the hops of the group share, or both. */
+  private static Direction directionOf(final QuantifiedPathPattern group) {
+    final Direction direction = group.getInnerPattern().getRelationship(0).getDirection();
+    for (final RelationshipPattern relationship : group.getInnerPattern().getRelationships())
+      if (relationship.getDirection() != direction)
+        return Direction.BOTH;
+    return direction;
   }
 
   /**
