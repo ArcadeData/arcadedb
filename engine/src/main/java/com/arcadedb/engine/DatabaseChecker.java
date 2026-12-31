@@ -52,6 +52,7 @@ import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.LocalVertexType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import com.arcadedb.schema.UnavailableIndex;
 import com.arcadedb.serializer.BinarySerializer;
 import com.arcadedb.serializer.json.JSONObject;
@@ -587,6 +588,8 @@ public class DatabaseChecker {
         // and an unaddressable HASH page size is exactly one of the things checkIntegrity() now reports (#5713).
         final int pageSize = ((IndexInternal) idx).getPageSizeForNewFile();
         final LSMTreeIndexAbstract.NULL_STRATEGY nullStrategy = idx.getNullStrategy();
+        // what an undeclared property is keyed as, which nothing but the index tells (issue #16374)
+        final Type[] keyTypes = ((IndexInternal) idx).getKeyTypes();
 
         // Same defect class fixed in RebuildIndexStatement.buildIndex() for issue #5791/#4732: capture the owning
         // TypeIndex's name BEFORE the drop below, otherwise a single-bucket type (the common default) loses its
@@ -640,6 +643,7 @@ public class DatabaseChecker {
               // through to the outer catch below.
               database.getSchema().buildBucketIndex(declaringTypeName, bucketName, propNames.toArray(new String[propNames.size()]))
                   .withType(indexType).withPuttingBack(true).withUnique(unique).withPageSize(pageSize).withNullStrategy(nullStrategy)
+                  .withKeyTypes(keyTypes)
                   .withMetadata(rebuildMetadata)
                   .withIndexName(ownerTypeIndex != null ? ownerTypeIndex.getName() : null)
                   .withMaxAttempts(LOCK_MAX_ATTEMPTS)

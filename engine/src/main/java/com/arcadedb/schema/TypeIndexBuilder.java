@@ -561,11 +561,6 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
             i++;
             continue;
           }
-          if (isCreatedAgain()) {
-            // The index being put back was over an undeclared property, and keyed it as text as every such index does (issue #16374)
-            keyTypes[i++] = Type.STRING;
-            continue;
-          }
           throw new SchemaException(
               "Cannot create the index on type '" + metadata.typeName + "." + actualPropertyName
                   + "' because the property does not exist");
@@ -955,14 +950,9 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     return own != null || replayOfOwnIndex ? own : type.getPolymorphicIndexByProperties(metadata.propertyNames, indexType);
   }
 
-  /** Whether the request creates again an index that was dropped, or whose definition is kept, rather than a new one. */
-  private boolean isCreatedAgain() {
-    return puttingBack || replayOfOwnIndex || pendingDefinition != null;
-  }
-
   /** What the index adds to the schema document: nothing when it was just dropped, or a definition of it is kept, and it is put back. */
   private long documentGrowth(final LocalSchema schema, final LocalDocumentType type, final TypeIndex replaced) {
-    if (isCreatedAgain())
+    if (puttingBack || replayOfOwnIndex || pendingDefinition != null)
       return 0L;
     return SchemaDocumentSize.ofIndex(metadata, type.getBuckets(true).size()) - (replaced != null ?
         schema.sizeOfIndexes(List.of(replaced.getName())) :

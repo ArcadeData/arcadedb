@@ -94,7 +94,7 @@ final class CypherConstraintRegistry {
    * What a constraint statement created, recorded under the constraint's name so dropping it undoes exactly that.
    *
    * @param ownedIndex     the unique index it created, or null
-   * @param replacedIndex  the index that unique index took the place of ({@link #takeReplacedIndex}), or null
+   * @param replacedIndex  the index that unique index took the place of ({@link #describeReplacedIndex}), or null
    * @param ownedMandatory the properties whose MANDATORY flag it turned on
    * @param declared       the properties it declared, undeclared before it
    * @param previous       for a type constraint, the declarations it replaced, by property
@@ -216,26 +216,33 @@ final class CypherConstraintRegistry {
   }
 
   /**
-   * The index a constraint took the place of, as its entry records it, or null when it replaced none. What Cypher recorded on the
-   * type about that index (its kind, the properties it declared) moves into it: the name is free from now on, and another index
-   * created under it must not inherit them.
+   * The index a constraint took the place of, as its entry records it, or null when it replaced none: its definition, and what Cypher
+   * recorded on the type about it (its kind, the properties it declared). Changes nothing: {@link #forgetReplacedIndex} does, once the
+   * entry is stored.
    */
-  static JSONObject takeReplacedIndex(final DocumentType type, final PendingIndexRebuild replaced) {
+  static JSONObject describeReplacedIndex(final DocumentType type, final PendingIndexRebuild replaced) {
     if (replaced == null)
       return null;
-    final String name = replaced.name();
-    final JSONObject json = new JSONObject().put("name", name).put("definition", replaced.toJSON());
-    final Object kind = type.getCustomValue(CypherIndexKinds.KEY_PREFIX + name);
-    if (kind != null) {
+    final JSONObject json = new JSONObject().put("name", replaced.name()).put("definition", replaced.toJSON());
+    final Object kind = type.getCustomValue(CypherIndexKinds.KEY_PREFIX + replaced.name());
+    if (kind != null)
       json.put("kind", kind.toString());
-      type.setCustomValue(CypherIndexKinds.KEY_PREFIX + name, null);
-    }
-    final List<String> declared = indexDeclared(type, INDEX_DECLARED_PREFIX + name);
-    if (!declared.isEmpty()) {
+    final List<String> declared = indexDeclared(type, INDEX_DECLARED_PREFIX + replaced.name());
+    if (!declared.isEmpty())
       json.put("declared", new JSONArray(declared));
-      forgetIndexDeclaration(type, name);
-    }
     return json;
+  }
+
+  /**
+   * Removes from the type what Cypher recorded about an index a constraint replaced: the name is free from now on, and another index
+   * created under it must not inherit it.
+   */
+  static void forgetReplacedIndex(final DocumentType type, final PendingIndexRebuild replaced) {
+    if (replaced == null)
+      return;
+    CypherIndexKinds.record(type, replaced.name(), IndexKind.RANGE);
+    if (type.getCustomValue(INDEX_DECLARED_PREFIX + replaced.name()) != null)
+      forgetIndexDeclaration(type, replaced.name());
   }
 
   /**
@@ -250,25 +257,31 @@ final class CypherConstraintRegistry {
       final JSONObject replaced) {
     try {
       // the type may have been renamed since
-      PendingIndexRebuild definition = PendingIndexRebuild.fromJSON(replaced.getString("name"), replaced.getJSONObject("definition"))
-          .withTypeName(type.getName());
-      if (((LocalDocumentType) type).getIndexByProperties(definition.propertyNames(), definition.indexType()) != null)
+      final PendingIndexRebuild recorded = PendingIndexRebuild.fromJSON(replaced.getString("name"),
+          replaced.getJSONObject("definition")).withTypeName(type.getName());
+      if (((LocalDocumentType) type).getIndexByProperties(recorded.propertyNames(), recorded.indexType()) != null)
         return;
-      if (isNameTaken(schema, definition.name(), droppedKey)) {
+      final PendingIndexRebuild definition = recorded.withName(freeNameFor(schema, recorded, droppedKey));
+      if (recorded.hasManualName() && !definition.name().equals(recorded.name()))
         LogManager.instance().log(CypherConstraintRegistry.class, Level.WARNING,
-            "The index '%s' of type '%s' that a dropped constraint had replaced is created again under its derived name: another "
-                + "index or constraint has taken its name since", null, definition.name(), type.getName());
-        definition = definition.withoutManualName();
-      }
+            "The index '%s' of type '%s' that a dropped constraint had replaced is created again as '%s': another index or constraint "
+                + "has taken its name since", null, recorded.name(), type.getName(), definition.name());
 
-      // an index a super type holds on the same properties does not stand for the type's own one
-      final TypeIndex restored = definition.create(schema, builder -> builder.withReplayOfOwnIndex(true));
-
+      // Before the index, so the retry of a drop that failed in between finds them there with the index
       if (IndexKind.POINT.name().equals(replaced.getString("kind", null)))
-        CypherIndexKinds.record(type, restored.getName(), IndexKind.POINT);
+        CypherIndexKinds.record(type, definition.name(), IndexKind.POINT);
       final List<String> declared = toStrings(replaced.getJSONArray("declared", new JSONArray()));
       if (!declared.isEmpty())
-        recordIndexDeclaration(type, restored.getName(), declared);
+        recordIndexDeclaration(type, definition.name(), declared);
+      try {
+        // an index a super type holds on the same properties does not stand for the type's own one
+        definition.create(schema, builder -> builder.withReplayOfOwnIndex(true));
+      } catch (final NeedRetryException e) {
+        throw e;
+      } catch (final RuntimeException e) {
+        forgetReplacedIndex(type, definition);
+        throw e;
+      }
     } catch (final NeedRetryException e) {
       throw e;
     } catch (final RuntimeException e) {
@@ -276,6 +289,17 @@ final class CypherConstraintRegistry {
           "Cannot create again the index '%s' of type '%s' that a dropped constraint had replaced: the constraint is dropped, create "
               + "the index with CREATE INDEX", e, replaced.getString("name", null), type.getName());
     }
+  }
+
+  /** The name to put a replaced index back under: its own, or the one derived from the type, numbered while it is taken as well. */
+  private static String freeNameFor(final Schema schema, final PendingIndexRebuild definition, final String droppedKey) {
+    if (definition.hasManualName() && !isNameTaken(schema, definition.name(), droppedKey))
+      return definition.name();
+    final String derived = LocalDocumentType.defaultIndexName(definition.typeName(), definition.propertyNames(), definition.indexType());
+    String candidate = derived;
+    for (int i = 2; isNameTaken(schema, candidate, droppedKey); i++)
+      candidate = derived + "_" + i;
+    return candidate;
   }
 
   /** Whether an index, or a constraint other than the one being dropped, has the name. */

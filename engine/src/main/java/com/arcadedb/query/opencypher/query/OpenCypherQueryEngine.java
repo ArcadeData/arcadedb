@@ -1581,7 +1581,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
           }
         }
       } catch (final RuntimeException e) {
-        undoNodeKey(schema, typeName, ownedIndex, replacedIndex, ownedMandatory, declared, e);
+        undoUniqueness(schema, typeName, ownedIndex, replacedIndex, ownedMandatory, declared, e);
         throw e;
       }
       changed = indexAdded || !ownedMandatory.isEmpty();
@@ -1610,26 +1610,35 @@ public class OpenCypherQueryEngine implements QueryEngine {
     final String recordedOfType = isTyped ? explicitPropertyType.ofType() : null;
     String recordAs = constraintName;
     final int recordedDimension = isTyped ? explicitPropertyType.dimension() : CypherTypeName.NO_DIMENSION;
-    final JSONObject recordedReplaced = CypherConstraintRegistry.takeReplacedIndex(constrained, replacedIndex);
-    if (recordAs == null && changed) {
-      final String equivalent = CypherConstraintRegistry.findEquivalent(constrained, kind, ddl.getPropertyNames(), recordedType,
-          recordedOfType, recordedDimension);
-      if (equivalent == null)
-        recordAs = CypherConstraintRegistry.freeGeneratedName(schema, typeName, kind, ddl.getPropertyNames());
-      else if (ownedIndex != null)
-        CypherConstraintRegistry.ownIndex(constrained, equivalent, ownedIndex, recordedReplaced);
+    try {
+      final JSONObject recordedReplaced = CypherConstraintRegistry.describeReplacedIndex(constrained, replacedIndex);
+      if (recordAs == null && changed) {
+        final String equivalent = CypherConstraintRegistry.findEquivalent(constrained, kind, ddl.getPropertyNames(), recordedType,
+            recordedOfType, recordedDimension);
+        if (equivalent == null)
+          recordAs = CypherConstraintRegistry.freeGeneratedName(schema, typeName, kind, ddl.getPropertyNames());
+        else if (ownedIndex != null)
+          CypherConstraintRegistry.ownIndex(constrained, equivalent, ownedIndex, recordedReplaced);
+      }
+      if (recordAs != null && (changed || !ddl.isIfNotExists()))
+        CypherConstraintRegistry.register(constrained, recordAs, kind, propertyNames,
+            new CypherConstraintRegistry.Ownership(ownedIndex, recordedReplaced, ownedMandatory, declared, previous, recordedType,
+                recordedOfType, recordedDimension, ownedBounds, isTyped ? ddl.getTypedName().toString() : null));
+    } catch (final RuntimeException e) {
+      // nothing records that the unique index took the place of another one: neither may stay
+      if (ownedIndex != null)
+        undoUniqueness(schema, typeName, ownedIndex, replacedIndex, ownedMandatory, declared, e);
+      throw e;
     }
-    if (recordAs != null && (changed || !ddl.isIfNotExists()))
-      CypherConstraintRegistry.register(constrained, recordAs, kind, propertyNames,
-          new CypherConstraintRegistry.Ownership(ownedIndex, recordedReplaced, ownedMandatory, declared, previous, recordedType, recordedOfType,
-              recordedDimension, ownedBounds, isTyped ? ddl.getTypedName().toString() : null));
+    CypherConstraintRegistry.forgetReplacedIndex(constrained, replacedIndex);
   }
 
   /**
-   * Takes back what a NODE KEY did before one of its properties could not be declared or made mandatory (a sub type declares it with
-   * another type, say): the refused statement leaves the type as it found it, with the index it had replaced (issue #16374).
+   * Takes back what a UNIQUE or NODE KEY constraint did before it was refused with its index built already: a property that cannot be
+   * declared or made mandatory (a sub type declares it with another type, say), or an entry the schema does not take. The refused
+   * statement leaves the type as it found it, with the index it had replaced (issue #16374).
    */
-  private static void undoNodeKey(final Schema schema, final String typeName, final String ownedIndex,
+  private static void undoUniqueness(final Schema schema, final String typeName, final String ownedIndex,
       final PendingIndexRebuild replacedIndex, final List<String> ownedMandatory, final List<String> declared,
       final RuntimeException failure) {
     try {
@@ -1645,7 +1654,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
     } catch (final RuntimeException undoFailure) {
       failure.addSuppressed(undoFailure);
       LogManager.instance().log(OpenCypherQueryEngine.class, Level.SEVERE,
-          "Cannot undo the refused NODE KEY constraint on type '%s'", undoFailure, typeName);
+          "Cannot undo the refused constraint on type '%s'", undoFailure, typeName);
     }
   }
 

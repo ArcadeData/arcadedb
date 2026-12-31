@@ -265,6 +265,35 @@ class CypherConstraintReplacedIndexTest extends TestHelper {
     }
 
     @Test
+    void aDerivedNameTakenMeanwhileIsNotTakenOver() {
+      createPeople(false);
+      command("CREATE INDEX i1 FOR (n:P) ON (n.a)");
+      command("CREATE CONSTRAINT c1 FOR (n:P) REQUIRE n.a IS UNIQUE");
+      database.command("sql", "DROP INDEX `P[a]`");
+      command("CREATE INDEX i1 FOR (n:Q) ON (n.z)");
+      command("CREATE INDEX `P[a]` FOR (n:Q) ON (n.y)");
+      command("DROP CONSTRAINT c1");
+
+      assertPlainIndex("P[a]_2", "a");
+      assertThat(database.getSchema().getIndexByName("P[a]").getTypeName()).isEqualTo("Q");
+      reopenDatabase();
+      assertPlainIndex("P[a]_2", "a");
+    }
+
+    /** The key type of an undeclared property is known to the index alone: the Java API can choose another one than text. */
+    @Test
+    void theKeyTypeOfAnUndeclaredPropertyIsBack() {
+      createPeople(false);
+      createIndexWithLongKeys();
+      command("CREATE CONSTRAINT c1 FOR (n:P) REQUIRE n.a IS UNIQUE");
+      reopenDatabase();
+      command("DROP CONSTRAINT c1");
+
+      assertThat(assertPlainIndex("i1", "a").getKeyTypes()).containsExactly(Type.LONG);
+      assertSeek("i1", "n.a = 5", 1);
+    }
+
+    @Test
     void anIndexCreatedMeanwhileIsKept() {
       createPeople(false);
       command("CREATE INDEX i1 FOR (n:P) ON (n.a)");
@@ -371,6 +400,21 @@ class CypherConstraintReplacedIndexTest extends TestHelper {
       assertThat(database.getSchema().getType("P").getAllIndexes(false)).isEmpty();
     }
 
+    /** An entry larger than the schema takes: the limit is 1 MiB, and the name of the constraint is part of it. */
+    @ParameterizedTest
+    @ValueSource(strings = { "IS UNIQUE", "IS NODE KEY" })
+    void aConstraintThatCannotBeRecordedGivesTheIndexBack(final String requirement) {
+      createPeople(false);
+      command("CREATE POINT INDEX i1 FOR (n:P) ON (n.a)");
+
+      assertThatThrownBy(() -> command("CREATE CONSTRAINT " + "c".repeat(1024 * 1024) + " FOR (n:P) REQUIRE n.a " + requirement))
+          .isInstanceOf(Exception.class);
+
+      assertPlainIndex("i1", "a");
+      assertThat(database.getSchema().getType("P").getProperties()).isEmpty();
+      assertThat(count("SHOW POINT INDEXES")).isEqualTo(1);
+    }
+
     @Test
     void aNodeKeyWhoseDeclarationIsRefusedGivesTheIndexBack() {
       createPeople(false);
@@ -392,9 +436,9 @@ class CypherConstraintReplacedIndexTest extends TestHelper {
     @Test
     void truncateType() {
       createPeople(false);
-      command("CREATE INDEX i1 FOR (n:P) ON (n.a)");
+      createIndexWithLongKeys();
       database.command("sql", "TRUNCATE TYPE P UNSAFE").close();
-      assertPlainIndex("i1", "a");
+      assertThat(assertPlainIndex("i1", "a").getKeyTypes()).containsExactly(Type.LONG);
       command("CREATE (:P {a: 5, b: 0})");
       assertSeek("i1", "n.a = 5", 1);
     }
@@ -417,7 +461,7 @@ class CypherConstraintReplacedIndexTest extends TestHelper {
       schema.dropIndex("i1");
       for (final Bucket bucket : schema.getType("P").getBuckets(false))
         schema.buildBucketIndex("P", bucket.getName(), new String[] { "a" }).withType(Schema.INDEX_TYPE.LSM_TREE).withPuttingBack(true)
-            .withIndexName("i1").create();
+            .withKeyTypes(new Type[] { Type.STRING }).withIndexName("i1").create();
 
       assertPlainIndex("i1", "a");
       assertSeek("i1", "n.a = 5", 1);
@@ -429,10 +473,16 @@ class CypherConstraintReplacedIndexTest extends TestHelper {
     @Test
     void copyType() {
       createPeople(false);
-      command("CREATE INDEX i1 FOR (n:P) ON (n.a)");
+      createIndexWithLongKeys();
       database.getSchema().copyType("P", "Q", LocalVertexType.class, 1, 1024 * 64, 1000);
-      assertThat(database.getSchema().getType("Q").getAllIndexes(false)).hasSize(1);
+      assertThat(database.getSchema().getType("Q").getAllIndexes(false)).singleElement()
+          .satisfies(index -> assertThat(index.getKeyTypes()).containsExactly(Type.LONG));
     }
+  }
+
+  private void createIndexWithLongKeys() {
+    database.getSchema().buildTypeIndex("P", new String[] { "a" }).withType(Schema.INDEX_TYPE.LSM_TREE)
+        .withDefaultKeyTypesForUndeclaredProperties(new Type[] { Type.LONG }).withIndexName("i1").create();
   }
 
   private void createPeople(final boolean declared) {
