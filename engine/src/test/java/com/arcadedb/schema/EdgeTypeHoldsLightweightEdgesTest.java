@@ -19,9 +19,14 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.SchemaException;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * {@link EdgeType#holdsLightweightEdges}: the question every read path that resolves edges by type name has to ask
@@ -78,5 +83,129 @@ class EdgeTypeHoldsLightweightEdgesTest extends TestHelper {
   @Test
   void nothingAnswersNo() {
     assertThat(EdgeType.holdsLightweightEdges(null)).isFalse();
+  }
+
+  /*
+   * Regression test for issue #12248: {@code ALTER TYPE L WITH lightweight = false} was accepted on a LIGHTWEIGHT edge type
+   * that held edges, after which {@code SELECT count(*) FROM L}, {@code DELETE FROM L} and {@code TRUNCATE TYPE L} missed them
+   * while traversals still returned them; and {@code ALTER TYPE L WITH unique = true} was accepted while a pair of vertices
+   * held two of its edges, declaring a constraint the data violated. Both are refused now, as {@code lightweight = true} on a
+   * type with edge records and {@code unique = true} on a record-backed type with a duplicate are.
+   */
+  private MutableVertex a, b, c;
+
+  private void createGraph(final boolean duplicate) {
+    database.getSchema().createVertexType("V");
+    database.getSchema().buildEdgeType().withName("L").withLightweight(true).create();
+    database.transaction(() -> {
+      a = database.newVertex("V").save();
+      b = database.newVertex("V").save();
+      c = database.newVertex("V").save();
+      a.newEdge("L", b);
+      a.newEdge("L", c);
+      if (duplicate)
+        a.newEdge("L", b);
+    });
+  }
+
+  private long countL() {
+    try (final ResultSet rs = database.query("sql", "SELECT count(*) AS n FROM L")) {
+      return rs.next().<Long>getProperty("n");
+    }
+  }
+
+  private EdgeType typeL() {
+    return database.getSchema().getType("L") instanceof EdgeType edgeType ? edgeType : null;
+  }
+
+  // Regression: #12248
+  @Test
+  void lightweightFalseIsRefusedWhileTheTypeHoldsEdges() {
+    createGraph(false);
+    assertThatThrownBy(() -> database.command("sql", "ALTER TYPE L WITH lightweight = false"))
+        .isInstanceOf(SchemaException.class).hasMessageContaining("lightweight edge");
+    assertThat(typeL().isLightweight()).isTrue();
+    assertThat(countL()).isEqualTo(2L);
+
+    assertThatThrownBy(() -> ((LocalEdgeType) typeL()).setLightweight(false)).isInstanceOf(SchemaException.class);
+    assertThat(typeL().isLightweight()).isTrue();
+  }
+
+  // Regression: #12248
+  @Test
+  void lightweightFalseIsAcceptedOnceTheEdgesAreDeleted() {
+    createGraph(false);
+    database.transaction(() -> database.command("sql", "DELETE FROM L"));
+    assertThat(countL()).isZero();
+    database.command("sql", "ALTER TYPE L WITH lightweight = false");
+    assertThat(typeL().isLightweight()).isFalse();
+  }
+
+  // Regression: #12248
+  @Test
+  void lightweightFalseIsAcceptedOnAnEmptyType() {
+    database.getSchema().buildEdgeType().withName("L").withLightweight(true).create();
+    database.command("sql", "ALTER TYPE L WITH lightweight = false");
+    assertThat(typeL().isLightweight()).isFalse();
+  }
+
+  // Regression: #12248
+  @Test
+  void uniqueIsRefusedWhileTwoEdgesJoinTheSamePair() {
+    createGraph(true);
+    assertThatThrownBy(() -> database.command("sql", "ALTER TYPE L WITH unique = true"))
+        .isInstanceOf(SchemaException.class).hasMessageContaining(a.getIdentity().toString());
+    assertThat(typeL().isUnique()).isFalse();
+    // still not enforced: the refused ALTER left the type as it was
+    database.transaction(() -> a.newEdge("L", c));
+  }
+
+  // Regression: #12248
+  @Test
+  void combinedAlterIsRefusedAndLeavesBothFlagsAsTheyWere() {
+    createGraph(false);
+    assertThatThrownBy(() -> database.command("sql", "ALTER TYPE L WITH lightweight = false, unique = true"))
+        .isInstanceOf(SchemaException.class).hasMessageContaining("lightweight edge");
+    assertThat(typeL().isLightweight()).isTrue();
+    assertThat(typeL().isUnique()).isFalse();
+    assertThat(database.getSchema().existsIndex(LocalEdgeType.uniqueIndexName("L"))).isFalse();
+    assertThat(countL()).isEqualTo(2L);
+    // still not enforced: the refused ALTER left the type as it was
+    database.transaction(() -> a.newEdge("L", b));
+  }
+
+  // Regression: #12248
+  @Test
+  void uniqueIsRefusedThroughTheJavaApiToo() {
+    createGraph(true);
+    assertThatThrownBy(() -> ((LocalEdgeType) typeL()).setUnique(true)).isInstanceOf(SchemaException.class)
+        .hasMessageContaining("UNIQUE");
+    assertThat(typeL().isUnique()).isFalse();
+  }
+
+  // Regression: #12248
+  @Test
+  void edgesOfAnotherLightweightTypeDoNotBlockTheAlter() {
+    createGraph(true);
+    database.getSchema().buildEdgeType().withName("Other").withLightweight(true).create();
+    database.transaction(() -> database.command("sql", "DELETE FROM L"));
+    database.transaction(() -> {
+      a.newEdge("Other", b);
+      a.newEdge("Other", b);
+    });
+    database.command("sql", "ALTER TYPE L WITH unique = true");
+    assertThat(typeL().isUnique()).isTrue();
+    database.command("sql", "ALTER TYPE L WITH unique = false");
+    database.command("sql", "ALTER TYPE L WITH lightweight = false");
+    assertThat(typeL().isLightweight()).isFalse();
+  }
+
+  // Regression: #12248
+  @Test
+  void uniqueIsAcceptedWhenEveryPairIsDistinctAndThenEnforced() {
+    createGraph(false);
+    database.command("sql", "ALTER TYPE L WITH unique = true");
+    assertThat(typeL().isUnique()).isTrue();
+    assertThatThrownBy(() -> database.transaction(() -> a.newEdge("L", b))).isInstanceOf(DuplicatedKeyException.class);
   }
 }

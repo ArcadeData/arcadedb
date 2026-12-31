@@ -2245,8 +2245,24 @@ class CypherIndexSeekTest {
     @Test
     void equalCostSeeksAnchorOnThePredicateWrittenFirst() {
       // Two seeks of the same cost: the tie goes to the order of the query, never to the names
+      database.transaction(() -> {
+        final var type = database.getSchema().createVertexType("Tie10775");
+        for (final String property : new String[] { "zeta", "alpha" }) {
+          type.createProperty(property, Integer.class);
+          type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, property);
+        }
+        for (int i = 0; i < 100; i++)
+          database.newVertex("Tie10775").set("zeta", i % 10).set("alpha", i % 10).save();
+      });
+      assertThat(plan("MATCH (r:Tie10775) WHERE r.zeta = 5 AND r.alpha = 5 RETURN r", Map.of())).contains("index=Tie10775[zeta]");
+      assertThat(plan("MATCH (r:Tie10775) WHERE r.alpha = 5 AND r.zeta = 5 RETURN r", Map.of())).contains("index=Tie10775[alpha]");
+    }
+
+    @Test
+    void theIndexHoldingFewerEntriesPerKeyWinsWhateverTheOrder() {
+      // score holds a value once, rank 200 times (issue #15776)
       assertThat(plan("MATCH (r:T10775_0) WHERE r.score = 5 AND r.rank = 5 RETURN r", Map.of())).contains("index=T10775_0[score]");
-      assertThat(plan("MATCH (r:T10775_0) WHERE r.rank = 5 AND r.score = 5 RETURN r", Map.of())).contains("index=T10775_0[rank]");
+      assertThat(plan("MATCH (r:T10775_0) WHERE r.rank = 5 AND r.score = 5 RETURN r", Map.of())).contains("index=T10775_0[score]");
     }
 
     @Test

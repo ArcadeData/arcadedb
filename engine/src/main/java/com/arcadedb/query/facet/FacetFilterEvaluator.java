@@ -21,7 +21,6 @@ package com.arcadedb.query.facet;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.IndexCursor;
@@ -244,7 +243,7 @@ public abstract sealed class FacetFilterEvaluator implements AutoCloseable permi
       fallback = null;
       rids = 0;
       final DatabaseInternal db = ctx.getDatabase();
-      final ColumnarStats stats = ((LocalDatabase) db.getEmbedded()).getColumnarIndexManager().getStats();
+      final ColumnarStats stats = db.getColumnarIndexManager().getStats();
       openIndex(ctx, db, stats);
       if (fallback != null)
         stats.queryFilterFallback();
@@ -489,7 +488,7 @@ public abstract sealed class FacetFilterEvaluator implements AutoCloseable permi
     public void open(final CommandContext ctx) {
       close();
       database = ctx.getDatabase();
-      manager = ((LocalDatabase) database.getEmbedded()).getColumnarIndexManager();
+      manager = database.getColumnarIndexManager();
       scratch = new ResultInternal(database);
       columnAnswers = 0;
       recordAnswers = 0;

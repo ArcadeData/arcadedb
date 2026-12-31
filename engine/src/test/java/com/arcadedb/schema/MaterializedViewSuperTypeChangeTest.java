@@ -21,7 +21,9 @@ package com.arcadedb.schema;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.ResultSet;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -291,4 +293,133 @@ class MaterializedViewSuperTypeChangeTest extends TestHelper {
     keys.sort(null);
     return keys;
   }
+
+  /*
+   * {@code DROP TYPE} of a sub type of the source type of a REFRESH INCREMENTAL view takes the rows of the dropped
+   * records out of the view, as {@code ALTER TYPE ... SUPERTYPE -} does since #12031. The records of the sub types of the dropped
+   * type stay, because the drop links those sub types to its super type.
+   */
+
+  // Regression: #14691
+  /** The steps of the issue, for a per-record view, a whole-view one (ORDER BY) and a count. */
+  @ParameterizedTest
+  @ValueSource(strings = { "SELECT k FROM P", "SELECT k FROM P ORDER BY k" })
+  void droppedSubTypeLeavesTheView(final String query) {
+    createThreeLevelHierarchy();
+    database.command("sql", "CREATE MATERIALIZED VIEW M AS " + query + " REFRESH INCREMENTAL");
+    assertViewMatchesQuery("M", List.of(1, 2, 3));
+
+    database.command("sql", "DROP TYPE C");
+    assertViewMatchesQuery("M", List.of(1, 3));
+
+    write("INSERT INTO P SET k = 4");
+    assertViewMatchesQuery("M", List.of(1, 3, 4));
+  }
+
+  // Regression: #14691
+  @Test
+  void countViewFollowsTheDrop() {
+    createThreeLevelHierarchy();
+    database.command("sql", "CREATE MATERIALIZED VIEW N AS SELECT count(*) AS c FROM P REFRESH INCREMENTAL");
+
+    database.command("sql", "DROP TYPE C");
+
+    try (final ResultSet rs = database.query("sql", "SELECT c FROM N")) {
+      assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(2L);
+    }
+    assertThat(database.getSchema().getMaterializedView("N").getStatus()).isEqualTo(MaterializedViewStatus.VALID.name());
+  }
+
+  // Regression: #14691
+  /** A view over a view: the view over the source refreshes, and its commit reaches the view over it. */
+  @Test
+  void viewOverTheViewFollowsTheDrop() {
+    createThreeLevelHierarchy();
+    database.command("sql", "CREATE MATERIALIZED VIEW M AS SELECT k FROM P REFRESH INCREMENTAL");
+    database.command("sql", "CREATE MATERIALIZED VIEW MM AS SELECT count(*) AS c FROM M REFRESH INCREMENTAL");
+
+    database.command("sql", "DROP TYPE C");
+
+    assertViewMatchesQuery("M", List.of(1, 3));
+    try (final ResultSet rs = database.query("sql", "SELECT c FROM MM")) {
+      assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(2L);
+    }
+  }
+
+  // Regression: #14691
+  /** A sub type without records of its own changes no row, so the drop refreshes no view. */
+  @Test
+  void dropOfAnEmptySubTypeRefreshesNothing() {
+    createThreeLevelHierarchy();
+    database.command("sql", "CREATE DOCUMENT TYPE E EXTENDS P");
+    database.command("sql", "CREATE MATERIALIZED VIEW M AS SELECT k FROM P REFRESH INCREMENTAL");
+    final long refreshes = database.getSchema().getMaterializedView("M").getRefreshCount();
+
+    database.command("sql", "DROP TYPE E");
+
+    assertThat(database.getSchema().getMaterializedView("M").getRefreshCount()).isEqualTo(refreshes);
+    assertViewMatchesQuery("M", List.of(1, 2, 3));
+  }
+
+  // Regression: #14691
+  /**
+   * The drop runs in a REPEATABLE_READ transaction that read C while it was empty, and another transaction then committed a record
+   * of C. The drop deletes that record, so the view has to lose its row: whether C has records is a question about what the drop
+   * deletes, not about the snapshot of the caller, whose pinned page of C does not show the record.
+   */
+  @Test
+  void dropInARepeatableReadTransactionThatReadTheTypeEmpty() throws Exception {
+    database.command("sql", "CREATE DOCUMENT TYPE P");
+    database.command("sql", "CREATE DOCUMENT TYPE C EXTENDS P BUCKETS 1");
+    write("INSERT INTO P SET k = 1");
+    // A page of C exists but holds no live record, so the scan below pins it
+    write("INSERT INTO C SET k = 0");
+    write("DELETE FROM C");
+    database.command("sql", "CREATE MATERIALIZED VIEW M AS SELECT k FROM P REFRESH INCREMENTAL");
+
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    try {
+      try (final ResultSet rs = database.query("sql", "SELECT FROM C")) {
+        assertThat(rs.hasNext()).isFalse();
+      }
+
+      final AtomicReference<Throwable> failure = new AtomicReference<>();
+      final Thread writer = new Thread(() -> {
+        try {
+          write("INSERT INTO C SET k = 2");
+        } catch (final Throwable t) {
+          failure.set(t);
+        }
+      });
+      writer.start();
+      writer.join();
+      assertThat(failure.get()).isNull();
+
+      database.command("sql", "DROP TYPE C");
+      database.commit();
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+
+    assertViewMatchesQuery("M", List.of(1));
+  }
+
+  /** P <- C <- D: the records of D stay in P and in the view; only those of C go. */
+  private void createThreeLevelHierarchy() {
+    database.command("sql", "CREATE DOCUMENT TYPE P");
+    database.command("sql", "CREATE DOCUMENT TYPE C EXTENDS P");
+    database.command("sql", "CREATE DOCUMENT TYPE D EXTENDS C");
+    write("INSERT INTO P SET k = 1");
+    write("INSERT INTO C SET k = 2");
+    write("INSERT INTO D SET k = 3");
+  }
+
+
+  private void assertViewMatchesQuery(final String view, final List<Integer> expected) {
+    assertThat(sortedKeys("SELECT k FROM P")).isEqualTo(expected);
+    assertThat(sortedKeys("SELECT k FROM " + view)).as("rows of view %s", view).isEqualTo(expected);
+    assertThat(database.getSchema().getMaterializedView(view).getStatus()).isEqualTo(MaterializedViewStatus.VALID.name());
+  }
+
 }

@@ -77,14 +77,21 @@ class QueryAdmissionGateGremlinIssue9518Test extends AbstractGremlinServerIT {
       // EVERY REQUEST GIVES ITS SLOT BACK: WITH ONE SLOT AND NO WAITING, A LEAKED ONE WOULD REFUSE THE NEXT
       for (int i = 0; i < 2; i++) {
         assertThat(g.V().count().next()).isNotNull();
+        awaitSlotGivenBack();
         assertThat(client.submit("g.V().count()").all().get()).hasSize(1);
+        awaitSlotGivenBack();
       }
-      // THE SERVER GIVES THE LAST SLOT BACK IN onQuerySuccess, ON ITS gremlinPool THREAD AFTER THE RESPONSE IS WRITTEN: THE
-      // CLIENT CAN READ THE RESULT FIRST. A LEAKED SLOT STAYS AT 1 AND STILL FAILS HERE
-      await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(gate.getRunning()).isZero());
     } finally {
       cluster.close();
     }
+  }
+
+  /**
+   * The server gives a slot back in onQuerySuccess, on its gremlinPool thread after the response is written: the client can read the
+   * result first, and a request sent right then is refused. A leaked slot stays at 1 and still fails here.
+   */
+  private void awaitSlotGivenBack() {
+    await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(gate.getRunning()).isZero());
   }
 
   private Cluster createCluster() {

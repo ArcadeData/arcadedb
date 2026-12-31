@@ -208,6 +208,28 @@ class TraversalPathDeletedEntitiesTest extends TestHelper {
   }
 
   @Test
+  void withRecordsKeepsTheDeletionCheckAndReplacesEveryMemberTheOperatorAnswersAnother() {
+    final TraversalPath path = createPath();
+    final TraversalPath checked = path.withDeletions(deleting(rids(b)));
+
+    final MutableVertex newerA = a.modify();
+    final MutableVertex newerC = c.modify();
+    final TraversalPath replaced = checked.withRecords(record -> {
+      if (record.getIdentity().equals(a.getIdentity()))
+        return newerA;
+      return record.getIdentity().equals(c.getIdentity()) ? newerC : record;
+    });
+
+    assertThat(replaced).isNotSameAs(checked);
+    assertThat(replaced.getDeletions()).isSameAs(checked.getDeletions());
+    final List<Object> nodes = replaced.getNodesOrDeleted();
+    assertThat(nodes.get(0)).isSameAs(newerA);
+    assertThat(nodes.get(1)).isEqualTo(DeletedEntityMarker.of(b));
+    assertThat(nodes.get(2)).isSameAs(newerC);
+    assertThat(checked.withRecords(record -> record)).isSameAs(checked);
+  }
+
+  @Test
   void toAlternatingListMarksTheDeletedEntries() {
     final TraversalPath path = createPath();
     final TraversalPath checked = path.withDeletions(deleting(rids(b, bc)));

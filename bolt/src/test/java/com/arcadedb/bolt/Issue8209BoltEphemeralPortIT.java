@@ -42,8 +42,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * another agent) failed the module or answered the tests' connections.
  * <p>
  * This test holds 7687 itself before the server starts, which is exactly the situation the issue describes: the
- * server must still start, on an operating-system-assigned port, be reachable there, and advertise that port rather
- * than the configured {@code 0}.
+ * server must still start, on a free port, and be reachable there.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -87,9 +86,10 @@ public class Issue8209BoltEphemeralPortIT extends BaseBoltServerTest {
   }
 
   @Test
-  void serverStartsOnAnEphemeralPortWhileTheProductionPortIsTaken() {
+  void serverStartsOnAFreePortWhileTheProductionPortIsTaken() {
     assertThat(getServer(0).isStarted()).isTrue();
-    assertThat(getServerBoltPort()).isGreaterThan(0);
+    // Below the ephemeral range, where another program could share the port and answer (issue #16324)
+    assertThat(getServerBoltPort()).isBetween(FREE_PORT_RANGE_FIRST, FREE_PORT_RANGE_LAST);
     assertThat(getServerBoltPort()).isNotEqualTo(PRODUCTION_DEFAULT_PORT);
 
     try (final Driver driver = getDriver(); final Session session = driver.session(
@@ -101,24 +101,10 @@ public class Issue8209BoltEphemeralPortIT extends BaseBoltServerTest {
   }
 
   /**
-   * Only the tests run on an ephemeral port: the production default is untouched.
+   * Only the tests run on another port: the production default is untouched.
    */
   @Test
   void productionDefaultIsUnchanged() {
     assertThat(GlobalConfiguration.BOLT_PORT.getDefValue()).isEqualTo(PRODUCTION_DEFAULT_PORT);
-  }
-
-  /**
-   * The configured port is {@code 0}, which nobody can dial: the advertised address must carry the port the listener
-   * actually bound.
-   */
-  @Test
-  void showDatabasesAdvertisesTheBoundPort() {
-    try (final Driver driver = getDriver(); final Session session = driver.session(SessionConfig.forDatabase("system"))) {
-      final List<Record> rows = session.run("SHOW DATABASES").list();
-      assertThat(rows).isNotEmpty();
-      for (final Record row : rows)
-        assertThat(row.get("address").asString()).endsWith(":" + getServerBoltPort());
-    }
   }
 }

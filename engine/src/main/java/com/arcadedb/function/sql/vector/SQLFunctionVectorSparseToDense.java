@@ -58,8 +58,9 @@ public class SQLFunctionVectorSparseToDense extends SQLFunctionVectorAbstract {
     if (vectorObj == null)
       return null;
 
-    if (!(vectorObj instanceof SparseVector sparse))
-      throw new CommandSQLParsingException("Expected SparseVector, found: " + vectorObj.getClass().getSimpleName());
+    final SparseVector sparse = SparseVector.of(vectorObj);
+    if (sparse == null)
+      throw new CommandSQLParsingException("Expected a sparse vector, found: " + vectorObj.getClass().getSimpleName());
 
     return sparse.toDense();
   }

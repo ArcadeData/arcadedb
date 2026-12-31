@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.security;
 
+import com.arcadedb.schema.Schema;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
@@ -35,7 +36,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Per-type ACLs are keyed by type name (the group's {@code types} object) and per-bucket ones by the type that owns the
  * bucket. A schema change that moves records from under one of those keys to another must not change who can read them: a
  * user holding {@code updateSchema} but denied a type must not be able to rename the type, or detach its bucket, to reach
- * its records. A change that keeps every group's access identical stays allowed.
+ * its records. A change that keeps every group's access identical stays allowed. Attaching a bucket to a type also asks for
+ * the caller's grant to create its records, and detaching one for every record grant on it.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -47,6 +49,8 @@ class SchemaChangePerTypeAclIT extends BaseGraphServerTest {
   private static final String SECRET_DOC    = "SecretDoc";
   private static final String SECRET_BUCKET = "secretbucket";
   private static final String PUBLIC_DOC    = "PublicDoc";
+  private static final String APPEND_DOC    = "AppendDoc";
+  private static final String SPARE_BUCKET  = "sparebucket";
 
   private String lastResponseBody = "";
 
@@ -101,10 +105,66 @@ class SchemaChangePerTypeAclIT extends BaseGraphServerTest {
     assertThat(sql(auth, "query", "SELECT FROM bucket:" + SECRET_BUCKET)).isEqualTo(403);
     assertThat(sql(auth, "query", "SELECT FROM " + SECRET_DOC)).isEqualTo(403);
 
-    // AN EMPTY BUCKET OPENS NO RECORD
+    // THE RULE ON THE RECORDS APPLIES TO A CALLER WITH EVERY GRANT TOO
+    final String root = basicAuth("root", DEFAULT_PASSWORD_FOR_TESTS);
+    assertThat(sql(root, "command", "ALTER TYPE " + SECRET_DOC + " BUCKET -" + SECRET_BUCKET))
+        .as("detaching a bucket with records from a restricted type: %s", lastResponseBody).isEqualTo(403);
+
+    // AN EMPTY BUCKET STILL ASKS FOR THE GRANTS ON THE TYPE
     command(0, "DELETE FROM " + SECRET_DOC);
     assertThat(sql(auth, "command", "ALTER TYPE " + SECRET_DOC + " BUCKET -" + SECRET_BUCKET)).as(lastResponseBody)
+        .isEqualTo(403);
+    assertThat(hasBucket(SECRET_DOC, SECRET_BUCKET)).isTrue();
+
+    command(0, "ALTER TYPE " + SECRET_DOC + " BUCKET -" + SECRET_BUCKET);
+    assertThat(hasBucket(SECRET_DOC, SECRET_BUCKET)).isFalse();
+  }
+
+  @Test
+  void attachingABucketAsksForTheCreateGrantOnTheType() throws Exception {
+    createSecretDocument();
+    command(0, "CREATE BUCKET " + SPARE_BUCKET);
+    createScopedUser();
+    final String auth = basicAuth(SCOPED_USER, SCOPED_PWD);
+
+    assertThat(sql(auth, "command", "ALTER TYPE " + SECRET_DOC + " BUCKET +" + SPARE_BUCKET)).as(lastResponseBody)
+        .isEqualTo(403);
+    assertThat(hasBucket(SECRET_DOC, SPARE_BUCKET)).isFalse();
+
+    // REFUSED BEFORE THE MISSING BUCKET IS CREATED AND BEFORE THE ITEMS IN FRONT ARE APPLIED
+    assertThat(sql(auth, "command", "ALTER TYPE " + SECRET_DOC + " CUSTOM note = 'x', BUCKET +notYetThere")).as(lastResponseBody)
+        .isEqualTo(403);
+    final Schema schema = getServerDatabase(0, getDatabaseName()).getSchema();
+    assertThat(schema.existsBucket("notYetThere")).isFalse();
+    assertThat(schema.getType(SECRET_DOC).getCustomKeys()).doesNotContain("note");
+  }
+
+  @Test
+  void detachingABucketAsksForEveryRecordGrantOnTheType() throws Exception {
+    command(0, "CREATE DOCUMENT TYPE " + PUBLIC_DOC);
+    command(0, "CREATE DOCUMENT TYPE " + APPEND_DOC);
+    command(0, "CREATE BUCKET " + SPARE_BUCKET);
+    createScopedUser();
+    final String auth = basicAuth(SCOPED_USER, SCOPED_PWD);
+
+    // THE CREATE GRANT ALONE ATTACHES A BUCKET AND DOES NOT DETACH IT
+    assertThat(sql(auth, "command", "ALTER TYPE " + APPEND_DOC + " BUCKET +" + SPARE_BUCKET)).as(lastResponseBody)
         .isEqualTo(200);
+    assertThat(sql(auth, "command", "ALTER TYPE " + APPEND_DOC + " BUCKET -" + SPARE_BUCKET)).as(lastResponseBody)
+        .isEqualTo(403);
+    assertThat(hasBucket(APPEND_DOC, SPARE_BUCKET)).isTrue();
+
+    // EVERY RECORD GRANT: BOTH ARE ALLOWED
+    command(0, "ALTER TYPE " + APPEND_DOC + " BUCKET -" + SPARE_BUCKET);
+    assertThat(sql(auth, "command", "ALTER TYPE " + PUBLIC_DOC + " BUCKET +" + SPARE_BUCKET)).as(lastResponseBody)
+        .isEqualTo(200);
+    assertThat(sql(auth, "command", "ALTER TYPE " + PUBLIC_DOC + " BUCKET -" + SPARE_BUCKET)).as(lastResponseBody)
+        .isEqualTo(200);
+    assertThat(hasBucket(PUBLIC_DOC, SPARE_BUCKET)).isFalse();
+  }
+
+  private boolean hasBucket(final String typeName, final String bucketName) {
+    return getServerDatabase(0, getDatabaseName()).getSchema().getType(typeName).hasBucket(bucketName);
   }
 
   @Test
@@ -150,7 +210,8 @@ class SchemaChangePerTypeAclIT extends BaseGraphServerTest {
                 .put("*", new JSONObject().put("access",
                     new JSONArray().put("readRecord").put("createRecord").put("updateRecord").put("deleteRecord")))
                 .put(SECRET_TS, new JSONObject().put("access", new JSONArray()))
-                .put(SECRET_DOC, new JSONObject().put("access", new JSONArray()))));
+                .put(SECRET_DOC, new JSONObject().put("access", new JSONArray()))
+                .put(APPEND_DOC, new JSONObject().put("access", new JSONArray().put("readRecord").put("createRecord")))));
     security.saveGroups();
 
     security.createUser(new JSONObject().put("name", SCOPED_USER).put("password", security.encodePassword(SCOPED_PWD))

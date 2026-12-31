@@ -50,9 +50,11 @@ import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -739,6 +741,9 @@ public class RedisNetworkExecutor extends Thread {
         else
           variables.add(key);
       }
+      // before the records go: a refusal of the variables must not leave the command half done
+      if (!variables.isEmpty())
+        database.getGlobalVariableStore().checkMayWrite();
       if (!rids.isEmpty())
         database.transaction(() -> {
           // counted locally and published once: a transaction retried after a conflict must not add its discarded attempt
@@ -887,20 +892,25 @@ public class RedisNetworkExecutor extends Thread {
       // stored behind an error reply (#9837). The same order as the RID parsing of hDel's transient branch. The stores that follow
       // cannot fail, but they are still one put at a time: a concurrent reader may see some of the elements and not the others
       final DatabaseInternal database = getAuthorizedDatabase(databaseName);
+      final GlobalVariableStore store = database.getGlobalVariableStore();
+      store.checkMayWrite();
       final int count = list.size() - 2;
-      final String[] keys = new String[count];
-      final String[] values = new String[count];
+      // By id: the last one of an id repeated is the one that stays, and the only one that takes room
+      final Map<String, String> values = LinkedHashMap.newLinkedHashMap(count);
       for (int i = 0; i < count; i++) {
         final JSONObject json = new JSONObject((String) list.get(i + 2));
         if (!json.has("id")) {
           throw new RedisException("JSON object must have an 'id' field for transient storage");
         }
-        keys[i] = json.get("id").toString();
-        values[i] = json.toString();
+        values.put(json.get("id").toString(), json.toString());
       }
-      final ConcurrentMap<String, Object> store = database.getGlobalVariableStore();
-      for (int i = 0; i < count; i++)
-        store.put(keys[i], values[i]);
+      // the room for all of them, so the command does not stop half way
+      long growth = 0;
+      for (final Map.Entry<String, String> entry : values.entrySet())
+        growth += store.growthOf(entry.getKey(), entry.getValue());
+      store.requireRoom(values.keySet().iterator().next(), growth);
+      for (final Map.Entry<String, String> entry : values.entrySet())
+        store.put(entry.getKey(), entry.getValue());
       value.append(":");
       value.append(count);
     } else {

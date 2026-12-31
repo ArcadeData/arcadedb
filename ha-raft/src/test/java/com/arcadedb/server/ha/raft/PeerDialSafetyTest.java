@@ -745,7 +745,7 @@ class PeerDialSafetyTest {
       try (final StallingBodyPeer leader = new StallingBodyPeer(tls())) {
         final ArcadeDBServer server = tlsServer();
         assertGivenUpOn(leader,
-            () -> LeaderDatabaseQuery.fetch(null, "127.0.0.1:1", leader.address(), "test-token", TIMEOUT_MS, server));
+            () -> LeaderDatabaseQuery.fetchDatabaseNames(null, "127.0.0.1:1", leader.address(), "test-token", TIMEOUT_MS, server));
       }
     }
 

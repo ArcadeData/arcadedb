@@ -563,6 +563,19 @@ class LeadershipHandOffReachabilityTest {
     assertThat(raft.calls("transferLeadership")).filteredOn(LeadershipHandOffReachabilityTest::isHandOff).hasSize(1);
   }
 
+  /** A leader whose security documents are not confirmed since a snapshot install cannot seed, so it hands off. */
+  @Test
+  void aLeaderWithUnconfirmedSecurityDocumentsHandsOff() {
+    final FakeRaftHAServer raft = leader(true);
+    final ArcadeStateMachine sm = stateMachine(raft);
+    sm.getSecurityCatchUp().afterSnapshotInstall(null, null);
+
+    assertThat(sm.hasLeaderServiceGap()).isTrue();
+    assertThat(sm.describeLeaderServiceGaps()).as("the log mirrors the predicate").hasSize(1);
+    assertThat(sm.handOffLeadershipWhileReplacingDatabase()).isTrue();
+    assertThat(raft.calls("transferLeadership")).filteredOn(LeadershipHandOffReachabilityTest::isHandOff).hasSize(1);
+  }
+
   // Regression for #8529: a leader that kept its own copy does not hand off
   // -- what must NOT hand off --------------------------------------------------------------------------------------
 
@@ -621,9 +634,10 @@ class LeadershipHandOffReachabilityTest {
     sm.markBootstrapUnreconciled(MISSING_DB);
     pendingBootstrapReplacements(sm).add(KEPT_DB);
     staleSnapshotAppliedFloor(sm).set(100L);
+    sm.getSecurityCatchUp().afterSnapshotInstall(null, null);
     sm.runUnderInstallGate("replaced", () -> {
       assertThat(sm.hasLeaderServiceGap()).isTrue();
-      assertThat(sm.describeLeaderServiceGaps()).hasSize(4);
+      assertThat(sm.describeLeaderServiceGaps()).hasSize(5);
     });
   }
 

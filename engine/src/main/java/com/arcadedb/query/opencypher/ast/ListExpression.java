@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.ArrayList;
@@ -39,7 +40,7 @@ public class ListExpression implements Expression {
 
   @Override
   public Object evaluate(final Result result, final CommandContext context) {
-    return evaluateWith(element -> element.evaluate(result, context));
+    return evaluateWith(element -> element.evaluate(result, context), context);
   }
 
   /**
@@ -47,10 +48,21 @@ public class ListExpression implements Expression {
    * {@code ExpressionEvaluator}, which resolves the elements through itself so aggregation overrides apply
    * (issue #6354).
    */
-  public Object evaluateWith(final SubEvaluator subEvaluator) {
+  public Object evaluateWith(final SubEvaluator subEvaluator, final CommandContext context) {
     final List<Object> values = new ArrayList<>(elements.size());
-    for (final Expression element : elements)
-      values.add(subEvaluator.evaluate(element));
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final Expression element : elements) {
+        final Object value = subEvaluator.evaluate(element);
+        values.add(value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", elements.size(), values, value);
+      }
+      if (limit != null)
+        limit.completeLiteral(values);
+    } finally {
+      if (limit != null)
+        limit.release();
+    }
     return values;
   }
 

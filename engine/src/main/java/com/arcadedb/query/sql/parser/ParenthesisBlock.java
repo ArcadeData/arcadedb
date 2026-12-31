@@ -33,6 +33,16 @@ public class ParenthesisBlock extends BooleanExpression {
   public ParenthesisBlock() {
   }
 
+  @Override
+  public boolean isCheapAndInfallible() {
+    return subElement != null && subElement.isCheapAndInfallible();
+  }
+
+  @Override
+  public boolean keepsNoReferenceToTheRow() {
+    return subElement != null && subElement.keepsNoReferenceToTheRow();
+  }
+
   public BooleanExpression getSubElement() {
     return subElement;
   }

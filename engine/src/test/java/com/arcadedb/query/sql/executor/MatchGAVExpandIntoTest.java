@@ -31,6 +31,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Tests that SQL MATCH statements use GAV expand-into optimization (isConnectedTo)
  * when both endpoints are already bound.
+ * A hop between two bound aliases still matches once per edge, parallel edges included, with or without the view.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -154,5 +155,76 @@ class MatchGAVExpandIntoTest extends TestHelper {
     } finally {
       gav.drop();
     }
+  }
+
+  private static final String[] PARALLEL_EDGE_STATEMENTS = {
+      "MATCH {type:P, as:a}.out('K'){as:b}, {as:a}.out('K'){as:b} RETURN a.n, b.n",
+      "MATCH {type:P, as:a}.out('K'){as:b}.in('K'){as:a} RETURN a.n, b.n",
+      "MATCH {type:P, as:a}.in('K'){as:b}, {as:a}.in('K'){as:b} RETURN a.n, b.n",
+      "MATCH {type:P, as:a}.in('K'){as:b}.out('K'){as:a} RETURN a.n, b.n",
+      "MATCH {type:P, as:a}.both('K'){as:b}, {as:a}.both('K'){as:b} RETURN a.n, b.n",
+      "MATCH {type:P, as:a}.both('K'){as:b}.both('K'){as:a} RETURN a.n, b.n" };
+
+  // Regression: #14711
+  @Test
+  void parallelEdgesCountOncePerEdgeWithTheView() {
+    createParallelEdgeGraph(false);
+
+    final long[] withoutView = countAll();
+    // Each of the 2 first-hop bindings is joined by 2 edges in the second hop: 2 x 2
+    assertThat(withoutView[0]).isEqualTo(4L);
+    assertThat(withoutView[1]).isEqualTo(4L);
+
+    assertSameCountsWithView(withoutView);
+  }
+
+  // Regression: #14711
+  @Test
+  void selfLoopsCountTheSameWithTheView() {
+    createParallelEdgeGraph(true);
+    final long[] withoutView = countAll();
+    assertThat(withoutView[0]).isEqualTo(6L);
+    // both() reaches a self-loop from each of its two adjacency lists
+    assertThat(withoutView[4]).isEqualTo(22L);
+    assertSameCountsWithView(withoutView);
+  }
+
+  private void createParallelEdgeGraph(final boolean withLoops) {
+    database.getSchema().createVertexType("P");
+    database.getSchema().createEdgeType("K");
+    database.transaction(() -> {
+      final MutableVertex one = database.newVertex("P").set("n", 1).save();
+      final MutableVertex two = database.newVertex("P").set("n", 2).save();
+      one.newEdge("K", two);
+      one.newEdge("K", two);
+      if (withLoops) {
+        one.newEdge("K", one);
+        two.newEdge("K", one);
+      }
+    });
+  }
+
+  private void assertSameCountsWithView(final long[] withoutView) {
+    // The builder registers the view as a traversal provider, a bare new GraphAnalyticalView(database) does not
+    final GraphAnalyticalView gav = GraphAnalyticalView.builder(database).withVertexTypes("P").withEdgeTypes("K").build();
+    try {
+      assertThat(gav.isReady()).isTrue();
+      final long[] withView = countAll();
+      for (int i = 0; i < PARALLEL_EDGE_STATEMENTS.length; i++)
+        assertThat(withView[i]).as(PARALLEL_EDGE_STATEMENTS[i]).isEqualTo(withoutView[i]);
+    } finally {
+      gav.drop();
+    }
+  }
+
+  private long[] countAll() {
+    final long[] counts = new long[PARALLEL_EDGE_STATEMENTS.length];
+    database.transaction(() -> {
+      for (int i = 0; i < PARALLEL_EDGE_STATEMENTS.length; i++)
+        try (final ResultSet rs = database.query("sql", PARALLEL_EDGE_STATEMENTS[i])) {
+          counts[i] = rs.stream().count();
+        }
+    });
+    return counts;
   }
 }

@@ -179,7 +179,9 @@ class JavaBinarySerializerTest extends TestHelper {
       try (final ByteArrayInputStream arrayIn = new ByteArrayInputStream(arrayOut.toByteArray());
           final ObjectInput in = new ObjectInputStream(arrayIn)) {
         doc2.readExternal(in);
-        assertThat(doc2).isEqualTo(doc1);
+        // A RECORD THAT WAS NOT SAVED HAS NO IDENTITY AND IS EQUAL TO ITSELF ONLY (ISSUE #14363): THE ROUND TRIP IS CHECKED BY CONTENT
+        assertThat(doc1.getIdentity()).isNull();
+        assertThat(doc2.getIdentity()).isNull();
         assertThat(doc2.toMap()).isEqualTo(doc1.toMap());
       }
     }
@@ -230,7 +232,9 @@ class JavaBinarySerializerTest extends TestHelper {
       try (final ByteArrayInputStream arrayIn = new ByteArrayInputStream(arrayOut.toByteArray());
           final ObjectInput in = new ObjectInputStream(arrayIn)) {
         docTest.readExternal(in);
-        assertThat(docTest).isEqualTo(doc1);
+        // A RECORD THAT WAS NOT SAVED HAS NO IDENTITY AND IS EQUAL TO ITSELF ONLY (ISSUE #14363): THE ROUND TRIP IS CHECKED BY CONTENT
+        assertThat(doc1.getIdentity()).isNull();
+        assertThat(docTest.getIdentity()).isNull();
         assertThat(docTest.toMap()).isEqualTo(doc1.toMap());
       }
     }

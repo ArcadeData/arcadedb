@@ -145,7 +145,7 @@ class ExecutionResponseTest {
     final HttpServerExchange exchange = mock(HttpServerExchange.class);
     when(exchange.isResponseStarted()).thenReturn(true);
 
-    new ExecutionResponse(503, "{\"error\":\"too late\"}").send(exchange);
+    new ExecutionResponse(503, "{\"error\":\"too late\"}").send(exchange, 0);
 
     verify(exchange, never()).setStatusCode(anyInt());
     verify(exchange, never()).getResponseSender();

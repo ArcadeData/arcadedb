@@ -25,14 +25,12 @@ import com.arcadedb.index.sparsevector.LSMSparseVectorIndex;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
-import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Random;
-import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -146,7 +144,6 @@ class RebuildIndexTest {
   class StaleIndexAfterRebuildTest extends TestHelper {
     private static final int    COUNT      = 500;
     private static final int    DIMENSIONS = 16;
-    private static final String NOT_VALID  = "is not valid. Probably has been drop";
 
     /**
      * A dense vector index is rebuilt IN PLACE now, as the LSM_TREE and HASH ones are: a bucket index held across a rebuild is the same
@@ -183,8 +180,9 @@ class RebuildIndexTest {
       assertThat(old.getStats().get("activeVectors")).isEqualTo(COUNT);
     }
 
+    /** A sparse vector index is rebuilt IN PLACE too: a bucket index held across a rebuild is the same object before and after, and keeps answering. */
     @Test
-    void aSparseVectorBucketIndexHeldAcrossARebuildRefusesToo() {
+    void aSparseVectorBucketIndexHeldAcrossARebuildKeepsAnswering() {
       database.command("sql", "CREATE DOCUMENT TYPE Sparse BUCKETS 1");
       database.command("sql", "CREATE PROPERTY Sparse.tokens ARRAY_OF_INTEGERS");
       database.command("sql", "CREATE PROPERTY Sparse.weights ARRAY_OF_FLOATS");
@@ -200,19 +198,16 @@ class RebuildIndexTest {
       final int[] tokens = { 3 };
       final float[] weights = { 1.0f };
       assertThat(old.topK(tokens, weights, 5, null)).hasSize(5);
+      assertThat(old.countEntries()).isEqualTo(COUNT);
 
       database.command("sql", "REBUILD INDEX `" + name + "`");
 
-      assertThat(old.isValid()).isFalse();
-      assertRefused(() -> old.topK(tokens, weights, 5, null));
-      assertRefused(() -> old.topKGrouped(tokens, weights, 5, 1, null, rid -> rid));
-      assertRefused(() -> old.topKForGroups(tokens, weights, Set.of("g"), 1, 0f, null, rid -> "g", null));
-      assertRefused(old::countEntries);
-      assertThat(old.getStats()).isNotNull();
-
       final LSMSparseVectorIndex fresh = (LSMSparseVectorIndex) ((TypeIndex) database.getSchema().getIndexByName(name))
           .getIndexesOnBuckets()[0];
-      assertThat(fresh.topK(tokens, weights, 5, null)).hasSize(5);
+      assertThat(fresh).isSameAs(old);
+      assertThat(old.isValid()).isTrue();
+      assertThat(old.topK(tokens, weights, 5, null)).hasSize(5);
+      assertThat(old.countEntries()).isEqualTo(COUNT);
     }
 
     /**
@@ -244,10 +239,6 @@ class RebuildIndexTest {
         assertThat(old.get(new Object[] { name.equals("Tag[name]") ? "t5" : "c5" }).hasNext()).isTrue();
         assertThat(old.getStats()).isNotNull();
       }
-    }
-
-    private static void assertRefused(final ThrowingCallable call) {
-      assertThatThrownBy(call).isInstanceOf(IndexException.class).hasMessageContaining(NOT_VALID);
     }
 
     private static float[] randomVector(final Random random) {

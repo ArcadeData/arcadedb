@@ -40,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.BiConsumer;
 
 /**
  * The counts {@code meta.stats} and {@code meta.graph} report, as APOC reads them from Neo4j's count store: nodes per
@@ -79,6 +80,17 @@ final class MetaGraphCounts {
    */
   MetaGraphCounts(final Database database, final MetaLabels metaLabels, final boolean collectPropertyKeys,
       final WorkGuard guard) {
+    this(database, metaLabels, collectPropertyKeys, guard, MetaConfig.DEFAULT, null);
+  }
+
+  /**
+   * @param sampling        the configuration whose {@code sample} picks the relationships handed to {@code sampledEdges}
+   * @param sampledEdges    when not null, receives a sample of the relationships of each readable type that has records, with
+   *                        the name of the type, during the one scan that counts them (as many as {@code sampling} picks, see
+   *                        {@link MetaConfig#skipFor}). A LIGHTWEIGHT relationship has no record and no property: none is handed
+   */
+  MetaGraphCounts(final Database database, final MetaLabels metaLabels, final boolean collectPropertyKeys,
+      final WorkGuard guard, final MetaConfig sampling, final BiConsumer<String, Edge> sampledEdges) {
     for (final VertexType type : metaLabels.vertexTypes()) {
       guard.check();
       final long count = database.countType(type.getName(), false);
@@ -115,7 +127,7 @@ final class MetaGraphCounts {
       if (pairs == null)
         pairs = new HashMap<>();
       if (records > 0L)
-        scanRelationships(database, typeName, records, collectPropertyKeys, guard, pairs);
+        scanRelationships(database, typeName, records, collectPropertyKeys, guard, pairs, sampling, sampledEdges);
       foldPairs(metaLabels, typeName, pairs);
     }
   }
@@ -193,8 +205,10 @@ final class MetaGraphCounts {
    * Counts the records of the type {@code typeName} into {@code pairs}, per (start bucket, end bucket).
    */
   private void scanRelationships(final Database database, final String typeName, final long count,
-      final boolean collectPropertyKeys, final WorkGuard guard, final Map<Long, long[]> pairs) {
+      final boolean collectPropertyKeys, final WorkGuard guard, final Map<Long, long[]> pairs, final MetaConfig sampling,
+      final BiConsumer<String, Edge> sampledEdges) {
     final long skip = collectPropertyKeys ? MetaConfig.DEFAULT.skipFor(count) : 1L;
+    final long sampledEvery = sampledEdges != null ? sampling.skipFor(count) : 1L;
 
     // the counter is created once per distinct pair, and the last pair is kept because the relationships of a bucket mostly
     // connect the same two types
@@ -207,6 +221,8 @@ final class MetaGraphCounts {
       final Edge edge = records.next().asEdge();
       if (collectPropertyKeys && i % skip == 0L)
         propertyKeys.addAll(edge.getPropertyNames());
+      if (sampledEdges != null && i % sampledEvery == 0L)
+        sampledEdges.accept(typeName, edge);
 
       final long key = ((long) edge.getOut().getBucketId() << 32) | (edge.getIn().getBucketId() & 0xFFFFFFFFL);
       if (lastCounter == null || key != lastKey) {

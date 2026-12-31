@@ -62,6 +62,9 @@ import java.util.Objects;
  * {@link #declareWholeRequestCommand}, the statement it is about to run and the body it came in, the forward of exactly
  * that statement posts that body unchanged, and the leader's answer - rendered for that body, whichever node settled the
  * key - is handed back through {@link #publishWholeRequestAnswer} and sent to the client as it is.
+ * <p>
+ * A request with no {@code X-Request-Id} has no key to settle, but its forward posts the client's body for the same reason: the
+ * leader must apply the {@code limit} it names, and only the leader can tell whether its answer was cut (issue #16079).
  */
 public final class ForwardedRequestIdContext {
   /**
@@ -109,7 +112,7 @@ public final class ForwardedRequestIdContext {
   /**
    * An engine-level command forward that is the client's whole request (issue #8359): the key the client's request has
    * on this node, and the client's own body, which the forward posts unchanged so the leader answers - and settles the
-   * key with - exactly what the client asked for.
+   * key with - exactly what the client asked for. The key is null for a request that published no id: there is none to settle.
    */
   public record WholeRequest(String clientKey, String clientBody) {
   }
@@ -145,6 +148,15 @@ public final class ForwardedRequestIdContext {
   }
 
   /**
+   * As {@link #set(String, String, boolean)} for a request whose body is exactly one command and that has no request id: its
+   * forward still posts the client's own body, and relays no id and no key (issue #16079).
+   */
+  public static void setWholeRequestWithoutId() {
+    set(null);
+    STATE.get().commandForwardIsWholeRequest = true;
+  }
+
+  /**
    * The idempotency key of the client's request, for a forward that relays the whole request as it is (the HTTP-level
    * {@code LeaderCommandForwarder}), or null when none was published.
    */
@@ -175,15 +187,17 @@ public final class ForwardedRequestIdContext {
   }
 
   /**
-   * The client's key and body, for the engine-level command forward with the given ordinal of the given statement, when
-   * that forward is the client's whole request: only the first forward, only on a route whose body is one command, only
-   * while this node has executed no command of the request locally, and only for the statement the handler declared
-   * with {@link #declareWholeRequestCommand}. Null otherwise: a write that something else issues - a function the
-   * statement calls, a query that runs locally - is a part of the request even when it is the first to be forwarded.
+   * The client's key and body, for the engine-level command forward with the given ordinal ({@link #nextForwardOrdinal()}, 0
+   * for a request with no id) of the given statement, when that forward is the client's whole request: only the first forward,
+   * only on a route whose body is one command, only while this node has executed no command of the request locally, and only
+   * for the statement the handler declared with {@link #declareWholeRequestCommand}. Null otherwise: a write that something
+   * else issues - a function the statement calls, a query that runs locally - is a part of the request even when it is the
+   * first to be forwarded.
    */
   public static WholeRequest wholeRequestForward(final int forwardOrdinal, final String language, final String query) {
     final State state = STATE.get();
-    if (forwardOrdinal != 1 || !state.commandForwardIsWholeRequest || state.wholeRequestBody == null
+    final int forward = state.requestId != null ? forwardOrdinal : state.forwards;
+    if (forward != 1 || !state.commandForwardIsWholeRequest || state.wholeRequestBody == null
         || state.wholeRequestCommand == null || !state.wholeRequestCommand.equals(query)
         || !Objects.equals(state.wholeRequestLanguage, language))
       return null;
@@ -345,11 +359,12 @@ public final class ForwardedRequestIdContext {
 
   /**
    * Counts one forward to the leader and returns its 1-based ordinal within the request being served on this thread,
-   * or 0 - counting nothing - when that request published no id.
+   * or 0 when that request published no id. Counted in both cases, for {@link #wholeRequestForward}.
    */
   public static int nextForwardOrdinal() {
     final State state = STATE.get();
-    return state.requestId == null ? 0 : ++state.forwards;
+    ++state.forwards;
+    return state.requestId == null ? 0 : state.forwards;
   }
 
   /**

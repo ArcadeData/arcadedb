@@ -542,7 +542,7 @@ class TimeSeriesNaNHandlingTest extends TestHelper {
       try (final RandomAccessFile raf = new RandomAccessFile(path + ".ts.sealed", "r")) {
         raf.seek(4);
         assertThat(raf.readByte()).as("a rewritten file carries the current version")
-            .isEqualTo((byte) TimeSeriesSealedStore.CURRENT_VERSION);
+            .isEqualTo((byte) TimeSeriesSealedStore.OWNED_HEADER_VERSION);
       }
 
       try (final TimeSeriesSealedStore store = new TimeSeriesSealedStore(path, columns)) {
@@ -617,7 +617,7 @@ class TimeSeriesNaNHandlingTest extends TestHelper {
         raf.seek(4);
         // the newest version of its own 27-byte layout: an in-place header rewrite cannot make room for the owner of version 4,
         // which only a rewrite of the whole file writes (issue #11274)
-        assertThat(raf.readByte()).isEqualTo((byte) (TimeSeriesSealedStore.CURRENT_VERSION - 1));
+        assertThat(raf.readByte()).isEqualTo((byte) TimeSeriesSealedStore.LAST_UNOWNED_VERSION);
       }
 
       // Mixed file: the first block is legacy, the second current; both read, both answered from the header.

@@ -18,6 +18,9 @@
  */
 package com.arcadedb.server.ai;
 
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
@@ -36,6 +39,29 @@ class ToolDispatcherTest extends BaseGraphServerTest {
 
   private ServerSecurityUser rootUser() {
     return getServer(0).getSecurity().authenticate("root", DEFAULT_PASSWORD_FOR_TESTS, null);
+  }
+
+  @Test
+  void aRowThatDoesNotFitTheHeapBudgetIsRefused() {
+    final Database database = getServerDatabase(0, getDatabaseName());
+    database.getSchema().createDocumentType("Large");
+    database.transaction(() -> database.newDocument("Large").set("payload", "x".repeat(3 * 1024 * 1024)).save());
+
+    final ToolDispatcher dispatcher = new ToolDispatcher(getServer(0), rootUser(), getDatabaseName());
+    final long baseline = QueryHeapBudget.getReservedBytes();
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(baseline / (1024 * 1024) + 4);
+    try {
+      final JSONObject refused = new JSONObject(dispatcher.execute("query_database", new JSONObject().put("language", "sql")
+          .put("command", "SELECT payload FROM Large")));
+      assertThat(refused.getString("error")).contains(GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey());
+
+      final JSONObject answered = new JSONObject(dispatcher.execute("query_database", new JSONObject().put("language", "cypher")
+          .put("command", "RETURN [[1, 2], [3]] AS v")));
+      assertThat(answered.getJSONArray("result").getJSONObject(0).getJSONArray("v").length()).isEqualTo(2);
+      assertThat(QueryHeapBudget.getReservedBytes()).isEqualTo(baseline);
+    } finally {
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.reset();
+    }
   }
 
   @Test

@@ -187,6 +187,34 @@ class AcceptDivergedDatabaseTest {
           .isInstanceOf(IllegalArgumentException.class);
       assertThatThrownBy(() -> RaftHAPlugin.acceptDivergedDatabase(sm, true, SERVER, "", "user 'root'"))
           .isInstanceOf(IllegalArgumentException.class);
+      for (final String name : new String[] { "..", "a/b", "a\\b", "a\u0000b", "a*b", "  ", null })
+        assertThatThrownBy(() -> RaftHAPlugin.acceptDivergedDatabase(sm, true, SERVER, name, "user 'root'")).as(name)
+            .isInstanceOf(IllegalArgumentException.class);
+    } finally {
+      sm.close();
+    }
+  }
+
+  // Regression: #15643 accept-diverged refused database names the server accepts
+  /**
+   * Issue #15643: the override matched the name against a pattern stricter than the server's, so the quarantine of a database
+   * the server had let a user create under a name with a space, a '#', a ';', a '%' or a letter outside ASCII could never be
+   * lifted on a sole voter, which has no peer to resync from.
+   */
+  @Test
+  void theQuarantineOfADatabaseTheServerAcceptsIsLifted() throws IOException {
+    final ArcadeStateMachine sm = newStateMachine();
+    try {
+      for (final String name : new String[] { "a b", "a#b", "a;b", "x%20y", "a+b", "caff\u00e8", " a" }) {
+        sm.markStateDiverged(name, DivergenceCause.APPLY_ERROR);
+        assertThat(sm.isDatabaseDiverged(name)).as(name).isTrue();
+
+        final JSONObject result = RaftHAPlugin.acceptDivergedDatabase(sm, true, SERVER, name, "user 'root'");
+
+        assertThat(result.getString("database")).isEqualTo(name);
+        assertThat(sm.isDatabaseDiverged(name)).as("the quarantine of '%s' is lifted", name).isFalse();
+      }
+      assertThat(sm.isResyncInProgress()).isFalse();
     } finally {
       sm.close();
     }

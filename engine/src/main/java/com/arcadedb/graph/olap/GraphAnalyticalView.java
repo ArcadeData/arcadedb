@@ -20,6 +20,7 @@ package com.arcadedb.graph.olap;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.CallerUser;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
@@ -62,6 +63,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -152,6 +154,23 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
       }
     }
     return exec;
+  }
+
+  /**
+   * Runs {@code task} on the build executor. The scan of a build reads every record of the view's types, as the view is shared by
+   * all the users, while the triggers its reads fire run as the user of the calling thread, who asked for the build or committed
+   * what made it necessary (see {@link CallerUser#bindTriggers}).
+   */
+  private void executeOnWorker(final Runnable task) {
+    getExecutor().execute(CallerUser.bindTriggers((DatabaseInternal) database, task));
+  }
+
+  /** As {@link #executeOnWorker(Runnable)}, for who committed {@code cause}: the calling thread can be merging the change of another. */
+  private void executeOnWorker(final TxDelta cause, final Runnable task) {
+    if (cause.committer == null)
+      executeOnWorker(task);
+    else
+      getExecutor().execute(CallerUser.bindTriggers((DatabaseInternal) database, cause.committer, task));
   }
 
   /**
@@ -973,7 +992,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
     // even before the virtual thread has had a chance to mount.
     inFlightTasks.incrementAndGet();
     try {
-      getExecutor().execute(() -> {
+      executeOnWorker(() -> {
         BUILD_PERMITS.acquireUninterruptibly();
         try {
           final long asOfTransactionId = currentLastTransactionId();
@@ -1021,6 +1040,8 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
           }
           logBuildFailure("Async build", e);
         } finally {
+          // Taken before the context goes, which is where the user this build runs its triggers as is kept
+          final Runnable followUpRebuild = CallerUser.bindTriggers((DatabaseInternal) database, this::rebuildAfterPublication);
           // #4956: this virtual thread dies right after the task, but its DatabaseContext entry (pinning Binary
           // temp buffers) would otherwise linger until the next periodic sweep. Remove it before the latch is
           // released so callers observing readiness see a clean state.
@@ -1032,7 +1053,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
           // A bulk load ended while this build was scanning, or its lightweight edges disagreed with the graph: it
           // published STALE, and the next build reads the graph as it is now
           if (followUpRebuildPending)
-            rebuildAfterPublication();
+            followUpRebuild.run();
         }
       });
     } catch (final RejectedExecutionException e) {
@@ -1532,7 +1553,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
   private void dispatchTypeChangeRebuild(final String change, final BooleanSupplier stillNeeded) {
     inFlightTasks.incrementAndGet();
     try {
-      getExecutor().execute(() -> {
+      executeOnWorker(() -> {
         try {
           if (!shutDown)
             onTypeChange(change, stillNeeded);
@@ -1956,8 +1977,9 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
    * keeps one slice per CONCRETE type (issue #8426), so a lookup of {@code K} with {@code KC EXTENDS K} has to read
    * both slices, exactly as a query for {@code K} reads both types' buckets on the record path.
    *
-   * @return {@code requested} itself when none of its types has a sub-type to add, else a new array with each type
-   * followed by the sub-types it brought, without duplicates. Callers must not modify the result.
+   * @return {@code requested} itself when none of its types has a sub-type to add and no type is named twice, else a new
+   * array with each type followed by the sub-types it brought, without duplicates: a type named twice ({@code -[:E|E]->},
+   * {@code out('E','E')}) is one set of edges, so its slice is walked once (issues #14111, #14351). Callers must not modify the result.
    */
   @Override
   public String[] resolveEdgeTypes(final String... requested) {
@@ -1966,13 +1988,19 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
     if (requested.length == 1)
       return expandEdgeType(requested[0]);
 
-    boolean expanded = false;
-    for (final String type : requested)
-      if (expandEdgeType(type).length > 1) {
-        expanded = true;
-        break;
-      }
-    if (!expanded)
+    // A request lists a few types: a quadratic scan for a repeated one costs less than a set on every call
+    boolean asSet = false;
+    for (int i = 0; i < requested.length && !asSet; i++) {
+      if (expandEdgeType(requested[i]).length > 1)
+        asSet = true;
+      else
+        for (int j = 0; j < i; j++)
+          if (Objects.equals(requested[i], requested[j])) {
+            asSet = true;
+            break;
+          }
+    }
+    if (!asSet)
       return requested;
 
     final Set<String> resolved = new LinkedHashSet<>();
@@ -3512,7 +3540,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
       return false;
     inFlightTasks.incrementAndGet();
     try {
-      getExecutor().execute(() -> {
+      executeOnWorker(() -> {
         BUILD_PERMITS.acquireUninterruptibly();
         try {
           task.run();
@@ -3800,7 +3828,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
     ++replicatedRebuildsInARow;
     inFlightTasks.incrementAndGet();
     try {
-      getExecutor().execute(() -> {
+      executeOnWorker(() -> {
         try {
           rebuildAfterPublication();
         } finally {
@@ -3991,6 +4019,14 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
       registerChangeListeners();
     if (oldCollector != null)
       detach(oldCollector);
+    // An OFF view marked STALE by a commit kept no delta of what it missed: no merge can bring it up to date, so a view that leaves
+    // OFF while STALE would stay STALE and unserved, whatever it is committed after, until an explicit REBUILD
+    if (newMode != UpdateMode.OFF && status == Status.STALE) {
+      LogManager.instance().log(this, Level.INFO, "GraphAnalyticalView '%s': update mode switched to %s while STALE; rebuilding", name,
+          newMode);
+      followUpRebuildPending = true;
+      rebuildAfterPublication();
+    }
   }
 
   public String[] getVertexTypes() {
@@ -4747,7 +4783,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
     status = Status.BUILDING;
     inFlightTasks.incrementAndGet();
     try {
-      getExecutor().execute(() -> {
+      executeOnWorker(() -> {
         try {
           BUILD_PERMITS.acquireUninterruptibly();
           final boolean restored;
@@ -5057,7 +5093,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
   private void checkLightEdgesAgainstGraphLater(final Set<BuildWatch.RacedLightPair> raced) {
     inFlightTasks.incrementAndGet();
     try {
-      getExecutor().execute(() -> {
+      executeOnWorker(() -> {
         boolean rebuild = false;
         try {
           synchronized (GraphAnalyticalView.this) {
@@ -5251,7 +5287,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
       return;
     inFlightTasks.incrementAndGet();
     try {
-      getExecutor().execute(() -> {
+      executeOnWorker(() -> {
         try {
           // One batch per hold of the monitor, until the queue is empty
           while (!shutDown && mergeQueuedAsyncDeltas(ASYNC_MERGE_BATCH))
@@ -5259,10 +5295,11 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
         } finally {
           asyncMergeQueued.set(false);
           taskCompleted();
-          DatabaseContext.INSTANCE.removeCurrentThreadContexts();
           // A delta queued, or an overflow raised, after the last poll found the merge still queued: the next task takes it
           if ((!asyncDeltas.isEmpty() || asyncQueueOverflowed.get()) && !shutDown)
             scheduleAsyncMerge();
+          // Last: the next task takes the user its triggers run as from the context
+          DatabaseContext.INSTANCE.removeCurrentThreadContexts();
         }
       });
     } catch (final RejectedExecutionException e) {
@@ -5413,7 +5450,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
 
       inFlightTasks.incrementAndGet();
       try {
-        getExecutor().execute(() -> {
+        executeOnWorker(delta, () -> {
           BUILD_PERMITS.acquireUninterruptibly();
           try {
             final long asOfTransactionId = currentLastTransactionId();

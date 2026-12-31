@@ -35,7 +35,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Regression test for issue #8209: the gRPC tests used to start the plugin on the fixed production port 50051 and
  * connect to that same port, so anything already listening there failed the module or answered the tests' calls.
  * This test occupies 50051 itself before the server starts (when nothing else already does) and proves the plugin
- * still starts, on an OS-assigned port the tests can discover, and serves real calls there, while the production
+ * still starts, on a free port the tests can discover, and serves real calls there, while the production
  * default of the setting stays 50051.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
@@ -76,12 +76,13 @@ class GrpcEphemeralPortIT extends BaseGrpcServerTest {
   }
 
   @Test
-  void pluginListensOnAnEphemeralPortWhenTheProductionDefaultIsTaken() throws InterruptedException {
+  void pluginListensOnAFreePortWhenTheProductionDefaultIsTaken() throws InterruptedException {
     assertThat(getServer(0)).isNotNull();
     assertThat(getServer(0).isStarted()).isTrue();
 
     final int port = getServerGrpcPort();
-    assertThat(port).isGreaterThan(0);
+    // Below the ephemeral range, where another program could share the port and answer (issue #16324)
+    assertThat(port).isBetween(FREE_PORT_RANGE_FIRST, FREE_PORT_RANGE_LAST);
     assertThat(port).isNotEqualTo(PRODUCTION_DEFAULT_PORT);
 
     final ManagedChannel channel = ManagedChannelBuilder.forAddress("localhost", port).usePlaintext().build();

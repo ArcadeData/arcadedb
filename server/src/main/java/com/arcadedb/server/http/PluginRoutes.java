@@ -19,12 +19,14 @@
 package com.arcadedb.server.http;
 
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import io.undertow.server.HttpHandler;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.server.handlers.PathHandler;
 import io.undertow.util.Headers;
 import io.undertow.util.HttpString;
 import io.undertow.util.Methods;
+import io.undertow.util.PathTemplateMatch;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -165,7 +167,8 @@ public final class PluginRoutes {
         return;
       }
 
-      final MethodRestrictedHandler restricted = new MethodRestrictedHandler(path);
+      final MethodRestrictedHandler restricted = new MethodRestrictedHandler(path,
+          serverPaths != null ? serverPaths.getOriginPolicy() : null);
       restricted.allow(method, handler, owner);
       // Registered on the PathHandler first: a claim the server refuses must leave no entry behind in the table
       if (isPrefix)
@@ -208,8 +211,18 @@ public final class PluginRoutes {
     // Who declared each method, written under the same lock as byMethod and only read while registering
     private final    Map<HttpString, String>       declaredBy  = new LinkedHashMap<>();
 
-    private MethodRestrictedHandler(final String path) {
+    // What the request timer reads for its path tag: the route as it was declared. A request answered by a plugin route reaches it
+    // through the outer PathHandler, which attaches no template, so the timer filed every plugin route (GET /prometheus, the cluster
+    // and MCP routes) under "unmatched" with the Studio assets and the 404 probes. One instance, no parameters.
+    private final PathTemplateMatch routeTemplate;
+
+    // Null off the server, where there is no configuration to read it from
+    private final RequestOriginPolicy originPolicy;
+
+    private MethodRestrictedHandler(final String path, final RequestOriginPolicy originPolicy) {
       this.path = path;
+      this.originPolicy = originPolicy;
+      this.routeTemplate = new PathTemplateMatch(path, Map.of());
     }
 
     private synchronized void allow(final HttpString method, final HttpHandler handler, final String owner) {
@@ -230,8 +243,21 @@ public final class PluginRoutes {
 
     @Override
     public void handleRequest(final HttpServerExchange exchange) throws Exception {
+      if (exchange.getAttachment(PathTemplateMatch.ATTACHMENT_KEY) == null)
+        exchange.putAttachment(PathTemplateMatch.ATTACHMENT_KEY, routeTemplate);
+
       final HttpHandler handler = getHandler(exchange.getRequestMethod());
       if (handler != null) {
+        // The server's own base handler applies the origin policy itself; a handler of any other class would not
+        if (originPolicy != null && !(handler instanceof AbstractServerHttpHandler) && !originPolicy.isAccepted(exchange)) {
+          exchange.setStatusCode(403);
+          exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
+          exchange.getResponseSender().send(new JSONObject()//
+              .put("error", RequestOriginPolicy.REFUSAL)//
+              .put("detail", RequestOriginPolicy.REFUSAL_DETAIL)//
+              .toString());
+          return;
+        }
         handler.handleRequest(exchange);
         return;
       }

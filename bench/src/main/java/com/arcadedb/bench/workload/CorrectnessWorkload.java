@@ -43,6 +43,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.SplittableRandom;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -193,6 +194,21 @@ public class CorrectnessWorkload implements Workload {
   static void checkRecall(final double recall, final List<Metric> metrics) throws CaseFailedWithMetrics {
     if (recall < VectorWorkload.MIN_RECALL)
       throw new CaseFailedWithMetrics("recall@10 " + recall + " is below the minimum " + VectorWorkload.MIN_RECALL, metrics);
+  }
+
+  /**
+   * Each check runs once: it passes or fails, so a repetition adds no information, and on perf-01 at M one repetition of
+   * {@value #INDEX_VS_SCAN} takes about 5 min (JVM) and 11 min (native). {@code check_s} is that single sample.
+   */
+  @Override
+  public OptionalInt reps() {
+    return OptionalInt.of(1);
+  }
+
+  /** No warm-up, for the same reason: {@code check_s} is there to show a check got much slower, not to compare close runs. */
+  @Override
+  public OptionalInt warmup() {
+    return OptionalInt.of(0);
   }
 
   /**

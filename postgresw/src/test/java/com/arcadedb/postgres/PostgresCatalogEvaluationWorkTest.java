@@ -27,6 +27,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -225,6 +226,128 @@ class PostgresCatalogEvaluationWorkTest {
       final PostgresCatalog.Answer answer = PostgresCatalog.resolve(statement, database, USER);
       assertThat(answer).as(statement).isNotNull().isNotSameAs(PostgresCatalog.DECLINED);
     }
+  }
+
+  // ---------------------------------------------------------------- the size of the values an expression builds
+
+  /** A text of 50,000 characters whose lower and upper case differ, so that changing either builds another text. */
+  private static final String LONG_TEXT = "'" + "Xx".repeat(25_000) + "'";
+
+  private static String grownBy(final int levels) {
+    String expression = "'s'";
+    for (int level = 0; level < levels; level++)
+      expression = "replace(" + expression + ", 's', 'ssssssss')";
+    return expression;
+  }
+
+  private static String fromEntries(final int entries) {
+    final StringBuilder from = new StringBuilder("pg_database d0");
+    for (int i = 1; i < entries; i++)
+      from.append(", pg_database d").append(i);
+    return from.toString();
+  }
+
+  @Test
+  void aTextThatGrowsAtEveryLevelOfNestedCallsIsChargedForItsLengthBeforeItIsBuilt() {
+    // eight times as long at each level: nine of them are 134 million characters, from a statement of a few hundred
+    assertRefused("select length(" + grownBy(9) + ") as n from pg_database");
+    assertRefused("select length(" + grownBy(12) + ") as n from pg_database");
+  }
+
+  @Test
+  void aTextBuiltForEveryRowIsChargedForItsLength() {
+    for (final String expression : List.of(LONG_TEXT + " || 'y'", "concat(" + LONG_TEXT + ", 'y')", "lower(" + LONG_TEXT + ")",
+        "upper(" + LONG_TEXT + ")", "replace(" + LONG_TEXT + ", 'X', 'y')", "substring(" + LONG_TEXT + ", 2)"))
+      assertRefused("select " + expression + " as v from pg_database d, generate_series(1, 1000) as g(n)");
+  }
+
+  @Test
+  void aTextAnAggregateJoinsIsChargedForItsLengthAsItIsJoined() {
+    assertRefused("select string_agg(" + LONG_TEXT + ", ',') as v from pg_database d, generate_series(1, 1000) as g(n)");
+    assertRefused("select array_to_string(array(select " + LONG_TEXT + " from generate_series(1, 1000) as g(n)), ',') as v "
+        + "from pg_database");
+  }
+
+  @Test
+  void theValuesOfAnAggregateAreChargedOneByOneBeforeTheyAreJoined() {
+    final List<Long> charged = new ArrayList<>();
+    final PostgresCatalogExpression.Resolver resolver = new PostgresCatalogExpression.Resolver() {
+      @Override
+      public Object column(final String qualifier, final String name) {
+        return PostgresCatalogExpression.UNKNOWN;
+      }
+
+      @Override
+      public Object function(final String name, final List<Object> arguments) {
+        return PostgresCatalogExpression.UNKNOWN;
+      }
+
+      @Override
+      public void building(final long characters) {
+        charged.add(characters);
+      }
+    };
+
+    // the delimiter of a value is the one before it, so the first value has none
+    final PostgresCatalogJoin.Budget unlimited = units -> {
+    };
+    final Object joined = PostgresCatalogRowSets.aggregateOf("string_agg", List.of("ab", "cde", "f"), List.of(",", ";", "-"),
+        unlimited, resolver);
+
+    assertThat(joined).isEqualTo("ab;cde-f");
+    assertThat(charged).containsExactly(2L, 4L, 2L);
+  }
+
+  @Test
+  void theTextOfTheUsualSizeIsAnswered() {
+    PostgresCatalog.Answer answer = PostgresCatalog.resolve("select length(" + grownBy(6) + ") as n from pg_database", database, USER);
+    assertThat(answer).isNotNull().isNotSameAs(PostgresCatalog.DECLINED);
+    assertThat(answer.rows.get(0).get("n")).isEqualTo(262_144L);
+
+    answer = PostgresCatalog.resolve("select upper(relname) || '-' || lower(relname) as v, replace(relname, 'o', '0') as w, "
+        + "concat(relname, ':', relkind) as x from pg_class where relname like 'P%' or relname like 'N%' order by relname", database,
+        USER);
+    assertThat(answer).isNotNull().isNotSameAs(PostgresCatalog.DECLINED);
+    assertThat(answer.rows).hasSize(2);
+    assertThat(answer.rows.get(0).get("v")).isEqualTo("NOTE-note");
+    assertThat(answer.rows.get(0).get("w")).isEqualTo("N0te");
+    assertThat(answer.rows.get(0).get("x")).isEqualTo("Note:r");
+
+    answer = PostgresCatalog.resolve("select string_agg(relname, ',') as names, array_to_string(array(select relname from pg_class "
+        + "where relkind = 'r'), ';') as listed from pg_class where relkind = 'r'", database, USER);
+    assertThat(answer).isNotNull().isNotSameAs(PostgresCatalog.DECLINED);
+    assertThat(answer.rows).hasSize(1);
+    assertThat(answer.rows.get(0).get("names")).isEqualTo("Note,Person");
+    assertThat(answer.rows.get(0).get("listed")).isEqualTo("Note;Person");
+  }
+
+  @Test
+  void aFromListOfMoreEntriesThanAStatementMayJoinIsRefused() {
+    assertRefused("select count(*) as c from " + fromEntries(65));
+    assertRefused("select count(*) as c from " + fromEntries(5_000));
+  }
+
+  @Test
+  void aFromListOfTheMostEntriesAStatementMayJoinIsAnswered() {
+    for (final int entries : new int[] { 3, 8, 64 }) {
+      final PostgresCatalog.Answer answer = PostgresCatalog.resolve("select count(*) as c from " + fromEntries(entries), database, USER);
+      assertThat(answer).as("%d entries", entries).isNotNull().isNotSameAs(PostgresCatalog.DECLINED);
+      assertThat(answer.rows.get(0).get("c")).as("%d entries", entries).isEqualTo(1L);
+    }
+  }
+
+  @Test
+  void aBindingIsChargedForTheEntriesItHolds() {
+    // 50,000 bindings, each holding a row and a flag for each of 61 entries: far more than the one unit a binding of two costs
+    assertRefused("select count(*) as c from generate_series(1, 50000) as g(n), " + fromEntries(60));
+  }
+
+  @Test
+  void manyBindingsOfAFewEntriesAreAnswered() {
+    final PostgresCatalog.Answer answer = PostgresCatalog.resolve(
+        "select count(*) as c from generate_series(1, 100000) as g(n), pg_database d", database, USER);
+    assertThat(answer).isNotNull().isNotSameAs(PostgresCatalog.DECLINED);
+    assertThat(answer.rows.get(0).get("c")).isEqualTo(100_000L);
   }
 
   // ---------------------------------------------------------------- the size of an expression

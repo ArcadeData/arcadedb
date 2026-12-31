@@ -67,6 +67,15 @@ var globalGraphSettings = {
   types: {},
 };
 
+// renderGraph() reloads the saved styles over globalGraphSettings, so imported settings have to be saved first or the
+// attributes saved earlier win over the imported ones.
+function applyImportedGraphSettings(settings) {
+  if (settings.types == null) settings.types = {};
+  globalGraphSettings = settings;
+  saveGraphTypeStyles();
+  saveGraphGlobalSettings();
+}
+
 function importGraph(format) {
   var html = "<center><h5>Copy below the " + format.toUpperCase() + " of the graph to import or upload a file</h5>";
   html += "<input id='uploadFile' type='file' accept='.json, .txt, .js' />";
@@ -82,7 +91,7 @@ function importGraph(format) {
         globalResultset = JSON.parse($("#importContent").val());
 
         if (globalResultset.settings) {
-          globalGraphSettings = globalResultset.settings;
+          applyImportedGraphSettings(globalResultset.settings);
           delete globalResultset.settings;
         }
 
@@ -100,17 +109,17 @@ function importGraph(format) {
     console.log("files", files);
 
     if (file.size > 10 * 1024 * 1024) {
-      $("#importStatus").html("<span style='color:red;'>The maximum file size is 10MB.</span>");
+      $("#importStatus").html("<span class='studio-text-danger'>The maximum file size is 10MB.</span>");
       return;
     } else {
-      $("#importStatus").html("<span style='color:green;'> The file has been uploaded successfully.</span>");
+      $("#importStatus").html("<span class='studio-text-success'> The file has been uploaded successfully.</span>");
     }
 
     reader.onload = function () {
       $("#importContent").val(reader.result);
     };
     reader.onerror = function () {
-      $("#importStatus").html("<span style='color:red;'>Error: " + reader.error + ".</span>");
+      $("#importStatus").html("<span class='studio-text-danger'>Error: " + reader.error + ".</span>");
     };
     reader.readAsText(file);
   });
@@ -136,7 +145,7 @@ function exportGraph(format) {
       break;
 
     case "json":
-      var json = JSON.parse(JSON.stringify(globalResultset));
+      var json = studioParseJson(JSON.stringify(globalResultset));
       json.records = [];
       json.settings = globalGraphSettings;
       var jsonBlob = new Blob([JSON.stringify(json)], { type: "application/javascript;charset=utf-8" });
@@ -276,7 +285,7 @@ function importSettings() {
 
   $("#importSettings").on("click", function () {
     let imported = JSON.parse($("#importContent").val());
-    globalGraphSettings = imported;
+    applyImportedGraphSettings(imported);
     renderGraph();
     $("#popup").modal("hide");
   });
@@ -289,17 +298,17 @@ function importSettings() {
     console.log("files", files);
 
     if (file.size > 1024 * 1024) {
-      $("#importStatus").html("<span style='color:red;'>The maximum file size is 1MB.</span>");
+      $("#importStatus").html("<span class='studio-text-danger'>The maximum file size is 1MB.</span>");
       return;
     } else {
-      $("#importStatus").html("<span style='color:green;'> The file has been uploaded successfully.</span>");
+      $("#importStatus").html("<span class='studio-text-success'> The file has been uploaded successfully.</span>");
     }
 
     reader.onload = function () {
       $("#importContent").val(reader.result);
     };
     reader.onerror = function () {
-      $("#importStatus").html("<span style='color:red;'>Error: " + reader.error + ".</span>");
+      $("#importStatus").html("<span class='studio-text-danger'>Error: " + reader.error + ".</span>");
     };
     reader.readAsText(file);
   });
@@ -347,7 +356,7 @@ function exportSettings() {
   $("#popup").on("shown.bs.modal", function () {
     $("#exportContent").focus();
   });
-  $("#popup").modal();
+  $("#popup").modal("show");
 }
 
 function updateGraphStatus(warning) {

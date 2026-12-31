@@ -31,6 +31,7 @@ import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.List;
 import java.util.logging.Level;
@@ -243,6 +244,9 @@ public class MaterializedViewBuilder {
       throw new SchemaException("Cannot create the materialized view '" + name + "' in place: "
           + database.getClass().getSimpleName() + " is not an embedded database. Use the builder returned by its own Schema");
 
+    // The schema permission is required to create, also when the view is already there and ignored
+    databaseInternal.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+
     final LocalSchema schema = (LocalSchema) databaseInternal.getSchema();
 
     // Check if view already exists
@@ -309,6 +313,7 @@ public class MaterializedViewBuilder {
       final MaterializedViewImpl view = new MaterializedViewImpl(
           databaseInternal, name, query, name, sourceTypeNames,
           refreshMode, simple, refreshInterval);
+      view.setCreator(CreatorScope.current(databaseInternal));
       view.setStatus(MaterializedViewStatus.BUILDING);
 
       // The source link is created with the backing type, before the first save and the initial refresh, so the schema that
@@ -348,6 +353,12 @@ public class MaterializedViewBuilder {
         schema.getMaterializedViewScheduler().schedule(databaseInternal, view);
 
       return view;
+    }, () -> {
+      long size = 2L * SchemaDocumentSize.TYPE_SIZE + SchemaValueSize.of(query) + SchemaDocumentSize.ofNewType(databaseInternal, name, buckets,
+          null);
+      for (final String sourceTypeName : sourceTypeNames)
+        size += SchemaValueSize.of(sourceTypeName) + 1L;
+      return size;
     });
   }
 
@@ -387,6 +398,9 @@ public class MaterializedViewBuilder {
         events.registerListener((BeforeRecordDeleteListener) listener);
       }
     }
+    // Once registered on every source type (issue #15582): a transaction open now that wrote to a source type before this point
+    // captured nothing for the view, and its commit hands the view the pass that reads its writes
+    listener.registered(((DatabaseInternal) schema.getDatabase()).getTransactionManager().materializedViewListenersRegistered());
   }
 
   static void unregisterListeners(final LocalSchema schema, final MaterializedViewImpl view) {

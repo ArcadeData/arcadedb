@@ -31,6 +31,27 @@ public class ExporterContext {
    */
   public final AtomicLong skippedRecords = new AtomicLong();
   /**
+   * Whether an overwrite with {@link #skippedRecords} was not published, so the file at the target is still the previous export
+   * (issue #15976). {@link Exporter} words the failure accordingly: that file is not the incomplete one.
+   */
+  public       boolean    previousExportKept;
+  /**
+   * Edges left out of the export because a vertex of theirs is not in it (issue #14636): the vertices are walked before the edges,
+   * and a vertex committed in between is not in the file while its edges are found by the later walk. An edge written without its
+   * vertex is a line the importer refuses, with its records half loaded, so it is left out and counted here instead.
+   * <p>
+   * Reported, never fatal, and apart from {@link #skippedRecords}: nothing went wrong with the record, the file is consistent
+   * without it, and the edge was not there when the vertices were walked. The same count holds the edges whose vertex a type filter
+   * left out, for the same reason: the file would name a vertex it does not hold. So does it hold the edges {@code includeRecords}
+   * names without one of their vertices, when it names a vertex at all (issue #15117).
+   */
+  public final AtomicLong skippedEdges = new AtomicLong();
+  /**
+   * Edges left out of the export because a vertex of theirs is in a linked database (issue #15819): the export holds one database, and an
+   * imported one has no link. Reported as {@code linkedEdges}, never fatal, as {@link #skippedEdges} is.
+   */
+  public final AtomicLong linkedEdges = new AtomicLong();
+  /**
    * TIMESERIES types whose samples are in the export but INCOMPLETE, because a downsample replaced the rows the
    * walk had not reached yet and the engine refused to mix two resolutions (issue #8166).
    * <p>

@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.opencypher.optimizer.statistics;
 
+import com.arcadedb.query.opencypher.ast.RelationshipPattern;
+
 /**
  * Cost model for query optimization.
  * Provides cost estimation and selectivity estimation based on heuristics.
@@ -53,6 +55,21 @@ public class CostModel {
 
   public CostModel(final StatisticsProvider statistics) {
     this.statistics = statistics;
+  }
+
+  /**
+   * The share of the relationships of a fixed-length hop that the property map and the {@code WHERE} of their pattern let through
+   * (#15593): 1 for a pattern with neither.
+   */
+  public static double relationshipFilterSelectivity(final RelationshipPattern pattern) {
+    double selectivity = 1.0;
+    if (pattern != null) {
+      if (pattern.hasProperties())
+        selectivity *= Math.pow(SELECTIVITY_EQUALITY, pattern.getProperties().size());
+      if (pattern.hasWhereExpression())
+        selectivity *= SELECTIVITY_DEFAULT;
+    }
+    return selectivity;
   }
 
   /**

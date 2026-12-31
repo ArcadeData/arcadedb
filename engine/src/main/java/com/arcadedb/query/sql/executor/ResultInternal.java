@@ -29,9 +29,13 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.utility.DateUtils;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.json.JSONObject;
 
+import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
+import java.time.temporal.Temporal;
 import java.util.*;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
@@ -56,7 +60,7 @@ public class ResultInternal implements Result {
   public static final String FORWARDED_ROW_METADATA = "@forwardedRow";
 
   // A new field that carries row state must also be checked by rewrapElement() and rebindSingleProperty(), or a filtered scan
-  // moves it to another record
+  // moves it to another record, and copied by copyOfRow()
   protected final Database database;
   protected final Object value;
   protected Map<String, Object> content;
@@ -306,13 +310,7 @@ public class ResultInternal implements Result {
       if (rowContent != null && !rowContent.isEmpty()) {
         final int size = rowContent.size() + extraBindings;
         final ResultInternal copy = new ResultInternal(new LinkedHashMap<>(size + (size >> 1) + 1));
-        final Set<String> removed = row.tombstones;
-        for (final Map.Entry<String, Object> entry : rowContent.entrySet()) {
-          if (removed != null && removed.contains(entry.getKey()))
-            // A removed binding is not a property of the row: getPropertyNames() leaves it out, and so does the copy
-            continue;
-          copy.setProperty(entry.getKey(), toPropertyValue(entry.getValue()));
-        }
+        addPlainBindings(row, copy);
         return copy;
       }
     }
@@ -321,6 +319,32 @@ public class ResultInternal implements Result {
     for (final String name : source.getPropertyNames())
       copy.setProperty(name, source.getProperty(name));
     return copy;
+  }
+
+  /**
+   * Sets on {@code target} every binding of {@code source}, as {@link #copyBindings(Result, int)} copies them: for a join that
+   * merges the rows of its two sides, which bind different names.
+   */
+  public static void addBindings(final Result source, final ResultInternal target) {
+    if (source.getClass() == ResultInternal.class) {
+      final ResultInternal row = (ResultInternal) source;
+      if (row.content != null && !row.content.isEmpty()) {
+        addPlainBindings(row, target);
+        return;
+      }
+    }
+    for (final String name : source.getPropertyNames())
+      target.setProperty(name, source.getProperty(name));
+  }
+
+  private static void addPlainBindings(final ResultInternal row, final ResultInternal target) {
+    final Set<String> removed = row.tombstones;
+    for (final Map.Entry<String, Object> entry : row.content.entrySet()) {
+      if (removed != null && removed.contains(entry.getKey()))
+        // A removed binding is not a property of the row: getPropertyNames() leaves it out, and so does the copy
+        continue;
+      target.setProperty(entry.getKey(), toPropertyValue(entry.getValue()));
+    }
   }
 
   public ResultInternal(final Map<String, Object> map) {
@@ -346,6 +370,30 @@ public class ResultInternal implements Result {
   public ResultInternal(final Object value) {
     this.value = value;
     this.database = null;
+  }
+
+  private ResultInternal(final ResultInternal source) {
+    this.database = source.database;
+    this.value = source.value;
+    this.element = source.element;
+    this.content = source.content == null ? null : new LinkedHashMap<>(source.content);
+    this.temporaryContent = source.temporaryContent == null ? null : new HashMap<>(source.temporaryContent);
+    this.metadata = source.metadata == null ? null : new HashMap<>(source.metadata);
+    this.tombstones = source.tombstones == null ? null : new HashSet<>(source.tombstones);
+    // built once per statement and shared by every row it produces: never written through a row
+    this.projectionSourceType = source.projectionSourceType;
+    this.projectionSourceColumns = source.projectionSourceColumns;
+    this.projectionExcludes = source.projectionExcludes;
+  }
+
+  /**
+   * A row of its own that answers what this one answers: the same element and value, and its own copy of the properties, the
+   * removed properties, the temporary properties and the metadata. A step that hands on rows something else still holds (a
+   * variable, the outer row of a {@code $parent.$current} subquery) hands on copies, so a later step that writes on its row (a
+   * per-record LET sets metadata) does not change them (issue #14674). Only for a plain row: a subclass may hold more state.
+   */
+  ResultInternal copyOfRow() {
+    return new ResultInternal(this);
   }
 
   @Override
@@ -396,6 +444,15 @@ public class ResultInternal implements Result {
       tombstones.remove(name);
 
     return this;
+  }
+
+  /**
+   * Forgets a binding of a row that has no backing element, as if it had never been set. Unlike {@link #removeProperty}, it leaves no
+   * mark of it: a row whose element holds the name shows that value again.
+   */
+  public void dropBinding(final String name) {
+    if (content != null)
+      content.remove(name);
   }
 
   public void removeProperty(final String name) {
@@ -520,6 +577,33 @@ public class ResultInternal implements Result {
         return declared.getType();
     }
     return null;
+  }
+
+  /**
+   * A column of a row as JSON: a DATE column is epoch days whatever class the database's date implementation gives it
+   * ({@code LocalDate}, {@code LocalDateTime}, {@code Date}, {@code Calendar}), as {@code JsonSerializer} writes a DATE column of a
+   * record row (issue #13129); anything else is {@link Result#valueToJSON(Object)}. The declared type is asked only for a value
+   * that could be a date.
+   */
+  static Object columnToJSON(final Result row, final String name, final Object val) {
+    if (val instanceof Date || val instanceof Calendar || val instanceof Temporal) {
+      final Type type = val instanceof LocalDate ? Type.DATE : row.getPropertyType(name);
+      if (type == Type.DATE)
+        return DateUtils.dateToEpochDays(val);
+      // a DATETIME is epoch milliseconds whatever class holds it, as JsonSerializer writes it
+      if (type == Type.DATETIME)
+        return DateUtils.dateTimeToTimestamp(val, ChronoUnit.MILLIS);
+    }
+    return row.valueToJSON(val);
+  }
+
+  /** The type and the source column of each column of this projection row, or null: see {@link #setProjectionSource}. */
+  public DocumentType getProjectionSourceType() {
+    return projectionSourceType;
+  }
+
+  public Map<String, String> getProjectionSourceColumns() {
+    return projectionSourceColumns;
   }
 
   /**
@@ -766,7 +850,7 @@ public class ResultInternal implements Result {
       putStructuralAttributes(result::put);
 
     for (final String prop : getPropertyNames())
-      result.put(prop, valueToJSON(getProperty(prop)));
+      result.put(prop, columnToJSON(this, prop, getProperty(prop)));
 
     return result;
   }

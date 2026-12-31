@@ -857,11 +857,20 @@ class PathExpandConfigTest {
         }
         assertThat(closed.get()).isEqualTo(1);
 
-        // And one per invocation of a chained call: every input row runs the procedure and owns its stream
+        // And one per invocation of a chained call: an input row runs the procedure when the rows of the one before it were
+        // read (issue #15421), so the LIMIT is served by the stream of the first row, and no other is opened
         closed.set(0);
         try (final ResultSet resultSet = database.query("opencypher",
             "UNWIND [1, 2, 3] AS i CALL issue10150.endless() YIELD n RETURN i, n LIMIT 4")) {
           assertThat(drain(resultSet)).isEqualTo(4);
+        }
+        assertThat(closed.get()).isEqualTo(1);
+
+        // Every input row whose stream was read owns it, and each is closed once
+        closed.set(0);
+        try (final ResultSet resultSet = database.query("opencypher",
+            "UNWIND [1, 2, 3] AS i CALL issue10150.finite() YIELD n RETURN i, n LIMIT 12")) {
+          assertThat(drain(resultSet)).isEqualTo(12);
         }
         assertThat(closed.get()).isEqualTo(3);
       } finally {

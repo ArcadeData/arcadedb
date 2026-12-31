@@ -71,6 +71,73 @@ public class UnionStatement implements CypherStatement {
   }
 
   /**
+   * Returns the single queries of the UNION in the order they are written, at any depth: a branch can be a braced UNION itself
+   * ({@code { RETURN 1 AS i UNION ALL RETURN 2 AS i } UNION RETURN 3 AS i}), which has no clauses of its own and stands for the
+   * queries it combines (issue #16026). For a question that is about what a branch says, whichever UNION it belongs to; how the
+   * rows combine is only told by {@link #getQueries()}.
+   */
+  public List<CypherStatement> getLeafQueries() {
+    final List<CypherStatement> leaves = new ArrayList<>(queries.size());
+    collectLeafQueries(leaves);
+    return leaves;
+  }
+
+  @Override
+  public List<NodePattern> getNodesWithRowIndependentLabels() {
+    List<NodePattern> found = List.of();
+    for (final CypherStatement query : queries) {
+      final List<NodePattern> ofQuery = query.getNodesWithRowIndependentLabels();
+      if (found.isEmpty())
+        found = ofQuery;
+      else if (!ofQuery.isEmpty()) {
+        found = new ArrayList<>(found);
+        found.addAll(ofQuery);
+      }
+    }
+    return found;
+  }
+
+  @Override
+  public boolean hasLabelsOfTheRun() {
+    for (final CypherStatement query : queries)
+      if (query.hasLabelsOfTheRun())
+        return true;
+    return false;
+  }
+
+  private void collectLeafQueries(final List<CypherStatement> leaves) {
+    for (final CypherStatement query : queries)
+      if (query instanceof UnionStatement nested)
+        nested.collectLeafQueries(leaves);
+      else
+        leaves.add(query);
+  }
+
+  /**
+   * Whether a branch other than {@code branch} writes (issue #15961). The branches run one after the other, and the rows of an
+   * earlier one are read after a later one has written: their nodes must hold what the branch read, and not look their records up
+   * then. Where the branches are planned before the first one runs, a later one must not be planned over what an earlier one is
+   * about to change either.
+   */
+  public boolean anotherBranchWrites(final CypherStatement branch) {
+    for (final CypherStatement other : queries)
+      if (other != branch && !other.isReadOnly()) // NOPMD: by identity, the same text may be written twice
+        return true;
+    return false;
+  }
+
+  /**
+   * The position of the last branch that writes, or 0 when none does: the rows of the branches before it are read after a write that
+   * comes later than them (issue #16027).
+   */
+  public int lastWritingBranch() {
+    for (int i = queries.size() - 1; i > 0; i--)
+      if (!queries.get(i).isReadOnly())
+        return i;
+    return 0;
+  }
+
+  /**
    * Returns the UNION ALL flags.
    * unionAllFlags[i] is true if the union between queries[i] and queries[i+1] is UNION ALL.
    */
@@ -109,6 +176,14 @@ public class UnionStatement implements CypherStatement {
   public boolean hasUnconfirmedFunctionCall() {
     for (final CypherStatement query : queries)
       if (query.hasUnconfirmedFunctionCall())
+        return true;
+    return false;
+  }
+
+  @Override
+  public boolean hasBatchCommittingProcedure() {
+    for (final CypherStatement query : queries)
+      if (query.hasBatchCommittingProcedure())
         return true;
     return false;
   }

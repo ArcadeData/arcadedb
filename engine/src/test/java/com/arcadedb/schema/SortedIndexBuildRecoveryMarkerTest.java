@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.utility.FailPoints;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -193,6 +194,46 @@ class SortedIndexBuildRecoveryMarkerTest extends TestHelper {
 
     assertThat(recoveryMarkers()).as("the torn and the complete manifest are both gone").isEmpty();
     assertThat(database.getSchema().existsType("TwoMarkers")).isTrue();
+  }
+
+  /**
+   * A sorted build whose workspace cleanup fails AFTER the index is published leaves its manifest, and the index can be dropped and
+   * other files created before the next open. The manifest must then remove only the workspace and itself: read as the one of an
+   * unpublished build, it removed every component file outside its baseline, the buckets of a type created afterwards included (issue
+   * #14339).
+   */
+  @Test
+  void aManifestLeftByACleanupFailureAfterPublicationRemovesNoLaterFile() throws Exception {
+    final DocumentType type = database.getSchema().createDocumentType("CleanupFailed");
+    type.createProperty("lookupKey", Type.INTEGER);
+    database.transaction(() -> {
+      for (int i = 0; i < 100; i++)
+        database.newDocument("CleanupFailed").set("lookupKey", i).save();
+    });
+
+    FailPoints.arm(FailPoints.INDEX_SORTED_BUILD_AFTER_PUBLISH, point -> {
+      throw new FailPoints.FailPointException(point);
+    });
+    try {
+      database.getSchema().buildTypeIndex("CleanupFailed", new String[] { "lookupKey" }).withType(Schema.INDEX_TYPE.LSM_TREE)
+          .withBuildMode(IndexBuildMode.SORTED).withUnique(false).create();
+    } finally {
+      FailPoints.disarmAll();
+    }
+    assertThat(recoveryMarkers()).as("the cleanup failed, the manifest is left").hasSize(1);
+
+    database.getSchema().dropIndex(database.getSchema().getType("CleanupFailed").getIndexByProperties("lookupKey").getName());
+    database.getSchema().createDocumentType("CreatedAfter").createProperty("value", Type.INTEGER);
+    database.transaction(() -> {
+      for (int i = 0; i < 10; i++)
+        database.newDocument("CreatedAfter").set("value", i).save();
+    });
+
+    reopenDatabase();
+
+    assertThat(recoveryMarkers()).isEmpty();
+    assertThat(database.countType("CreatedAfter", false)).as("the buckets of the type created after the build survive").isEqualTo(10);
+    assertThat(database.countType("CleanupFailed", false)).isEqualTo(100);
   }
 
   /** Fills a type with 10 documents, closes the database, leaves {@code content} as a recovery marker and reopens: it must clear it. */
