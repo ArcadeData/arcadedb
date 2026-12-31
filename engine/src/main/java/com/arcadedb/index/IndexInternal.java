@@ -181,6 +181,17 @@ public interface IndexInternal extends Index {
   }
 
   /**
+   * The keys under which a write of {@code keys}, the indexed values of a record, stores its entry: {@link #convertLookupKeys}, with a
+   * value finer than what the key type stores cut to it (issue #16356). A record is compared with the entries of the index through this
+   * one: a record the transaction wrote still answers the value as it was given.
+   *
+   * @throws IllegalArgumentException when a declared key type cannot read a value
+   */
+  default Object[] convertWrittenKeys(final Object[] keys) {
+    return convertLookupKeys(keys);
+  }
+
+  /**
    * Recomputes any persisted per-index statistics (e.g. BM25 corpus counters) by rescanning the live data, repairing drift that
    * incremental maintenance cannot reverse (rolled-back transactions, analyzer changes). Most indexes keep no such statistics and
    * this is a no-op. Exposed to SQL via {@code REBUILD INDEX <name> {statsOnly: true}} so operators can repair drift without a

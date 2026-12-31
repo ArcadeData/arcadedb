@@ -1047,19 +1047,22 @@ public class HashIndex implements IndexInternal {
   }
 
   /**
-   * The keys of a put or a remove, date-times cut to what the key type stores. A manual index is given them uncut, and the commit
-   * looks them up to check uniqueness, where a finer value equals no key.
+   * The keys of a put or a remove, dates and date-times cut to what the key type stores. A manual index is given them uncut, and the
+   * commit looks them up to check uniqueness, where a finer value equals no key.
    */
-  private Object[] convertWrittenKeys(final Object[] keys) {
+  @Override
+  public Object[] convertWrittenKeys(final Object[] keys) {
     return cutToKeyTypes(convertKeys(keys));
   }
 
-  /** Cuts, in place, the date-times of converted keys to the unit in which the key types are stored. */
+  /** Cuts, in place, the dates and the date-times of converted keys to the unit in which the key types are stored. */
   private Object[] cutToKeyTypes(final Object[] convertedKeys) {
     final byte[] keyTypes = bucket.declaredKeyTypes;
     if (convertedKeys != null)
       for (int i = 0; i < convertedKeys.length && i < keyTypes.length; ++i)
-        if (isFinerThanKey(convertedKeys[i], keyTypes[i])) {
+        if (keyTypes[i] == BinaryTypes.TYPE_DATE)
+          convertedKeys[i] = LSMTreeIndexAbstract.toWrittenKey(convertedKeys[i], keyTypes[i]);
+        else if (isFinerThanKey(convertedKeys[i], keyTypes[i])) {
           final int nanos = DateUtils.getNanos(convertedKeys[i]);
           convertedKeys[i] = ((Temporal) convertedKeys[i]).with(ChronoField.NANO_OF_SECOND, nanos - nanos % unitInNanos(keyTypes[i]));
         }
@@ -1116,7 +1119,7 @@ public class HashIndex implements IndexInternal {
   /**
    * Whether every component of a lookup key, converted already by {@link #convertKeys}, was read as a key of the index (issue #10541);
    * a null component is not asked about. A number no integral key equals is no key either: the conversion truncated it, 5.9 read as 5
-   * (issue #14393). Neither is a date-time finer than the key type, whose hash is that of the bytes, which cut it.
+   * (issue #14393). Neither is a date or a date-time finer than the key type, whose hash is that of the bytes, which cut it.
    */
   private boolean areReadAsKeys(final Object[] keys, final Object[] convertedKeys) {
     if (keys == null || convertedKeys == null)
@@ -1133,6 +1136,8 @@ public class HashIndex implements IndexInternal {
 
   /** Whether a converted key has digits below the unit in which a key of the type is stored, so no stored key equals it. */
   private static boolean isFinerThanKey(final Object key, final byte keyType) {
+    if (keyType == BinaryTypes.TYPE_DATE)
+      return LSMTreeIndexAbstract.hasTimeOfDay(key);
     if (!(key instanceof LocalDateTime || key instanceof ZonedDateTime || key instanceof Instant))
       return false;
     return DateUtils.getNanos(key) % unitInNanos(keyType) != 0;
