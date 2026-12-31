@@ -188,7 +188,8 @@ public class CypherExecutionPlanner {
    * and so is what the filter of a relationship reads, or what a path is joined to, a name an earlier run bound being one of the
    * input row (#15593). A statement refused for the shape of one of its clauses (a shortest path, ...) keeps its
    * steps, every run of it. One the gate lets through, but with a path a clause reads before its MATCH clauses are over, is planned
-   * by its runs too ({@link MatchSegment#lastClauseOf}).
+   * by its runs too ({@link MatchSegment#lastClauseOf}). So is one with a quantified group that reads a part of the pattern no node
+   * joins it to: only a run plans its parts one after the other, and the walk of the group is pruned by what the earlier ones bind.
    */
   private boolean plansBySegments(final LegacyRoute route) {
     final LegacyRoute orderRoute = (route == LegacyRoute.DISCONNECTED_MULTI_HOP || route == LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN
@@ -196,7 +197,39 @@ public class CypherExecutionPlanner {
         && patternRoute(statement.getMatchClauses(), false, Set.of()) == null ? clauseOrderRoute() : route;
     return orderRoute == LegacyRoute.MATCH_AFTER_NON_MATCH || orderRoute == LegacyRoute.WRITE_AFTER_ROW_SOURCE
         || orderRoute == LegacyRoute.CALL_OR_FOREACH || orderRoute == LegacyRoute.SEVERAL_MERGES_OR_MERGE_WITH_DELETE
-        || (orderRoute == null && MatchSegment.splitsARun(statement.getClausesInOrder()));
+        || (orderRoute == null && (MatchSegment.splitsARun(statement.getClausesInOrder())
+        || aGroupReadsAnotherPart(statement.getMatchClauses())));
+  }
+
+  /** Whether a pattern with a quantified group reads a name of a pattern that no node joins to it. */
+  public static boolean aGroupReadsAnotherPart(final List<MatchClause> matches) {
+    if (matches == null)
+      return false;
+    final List<PathPattern> patterns = new ArrayList<>();
+    for (final MatchClause match : matches)
+      patterns.addAll(patternsOf(match));
+    if (patterns.size() < 2)
+      return false;
+
+    for (final PathPattern pattern : patterns) {
+      if (pattern.getRelationships().stream().noneMatch(QuantifiedPathPattern.class::isInstance))
+        continue;
+      final List<PathPattern> apart = new ArrayList<>(patterns);
+      apart.remove(pattern);
+      final Set<String> joined = pathVariables(pattern);
+      for (int i = 0; i < apart.size(); i++)
+        if (!Collections.disjoint(joined, pathVariables(apart.get(i)))) {
+          joined.addAll(pathVariables(apart.remove(i)));
+          // One passed over before may be joined through this one
+          i = -1;
+        }
+      final Set<String> names = new HashSet<>();
+      for (final PathPattern other : apart)
+        addNamesOf(other, names);
+      if (!names.isEmpty() && CypherReferencedVariables.of(pattern).referencesAny(names))
+        return true;
+    }
+    return false;
   }
 
   /** Runs the optimizer: null when it has no plan for the statement. A test overrides it to make the optimizer fail. */

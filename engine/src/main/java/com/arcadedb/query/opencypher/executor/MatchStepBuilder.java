@@ -2213,8 +2213,22 @@ final class MatchStepBuilder {
       final RelationshipPattern rel = part.getRelationship(i);
       if (rel.hasWhereExpression() || !readsOnlyEarlierClauses(rel.getProperties(), outerBound))
         return true;
+      if (rel instanceof QuantifiedPathPattern group && readsVariables(group, outerBound))
+        return true;
     }
     return false;
+  }
+
+  /** {@link #readsVariables(PathPattern, Set)} of what a quantified group repeats, whose conditions may read its own names as well. */
+  private static boolean readsVariables(final QuantifiedPathPattern group, final Set<String> outerBound) {
+    final Set<String> known = new HashSet<>(outerBound);
+    known.addAll(group.getGroupVariables());
+    if (readsVariables(group.getInnerPattern(), known))
+      return true;
+    if (group.getInnerWhere() == null)
+      return false;
+    final CypherReferencedVariables read = CypherReferencedVariables.freeOf(group.getInnerWhere());
+    return !read.isComplete() || !known.containsAll(read.getNames());
   }
 
   /**
@@ -2257,8 +2271,8 @@ final class MatchStepBuilder {
 
   /**
    * A pattern part is <i>structurally pure</i> when it carries no inline node/relationship properties,
-   * no dynamic labels, and no inline relationship WHERE. Only these constructs can embed an expression
-   * that references another part's variable, so a pure part can never depend on a sibling part and is
+   * no dynamic labels, no inline relationship WHERE, and no such thing inside a quantified group. Only these
+   * constructs can embed an expression that references another part's variable, so a pure part can never depend on a sibling part and is
    * always safe to reorder. Static labels, relationship types, direction and variable-length bounds do
    * not reference row variables and are ignored.
    */
@@ -2271,6 +2285,8 @@ final class MatchStepBuilder {
     for (int i = 0; i < part.getRelationshipCount(); i++) {
       final RelationshipPattern rel = part.getRelationship(i);
       if (rel.hasProperties() || rel.getPropertiesParameterName() != null || rel.hasWhereExpression())
+        return false;
+      if (rel instanceof QuantifiedPathPattern group && (group.getInnerWhere() != null || !isStructurallyPure(group.getInnerPattern())))
         return false;
     }
     return true;

@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
@@ -26,8 +27,6 @@ import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.query.opencypher.paths.BothPaths;
 import com.arcadedb.query.opencypher.paths.LegacySteps;
-import com.arcadedb.query.opencypher.paths.Outcome;
-import com.arcadedb.query.opencypher.paths.Verdict;
 import com.arcadedb.query.opencypher.paths.Outcome;
 import com.arcadedb.query.opencypher.paths.Verdict;
 import com.arcadedb.query.sql.executor.Result;
@@ -342,6 +341,53 @@ class CypherMatchQuantifiedPathTest extends TestHelper {
         assertThat(rows(database.query("opencypher", query.formatted(group.formatted("b.x + 11"))))).as(query + group).isNotEmpty()
             .isEqualTo(query.contains("COUNT") ? List.of("c=" + count + " ") : expected);
       }
+  }
+
+  /** A group that reads a part of the pattern no node joins it to: that part comes first, or a group with no upper bound would not end. */
+  @Test
+  void aGroupIsPrunedByAnotherPartOfThePattern() {
+    for (final String type : new String[] { "P", "C", "D" })
+      database.command("sql", "CREATE VERTEX TYPE " + type);
+    database.command("sql", "CREATE EDGE TYPE Q");
+    database.transaction(() -> {
+      final MutableVertex[] nodes = new MutableVertex[40];
+      for (int i = 0; i < nodes.length; i++)
+        nodes[i] = database.newVertex("P").set("id", i).save();
+      for (int i = 0; i < nodes.length; i++)
+        for (int k = 1; k < 5 && i + k < nodes.length; k++)
+          nodes[i].newEdge("R", nodes[i + k]).set("w", k == 1 ? 0 : 5).save();
+      database.newVertex("C").set("x", 1).save().newEdge("Q", database.newVertex("D").save()).set("w", 1).save();
+    });
+    // Every path of the graph is walked when nothing prunes the group: the statement is to fail then, and not to hang
+    database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, 20_000L);
+    final String group = "(a:P)((m)-[r:R]->(n) WHERE r.w < %s)+(b:P)";
+    final String expected = "MATCH " + group.formatted("1") + " RETURN a, b";
+    final List<String> rows = rows(database.query("opencypher", expected));
+    assertThat(rows).hasSize(40 * 39 / 2);
+    for (final String read : new String[] { "q.w", "c.x" })
+      for (final String query : new String[] { "MATCH (c:C)-[q:Q]->(d), %s", "MATCH %s, (c:C)-[q:Q]->(d)", "MATCH (c:C)-[q:Q]->(d) MATCH %s",
+          "OPTIONAL MATCH (c:C)-[q:Q]->(d), %s",
+          "UNWIND [1] AS k MATCH (c:C)-[q:Q]->(d), %s", "UNWIND [1] AS k MATCH %s, (c:C)-[q:Q]->(d)" }) {
+        final String match = query.formatted(group.formatted(read));
+        assertThat(rows(database.query("opencypher", match + " RETURN a, b"))).as(match).isEqualTo(rows);
+        assertThat(rows(database.query("opencypher", match + " RETURN count(*) AS c"))).as(match).containsExactly("c=" + rows.size() + " ");
+      }
+
+    final String write = "MATCH (c:C)-[q:Q]->(d), " + group.formatted("q.w") + " SET b.seen = true RETURN count(*) AS c";
+    database.transaction(() -> assertThat(rows(database.command("opencypher", write))).containsExactly("c=" + rows.size() + " "));
+    assertThat(rows(database.query("opencypher", "MATCH (b:P {seen: true}) RETURN count(b) AS c"))).containsExactly("c=39 ");
+  }
+
+  /** Parts of the pattern no node joins are counted apart and multiplied, unless a group of one reads a name of the other. */
+  @ParameterizedTest
+  @ValueSource(strings = { "MATCH (c:A)-[q:T]->(d) MATCH (a)((m)-[r:R]->(n) WHERE r.w < q.w){1,2}(b)",
+      "MATCH (c:A)-[q:T]->(d) MATCH (a)((m)-[r:R {w: c.x}]->(n)){1,2}(b)", "MATCH (c:A)-[q:T]->(d) MATCH (a)((m)-[r:R]->(n {x: c.x})){1,2}(b)",
+      "MATCH (c:A)-[q:T]->(d), (a)((m)-[r:R WHERE r.w < q.w]->(n)){1,2}(b)", "MATCH (c:A) MATCH (a)((m)-[r:R]->(n)){1,2}(b) WHERE size(n) = c.x",
+      "MATCH (c:A)-[q:R]->(d), (a)((m)-[r:R]->(n)){1,2}(b)", "MATCH (c:A)-[q:R]->(d) MATCH (a)((m)-[r:R]->(n)){1,2}(b)" })
+  void theCountOfPartsNoNodeJoins(final String match) {
+    final int rows = rows(database.query("opencypher", match + " RETURN a, b, c, r")).size();
+    assertThat(rows).isPositive();
+    assertThat(rows(database.query("opencypher", match + " RETURN count(*) AS c"))).containsExactly("c=" + rows + " ");
   }
 
   /** The walk starts from the end an index finds, unless it would leave the conditions of a group with no upper bound to the other end. */

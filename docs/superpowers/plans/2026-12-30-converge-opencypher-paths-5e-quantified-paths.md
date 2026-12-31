@@ -54,6 +54,7 @@ The last three are slower in the prototype, for two reasons. Points 3 and 4 of t
 - **The steps are fixed too**, not only the plans: both sort the conditions with the same class. Besides the other end, a condition could not read a later name of its own repetition (`-[r:R {w: n.w}]->(n)`), nor could a name be written twice in a group. Both are fixed.
 - **Point 4, no upper bound:** when the walk would lose a condition from the end that is bound, the other end is found on its own and crossed with it, in both directions.
 - **Point 4, with a bound:** when a walk goes on without some of its conditions, the plans that start from the other nodes of the pattern are built too, and the cheapest is taken.
+- **A condition that reads a part no node joins to the group** (`MATCH (c)-[q:Q]->(d), (a)((m)-[r:R]->(n) WHERE r.w < q.w)+(b)`), found in review: the parts are joined one after the other, the one that is read first, so the condition prunes the walk. `count(*)` no longer multiplies such parts as if they were independent, which answered 0.
 - **A name used by two groups** of a run keeps the run on the steps (new route `GROUP_NAME_BOUND_TWICE`), found by the review.
 - **`(()-[:R {w: b.x}]->())+`** was read as `-[:R*]->` too, contrary to what the table says, and lost its rows. It is a group now.
 - **Commits:** the search and the operator come with one test class for both paths, so the tests go in with the operator.
