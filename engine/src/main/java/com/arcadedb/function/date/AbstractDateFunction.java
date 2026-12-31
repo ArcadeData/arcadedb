@@ -75,13 +75,13 @@ public abstract class AbstractDateFunction implements StatelessFunction {
       return ((Date) timestamp).getTime();
     }
     if (timestamp instanceof Instant) {
-      return ((Instant) timestamp).toEpochMilli();
+      return epochMillis((Instant) timestamp);
     }
     if (timestamp instanceof ZonedDateTime) {
-      return ((ZonedDateTime) timestamp).toInstant().toEpochMilli();
+      return epochMillis(((ZonedDateTime) timestamp).toInstant());
     }
     if (timestamp instanceof LocalDateTime) {
-      return ((LocalDateTime) timestamp).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+      return epochMillis(((LocalDateTime) timestamp).atZone(ZoneId.systemDefault()).toInstant());
     }
     // Try parsing as string
     try {
@@ -89,6 +89,29 @@ public abstract class AbstractDateFunction implements StatelessFunction {
     } catch (final NumberFormatException e) {
       throw new IllegalArgumentException("Cannot convert to timestamp: " + timestamp);
     }
+  }
+
+  /**
+   * The milliseconds since the epoch of {@code instant}. A datetime past about year 292278994 has none that a long holds, and
+   * {@link Instant#toEpochMilli()} threw a bare ArithmeticException for it, a server fault for the caller's value (issue #14882).
+   */
+  protected long epochMillis(final Instant instant) {
+    try {
+      return instant.toEpochMilli();
+    } catch (final ArithmeticException e) {
+      throw new IllegalArgumentException(getName() + "() cannot represent " + instant
+          + " as milliseconds since the epoch: it is out of the range of a timestamp", e);
+    }
+  }
+
+  /**
+   * Whether {@link #toMillis(Object)} reads {@code timestamp} as a point in time (a {@link Date}, {@link Instant},
+   * {@link ZonedDateTime} or {@link LocalDateTime}) rather than as a count (a number or its text). A time unit argument says what a
+   * count is counted in, so it must not scale a point in time, which {@link #toMillis(Object)} already answers in milliseconds.
+   */
+  protected static boolean isPointInTime(final Object timestamp) {
+    return timestamp instanceof Date || timestamp instanceof Instant || timestamp instanceof ZonedDateTime
+        || timestamp instanceof LocalDateTime;
   }
 
   /**

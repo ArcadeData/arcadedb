@@ -20,6 +20,7 @@ package com.arcadedb.database.async;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
@@ -1025,6 +1026,57 @@ class AsyncBatchCommitRetryTest {
           .as("and nothing of the rolled-back batch survived").isZero());
     }
 
+    /**
+     * Issue #12635: a task whose write another node committed - a statement a replica forwarded to the leader - leaves the writes
+     * the shared batch buffered before it uncommitted, so their submitters must still be told when the batch is abandoned. The
+     * forward is reported the way the HA layer reports it, on every transaction stacked on the thread; it used to move the same
+     * counter a mid-statement commit moves, and the worker dropped those writes' bookkeeping in silence.
+     */
+    @Test
+    void aWriteForwardedToTheLeaderIsNotMistakenForAMidStatementCommit() throws Exception {
+      final int buffered = 3;
+
+      database.async().setParallelLevel(1);
+      database.async().setCommitEvery(1000); // no periodic boundary: the abandon below is the only outcome
+
+      final ConcurrentLinkedQueue<Exception> errors = new ConcurrentLinkedQueue<>();
+      for (int i = 0; i < buffered; i++)
+        database.async().command("sql", "INSERT INTO " + TYPE + " SET seq = ?", new AsyncResultsetCallback() {
+          @Override
+          public void onComplete(final ResultSet rs) {
+          }
+
+          @Override
+          public void onError(final Exception e) {
+            errors.add(e);
+          }
+        }, i);
+
+      final CountDownLatch done = new CountDownLatch(1);
+      ((DatabaseAsyncExecutorImpl) database.async()).scheduleTask(0, new DatabaseAsyncTask() {
+        @Override
+        public void execute(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
+          DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath()).reportWriteCommittedByAnotherNode();
+          database.rollback();
+          database.begin();
+          async.notifyPendingBatchCommandsAndAbandon(new RuntimeException("the batch these writes were in was rolled back"));
+          done.countDown();
+        }
+
+        @Override
+        public boolean requiresActiveTx() {
+          return false;
+        }
+      }, true, 0);
+
+      assertThat(done.await(30, TimeUnit.SECONDS)).isTrue();
+      database.async().waitCompletion();
+
+      assertThat(errors)
+          .as("the buffered writes were never committed here, and a write forwarded to the leader does not commit them")
+          .hasSize(buffered);
+    }
+
     private static AsyncResultsetCallback countingCallback(final AtomicInteger completions) {
       return new AsyncResultsetCallback() {
         @Override
@@ -1453,13 +1505,30 @@ class AsyncBatchCommitRetryTest {
       // transaction stamped with the CURRENT durability flags and leaves it open (commitEvery is nowhere
       // near reached); the flag flip in between is picked up only when the 2nd create is dispatched, at
       // which point that still-open transaction's stamped flags no longer match and must be committed first.
-      database.async().createRecord(database.newDocument(TYPE), null);
+      //
+      // The flip waits for the 1st create to have run (#12894). A worker reads the durability flags when its thread
+      // starts, to stamp the transaction it begins, and again when it takes each task off its queue, never when the task
+      // is submitted. The workers are started by the first async() call above, and on a loaded machine one may not have
+      // reached that first read yet when the flip lands: it then stamps its transaction AND runs the 1st create under
+      // the NEW flags, so no boundary ever exists (nothing else commits with commitEvery at 100, so onOk() would fire
+      // only from the waitCompletion() marker, which is sent after the wait below). The record's own success callback
+      // runs inside the task, after the flags were read and stamped on the transaction the 2nd create then closes.
+      final CountDownLatch firstApplied = new CountDownLatch(1);
+      database.async().createRecord(database.newDocument(TYPE), record -> firstApplied.countDown());
+      assertThat(firstApplied.await(30, TimeUnit.SECONDS)).as("the 1st create must have run under the original durability flags")
+          .isTrue();
       database.async().setTransactionSync(WALFile.FlushType.YES_NOMETADATA);
       database.async().createRecord(database.newDocument(TYPE), null);
 
       assertThat(fired.await(30, TimeUnit.SECONDS))
           .as("onOk() must fire when a durability-setting change forces a boundary commit mid-batch")
           .isTrue();
+      // Read before waitCompletion(): its marker runs on every worker, and an idle worker's transaction still carries the
+      // durability flags it began with, so the marker can force a boundary commit there too. Until then only the worker of
+      // the single bucket has run a task, so exactly one boundary commit can have happened, and it is what fired onOk().
+      assertThat(((DatabaseAsyncExecutorImpl) database.async()).getStats().forcedBoundaryCommits)
+          .as("onOk() must have fired from the durability-policy boundary commit, not from another commit path")
+          .isEqualTo(1);
 
       database.async().waitCompletion();
       assertThat(onOkInvocations.get()).isGreaterThanOrEqualTo(1);

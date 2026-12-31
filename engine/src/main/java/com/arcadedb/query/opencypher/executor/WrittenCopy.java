@@ -21,8 +21,11 @@ package com.arcadedb.query.opencypher.executor;
 import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.ImmutableDocument;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.graph.GAVVertex;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -40,6 +43,8 @@ import java.util.Map;
  * another row, goes to the transaction's own working copy and leaves the object the row holds as it was. A lookup of the RID
  * is answered from the transaction first; this lines a held object up with that answer without a lookup, and only with a copy
  * the transaction WROTE: a read-only cached copy never replaces what the row holds (issue #11534).
+ * A node bound through a Graph Analytical View ({@link GAVVertex}) is lined up the same way: the view does not hold what the
+ * transaction wrote (issue #15816).
  * <p>
  * Costs two size reads on a transaction that has written nothing, and one hash lookup per record otherwise.
  */
@@ -51,7 +56,9 @@ public final class WrittenCopy {
    * @return the current transaction's written copy of {@code document} when it holds one, otherwise {@code document} itself
    */
   public static Document of(final Document document) {
-    if (!(document instanceof BaseRecord record) || !(record.getDatabase() instanceof DatabaseInternal database))
+    // A GAVVertex is not a BaseRecord, but it is a stored record too, and it answers from the column store of the view
+    if (!(document instanceof BaseRecord || document instanceof GAVVertex)
+        || !(document.getDatabase() instanceof DatabaseInternal database))
       return document;
     final RID rid = document.getIdentity();
     if (rid == null || !rid.isValid())
@@ -59,7 +66,12 @@ public final class WrittenCopy {
     final TransactionContext tx = database.getTransactionIfExists();
     if (tx == null || !tx.hasWrittenRecords())
       return document;
-    return tx.getWrittenRecord(rid) instanceof Document written ? written : document;
+    if (!(tx.getWrittenRecord(rid) instanceof Document written))
+      return document;
+    // #15831: the read the caller replaces is forgotten from here on, so what it tells about the copy is kept on the copy
+    if (written instanceof MutableDocument copy && document instanceof ImmutableDocument read)
+      read.markCopyBuiltOnNewerRead(copy);
+    return written;
   }
 
   /**
@@ -76,13 +88,14 @@ public final class WrittenCopy {
   /**
    * Points every record the rows hold - their values, at any depth of a list, a map or a path, and the element a single node
    * or relationship is answered as - at the copy the transaction wrote. Called where a step hands out rows it read to the end
-   * first (an aggregation, a sort, the eager barrier): every row before it has made its writes by then, so a record a row held
-   * from before a later row wrote it is read as that write left it, as Neo4j reads it after the same pipeline breaker (issue
-   * #12565).
+   * first (an aggregation, a sort, the eager barrier, and a SET, a REMOVE or a MERGE with ON CREATE / ON MATCH SET, which run
+   * for their whole input before handing out a row): every row before it has made its writes by then, so a record a row held
+   * from before a later row wrote it is read as that write left it, as Neo4j reads it after the same pipeline breaker (issues
+   * #12565, #12656).
    * <p>
-   * Only there, not at every property read: the write steps run their rows in batches, so a read made at read time downstream
-   * of one would see the writes of the rows after it in the batch, which a streaming plan has not made yet (issue #6362). A
-   * row between two breakers reads what it holds.
+   * Only there, not at every property read: a read is answered with the copy the transaction wrote only once every row before
+   * the step has written, never while the step is still running its input, where it would see the writes of some later rows
+   * and not of others. A row between two breakers reads what it holds.
    * <p>
    * Free for a command that holds only current records, and when the transaction has written nothing. A list, a map or a
    * path many rows share (every row of {@code WITH collect(n) AS ns UNWIND ns AS m ... ORDER BY} holds the same {@code ns})

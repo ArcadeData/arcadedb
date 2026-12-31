@@ -426,4 +426,94 @@ class DateUtilsTest {
     assertThat(DateUtils.dateTimeToTimestampExact(null, CypherDuration.parse("PT1M"), ChronoUnit.MILLIS)).isNull();
     assertThatThrownBy(() -> DateUtils.toEpochMillis(CypherDuration.parse("PT1M"))).isInstanceOf(IllegalArgumentException.class);
   }
+
+  /**
+   * Issue #12936: the date-time an index range bound of a DATETIME key takes for a numeric string, the epoch count the scan's
+   * comparison reads it as, exactly as that comparison does (issue #15004). No date-time for what that comparison refuses.
+   */
+  @Test
+  void numericStringAsDateTimeReadsTheEpochCountTheScanReads() {
+    // the digit count tells the unit: 10 digits are seconds, 13 milliseconds, 16 microseconds, 19 nanoseconds
+    assertThat(DateUtils.numericStringAsDateTime(null, "1704067200", LocalDateTime.class)).isEqualTo(LocalDateTime.of(2024, 1, 1, 0, 0));
+    assertThat(DateUtils.numericStringAsDateTime(null, "1704067200123", LocalDateTime.class))
+        .isEqualTo(LocalDateTime.of(2024, 1, 1, 0, 0, 0, 123_000_000));
+    assertThat(DateUtils.numericStringAsDateTime(null, "1704067200123456", LocalDateTime.class))
+        .isEqualTo(LocalDateTime.of(2024, 1, 1, 0, 0, 0, 123_456_000));
+    assertThat(DateUtils.numericStringAsDateTime(null, "1704067200123456789", Instant.class))
+        .isEqualTo(Instant.ofEpochSecond(1704067200L, 123_456_789));
+    assertThat(DateUtils.numericStringAsDateTime(null, "10", Instant.class)).isEqualTo(Instant.ofEpochSecond(10));
+    // past 2262 too the count is the instant it names, as the scan reads it: a count of nanoseconds saturated there (issue #15004)
+    assertThat(DateUtils.numericStringAsDateTime(null, "9999999999", Instant.class)).isEqualTo(Instant.ofEpochSecond(9_999_999_999L));
+    assertThat(DateUtils.numericStringAsDateTime(null, "9223372036854775807", Instant.class)).isEqualTo(Instant.ofEpochSecond(0, Long.MAX_VALUE));
+
+    // no epoch count: not digits, nothing, more digits than a long holds
+    assertThat(DateUtils.numericStringAsDateTime(null, "2024-01-01", LocalDateTime.class)).isNull();
+    assertThat(DateUtils.numericStringAsDateTime(null, "-10", LocalDateTime.class)).isNull();
+    assertThat(DateUtils.numericStringAsDateTime(null, "", LocalDateTime.class)).isNull();
+    assertThat(DateUtils.numericStringAsDateTime(null, "99999999999999999999", LocalDateTime.class)).isNull();
+    assertThat(DateUtils.numericStringAsDateTime(null, 10, LocalDateTime.class)).isNull();
+    // a class the scan compares no such string with, or reads it through its own conversion
+    assertThat(DateUtils.numericStringAsDateTime(null, "1704067200", ZonedDateTime.class)).isNull();
+    assertThat(DateUtils.numericStringAsDateTime(null, "1704067200", Date.class)).isNull();
+    assertThat(DateUtils.numericStringAsDateTime(null, "1704067200", LocalDate.class)).isNull();
+  }
+
+  /**
+   * Issue #15444: the fraction-tolerant read formatter of a schema pattern reads the fraction the JSON serializer renders into it,
+   * where the shared scan says it goes, and nothing else the pattern does not read.
+   */
+  @Test
+  void fractionTolerantPatternReadsTheFractionTheSerializerRenders() {
+    final LocalDateTime whole = LocalDateTime.of(2020, 1, 2, 10, 30);
+    // no fraction field: an optional fraction after the seconds, also inside an optional section
+    assertThat(DateUtils.parseWithFractionTolerantPattern("2020-01-02 10:30:00.123 AD", "yyyy-MM-dd HH:mm:ss GG"))
+        .isEqualTo(whole.withNano(123_000_000));
+    assertThat(DateUtils.parseWithFractionTolerantPattern("2020-01-02 10:30:00 AD", "yyyy-MM-dd HH:mm:ss GG")).isEqualTo(whole);
+    assertThat(DateUtils.parseWithFractionTolerantPattern("02/01/2020 10:30:00.123456789", "dd/MM/yyyy[ HH:mm:ss]"))
+        .isEqualTo(whole.withNano(123_456_789));
+    // a fraction field: its run reads 1 to 9 digits, and the pattern's offset survives
+    assertThat(DateUtils.parseWithFractionTolerantPattern("02/01/2020 10:30:00.123456 +02:00", "dd/MM/yyyy HH:mm:ss.SSS XXX"))
+        .isEqualTo(OffsetDateTime.of(whole.withNano(123_456_000), ZoneOffset.ofHours(2)));
+    assertThat(DateUtils.parseWithFractionTolerantPattern("02/01/2020 10:30:00.5", "dd/MM/yyyy HH:mm:ss.SSS"))
+        .isEqualTo(whole.withNano(500_000_000));
+    // quoted letters are no fields
+    assertThat(DateUtils.parseWithFractionTolerantPattern("2020-01-02S10:30:00.1 it's", "yyyy-MM-dd'S'HH:mm:ss 'it''s'"))
+        .isEqualTo(whole.withNano(100_000_000));
+
+    // no place for a fraction: no seconds, or a sub-second field spelled with n
+    assertThat(DateUtils.parseWithFractionTolerantPattern("02/01/2020 10:30", "dd/MM/yyyy HH:mm")).isNull();
+    assertThat(DateUtils.parseWithFractionTolerantPattern("02/01/2020 10:30:00.000000000", "dd/MM/yyyy HH:mm:ss.nnnnnnnnn")).isNull();
+    assertThat(DateUtils.getFractionTolerantFormatter("dd/MM/yyyy HH:mm").format(whole)).isEqualTo("02/01/2020 10:30");
+    // a dot with no digits, more than 9 digits, or a fraction somewhere else is still refused; so is an impossible date
+    assertThat(DateUtils.parseWithFractionTolerantPattern("02/01/2020 10:30:00.", "dd/MM/yyyy HH:mm:ss")).isNull();
+    assertThat(DateUtils.parseWithFractionTolerantPattern("02/01/2020 10:30:00.1234567890", "dd/MM/yyyy HH:mm:ss")).isNull();
+    assertThat(DateUtils.parseWithFractionTolerantPattern("02/01/2020 10:30.1:00", "dd/MM/yyyy HH:mm:ss")).isNull();
+    assertThat(DateUtils.parseWithFractionTolerantPattern("30/02/2020 10:30:00.1", "dd/MM/yyyy HH:mm:ss")).isNull();
+    // only for reading: the pattern as written still renders
+    assertThat(DateUtils.getFormatter("dd/MM/yyyy HH:mm:ss").format(whole.withNano(123_000_000))).isEqualTo("02/01/2020 10:30:00");
+  }
+
+  /** Past the ceiling of the formatter cache every call builds its own instance: the answer must not depend on which one it gets. */
+  @Test
+  void aPatternWithNoPlaceForAFractionIsToldWithTheFormatterCacheFull() {
+    for (int i = 0; i < 1_100; i++)
+      DateUtils.getFormatter("yyyy-MM-dd'full-cache-" + i + "'");
+
+    assertThat(DateUtils.parseWithFractionTolerantPattern("02/01/2020 10-30", "dd/MM/yyyy HH-mm")).isNull();
+    assertThat(DateUtils.parseWithFractionTolerantPattern("02/01/2020 10-30-00.5", "dd/MM/yyyy HH-mm-ss"))
+        .isEqualTo(LocalDateTime.of(2020, 1, 2, 10, 30, 0, 500_000_000));
+  }
+
+  @Test
+  void scanSecondFieldsSkipsQuotedLetters() {
+    final DateUtils.SecondFields fields = DateUtils.scanSecondFields("yyyy-MM-dd'S'HH:mm:ss.SSS 'it''s'");
+    assertThat(fields.secondsEnd()).isEqualTo(21);
+    assertThat(fields.fractionStart()).isEqualTo(22);
+    assertThat(fields.fractionLength()).isEqualTo(3);
+    assertThat(fields.hasFractionField()).isTrue();
+    assertThat(fields.fractionInsertionPoint()).isEqualTo(-1);
+    assertThat(DateUtils.scanSecondFields("yyyy-MM-dd HH:mm:ss GG").fractionInsertionPoint()).isEqualTo(19);
+    assertThat(DateUtils.scanSecondFields("yyyy-MM-dd HH:mm 'ss'").fractionInsertionPoint()).isEqualTo(-1);
+    assertThat(DateUtils.scanSecondFields("HH:mm:ss.nnn").fractionInsertionPoint()).isEqualTo(-1);
+  }
 }

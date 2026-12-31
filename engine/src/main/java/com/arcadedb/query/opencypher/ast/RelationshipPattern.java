@@ -210,6 +210,16 @@ public class RelationshipPattern implements PatternElement {
   }
 
   /**
+   * Returns a copy of this relationship pattern with the given variable and inline property map, preserving every other
+   * attribute. Used by {@link com.arcadedb.query.opencypher.rewriter.SameClauseReferenceHoister} once the entries that read a
+   * variable of the same MATCH have been moved into its WHERE.
+   */
+  public RelationshipPattern withVariableAndProperties(final String newVariable, final Map<String, Object> newProperties) {
+    return new RelationshipPattern(newVariable, types, direction, newProperties, propertiesParameterName, minHops, maxHops,
+        whereExpression);
+  }
+
+  /**
    * Returns the first type if present.
    *
    * @return first type or null

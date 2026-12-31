@@ -48,6 +48,23 @@ public class OperationProgress implements ProgressCallback {
     this.startedOn = System.currentTimeMillis();
   }
 
+  private OperationProgress(final OperationProgress source) {
+    this.id = source.id;
+    this.databaseName = source.databaseName;
+    this.operation = source.operation;
+    this.startedOn = source.startedOn;
+    this.stepIndex = source.stepIndex;
+    this.totalSteps = source.totalSteps;
+  }
+
+  /**
+   * A snapshot of this operation without what describes the current step: its name, which may carry the name of a type or an
+   * index, and its done and total counts. For a reader that may not read every type of the database.
+   */
+  public OperationProgress withoutStepDetail() {
+    return new OperationProgress(this);
+  }
+
   @Override
   public void onProgress(final String stepName, final int stepIndex, final int totalSteps, final long done, final long total) {
     this.stepName = stepName;

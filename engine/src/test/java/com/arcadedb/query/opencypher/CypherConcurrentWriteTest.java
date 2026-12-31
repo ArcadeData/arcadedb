@@ -62,6 +62,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntFunction;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * Concurrent Cypher writes: MERGE races, lost updates and automatic retry on write conflicts.
@@ -286,9 +287,9 @@ class CypherConcurrentWriteTest {
     }
 
     /**
-     * A MERGE action writing two records, where the first pass judges one of them a no-op only because it read the other
-     * one stale: once the reload of the other one changes the right-hand side, that record is written too, so it must be
-     * reloaded as well before the value written to it is evaluated.
+     * A MERGE action writing two records, both read stale. The item on d is evaluated after the one on c was applied
+     * (issue #12832), so it reads the c.k the MERGE wrote, and d must be reloaded before its value is evaluated: written from
+     * the stale image, the concurrent increment of d.n would be lost.
      */
     @Test
     void multiTargetOnMatchSetReloadsATargetTheSecondPassWrites() {
@@ -305,7 +306,7 @@ class CypherConcurrentWriteTest {
 
       if (committed) {
         assertThat(readProperty("C", "c0", "k")).isEqualTo(2);
-        assertThat(readProperty("D", "d0", "n")).as("d.n = the concurrent 1 + the reloaded c.k 1").isEqualTo(2);
+        assertThat(readProperty("D", "d0", "n")).as("d.n = the concurrent 1 + the c.k the first item wrote, 2").isEqualTo(3);
       } else {
         assertThat(readProperty("C", "c0", "k")).isEqualTo(1);
         assertThat(readProperty("D", "d0", "n")).isEqualTo(1);
@@ -1096,6 +1097,118 @@ class CypherConcurrentWriteTest {
       } finally {
         executor.shutdownNow();
         executor.awaitTermination(30, TimeUnit.SECONDS);
+      }
+    }
+  }
+
+  /**
+   * Issue #14071: two transactions that write a label of the same vertex of a type with a UNIQUE index both move the vertex (a new
+   * record under the composite type, with the same key). The one that commits second removed the original record, which the first
+   * one had already removed and replaced, so the key it claims is held by the first one's record: that is a conflict with the first
+   * commit, which a retry resolves, and not a duplicate. It was raised as {@link DuplicatedKeyException}, a constraint violation a
+   * client does not retry, where the same race without a UNIQUE index raised the retryable {@link ConcurrentModificationException}.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class Issue14071LabelMoveOfAUniqueKeyConflict extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.command("sql", "CREATE VERTEX TYPE V");
+      database.command("sql", "CREATE PROPERTY V.id INTEGER");
+      database.command("sql", "CREATE INDEX ON V (id) UNIQUE");
+      database.transaction(() -> database.command("opencypher", "CREATE (:V {id: 0})").close());
+    }
+
+    // Regression: #14071
+    @Test
+    void theSecondLabelMoveOfTheSameVertexIsARetryableConflict() throws Exception {
+      final Throwable thrown = secondMoveCommitFailure("MATCH (n:V {id: 0}) SET n:X", "MATCH (n:V {id: 0}) SET n:Y");
+
+      assertThat(thrown).isInstanceOf(ConcurrentModificationException.class);
+      assertThat(thrown).isInstanceOf(NeedRetryException.class);
+      // the first commit stands, and the key is held by one vertex only
+      assertThat(count("MATCH (n:V:Y {id: 0}) RETURN count(n) AS c")).isEqualTo(1L);
+      assertThat(count("MATCH (n:V {id: 0}) RETURN count(n) AS c")).isEqualTo(1L);
+    }
+
+    // Regression: #14071
+    @Test
+    void theRetryOfTheConflictSucceeds() throws Exception {
+      final Throwable thrown = secondMoveCommitFailure("MATCH (n:V {id: 0}) SET n:X", "MATCH (n:V {id: 0}) SET n:Y");
+      assertThat(thrown).isInstanceOf(NeedRetryException.class);
+
+      database.transaction(() -> database.command("opencypher", "MATCH (n:V {id: 0}) SET n:X").close());
+
+      assertThat(count("MATCH (n:V:X:Y {id: 0}) RETURN count(n) AS c")).isEqualTo(1L);
+      assertThat(count("MATCH (n:V {id: 0}) RETURN count(n) AS c")).isEqualTo(1L);
+    }
+
+    /**
+     * A real duplicate is still a duplicate: the key this transaction claims is not one it removed from a record.
+     */
+    // Regression: #14071
+    @Test
+    void aKeyAnotherTransactionTookIsStillADuplicate() throws Exception {
+      database.transaction(() -> database.command("opencypher", "CREATE (:V {id: 1})").close());
+
+      database.begin();
+      try {
+        database.command("opencypher", "MATCH (n:V {id: 1}) SET n:X").close();
+        database.command("opencypher", "CREATE (:V {id: 2})").close();
+
+        final Thread other = new Thread(() -> database.transaction(() -> database.command("opencypher", "CREATE (:V {id: 2})").close()));
+        other.start();
+        other.join();
+
+        final Throwable thrown = catchThrowable(database::commit);
+        assertThat(thrown).isInstanceOf(DuplicatedKeyException.class);
+      } finally {
+        if (database.isTransactionActive())
+          database.rollback();
+      }
+      assertThat(count("MATCH (n:V {id: 2}) RETURN count(n) AS c")).isEqualTo(1L);
+    }
+
+    /**
+     * Runs {@code first} in a transaction left open, commits {@code second} from another thread, then commits the first one.
+     *
+     * @return what the commit of the first transaction raised
+     */
+    private Throwable secondMoveCommitFailure(final String first, final String second) throws Exception {
+      database.begin();
+      try {
+        database.command("opencypher", first).close();
+
+        final AtomicReference<Throwable> otherFailure = new AtomicReference<>();
+        final Thread other = new Thread(() -> {
+          try {
+            database.transaction(() -> database.command("opencypher", second).close());
+          } catch (final Throwable e) {
+            otherFailure.set(e);
+          }
+        });
+        other.start();
+        other.join();
+        assertThat(otherFailure.get()).isNull();
+
+        final Throwable[] thrown = new Throwable[1];
+        try {
+          database.commit();
+        } catch (final Throwable e) {
+          thrown[0] = e;
+        }
+        assertThat(thrown[0]).as("the second commit of a label move of the same vertex").isNotNull();
+        return thrown[0];
+      } finally {
+        if (database.isTransactionActive())
+          database.rollback();
+      }
+    }
+
+    private long count(final String statement) {
+      try (final ResultSet rs = database.query("opencypher", statement)) {
+        return rs.next().<Number>getProperty("c").longValue();
       }
     }
   }

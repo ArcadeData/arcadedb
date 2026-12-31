@@ -20,6 +20,7 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.EmbeddedDocument;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -30,7 +31,10 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 
+import java.lang.reflect.Array;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -41,7 +45,7 @@ import java.util.stream.Collectors;
 public class InCondition extends BooleanExpression {
   public Expression            left;
   public BinaryCompareOperator operator;
-  public SelectStatement       rightStatement;
+  public Statement             rightStatement;
   public InputParameter        rightParam;
   public MathExpression        rightMathExpression;
   /**
@@ -63,13 +67,53 @@ public class InCondition extends BooleanExpression {
   private static final AtomicLong MEMO_KEY_SEQUENCE         = new AtomicLong();
 
   /** Answered by {@link #singleRowValue} for a row that wraps a record or holds zero or several properties. */
-  private static final Object NOT_A_SINGLE_VALUE_ROW = new Object();
+  static final Object NOT_A_SINGLE_VALUE_ROW = new Object();
+
+  /** A list of sub-query rows shorter than this is scanned: a probe costs more to build than the scan it saves. */
+  private static final int ROWS_PROBE_MIN_SIZE = 32;
+
+  /**
+   * The state of an execution that was handed a different list on a later row: the right-hand side depends on the row (a
+   * correlated sub-query), so no probe is tried again and the rows are scanned without allocating anything per row.
+   */
+  private static final RowsProbe ROWS_CHANGE_PER_ROW = new RowsProbe(null, null, true);
+
+  /** Lazily assigned key of the per-execution {@link RowsProbe} of a sub-query result. */
+  private volatile String rowsKey;
 
   /** Lazily assigned on the first row that can use the memo; see {@link #constantRightHandSide}. */
   private volatile String memoKey;
 
   /** Lazily assigned key of {@link #operandIsSearched}'s per-execution memo. */
   private volatile String searchedKey;
+  /** Lazily assigned key of {@link #isRightRecordFree}'s per-execution memo. */
+  private volatile String rightRecordFreeKey;
+
+  /** The right-hand expression last found not to be a literal, so a non-constant list is not walked again for every row. */
+  private volatile MathExpression notConstantRight;
+
+  /**
+   * What an execution knows about the sub-query rows it was handed: the list instance seen on the first row and, once the same
+   * instance has come back for a later row, the probe built from it ({@code null} when the rows cannot be probed). Immutable: a
+   * transition writes a new state into the context, so the state a reader sees is always a complete one.
+   * <p>
+   * The identity of the list stands for its contents. That holds because nothing refills a list of sub-query rows in place:
+   * {@link com.arcadedb.query.sql.executor.OperationHeapLimit#materialize} hands every LET evaluation a new list, the correlated
+   * sub-query cache hands the same instance back only for an equal correlation key, and {@link #source} keeps the list reachable,
+   * so its identity cannot be recycled by another list while the state exists. A change that reuses a list across rows has to
+   * revisit this.
+   */
+  private static final class RowsProbe {
+    final Object           source;
+    final InListMembership probe;
+    final boolean          built;
+
+    RowsProbe(final Object source, final InListMembership probe, final boolean built) {
+      this.source = source;
+      this.probe = probe;
+      this.built = built;
+    }
+  }
 
   public InCondition() {
   }
@@ -88,7 +132,7 @@ public class InCondition extends BooleanExpression {
       final Object rightVal = evaluateRight(currentRecord, context);
       if (rightVal == null)
         return null;
-      result = evaluateExpressionThreeValued(leftVal, rightVal, operandIsSearched(context));
+      result = evaluateAgainst(leftVal, rightVal, context);
     }
 
     if (result == null)
@@ -128,12 +172,49 @@ public class InCondition extends BooleanExpression {
       final Object rightVal = evaluateRight(currentRecord, context);
       if (rightVal == null)
         return null;
-      result = evaluateExpressionThreeValued(leftVal, rightVal, operandIsSearched(context));
+      result = evaluateAgainst(leftVal, rightVal, context);
     }
 
     if (result == null)
       return null;
     return not != result;
+  }
+
+  /**
+   * {@code IN} against a right-hand side that is evaluated per row. A sub-query of the statement that does not depend on the row
+   * is hoisted into a LET, so what arrives here is the same list of single-column rows for every outer row, and scanning it costs
+   * outer rows x sub-query rows (1,000 rows over 100,000 outer rows: 4 s). The second time the same list instance is handed in
+   * it is indexed into an {@link InListMembership}, which answers like the scan for the lists it accepts and falls back to the
+   * scan for everything else. A list that changes with the row (a correlated sub-query) is never indexed, and once one has been
+   * seen the execution stops looking.
+   * <p>
+   * The probe is held in the context's cache for the rest of the execution and is not charged to the query's heap budget: the cache
+   * has no release hook (the constant right-hand side memo above is held the same way), and what it holds is bounded by the rows the
+   * LET already charged when it materialised them - one hash entry per row, plus a decimal key for a number, where a string key is
+   * the row's own string.
+   */
+  private Boolean evaluateAgainst(final Object leftVal, final Object rightVal, final CommandContext context) {
+    if (rightVal instanceof List<?> rows && rows.size() >= ROWS_PROBE_MIN_SIZE) {
+      String key = rowsKey;
+      if (key == null) {
+        // A benign race: see memoKey
+        key = "$IN$R" + MEMO_KEY_SEQUENCE.incrementAndGet();
+        rowsKey = key;
+      }
+      RowsProbe state = (RowsProbe) context.getCachedValue(key);
+      if (state == null)
+        context.setCachedValue(key, new RowsProbe(rightVal, null, false));
+      else if (state.source == rightVal) { // NOPMD: by identity, the same list instance stands for the same rows (see RowsProbe)
+        if (!state.built) {
+          state = new RowsProbe(rightVal, InListMembership.buildFromRows(rows, comparesByValue(context), context.getDatabase()), true);
+          context.setCachedValue(key, state);
+        }
+        if (state.probe != null)
+          return state.probe.evaluate(leftVal);
+      } else if (state != ROWS_CHANGE_PER_ROW)
+        context.setCachedValue(key, ROWS_CHANGE_PER_ROW);
+    }
+    return evaluateExpressionThreeValued(leftVal, rightVal, comparesByValue(context), null, context.getDatabase());
   }
 
   /**
@@ -151,10 +232,26 @@ public class InCondition extends BooleanExpression {
    * row today - into a single draw (see the contract on {@link Expression#isEarlyCalculated}).
    */
   private InListMembership constantRightHandSide(final CommandContext context) {
-    if (rightParam == null && (rightMathExpression == null || !rightMathExpression.isLiteral(true)))
-      return null;
-
+    // The memo of this execution, when an earlier row built it: only a literal right-hand side ever gets one, and walking the list
+    // again to learn that cost rows x listSize before a comparison was made
     String key = memoKey;
+    if (key != null) {
+      final InListMembership known = (InListMembership) context.getCachedValue(key);
+      if (known != null)
+        return known;
+    }
+
+    if (rightParam == null) {
+      final MathExpression expression = rightMathExpression;
+      // A right-hand side already found not to be a literal is not walked again for every row either
+      if (expression == null || expression == notConstantRight)
+        return null;
+      if (!expression.isLiteral(true)) {
+        notConstantRight = expression;
+        return null;
+      }
+    }
+
     if (key == null) {
       // A benign race: two threads may hand this node two keys, and the loser's memo is simply rebuilt once.
       key = "$IN$" + MEMO_KEY_SEQUENCE.incrementAndGet();
@@ -163,7 +260,7 @@ public class InCondition extends BooleanExpression {
 
     InListMembership membership = (InListMembership) context.getCachedValue(key);
     if (membership == null) {
-      membership = InListMembership.build(evaluateRight((Result) null, context), operandIsSearched(context));
+      membership = InListMembership.build(evaluateRight((Result) null, context), operandIsSearched(context), context.getDatabase());
       context.setCachedValue(key, membership);
     }
     return membership;
@@ -187,7 +284,7 @@ public class InCondition extends BooleanExpression {
     return left.execute(currentRecord, context);
   }
 
-  protected static Object executeQuery(final SelectStatement rightStatement, final CommandContext context) {
+  protected static Object executeQuery(final Statement rightStatement, final CommandContext context) {
     // THE ENCLOSING CONTEXT IS THE PARENT, SO A VARIABLE OF IT ($matched, $parent...) IS VISIBLE TO THE SUBQUERY
     try (final ResultSet result = rightStatement.execute(context.getDatabase(), context.getInputParameters(), context)) {
       return result.stream()
@@ -206,9 +303,12 @@ public class InCondition extends BooleanExpression {
   /**
    * Two-valued membership test (kept for callers that do not implement SQL three-valued logic).
    * Maps UNKNOWN to {@code false}.
+   *
+   * @param database the database the execution runs in, which reads a string item compared with a date in its format, as
+   *                 {@code =} does (issue #14885), or null
    */
-  protected static boolean evaluateExpression(final Object iLeft, final Object iRight) {
-    return Boolean.TRUE.equals(evaluateExpressionThreeValued(iLeft, iRight));
+  protected static boolean evaluateExpression(final Object iLeft, final Object iRight, final Database database) {
+    return Boolean.TRUE.equals(evaluateExpressionThreeValued(iLeft, iRight, true, null, database));
   }
 
   /**
@@ -222,6 +322,38 @@ public class InCondition extends BooleanExpression {
    * reused, so it is memoized per execution in the context, never on the node. It is decided on the first row and kept for the
    * rest of the execution.
    */
+  /**
+   * Whether the operand and the items are compared by their values alone, the {@code convertOperand} of
+   * {@link #evaluateExpressionThreeValued}: when the operand is a searched value ({@link #operandIsSearched}), and when the operand is
+   * a value of the record and so are the items ({@code s IN [n]}), which {@code =} compares by the values alone too (issue #14487).
+   * Only a value of the record against items that need no record (a literal list, a parameter, a sub-query) converts the items to it.
+   */
+  private boolean comparesByValue(final CommandContext context) {
+    return operandIsSearched(context) || !isRightRecordFree(context);
+  }
+
+  /** Whether the right side needs no record, asked once per execution as {@link #operandIsSearched} is. */
+  private boolean isRightRecordFree(final CommandContext context) {
+    if (rightStatement != null || rightParam != null)
+      return true;
+    String key = rightRecordFreeKey;
+    if (key == null) {
+      // Same benign race as memoKey
+      key = "$IN$F" + MEMO_KEY_SEQUENCE.incrementAndGet();
+      rightRecordFreeKey = key;
+    }
+    Boolean recordFree = (Boolean) context.getCachedValue(key);
+    if (recordFree == null) {
+      // a bare name is the record's property, even when a LET variable has the same name, as operandIsSearched reads the left side
+      recordFree = rightMathExpression != null ?
+          !OperandComparison.isPropertyName(rightMathExpression.isBaseIdentifier(), rightMathExpression)
+              && rightMathExpression.isEarlyCalculated(context) :
+          OperandComparison.isRecordFree(right, context);
+      context.setCachedValue(key, recordFree);
+    }
+    return recordFree;
+  }
+
   private boolean operandIsSearched(final CommandContext context) {
     String key = searchedKey;
     if (key == null) {
@@ -246,21 +378,32 @@ public class InCondition extends BooleanExpression {
   }
 
   // QueryOperatorEquals converts its 2nd argument to the class of the 1st, so try both directions
-  private static boolean equalsEitherWay(final Object left, final Object item, final boolean convertOperand) {
+  /** @param itemConversion the memo the item, a string the same on every record, is converted with, or null (issue #12713) */
+  private static boolean equalsEitherWay(final Object left, final Object item, final boolean convertOperand,
+      final ConstantOperandConversion itemConversion, final Database database) {
     if (!convertOperand)
-      return QueryOperatorEquals.equals(left, subQueryRowScalar(item));
-    return QueryOperatorEquals.equals(left, item) || (mayMatchByConversion(left, item) && QueryOperatorEquals.equals(item, left));
+      // a value of the record is not converted to the items, which are converted to it, as "=" converts a constant (#8913)
+      return QueryOperatorEquals.equalsAgainstConstant(database, left, subQueryRowScalar(item), itemConversion);
+    return QueryOperatorEquals.equals(database, left, item, itemConversion)
+        || (mayMatchByConversion(left, item) && QueryOperatorEquals.equals(database, item, left, null));
+  }
+
+  /** The memo of the item at {@code index} of the right side, or null when it has none. */
+  private static ConstantOperandConversion itemConversion(final ConstantOperandConversion[] itemConversions, final int index) {
+    return itemConversions != null && index < itemConversions.length ? itemConversions[index] : null;
   }
 
   /**
    * The scalar a sub-query row stands for, or the item itself. QueryOperatorEquals compares a row through its first property
    * converting either way, which would convert a record property on the left to the row's value type: unwrapped, the property is
-   * compared one way like {@code =} and the list forms (#8913). A row holding a collection keeps the IN-over-items behavior.
+   * compared one way like {@code =} and the list forms (#8913). A row holding a collection keeps the IN-over-items behavior; a map
+   * or a BINARY {@code byte[]} is one value, as it is in the list forms, and is unwrapped like a scalar (#14729).
    */
   private static Object subQueryRowScalar(final Object item) {
     if (item instanceof Result row) {
       final Object value = singleRowValue(row);
-      if (value != NOT_A_SINGLE_VALUE_ROW && value != null && !MultiValue.isMultiValue(value))
+      if (value != NOT_A_SINGLE_VALUE_ROW && value != null && (!MultiValue.isMultiValue(value) || value instanceof Map
+          || value instanceof byte[]))
         return value;
     }
     return item;
@@ -272,7 +415,7 @@ public class InCondition extends BooleanExpression {
    * for every sub-query row of every outer row; a subclass may resolve its properties differently, so it takes the
    * general route.
    */
-  private static Object singleRowValue(final Result row) {
+  static Object singleRowValue(final Result row) {
     if (row.getClass() == ResultInternal.class)
       return ((ResultInternal) row).getSingleValue(NOT_A_SINGLE_VALUE_ROW);
     if (row.isElement())
@@ -317,6 +460,11 @@ public class InCondition extends BooleanExpression {
     return evaluateExpressionThreeValued(iLeft, iRight, true);
   }
 
+  /** @see #evaluateExpressionThreeValued(Object, Object, boolean, ConstantOperandConversion[], Database) */
+  protected static Boolean evaluateExpressionThreeValued(final Object iLeft, final Object iRight, final boolean convertOperand) {
+    return evaluateExpressionThreeValued(iLeft, iRight, convertOperand, null, null);
+  }
+
   /**
    * SQL three-valued membership test ({@code iLeft IN iRight}).
    *
@@ -325,8 +473,14 @@ public class InCondition extends BooleanExpression {
    * right collection contains a null element. UNKNOWN is mapped to false at the WHERE boundary.
    * @param convertOperand false when {@code iLeft} is a record property: it is compared without converting the items, like {@code =}
    *                       (a sub-query row is the exception: it converts either way in QueryOperatorEquals)
+   * @param itemConversions the memo each item of the right side that is a string is converted with, by its position in the order
+   *                        the list or the array iterates, at 0 for a scalar right side; null when there is none. An item met at
+   *                        another position than its memo's is converted as it is (issue #12713)
+   * @param database        the database the execution runs in, which reads a string item compared with a date in its format
+   *                        (issue #14885), or null
    */
-  protected static Boolean evaluateExpressionThreeValued(Object iLeft, final Object iRight, final boolean convertOperand) {
+  static Boolean evaluateExpressionThreeValued(Object iLeft, final Object iRight, final boolean convertOperand,
+      final ConstantOperandConversion[] itemConversions, final Database database) {
     if (iLeft instanceof Result r && !r.isElement()) {
       final Set<String> names = r.getPropertyNames();
       if (names.size() == 1)
@@ -338,11 +492,11 @@ public class InCondition extends BooleanExpression {
           return Boolean.TRUE;
         if (set.isEmpty())
           return Boolean.FALSE;
-        // The hash probe is exact: a set whose items convert to the operand's class only needs a linear pass. A set is
-        // taken as homogeneous (judged by its first item), so a big same-class set stays one hash probe
-        if (convertOperand && iLeft != null && mayMatchByConversion(iLeft, firstItem(set)))
+        // The hash probe is exact: only an item that converts to the operand's class needs a comparison of its own. Every item is
+        // asked, not only the first: a set of record values is no more homogeneous than the list it was read from
+        if (convertOperand && iLeft != null)
           for (final Object o : set)
-            if (o != null && equalsEitherWay(iLeft, o, true))
+            if (o != null && mayMatchByConversion(iLeft, o) && equalsEitherWay(iLeft, o, true, null, database))
               return Boolean.TRUE;
         // No match: UNKNOWN if the search value is null or the set holds a null element, else FALSE.
         return iLeft == null || containsNullItem(set) ? null : Boolean.FALSE;
@@ -350,13 +504,15 @@ public class InCondition extends BooleanExpression {
 
       boolean sawNull = false;
       boolean empty = true;
+      int index = 0;
       for (final Object o : MultiValue.getMultiValueIterable(iRight, false)) {
+        final ConstantOperandConversion conversion = itemConversion(itemConversions, index++);
         empty = false;
         if (iLeft == null || o == null) {
           sawNull = true;
           continue;
         }
-        if (equalsEitherWay(iLeft, o, convertOperand))
+        if (equalsEitherWay(iLeft, o, convertOperand, conversion, database))
           return Boolean.TRUE;
         if (isNullSubQueryRow(o)) {
           sawNull = true;
@@ -367,7 +523,7 @@ public class InCondition extends BooleanExpression {
           final Object item = MultiValue.getFirstValue(iLeft);
           if (item instanceof Result result && result.getPropertyNames().size() == 1) {
             final Object propValue = result.getProperty(result.getPropertyNames().iterator().next());
-            if (QueryOperatorEquals.equals(propValue, o))
+            if (QueryOperatorEquals.equals(database, propValue, o, null))
               return Boolean.TRUE;
           }
         }
@@ -381,13 +537,15 @@ public class InCondition extends BooleanExpression {
       // placeholder) failed the cast to Object[] this arm used to make (issue #10721)
       boolean sawNull = false;
       boolean empty = true;
+      int index = 0;
       for (final Object o : MultiValue.getMultiValueIterable(iRight)) {
+        final ConstantOperandConversion conversion = itemConversion(itemConversions, index++);
         empty = false;
         if (iLeft == null || o == null) {
           sawNull = true;
           continue;
         }
-        if (equalsEitherWay(iLeft, o, convertOperand))
+        if (equalsEitherWay(iLeft, o, convertOperand, conversion, database))
           return Boolean.TRUE;
         if (isNullSubQueryRow(o))
           sawNull = true;
@@ -408,7 +566,8 @@ public class InCondition extends BooleanExpression {
         }
         // A sub-query row is a Result: equals() compares its first property, converting either way inside comparesValues()/valueEquals(),
         // except for a record property on the left, which is not converted (#8913)
-        if (convertOperand ? QueryOperatorEquals.equals(iLeft, o) : QueryOperatorEquals.equals(iLeft, subQueryRowScalar(o)))
+        if (convertOperand ? QueryOperatorEquals.equals(database, iLeft, o, null)
+            : QueryOperatorEquals.equalsAgainstConstant(database, iLeft, subQueryRowScalar(o), null))
           return Boolean.TRUE;
         if (isNullSubQueryRow(o))
           sawNull = true;
@@ -422,7 +581,7 @@ public class InCondition extends BooleanExpression {
     // value), so a Long matches an Integer, two BigDecimals of different scale match, and a Date matches the stored DATETIME (#9030)
     if (iLeft == null)
       return null;
-    return equalsEitherWay(iLeft, iRight, convertOperand) ? Boolean.TRUE : Boolean.FALSE;
+    return equalsEitherWay(iLeft, iRight, convertOperand, itemConversion(itemConversions, 0), database) ? Boolean.TRUE : Boolean.FALSE;
   }
 
   public void toString(final Map<String, Object> params, final StringBuilder builder) {
@@ -494,7 +653,20 @@ public class InCondition extends BooleanExpression {
 
   @Override
   protected SimpleNode[] getCacheableElements() {
-    return new SimpleNode[] { left, rightStatement, rightMathExpression };
+    return new SimpleNode[] { left, rightStatement, rightMathExpression, right };
+  }
+
+  /**
+   * {@code rightMathExpression} is a {@link MathExpression}, whose split may come back as an {@link Expression} (an aggregate
+   * read back under its alias), so it is replaced here before the inherited walk splits the other operands (issue #14846).
+   */
+  @Override
+  protected void splitOperandsForAggregation(final AggregateProjectionSplit aggregateSplit, final CommandContext context) {
+    if (rightMathExpression != null && rightMathExpression.isAggregate(context)) {
+      final SimpleNode split = rightMathExpression.splitForAggregation(aggregateSplit, context);
+      rightMathExpression = split instanceof Expression expression ? expression.mathExpression : (MathExpression) split;
+    }
+    super.splitOperandsForAggregation(aggregateSplit, context);
   }
 
   public Expression getLeft() {
@@ -505,7 +677,7 @@ public class InCondition extends BooleanExpression {
     this.left = left;
   }
 
-  public SelectStatement getRightStatement() {
+  public Statement getRightStatement() {
     return rightStatement;
   }
 
@@ -525,6 +697,39 @@ public class InCondition extends BooleanExpression {
     this.rightMathExpression = rightMathExpression;
   }
 
+  /**
+   * Whether a BY ITEM index holds an entry for every value of the right side: it holds one per ITEM of the list, so a value that is
+   * itself a list or a map (`tags IN [['a']]`, which the scan matches against the whole list) has none, and the lookup would lose the
+   * rows the scan answers. The decision reads the values, so a plan made for one binding is not reused for another (issue #15219).
+   * Only literals and bound parameters are read at plan time: any other expression (a function call) would be invoked once more than
+   * the query asks, and could answer another shape when the lookup evaluates it, so the index is not used for it (issue #6179).
+   */
+  private boolean everyValueIsAnItemKey(final IndexSearchInfo info) {
+    if (rightParam == null && !rightMathExpression.isLiteral(true))
+      return false;
+    if (rightParam != null || !rightMathExpression.isLiteral())
+      info.setPlanDependsOnValue();
+    final Object values = evaluateRight((Result) null, info.getContext());
+    if (values instanceof Collection<?> collection) {
+      for (final Object value : collection)
+        if (!isItemKey(value))
+          return false;
+      return true;
+    }
+    if (MultiValue.isSequenceArray(values)) {
+      for (int i = 0, length = Array.getLength(values); i < length; i++)
+        if (!isItemKey(Array.get(values, i)))
+          return false;
+      return true;
+    }
+    // a one-shot iterator would be consumed here, before the lookup reads it
+    return !(values instanceof Iterator<?> || values instanceof Iterable<?>) && isItemKey(values);
+  }
+
+  private static boolean isItemKey(final Object value) {
+    return !(value instanceof Collection<?> || value instanceof Map<?, ?> || MultiValue.isSequenceArray(value));
+  }
+
   public boolean isIndexAware(final IndexSearchInfo info) {
     // A NOT IN has no negated-cursor counterpart in FetchFromIndexStep: every branch below builds a cursor
     // over the values that DO match, not their complement, so treating a `not` condition as index-aware here
@@ -539,10 +744,9 @@ public class InCondition extends BooleanExpression {
     // Handle normal syntax: field IN [values]
     if (left.isBaseIdentifier()) {
       if (info.getField().equals(left.getDefaultAlias().getStringValue())) {
-        if (rightMathExpression != null) {
-          return rightMathExpression.isEarlyCalculated(info.getContext());
-        } else
-          return rightParam != null;
+        final boolean resolvable = rightMathExpression != null ? rightMathExpression.isEarlyCalculated(info.getContext()) : rightParam != null;
+        // everyValueIsAnItemKey reads the values, so it also marks the plan as valid for this binding only
+        return resolvable && (!info.isIndexByItem() || everyValueIsAnItemKey(info));
       }
     }
 

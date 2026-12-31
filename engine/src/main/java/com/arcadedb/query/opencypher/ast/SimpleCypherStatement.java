@@ -21,13 +21,17 @@ package com.arcadedb.query.opencypher.ast;
 import com.arcadedb.function.CypherBuiltinFunctions;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
+import com.arcadedb.query.OperationType;
+import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
 
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Simple implementation of CypherStatement for Phase 1.
@@ -55,13 +59,19 @@ public class SimpleCypherStatement implements CypherStatement {
   private final boolean            hasMerge;
   private final boolean            hasDelete;
   private final boolean            hasRemove;
+  private final boolean            hasUnresolvedFunctionCall;
   private final boolean            readOnly;
   private final boolean            hasVariableLengthPath;
+  private final List<NodePattern> nodesWithRowIndependentLabels;
+  private final boolean labelsOfTheRun;
   private final boolean            hasUnwindBeforeMatch;
   private final boolean            hasWithBeforeMatch;
   private final boolean            hasSubquery;
   private final boolean            hasWriteBeforeMatch;
   private final boolean            hasFinishClause;
+
+  // Set by the parser before the statement is handed out, see getTextLength()
+  private int textLength;
 
   private volatile CypherReferencedVariables referencedVariables;
   private volatile CypherStatement           countPushDownForm;
@@ -161,18 +171,96 @@ public class SimpleCypherStatement implements CypherStatement {
     final boolean hasForeach = this.clausesInOrder.stream().anyMatch(c -> c.getType() == ClauseEntry.ClauseType.FOREACH);
     final boolean writeSubquery = anyWriteSubquery(this.clausesInOrder);
     final boolean writeProcedureCall = anyWriteProcedureCall(this.callClauses);
-    final boolean unresolvedFunctionCall = anyUnresolvedFunctionCall(this);
+    this.hasUnresolvedFunctionCall = anyUnresolvedFunctionCall(this);
     this.readOnly = !hasCreate && !hasMerge && !hasDelete && !hasRemove && !hasForeach
-        && (setClause == null || setClause.isEmpty()) && !writeSubquery && !writeProcedureCall && !unresolvedFunctionCall;
+        && (setClause == null || setClause.isEmpty()) && !writeSubquery && !writeProcedureCall && !hasUnresolvedFunctionCall;
 
     // Pre-compute flags used by CypherExecutionPlan.execute() to avoid repeated clause scanning
     this.hasVariableLengthPath = computeHasVariableLengthPath();
+    this.nodesWithRowIndependentLabels = computeNodesWithRowIndependentLabels();
+    this.labelsOfTheRun = computeHasLabelsOfTheRun();
     this.hasUnwindBeforeMatch = computeHasClauseBeforeMatch(ClauseEntry.ClauseType.UNWIND);
     this.hasWithBeforeMatch = computeHasClauseBeforeMatch(ClauseEntry.ClauseType.WITH);
     this.hasSubquery = computeHasSubquery();
     this.hasWriteBeforeMatch = computeHasWriteBeforeMatch();
     this.hasFinishClause = this.clausesInOrder.stream()
         .anyMatch(c -> c.getType() == ClauseEntry.ClauseType.FINISH);
+  }
+
+  private List<NodePattern> computeNodesWithRowIndependentLabels() {
+    List<NodePattern> found = null;
+    for (final MatchClause matchClause : matchClauses)
+      if (matchClause.hasPathPatterns())
+        for (final PathPattern path : matchClause.getPathPatterns())
+          for (final NodePattern node : path.getNodes())
+            if (node.hasDynamicLabels() && hasRowIndependentLabels(node)) {
+              if (found == null)
+                found = new ArrayList<>(2);
+              found.add(node);
+            }
+    return found == null ? List.of() : found;
+  }
+
+  private static boolean hasRowIndependentLabels(final NodePattern node) {
+    for (final Expression label : node.getDynamicLabels())
+      if (!RowIndependentValues.isRowIndependent(label) || callsUnresolvedFunction(label) || readsTheClock(label))
+        return false;
+    return true;
+  }
+
+  private boolean computeHasLabelsOfTheRun() {
+    for (final MatchClause matchClause : matchClauses)
+      if (matchClause.hasPathPatterns())
+        for (final PathPattern path : matchClause.getPathPatterns())
+          for (final NodePattern node : path.getNodes())
+            if (node.hasDynamicLabels() && !hasRowIndependentLabels(node) && readsNoVariable(node.getDynamicLabels()))
+              return true;
+    return false;
+  }
+
+  private static boolean readsNoVariable(final List<Expression> expressions) {
+    for (final Expression expression : expressions) {
+      final CypherReferencedVariables read = CypherReferencedVariables.of(expression);
+      if (!read.isComplete() || !read.getNames().isEmpty())
+        return false;
+    }
+    return true;
+  }
+
+  /**
+   * Whether the expression may read the clock of the statement, which starts when the statement runs and not when it is planned. The
+   * temporal functions do when a part of the instant is not given, so a call of any of them counts.
+   */
+  private static boolean readsTheClock(final Expression expression) {
+    final boolean[] found = new boolean[1];
+    CypherExpressionWalker.walk(expression, new CypherExpressionWalker.Visitor() {
+      @Override
+      public void visit(final Expression node) {
+        if (node instanceof FunctionCallExpression call)
+          found[0] |= isTemporalFunction(call.getFunctionName());
+      }
+    });
+    return found[0];
+  }
+
+  private static boolean isTemporalFunction(final String functionName) {
+    final String name = functionName.toLowerCase(Locale.ROOT);
+    final int dot = name.indexOf('.');
+    return switch (dot < 0 ? name : name.substring(0, dot)) {
+      case "date", "time", "zoned_time", "localtime", "local_time", "datetime", "zoned_datetime", "localdatetime", "local_datetime",
+          "timestamp" -> true;
+      default -> false;
+    };
+  }
+
+  @Override
+  public boolean hasLabelsOfTheRun() {
+    return labelsOfTheRun;
+  }
+
+  @Override
+  public List<NodePattern> getNodesWithRowIndependentLabels() {
+    return nodesWithRowIndependentLabels;
   }
 
   private boolean computeHasWriteBeforeMatch() {
@@ -374,6 +462,16 @@ public class SimpleCypherStatement implements CypherStatement {
     return detector.found;
   }
 
+  /**
+   * The same question for one expression that belongs to no clause, such as the {@code WHEN} condition of a conditional query:
+   * true when it calls a function whose write-or-not status cannot be confirmed ({@link #isConfirmedPureFunctionName}).
+   */
+  static boolean callsUnresolvedFunction(final Expression expression) {
+    final UnresolvedFunctionCallDetector detector = new UnresolvedFunctionCallDetector();
+    CypherExpressionWalker.walk(expression, detector);
+    return detector.found;
+  }
+
   private static final class UnresolvedFunctionCallDetector implements CypherExpressionWalker.Visitor {
     private boolean found = false;
 
@@ -390,6 +488,11 @@ public class SimpleCypherStatement implements CypherStatement {
   @Override
   public boolean isReadOnly() {
     return readOnly;
+  }
+
+  @Override
+  public boolean hasUnconfirmedFunctionCall() {
+    return hasUnresolvedFunctionCall;
   }
 
   /**
@@ -412,6 +515,90 @@ public class SimpleCypherStatement implements CypherStatement {
         return true;
     }
     return false;
+  }
+
+  /**
+   * Every kind of write this statement can run, read from the whole clause tree and not only from the top-level flags: a
+   * {@code CALL { ... }} subquery and a {@code FOREACH} body are walked, nested ones included, because the statement runs what
+   * is written in them whatever the outer clauses are. The same sources that make {@link #isReadOnly()} false are all covered,
+   * so a statement that is not read-only never declares less than it does. The top-level flags are read besides the clauses
+   * in order because a statement built by one of the shorter constructors carries no clause list.
+   * <p>
+   * A write procedure, and a call of a function that may run a body of its own, cannot be narrowed to one kind of write: they
+   * count as every data write, unless the procedure declares what a call runs ({@link CypherProcedure#collectWriteOperations}:
+   * {@code apoc.do.when} declares the types of the statements it runs). A schema-changing procedure is a schema change, as its SQL
+   * statement is (issue #11438).
+   */
+  @Override
+  public void collectWriteOperations(final Set<OperationType> operations) {
+    if (hasCreate)
+      operations.add(OperationType.CREATE);
+    if (hasMerge) {
+      operations.add(OperationType.CREATE);
+      operations.add(OperationType.UPDATE);
+    }
+    if (hasDelete)
+      operations.add(OperationType.DELETE);
+    if (hasRemove || hasSet())
+      operations.add(OperationType.UPDATE);
+    collectWriteOperations(clausesInOrder, operations);
+    for (final CallClause call : callClauses)
+      collectProcedureCallOperations(call, operations);
+    if (hasUnresolvedFunctionCall)
+      addEveryDataWrite(operations);
+  }
+
+  private static void collectWriteOperations(final List<ClauseEntry> entries, final Set<OperationType> operations) {
+    for (final ClauseEntry entry : entries) {
+      switch (entry.getType()) {
+      case CREATE -> operations.add(OperationType.CREATE);
+      case MERGE -> {
+        operations.add(OperationType.CREATE);
+        operations.add(OperationType.UPDATE);
+      }
+      case SET -> {
+        if (!entry.<SetClause>getTypedClause().isEmpty())
+          operations.add(OperationType.UPDATE);
+      }
+      case REMOVE -> operations.add(OperationType.UPDATE);
+      case DELETE -> operations.add(OperationType.DELETE);
+      case FOREACH -> collectWriteOperations(entry.<ForeachClause>getTypedClause().getInnerClauses(), operations);
+      case SUBQUERY -> collectSubqueryOperations(entry.<SubqueryClause>getTypedClause().getInnerStatement(), operations);
+      default -> {
+        // The remaining clauses read, or are the CALL ones, which the instance method asks one by one
+      }
+      }
+    }
+  }
+
+  private static void collectSubqueryOperations(final CypherStatement inner, final Set<OperationType> operations) {
+    if (inner == null)
+      return;
+    final Set<OperationType> innerOperations = EnumSet.noneOf(OperationType.class);
+    inner.collectWriteOperations(innerOperations);
+    // A body that writes (it makes the outer statement not read-only) never declares less than one kind of write
+    if (innerOperations.isEmpty() && !inner.isReadOnly())
+      addEveryDataWrite(innerOperations);
+    operations.addAll(innerOperations);
+  }
+
+  private static void collectProcedureCallOperations(final CallClause call, final Set<OperationType> operations) {
+    final CypherProcedure procedure = call.resolveProcedure();
+    if (procedure != null && procedure.isSchemaProcedure())
+      operations.add(OperationType.SCHEMA);
+    else if (isWriteProcedureCall(call)) {
+      if (procedure != null)
+        // The procedure says what this call runs: one that runs a statement of its own declares that statement's types
+        procedure.collectWriteOperations(call.getArguments(), operations);
+      else
+        addEveryDataWrite(operations);
+    }
+  }
+
+  static void addEveryDataWrite(final Set<OperationType> operations) {
+    operations.add(OperationType.CREATE);
+    operations.add(OperationType.UPDATE);
+    operations.add(OperationType.DELETE);
   }
 
   @Override
@@ -575,5 +762,16 @@ public class SimpleCypherStatement implements CypherStatement {
 
   public String getOriginalQuery() {
     return originalQuery;
+  }
+
+  /** The characters of the text this statement was parsed from, the part of the query it is when it is a subquery body. */
+  public int getTextLength() {
+    return textLength > 0 ? textLength : originalQuery != null ? originalQuery.length() : 0;
+  }
+
+  /** Records {@link #getTextLength()}. Called while the statement is built only. */
+  public SimpleCypherStatement withTextLength(final int textLength) {
+    this.textLength = textLength;
+    return this;
   }
 }

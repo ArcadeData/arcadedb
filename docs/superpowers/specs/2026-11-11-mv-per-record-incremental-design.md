@@ -208,8 +208,10 @@ path.
 - Views created before this change are not upgraded at open (that would be a schema change at open time, which a follower
   must not make). They keep the full pass until altered as above.
 - `ALTER` away from INCREMENTAL keeps the link, the index and the flag (call made while writing the design): dropping them
-  is a second schema change for no gain, and a later ALTER back is then free. Its full passes use the matching pass of
-  section 6.
+  is a second schema change for no gain, and a later ALTER back needs no new link or index. It still runs one full pass
+  (matching, section 6): the view missed every commit while it was not INCREMENTAL, and a delta pass only re-reads the
+  records a later commit reports. As on the upgrade, that pass runs under the schema write lock, so no source commit lands
+  before the listeners are registered: the ALTER takes as long as a `REFRESH`. Its full passes use the matching pass of section 6.
 - The ALTER path that rebuilds the view object (`LocalSchema`, `copyWithRefreshMode`, around the `registerListeners` call
   for the replacement view) carries the `perRecord` flag and invalidates the derived-query cache.
 

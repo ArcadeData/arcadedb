@@ -38,6 +38,7 @@ import org.antlr.v4.runtime.Vocabulary;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -340,6 +341,82 @@ class StatementRenderingTest {
       }
       assertThat(value("SELECT 5L AS x")).isInstanceOf(Long.class);
       assertThat(render(render("SELECT 5L AS x"))).isEqualTo("SELECT 5L AS x");
+    }
+
+    /**
+     * Regression for #11507: a floating point literal past the range of its type parses to an infinity, which rendered as the bare
+     * word {@code Infinity}. The grammar reads that word as an identifier, so the rendering parsed back to a property reference
+     * whose value is null. It renders as an overflowing literal of the same type instead.
+     */
+    @Test
+    void anOverflowingFloatingPointLiteralKeepsItsValueThroughTheRendering() {
+      final List<String> queries = List.of("SELECT 1e400 AS x", "SELECT 1.0e309D AS x", "SELECT -1e400 AS x", "SELECT 1e39F AS x",
+          "SELECT -1e39F AS x", "SELECT 1e999999999 AS x", "SELECT -1e999999999 AS x",
+          // controls: finite literals and an underflow to zero are untouched
+          "SELECT 1.5 AS x", "SELECT 1.5F AS x", "SELECT 1e-999999999 AS x");
+      for (final String query : queries) {
+        final String rendered = render(query);
+        assertThat(rendered).as("'%s'", query).doesNotContainIgnoringCase("infinity");
+        assertThat(parse(rendered)).as("'%s' rendered as '%s'", query, rendered).isEqualTo(parse(query));
+        assertThat(render(rendered)).as("'%s' rendered as '%s'", query, rendered).isEqualTo(rendered);
+
+        final Object before = value(query);
+        final Object after = value(rendered);
+        assertThat(before).as("'%s'", query).isNotNull();
+        assertThat(after).as("'%s' rendered as '%s'", query, rendered).isEqualTo(before);
+        assertThat(after.getClass()).as("'%s' rendered as '%s'", query, rendered).isEqualTo(before.getClass());
+      }
+      assertThat(render("SELECT 1e400 AS x")).isEqualTo("SELECT 1e999 AS x");
+      assertThat(render("SELECT -1e400 AS x")).isEqualTo("SELECT -1e999 AS x");
+      assertThat(render("SELECT 1e39F AS x")).isEqualTo("SELECT 1e999F AS x");
+      assertThat(render("SELECT -1e39F AS x")).isEqualTo("SELECT -1e999F AS x");
+      assertThat(value("SELECT 1e400 AS x")).isEqualTo(Double.POSITIVE_INFINITY);
+      assertThat(value("SELECT -1e39F AS x")).isEqualTo(Float.NEGATIVE_INFINITY);
+    }
+
+    /** #11507: an infinite parameter inlined by the rendering has the same problem as a literal, and the same answer. */
+    @Test
+    void anInfiniteParameterKeepsItsValueThroughTheRendering() {
+      final Map<String, Object> params = new HashMap<>();
+      for (final Object infinity : List.of(Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY,
+          Float.NEGATIVE_INFINITY)) {
+        params.put("0", infinity);
+        params.put("p", infinity);
+        for (final String query : List.of("SELECT ? AS x", "SELECT :p AS x")) {
+          final StringBuilder builder = new StringBuilder();
+          parse(query).toString(params, builder);
+          final String rendered = builder.toString();
+          assertThat(rendered).as("'%s' with %s", query, infinity).doesNotContainIgnoringCase("infinity");
+          final Object after = value(rendered);
+          assertThat(after).as("'%s' with %s rendered as '%s'", query, infinity, rendered).isEqualTo(infinity);
+          assertThat(after.getClass()).as("'%s' with %s rendered as '%s'", query, infinity, rendered).isEqualTo(infinity.getClass());
+        }
+      }
+    }
+
+    /** #11507: CREATE MATERIALIZED VIEW stores the rendering of its SELECT, so an overflowing literal must not become null. */
+    @Test
+    void aMaterializedViewOverAnOverflowingLiteralHoldsTheNumber() {
+      database.getSchema().createDocumentType("T");
+      database.transaction(() -> database.newDocument("T").set("id", 1).save());
+
+      database.command("sql", "CREATE MATERIALIZED VIEW mvinf AS SELECT id, 1e400 AS pos, -1e400 AS neg, 1e39F AS f FROM T");
+      assertThat(database.getSchema().getMaterializedView("mvinf").getQuery()).doesNotContainIgnoringCase("infinity");
+      assertViewHoldsInfinities();
+
+      // the stored text is what a reopen reads back
+      reopenDatabase();
+      database.command("sql", "REFRESH MATERIALIZED VIEW mvinf");
+      assertViewHoldsInfinities();
+    }
+
+    private void assertViewHoldsInfinities() {
+      try (final ResultSet rs = database.query("sql", "SELECT pos, neg, f FROM mvinf")) {
+        final Result row = rs.next();
+        assertThat(row.<Object>getProperty("pos")).isEqualTo(Double.POSITIVE_INFINITY);
+        assertThat(row.<Object>getProperty("neg")).isEqualTo(Double.NEGATIVE_INFINITY);
+        assertThat(row.<Object>getProperty("f")).isEqualTo(Float.POSITIVE_INFINITY);
+      }
     }
 
     @Test

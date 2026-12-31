@@ -44,15 +44,36 @@ const (
 	httpPort     = "2480"
 	boltPort     = "7687"
 
+	beerInContainer = "/tmp/OpenBeer.gz"
+)
+
+var (
 	// baseJavaOpts is shared by the plain container here and the TLS containers
 	// in tls_test.go (which append their own arcadedb.bolt.ssl/arcadedb.ssl.*
 	// sysprops). It matches the e2e-python/e2e-csharp fixtures: root password,
 	// the imported OpenBeer dataset seeded as the "beer" database, and the Bolt
 	// plugin enabled.
 	baseJavaOpts = "-Darcadedb.server.rootPassword=" + rootPassword + " " +
-		"-Darcadedb.server.defaultDatabases=beer[root]{import:https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz} " +
+		"-Darcadedb.server.defaultDatabases=beer[root]{import:" + beerDatasetURL() + "} " +
 		"-Darcadedb.server.plugins=BoltProtocolPlugin"
 )
+
+// localBeerDataset is the copy of the OpenBeer dataset CI downloads once for all the
+// e2e suites, or "" when there is none and the server downloads it while it starts.
+func localBeerDataset() string {
+	dataset := os.Getenv("ARCADEDB_E2E_DATASET")
+	if strings.TrimSpace(dataset) == "" {
+		return ""
+	}
+	return dataset
+}
+
+func beerDatasetURL() string {
+	if localBeerDataset() != "" {
+		return "file://" + beerInContainer
+	}
+	return "https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz"
+}
 
 // httpClient carries a timeout so a hung server fails the seeding/readiness
 // calls promptly instead of stalling the whole suite until the go test deadline.
@@ -118,6 +139,9 @@ func startArcade(javaOpts, image string, startupTimeout time.Duration) (*arcadeC
 			WithPort(httpPort + "/tcp").
 			WithStatusCodeMatcher(func(status int) bool { return status == http.StatusNoContent }).
 			WithStartupTimeout(startupTimeout),
+	}
+	if dataset := localBeerDataset(); dataset != "" {
+		req.Files = []testcontainers.ContainerFile{{HostFilePath: dataset, ContainerFilePath: beerInContainer, FileMode: 0o644}}
 	}
 	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: req,

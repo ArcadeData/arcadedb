@@ -515,7 +515,12 @@ class MongoDBToSqlTranslatorParamsTest {
     assertThat(new MongoProjection(new Document("a", 0)).isInclusion()).isFalse();
     assertThat(new MongoProjection(new Document("a", 1).append("_id", 0)).isInclusion()).isTrue();
     assertThat(new MongoProjection(new Document("a", 0).append("_id", 1)).isInclusion()).isFalse();
-    assertThatThrownBy(() -> new MongoProjection(new Document("a", 1).append("b", 0))).isInstanceOf(IllegalArgumentException.class);
+    // the refusal names the kind of the first field (issue #14384)
+    assertThatThrownBy(() -> new MongoProjection(new Document("a", 1).append("b", 0))).hasMessageContaining(
+        "Cannot do exclusion on field b in inclusion projection");
+    assertThatThrownBy(() -> new MongoProjection(new Document("a", 0).append("b", 1))).hasMessageContaining(
+        "Cannot do inclusion on field b in exclusion projection");
+    assertThatThrownBy(() -> new MongoProjection(new Document("a", "$b"))).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> new MongoProjection(new Document("a", new Document("$slice", 1)))).isInstanceOf(IllegalArgumentException.class);
     // a path and one below it collide, in either order (issue #12072)
     assertThatThrownBy(() -> new MongoProjection(new Document("a", 1).append("a.b", 1))).hasMessageContaining("Path collision at a.b");

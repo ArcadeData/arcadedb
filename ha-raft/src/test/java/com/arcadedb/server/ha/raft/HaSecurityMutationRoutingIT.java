@@ -35,7 +35,6 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.Base64;
 import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
@@ -440,12 +439,12 @@ class HaSecurityMutationRoutingIT extends SharedClusterRaftHATest {
   /**
    * Issue #8370, from {@code Issue8370SecurityManagerUserMutationsLeaderOnlyIT}.
    * <p>
-   * The door the issue names: a JS function body reaches {@code database.getSecurity().createUser(...)}, and an
-   * idempotent {@code SELECT} calling it on a follower is executed there, not forwarded. It must be refused.
+   * A JS function body calls {@code database.getSecurity().createUser(...)}, and an idempotent {@code SELECT} calling the
+   * function on a follower is executed there, not forwarded. A script reaches no member of the security manager, on any node.
    */
   @Test
   @Timeout(180)
-  void hostCodeOnAFollowerCannotMutateTheUserDocument() {
+  void hostCodeCannotMutateTheUserDocument() {
     final int leader = findLeaderIndex();
     assertThat(leader).as("a Raft leader must be elected").isGreaterThanOrEqualTo(0);
     final int follower = firstFollowerOf(leader);
@@ -459,26 +458,19 @@ class HaSecurityMutationRoutingIT extends SharedClusterRaftHATest {
         assertThat(getServer(follower).getDatabaseForOperator(getDatabaseName()).getSchema().hasFunctionLibrary("lib8370"))
             .as("the function must reach the follower").isTrue());
 
-    assertThatThrownBy(() -> {
-      try (final ResultSet rs = getServer(follower).getDatabaseForOperator(getDatabaseName())
-          .query("sql", "SELECT `lib8370.mint`() AS r")) {
-        rs.next();
-      }
-    }).as("host code on a follower must not mutate the user document").satisfies(e ->
-        assertThat(messageChainOf(e)).contains("must run on the cluster leader"));
+    for (final int node : new int[] { follower, leader })
+      assertThatThrownBy(() -> {
+        try (final ResultSet rs = getServer(node).getDatabaseForOperator(getDatabaseName())
+            .query("sql", "SELECT `lib8370.mint`() AS r")) {
+          rs.next();
+        }
+      }).as("host code on server %d must not mutate the user document", node)
+          // The member does not exist for the script
+          .satisfies(e -> assertThat(messageChainOf(e)).contains("createUser"));
 
     for (int i = 0; i < getServerCount(); i++)
       assertThat(getServer(i).getSecurity().existsUser(user)).as("server %d must not hold the refused user", i)
           .isFalse();
-
-    // Control: the same host code on the leader succeeds and replicates.
-    try (final ResultSet rs = getServer(leader).getDatabaseForOperator(getDatabaseName())
-        .query("sql", "SELECT `lib8370.mint`() AS r")) {
-      rs.next();
-    }
-    awaitUserOnEveryServer(user, true);
-    getServer(leader).getSecurity().dropUser(user);
-    awaitUserOnEveryServer(user, false);
   }
 
   // ------------------------------------------------------------------ compare-and-set verdict on a follower (#7559)
@@ -553,15 +545,6 @@ class HaSecurityMutationRoutingIT extends SharedClusterRaftHATest {
     assertThat(response.body()).as("%s refusal must say why", route).contains("already forwarded");
   }
 
-  private void awaitOnEveryServer(final Predicate<ServerSecurity> condition, final String what) {
-    await().alias(what).atMost(30, TimeUnit.SECONDS).until(() -> {
-      for (int i = 0; i < getServerCount(); i++)
-        if (!condition.test(getServer(i).getSecurity()))
-          return false;
-      return true;
-    });
-  }
-
   /** #7380 and #8370: waits until every node holds the user, or until none does. */
   private void awaitUserOnEveryServer(final String user, final boolean present) {
     await().atMost(30, TimeUnit.SECONDS).pollInterval(100, TimeUnit.MILLISECONDS).untilAsserted(() -> {
@@ -577,7 +560,7 @@ class HaSecurityMutationRoutingIT extends SharedClusterRaftHATest {
    */
   private boolean canLogIn(final int serverIndex, final String user, final String password) throws Exception {
     return send(serverIndex, "POST", "/api/v1/login", null,
-        b -> b.header("Authorization", basic(user, password))).statusCode() == 200;
+        b -> b.header("Authorization", basicAuthorization(user, password))).statusCode() == 200;
   }
 
   private String passwordHashOn(final int serverIndex, final String name) {
@@ -587,7 +570,7 @@ class HaSecurityMutationRoutingIT extends SharedClusterRaftHATest {
   private HttpResponse<String> asRoot(final int serverIndex, final String method, final String path,
       final String body) throws Exception {
     return send(serverIndex, method, path, body,
-        b -> b.header("Authorization", basic("root", BaseGraphServerTest.DEFAULT_PASSWORD_FOR_TESTS)));
+        b -> b.header("Authorization", basicAuthorization("root", BaseGraphServerTest.DEFAULT_PASSWORD_FOR_TESTS)));
   }
 
   /**
@@ -615,10 +598,6 @@ class HaSecurityMutationRoutingIT extends SharedClusterRaftHATest {
     } else
       builder.method(method, HttpRequest.BodyPublishers.noBody());
     return HTTP.send(builder.build(), HttpResponse.BodyHandlers.ofString());
-  }
-
-  private static String basic(final String user, final String password) {
-    return "Basic " + Base64.getEncoder().encodeToString((user + ":" + password).getBytes(StandardCharsets.UTF_8));
   }
 
   // ------------------------------------------------------------------ helpers of #8370

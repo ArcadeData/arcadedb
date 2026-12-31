@@ -19,10 +19,13 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.InternalExecutionPlan;
 
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -43,24 +46,26 @@ public class ExecutionPlanCache {
   private final DatabaseInternal                   db;
   private final Map<String, InternalExecutionPlan> map;
   private int                                      mapSize;
+  // the characters of the keys of the map, bounded by LiteralParameterizer.MAX_CACHED_TEXT_TOTAL
+  private long                                     textTotal;
   /**
    * How many times this cache has been invalidated. A counter rather than a timestamp (#8635): a plan built in the same
    * millisecond as the invalidation before it - routine right after a schema change - was refused by the
    * millisecond-granular comparison this replaces, although it was planned against the new schema.
    */
   private volatile long                               invalidationEpoch = 0;
+  // how many plans were taken from the cache and how many were stored, so a test can tell a statement planned once from one
+  // planned every time. Diagnostic only: updated under the lock get() and put() already hold, nothing reads them on a query path
+  private long                                        hits;
+  private long                                        puts;
 
   /**
    * @param size the size of the cache
    */
   public ExecutionPlanCache(final DatabaseInternal db, final int size) {
     this.db = db;
-    this.mapSize = size;
-    this.map = new LinkedHashMap<>(size) {
-      protected boolean removeEldestEntry(final Map.Entry<String, InternalExecutionPlan> eldest) {
-        return super.size() > mapSize;
-      }
-    };
+    this.mapSize = Math.max(0, size);
+    this.map = new LinkedHashMap<>(mapSize);
   }
 
   /**
@@ -80,6 +85,13 @@ public class ExecutionPlanCache {
   }
 
   /**
+   * @return how many plans the cache holds
+   */
+  public synchronized int size() {
+    return map.size();
+  }
+
+  /**
    * returns an already prepared SQL execution plan, taking it from the cache if it exists or creating a new one if it doesn't
    *
    * @param statement the SQL statement
@@ -87,14 +99,34 @@ public class ExecutionPlanCache {
    *
    * @return a statement executor from the cache
    */
-  public synchronized ExecutionPlan get(final String statement, final CommandContext context) {
-    //LRU
-    InternalExecutionPlan result = map.remove(statement);
-    if (result != null) {
-      map.put(statement, result);
-      result = result.copy(context);
+  public ExecutionPlan get(final String statement, final CommandContext context) {
+    if (isBypassed())
+      return null;
+
+    final InternalExecutionPlan cached;
+    InternalExecutionPlan result = null;
+    synchronized (this) {
+      //LRU
+      cached = map.remove(statement);
+      if (cached != null) {
+        map.put(statement, cached);
+        result = cached.copy(context);
+        hits++;
+      }
     }
 
+    // Checked outside the lock: it can read the database, under the database's own lock, which a DDL can hold while it
+    // invalidates this cache. A plan no longer valid is planned again by the caller (issue #14905): it is not a hit, and it
+    // leaves the cache, unless another thread replaced it meanwhile, so no later execution copies and checks it again even
+    // when the new plan cannot be cached
+    if (result != null && !result.isStillValid(context)) {
+      synchronized (this) {
+        hits--;
+        if (map.remove(statement, cached))
+          textTotal -= statement.length();
+      }
+      return null;
+    }
     return result;
   }
 
@@ -112,18 +144,56 @@ public class ExecutionPlanCache {
    *                      of cached if a concurrent DDL invalidated the cache since, as the plan may have been built
    *                      against stale schema/index state
    */
-  public synchronized void put(final String statement, final ExecutionPlan plan, final long planningEpoch) {
+  public void put(final String statement, final ExecutionPlan plan, final long planningEpoch) {
+    // asked outside the lock: it reads the schema, whose lock a DDL can hold while it invalidates this cache
+    if (!isBypassed())
+      store(statement, plan, planningEpoch);
+  }
+
+  private synchronized void store(final String statement, final ExecutionPlan plan, final long planningEpoch) {
+    if (statement.length() > LiteralParameterizer.MAX_CACHED_TEXT_LENGTH
+        || statement.length() > LiteralParameterizer.MAX_CACHED_TEXT_TOTAL)
+      // a plan grows with its statement: one of a long statement is built for its execution only
+      return;
     if (invalidationEpoch != planningEpoch)
       // a DDL invalidated the cache after planning started: the plan may reference a dropped/renamed bucket or
       // index (or be missing a new one), so it must not be cached
       return;
     InternalExecutionPlan internal = (InternalExecutionPlan) plan;
     internal = internal.copy(null);
-    map.put(statement, internal);
+    if (map.put(statement, internal) == null)
+      textTotal += statement.length();
+    puts++;
+
+    while (map.size() > mapSize || textTotal > LiteralParameterizer.MAX_CACHED_TEXT_TOTAL) {
+      final Iterator<String> eldest = map.keySet().iterator();
+      textTotal -= eldest.next().length();
+      eldest.remove();
+    }
+  }
+
+  /**
+   * Whether the transaction of the calling thread neither takes plans from the cache nor leaves any there: an index is hidden from it
+   * (issue #14689), which the plans of the others can read and its own do not.
+   */
+  public boolean isBypassed() {
+    final TransactionContext tx = db.getTransactionIfExists();
+    return tx != null && tx.hidesAnyIndex();
+  }
+
+  /** How many times a plan was taken from the cache since it was created. */
+  public synchronized long getHitCount() {
+    return hits;
+  }
+
+  /** How many plans were stored in the cache since it was created: a statement planned once adds one, however often it runs. */
+  public synchronized long getPutCount() {
+    return puts;
   }
 
   public synchronized void invalidate() {
     map.clear();
+    textTotal = 0;
     ++invalidationEpoch;
   }
 
@@ -132,7 +202,7 @@ public class ExecutionPlanCache {
    * what a setting read at planning time is baked into, and the size itself is a database setting.
    */
   public synchronized void resize(final int size) {
-    mapSize = size;
+    mapSize = Math.max(0, size);
     invalidate();
   }
 

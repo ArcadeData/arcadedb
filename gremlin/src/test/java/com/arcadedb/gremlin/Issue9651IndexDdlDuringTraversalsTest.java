@@ -124,6 +124,40 @@ class Issue9651IndexDdlDuringTraversalsTest {
   }
 
   /**
+   * An index another session creates after the transaction wrote to the type misses what it wrote until the commit (issue #14689): the
+   * type is scanned instead, also by a traversal compiled against the index of that name dropped meanwhile.
+   */
+  @Test
+  void anIndexCreatedAfterTheTransactionWroteIsNotRead() throws Exception {
+    final BasicDatabase database = graph.getDatabase();
+    database.getSchema().getType("T").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "a");
+    database.begin();
+    database.newVertex("T").set("a", 99).save();
+    final var compiled = graph.traversal().V().hasLabel("T").has("a", 99).count();
+    compiled.asAdmin().applyStrategies();
+    assertThat(compiled.asAdmin().getSteps().stream().anyMatch(s -> s instanceof ArcadeFilterByIndexStep)).isTrue();
+
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread otherSession = new Thread(() -> {
+      try {
+        database.getSchema().dropIndex("T[a]");
+        database.getSchema().getType("T").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "a");
+      } catch (final Throwable t) {
+        failure.set(t);
+      }
+    });
+    otherSession.start();
+    otherSession.join();
+    assertThat(failure.get()).isNull();
+
+    assertThat(compiled.next()).isEqualTo(1L);
+    assertThat(graph.traversal().V().hasLabel("T").has("a", 99).count().next()).isEqualTo(1L);
+    assertThat(graph.traversal().V().hasLabel("T").has("a", P.gt(50)).count().next()).isEqualTo(1L);
+    database.commit();
+    assertThat(graph.traversal().V().hasLabel("T").has("a", 99).count().next()).isEqualTo(1L);
+  }
+
+  /**
    * Past {@link ArcadeFilterByIndexStep#MAX_TRACKED_CANDIDATES} the scan stops remembering what it emitted, so an index lost
    * after that point fails the traversal with a retryable error rather than answering short or repeating candidates.
    */

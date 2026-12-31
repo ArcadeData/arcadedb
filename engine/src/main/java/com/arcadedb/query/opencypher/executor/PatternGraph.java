@@ -58,7 +58,7 @@ import java.util.Objects;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-final class PatternGraph {
+public final class PatternGraph {
   private final List<NodePattern>     nodes;
   private final int[]                 edgeFrom;
   private final int[]                 edgeTo;
@@ -270,12 +270,32 @@ final class PatternGraph {
     return new PathPattern(nodes.get(from), forward ? edges[e] : flipped(edges[e]), nodes.get(forward ? edgeTo[e] : edgeFrom[e]));
   }
 
-  private static PathPattern reversed(final PathPattern chain) {
+  /** The chain read from its last node: nodes in reverse order, every relationship read from its other end. */
+  public static PathPattern reversed(final PathPattern chain) {
     final List<NodePattern> chainNodes = new ArrayList<>(chain.getNodes());
     Collections.reverse(chainNodes);
     final List<RelationshipPattern> chainRelationships = new ArrayList<>(chain.getRelationshipCount());
     for (int i = chain.getRelationshipCount() - 1; i >= 0; i--)
       chainRelationships.add(flipped(chain.getRelationship(i)));
+    return new PathPattern(chainNodes, chainRelationships);
+  }
+
+  /**
+   * The chain walked from its node {@code start}: back to the first node, then from {@code start} again on to the last one. The hop that goes
+   * on, the one of index {@code start}, does not leave from the node before it in the answer. From the last node it is {@link #reversed}.
+   */
+  public static PathPattern walkedFrom(final PathPattern chain, final int start) {
+    final List<NodePattern> chainNodes = new ArrayList<>(chain.getNodeCount());
+    final List<RelationshipPattern> chainRelationships = new ArrayList<>(chain.getRelationshipCount());
+    chainNodes.add(chain.getNode(start));
+    for (int i = start - 1; i >= 0; i--) {
+      chainRelationships.add(flipped(chain.getRelationship(i)));
+      chainNodes.add(chain.getNode(i));
+    }
+    for (int i = start; i < chain.getRelationshipCount(); i++) {
+      chainRelationships.add(chain.getRelationship(i));
+      chainNodes.add(chain.getNode(i + 1));
+    }
     return new PathPattern(chainNodes, chainRelationships);
   }
 

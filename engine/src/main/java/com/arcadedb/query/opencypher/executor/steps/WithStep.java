@@ -104,6 +104,8 @@ public class WithStep extends AbstractExecutionStep {
       private final OperationHeapLimit distinctLimit = withClause.isDistinct() ? distinctHeapLimit(context, "WITH DISTINCT") : null;
       private int skipped = 0;
       private int returned = 0;
+      // The failure of a row met after others were projected into the buffer: raised once those are consumed (issue #13683)
+      private RuntimeException pendingFailure;
 
       @Override
       public boolean hasNext() {
@@ -111,8 +113,23 @@ public class WithStep extends AbstractExecutionStep {
           return true;
         }
 
+        if (pendingFailure != null) {
+          final RuntimeException failure = pendingFailure;
+          pendingFailure = null;
+          finish();
+          throw failure;
+        }
+
         if (finished) {
           return false;
+        }
+
+        // The input is asked from this frame, not from under fetchMore() and fillBuffer(): a chain of WITH clauses nests one pull
+        // per clause, so what is on that path is on the thread's stack once per clause. Without SKIP and LIMIT only, where
+        // fetchMore() asks the input before anything else; with them it may not ask it at all
+        if (withClause.getSkip() == null && withClause.getLimit() == null) {
+          openInput();
+          prevResults.hasNext();
         }
 
         // Fetch more results
@@ -128,11 +145,7 @@ public class WithStep extends AbstractExecutionStep {
         return buffer.get(bufferIndex++);
       }
 
-      private void fetchMore(final int n) {
-        buffer.clear();
-        bufferIndex = 0;
-
-        // Initialize prevResults on first call
+      private void openInput() {
         if (prevResults == null) {
           if (hasPrevious) {
             prevResults = prev.syncPull(context, nRecords);
@@ -161,6 +174,13 @@ public class WithStep extends AbstractExecutionStep {
             };
           }
         }
+      }
+
+      private void fetchMore(final int n) {
+        buffer.clear();
+        bufferIndex = 0;
+
+        openInput();
 
         // Evaluate SKIP/LIMIT expressions (only when not deferred to downstream)
         final Integer limit = !skipLimitDeferred && withClause.getLimit() != null
@@ -182,7 +202,29 @@ public class WithStep extends AbstractExecutionStep {
           return;
         }
 
-        // Fetch up to n results from previous step
+        try {
+          fillBuffer(n, limit, skipVal);
+        } catch (final RuntimeException e) {
+          // The rows projected before the failing one are the consumer's first: the failure is raised when it reaches it, as a
+          // streaming executor does (issue #13683). A failure on the first row of the batch has nothing to hold back
+          if (buffer.isEmpty())
+            throw e;
+          pendingFailure = e;
+          return;
+        }
+
+        // Pulled one row at a time (a RowAtATimeStep after it, issue #13120), it does not look ahead for another row once it holds
+        // this one: the step before it can be one that buffers, and asking it pulls the next row through the write before it, which
+        // would run for that row before the clause after this WITH has written for the current one (issue #14476). The next
+        // call finds out when there is none, as it does for a row the WHERE refused
+        final boolean exhausted = (n > 1 || buffer.isEmpty()) && !prevResults.hasNext();
+        if (exhausted || (limit != null && returned >= limit)) {
+          finish();
+        }
+      }
+
+      /** Projects up to {@code n} rows of the previous step into the buffer, under the WHERE, DISTINCT, SKIP and LIMIT. */
+      private void fillBuffer(final int n, final Integer limit, final Integer skipVal) {
         while (buffer.size() < n && prevResults.hasNext()) {
           if (limit != null && returned >= limit)
             break;
@@ -262,10 +304,6 @@ public class WithStep extends AbstractExecutionStep {
             if (context.isProfiling())
               cost += System.nanoTime() - begin;
           }
-        }
-
-        if (!prevResults.hasNext() || (limit != null && returned >= limit)) {
-          finish();
         }
       }
 

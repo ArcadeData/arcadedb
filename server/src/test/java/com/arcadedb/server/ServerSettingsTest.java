@@ -152,7 +152,8 @@ class ServerSettingsTest {
       final HttpResponse<String> response = executeServerCommand("set server setting arcadedb.server.mode production");
 
       assertThat(response.statusCode()).isEqualTo(400);
-      assertThat(response.body()).contains(ServerSettingVetoTestPlugin.REFUSAL);
+      // The refusal is the error label, not only the detail production mode conceals (issue #15046)
+      assertThat(new JSONObject(response.body()).getString("error")).isEqualTo(ServerSettingVetoTestPlugin.REFUSAL);
       assertThat(getServer(0).getMode()).isEqualTo(before);
       assertThat(getServer(0).isProductionMode()).isFalse();
       assertThat(getServer(0).getOperatorSettingSource(GlobalConfiguration.SERVER_MODE.getKey()))
@@ -222,6 +223,42 @@ class ServerSettingsTest {
 
       assertThat(getServer(0).getMode()).isEqualTo(before);
       assertThat(getServer(0).getOperatorSettingSource(GlobalConfiguration.SERVER_MODE.getKey())).isNull();
+    }
+
+    /**
+     * Issue #15046: a positive request body limit below {@link ArcadeDBServer#MIN_HTTP_BODY_CONTENT_MAX_SIZE} is refused by the
+     * server itself, ahead of the plugins, whatever {@link Number} the surface coerced the value to. Nothing is stored or
+     * marked.
+     */
+    @Test
+    void storeOperatorSettingRefusesABodyLimitTooSmallForTheCommandThatSetsItBack() {
+      final GlobalConfiguration setting = GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE;
+      final long before = getServer(0).getConfiguration().getValueAsLong(setting);
+
+      for (final Number refused : new Number[] { 1L, 1, ArcadeDBServer.MIN_HTTP_BODY_CONTENT_MAX_SIZE - 1 })
+        assertThatThrownBy(() -> getServer(0).storeOperatorSetting(setting, refused))
+            .isInstanceOf(ServerSettingRefusedException.class)
+            .hasMessageContaining(setting.getKey())
+            .hasMessageContaining(String.valueOf(ArcadeDBServer.MIN_HTTP_BODY_CONTENT_MAX_SIZE));
+
+      assertThat(getServer(0).getConfiguration().getValueAsLong(setting)).isEqualTo(before);
+      assertThat(getServer(0).getOperatorSettingSource(setting.getKey())).isNull();
+      assertThat(plugin().getChanges()).as("the server refuses before the plugins are asked").isEmpty();
+    }
+
+    @Test
+    void storeOperatorSettingAcceptsTheSmallestBodyLimitAndTheUnlimitedValues() {
+      final GlobalConfiguration setting = GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE;
+      final ContextConfiguration configuration = getServer(0).getConfiguration();
+      final long before = configuration.getValueAsLong(setting);
+      try {
+        for (final long accepted : new long[] { ArcadeDBServer.MIN_HTTP_BODY_CONTENT_MAX_SIZE, 0L, -1L }) {
+          getServer(0).storeOperatorSetting(setting, accepted);
+          assertThat(configuration.getValueAsLong(setting)).isEqualTo(accepted);
+        }
+      } finally {
+        configuration.setValue(setting, before);
+      }
     }
 
     @Test
@@ -353,6 +390,46 @@ class ServerSettingsTest {
       final FakeArcadeDBServer server = FakeArcadeDBServer.create();
       server.on("getDatabaseForOperator", args -> Objects.equals(args[0], DB_NAME) ? database : null);
       return new ServerControlPlane(server);
+    }
+  }
+
+  // Regression: #12817 set database setting refuses a txWalFlush outside 0..2
+  /**
+   * Issue #12817: {@code set database setting <db> arcadedb.txWalFlush 7} stored the value unchecked, and with it in the database's
+   * configuration every write failed, as did the open and the drop. The setting's allow-list refuses it in
+   * {@link GlobalConfiguration#coerceFromAdminCommand(Object)}, which this writer shares with ALTER DATABASE; the
+   * {@link IllegalArgumentException} is the HTTP 400 and the gRPC {@code INVALID_ARGUMENT}.
+   */
+  @Nested
+  class DatabaseSettingAllowList {
+    @RegisterExtension
+    final ServedDatabases served = new ServedDatabases();
+
+    private static final String DB_NAME = "set12817db";
+
+    @Test
+    void aWalFlushOutsideTheThreeFlushModesIsRefusedAndNothingIsStored() throws Exception {
+      final ServerDatabase database = served.open(DB_NAME);
+      final FakeArcadeDBServer server = FakeArcadeDBServer.create();
+      server.on("getDatabaseForOperator", args -> Objects.equals(args[0], DB_NAME) ? database : null);
+      final ServerControlPlane controlPlane = new ServerControlPlane(server);
+      final String key = GlobalConfiguration.TX_WAL_FLUSH.getKey();
+
+      for (final String value : new String[] { "-1", "3", "7" })
+        assertThatThrownBy(() -> controlPlane.setDatabaseSetting(DB_NAME, key, value))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining(key)
+            .hasMessageContaining("Allowed values are");
+
+      assertThat(database.getConfiguration().hasValue(key)).isFalse();
+      final File configurationFile = new File(database.getDatabasePath(), "configuration.json");
+      assertThat(!configurationFile.exists() || !FileUtils.readFileAsString(configurationFile).contains("txWalFlush"))
+          .as("a refused value must not reach configuration.json").isTrue();
+      database.command("sql", "CREATE DOCUMENT TYPE W").close();
+      database.transaction(() -> database.newDocument("W").set("x", 1).save());
+
+      controlPlane.setDatabaseSetting(DB_NAME, key, "2");
+      assertThat(database.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_WAL_FLUSH)).isEqualTo(2);
     }
   }
 }

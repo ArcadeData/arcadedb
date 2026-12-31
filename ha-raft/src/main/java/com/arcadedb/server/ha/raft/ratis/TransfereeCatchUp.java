@@ -39,7 +39,7 @@ import java.util.logging.Level;
  * completes the majority for the leader's last data entry D, {@code LeaderStateImpl.onFollowerSuccessAppendEntries}
  * queues the commit update and then, synchronously, has {@code TransferLeadership} send {@code StartLeaderElection}
  * with {@code lastEntry = D}. The commit that follows appends a commit-index metadata entry D+1
- * ({@code raft.server.log.metadata.enabled}, on by default). If D+1 reaches the other follower before the target's
+ * ({@code raft.server.log.log-metadata.enabled}, on by default). If D+1 reaches the other follower before the target's
  * vote request does, both voters hold a longer log than the candidate, reject it, and the ex-leader has already
  * stepped down on the higher term: nobody campaigns until an election timer fires, 5-10 s with the default
  * {@code arcadedb.ha.electionTimeoutMin/Max}.
@@ -54,9 +54,9 @@ import java.util.logging.Level;
  * committed, or is the log's first entry (whose commit Ratis never records in a metadata entry) goes straight through,
  * and so does anything this gate fails to read.
  * <p>
- * Commit-index metadata stays enabled. Disabling it would remove the entry the race needs, but it would also change
- * what a restarted node applies before it hears from a leader, and {@code BootstrapElection}'s first-formation gate
- * reads that very commit index.
+ * A cluster that turns commit-index metadata off ({@code arcadedb.ha.raftLogMetadata}) has no D+1 and no race. The gate
+ * stays on there: the entry is written by whichever node leads, whose value this node does not know, and waiting for one
+ * that never comes costs at most {@link #APPENDED_AFTER_COMMIT_GRACE_MS} of a transfer.
  * <p>
  * Drop this class, and its call in {@link GuardedRaftServer#wrap}, once an Apache Ratis release
  * samples the transfer's {@code lastEntry} after the commit update.

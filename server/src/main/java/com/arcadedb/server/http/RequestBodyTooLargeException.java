@@ -18,10 +18,11 @@
  */
 package com.arcadedb.server.http;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.server.ServerException;
 
 /**
- * Thrown when a request body that declared a {@code Content-Encoding} expands past
+ * Thrown when the parsed form of a JSON request does not fit the heap budget, or when a request body that declared a {@code Content-Encoding} expands past
  * {@code arcadedb.server.httpBodyContentDecompressedMaxSize} (issue #8084). Mapped to HTTP 413 by the request
  * handler, the same way {@link ResultSetTooLargeException} is on the way out.
  * <p>
@@ -38,11 +39,22 @@ import com.arcadedb.server.ServerException;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class RequestBodyTooLargeException extends ServerException {
-  private final long maxSize;
+  private final long                maxSize;
+  private final GlobalConfiguration setting;
 
   public RequestBodyTooLargeException(final String message, final long maxSize) {
+    this(message, maxSize, GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_DECOMPRESSED_MAX_SIZE);
+  }
+
+  public RequestBodyTooLargeException(final String message, final long maxSize, final GlobalConfiguration setting) {
     super(message);
     this.maxSize = maxSize;
+    this.setting = setting;
+  }
+
+  /** The setting that holds the ceiling. */
+  public GlobalConfiguration getSetting() {
+    return setting;
   }
 
   /**

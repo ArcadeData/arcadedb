@@ -1109,7 +1109,7 @@ public class ClusterAlerts {
               + "or a token revoked while it was away may still be good here.")
           .put("recommendation", (status.armed()
               ? "Re-run 'connect cluster' or re-POST /api/v1/cluster/peer for this node to reissue the seed, "
-              : "Restart this node or re-POST it to /api/v1/cluster/peer on any member to ask the leader again, ")
+              : "Restart this node or re-POST it to /api/v1/cluster/peer on any other member to ask the leader again, ")
               + "or reissue the change. Raise arcadedb.ha.securityConvergenceReadinessTimeout to hold readiness longer.");
     else
       alert.put("severity", SEVERITY_WARNING)
@@ -1118,8 +1118,8 @@ public class ClusterAlerts {
               + "until it does, or until arcadedb.ha.securityConvergenceReadinessTimeout expires and the node reports "
               + "READY while enforcing its own copies.")
           .put("recommendation", "Nothing to do while it converges. If it does not, the leader has not seeded this node: "
-              + (status.armed() ? "re-POST it to /api/v1/cluster/peer on any member." :
-              "restart it, or re-POST it to /api/v1/cluster/peer on any member, to ask the leader again."));
+              + (status.armed() ? "re-POST it to /api/v1/cluster/peer on any other member." :
+              "restart it, or re-POST it to /api/v1/cluster/peer on any other member, to ask the leader again."));
     alert.put("details", new JSONObject()
         .put("unconvergedDocuments", namesArray(status.unconvergedDocuments()))
         .put("armed", status.armed())
@@ -1177,10 +1177,12 @@ public class ClusterAlerts {
         .put("severity", SEVERITY_CRITICAL)
         .put("title", "Database(s) kept a local copy the cluster never adopted")
         .put("message", "At first cluster formation this node held " + diverged.size() + " database(s) fresher than "
-            + "the cluster's chosen bootstrap baseline, so they were kept instead of being reinstalled from the "
-            + "leader. Their file ids were assigned by an independent history and are out of step with every other "
-            + "peer: a later replicated schema change that reuses one of them fails and forces a full resync of the "
-            + "database. The copies are otherwise intact - nothing has been lost.")
+            + "the cluster's chosen bootstrap baseline, or that it could not compare with it because a committed page "
+            + "was not in its file yet (issue #15924), so they were kept instead of being reinstalled from the "
+            + "leader. Unless a later check finds them equal to the leader's, their file ids were assigned by an "
+            + "independent history and are out of step with every other peer: a later replicated schema change that "
+            + "reuses one of them fails and forces a full resync of the database. The copies are otherwise intact - "
+            + "nothing has been lost.")
         .put("recommendation", "Decide which copy the cluster should keep. To preserve this node's data, stop the "
             + "cluster, copy its database directory to every peer and restart. To discard it and adopt the leader's "
             + "copy, run POST /api/v1/cluster/resync/{database} on this node.")

@@ -31,6 +31,11 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.SQLFunction;
 import com.arcadedb.query.sql.executor.SQLFunctionFiltered;
 import com.arcadedb.query.sql.executor.SQLMethod;
+import com.arcadedb.query.sql.method.DefaultSQLMethodFactory;
+import com.arcadedb.query.sql.method.collection.SQLMethodField;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsRecord;
+import com.arcadedb.query.sql.method.misc.SQLMethodExclude;
+import com.arcadedb.query.sql.method.misc.SQLMethodInclude;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.utility.FileUtils;
@@ -56,10 +61,22 @@ public class MethodCall extends SimpleNode {
   /** The steps from a vertex to its edges, whose parameters are edge types. */
   private static final Set<String> VERTEX_TO_EDGE_METHODS = Set.of("oute", "ine", "bothe");
 
+  /**
+   * The methods that, applied to a record by its RID, load the record and read it, and answer the same for the RID and for the record
+   * itself: an edge endpoint they are applied to is handed over as its vertex (issue #15596, see {@link Modifier#readsVertex}). A
+   * method that answers something of the RID ({@code asString()}, {@code type()}, {@code asRID()}), or that reads a record and
+   * answers something else when none is there ({@code size()}), is not one.
+   */
+  private static final Set<String> RECORD_READING_METHODS = Set.of(SQLMethodField.NAME, SQLMethodInclude.NAME, SQLMethodExclude.NAME,
+      SQLMethodAsRecord.NAME);
+
   public Identifier       methodName;
   public List<Expression> params = new ArrayList<Expression>();
 
   private Boolean calculatedIsGraph = null;
+  // DERIVED FROM THE NAME ON FIRST USE; TRANSIENT SO THE AST INSPECTOR DOES NOT WALK IT
+  private transient Boolean calculatedReadsRecord;
+  private String  lowerCaseName     = null;
 
   public MethodCall() {
   }
@@ -95,10 +112,19 @@ public class MethodCall extends SimpleNode {
       final Iterable<Identifiable> iPossibleResults) {
     final List<Object> paramValues = new ArrayList<Object>();
     Object val = context.getVariable("current");
+    // Asked what the call reads with no record (issue #13423), its arguments are read from no row: not from the implicit $current (in a
+    // sub-query, the row of the enclosing statement), not from a receiver that is a record, and before a null receiver ends the call,
+    // since evaluated per record they are read from the record. Only arguments read it, so a call with none pays nothing for the question
+    final boolean probing = !params.isEmpty() && SuffixIdentifier.probesEveryRead(context);
+    if (probing) {
+      val = null;
+      for (final Expression expr : params)
+        paramValues.add(expr.execute((Identifiable) null, context));
+    }
     if (val == null && targetObjects == null) {
       return null;
     }
-    for (final Expression expr : params) {
+    for (final Expression expr : probing ? List.<Expression>of() : params) {
       if (val instanceof Identifiable identifiable) {
         paramValues.add(expr.execute(identifiable, context));
       } else if (val instanceof Result result) {
@@ -251,11 +277,42 @@ public class MethodCall extends SimpleNode {
     return true;
   }
 
+  /**
+   * Whether a statement holding this call can have its execution plan cached: a graph method always can, any other method when it
+   * declares itself {@link SQLMethod#isDeterministic() deterministic} and every argument is itself cacheable, as
+   * {@link FunctionCall#isCacheable()} decides for a function (#12466). Resolved against the registry the call is executed against,
+   * without invoking the method, so a name nothing answers is not cacheable.
+   */
   public boolean isCacheable() {
-    return isGraphFunction();
+    if (isGraphFunction())
+      return true;
+
+    if (!isDeterministicMethod())
+      return false;
+
+    for (final Expression param : params)
+      if (!param.isCacheable())
+        return false;
+
+    return true;
   }
 
-  private boolean isGraphFunction() {
+  /**
+   * The registry is asked on every call, not remembered per name as {@link FunctionCall} does: {@link DefaultSQLMethodFactory#register}
+   * is public and may replace a built-in, which a remembered answer would not see. Only the implementation the factory registered
+   * itself is trusted to say it is deterministic ({@link DefaultSQLMethodFactory#isBuiltInDeterministic}): a replacement or an added
+   * method is not cacheable, whatever it inherits. What IS remembered is the lower-cased name, which this check needs on every
+   * execution of a statement holding the call and which allocates a new string for every camel-cased method ({@code toUpperCase}).
+   */
+  private boolean isDeterministicMethod() {
+    String name = lowerCaseName;
+    if (name == null)
+      lowerCaseName = name = methodName.getStringValue().toLowerCase(Locale.ENGLISH);
+    return DefaultSQLMethodFactory.getInstance().isBuiltInDeterministic(name);
+  }
+
+  /** Whether the call walks the graph from the record it is applied to ({@code out()}, {@code inE()}, ...), so it reads that record. */
+  boolean isGraphFunction() {
     if (calculatedIsGraph != null)
       return calculatedIsGraph;
 
@@ -272,6 +329,16 @@ public class MethodCall extends SimpleNode {
       calculatedIsGraph = false;
 
     return calculatedIsGraph;
+  }
+
+  /** Whether the call loads and reads the record it is applied to: see {@link #RECORD_READING_METHODS}. */
+  boolean readsRecord() {
+    Boolean reads = calculatedReadsRecord;
+    if (reads == null) {
+      reads = RECORD_READING_METHODS.contains(methodName.getStringValue().toLowerCase(Locale.ENGLISH));
+      calculatedReadsRecord = reads;
+    }
+    return reads;
   }
 
   /**

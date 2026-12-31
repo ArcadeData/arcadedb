@@ -25,6 +25,7 @@ import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.NeedRetryException;
 import org.apache.ratis.protocol.ClientId;
 import org.apache.ratis.protocol.Message;
 import org.apache.ratis.protocol.RaftClientRequest;
@@ -64,6 +65,7 @@ class StaleSchemaTransactionRefusedTest {
   private LocalDatabase      otherDb;
   private ArcadeStateMachine stateMachine;
   private RID                counter;
+  private ClientId           localClient;
 
   @BeforeEach
   void setUp() {
@@ -74,6 +76,11 @@ class StaleSchemaTransactionRefusedTest {
       @Override
       DatabaseInternal databaseFor(final String databaseName) {
         return db.getName().equals(databaseName) ? db : otherDb.getName().equals(databaseName) ? otherDb : null;
+      }
+
+      @Override
+      ClientId localClientId() {
+        return localClient;
       }
     };
   }
@@ -171,6 +178,39 @@ class StaleSchemaTransactionRefusedTest {
         .isInstanceOf(ReplicatedSchemaConflictException.class);
   }
 
+  /**
+   * Issue #15660: this node's own entry is let in only for a commit still waiting for it, which a schema change waits for. One whose
+   * commit gave up and rolled back is not waited for, and Ratis can deliver its request after the schema change: it lacks the index
+   * entries of the change exactly as a replica's does.
+   */
+  // Regression for #15660: the late entry of a withdrawn leader commit is refused after a schema change, and during one
+  @Test
+  void anEntryOfThisNodeIsRefusedOnceItsCommitGaveUp() throws Exception {
+    localClient = ClientId.randomId();
+    final byte[] walData = prepareIncrement(db, counter);
+    final LocalCommit commit = new LocalCommit(db.getName(), CommittedEntryDecoding.peekWalTransactionId(walData), null, null, walData);
+    assertThat(stateMachine.registerLocalCommit(commit)).isTrue();
+    stateMachine.recordSchemaChangeApplied(db.getName(), 50L);
+
+    assertThat(stateMachine.startTransaction(request(localClient, db.getName(), walData, 40L, 1)).getException())
+        .as("its commit waits for it").isNull();
+    stateMachine.releaseReservedVersions(db.getName(), walData);
+
+    assertThat(stateMachine.withdrawLocalCommit(commit)).isTrue();
+    assertThat(stateMachine.startTransaction(request(localClient, db.getName(), walData, 40L, 2)).getException())
+        .isInstanceOf(ReplicatedSchemaConflictException.class);
+
+    // while the schema change runs its position is not recorded yet: the exclusive window refuses the entry
+    stateMachine.beginLeaderExclusive(db.getName(), 0);
+    try {
+      assertThat(stateMachine.startTransaction(request(localClient, db.getName(), walData, 60L, 3)).getException())
+          .isInstanceOf(NeedRetryException.class).hasMessageContaining("schema change");
+    } finally {
+      stateMachine.endLeaderExclusive(db.getName());
+    }
+    assertThat(stateMachine.reservedPageVersions(db.getName())).as("a refused entry reserves nothing").isZero();
+  }
+
   /** Which entries count: only the ones that change what a transaction is prepared against. */
   // Regression for #8686: a replica prepares its transaction against ITS schema.
   @Test
@@ -195,8 +235,13 @@ class StaleSchemaTransactionRefusedTest {
 
   private static RaftClientRequest request(final String databaseName, final byte[] walData, final long preparedAtIndex,
       final long callId) {
+    return request(ClientId.randomId(), databaseName, walData, preparedAtIndex, callId);
+  }
+
+  private static RaftClientRequest request(final ClientId clientId, final String databaseName, final byte[] walData,
+      final long preparedAtIndex, final long callId) {
     return RaftClientRequest.newBuilder()
-        .setClientId(ClientId.randomId())
+        .setClientId(clientId)
         .setServerId(RaftPeerId.valueOf("peer-0"))
         .setGroupId(RaftGroupId.randomId())
         .setCallId(callId)

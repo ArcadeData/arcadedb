@@ -39,15 +39,15 @@ public class LogicalExpression implements BooleanExpression {
   private final BooleanExpression right; // null for NOT
 
   /**
-   * Whether an operand runs a subquery or pattern match per row (see {@link ExpressionCost}). Fixed at construction: the
-   * tree is immutable, and the answer decides the operand order on every evaluation of every row.
+   * How much subquery or pattern traversal an operand runs per row (see {@link ExpressionCost}). Fixed at construction:
+   * the tree is immutable, and the answer decides the operand order on every evaluation of every row.
    */
-  private final boolean leftCostly;
-  private final boolean rightCostly;
+  private final int leftCost;
+  private final int rightCost;
 
   /**
-   * AND and OR are commutative, nulls included, so the operand order is free: the one that cannot run a subquery goes
-   * first and may make the other unnecessary (issue #9579).
+   * AND and OR are commutative, nulls included, so the operand order is free: the one that runs the least traversal goes
+   * first and may make the other unnecessary (issues #9579, #13191). Operands of the same rank keep the order written.
    */
   private final BooleanExpression first;
   private final BooleanExpression second;
@@ -56,9 +56,9 @@ public class LogicalExpression implements BooleanExpression {
     this.operator = operator;
     this.left = left;
     this.right = right;
-    this.leftCostly = ExpressionCost.isCostly(left);
-    this.rightCostly = ExpressionCost.isCostly(right);
-    final boolean swap = leftCostly && !rightCostly;
+    this.leftCost = ExpressionCost.of(left);
+    this.rightCost = ExpressionCost.of(right);
+    final boolean swap = leftCost > rightCost;
     this.first = swap ? right : left;
     this.second = swap ? left : right;
   }
@@ -84,10 +84,10 @@ public class LogicalExpression implements BooleanExpression {
   }
 
   /**
-   * True when this node evaluates a traversal-running operand, so an enclosing {@code AND}/{@code OR} knows to put it last.
+   * What this node can run at most, the two operands added up, so an enclosing {@code AND}/{@code OR} knows where to put it.
    */
-  boolean isCostly() {
-    return leftCostly || rightCostly;
+  int cost() {
+    return ExpressionCost.add(leftCost, rightCost);
   }
 
   private Object evaluateAnd(final Result result, final CommandContext context) {
@@ -160,5 +160,20 @@ public class LogicalExpression implements BooleanExpression {
 
   public BooleanExpression getRight() {
     return right;
+  }
+
+  /**
+   * The inequality {@code a <> b} of {@code NOT (a <> b)} (wrapped in any number of parentheses), or null for any other expression.
+   * The negation holds on exactly the rows where {@code a = b} does, and is null where that is null, so a seek of the equality finds
+   * every row the negation keeps (issue #12281). Allocates nothing: an input row asks it for every candidate set.
+   */
+  public ComparisonExpression getNegatedInequality() {
+    if (operator != Operator.NOT)
+      return null;
+    BooleanExpression negated = left;
+    while (negated instanceof BooleanWrapperExpression wrapper)
+      negated = wrapper.getBooleanExpression();
+    return negated instanceof ComparisonExpression comparison && comparison.getOperator() == ComparisonExpression.Operator.NOT_EQUALS
+        ? comparison : null;
   }
 }

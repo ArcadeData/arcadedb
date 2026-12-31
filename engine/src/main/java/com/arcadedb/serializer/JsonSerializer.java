@@ -23,6 +23,8 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DetachedDocument;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.EmbeddedDocument;
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Edge;
@@ -49,14 +51,18 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.serializer.json.NonFiniteNumbers;
 import com.arcadedb.utility.DateUtils;
+import com.google.gson.JsonElement;
 
 import java.lang.reflect.Array;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.OffsetTime;
 import java.time.ZonedDateTime;
+import java.time.temporal.ChronoField;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.Temporal;
+import java.time.temporal.TemporalAccessor;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -82,6 +88,9 @@ public class JsonSerializer {
   // the per-column @props hint is omitted for them; lossy types (LONG, FLOAT, SHORT, BYTE, DECIMAL, temporals, ...) keep it.
   private static final Set<Type> JSON_ROUND_TRIP_FAITHFUL_TYPES = EnumSet.of(Type.BOOLEAN, Type.INTEGER, Type.DOUBLE,
       Type.STRING);
+  // The compiled default, not the runtime value of the setting: only this exact shape is read back with a fraction it does not
+  // spell, by the built-in SQL-timestamp fallback of DateUtils (issue #14883)
+  private static final String    DEFAULT_DATE_TIME_FORMAT = (String) GlobalConfiguration.DATE_TIME_FORMAT.getDefValue();
 
   private boolean  useCollectionSize         = false;
   private boolean  includeVertexEdges        = true;
@@ -173,27 +182,42 @@ public class JsonSerializer {
   }
 
   public JSONObject serializeDocument(final Document document) {
+    return writeDocument(document, null);
+  }
+
+  /** {@link #serializeDocument(Document)}, counted against {@code budget} while it is built, which may stop it. */
+  public JSONObject serializeDocument(final Document document, final JsonEncodingBudget budget) {
+    if (budget != null)
+      budget.beginRow();
+    final JSONObject json = writeDocument(document, budget);
+    if (budget != null)
+      budget.end();
+    return json;
+  }
+
+  private JSONObject writeDocument(final Document document, final JsonEncodingBudget budget) {
     beginWriting(document);
     try {
-      return serializeDocumentContent(document);
+      return serializeDocumentContent(document, budget);
     } finally {
       endWriting();
     }
   }
 
   /** A document inside another value: its JSON, or its RID when it is already being written further up (issue #11850). */
-  private Object serializeNestedDocument(final Document document) {
+  private Object serializeNestedDocument(final Document document, final JsonEncodingBudget budget) {
     if (isBeingWritten(document)) {
       final String reference = referenceTo(document);
       return reference != null ? reference : JSONObject.NULL;
     }
-    return serializeDocument(document);
+    return writeDocument(document, budget);
   }
 
-  private JSONObject serializeDocumentContent(final Document document) {
+  private JSONObject serializeDocumentContent(final Document document, final JsonEncodingBudget budget) {
+    // null for a detached copy: its type still says each property's precision, and the configured patterns stand in for the schema's
     final Database database = document.getDatabase();
-    final String schemaDateTimeFormat = database.getSchema().getDateTimeFormat();
-    final String schemaDateFormat = database.getSchema().getDateFormat();
+    final String schemaDateTimeFormat = dateTimeFormatOf(database);
+    final String schemaDateFormat = dateFormatOf(database);
     // THE DATE SLOT CARRIES THE DATE PATTERN, as it does in serializeResult below. It used to carry the DATE-TIME
     // one, so the same column rendered differently through GET /document/{db}/{rid} than through a query - a
     // genuine DATE reaching this dispatch picked up a spurious 00:00:00 (issue #7638). What makes the change safe
@@ -210,12 +234,22 @@ public class JsonSerializer {
     if (typeName != null)
       object.put(TYPE_PROPERTY, typeName);
 
+    if (budget != null) {
+      // the object itself, then what a record carries besides its properties
+      budget.value(document);
+      budget.openRecord();
+      countRecordMembers(document, budget);
+    }
+
     final DocumentType type = document.getType();
     final Map<String, Object> documentAsMap = document.toMap();
+    final StringBuilder linkedTypes = includeTypeHints && isLinked(document) ? new StringBuilder() : null;
     for (final Map.Entry<String, Object> documentEntry : documentAsMap.entrySet()) {
       final String p = documentEntry.getKey();
+      if (budget != null)
+        budget.member(p);
       // Issue #7778: same dispatch as serializeResult(), so both paths render a property identically
-      Object value = serializeObject(database, documentEntry.getValue());
+      Object value = serializeObject(database, documentEntry.getValue(), budget);
 
       // Issue #4149: format temporals with the column's declared precision so DATETIME_MICROS /
       // DATETIME_NANOS / DATETIME_SECOND don't all collapse onto the schema-wide format string. Called for an
@@ -229,23 +263,80 @@ public class JsonSerializer {
       // LocalDateTime-to-Date conversion to UTC - so the old answer was the outlier: the same document read back
       // through GET /document/{db}/{rid} and through a query disagreed, and the document one moved with the
       // machine's time zone. Pinned by JsonTemporalSerializationTest.DateColumnPrecision#anUndeclaredDatePropertyIsAlsoUtcAnchored.
-      value = formatTemporalForPrecision(value, declaredType(type, p), schemaDateTimeFormat, schemaDateFormat);
+      final Type propertyType = declaredType(type, p);
+      value = formatTemporalForPrecision(value, propertyType, schemaDateTimeFormat, schemaDateFormat);
+      if (linkedTypes != null)
+        appendLinkedTypeHint(linkedTypes, p, propertyType, declaredElementType(type, p), documentEntry.getValue());
 
       object.put(p, value);
     }
 
-    setMetadata(document, object);
+    setMetadata(document, object, budget);
+    if (linkedTypes != null && !linkedTypes.isEmpty())
+      object.put(Property.PROPERTY_TYPES_PROPERTY, linkedTypes.toString());
+
+    if (budget != null)
+      budget.closeRecord();
 
     return object;
   }
 
+  /** Whether the record is of a linked database (issue #15819), whose schema the client does not have: its values need a hint each. */
+  private static boolean isLinked(final Document document) {
+    final RID identity = document.getIdentity();
+    return identity != null && RID.linkOf(identity.getBucketId()) > 0;
+  }
+
+  /** The hint of a property of such a record: its declared type, or the one of the value, unless JSON gives the value back as it is. */
+  private static void appendLinkedTypeHint(final StringBuilder hints, final String propertyName, final Type declared,
+      final Type declaredElement, final Object value) {
+    if (value == null)
+      return;
+    // a Set or any other Collection goes out as a JSON array, and getTypeByClass answers null for it
+    final Type type = declared != null ? declared : value instanceof Collection<?> ? Type.LIST : Type.getTypeByClass(value.getClass());
+    if (type == Type.LINK && value instanceof Document)
+      // WRITTEN AS AN OBJECT, NOT AS A RID: SEE carriesLinks()
+      return;
+    if (type != null && (!JSON_ROUND_TRIP_FAITHFUL_TYPES.contains(type) || isNonFiniteDouble(value)))
+      appendTypeHint(hints, propertyName, type, declaredElement, value);
+  }
+
+  /** The type the schema declares for the items of a LIST or MAP property, null when it says nothing of them or names an embedded type. */
+  private static Type declaredElementType(final DocumentType type, final String propertyName) {
+    final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
+    return property != null && property.getOfType() != null ? Type.getTypeByName(property.getOfType()) : null;
+  }
+
   public JSONObject serializeResult(final Database database, final Result result) {
-    final String schemaDateTimeFormat = database.getSchema().getDateTimeFormat();
-    final String schemaDateFormat = database.getSchema().getDateFormat();
+    return writeResult(database, result, null);
+  }
+
+  /**
+   * {@link #serializeResult(Database, Result)}, counted against {@code budget} while it is built, which may stop it.
+   */
+  public JSONObject serializeResult(final Database database, final Result result, final JsonEncodingBudget budget) {
+    if (budget != null)
+      budget.beginRow();
+    final JSONObject json = writeResult(database, result, budget);
+    if (budget != null)
+      budget.end();
+    return json;
+  }
+
+  private JSONObject writeResult(final Database database, final Result result, final JsonEncodingBudget budget) {
+    final String schemaDateTimeFormat = dateTimeFormatOf(database);
+    final String schemaDateFormat = dateFormatOf(database);
     final JSONObject object = new JSONObject().setDateFormat(schemaDateFormat)
         .setDateTimeFormat(schemaDateTimeFormat);
 
+    if (budget != null) {
+      // the row object itself: a row of a record with no properties takes heap too
+      budget.value(result);
+      budget.openRecord();
+    }
+
     DocumentType type = null;
+    boolean linked = false;
     if (result.isElement()) {
       final Document document = result.toElement();
       if (document.getIdentity() != null)
@@ -254,21 +345,30 @@ public class JsonSerializer {
       if (typeName != null)
         object.put(TYPE_PROPERTY, typeName);
 
-      setMetadata(document, object);
+      setMetadata(document, object, budget);
+      if (budget != null)
+        countRecordMembers(document, budget);
 
       type = document.getType();
+      linked = includeTypeHints && isLinked(document);
 
       if (result.getMetadata("_projectionName") != null) {
         final StringBuilder projectionTypes = includeTypeHints ? new StringBuilder() : null;
         for (final Map.Entry<String, Object> entry : document.toMap().entrySet()) {
+          if (budget != null)
+            budget.member(entry.getKey());
           // Issue #4149: keep precision-aware formatting on the projection branch too.
-          Object projValue = serializeObject(database, entry.getValue());
+          Object projValue = serializeObject(database, entry.getValue(), budget);
           // Undeclared properties go through it too (null type = the value's own precision), as in serializeDocument (#9005).
           final Type propertyType = declaredType(type, entry.getKey());
           // Issue #11016: same rule as an element row below - a property the schema does not declare and whose value is
           // non-finite needs a hint, or the client reads the marker string back as a String. Issue #12195: so does a link, or a
-          // list or map of links, which the client reads back as its "#12:0" text
-          if (projectionTypes != null && propertyType == null && (carriesNonFinite(entry.getValue()) || carriesLinks(entry.getValue()))) {
+          // list or map of links, which the client reads back as its "#12:0" text. Issue #12598: and so does a LIST or MAP
+          // declared with no element type
+          if (linked)
+            appendLinkedTypeHint(projectionTypes, entry.getKey(), propertyType, declaredElementType(type, entry.getKey()), entry.getValue());
+          else if (projectionTypes != null && schemaSaysNothingOfTheItems(type, entry.getKey(), propertyType)
+              && (carriesNonFinite(entry.getValue()) || carriesLinks(entry.getValue()))) {
             // a Set or any other Collection goes out as a JSON array, and getTypeByClass answers null for it
             final Type hintType = entry.getValue() instanceof Collection<?> ? Type.LIST : Type.getTypeByClass(entry.getValue().getClass());
             if (hintType != null)
@@ -279,6 +379,8 @@ public class JsonSerializer {
         }
         if (projectionTypes != null && !projectionTypes.isEmpty())
           object.put(Property.PROPERTY_TYPES_PROPERTY, projectionTypes.toString());
+        if (budget != null)
+          budget.closeRecord();
         return object;
       }
     }
@@ -308,7 +410,10 @@ public class JsonSerializer {
       // strips the time component off a computed timestamp, and a wrong @props hint (issue #7638).
       final Type schemaPropertyType = result.getPropertyType(propertyName);
 
-      if (includeTypeHints) {
+      if (linked)
+        appendLinkedTypeHint(propertyTypes, propertyName, schemaPropertyType,
+            schemaPropertyType != null ? declaredElementType(type, propertyName) : null, value);
+      else if (includeTypeHints) {
         final Type propertyType;
         if (schemaPropertyType != null)
           propertyType = schemaPropertyType;
@@ -322,9 +427,11 @@ public class JsonSerializer {
         // Issue #10905: an ELEMENT row takes its types from the schema on the client, so it carries a hint only for a
         // property the schema does not declare AND whose value (or collection elements) is non-finite: nothing else
         // tells the client the marker string stands for a number. Issue #12195: the same holds for a LINK, or a list or
-        // map of links, which goes out as its "#12:0" text and was read back by the remote client as a String. Every other
-        // element row keeps its shape.
-        final boolean hintElementRow = type != null && schemaPropertyType == null && (carriesNonFinite(value) || carriesLinks(value));
+        // map of links, which goes out as its "#12:0" text and was read back by the remote client as a String. Issue #12598:
+        // a LIST or MAP the schema declares with no element type says no more about its items than no declaration does.
+        // Every other element row keeps its shape.
+        final boolean hintElementRow = type != null && schemaSaysNothingOfTheItems(type, propertyName, schemaPropertyType)
+            && (carriesNonFinite(value) || carriesLinks(value));
         final boolean hint = propertyType != null && (type == null ?
             (!JSON_ROUND_TRIP_FAITHFUL_TYPES.contains(propertyType) || isNonFiniteDouble(value)) :
             hintElementRow);
@@ -332,7 +439,9 @@ public class JsonSerializer {
           appendTypeHint(propertyTypes, propertyName, propertyType, value);
       }
 
-      value = serializeObject(database, value);
+      if (budget != null)
+        budget.member(propertyName);
+      value = serializeObject(database, value, budget);
 
       // Issue #4149: format temporals with the column's declared precision so DATETIME_MICROS /
       // DATETIME_NANOS / DATETIME_SECOND keep their fractional digits even when the schema-wide
@@ -352,11 +461,35 @@ public class JsonSerializer {
     if (propertyTypes != null && !propertyTypes.isEmpty())
       object.put(Property.PROPERTY_TYPES_PROPERTY, propertyTypes.toString());
 
+    if (budget != null)
+      budget.closeRecord();
+
     return object;
+  }
+
+  /** The members written for a record besides its properties: {@code @rid}, {@code @type}, {@code @cat} and, for an edge or a vertex, {@code @in} and {@code @out}. */
+  private static void countRecordMembers(final Document document, final JsonEncodingBudget budget) {
+    budget.member(RID_PROPERTY);
+    budget.value(document.getIdentity());
+    budget.member(TYPE_PROPERTY);
+    budget.value(document.getTypeName());
+    budget.member(CAT_PROPERTY);
+    budget.value(CAT_PROPERTY);
+    if (document instanceof Vertex || document instanceof Edge) {
+      budget.member(IN_PROPERTY);
+      budget.value(null);
+      budget.member(OUT_PROPERTY);
+      budget.value(null);
+    }
   }
 
   private static void appendTypeHint(final StringBuilder propertyTypes, final String propertyName, final Type propertyType,
       final Object value) {
+    appendTypeHint(propertyTypes, propertyName, propertyType, null, value);
+  }
+
+  private static void appendTypeHint(final StringBuilder propertyTypes, final String propertyName, final Type propertyType,
+      final Type declaredElementType, final Object value) {
     if (!propertyTypes.isEmpty())
       propertyTypes.append(",");
     propertyTypes.append(propertyName).append(":").append(propertyType.getId());
@@ -375,7 +508,9 @@ public class JsonSerializer {
     else
       elements = null;
     if (elements != null) {
-      Type elementType = detectHomogeneousTemporalElementType(elements);
+      Type elementType = declaredElementType;
+      if (elementType == null)
+        elementType = detectHomogeneousTemporalElementType(elements);
       if (elementType == null)
         elementType = detectNonFiniteFloatingElementType(elements);
       if (elementType == null)
@@ -460,7 +595,7 @@ public class JsonSerializer {
   }
 
   private Object serializeCollection(final Database database, final Collection<?> value,
-                                     Class<? extends Document> entryType) {
+                                     final Class<? extends Document> entryType, final JsonEncodingBudget budget) {
     Object result = value;
     if (useCollectionSize) {
       result = value.size();
@@ -473,7 +608,7 @@ public class JsonSerializer {
         final JSONArray list = new JSONArray();
         final TemporalFormats formats = new TemporalFormats(database);
         for (final Object o : value)
-          list.put(formatNestedTemporal(serializeObject(database, o), formats));
+          list.put(formatNestedTemporal(serializeObject(database, o, budget), formats));
 
         result = list;
       }
@@ -493,15 +628,25 @@ public class JsonSerializer {
 
     private String dateTimeFormat() {
       if (dateTimeFormat == null)
-        dateTimeFormat = database.getSchema().getDateTimeFormat();
+        dateTimeFormat = dateTimeFormatOf(database);
       return dateTimeFormat;
     }
 
     private String dateFormat() {
       if (dateFormat == null)
-        dateFormat = database.getSchema().getDateFormat();
+        dateFormat = dateFormatOf(database);
       return dateFormat;
     }
+  }
+
+  /** The schema's date-time pattern, or the configured default for a value no database owns (a map literal of a query). */
+  private static String dateTimeFormatOf(final Database database) {
+    return database != null ? database.getSchema().getDateTimeFormat() : GlobalConfiguration.DATE_TIME_FORMAT.getValueAsString();
+  }
+
+  /** The schema's date pattern, or the configured default for a value no database owns. */
+  private static String dateFormatOf(final Database database) {
+    return database != null ? database.getSchema().getDateFormat() : GlobalConfiguration.DATE_FORMAT.getValueAsString();
   }
 
   /**
@@ -528,19 +673,25 @@ public class JsonSerializer {
   }
 
   private Object serializeIterator(final Database database, final Iterator<?> value,
-                                   final Class<? extends Document> entryType) {
+                                   final Class<? extends Document> entryType, final JsonEncodingBudget budget) {
     final List<Object> list = new ArrayList<>();
-    while (value.hasNext())
+    while (value.hasNext()) {
       list.add(value.next());
+      if (budget != null)
+        // the slot of the list, before what it holds is written
+        budget.value(null);
+    }
 
-    return serializeCollection(database, list, entryType);
+    return serializeCollection(database, list, entryType, budget);
   }
 
-  private Object serializeResultSet(final Database database, final ResultSet resultSet) {
+  private Object serializeResultSet(final Database database, final ResultSet resultSet, final JsonEncodingBudget budget) {
     final JSONArray array = new JSONArray();
     while (resultSet.hasNext()) {
       final Result row = resultSet.next();
-      array.put(serializeResult(database, row));
+      if (budget != null)
+        budget.value(row);
+      array.put(writeResult(database, row, budget));
     }
     return array;
   }
@@ -550,13 +701,19 @@ public class JsonSerializer {
    * and relationships are written whole whatever {@link #setUseCollectionSizeForEdges} says: that setting keeps a
    * vertex's edge lists from being dumped, while the relationships of a path are part of the value itself.
    */
-  private JSONObject serializePath(final TraversalPath path) {
+  private JSONObject serializePath(final TraversalPath path, final JsonEncodingBudget budget) {
     final JSONArray nodes = new JSONArray();
-    for (final Vertex vertex : path.getVertices())
-      nodes.put(serializeNestedDocument(vertex));
+    for (final Vertex vertex : path.getVertices()) {
+      if (budget != null)
+        budget.value(vertex);
+      nodes.put(serializeNestedDocument(vertex, budget));
+    }
     final JSONArray relationships = new JSONArray();
-    for (final Edge edge : path.getEdges())
-      relationships.put(serializeNestedDocument(edge));
+    for (final Edge edge : path.getEdges()) {
+      if (budget != null)
+        budget.value(edge);
+      relationships.put(serializeNestedDocument(edge, budget));
+    }
 
     final JSONObject json = new JSONObject();
     json.put(TraversalPath.TYPE_KEY, TraversalPath.PATH_TYPE);
@@ -566,16 +723,19 @@ public class JsonSerializer {
     return json;
   }
 
-  private Object serializeMap(final Database database, final Map<Object, Object> value) {
+  private Object serializeMap(final Database database, final Map<Object, Object> value, final JsonEncodingBudget budget) {
     final Object result;
     if (useCollectionSize) {
       result = value.size();
     } else {
-      final JSONObject map = new JSONObject().setDateFormat(database.getSchema().getDateFormat())
-          .setDateTimeFormat(database.getSchema().getDateTimeFormat());
+      final JSONObject map = new JSONObject().setDateFormat(dateFormatOf(database)).setDateTimeFormat(dateTimeFormatOf(database));
       final TemporalFormats formats = new TemporalFormats(database);
-      for (final Map.Entry<Object, Object> entry : value.entrySet())
-        map.put(String.valueOf(entry.getKey()), formatNestedTemporal(serializeObject(database, entry.getValue()), formats));
+      for (final Map.Entry<Object, Object> entry : value.entrySet()) {
+        final String name = String.valueOf(entry.getKey());
+        if (budget != null)
+          budget.entry(name);
+        map.put(name, formatNestedTemporal(serializeObject(database, entry.getValue(), budget), formats));
+      }
       result = map;
     }
     return result;
@@ -641,7 +801,7 @@ public class JsonSerializer {
    */
   public JSONObject serializeFacets(final Database database, final FacetResults facets) {
     // the engine hands the values over as a row of the property holds them: encoded here exactly as such a row's
-    final JSONObject json = facets.toJSON((value, type) -> serializeValue(database, value, type));
+    final JSONObject json = facets.toJSON((value, type) -> writeValue(database, value, type, null));
     if (includeTypeHints)
       for (final String alias : facets.aliases()) {
         final FacetResult result = facets.get(alias);
@@ -673,21 +833,50 @@ public class JsonSerializer {
   }
 
   /**
+   * One value as {@link #serializeResult} writes a column whose type is unknown: the JSON-ready form, with every temporal, nested
+   * ones included, formatted as the HTTP API sends it. A protocol that carries a record or a map as JSON text (the Postgres wire's
+   * json columns, issue #11958) renders it through here, so its dates do not become epoch numbers. {@code database} may be null for
+   * a value no database owns; the configured default patterns are used then.
+   */
+  public Object serializeValue(final Database database, final Object value) {
+    return writeValue(database, value, null, null);
+  }
+
+  /**
+   * {@link #serializeValue(Database, Object, JsonEncodingBudget)} for a value that is a part of the one {@code budget} is counting:
+   * it adds to what was counted since {@link JsonEncodingBudget#beginValue()} instead of starting over.
+   */
+  public Object serializeNestedValue(final Database database, final Object value, final JsonEncodingBudget budget) {
+    return writeValue(database, value, null, budget);
+  }
+
+  /** {@link #serializeValue(Database, Object)}, counted against {@code budget} while it is built, which may stop it. */
+  public Object serializeValue(final Database database, final Object value, final JsonEncodingBudget budget) {
+    if (budget != null)
+      budget.beginValue();
+    final Object json = writeValue(database, value, null, budget);
+    if (budget != null)
+      budget.end();
+    return json;
+  }
+
+  /**
    * One value as {@link #serializeResult} writes a column of {@code propertyType} (null when unknown): the JSON-ready form, a temporal
    * already formatted.
    */
-  private Object serializeValue(final Database database, final Object value, final Type propertyType) {
-    final Object serialized = formatTemporalForPrecision(serializeObject(database, value), propertyType,
-        database.getSchema().getDateTimeFormat(), database.getSchema().getDateFormat());
+  private Object writeValue(final Database database, final Object value, final Type propertyType,
+      final JsonEncodingBudget budget) {
+    final Object serialized = formatTemporalForPrecision(serializeObject(database, value, budget), propertyType,
+        dateTimeFormatOf(database), dateFormatOf(database));
     if (!(serialized instanceof Date || serialized instanceof Calendar || serialized instanceof Temporal))
       return serialized;
     // left for the date formats of the row's JSONObject: formatted by the same one here
-    final JSONObject row = new JSONObject().setDateFormat(database.getSchema().getDateFormat())
-        .setDateTimeFormat(database.getSchema().getDateTimeFormat()).put("v", serialized);
+    final JSONObject row = new JSONObject().setDateFormat(dateFormatOf(database)).setDateTimeFormat(dateTimeFormatOf(database))
+        .put("v", serialized);
     return row.get("v");
   }
 
-  private void setMetadata(final Document document, final JSONObject object) {
+  private void setMetadata(final Document document, final JSONObject object, final JsonEncodingBudget budget) {
     switch (document) {
       case DetachedDocument doc -> {
         final DocumentType docType = doc.getType();
@@ -708,12 +897,12 @@ public class JsonSerializer {
           } else {
             final JSONArray outEdges = new JSONArray();
             for (final Edge e : vertex.getEdges(Vertex.DIRECTION.OUT))
-              outEdges.put(e.getIdentity().toString());
+              outEdges.put(countedText(e.getIdentity().toString(), budget));
             object.put(OUT_PROPERTY, outEdges);
 
             final JSONArray inEdges = new JSONArray();
             for (final Edge e : vertex.getEdges(Vertex.DIRECTION.IN))
-              inEdges.put(e.getIdentity().toString());
+              inEdges.put(countedText(e.getIdentity().toString(), budget));
             object.put(IN_PROPERTY, inEdges);
           }
         }
@@ -726,6 +915,27 @@ public class JsonSerializer {
       case null, default -> object.put(CAT_PROPERTY, "d");
     }
 
+  }
+
+  static String countedText(final String text, final JsonEncodingBudget budget) {
+    if (budget != null)
+      budget.text(text);
+    return text;
+  }
+
+  /**
+   * True when the schema tells a client reading an element row nothing about the items of a property: the property is not
+   * declared, or it is a LIST or MAP declared with no element type (issue #12598). The remote client takes the types of an
+   * element row from the schema, so only then can a link or a non-finite number among the items need an {@code @props} hint.
+   * The declared property is looked up only for a LIST or MAP, so a row of declared scalars pays nothing.
+   */
+  private static boolean schemaSaysNothingOfTheItems(final DocumentType type, final String propertyName, final Type schemaPropertyType) {
+    if (schemaPropertyType == null)
+      return true;
+    if (type == null || (schemaPropertyType != Type.LIST && schemaPropertyType != Type.MAP))
+      return false;
+    final Property property = type.getPolymorphicPropertyIfExists(propertyName);
+    return property == null || property.getOfType() == null;
   }
 
   /**
@@ -921,12 +1131,16 @@ public class JsonSerializer {
    * {@code 0.10000000149011612}), a non-finite float or double the same name, and {@code useCollectionSize} the length.
    * An array of objects has no primitive to take a shortcut on and keeps the collection path.
    */
-  private Object serializeArray(final Database database, final Object array) {
+  private Object serializeArray(final Database database, final Object array, final JsonEncodingBudget budget) {
     if (!array.getClass().getComponentType().isPrimitive())
-      return serializeCollection(database, Arrays.asList((Object[]) array), null);
+      return serializeCollection(database, Arrays.asList((Object[]) array), null, budget);
 
     if (useCollectionSize)
       return Array.getLength(array);
+
+    if (budget != null)
+      // before the array of that many elements is allocated
+      budget.numbers(Array.getLength(array));
 
     final JSONArray json = new JSONArray(Array.getLength(array));
     switch (array) {
@@ -973,33 +1187,100 @@ public class JsonSerializer {
     return json;
   }
 
-  private Object serializeObject(final Database database, Object value) {
+  private Object serializeObject(final Database database, Object value, final JsonEncodingBudget budget) {
+    if (budget != null)
+      budget.value(value);
+
     if (value == null)
       value = JSONObject.NULL;
     else if (value instanceof Document document)
-      value = serializeNestedDocument(document);
+      value = serializeNestedDocument(document, budget);
     else if (value instanceof Result res)
-      value = serializeResult(database, res);
+      value = writeResult(database, res, budget);
     else if (value instanceof ResultSet res)
-      value = serializeResultSet(database, res);
+      value = serializeResultSet(database, res, budget);
     else if (value instanceof Collection<?> coll)
-      value = serializeCollection(database, coll, null);
+      value = serializeCollection(database, coll, null, budget);
     else if (value instanceof IterableGraph<?> iter)
-      value = serializeIterator(database, iter.iterator(), iter.getEntryType());
+      value = serializeIterator(database, iter.iterator(), iter.getEntryType(), budget);
     else if (value instanceof Iterable<?> iter)
-      value = serializeIterator(database, iter.iterator(), null);
+      value = serializeIterator(database, iter.iterator(), null, budget);
     else if (value instanceof Iterator<?> iter)
-      value = serializeIterator(database, iter, null);
+      value = serializeIterator(database, iter, null, budget);
     else if (value instanceof Map)
-      value = serializeMap(database, (Map<Object, Object>) value);
+      value = serializeMap(database, (Map<Object, Object>) value, budget);
     else if (value instanceof TraversalPath path)
-      value = serializePath(path);
+      value = serializePath(path, budget);
     else if (value.getClass().isArray())
-      value = serializeArray(database, value);
+      value = serializeArray(database, value, budget);
+    else if (budget != null && isWrittenAsItsText(value))
+      // converted here, as the JSON object or array that receives it would do, so that its length is known
+      value = countedText(value.toString(), budget);
 
     value = convertNonNumbers(value);
 
     return value;
+  }
+
+  /** The values {@link JSONObject} has no form for, which it writes as their {@code toString()}. */
+  private static boolean isWrittenAsItsText(final Object value) {
+    return !(value instanceof String || value instanceof Number || value instanceof Boolean || value instanceof Character
+        || value instanceof Identifiable || value instanceof Enum<?> || value instanceof Class<?> || value instanceof Date
+        || value instanceof Calendar || value instanceof TemporalAccessor || value instanceof Duration
+        || value instanceof CypherDuration || value instanceof JsonElement);
+  }
+
+  /**
+   * Counts against {@code budget} the JSON of a value that is about to be expanded by code that takes no budget
+   * ({@link JSONObject#put(String, Object)}, {@code Result.toJSON()}), following the same nesting: nothing is built, so a value that
+   * does not fit is refused before any of its JSON is.
+   *
+   * @param recordsAsLinks true when that code writes a record as its RID, false when it expands it
+   */
+  public static void countValue(final Object value, final boolean recordsAsLinks, final JsonEncodingBudget budget) {
+    budget.beginValue();
+    countNested(value, recordsAsLinks, budget);
+    budget.end();
+  }
+
+  static void countNested(final Object value, final boolean recordsAsLinks, final JsonEncodingBudget budget) {
+    budget.value(value);
+    if (value instanceof Document document) {
+      if ((!recordsAsLinks || document instanceof EmbeddedDocument) && !isBeingWritten(document)) {
+        beginWriting(document);
+        try {
+          countMembers(document.toMap(false), recordsAsLinks, budget);
+        } finally {
+          endWriting();
+        }
+      }
+    } else if (value instanceof Result result)
+      for (final String name : result.getPropertyNames()) {
+        budget.entry(name);
+        countNested(result.getProperty(name), recordsAsLinks, budget);
+      }
+    else if (value instanceof Map<?, ?> map)
+      countMembers(map, recordsAsLinks, budget);
+    else if (value instanceof Iterable<?> iterable)
+      for (final Object item : iterable)
+        countNested(item, recordsAsLinks, budget);
+    else if (value instanceof Object[] items)
+      for (final Object item : items)
+        countNested(item, recordsAsLinks, budget);
+    else if (value instanceof TraversalPath path)
+      countMembers(path.toMap(), recordsAsLinks, budget);
+    else if (value != null && value.getClass().isArray())
+      budget.numbers(Array.getLength(value));
+    // an iterator can be read only once, by the code that writes it
+    else if (value != null && !(value instanceof Iterator<?>) && isWrittenAsItsText(value))
+      budget.text(value.toString());
+  }
+
+  private static void countMembers(final Map<?, ?> members, final boolean recordsAsLinks, final JsonEncodingBudget budget) {
+    for (final Map.Entry<?, ?> entry : members.entrySet()) {
+      budget.entry(String.valueOf(entry.getKey()));
+      countNested(entry.getValue(), recordsAsLinks, budget);
+    }
   }
 
   /**
@@ -1161,12 +1442,13 @@ public class JsonSerializer {
       return DateUtils.format(value, baseDateFormat, "UTC");
 
     if (value instanceof Date date) {
+      final long millisOfSecond = Math.floorMod(date.getTime(), 1000L);
       final ChronoUnit precision = propertyType != null
           ? DateUtils.getPrecisionFromType(propertyType)
-          : DateUtils.getPrecision((int) (Math.floorMod(date.getTime(), 1000L) * 1_000_000L));
-      return DateUtils.format(date, expandFormatToPrecision(baseDateTimeFormat, precision), "UTC");
+          : DateUtils.getPrecision((int) (millisOfSecond * 1_000_000L));
+      return DateUtils.format(date, expandFormatToPrecision(baseDateTimeFormat, precision, millisOfSecond != 0), "UTC");
     }
-    if (!(value instanceof Temporal))
+    if (!(value instanceof Temporal temporal))
       return value;
     final ChronoUnit precision;
     if (propertyType != null && (propertyType == Type.DATETIME_SECOND || propertyType == Type.DATETIME
@@ -1179,7 +1461,8 @@ public class JsonSerializer {
         return value;
       }
     }
-    final String format = expandFormatToPrecision(baseDateTimeFormat, precision);
+    final boolean hasFraction = temporal.isSupported(ChronoField.NANO_OF_SECOND) && temporal.get(ChronoField.NANO_OF_SECOND) != 0;
+    final String format = expandFormatToPrecision(baseDateTimeFormat, precision, hasFraction);
     if (format.equals(baseDateTimeFormat) && precision == ChronoUnit.SECONDS)
       // No expansion needed and no fractional digits to render: let JSONObject's existing
       // temporal path apply the schema-wide format. Avoids unnecessary string allocation.
@@ -1188,16 +1471,24 @@ public class JsonSerializer {
   }
 
   /**
-   * Returns a format string with at least the number of fractional second digits required by
-   * {@code precision}. Existing trailing {@code S} digits in {@code baseFormat} are honored;
-   * missing digits are appended (with a {@code .} separator inserted when no fractional segment
-   * existed yet). Issue #4149.
+   * Returns a format string with at least the number of fractional second digits required by {@code precision}. Issue #4149.
+   * <p>
+   * The digits go where the pattern can take them (issue #14883): an existing fraction field ({@code S}, outside quotes) is widened
+   * in place, wherever it is; otherwise a {@code .SSS...} fraction follows the seconds field. Appended blindly at the end of the
+   * pattern it came after an era or a quoted literal ({@code "... BC.000"}, {@code "...000Z.000"}), text no pattern reads back.
+   * The schema pattern reads the fraction back where it is put here (issue #15444, {@link DateUtils#getFractionTolerantFormatter}).
+   * <ul>
+   *   <li>the default pattern: the fraction is appended for the column's precision, trailing zeros included, as before. The
+   *   built-in SQL-timestamp shape reads that text back;</li>
+   *   <li>any other pattern with a seconds field: the fraction follows the seconds only when the value has one
+   *   ({@code valueHasFraction}), so a whole second renders exactly in that pattern, as it does inside a list;</li>
+   *   <li>no seconds field, or a sub-second field spelled with {@code n} (nano-of-second) or {@code N} (nano-of-day) rather than
+   *   {@code S}: the pattern is the user's and is left alone. A {@code .SSS} after the seconds would print the fraction twice.</li>
+   * </ul>
    */
-  private static String expandFormatToPrecision(final String baseFormat, final ChronoUnit precision) {
+  private static String expandFormatToPrecision(final String baseFormat, final ChronoUnit precision, final boolean valueHasFraction) {
     final int needed;
-    if (precision == ChronoUnit.SECONDS)
-      needed = 0;
-    else if (precision == ChronoUnit.MILLIS)
+    if (precision == ChronoUnit.MILLIS)
       needed = 3;
     else if (precision == ChronoUnit.MICROS)
       needed = 6;
@@ -1208,22 +1499,23 @@ public class JsonSerializer {
     if (needed == 0)
       return baseFormat;
 
-    int existing = 0;
-    int i = baseFormat.length() - 1;
-    while (i >= 0 && baseFormat.charAt(i) == 'S') {
-      existing++;
-      i--;
-    }
-    if (existing >= needed)
+    // the same scan the schema pattern is read back with (DateUtils.getFractionTolerantFormatter, issue #15444), so the fraction
+    // goes exactly where the reader looks for it
+    final DateUtils.SecondFields fields = DateUtils.scanSecondFields(baseFormat);
+    final int insertAt;
+    final String insert;
+    if (fields.hasFractionField()) {
+      if (fields.fractionLength() >= needed)
+        return baseFormat;
+      insertAt = fields.fractionEnd();
+      insert = "S".repeat(needed - fields.fractionLength());
+    } else if (fields.fractionInsertionPoint() > 0 && (valueHasFraction || DEFAULT_DATE_TIME_FORMAT.equals(baseFormat))) {
+      insertAt = fields.fractionInsertionPoint();
+      insert = "." + "S".repeat(needed);
+    } else
       return baseFormat;
 
-    final StringBuilder b = new StringBuilder(baseFormat.length() + (needed - existing) + 1);
-    b.append(baseFormat);
-    if (existing == 0)
-      b.append('.');
-    for (int j = existing; j < needed; j++)
-      b.append('S');
-    return b.toString();
+    return baseFormat.substring(0, insertAt) + insert + baseFormat.substring(insertAt);
   }
 
 }

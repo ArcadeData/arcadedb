@@ -48,6 +48,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -167,6 +168,37 @@ class ReplayedSchemaEntryKeepsNewerSchemaTest {
     stateMachine.applySchemaEntry(schemaEntry(newer.toString(), Collections.emptyMap()), 1_500L, false);
 
     assertThat(db.getSchema().getDateFormat()).isEqualTo("yyyy/MM/dd");
+  }
+
+  /**
+   * Issue #14578: the copy renamed a type after the entry that created it, and the replay of the stretch brings the create back
+   * first: its file id is held under the new name, which is this incarnation's file renamed, not a reused id. Quarantining the copy
+   * for it sent every restart that followed a type rename to a resync, on every node of a cluster restarted together.
+   */
+  @Test
+  void aReplayedCreateOfATypeRenamedSinceIsAlreadyApplied() {
+    db.getSchema().createDocumentType("Renamed", 1);
+    final int bucketFileId = db.getSchema().getType("Renamed").getBuckets(false).get(0).getFileId();
+    final String bucketFileNameWhenCreated = db.getFileManager().getFile(bucketFileId).getFileName();
+    final String documentWhenCreated = db.getSchema().getEmbedded().toJSON().toString();
+    db.command("sql", "ALTER TYPE Renamed NAME RenamedAgain");
+    final String bucketFileNameNow = db.getFileManager().getFile(bucketFileId).getFileName();
+    assertThat(bucketFileNameNow).as("the file after the rename").isNotEqualTo(bucketFileNameWhenCreated);
+
+    final ArcadeStateMachine stateMachine = stateMachine();
+    stateMachine.writePersistedAppliedIndex(2_000L, DB);
+    // The copy was made by a create the cluster replicated: its boundary is on record, and the replayed entry is below the position
+    // the previous session reached
+    stateMachine.appliedIndexes.recordDatabaseCreated(1L, DB);
+
+    assertThatCode(
+        () -> stateMachine.applySchemaEntry(schemaEntry(documentWhenCreated, Map.of(bucketFileId, bucketFileNameWhenCreated)), 1_000L,
+            false)).doesNotThrowAnyException();
+
+    assertThat(db.getSchema().existsType("RenamedAgain")).as("the type as it is now").isTrue();
+    assertThat(db.getSchema().existsType("Renamed")).as("the name the replayed document carries").isFalse();
+    assertThat(db.getFileManager().getFile(bucketFileId).getFileName()).as("the file the replay left alone")
+        .isEqualTo(bucketFileNameNow);
   }
 
   private RaftLogEntryCodec.DecodedEntry schemaEntry(final String document, final Map<Integer, String> filesToAdd) {

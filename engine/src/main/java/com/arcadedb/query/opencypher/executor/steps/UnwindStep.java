@@ -80,11 +80,20 @@ public class UnwindStep extends AbstractExecutionStep {
       // list: the statement's deadline and its termination are checked here, per produced row (issue #9680)
       private final WorkGuard guard = WorkGuard.forCommandDeadline(context);
       private int produced = 0;
+      // The failure of a row met after others were unwound into the buffer: raised once those are consumed (issue #13683)
+      private RuntimeException pendingFailure;
 
       @Override
       public boolean hasNext() {
         if (bufferIndex < buffer.size()) {
           return true;
+        }
+
+        if (pendingFailure != null) {
+          final RuntimeException failure = pendingFailure;
+          pendingFailure = null;
+          finished = true;
+          throw failure;
         }
 
         if (finished) {
@@ -138,7 +147,19 @@ public class UnwindStep extends AbstractExecutionStep {
           }
         }
 
-        // Produce up to n output rows
+        try {
+          fillBuffer(n);
+        } catch (final RuntimeException e) {
+          // The rows unwound before the failing one are the consumer's first: the failure is raised when it reaches it, as a
+          // streaming executor does (issue #13683). A failure on the first row of the batch has nothing to hold back
+          if (buffer.isEmpty())
+            throw e;
+          pendingFailure = e;
+        }
+      }
+
+      /** Unwinds up to {@code n} output rows into the buffer. */
+      private void fillBuffer(final int n) {
         while (buffer.size() < n) {
           // If we're iterating through a list, continue unwinding it
           if (currentListIterator != null && currentListIterator.hasNext()) {

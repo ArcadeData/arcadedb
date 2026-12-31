@@ -115,12 +115,12 @@ public class BackupCoordinator implements MaintenanceCoordinator {
    * on it".
    * <p>
    * A COUNT rather than the {@link java.util.EnumSet} this used to hold, because {@link Operation#EXPORT} does not
-   * exclude a second of its own kind (issue #7450): two exports of one database are both admitted, and each has to
-   * release only its own claim. With a set of kinds the first of the two to finish cleared the only entry, and a
+   * exclude a second of its own kind (issue #7450), nor does {@link Operation#OPEN} (issue #15060): two exports of
+   * one database are both admitted, and each has to release only its own claim. With a set of kinds the first of the two to finish cleared the only entry, and a
    * restore walked in while the second export was still reading the directory. Every other kind conflicts with
    * itself, so its count never exceeds one.
    * <p>
-   * An {@code int[]} rather than a map of boxed counters: it is four ints, it is copied on every write, and the
+   * An {@code int[]} rather than a map of boxed counters: it is a handful of ints, it is copied on every write, and the
    * copy is what keeps a reader safe. Every value is REPLACED rather than mutated in place, so an array a reader
    * has already been handed is never written to by another thread - {@link #isInProgress(String, Operation)} reads
    * one outside the map's own per-entry lock.
@@ -133,8 +133,8 @@ public class BackupCoordinator implements MaintenanceCoordinator {
    * {@link Operation#ordinal()}. A value is never all-zero - the entry is removed instead. Copy-on-write for the same
    * reason as {@link #inProgress}: {@link #waitingOther(String, Operation)} reads an array outside the map's lock.
    * <p>
-   * Three callers use that overload: two applying a committed Raft entry - the HA snapshot install as {@code RESTORE}
-   * and the replicated drop-database apply as {@code DROP} (issue #8035) - and the {@code restore:} startup command
+   * Three callers use that overload for such a kind: two applying a committed Raft entry - the HA snapshot install as
+   * {@code RESTORE} and the replicated drop-database apply as {@code DROP} (issue #8035) - and the {@code restore:} startup command
    * of {@code arcadedb.server.defaultDatabases} as {@code RESTORE} (issue #7652). Those kinds already conflict with
    * everything, so this is only ever consulted to decide whether a NEW reservation of a different kind should queue
    * behind a waiter - see the guard in {@link #begin(String, Operation)}.
@@ -269,8 +269,8 @@ public class BackupCoordinator implements MaintenanceCoordinator {
     // admit() - SO THE OPERATIONS ALREADY RUNNING (OR THIS ONE STRAGGLER) ARE THE LAST ONES THIS CALLER HAS TO WAIT
     // OUT (issue #7646). EVERY KIND THAT EXCLUDES EVERYTHING REGISTERS, NOT ONLY RESTORE: THE REPLICATED DROP APPLY
     // WAITS HERE AS DROP (issue #8035) AND IS STARVED BY AN EXPORT STREAM EXACTLY THE SAME WAY (issue #8452). A KIND
-    // THAT DOES NOT EXCLUDE EVERYTHING HAS NO CALLER HERE, AND GIVING IT PRIORITY WOULD LET A WAITING BACKUP REFUSE
-    // EXPORTS IT COULD HAVE RUN BESIDE.
+    // THAT DOES NOT EXCLUDE EVERYTHING - OPEN DATABASE IS THE ONE CALLER (issue #15060) - DOES NOT REGISTER: GIVING IT
+    // PRIORITY WOULD LET A WAITING OPEN REFUSE THE BACKUPS AND EXPORTS IT CAN RUN BESIDE.
     final boolean registered = operation.excludesEverything();
     if (registered)
       startedWaiting(databaseName, operation);

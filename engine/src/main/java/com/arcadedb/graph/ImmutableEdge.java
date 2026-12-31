@@ -27,7 +27,7 @@ import com.arcadedb.exception.SerializationException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
-import com.arcadedb.serializer.BinaryTypes;
+import com.arcadedb.serializer.BinarySerializer;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.nio.BufferUnderflowException;
@@ -97,7 +97,7 @@ public class ImmutableEdge extends ImmutableDocument implements Edge {
   static RID readVertexPointer(final DatabaseInternal database, final Binary content, final RID rid) {
     final RID pointer;
     try {
-      pointer = (RID) database.getSerializer().deserializeValue(database, content, BinaryTypes.TYPE_COMPRESSED_RID, null);
+      pointer = BinarySerializer.readGraphPointer(database, content);
     } catch (final BufferUnderflowException | IndexOutOfBoundsException e) {
       throw truncatedVertexPointers(content, rid, e);
     }
@@ -139,7 +139,7 @@ public class ImmutableEdge extends ImmutableDocument implements Edge {
     final Binary content = buffer;
     if (content != null) {
       content.rewind();
-      return markIfReadWentStale(new MutableEdge(database, (EdgeType) type, rid, content.copyOfContent()));
+      return markIfReadWentStale(new MutableEdge(database, (EdgeType) type, rid, copyOfContentForModify(content)));
     }
     // AN EDGE BUILT OVER ITS TWO ENDPOINTS HAS NO RECORD CONTENT TO CARRY OVER, AND MODIFYING IT IS LEGITIMATE. BOTH
     // ENDPOINTS MISSING INSTEAD MEANS THE CONTENT SHOULD HAVE BEEN THERE AND IS NOT, AND THIS BRANCH WOULD HAND BACK A
@@ -240,6 +240,11 @@ public class ImmutableEdge extends ImmutableDocument implements Edge {
       map.put(Property.OUT_PROPERTY, out);
     }
     return map;
+  }
+
+  @Override
+  public synchronized Map<String, Object> toMapReportingDamage(final String[] damage) {
+    return super.toMapReportingDamage(damage);
   }
 
   @Override

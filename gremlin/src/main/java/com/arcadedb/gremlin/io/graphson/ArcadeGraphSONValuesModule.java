@@ -20,6 +20,7 @@ package com.arcadedb.gremlin.io.graphson;
 
 import com.arcadedb.database.RID;
 import com.arcadedb.gremlin.ArcadeGraph;
+import com.arcadedb.gremlin.ArcadeProperty;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.schema.Type;
@@ -66,7 +67,9 @@ import java.util.logging.Level;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class ArcadeGraphSONValuesModule extends TinkerPopJacksonModule {
-  private static final Map<Class, String> TYPES = new LinkedHashMap<>();
+  private static final Map<Class, String> TYPES    = new LinkedHashMap<>();
+  /** The fallback of an element of a list or a map: its own text, built only when the element has no stored equivalent. */
+  private static final Object             OWN_TEXT = new Object();
 
   static {
     TYPES.put(byte[].class, "Binary");
@@ -169,8 +172,12 @@ public class ArcadeGraphSONValuesModule extends TinkerPopJacksonModule {
   /**
    * A single typed GraphSON 3 value ({@code {"@type": ..., "@value": ...}}) read through the {@code gx} types and this module, or
    * {@code fallback} when no deserializer reads it.
+   *
+   * @param bulkBudget in its first entry, the elements the BulkSets of the property being read can still stand for: what this
+   *                   value takes is subtracted from it, see {@link ArcadeProperty#chargeBulkElements}
    */
-  public static Object readTypedValue(final String typeName, final String typedJson, final Object fallback) {
+  public static Object readTypedValue(final String typeName, final String typedJson, final Object fallback,
+      final long[] bulkBudget) {
     final Object decoded;
     try {
       decoded = TypedValueMapperHolder.MAPPER.readValue(typedJson, Object.class);
@@ -181,29 +188,32 @@ public class ArcadeGraphSONValuesModule extends TinkerPopJacksonModule {
           e.getClass().getSimpleName());
       return fallback;
     }
-    return storable(decoded, fallback);
+    // BEFORE storable(), WHICH COPIES EVERY COLLECTION ELEMENT BY ELEMENT
+    bulkBudget[0] = ArcadeProperty.chargeBulkElements(decoded, bulkBudget[0]);
+    return storable(ArcadeProperty.expandBulkSets(decoded), fallback);
   }
 
   /**
    * {@code value} as ArcadeDB can store it: a ByteBuffer as its bytes, a Character as a string, a value of a type ArcadeDB
-   * has no storage for (a MonthDay, a Year, a Period, ...) as {@code fallback}, its text in the file, and the elements of a
+   * has no storage for (a MonthDay, a Year, ...) as {@code fallback}, its text in the file, and the elements of a
    * list or a map the same way, an unsupported one as its own text. Saving such a value would
    * otherwise drop the property without a word.
    */
   static Object storable(final Object value, final Object fallback) {
     if (value == null || value instanceof UUID)
       return value;
-    // THE ELEMENTS TOO: SAVED AS THEY ARE, ONE ARCADEDB CANNOT STORE WOULD BECOME A NULL
+    // THE ELEMENTS TOO: SAVED AS THEY ARE, ONE ARCADEDB CANNOT STORE WOULD BECOME A NULL. THEIR TEXT IS BUILT ONLY FOR THE ONE
+    // THAT IS NOT STORABLE, NEVER FOR A LIST OR A MAP, WHOSE TEXT WOULD BE THE WHOLE SUBTREE AT EVERY LEVEL
     if (value instanceof Collection<?> collection) {
       final List<Object> result = new ArrayList<>(collection.size());
       for (final Object item : collection)
-        result.add(storable(item, String.valueOf(item)));
+        result.add(storable(item, OWN_TEXT));
       return result;
     }
     if (value instanceof Map<?, ?> map) {
       final Map<Object, Object> result = new LinkedHashMap<>();
       for (final Map.Entry<?, ?> entry : map.entrySet())
-        result.put(storable(entry.getKey(), String.valueOf(entry.getKey())), storable(entry.getValue(), String.valueOf(entry.getValue())));
+        result.put(storable(entry.getKey(), OWN_TEXT), storable(entry.getValue(), OWN_TEXT));
       return result;
     }
     if (value instanceof ByteBuffer buffer) {
@@ -213,7 +223,9 @@ public class ArcadeGraphSONValuesModule extends TinkerPopJacksonModule {
     }
     if (value instanceof Character c)
       return c.toString();
-    return Type.getTypeByValue(value) != null ? value : fallback;
+    if (Type.getTypeByValue(value) != null)
+      return value;
+    return fallback == OWN_TEXT ? String.valueOf(value) : fallback;
   }
 
   private static final class TypedValueMapperHolder {

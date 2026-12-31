@@ -18,6 +18,11 @@
  */
 package com.arcadedb.server.ha.raft;
 
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.schema.ExternalBucketFiles;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.FileUtils;
 import com.arcadedb.server.ArcadeDBServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -25,8 +30,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -35,6 +44,9 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Covers {@link DeferredDatabaseDeleter}: the directory rename must complete on the calling thread while the
@@ -64,6 +76,118 @@ class DeferredDatabaseDeleterTest {
     final Path directory = Files.createDirectories(databasesDirectory.resolve(name));
     Files.writeString(directory.resolve("schema.json"), "{}");
     Files.writeString(Files.createDirectories(directory.resolve("nested")).resolve("bucket_0.bucket"), "payload");
+    return directory;
+  }
+
+  /** Issue #16272: the external buckets kept on another path are found from the staged directory, also after a crash. */
+  @Test
+  void theExternalBucketsOnAnotherPathGoWithTheDatabase() throws Exception {
+    final Path root = Files.createDirectories(databasesDirectory.resolveSibling("tier-" + System.nanoTime()));
+    GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.setValue(root.toString());
+    try {
+      final Path databaseDirectory = createDatabaseDirectory("tiered");
+      Files.writeString(databaseDirectory.resolve("schema.json"), "{\"types\":{\"Doc\":{\"externalBuckets\":{\"Doc_0\":\"Doc_0_ext\"}}}}");
+      final Path tier = Files.createDirectories(root.resolve("tiered"));
+      Files.writeString(databaseDirectory.resolve(ExternalBucketFiles.RECORD_FILE_NAME),
+          new JSONObject().put("directories", new JSONArray().put(tier.toString())).toString());
+      Files.writeString(tier.resolve("Doc_0_ext.2.65536.v1.bucket"), "payload");
+      final Path foreign = tier.resolve("Other_0_ext.9.65536.v1.bucket");
+      Files.writeString(foreign, "payload");
+
+      final Path staged = deleter.stageForDeletion(databaseDirectory);
+      assertThat(tier.toFile().list()).as("the name is free for a new database").containsExactly(foreign.getFileName().toString());
+      assertThat(root.resolve(staged.getFileName()).resolve("Doc_0_ext.2.65536.v1.bucket")).exists();
+
+      deleter.sweepOrphanedStagingDirectories(databasesDirectory);
+      awaitGone(staged);
+      assertThat(root.toFile().list()).containsExactly("tiered");
+    } finally {
+      GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.reset();
+      FileUtils.deleteRecursively(root.toFile());
+    }
+  }
+
+  /** The process stopped between the rename of the database directory and the moves, or between two of them. */
+  @Test
+  void theSweepFinishesTheMoveOfTheExternalBucketsACrashCutShort() throws Exception {
+    final Path root = Files.createDirectories(databasesDirectory.resolveSibling("tier-" + System.nanoTime()));
+    GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.setValue(root.toString());
+    try {
+      final Path tier = Files.createDirectories(root.resolve("tiered"));
+      final Path staged = createTieredDirectory(DeferredDatabaseDeleter.STAGING_PREFIX + "tiered-1-1", tier);
+      Files.writeString(tier.resolve("Doc_0_ext.2.65536.v1.bucket"), "payload");
+      Files.writeString(Files.createDirectories(root.resolve(staged.getFileName())).resolve("Doc_1_ext.3.65536.v1.bucket"), "payload");
+      Files.writeString(staged.resolve(ExternalBucketFiles.RECORD_FILE_NAME), new JSONObject().put("directories",
+          new JSONArray().put(root.resolve(staged.getFileName()).toString()).put(tier.toString())).toString());
+
+      deleter.sweepOrphanedStagingDirectories(databasesDirectory);
+      awaitGone(staged);
+      assertThat(root.toFile().list()).isEmpty();
+    } finally {
+      GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.reset();
+      FileUtils.deleteRecursively(root.toFile());
+    }
+  }
+
+  /** The name was taken again since: what is under it is of the new database. */
+  @Test
+  void theSweepLeavesTheExternalBucketsOfADatabaseCreatedAgainUnderTheName() throws Exception {
+    final Path root = Files.createDirectories(databasesDirectory.resolveSibling("tier-" + System.nanoTime()));
+    GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.setValue(root.toString());
+    try {
+      final Path tier = Files.createDirectories(root.resolve("tiered"));
+      createDatabaseDirectory("tiered");
+      final Path staged = createTieredDirectory(DeferredDatabaseDeleter.STAGING_PREFIX + "tiered-1-1", tier);
+      final Path file = tier.resolve("Doc_0_ext.2.65536.v1.bucket");
+      Files.writeString(file, "payload");
+
+      deleter.sweepOrphanedStagingDirectories(databasesDirectory);
+      awaitGone(staged);
+      assertThat(file).exists();
+    } finally {
+      GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.reset();
+      FileUtils.deleteRecursively(root.toFile());
+    }
+  }
+
+  /** The staged directory is what says which files are left to delete. */
+  @Test
+  void theStagedDirectoryStaysUntilItsExternalBucketsAreDeleted() throws Exception {
+    final Path root = Files.createDirectories(databasesDirectory.resolveSibling("tier-" + System.nanoTime()));
+    GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.setValue(root.toString());
+    try {
+      final Path tier = Files.createDirectories(root.resolve("tiered"));
+      final Path file = Files.createDirectories(tier.resolve("Doc_0_ext.2.65536.v1.bucket"));
+      // A DIRECTORY WITH AN ENTRY CANNOT BE DELETED AS A FILE, WHOEVER RUNS THE TEST
+      Files.writeString(file.resolve("entry"), "payload");
+      final Path staged = deleter.stageForDeletion(createTieredDirectory("tiered", tier));
+      final Path moved = root.resolve(staged.getFileName()).resolve(file.getFileName());
+      assertThat(moved).exists();
+
+      deleter.deleteInBackground(staged);
+      // ONE THREAD: DONE AFTER THE DELETION, WHICH close() COULD TAKE OUT OF THE QUEUE BEFORE IT RUNS
+      executor.submit(() -> {
+      }).get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+      assertThat(staged.resolve("schema.json")).exists();
+
+      Files.delete(moved.resolve("entry"));
+      try (final DeferredDatabaseDeleter nextStart = new DeferredDatabaseDeleter()) {
+        nextStart.sweepOrphanedStagingDirectories(databasesDirectory);
+        awaitGone(staged);
+      }
+      assertThat(root.toFile().list()).isEmpty();
+    } finally {
+      GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.reset();
+      FileUtils.deleteRecursively(root.toFile());
+    }
+  }
+
+  private Path createTieredDirectory(final String name, final Path tier) throws IOException {
+    final Path directory = createDatabaseDirectory(name);
+    Files.writeString(directory.resolve("schema.json"),
+        "{\"types\":{\"Doc\":{\"externalBuckets\":{\"Doc_0\":\"Doc_0_ext\",\"Doc_1\":\"Doc_1_ext\"}}}}");
+    Files.writeString(directory.resolve(ExternalBucketFiles.RECORD_FILE_NAME),
+        new JSONObject().put("directories", new JSONArray().put(tier.toString())).toString());
     return directory;
   }
 
@@ -160,6 +284,39 @@ class DeferredDatabaseDeleterTest {
 
     assertThat(unrenamable.stageForDeletion(databaseDirectory)).isNull();
     assertThat(databaseDirectory).as("the inline fallback must still remove the directory").doesNotExist();
+  }
+
+  /**
+   * Issue #12611: the inline fallback only logs what it could not delete, and the call returned {@code null} exactly as
+   * after a deletion that worked, so its caller reported as dropped a database whose directory was still there under the
+   * name the server loads it from.
+   */
+  // Regression for #12611
+  @Test
+  void aDirectoryThatCanBeNeitherRenamedNorDeletedIsReportedNotReturnedAsDeleted() throws Exception {
+    assumeTrue(FileSystems.getDefault().supportedFileAttributeViews().contains("posix"), "needs POSIX permissions");
+    assumeFalse("root".equals(System.getProperty("user.name")), "root ignores directory permissions");
+
+    final DeferredDatabaseDeleter unrenamable = new DeferredDatabaseDeleter(executor) {
+      @Override
+      Path rename(final Path databaseDirectory) {
+        return null;
+      }
+    };
+    final Path databaseDirectory = createDatabaseDirectory("mydb");
+    final Set<PosixFilePermission> original = Files.getPosixFilePermissions(databaseDirectory);
+    // its entries cannot be unlinked, so the directory cannot be removed either
+    Files.setPosixFilePermissions(databaseDirectory, Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_EXECUTE));
+    try {
+      assertThatThrownBy(() -> unrenamable.stageForDeletion(databaseDirectory)).isInstanceOf(UncheckedIOException.class)
+          .hasMessageContaining(databaseDirectory.toString());
+      assertThat(databaseDirectory.resolve("schema.json")).as("precondition: the deletion was refused").exists();
+    } finally {
+      Files.setPosixFilePermissions(databaseDirectory, original);
+    }
+
+    assertThat(unrenamable.stageForDeletion(databaseDirectory)).as("the filesystem takes the deletion again").isNull();
+    assertThat(databaseDirectory).doesNotExist();
   }
 
   /**

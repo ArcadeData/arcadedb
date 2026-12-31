@@ -25,6 +25,7 @@ import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.DateUtils;
+import com.arcadedb.utility.FileUtils;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -569,6 +570,48 @@ public final class TemporalUtil {
   }
 
   /**
+   * Reads {@code propertyName} from {@code document} as {@link #convertFromStorage(Document, String)} would once the schema declares
+   * the property as {@code declaredType} ({@code null}: undeclared), without the declaration being in place. The declaration decides
+   * the reading in four places: a String stored before a property of a type that converts stored text was declared is read as that
+   * type ({@link Type#isConvertedFromStoredString()}, the conversion of the deserializer, which leaves text it cannot convert as it
+   * is), a zoned datetime keeps its zone on an undeclared or ZONED_DATETIME property, legacy temporal text is restored on an
+   * undeclared one, and a DATE read back as an instant is the day. A schema change that must refuse what the stored records hold
+   * asks this BEFORE it changes anything, so a refusal has nothing to undo (issue #15506).
+   * <p>
+   * Ceiling: the value is read through the declaration in place, so text a declaration being replaced already converted is not read
+   * back as text. That can only refuse a value the new declaration would read as text, never accept one it would not.
+   */
+  public static Object convertFromStorage(final Document document, final String propertyName, final Type declaredType) {
+    Object value = document.get(propertyName);
+    if (value instanceof String text) {
+      if (declaredType == null)
+        return mayBeTemporalString(text) && isLegacyTemporalText(document) ? parseLegacyText(text) : text;
+      if (!declaredType.isConvertedFromStoredString())
+        return text;
+      // a declared ZONED_DATETIME reads Cypher datetime text first, a region or a week date included (Type.convert with the property)
+      // digit-only text is not read as Cypher datetime text there: Type.convert reads it as an epoch number, or not at all
+      if (declaredType == Type.ZONED_DATETIME && !FileUtils.isLong(text))
+        try {
+          return CypherDateTime.parse(text);
+        } catch (final InvalidTemporalTextException e) {
+          return text;
+        } catch (final RuntimeException e) {
+          // not Cypher datetime text: the general parse below decides
+        }
+      try {
+        value = Type.convert(document.getDatabase(), text, declaredType.getDefaultJavaType(), null);
+      } catch (final RuntimeException e) {
+        return text;
+      }
+    }
+    if (value instanceof ZonedDateTime zoned && (declaredType == null || declaredType == Type.ZONED_DATETIME))
+      return new CypherDateTime(zoned);
+    if (declaredType == Type.DATE && isDateReadAsInstant(value))
+      return new CypherDate(LocalDate.ofEpochDay(DateUtils.dateToEpochDays(value)));
+    return convertFromStorage(value);
+  }
+
+  /**
    * The value of {@code propertyName} as the Cypher type its schema declares: a property declared DATE that
    * {@code arcadedb.dateImplementation} read back as a {@code java.util.Date}, a {@code java.util.Calendar} or a
    * {@code LocalDateTime} is the {@link CypherDate} of that day, so it compares with a {@code date()} literal under every
@@ -595,6 +638,52 @@ public final class TemporalUtil {
    */
   public static boolean isTemporalValue(final Object value) {
     return value instanceof CypherTemporalValue || isNativeTemporal(value) || value instanceof Duration || value instanceof Period;
+  }
+
+  /**
+   * The text openCypher {@code toString()} gives a temporal, as Neo4j 5 prints it (issue #11912): a time always carries its
+   * seconds ({@code 10:00:00}, where Java's {@code LocalTime.toString()} gives {@code 10:00}) and a fraction of a second has
+   * its trailing zeros removed ({@code .5}, where Java gives {@code .500}). Dates, offsets, zone ids and durations print as
+   * their {@code toString()}. Only the Cypher string conversion uses this: the values' own {@code toString()}, which the
+   * HTTP JSON serialization and the SQL conversions use, is unchanged.
+   */
+  public static String toCypherString(final CypherTemporalValue value) {
+    return switch (value) {
+      case CypherLocalTime t -> formatTime(t.getValue());
+      case CypherTime t -> formatTime(t.getValue().toLocalTime()) + t.getValue().getOffset();
+      case CypherLocalDateTime t -> t.getValue().toLocalDate() + "T" + formatTime(t.getValue().toLocalTime());
+      case CypherDateTime t -> {
+        final ZonedDateTime zoned = t.getValue();
+        final String base = zoned.toLocalDate() + "T" + formatTime(zoned.toLocalTime()) + zoned.getOffset();
+        yield zoned.getZone() instanceof ZoneOffset ? base : base + "[" + zoned.getZone().getId() + "]";
+      }
+      default -> value.toString();
+    };
+  }
+
+  /** {@code HH:mm:ss}, then the fraction of a second without trailing zeros, if any (up to 9 digits). */
+  private static String formatTime(final LocalTime time) {
+    final StringBuilder text = new StringBuilder(18);
+    appendTwoDigits(text, time.getHour()).append(':');
+    appendTwoDigits(text, time.getMinute()).append(':');
+    appendTwoDigits(text, time.getSecond());
+    int nano = time.getNano();
+    if (nano > 0) {
+      int digits = 9;
+      while (nano % 10 == 0) {
+        nano /= 10;
+        digits--;
+      }
+      final String fraction = Integer.toString(nano);
+      text.append('.').repeat('0', digits - fraction.length()).append(fraction);
+    }
+    return text.toString();
+  }
+
+  private static StringBuilder appendTwoDigits(final StringBuilder text, final int value) {
+    if (value < 10)
+      text.append('0');
+    return text.append(value);
   }
 
   /**

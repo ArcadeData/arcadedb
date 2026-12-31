@@ -67,6 +67,11 @@ class JsonlExporterIT {
   void beforeTests() {
     TestHelper.checkActiveDatabases();
     FileUtils.deleteRecursively(new File(DATABASE_PATH));
+    // The previous test's export must not leak into this one: a failed (skipped-records) overwrite
+    // publishes nothing on top of an existing target, so without this the test would read the old
+    // archive instead of the best-effort one written for a fresh target.
+    FileUtils.deleteRecursively(new File(FILE));
+    FileUtils.deleteRecursively(new File(FILE + ".exporting"));
   }
 
   @Test

@@ -22,6 +22,7 @@ import com.arcadedb.index.vector.LSMVectorIndexGraphFile;
 import com.arcadedb.index.vector.LSMVectorIndexGraphManifest;
 import com.arcadedb.index.vector.LSMVectorIndexOrdinalMapFile;
 import com.arcadedb.index.vector.LSMVectorIndexPQFile;
+import com.arcadedb.schema.ExternalBucketFiles;
 import com.arcadedb.schema.LocalSchema;
 
 /**
@@ -55,6 +56,12 @@ import com.arcadedb.schema.LocalSchema;
  * on a live node the file is rewritten at moments that are this node's own, so two healthy peers at the same commit
  * routinely hold different values - or one holds none (issue #9751). Node-local here means "not comparable", not
  * "never shipped".</li>
+ * <li>{@link DroppedFilesManifest#FILE_NAME}: the files a schema change of this node dropped and has not deleted yet (issue
+ * #14339). Gone once they are, unless one of them could not be deleted.</li>
+ * <li>{@link RenamedFilesManifest#FILE_NAME}: the files a type rename of this node is moving, until the schema that names them
+ * anew is saved (issue #15775). Left by a crash in between, for the next open.</li>
+ * <li>{@link ExternalBucketFiles#RECORD_FILE_NAME}: the directories where this node keeps the external-property buckets that are not in
+ * the database directory (issue #16272).</li>
  * </ul>
  * A new engine side file that is not replicated content belongs here. {@code DatabaseVerifyAndChecksumsTest.NodeLocalFilesChecksum} in
  * {@code ha-raft} drives a real database through its writers and fails on a file that is neither shipped by a snapshot
@@ -86,6 +93,9 @@ public final class NodeLocalFiles {
         || fileName.equals(LocalSchema.CACHED_COUNT_FILE_NAME_LEGACY)
         || fileName.equals(DATABASE_LOCK_FILE_NAME)
         || fileName.equals(TransactionManager.LAST_TX_ID_FILE_NAME)
+        || fileName.equals(DroppedFilesManifest.FILE_NAME)
+        || fileName.equals(RenamedFilesManifest.FILE_NAME)
+        || fileName.equals(ExternalBucketFiles.RECORD_FILE_NAME)
         || isVectorGraphFileName(fileName)
         || (fileName.startsWith(GAV_CSR_FILE_PREFIX)
         && (fileName.endsWith(GAV_CSR_FILE_EXTENSION) || fileName.endsWith(CCH_ORDER_FILE_EXTENSION)));

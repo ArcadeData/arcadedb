@@ -86,6 +86,20 @@ class TransactionManagerWalFilePoolTest {
       configuration.setValue(GlobalConfiguration.TX_WAL_FILES, 3);
       assertThat(TransactionManager.walFilePoolSize(configuration)).isEqualTo(3);
     }
+
+    /**
+     * Issue #15054: a value that reached the configuration without the setting's ceiling (a programmatic
+     * {@code ContextConfiguration.setValue}) allocated a pool array of that size on every open, an OutOfMemoryError for
+     * 2147483647.
+     */
+    @Test
+    void aValuePastTheCeilingIsCappedInsteadOfAllocated() {
+      final ContextConfiguration configuration = new ContextConfiguration();
+      configuration.setValue(GlobalConfiguration.TX_WAL_FILES, Integer.MAX_VALUE);
+      assertThat(TransactionManager.walFilePoolSize(configuration)).isEqualTo(TransactionManager.MAX_WAL_FILES);
+      configuration.setValue(GlobalConfiguration.TX_WAL_FILES, TransactionManager.MAX_WAL_FILES);
+      assertThat(TransactionManager.walFilePoolSize(configuration)).isEqualTo(TransactionManager.MAX_WAL_FILES);
+    }
   }
 
   /**

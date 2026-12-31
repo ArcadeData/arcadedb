@@ -21,7 +21,6 @@ package com.arcadedb.function.sql.text;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -29,6 +28,8 @@ import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.FullTextRecordScorer;
+import com.arcadedb.index.fulltext.FullTextPostingsReuse;
+import com.arcadedb.index.fulltext.FullTextRecordCheck;
 import com.arcadedb.index.fulltext.FullTextSearch;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexedFunctionPushdown;
@@ -42,10 +43,12 @@ import com.arcadedb.schema.DocumentType;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntPredicate;
 import java.util.function.Predicate;
@@ -64,6 +67,10 @@ import java.util.function.Supplier;
  * limit kept, or those a RID filter let through. A record among them matches without running the complete search. A
  * third key holds the search prepared to score a record from its own values (issue #11683), which answers the rows of a
  * target far smaller than the matches without the complete search either.
+ * <p>
+ * The matches are RIDs, and each record is read when its row is asked for. A commit in between can delete a match and give its RID
+ * to another record, or take the words out of it: a record read after such a commit is held to the query again, on the record
+ * itself, before it is answered (issue #16074, see {@link Overlap}). A search no commit overlaps checks nothing.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -78,6 +85,7 @@ final class FullTextFunctionSearch {
   private final String       cacheKey;
   private final String       subsetCacheKey;
   private final String       recordsCacheKey;
+  private final String       overlapCacheKey;
 
   /**
    * @param restrictedFields the properties the query's unqualified clauses are searched in, or null for every property of
@@ -103,10 +111,12 @@ final class FullTextFunctionSearch {
       this.cacheKey = "search_index:" + name + ":" + query;
       this.subsetCacheKey = "search_index_best:" + name + ":" + query;
       this.recordsCacheKey = "search_index_records:" + name + ":" + query;
+      this.overlapCacheKey = "search_index_overlap:" + name + ":" + query;
     } else {
       this.cacheKey = "search_fields:" + name + ":" + restrictedFields + ":" + query;
       this.subsetCacheKey = "search_fields_best:" + name + ":" + restrictedFields + ":" + query;
       this.recordsCacheKey = "search_fields_records:" + name + ":" + restrictedFields + ":" + query;
+      this.overlapCacheKey = "search_fields_overlap:" + name + ":" + restrictedFields + ":" + query;
     }
   }
 
@@ -131,8 +141,10 @@ final class FullTextFunctionSearch {
       final Map<RID, Float> subset = (Map<RID, Float>) context.getCachedValue(subsetCacheKey);
       final Float score = subset != null ? subset.get(currentRecord.getIdentity()) : null;
       if (score != null) {
-        context.setVariable("$score", score);
-        return true;
+        // the RID is a match of the search: the record is one too unless a commit since changed what the RID names (issue #16074)
+        final boolean matches = isStillAMatch(currentRecord, context);
+        context.setVariable("$score", matches ? score : 0f);
+        return matches;
       }
 
       // A record whose postings the search can derive from its own values is answered from them, with the score the complete
@@ -150,9 +162,11 @@ final class FullTextFunctionSearch {
 
     if (currentRecord != null) {
       final Float score = allResults.get(currentRecord.getIdentity());
+      // as above: the record of a RID the search matched is held to the query once a commit overlapped the search (issue #16074)
+      final boolean matches = score != null && isStillAMatch(currentRecord, context);
       // Store the score in $score so that a $score projection works in SELECT, and clear it for a record that does not match
-      context.setVariable("$score", score != null ? score : 0f);
-      return score != null;
+      context.setVariable("$score", matches ? score : 0f);
+      return matches;
     }
 
     final List<IndexCursorEntry> entries = new ArrayList<>(allResults.size());
@@ -187,16 +201,24 @@ final class FullTextFunctionSearch {
 
     final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+    // before the index is read: no commit published after it can be in what the search reads
+    final Overlap overlap = overlap(context);
     final RIDFilter ridFilter = pushdown.ridFilter();
     // A predicate on the records that no index listing decided for a bucket is tested on each record once it is loaded
-    // (issue #11069): the search left those buckets' matches unlimited for it
+    // (issue #11069): the general path left those buckets' matches unlimited for it. The top-k path of a limited disjunction of
+    // terms tested them already (issue #15355): the check here tests again the image returned, once per row returned
     final RIDFilter recordFilter = ridFilter != null && ridFilter.hasRecordPredicate() ? ridFilter : null;
     final IndexedFunctionPushdown.Order order = pushdown.order();
     final int limit = order == IndexedFunctionPushdown.Order.FUNCTION ? pushdown.limit() : -1;
+    // The postings the limited search reads, for the complete search that continues it: both belong to this fetch, so a write
+    // between two statements of a script is never missed. Kept only when a filter follows the fetch, which is what pulls the plan
+    // past its limit: without one the postings would stay referenced for the iteration for a continuation that a record gone since
+    // the index was read is the only reason for
+    final FullTextPostingsReuse reuse = pushdown.filtered() ? new FullTextPostingsReuse() : null;
     final Supplier<Map<RID, Float>> complete = () -> {
       @SuppressWarnings("unchecked")
       final Map<RID, Float> allResults = (Map<RID, Float>) context.getCachedValue(cacheKey);
-      return allResults != null ? allResults : completeSearch(context);
+      return allResults != null ? allResults : completeSearch(context, reuse);
     };
 
     // The Iterable builds a fresh heap on every iterator() call: a plan pulls it once, and re-iterating it re-orders the same
@@ -204,54 +226,153 @@ final class FullTextFunctionSearch {
     @SuppressWarnings("unchecked")
     final Map<RID, Float> cached = (Map<RID, Float>) context.getCachedValue(cacheKey);
     if (cached != null)
-      return new AllMatches(database, cached, ridFilter, recordFilter, order, guard);
+      return new AllMatches(database, cached, ridFilter, recordFilter, order, guard, overlap);
 
     if (limit < 1 || !returnsOnlyTargetRecords(target, context)) {
       if (ridFilter == null)
-        return new AllMatches(database, completeSearch(context), null, null, order, guard);
+        return new AllMatches(database, completeSearch(context), null, null, order, guard, overlap);
       final Map<RID, Float> accepted = searchAll(-1, guard, ridFilter);
       rememberSubset(context, accepted);
-      return new AllMatches(database, accepted, null, recordFilter, order, guard);
+      return new AllMatches(database, accepted, null, recordFilter, order, guard, overlap);
     }
 
-    final Map<RID, Float> best = searchAll(limit, guard, ridFilter);
+    final Map<RID, Float> best = searchAll(limit, guard, ridFilter, reuse);
     // The map holds each bucket's best matches, so up to buckets x limit entries: their union contains the global best
     // `limit`, which is the prefix the iteration trusts
     rememberSubset(context, best);
     // Fewer matches than the limit: no bucket was cut short, so they are all the matches there are
     final boolean truncated = best.size() >= limit;
     return () -> new MatchingRecords(database, best, null, truncated ? limit : -1, truncated ? complete : null, ridFilter,
-        recordFilter, order, guard);
+        recordFilter, order, guard, overlap);
   }
 
-  Object explainScoring() {
+  Object explainScoring(final CommandContext context) {
+    final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     if (indexes.size() == 1)
-      return FullTextSearch.explainScoring(indexes.getFirst(), query, restrictedFields);
+      return FullTextSearch.explainScoring(indexes.getFirst(), query, restrictedFields, guard);
     // a logical index: one explanation per member, under its name
     final JSONObject explain = new JSONObject();
     for (final TypeIndex index : indexes)
-      explain.put(index.getName(), FullTextSearch.explainScoring(index, query, restrictedFields));
+      explain.put(index.getName(), FullTextSearch.explainScoring(index, query, restrictedFields, guard));
     return explain;
   }
 
   /** The matches of every index, each searched with the limit and the filter; a limit of -1 is unbounded. */
   private Map<RID, Float> searchAll(final int limit, final WorkGuard guard, final RIDFilter ridFilter) {
-    if (indexes.size() == 1)
-      return FullTextSearch.search(indexes.getFirst(), query, limit, guard, restrictedFields, ridFilter);
-    // a record belongs to one type, so no two indexes match the same RID and putAll never overwrites; each index brings up to `limit`
-    // matches, so the plan's own limit trims the union (the best `limit` of it contain the global best)
-    final Map<RID, Float> merged = new HashMap<>();
-    for (final TypeIndex index : indexes)
-      merged.putAll(FullTextSearch.search(index, query, limit, guard, restrictedFields, ridFilter));
-    return merged;
+    return searchAll(limit, guard, ridFilter, null);
+  }
+
+  /**
+   * With {@code reuse}, not null, the postings the limited search of this fetch read are scored again by its continuation, with the
+   * corpus statistics it scored them with, instead of read again.
+   */
+  private Map<RID, Float> searchAll(final int limit, final WorkGuard guard, final RIDFilter ridFilter,
+      final FullTextPostingsReuse reuse) {
+    // a record belongs to one type, so no two indexes match the same RID and the merge never overwrites; each index brings up to
+    // `limit` matches, so the plan's own limit trims the union (the best `limit` of it contain the global best). A fuzzy term expands
+    // to the best terms of all the indexes together (issue #12478)
+    return FullTextSearch.search(indexes, query, limit, guard, restrictedFields, ridFilter, reuse);
   }
 
   /** Every match with its score, cached for the statement. Stops when the statement is terminated or past its deadline. */
   private Map<RID, Float> completeSearch(final CommandContext context) {
+    return completeSearch(context, null);
+  }
+
+  /** As {@link #completeSearch(CommandContext)}, scoring the postings in {@code reuse}, if any, where the limited search left them. */
+  private Map<RID, Float> completeSearch(final CommandContext context, final FullTextPostingsReuse reuse) {
     completeSearches.incrementAndGet();
-    final Map<RID, Float> allResults = searchAll(-1, WorkGuard.forCommandDeadline(context), null);
+    // before the index is read, unless an earlier search of the statement took it already
+    overlap(context);
+    final Map<RID, Float> allResults = searchAll(-1, WorkGuard.forCommandDeadline(context), null, reuse);
     context.setCachedValue(cacheKey, allResults);
     return allResults;
+  }
+
+  /** The state the searches of this statement read the index in, taken before the first of them reads it. */
+  private Overlap overlap(final CommandContext context) {
+    Overlap overlap = (Overlap) context.getCachedValue(overlapCacheKey);
+    if (overlap == null) {
+      overlap = new Overlap((DatabaseInternal) context.getDatabase(), indexes, query, restrictedFields, context);
+      context.setCachedValue(overlapCacheKey, overlap);
+    }
+    return overlap;
+  }
+
+  /**
+   * Whether the record the plan evaluates the condition on, whose RID the search matched, is a match itself: always when no commit
+   * overlapped the search, and otherwise when the record still matches the query (issue #16074).
+   */
+  private boolean isStillAMatch(final Identifiable currentRecord, final CommandContext context) {
+    final Overlap overlap = (Overlap) context.getCachedValue(overlapCacheKey);
+    return overlap == null || overlap.keeps(currentRecord);
+  }
+
+  /**
+   * The {@link CommitOverlap} of the search, which holds a record read after a commit to the query (issue #16074), on the record
+   * alone (see {@link FullTextRecordCheck}).
+   * <p>
+   * One per search and statement, shared by every fetch and every evaluation of the condition.
+   */
+  private static final class Overlap extends CommitOverlap {
+    private final DatabaseInternal database;
+    private final List<TypeIndex>  indexes;
+    private final String           query;
+    private final List<String>     restrictedFields;
+    private final CommandContext   context;
+    private       FullTextRecordCheck check;
+    /** The records the fetch checked and answered: the plan evaluates the condition on its rows again, and need not check twice. */
+    private       Set<RID>         kept;
+
+    private Overlap(final DatabaseInternal database, final List<TypeIndex> indexes, final String query,
+        final List<String> restrictedFields, final CommandContext context) {
+      super(database);
+      this.database = database;
+      this.indexes = indexes;
+      this.query = query;
+      this.restrictedFields = restrictedFields;
+      this.context = context;
+    }
+
+    /** Whether a record just read, whose RID the search matched, is a row of the search. */
+    private boolean keeps(final Record record) {
+      return isOneState() || !(record instanceof final Document document) || matches(document, true);
+    }
+
+    /** {@link #keeps(Record)} for the record the plan evaluates the condition on, which another step may have read. */
+    private boolean keeps(final Identifiable currentRecord) {
+      // before the state is asked for: the plan can have fetched the record without its content
+      final Record record = load(currentRecord);
+      if (record == null)
+        // gone since the plan fetched it: a match no more
+        return false;
+      if (isOneState())
+        return true;
+      // changed in memory and not saved yet: answered as before
+      final Document document = indexedValues(record);
+      return document == null || matches(document, false);
+    }
+
+    /**
+     * One record at a time: the rows of a statement can be evaluated by more than one thread, and the check is not thread-safe.
+     *
+     * @param fetched the record is a row of the fetch, remembered so that the condition evaluated on it later does not check it again
+     */
+    private synchronized boolean matches(final Document document, final boolean fetched) {
+      final RID rid = document.getIdentity();
+      if (!fetched && kept != null && kept.contains(rid))
+        return true;
+      if (check == null)
+        check = new FullTextRecordCheck(database, indexes, query, restrictedFields, WorkGuard.forCommandDeadline(context));
+      if (!check.matches(document))
+        return false;
+      if (fetched) {
+        if (kept == null)
+          kept = new HashSet<>();
+        kept.add(rid);
+      }
+      return true;
+    }
   }
 
   /**
@@ -316,37 +437,25 @@ final class FullTextFunctionSearch {
         if (!scorer.covers(rid))
           continue;
         if (document == null) {
-          document = indexedValues(currentRecord);
+          document = CommitOverlap.indexedValues(CommitOverlap.load(currentRecord));
           if (document == null)
             return Float.NaN;
         }
         // every row counts, so that rows without postings still use the budget up
         ++analyzed[0];
-        final float own = scorer.score(document, analyzed);
+        final float own;
+        try {
+          own = scorer.score(document, analyzed);
+        } catch (final RecordNotFoundException e) {
+          // a record the target fetched without loading it, deleted by a concurrent commit since: the complete search answers
+          return Float.NaN;
+        }
         if (Float.isNaN(own))
           return Float.NaN;
         if (own != FullTextRecordScorer.NO_MATCH)
           score = own;
       }
       return score;
-    }
-
-    /**
-     * The record whose values the index holds postings for, or null when they may not be: a document changed in memory and not
-     * saved yet, or no document.
-     */
-    private static Document indexedValues(final Identifiable currentRecord) {
-      final Record record;
-      try {
-        record = currentRecord instanceof final Record loaded ? loaded : currentRecord.getRecord(true);
-      } catch (final RecordNotFoundException e) {
-        return null;
-      }
-      if (!(record instanceof final Document document))
-        return null;
-      if (document instanceof final MutableDocument mutable && mutable.isDirty())
-        return null;
-      return document;
     }
   }
 
@@ -390,11 +499,12 @@ final class FullTextFunctionSearch {
    * RIDs without loading a record.
    */
   private record AllMatches(DatabaseInternal database, Map<RID, Float> matches, RIDFilter filter, RIDFilter recordFilter,
-                            IndexedFunctionPushdown.Order order, WorkGuard guard) implements Iterable<Record>, IndexedMatchSource.Rids {
+                            IndexedFunctionPushdown.Order order, WorkGuard guard, Overlap overlap)
+      implements Iterable<Record>, IndexedMatchSource.Rids {
     @Override
     public Iterator<Record> iterator() {
       // a fresh heap on every call: re-iterating re-orders the same matches rather than searching again
-      return new MatchingRecords(database, matches, filter, -1, null, filter, recordFilter, order, guard);
+      return new MatchingRecords(database, matches, filter, -1, null, filter, recordFilter, order, guard, overlap);
     }
 
     @Override
@@ -405,19 +515,23 @@ final class FullTextFunctionSearch {
         // the bucket filter first: a bucket the caller may not read is never loaded
         if (!bucketFilter.test(rid.getBucketId()) || filter != null && !filter.accepts(rid))
           continue;
-        if (recordFilter != null && !recordFilter.decidesBucket(rid.getBucketId())) {
-          // a bucket no index listing decided: the records' predicate is tested on the loaded record, as the rows do (issue #11069)
+        // a bucket no index listing decided: the records' predicate is tested on the loaded record, as the rows do (issue #11069)
+        final boolean filtersRecord = recordFilter != null && !recordFilter.decidesBucket(rid.getBucketId());
+        if (!filtersRecord && !database.existsRecord(rid))
+          // as the rows skip a record gone since the index was updated (a slot-table check, no record read)
+          continue;
+        if (filtersRecord || !overlap.isOneState()) {
+          // after a commit overlapped the search the RID can name another record, or other values: the record is read and held to
+          // the query, as the rows do (issue #16074)
           final Record record;
           try {
             record = database.lookupByRID(rid, true);
           } catch (final RecordNotFoundException e) {
             continue;
           }
-          if (record == null || !recordFilter.acceptsRecord(record))
+          if (record == null || filtersRecord && !recordFilter.acceptsRecord(record) || !overlap.keeps(record))
             continue;
-        } else if (!database.existsRecord(rid))
-          // as the rows skip a record gone since the index was updated (a slot-table check, no record read)
-          continue;
+        }
         if (!action.test(rid))
           return;
       }
@@ -430,8 +544,9 @@ final class FullTextFunctionSearch {
    * costs a logarithmic pop, and a match is held as one reference and, best first, one primitive.
    * <p>
    * When the matches are only the best ones of a search with a limit, the first {@code trustedPrefix} of them are the first
-   * of the complete order. Past that point the iteration switches to the complete search and skips the rows already served,
-   * which the shared order (score, then RID) makes exactly the same rows.
+   * of the complete order. Past that point the iteration switches to the complete search and leaves out the rows already served
+   * (by RID, see {@link #continueWithCompleteSearch}), which the shared order (score, then RID) makes the rows it would have
+   * skipped by count, and keeps each row answered once when it is not.
    */
   private static final class MatchingRecords implements Iterator<Record> {
     private final DatabaseInternal              database;
@@ -441,6 +556,7 @@ final class FullTextFunctionSearch {
     private final RIDFilter                     continuationFilter;
     /** Tests each loaded record against the filter's predicate on the records, or null when there is none (issue #11069). */
     private final RIDFilter                     recordFilter;
+    private final Overlap                       overlap;
     private       Supplier<Map<RID, Float>>     complete;
     private       int                           trustedPrefix;
     private       RID[]                         rids;
@@ -455,15 +571,16 @@ final class FullTextFunctionSearch {
      */
     private MatchingRecords(final DatabaseInternal database, final Map<RID, Float> matches, final RIDFilter filter,
         final int trustedPrefix, final Supplier<Map<RID, Float>> complete, final RIDFilter continuationFilter,
-        final RIDFilter recordFilter, final IndexedFunctionPushdown.Order order, final WorkGuard guard) {
+        final RIDFilter recordFilter, final IndexedFunctionPushdown.Order order, final WorkGuard guard, final Overlap overlap) {
       this.database = database;
+      this.overlap = overlap;
       this.guard = guard;
       this.order = order;
       this.trustedPrefix = trustedPrefix;
       this.complete = complete;
       this.continuationFilter = continuationFilter;
       this.recordFilter = recordFilter;
-      buildHeap(matches, filter);
+      buildHeap(matches, filter, null);
     }
 
     @Override
@@ -495,7 +612,9 @@ final class FullTextFunctionSearch {
         guard.check();
         try {
           final Record record = database.lookupByRID(rid, true);
-          if (record != null && (recordFilter == null || recordFilter.acceptsRecord(record)))
+          // A record read after a commit overlapped the search is held to the query: the commit can have given the RID to another
+          // record, or taken the words out of this one (issue #16074). A record dropped counts as one that is gone
+          if (record != null && (recordFilter == null || recordFilter.acceptsRecord(record)) && overlap.keeps(record))
             return record;
         } catch (final RecordNotFoundException e) {
           // Record was deleted since the index was last updated, skip it
@@ -504,22 +623,24 @@ final class FullTextFunctionSearch {
     }
 
     /**
-     * The best matches are used up and more rows are pulled: continue in the order of the complete search. Skipping the
-     * {@code served} first rows of it is exact only because the order is total - equal scores are broken by RID - so the
-     * best matches' heap and the complete one put every shared row in the same position.
+     * The best matches are used up and more rows are pulled: continue in the order of the complete search, without the rows
+     * already served. Those are skipped by RID, not by count: when the complete search puts the rest in the order the best matches
+     * would have given it (equal scores are broken by RID, so the order is total) both are the same rows, but a commit between the
+     * two searches, or a query shape the complete search reads again, can order the rest differently, and a count would then repeat
+     * some rows and drop others.
      */
     private void continueWithCompleteSearch() {
       final Supplier<Map<RID, Float>> search = complete;
       complete = null;
       trustedPrefix = -1;
-      buildHeap(search.get(), continuationFilter);
-      for (int i = 0; i < served && size > 0; i++) {
-        guard.checkPeriodically(++ticks);
-        pop();
-      }
+      // pop() leaves the rows it served behind the heap, in the tail of its array
+      final Set<RID> done = HashSet.newHashSet(Math.max(12, served));
+      for (int i = size; i < size + served; i++)
+        done.add(rids[i]);
+      buildHeap(search.get(), continuationFilter, done);
     }
 
-    private void buildHeap(final Map<RID, Float> matches, final RIDFilter filter) {
+    private void buildHeap(final Map<RID, Float> matches, final RIDFilter filter, final Set<RID> skip) {
       final boolean byScore = order == IndexedFunctionPushdown.Order.FUNCTION;
       rids = new RID[matches.size()];
       scores = byScore ? new float[rids.length] : null;
@@ -527,7 +648,7 @@ final class FullTextFunctionSearch {
       for (final Map.Entry<RID, Float> entry : matches.entrySet()) {
         guard.checkPeriodically(++ticks);
         final RID rid = entry.getKey();
-        if (filter != null && !filter.accepts(rid))
+        if (filter != null && !filter.accepts(rid) || skip != null && skip.contains(rid))
           continue;
         rids[size] = rid;
         if (byScore)
@@ -544,7 +665,8 @@ final class FullTextFunctionSearch {
       final RID first = rids[0];
       --size;
       rids[0] = rids[size];
-      rids[size] = null;
+      // the row served stays behind the heap, where the continuation reads which rows it must not answer again
+      rids[size] = first;
       if (scores != null)
         scores[0] = scores[size];
       if (size > 1)

@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
@@ -70,10 +71,8 @@ public class InsertExecutionPlanner {
 
   public InsertExecutionPlan createExecutionPlan(final CommandContext context) {
 
-    if (targetType != null && targetType.getStringValue().startsWith("$")) {
-      String variable = (String) context.getVariable(targetType.getStringValue());
-      targetType = new Identifier(variable);
-    }
+    if (targetType != null)
+      targetType = resolveTypeVariable(targetType, context);
 
     final InsertExecutionPlan result = new InsertExecutionPlan(context);
 
@@ -85,7 +84,7 @@ public class InsertExecutionPlanner {
     handleTargetType(result, targetType, context);
     handleSetFields(result, insertBody, context);
     if (targetBucket != null) {
-      String name = resolveBucketName(targetBucket, context);
+      String name = targetBucket.resolveName(context.getInputParameters());
       if (name == null && targetBucket.getBucketNumber() != null) {
         name = context.getDatabase().getSchema().getBucketById(targetBucket.getBucketNumber()).getName();
       }
@@ -96,6 +95,22 @@ public class InsertExecutionPlanner {
     handleReturn(result, returnStatement, context);
 
     return result;
+  }
+
+  /**
+   * Resolves a {@code $variable} naming the target type of INSERT, CREATE VERTEX and CREATE EDGE (issue #14836). The variable holds
+   * whatever the script bound: its text is the type name, so a value that is not text names a type the schema then reports as not
+   * existing. An undefined variable is refused naming it, as CREATE TYPE and CREATE INDEX do. Any other identifier is returned as is.
+   */
+  static Identifier resolveTypeVariable(final Identifier typeName, final CommandContext context) {
+    final String name = typeName.getStringValue();
+    if (!name.startsWith("$"))
+      return typeName;
+
+    final Object resolved = context.getVariable(name);
+    if (resolved == null)
+      throw new CommandSemanticException("Variable '" + name + "' naming the target type is not defined");
+    return new Identifier(resolved.toString());
   }
 
   private void handleSave(final InsertExecutionPlan result, final Identifier targetClusterName, final CommandContext context) {
@@ -119,7 +134,7 @@ public class InsertExecutionPlanner {
     } else if (insertBody.getJsonArrayContent() != null) {
       result.chain(new UpdateContentStep(insertBody.getJsonArrayContent(), context));
     } else if (insertBody.getContentInputParam() != null) {
-      result.chain(new UpdateContentStep(insertBody.getContentInputParam(), context));
+      result.chain(new UpdateContentStep(insertBody.getContentInputParam(), "INSERT", context));
     } else if (insertBody.getSetExpressions() != null) {
       final List<UpdateItem> items = new ArrayList<>();
       for (final InsertSetExpression exp : insertBody.getSetExpressions()) {
@@ -142,14 +157,15 @@ public class InsertExecutionPlanner {
     int tot = 1;
     if (body != null && body.getValueExpressions() != null && body.getValueExpressions().size() > 0)
       tot = body.getValueExpressions().size();
-    else if (body != null && body.getJsonArrayContent() != null && body.getJsonArrayContent().items.size() > 0)
+    else if (body != null && body.getJsonArrayContent() != null)
+      // an empty array inserts nothing, as an empty list parameter does (issue #14546)
       tot = body.getJsonArrayContent().items.size();
     else if (body != null && body.getContentInputParam() != null) {
       // A CONTENT input parameter that resolves to a List must create one record per item, exactly like the
       // JSON-array literal form above (#6463). The parameter is already bound in the context by the time the
       // execution plan is created (see InsertStatement.execute), so it can be sized here rather than deferred.
       final Object paramValue = body.getContentInputParam().getValue(context.getInputParameters());
-      if (paramValue instanceof List<?> list && !list.isEmpty())
+      if (paramValue instanceof List<?> list)
         tot = list.size();
     }
 
@@ -158,7 +174,7 @@ public class InsertExecutionPlanner {
       // and no number were given at all. An unknown name or id still raised out of the throwing lookups before it
       // could run - i.e. the guard was dead for exactly the input it reads as though it handles.
       final com.arcadedb.engine.Bucket bucket;
-      final String resolvedName = resolveBucketName(targetBucket, context);
+      final String resolvedName = targetBucket.resolveName(context.getInputParameters());
       if (resolvedName != null)
         bucket = context.getDatabase().getSchema().getBucketByNameIfExists(resolvedName);
       else if (targetBucket.getBucketNumber() != null)
@@ -191,31 +207,6 @@ public class InsertExecutionPlanner {
     return new CommandSQLParsingException("Target bucket not specified");
   }
 
-  /**
-   * Resolves the bucket name from a Bucket object, handling parameterized bucket names.
-   * If the bucket has an inputParam, it resolves the parameter value from the context.
-   *
-   * @param bucket  the bucket object to resolve
-   * @param context the command context containing input parameters
-   * @return the resolved bucket name, or null if it cannot be resolved
-   */
-  private String resolveBucketName(final Bucket bucket, final CommandContext context) {
-    // First check for literal bucket name
-    if (bucket.getBucketName() != null) {
-      return bucket.getBucketName();
-    }
-
-    // Check for input parameter
-    if (bucket.getInputParam() != null) {
-      final Object paramValue = bucket.getInputParam().getValue(context.getInputParameters());
-      if (paramValue != null) {
-        return paramValue.toString();
-      }
-    }
-
-    return null;
-  }
-
   private void handleInsertSelect(final InsertExecutionPlan result, final SelectStatement selectStatement,
       final CommandContext context) {
     final InternalExecutionPlan subPlan = selectStatement.createExecutionPlan(context);
@@ -225,13 +216,13 @@ public class InsertExecutionPlanner {
     Identifier effectiveTargetType = targetType;
     if (effectiveTargetType == null && targetBucket != null) {
       // #5636: identical in shape to handleCreateRecord above, which it had drifted from in three ways. It read
-      // getBucketName() directly instead of resolveBucketName(), so a PARAMETERIZED target - INSERT INTO bucket:?
+      // getBucketName() directly instead of Bucket.resolveName(), so a PARAMETERIZED target - INSERT INTO bucket:?
       // FROM SELECT ... - never resolved its parameter and failed even for a bucket that exists. It had no
       // `else bucket = null` arm, so an unknown bucket lost its message to a generic SchemaException and a target
       // with neither name nor number unboxed null on getBucketNumber(). And its message named nothing.
       final com.arcadedb.engine.Bucket bucket = findTargetBucket(context);
       if (bucket == null)
-        throw missingTargetBucket(resolveBucketName(targetBucket, context));
+        throw missingTargetBucket(targetBucket.resolveName(context.getInputParameters()));
 
       effectiveTargetType = new Identifier(context.getDatabase().getSchema().getTypeNameByBucketId(bucket.getFileId()));
     }
@@ -307,7 +298,7 @@ public class InsertExecutionPlanner {
   /** The bucket the statement names as its target, by name, parameter or number, or null when it names none that exists. */
   private com.arcadedb.engine.Bucket findTargetBucket(final CommandContext context) {
     final Schema schema = context.getDatabase().getSchema();
-    final String name = resolveBucketName(targetBucket, context);
+    final String name = targetBucket.resolveName(context.getInputParameters());
     if (name != null)
       return schema.getBucketByNameIfExists(name);
     if (targetBucket.getBucketNumber() != null)

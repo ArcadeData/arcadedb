@@ -19,8 +19,14 @@
 package com.arcadedb.server.http.ws;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.DatabaseNotAvailableException;
+import com.arcadedb.exception.LinkedRecordsNotSupportedException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.security.ServerSecurity;
@@ -47,6 +53,8 @@ public class WebSocketEventBus {
   private final       ArcadeDBServer                                                               arcadeServer;
   public static final String                                                                       CHANNEL_ID       = "ID";
   public static final String                                                                       USER             = "USER";
+  /** The property of a subscribe message a client declares with that it reads the RIDs of linked databases (issue #15819). */
+  public static final String                                                                       LINKED_RIDS      = "linkedRids";
   /** How many times a subscribe resolves a name whose instance is closed under it before it refuses (issue #10801). */
   private static final int MAX_SUBSCRIBE_RESOLUTIONS = 10;
 
@@ -77,10 +85,17 @@ public class WebSocketEventBus {
    * stream too.
    */
   public void subscribe(final String databaseName, final String type, final Set<ChangeEvent.TYPE> changeTypes, final WebSocketChannel channel) {
+    subscribe(databaseName, type, changeTypes, false, channel);
+  }
+
+  /** @param readsLinkedRIDs whether the client declares that it reads the RIDs of linked databases (issue #15819) */
+  public void subscribe(final String databaseName, final String type, final Set<ChangeEvent.TYPE> changeTypes, final boolean readsLinkedRIDs,
+      final WebSocketChannel channel) {
     // Resolved outside the per-database lock: the snapshot installer holds the registry lock while it reports the instance it
     // registered, and that report takes the per-database lock (onDatabaseRegistered)
     for (int attempt = 0; attempt <= MAX_SUBSCRIBE_RESOLUTIONS; attempt++)
-      if (subscribeTo(this.arcadeServer.getDatabaseForClient(databaseName), databaseName, type, changeTypes, channel))
+      if (subscribeTo(this.arcadeServer.getDatabaseForClient(databaseName), databaseName, type, changeTypes, readsLinkedRIDs,
+          channel))
         return;
     throw new DatabaseNotAvailableException("Database '" + databaseName + "' is not available: it keeps being closed");
   }
@@ -92,7 +107,7 @@ public class WebSocketEventBus {
    * {@code close database} its refusal.
    */
   private boolean subscribeTo(final ServerDatabase database, final String databaseName, final String type,
-      final Set<ChangeEvent.TYPE> changeTypes, final WebSocketChannel channel) {
+      final Set<ChangeEvent.TYPE> changeTypes, final boolean readsLinkedRIDs, final WebSocketChannel channel) {
     synchronized (lockFor(databaseName)) {
       if (!database.isOpen())
         return false;
@@ -109,8 +124,12 @@ public class WebSocketEventBus {
       }
 
       final var channelId = (UUID) channel.getAttribute(CHANNEL_ID);
-      this.subscribers.computeIfAbsent(databaseName, k -> new ConcurrentHashMap<>())
-          .computeIfAbsent(channelId, k -> new EventWatcherSubscription(databaseName, channel)).add(type, changeTypes);
+      final EventWatcherSubscription subscription = this.subscribers.computeIfAbsent(databaseName, k -> new ConcurrentHashMap<>())
+          .computeIfAbsent(channelId, k -> new EventWatcherSubscription(databaseName, channel));
+      // Before the types, so no change is matched while the declaration is not seen yet
+      if (readsLinkedRIDs)
+        subscription.declareLinkedRIDs();
+      subscription.add(type, changeTypes);
       return true;
     }
   }
@@ -180,15 +199,34 @@ public class WebSocketEventBus {
   }
 
   public void publish(final ChangeEvent event) {
-    final var databaseName = event.getRecord().getDatabase().getName();
-    final var databaseSubscribers = this.subscribers.get(databaseName);
-    if (databaseSubscribers == null)
-      return;
+    final Database recordDatabase;
+    final String databaseName;
+    final ConcurrentHashMap<UUID, EventWatcherSubscription> databaseSubscribers;
+    final int bucketId;
+    final String json;
+    final boolean hasLinkedRIDs;
+    try {
+      recordDatabase = event.getRecord().getDatabase();
+      databaseName = recordDatabase.getName();
+      databaseSubscribers = this.subscribers.get(databaseName);
+      if (databaseSubscribers == null)
+        return;
 
-    // Serialize the event ONCE for the whole fan-out instead of once per subscriber: ChangeEvent.toJSON does a full
-    // record.toJSON(true) + String materialization, so per-subscriber serialization is O(N x record size) on the single
-    // watcher thread and can back up the bounded queue and drop events.
-    final String json = event.toJSON();
+      // The bucket of the record is what the per-type read grants are keyed on: resolved once for the whole fan-out
+      final RID identity = event.getRecord().getIdentity();
+      bucketId = identity != null ? identity.getBucketId() : -1;
+
+      // Serialize the event ONCE for the whole fan-out instead of once per subscriber: ChangeEvent.toJSON does a full
+      // record.toJSON(true) + String materialization, so per-subscriber serialization is O(N x record size) on the single
+      // watcher thread and can back up the bounded queue and drop events.
+      json = event.toJSON();
+      hasLinkedRIDs = DatabaseLinks.hasLinks(recordDatabase) && DatabaseLinks.containsLinkedRID(json);
+    } catch (final RuntimeException | StackOverflowError e) {
+      // A change that cannot be prepared is skipped and the watcher thread goes on with the next one, as it does for a failure on
+      // one subscription (issue #4479). The error is of this one conversion too: the stack is unwound by the time it is caught
+      LogManager.instance().log(this, Level.SEVERE, "Error while preparing a change event for publishing, the change is skipped", e);
+      return;
+    }
 
     // onError may run on an XNIO IO thread after sendText returns, so the zombie collector must be thread-safe.
     final var zombieConnections = new ConcurrentLinkedQueue<UUID>();
@@ -248,12 +286,23 @@ public class WebSocketEventBus {
         // Authorization is re-checked on DELIVERY, not only at SUBSCRIBE time (issue #6762): the identity is
         // captured once at the handshake, so revoking a user's access to the database - or dropping the user
         // outright - otherwise left the change stream flowing until the client happened to disconnect.
-        if (!isStillAuthorized(subscription, databaseName)) {
+        final Delivery delivery = deliveryTo(subscription, recordDatabase, bucketId);
+        if (delivery == Delivery.DROP) {
           LogManager.instance().log(this, Level.WARNING,
               "Dropping change-stream subscription %s: the user is no longer authorized on database '%s'", null,
               channelId, databaseName);
           zombieConnections.add(channelId);
           subscription.close();
+          return;
+        }
+
+        // The subscription is legitimate for the other types of the database: only this change is passed over
+        if (delivery == Delivery.SKIP)
+          return;
+
+        // An older client reads a RID of a linked database as the one of another record: it is told, not left with a missing change
+        if (hasLinkedRIDs && !subscription.readsLinkedRIDs()) {
+          sendLinkedRIDsRefusal(subscription.getChannel());
           return;
         }
 
@@ -313,22 +362,61 @@ public class WebSocketEventBus {
     });
   }
 
+  private void sendLinkedRIDsRefusal(final WebSocketChannel channel) {
+    final JSONObject refusal = new JSONObject().put("result", "error").put("error", "Linked records not supported")
+        .put("detail", LinkedRecordsNotSupportedException.undeclaredInSubscription(LINKED_RIDS));
+    final long maxPending = this.arcadeServer.getConfiguration().getValueAsLong(GlobalConfiguration.SERVER_WS_MAX_PENDING_CONTROL_BYTES);
+    WebSocketFrameSender.sendBudgeted(channel, refusal.toString(), maxPending);
+  }
+
+  /** What one change is to do for one subscriber. */
+  private enum Delivery {
+    /** The change is sent. */
+    SEND,
+    /** The change is passed over, the subscription stays: the subscriber may not read the type of the record. */
+    SKIP,
+    /** The subscription is closed: the subscriber may no longer read the database at all. */
+    DROP
+  }
+
   /**
-   * Whether the identity that opened this channel may still read {@code databaseName}.
+   * What the change of a record of {@code bucketId} is to do for the identity that opened this channel: sent when it may read
+   * the database AND the type the record belongs to, passed over when it may read the database but not that type, and the
+   * subscription dropped when it may not read the database any more.
    * <p>
    * The {@link ServerSecurityUser} captured at the handshake is a snapshot: {@code ServerSecurity.updateUser}
    * replaces the instance and {@code dropUser} removes it, so the current grant has to be re-resolved by name. A
    * channel with no identity attached (embedded/test wiring, where no security is installed) is left alone.
+   * <p>
+   * The per-type read grant is the one the engine asks for every record read ({@code READ_RECORD} on the bucket of the
+   * record), taken from the same live principal: a type the group may not read is never pushed, whether the subscription names
+   * it or covers every type, and a grant changed after the subscription is honoured by the next change. A lookup in the
+   * grant array of the user, nothing is allocated per subscriber.
    */
-  private boolean isStillAuthorized(final EventWatcherSubscription subscription, final String databaseName) {
+  private Delivery deliveryTo(final EventWatcherSubscription subscription, final Database database, final int bucketId) {
     final WebSocketChannel channel = subscription.getChannel();
     if (channel == null || this.arcadeServer == null)
-      return true;
+      return Delivery.SEND;
+
+    final ServerSecurityUser current;
     try {
-      final ServerSecurityUser current = revalidatedUser(channel);
-      return current == null || current.canAccessToDatabase(databaseName);
+      current = revalidatedUser(channel);
+      if (current == null)
+        return Delivery.SEND;
+      if (!current.canAccessToDatabase(database.getName()))
+        return Delivery.DROP;
     } catch (final ServerSecurityException e) {
-      return false;
+      return Delivery.DROP;
+    }
+
+    // A negative bucket id is a record with no identity, so no bucket to look a grant up for: it is passed over, not sent
+    try {
+      return bucketId >= 0 && current.getDatabaseUser(database).requestAccessOnFile(bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD) ?
+          Delivery.SEND :
+          Delivery.SKIP;
+    } catch (final ServerSecurityException e) {
+      // The grants are being rebuilt: this change is passed over rather than sent on a map that is not complete
+      return Delivery.SKIP;
     }
   }
 

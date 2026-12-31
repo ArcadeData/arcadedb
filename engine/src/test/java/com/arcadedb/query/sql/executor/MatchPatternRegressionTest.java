@@ -22,7 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
@@ -186,7 +186,7 @@ class MatchPatternRegressionTest extends TestHelper {
     assertThatThrownBy(() -> paths("""
         MATCH {type: S, as: s, where: (id = $matched.f.path)}, {type: F, as: f, where: (path = $matched.s.filePath)}
         RETURN f.path AS p"""))
-        .isInstanceOf(CommandExecutionException.class)
+        .isExactlyInstanceOf(CommandSQLParsingException.class)
         .hasMessageContaining("circular dependency");
   }
 
@@ -370,6 +370,56 @@ class MatchPatternRegressionTest extends TestHelper {
     return out;
   }
 
+  // ---- #14857: a NOT pattern node without an alias gets a default alias ----
+  /*
+   * Issue #14857: default aliases were assigned to the positive pattern only. A NOT item without a {...} filter threw a
+   * NullPointerException, and two alias-less {} nodes of a NOT pattern both bound the null alias, so the second hop had to
+   * land on the first node and the NOT kept rows it should have dropped.
+   */
+
+  /** Regression test for issue #14857. */
+  @Test
+  void notPatternItemWithoutFilterGetsDefaultAlias() {
+    notPatternGraph();
+    // only P3 has no outgoing K
+    assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}.out('K') RETURN x.id AS x")).containsExactly(3L);
+    assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}-K-> RETURN x.id AS x")).containsExactly(3L);
+    // only P1 reaches P3 in two hops (1->2->3), so the NOT drops P1 and keeps the others
+    assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}.out('K').out('K'){where: (id = 3)} RETURN x.id AS x")).containsExactly(0L, 2L,
+        3L);
+  }
+
+  /** Regression test for issue #14857. */
+  @Test
+  void notPatternAnonymousNodesDoNotShareOneAlias() {
+    notPatternGraph();
+    assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}.out('K'){}.out('K'){where: (id = 3)} RETURN x.id AS x")).containsExactly(0L,
+        2L, 3L);
+    assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}-K->{}-K->{where: (id = 3)} RETURN x.id AS x")).containsExactly(0L, 2L, 3L);
+    // the NOT default aliases must not reuse the one the positive pattern gave its anonymous neighbour
+    assertThat(notIds("MATCH {type: P, as: x}.out('K'){}, NOT {as: x}.out('K'){}.out('K'){where: (id = 3)} RETURN DISTINCT x.id AS x"))
+        .containsExactly(0L, 2L);
+  }
+
+  /** Regression test for issue #14857: the default alias an alias-less NOT origin now gets keeps the existing refusal. */
+  @Test
+  void notPatternOriginWithoutAliasIsStillRefused() {
+    notPatternGraph();
+    assertThatThrownBy(() -> notIds("MATCH {type: P, as: x}, NOT {}.out('K'){as: x} RETURN x.id AS x"))
+        .isExactlyInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("The first alias in a NOT expression has to be present in the positive pattern");
+  }
+
+  private List<Long> notIds(final String query) {
+    final List<Long> out = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", query)) {
+      while (rs.hasNext())
+        out.add(rs.next().getProperty("x"));
+    }
+    Collections.sort(out);
+    return out;
+  }
+
   // ---- #9249: $matched read inside an IN subquery ----
   /*
    * Issue #9249: a MATCH node filter that reads {@code $matched} only inside a nested statement was planned as independent of
@@ -492,7 +542,7 @@ class MatchPatternRegressionTest extends TestHelper {
     for (final String direction : new String[] { "", " ASC", " DESC" })
       assertThatThrownBy(() -> database.query("sql",
           "MATCH {type:S, as:s}.out('R'){as:p} RETURN s.@rid AS srid, p.n AS pn ORDER BY @rid" + direction).close())//
-          .isInstanceOf(CommandExecutionException.class)//
+          .isInstanceOf(CommandSQLParsingException.class)//
           .hasMessageContaining("ORDER BY @rid has no meaning on the rows of this MATCH")//
           .hasMessageContaining("<alias>.@rid");
   }
@@ -502,7 +552,7 @@ class MatchPatternRegressionTest extends TestHelper {
   void bareTypeOnAProjectionIsRefused() {
     orderByRecordAttributeGraph();
     assertThatThrownBy(() -> database.query("sql", "MATCH {type:S, as:s} RETURN s.n AS n ORDER BY @type").close())//
-        .isInstanceOf(CommandExecutionException.class)//
+        .isInstanceOf(CommandSQLParsingException.class)//
         .hasMessageContaining("ORDER BY @type has no meaning");
   }
 
@@ -511,9 +561,9 @@ class MatchPatternRegressionTest extends TestHelper {
   void bareRidOnPathsAndPatternsIsRefused() {
     orderByRecordAttributeGraph();
     assertThatThrownBy(() -> database.query("sql", "MATCH {type:S, as:s}.out('R'){as:p} RETURN $paths ORDER BY @rid").close())//
-        .isInstanceOf(CommandExecutionException.class);
+        .isInstanceOf(CommandSQLParsingException.class);
     assertThatThrownBy(() -> database.query("sql", "MATCH {type:S, as:s}.out('R'){as:p} RETURN $patterns ORDER BY @rid").close())//
-        .isInstanceOf(CommandExecutionException.class);
+        .isInstanceOf(CommandSQLParsingException.class);
   }
 
   /** Regression test for issue #9911. */
@@ -1163,5 +1213,96 @@ class MatchPatternRegressionTest extends TestHelper {
         "0.0@0[]", //
         "1.1@1[1.1]", "2.1@2[1.1, 2.1]", "2.0@2[1.1, 2.0]", //
         "1.0@1[1.0]", "2.1@2[1.0, 2.1]", "2.0@2[1.0, 2.0]");
+  }
+
+  // ---- #13766: the walk saves and restores the context once per row, not once per vertex ----
+  private static final String BINDING_PROBE = "issue13766BindingProbe";
+
+  /**
+   * Regression test for issue #13766.
+   * <p>
+   * The walk binds {@code $depth} and {@code $currentMatch} at every vertex and {@code $matched} once per row. The filter
+   * rejects depths 0 and 1, so one row is the end of several visits: each of them still sees its own vertex and depth.
+   */
+  @Test
+  void everyVertexOfTheWalkSeesItsOwnBindings() {
+    whileLazyPathsGraph();
+    assertThat(ids("MATCH {type: N, where: (layer = 0 AND k = 0), as: a}.out('E'){while: ($depth < 3), "
+        + "where: ($depth = 2 AND $currentMatch.layer = $depth AND $matched.a.k = 0), as: b} RETURN b.layer AS id"))
+        .containsExactly(2, 2, 2, 2);
+    // THE SAME ON THE CYCLE, WHERE A VERTEX COMES BACK AT EVERY OTHER DEPTH
+    assertThat(ids("MATCH {type: C, where: (id = 0), as: a}.out('CE'){while: ($depth < 5), "
+        + "where: ($currentMatch.id = $depth % 2 AND $matched.a.id = 0), as: b} RETURN b.id AS id"))
+        .containsExactly(0, 1, 0, 1, 0, 1);
+  }
+
+  /**
+   * Regression test for issue #13766.
+   * <p>
+   * The walk's bindings are given back before every row leaves the step: what the rest of the plan evaluates for a row does
+   * not see the {@code $depth} or {@code $currentMatch} of the vertex the walk stopped at.
+   */
+  @Test
+  void theWalkLeavesNoBindingBehindForTheRows() {
+    whileLazyPathsGraph();
+    final List<String> seen = Collections.synchronizedList(new ArrayList<>());
+    final SQLQueryEngine sql = (SQLQueryEngine) database.getQueryEngine("sql");
+    sql.getFunctionFactory().register(new SQLFunctionAbstract(BINDING_PROBE) {
+      @Override
+      public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
+          final CommandContext context) {
+        seen.add(params[0] + ":" + context.getVariable("depth") + ":" + (context.getVariable("currentMatch") != null));
+        return true;
+      }
+
+      @Override
+      public String getSyntax() {
+        return BINDING_PROBE + "(<where>)";
+      }
+    });
+    try {
+      try (final ResultSet rs = database.query("sql", "MATCH {type: C, where: (id = 0), as: a}.out('CE'){while: ($depth < 2 AND "
+          + BINDING_PROBE + "('walk')), as: b} RETURN b.id AS id, " + BINDING_PROBE + "('row') AS probe")) {
+        assertThat(rs.stream().map(r -> r.<Integer>getProperty("id")).toList()).containsExactly(0, 1, 0);
+      }
+      // THE CONTROL: INSIDE THE WALK THE BINDINGS ARE THERE
+      assertThat(seen.stream().filter(s -> s.startsWith("walk:")).toList()).containsExactly("walk:0:true", "walk:1:true");
+      assertThat(seen.stream().filter(s -> s.startsWith("row:")).toList()).containsExactly("row:null:false", "row:null:false",
+          "row:null:false");
+    } finally {
+      sql.getFunctionFactory().unregister(BINDING_PROBE);
+    }
+  }
+
+  /**
+   * Regression test for issue #13766.
+   * <p>
+   * A neighbour that becomes a frame is no longer released and charged again: the element cap still counts the current path
+   * and the neighbours pending on it. Down the ladder to depth 10 that is 11 frames and one pending neighbour on each of the
+   * first 10, so a cap of 21 lets the walk finish and a cap of 20 stops it.
+   */
+  @Test
+  void theElementCapCountsTheCurrentPathAndItsPendingNeighbours() {
+    whileLazyPathsGraph();
+    final String query = "MATCH {type: N, where: (layer = 0 AND k = 0), as: a}.out('E'){while: ($depth < 10), as: b} RETURN b";
+    final Object previousCap = database.getConfiguration().getValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP);
+    try {
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 21L);
+      try (final ResultSet rs = database.query("sql", query)) {
+        // 2^0 + 2^1 + ... + 2^10 PATHS
+        assertThat(rs.stream().count()).isEqualTo(2047L);
+      }
+
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 20L);
+      assertThatThrownBy(() -> {
+        try (final ResultSet rs = database.query("sql", query)) {
+          while (rs.hasNext())
+            rs.next();
+        }
+      }).isInstanceOf(HeapLimitExceededException.class).hasMessageContaining("MATCH while/maxDepth traversal")
+          .hasMessageContaining("(20)");
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, previousCap);
+    }
   }
 }

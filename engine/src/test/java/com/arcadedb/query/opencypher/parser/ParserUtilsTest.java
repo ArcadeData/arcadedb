@@ -65,6 +65,37 @@ class ParserUtilsTest {
 
     // Null input
     assertThat(ParserUtils.extractPropertyParts(null)).isNull();
+
+    // A dot inside a backtick-quoted name is part of the name (issue #13751)
+    assertThat(ParserUtils.extractPropertyParts("`a.b`.p")).containsExactly("`a.b`", "p");
+    assertThat(ParserUtils.extractPropertyParts("`a.b`")).isNull();
+  }
+
+  @Test
+  void indexOfOutsideBackticks() {
+    assertThat(ParserUtils.indexOfOutsideBackticks("n.p", '.')).isEqualTo(1);
+    assertThat(ParserUtils.indexOfOutsideBackticks("`a.b`.p", '.')).isEqualTo(5);
+    assertThat(ParserUtils.indexOfOutsideBackticks("`a.b`", '.')).isEqualTo(-1);
+    // A doubled backtick is an escaped one: the name stays open across it
+    assertThat(ParserUtils.indexOfOutsideBackticks("`a``.b`.p", '.')).isEqualTo(7);
+    assertThat(ParserUtils.indexOfOutsideBackticks("`f(x)`.p", '(')).isEqualTo(-1);
+  }
+
+  @Test
+  void splitOutsideNesting() {
+    assertThat(ParserUtils.splitOutsideNesting("a, b", ',')).containsExactly("a", " b");
+    assertThat(ParserUtils.splitOutsideNesting("`a,b`.p, 1", ',')).containsExactly("`a,b`.p", " 1");
+    assertThat(ParserUtils.splitOutsideNesting("f(a, b), [1, 2], {k: 1, j: 2}, 'x,y'", ','))
+        .containsExactly("f(a, b)", " [1, 2]", " {k: 1, j: 2}", " 'x,y'");
+    assertThat(ParserUtils.splitOutsideNesting("'it\\'s, here', 2", ',')).containsExactly("'it\\'s, here'", " 2");
+  }
+
+  @Test
+  void findOperatorOutsideParenthesesSkipsBacktickedNames() {
+    assertThat(ParserUtils.findOperatorOutsideParentheses("`a=b`.p=1", "=")).isEqualTo(7);
+    assertThat(ParserUtils.findOperatorOutsideParentheses("`a=b`", "=")).isEqualTo(-1);
+    assertThat(ParserUtils.findOperatorOutsideParentheses("`a``=b`", "=")).isEqualTo(-1);
+    assertThat(ParserUtils.findOperatorOutsideParentheses("x='`'", "=")).isEqualTo(1);
   }
 
   @Test

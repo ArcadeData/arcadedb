@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseRID;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentIndexer;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.IndexMaintenanceReads;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
@@ -38,6 +39,7 @@ import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexFactoryHandler;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.InvalidIndexDefinitionException;
 import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
@@ -70,6 +72,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -113,6 +116,13 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
   /** Max query terms detailed in an EXPLAIN/PROFILE scoring breakdown (each costs one posting scan); beyond it the output is truncated. */
   private static final int MAX_EXPLAIN_TERMS = 64;
 
+  /**
+   * Max size of the text of one direct lookup ({@link #get}, which is what the SQL {@code CONTAINSTEXT} operator runs), counted
+   * both as its whitespace-separated words and as the tokens the analyzer makes of them. A lookup on several properties or
+   * conditions shares it among all of them. A longer text is refused rather than cut, which would silently drop matches.
+   */
+  static final int MAX_QUERY_TOKENS = 10_000;
+
   private final LSMTreeIndex          underlyingIndex;
   private final Analyzer              indexAnalyzer;
   private final Analyzer              queryAnalyzer;
@@ -130,22 +140,31 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * Validates that the index is not unique and is defined on STRING properties.
    */
   public static class LSMTreeFullTextIndexFactoryHandler implements IndexFactoryHandler {
+    /**
+     * The checks of a full-text definition that need no data: not unique, STRING properties only (several are allowed, for a
+     * multi-property index), no property named as the query parser's reserved default field. Run by the index builder once the key
+     * types are known and before anything is built, so a definition the statement gets wrong reaches the caller as the
+     * {@link IllegalArgumentException} it is rather than as the failure of a build (issue #12809), and again by the factory.
+     *
+     * @param propertyNames the indexed properties, or null when the index has none (a manual index)
+     *
+     * @throws IllegalArgumentException when the definition is refused
+     */
+    public static void checkDefinition(final boolean unique, final Type[] keyTypes, final List<String> propertyNames) {
+      if (unique)
+        throw new IllegalArgumentException("Full text index cannot be unique");
+      for (final Type keyType : keyTypes)
+        if (keyType != Type.STRING)
+          throw new IllegalArgumentException("Full text index can only be defined on STRING properties, found: " + keyType);
+      // A property whose name collides with the query parser's reserved default-field sentinel could not be told apart from an
+      // unqualified term on a multi-property index: refused at creation rather than mis-scoring silently
+      checkReservedPropertyNames(propertyNames);
+    }
+
     @Override
     public IndexInternal create(final IndexBuilder builder) {
-      if (builder.isUnique())
-        throw new IllegalArgumentException("Full text index cannot be unique");
-
-      // Allow multiple STRING properties for multi-property indexes
-      for (final Type keyType : builder.getKeyTypes()) {
-        if (keyType != Type.STRING)
-          throw new IllegalArgumentException(
-              "Full text index can only be defined on STRING properties, found: " + keyType);
-      }
-
-      // Reject a property whose name collides with the query parser's reserved default-field sentinel: on a multi-property index
-      // such a field could not be distinguished from an unqualified term. Fail fast at creation rather than mis-scoring silently.
-      if (builder.getMetadata() != null)
-        checkReservedPropertyNames(builder.getMetadata().propertyNames);
+      checkDefinition(builder.isUnique(), builder.getKeyTypes(),
+          builder.getMetadata() != null ? builder.getMetadata().propertyNames : null);
 
       // Get metadata if available. New full-text indexes default to BM25 similarity (issue #4687): when the user did not supply a
       // FullTextIndexMetadata, synthesize one carrying the BM25 defaults so freshly created indexes rank with BM25 out of the box.
@@ -158,8 +177,21 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
             base.associatedBucketId);
       }
 
-      return new LSMTreeFullTextIndex(builder.getDatabase(), builder.getIndexName(), builder.getFilePath(),
-          ComponentFile.MODE.READ_WRITE, builder.getPageSize(), builder.getNullStrategy(), ftMetadata);
+      try {
+        return new LSMTreeFullTextIndex(builder.getDatabase(), builder.getIndexName(), builder.getFilePath(),
+            ComponentFile.MODE.READ_WRITE, builder.getPageSize(), builder.getNullStrategy(), ftMetadata);
+      } catch (final AnalyzerNotInstantiableException e) {
+        // the definition names a class that is no analyzer: the caller's to correct. Opening an index whose metadata names one is a
+        // failure of the database instead, and keeps the IndexException
+        throw new InvalidIndexDefinitionException(e.getMessage(), e);
+      }
+    }
+  }
+
+  /** The analyzer class a definition or a stored metadata names cannot be instantiated: absent, not a Lucene analyzer, or failing. */
+  private static final class AnalyzerNotInstantiableException extends IndexException {
+    AnalyzerNotInstantiableException(final String message, final Throwable cause) {
+      super(message, cause);
     }
   }
 
@@ -341,6 +373,33 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
   }
 
   /**
+   * The postings {@link #get(Object[])} looks up for {@code keys}, as stored keys: a document matches when it has at least one of every
+   * set.
+   */
+  List<Set<Object>> lookupPostings(final Object[] keys) {
+    final List<Object[]> perProperty = splitPositionalKey(getPropertyNames(), keys);
+    final LookupBudget budget = new LookupBudget();
+    if (perProperty == null)
+      return List.of(storedPostings(keys, budget));
+    final List<Set<Object>> postings = new ArrayList<>(perProperty.size());
+    for (final Object[] key : perProperty)
+      postings.add(storedPostings(key, budget));
+    return postings;
+  }
+
+  private Set<Object> storedPostings(final Object[] keys, final LookupBudget budget) {
+    final Set<Object> postings = new HashSet<>();
+    for (final String posting : getSimpleQueryTokenBoosts(keys, budget).keySet())
+      postings.add(storedPosting(posting));
+    return postings;
+  }
+
+  /** The key the index holds for a posting: a property with {@code COLLATE CI} folds its case. */
+  Object storedPosting(final Object posting) {
+    return underlyingIndex.convertLookupKeys(new Object[] { posting })[0];
+  }
+
+  /**
    * One property's value of a positional key over a multi-property index (see {@link #splitPositionalKey}): looked up in that
    * property's qualified postings, analyzed whole. A colon in the value is literal text, as in any value: {@code jira:1234}
    * under {@code title} is analyzed into the tokens the document really stored (issue #6382's rule, unchanged).
@@ -366,14 +425,19 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    *
    * @param perProperty one single-element key per constrained property, as {@link #splitPositionalKey} returns
    * @param lookup      answers one property's key; the caller decides whether that is bucket-local or type-wide
+   * @param guard       checked between two lookups and while their answers are combined, so a statement past its deadline stops
+   *                    here rather than after the last property
    */
   static Map<RID, Float> intersectPerProperty(final List<Object[]> perProperty,
-      final Function<Object[], IndexCursor> lookup) {
+      final Function<Object[], IndexCursor> lookup, final WorkGuard guard) {
     Map<RID, Float> intersection = null;
     for (final Object[] key : perProperty) {
+      guard.check();
       final Map<RID, Float> matches = new HashMap<>();
       try (final IndexCursor cursor = lookup.apply(key)) {
+        int ticks = 0;
         while (cursor.hasNext()) {
+          guard.checkPeriodically(++ticks);
           // merge, not put: a cursor answers one entry per document today, and summing is the answer that stays right if
           // one ever answers the same document twice.
           matches.merge(canonicalRID(cursor.next().getIdentity()), cursor.getFloatScore(), Float::sum);
@@ -383,9 +447,13 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
       if (intersection == null)
         intersection = matches;
       else {
+        guard.check();
         intersection.keySet().retainAll(matches.keySet());
-        for (final Map.Entry<RID, Float> e : intersection.entrySet())
+        int ticks = 0;
+        for (final Map.Entry<RID, Float> e : intersection.entrySet()) {
+          guard.checkPeriodically(++ticks);
           e.setValue(e.getValue() + matches.get(e.getKey()));
+        }
       }
 
       if (intersection.isEmpty())
@@ -399,19 +467,24 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * Builds the most-relevant-first cursor over an already scored document set, RID as a stable tiebreaker so equal-scored
    * documents come back in a deterministic order.
    */
-  static IndexCursor rankedCursor(final Map<RID, Float> scores, final Object[] keys, final int limit) {
+  static IndexCursor rankedCursor(final Map<RID, Float> scores, final Object[] keys, final int limit, final WorkGuard guard) {
     if (scores == null || scores.isEmpty())
       return new TempIndexCursor(List.of());
 
     final ArrayList<IndexCursorEntry> list = new ArrayList<>(scores.size());
-    for (final Map.Entry<RID, Float> e : scores.entrySet())
+    int ticks = 0;
+    for (final Map.Entry<RID, Float> e : scores.entrySet()) {
+      guard.checkPeriodically(++ticks);
       list.add(new IndexCursorEntry(keys, e.getKey(), e.getValue()));
+    }
 
-    if (list.size() > 1)
+    if (list.size() > 1) {
+      guard.check();
       list.sort((o1, o2) -> {
         final int cmp = Float.compare(o2.floatScore, o1.floatScore);
         return cmp != 0 ? cmp : o1.record.getIdentity().compareTo(o2.record.getIdentity());
       });
+    }
 
     return new TempIndexCursor(limit > -1 && list.size() > limit ? list.subList(0, limit) : list);
   }
@@ -431,35 +504,55 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    */
   @Override
   public IndexCursor get(final Object[] keys, final int limit) {
+    // No command context on the direct path: the guard stops a terminated statement (issue #9894)
+    return get(keys, limit, WorkGuard.forCommandDeadline(null));
+  }
+
+  /**
+   * {@link #get(Object[], int)} stopping through {@code guard} - checked while the postings of every word of the key are read and
+   * the matches ranked - when the statement it runs for is terminated or past its deadline. The whole lookup happens before its
+   * first entry is returned, so no check between the rows of the statement reaches it.
+   * <p>
+   * A word the key repeats is looked up once and counts as many times, so it adds to the score of a match what it always did.
+   */
+  public IndexCursor get(final Object[] keys, final int limit, final WorkGuard guard) {
+    guard.check();
     final List<Object[]> perProperty = splitPositionalKey(getPropertyNames(), keys);
-    if (perProperty != null)
-      return rankedCursor(intersectPerProperty(perProperty, key -> get(key, -1)), keys, limit);
+    if (perProperty != null) {
+      // The size of all the texts together is checked before the first is looked up: the intersection stops at the first empty
+      // answer, and whether a lookup is refused must not depend on the records
+      final LookupBudget budget = new LookupBudget();
+      for (final Object[] key : perProperty)
+        getSimpleQueryTokenBoosts(key, budget);
+      return rankedCursor(intersectPerProperty(perProperty, key -> get(key, -1, guard), guard), keys, limit, guard);
+    }
 
     if (underlyingIndex.isStoreTermFrequency())
-      return getBM25(keys, limit);
+      return getBM25(keys, limit, guard);
 
     final HashMap<RID, AtomicInteger> scoreMap = new HashMap<>();
 
-    // Parse query text to handle field-specific terms (field:term)
-    final List<QueryTerm> queryTerms = queryTerms(keys);
-    // No command context on the direct path: the guard stops a terminated statement (issue #9894)
-    final WorkGuard guard = WorkGuard.forCommandDeadline(null);
-    int ticks = 0;
-
-    for (final QueryTerm term : queryTerms) {
+    // Parse query text to handle field-specific terms (field:term), keeping each stored key once with the number of times the
+    // query asks for it
+    final Map<String, int[]> lookups = new LinkedHashMap<>();
+    final LookupBudget budget = new LookupBudget();
+    for (final QueryTerm term : queryTerms(keys, budget)) {
       // Analyze the term value, with the property's own analyzer when the term is qualified to one that has it (issue #12163)
-      final List<String> keywords = analyzeText(queryAnalyzerFor(term.fieldName), new Object[] { term.value });
+      final List<String> keywords = analyzeQueryTerm(term, budget);
 
       for (final String k : keywords) {
-        final IndexCursor rids;
-        if (term.fieldName != null) {
-          // Field-specific search - look up the prefixed token
-          rids = underlyingIndex.get(new String[] { term.fieldName + ":" + k });
-        } else {
-          // Unqualified search - search without prefix
-          rids = underlyingIndex.get(new String[] { k });
-        }
+        // A field-specific search looks up the prefixed token; an unqualified one the unprefixed token, under the key it is
+        // stored with (issue #12162)
+        final String storedKey = term.fieldName != null ? term.fieldName + ":" + k : FullTextKeys.unqualifiedKey(getPropertyNames(), k);
+        lookups.computeIfAbsent(storedKey, key -> new int[1])[0]++;
+      }
+    }
 
+    int ticks = 0;
+    for (final Map.Entry<String, int[]> lookup : lookups.entrySet()) {
+      guard.check();
+      final int repeats = lookup.getValue()[0];
+      try (final IndexCursor rids = underlyingIndex.get(new String[] { lookup.getKey() })) {
         while (rids.hasNext()) {
           guard.checkPeriodically(++ticks);
           final RID rid = rids.next().getIdentity();
@@ -467,9 +560,9 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
           // Accumulate score for this RID based on term frequency in the query
           final AtomicInteger score = scoreMap.get(rid);
           if (score == null)
-            scoreMap.put(rid, new AtomicInteger(1));
+            scoreMap.put(rid, new AtomicInteger(repeats));
           else
-            score.incrementAndGet();
+            score.addAndGet(repeats);
         }
       }
     }
@@ -477,18 +570,23 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
     final int maxElements = limit > -1 ? limit : scoreMap.size();
 
     final ArrayList<IndexCursorEntry> list = new ArrayList<>(maxElements);
-    for (final Map.Entry<RID, AtomicInteger> entry : scoreMap.entrySet())
+    ticks = 0;
+    for (final Map.Entry<RID, AtomicInteger> entry : scoreMap.entrySet()) {
+      guard.checkPeriodically(++ticks);
       list.add(new IndexCursorEntry(keys, entry.getKey(), entry.getValue().get()));
+    }
 
     // Most-relevant first (descending coordination score), RID as a stable tiebreaker so the order is deterministic. Matches the
     // BM25 path; the previous ascending sort returned the least-relevant documents first.
-    if (list.size() > 1)
+    if (list.size() > 1) {
+      guard.check();
       list.sort((o1, o2) -> {
         final int cmp = Integer.compare(o2.score, o1.score);
         if (cmp != 0)
           return cmp;
         return o1.record.getIdentity().compareTo(o2.record.getIdentity());
       });
+    }
 
     if (limit > -1 && list.size() > limit)
       return new TempIndexCursor(list.subList(0, limit));
@@ -537,9 +635,10 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
     int ticks = 0;
     ensureCounters();
     final long totalDocs = scoringContext != null ? scoringContext.totalDocs() : resolveTotalDocs();
-    final double avgdl = scoringContext != null ? scoringContext.avgDocLength() : resolveAvgDocLength();
+    final boolean wholeCorpus = scoringContext != null || isCorpusReadable();
+    final double avgdl = scoringContext != null ? scoringContext.avgDocLength() : wholeCorpus ? resolveAvgDocLength() : 1.0;
     final double k1 = ftMetadata.getBm25K1();
-    final double b = ftMetadata.getBm25B();
+    final double b = scoringContext != null ? scoringContext.b() : resolveLengthNormalization(wholeCorpus);
 
     // Accumulate in a per-RID double[1] cell rather than a boxed Double: a document matched by T query terms is updated T times,
     // and Map.merge(..., Double::sum) would box on every one of those updates. The cell is allocated once per unique document
@@ -636,7 +735,7 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * token's posting list twice (count df, then accumulate) - {@code 2*T} posting scans for a {@code T}-term query. The SQL
    * {@code SEARCH_INDEX} path is single-pass; prefer it for large or many-term queries.
    */
-  private IndexCursor getBM25(final Object[] keys, final int limit) {
+  private IndexCursor getBM25(final Object[] keys, final int limit, final WorkGuard guard) {
     final Map<String, Float> tokenBoosts = getSimpleQueryTokenBoosts(keys);
 
     // The no-candidate path streams each token's postings twice (df + accumulate). Log at FINE for a multi-term query so an
@@ -646,8 +745,6 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
           "Full-text get() scoring %d terms on index '%s' with two posting scans each; use SEARCH_INDEX(...) for a single-pass scan.",
           null, tokenBoosts.size(), getName());
 
-    // The direct path has no command context: the guard still stops a statement that was terminated (issue #9894)
-    final WorkGuard guard = WorkGuard.forCommandDeadline(null);
     return buildScoredCursor(computeBM25Scores(tokenBoosts, null, guard), keys, limit, guard);
   }
 
@@ -656,6 +753,11 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * logical {@link TypeIndex} can score the same literal query with type-wide statistics across all bucket indexes.
    */
   Map<String, Float> getSimpleQueryTokenBoosts(final Object[] keys) {
+    return getSimpleQueryTokenBoosts(keys, new LookupBudget());
+  }
+
+  /** {@link #getSimpleQueryTokenBoosts(Object[])} for one of the several keys of a lookup, which share {@code budget}. */
+  Map<String, Float> getSimpleQueryTokenBoosts(final Object[] keys, final LookupBudget budget) {
     final String queryText = keys.length > 0 && keys[0] != null ? keys[0].toString() : "";
     // The direct path does not parse Lucene syntax; a caret boost here is silently treated as part of the token and matches
     // nothing. Log at FINE so this surfaces when debugging an unexpected empty result, without spamming normal queries.
@@ -663,15 +765,15 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
       LogManager.instance().log(this, Level.FINE,
           "Full-text get() query '%s' contains a caret; the direct lookup path does not support Lucene syntax (caret/boolean/"
               + "phrase/wildcard) - use SEARCH_INDEX(...) for that.", null, queryText);
-    final List<QueryTerm> queryTerms = queryTerms(keys);
+    final List<QueryTerm> queryTerms = queryTerms(keys, budget);
 
     // Build the scoring tokens (stored-key form) with their field boost, then delegate to the shared scorer. No candidate set:
     // every matching document is scored.
     final Map<String, Float> tokenBoosts = new HashMap<>();
     for (final QueryTerm term : queryTerms) {
       final float boost = term.fieldName != null ? ftMetadata.getFieldBoost(term.fieldName) : 1.0f;
-      for (final String k : analyzeText(queryAnalyzerFor(term.fieldName), new Object[] { term.value })) {
-        final String storedKey = term.fieldName != null ? term.fieldName + ":" + k : k;
+      for (final String k : analyzeQueryTerm(term, budget)) {
+        final String storedKey = term.fieldName != null ? term.fieldName + ":" + k : FullTextKeys.unqualifiedKey(getPropertyNames(), k);
         tokenBoosts.merge(storedKey, boost, Math::max);
       }
     }
@@ -805,8 +907,17 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
     ensureCounters();
   }
 
+  /**
+   * The type-wide document count, inside a transaction including the documents it indexed or removed and has not committed yet: the
+   * counters move only at commit, while the document frequencies count the transaction's postings, and an N below df turns the idf
+   * negative (issue #14746).
+   */
   long getTypeWideDocumentCount() {
-    return ftMetadata != null ? ftMetadata.getTotalDocs() : 0L;
+    if (ftMetadata == null)
+      return 0L;
+    final FullTextCorpusDeltas pending = pendingCorpusDeltas();
+    final long docs = ftMetadata.getTotalDocs();
+    return pending != null ? Math.max(0L, docs + pending.pendingDocs(ftMetadata)) : docs;
   }
 
   double getTypeWideAverageDocumentLength() {
@@ -819,14 +930,28 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    */
   BM25ScoringContext bucketScoringContext(final Map<String, Long> documentFrequencies) {
     ensureCounters();
-    return new BM25ScoringContext(resolveTotalDocs(), resolveAvgDocLength(), documentFrequencies);
+    final boolean wholeCorpus = isCorpusReadable();
+    return new BM25ScoringContext(resolveTotalDocs(), wholeCorpus ? resolveAvgDocLength() : 1.0,
+        resolveLengthNormalization(wholeCorpus), documentFrequencies);
+  }
+
+  /**
+   * The BM25 length normalization parameter {@code b} a query is scored with: the configured one, or 0 (documents are not
+   * normalized by length) for a user who may not read the whole corpus. The average length covers every bucket of the corpus and no
+   * counter keeps the lengths of one bucket, so there is no average of the readable buckets to normalize by.
+   *
+   * @param wholeCorpus what {@link #isCorpusReadable()} answers, resolved once per query
+   */
+  float resolveLengthNormalization(final boolean wholeCorpus) {
+    return wholeCorpus ? ftMetadata.getBm25B() : 0F;
   }
 
   /**
    * Builds the query-level BM25 scoring explanation surfaced by {@code EXPLAIN}/{@code PROFILE}: the similarity mode, the BM25
    * parameters (k1, b), the corpus statistics (N, avgdl) and, for each scoring token, its document frequency, IDF and applied
    * boost. This is the "why are the scores what they are" view; per-document contributions are intentionally not included since a
-   * plan describes the query, not individual rows.
+   * plan describes the query, not individual rows. A user who may not read the whole corpus is scored with no length normalization,
+   * so {@code b} is 0 and there is no average length to report.
    *
    * @param tokenBoosts the scoring tokens (stored-key form) mapped to their field boost
    */
@@ -839,12 +964,13 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
 
     ensureCounters();
     final long totalDocs = resolveTotalDocs();
-    final double avgdl = resolveAvgDocLength();
+    final boolean wholeCorpus = isCorpusReadable();
     json.put("similarity", FullTextIndexMetadata.SIMILARITY_BM25);
     json.put("k1", ftMetadata.getBm25K1());
-    json.put("b", ftMetadata.getBm25B());
+    json.put("b", resolveLengthNormalization(wholeCorpus));
     json.put("totalDocs", totalDocs);
-    json.put("avgDocLength", avgdl);
+    if (wholeCorpus)
+      json.put("avgDocLength", resolveAvgDocLength());
     // This leaf-index explanation is bucket-local. SQL EXPLAIN/PROFILE routes through FullTextSearch and reports type-wide
     // statistics; retain the local scope here for callers deliberately addressing a bucket index directly.
     final Bucket bucket = associatedBucket();
@@ -884,7 +1010,7 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
   /**
    * Returns N for a bucket-level lookup. The logical {@link TypeIndex}/{@link FullTextSearch} path supplies type-wide N and df
    * through {@link BM25ScoringContext}; a caller deliberately addressing this leaf index instead keeps both values scoped to this
-   * bucket. The shared type-wide counters still provide the average document length.
+   * bucket. The shared type-wide counters still provide the average document length to a user who may read the whole corpus.
    */
   private long resolveTotalDocs() {
     final long count = associatedBucketCount();
@@ -896,11 +1022,27 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * or the corpus is empty (no documents means no meaningful average; 1.0 makes the length-normalization term a no-op).
    */
   private double resolveAvgDocLength() {
-    if (ftMetadata != null && ftMetadata.getTotalDocs() > 0)
+    if (ftMetadata == null)
+      return 1.0;
+    final FullTextCorpusDeltas pending = pendingCorpusDeltas();
+    if (pending == null)
       // A count with no length (every document analyzes to no token, or a pair torn by a clamp) averages 0.0, which the scorer
       // replaces with the neutral 1.0: answer what it normalizes by, so EXPLAIN does not report a divisor nothing uses
-      return BM25Scorer.lengthNormalizer(ftMetadata.avgDocLength());
-    return 1.0;
+      return ftMetadata.getTotalDocs() > 0 ? BM25Scorer.lengthNormalizer(ftMetadata.avgDocLength()) : 1.0;
+
+    // Inside a transaction the average is the one its commit leaves, as the document frequencies are (issue #14746)
+    final long docs = ftMetadata.getTotalDocs() + pending.pendingDocs(ftMetadata);
+    final long length = ftMetadata.getSumDocLength() + pending.pendingLength(ftMetadata);
+    return docs > 0 ? BM25Scorer.lengthNormalizer((double) length / docs) : 1.0;
+  }
+
+  /**
+   * What the transaction of this thread did to the corpus counters and has not committed, or null outside a transaction or when it
+   * wrote no full-text index. Only while the transaction is BEGUN: from the publish of its pages the effect is in the counters.
+   */
+  private FullTextCorpusDeltas pendingCorpusDeltas() {
+    final TransactionContext tx = underlyingIndex.getMutableIndex().getDatabase().getTransactionIfExists();
+    return tx != null && tx.getStatus() == TransactionContext.STATUS.BEGUN ? FullTextCorpusDeltas.peek(tx) : null;
   }
 
   /**
@@ -1181,6 +1323,10 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * passes false to avoid saving the schema during a query.
    */
   private void computeCorpusCounters(final boolean persist) {
+    IndexMaintenanceReads.run(underlyingIndex.getMutableIndex().getDatabase(), () -> scanCorpusCounters(persist));
+  }
+
+  private void scanCorpusCounters(final boolean persist) {
     if (ftMetadata == null)
       return;
     final DatabaseInternal db = underlyingIndex.getMutableIndex().getDatabase();
@@ -1269,10 +1415,48 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
   }
 
   /** The terms of a direct-lookup key: a positional {@link PropertyValue} whole, a query text as {@link #parseQueryTerms} parses it. */
-  private List<QueryTerm> queryTerms(final Object[] keys) {
-    if (keys.length == 1 && keys[0] instanceof final PropertyValue propertyValue)
+  private List<QueryTerm> queryTerms(final Object[] keys, final LookupBudget budget) {
+    if (keys.length == 1 && keys[0] instanceof final PropertyValue propertyValue) {
+      // Analyzed whole, but its words count as those of any text
+      chargeWords(propertyValue.value(), budget);
       return List.of(new QueryTerm(propertyValue.property(), propertyValue.value()));
-    return parseQueryTerms(keys.length > 0 && keys[0] != null ? keys[0].toString() : "");
+    }
+    return parseQueryTerms(keys.length > 0 && keys[0] != null ? keys[0].toString() : "", budget);
+  }
+
+  /** Counts the words of {@code text}, separated as {@link #parseQueryTerms} separates them, without splitting it. */
+  private static void chargeWords(final String text, final LookupBudget budget) {
+    boolean inWord = false;
+    for (int i = 0, length = text.length(); i < length; i++) {
+      final char c = text.charAt(i);
+      // the characters of the \s of a regular expression
+      final boolean space = c == ' ' || c >= '\t' && c <= '\r';
+      if (!space && !inWord && --budget.words < 0)
+        throw tooLongQueryText();
+      inWord = !space;
+    }
+  }
+
+  /**
+   * Analyzes one term of a direct lookup with the query analyzer of its property. The tokens count towards the budget of the
+   * lookup as they are produced, so those past it are never collected: a single word can make any number of them.
+   */
+  private List<String> analyzeQueryTerm(final QueryTerm term, final LookupBudget budget) {
+    final List<String> tokens = new ArrayList<>();
+    tokenize(queryAnalyzerFor(term.fieldName), term.value, tokens, budget.tokens);
+    budget.tokens -= tokens.size();
+    return tokens;
+  }
+
+  private static FullTextQueryParseException tooLongQueryText() {
+    return new FullTextQueryParseException(
+        "Invalid search text: more than " + MAX_QUERY_TOKENS + " words or tokens in one full-text lookup");
+  }
+
+  /** What is left to one direct lookup of the {@link #MAX_QUERY_TOKENS} words and tokens. Not thread safe: one per lookup. */
+  static final class LookupBudget {
+    private int words  = MAX_QUERY_TOKENS;
+    private int tokens = MAX_QUERY_TOKENS;
   }
 
   /**
@@ -1294,19 +1478,24 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    *
    * @param queryText The raw query string.
    * @return A list of parsed QueryTerms.
+   *
+   * @throws FullTextQueryParseException when the text holds more words than the lookup has left
    */
-  private List<QueryTerm> parseQueryTerms(final String queryText) {
+  private List<QueryTerm> parseQueryTerms(final String queryText, final LookupBudget budget) {
     final List<QueryTerm> terms = new ArrayList<>();
     if (queryText == null || queryText.isEmpty())
       return terms;
 
     final List<String> propertyNames = getPropertyNames();
 
-    // Split by whitespace to get individual terms
-    final String[] parts = queryText.split("\\s+");
+    // Split by whitespace to get individual terms. The split stops just past the budget, so the words of a longer text are not
+    // materialized: two more than what is left, for the empty part in front of a leading whitespace and for the unsplit rest
+    final String[] parts = queryText.split("\\s+", budget.words + 2);
     for (final String part : parts) {
       if (part.isEmpty())
         continue;
+      if (--budget.words < 0)
+        throw tooLongQueryText();
 
       // Check for field:value pattern
       final int colonIdx = part.indexOf(':');
@@ -1400,9 +1589,9 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
         // Store with field prefix for field-specific queries
         for (final String k : fieldKeywords(i, keys[i], keywords))
           postings.accept(fieldName + ":" + k, rids);
-        // Also store without prefix for unqualified queries
+        // Also store without prefix for unqualified queries, escaped when it would read as a field-prefixed key (issue #12162)
         for (final String k : keywords)
-          postings.accept(k, rids);
+          postings.accept(FullTextKeys.unqualifiedKey(propertyNames, k), rids);
       }
     }
     return 0;
@@ -1467,14 +1656,15 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
       fieldTfs.add(fieldTf);
     }
 
-    // PASS 2: store field-prefixed postings (per-field tf) and unprefixed postings (global tf) now that docLen is known.
+    // PASS 2: store field-prefixed postings (per-field tf) and unprefixed postings (global tf) now that docLen is known. An unprefixed
+    // token that would read as a field-prefixed key is stored escaped (issue #12162).
     for (int f = 0; f < fieldNames.size(); f++) {
       final String fieldName = fieldNames.get(f);
       for (final Map.Entry<String, Integer> e : fieldTfs.get(f).entrySet())
         postings.accept(fieldName + ":" + e.getKey(), withStats(db, rids, e.getValue(), docLen));
     }
     for (final Map.Entry<String, Integer> e : globalTf.entrySet())
-      postings.accept(e.getKey(), withStats(db, rids, e.getValue(), docLen));
+      postings.accept(FullTextKeys.unqualifiedKey(propertyNames, e.getKey()), withStats(db, rids, e.getValue(), docLen));
     return docLen;
   }
 
@@ -1510,8 +1700,10 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * <p>
    * Inside a transaction the effect is only accumulated, and applied once the transaction commits (see
    * {@link FullTextCorpusDeltas}): a rolled-back insert, or one retried after a {@code ConcurrentModificationException}, never
-   * touches the counters, and a BM25 query issued later in the SAME open transaction scores with the committed statistics. Without
-   * a transaction the index write is immediate, and so is the count.
+   * touches the counters. A BM25 query issued later in the SAME open transaction adds the accumulated effect to the committed
+   * counters (see {@link #getTypeWideDocumentCount}), so it scores with the statistics its commit will leave, as its document
+   * frequencies already count its own postings (issue #14746). Without a transaction the index write is immediate, and so is the
+   * count.
    */
   private void countDocuments(final int numDocs, final int docLen) {
     // Counted at once only when the transaction is not in BEGUN, which is exactly when LSMTreeIndex.put() writes the postings at
@@ -1572,8 +1764,11 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
         final List<String> keywords = analyzeText(indexAnalyzer, new Object[] { keys[i] });
         for (final String k : fieldKeywords(i, keys[i], keywords))
           underlyingIndex.remove(new String[] { fieldName + ":" + k });
+        // Only the key the unprefixed posting is stored under, unlike remove(keys, rid): this removes a KEY, whatever record holds
+        // it. The unescaped key an index written before issue #12162 holds for a token such as "title:java" is the key of the
+        // "title" posting of "java" of every record, so removing it here would drop the postings of records this call is not about.
         for (final String k : keywords)
-          underlyingIndex.remove(new String[] { k });
+          underlyingIndex.remove(new String[] { FullTextKeys.unqualifiedKey(propertyNames, k) });
       }
     }
   }
@@ -1614,8 +1809,13 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
         docLen += documentLength(keywords);
         for (final String k : fieldKeywords(i, keys[i], keywords))
           underlyingIndex.remove(new String[] { fieldName + ":" + k }, rid);
-        for (final String k : keywords)
-          underlyingIndex.remove(new String[] { k }, rid);
+        for (final String k : keywords) {
+          final String unqualifiedKey = FullTextKeys.unqualifiedKey(propertyNames, k);
+          underlyingIndex.remove(new String[] { unqualifiedKey }, rid);
+          if (!unqualifiedKey.equals(k))
+            // an index written before issue #12162 stored this token unescaped: its posting goes with the record too
+            underlyingIndex.remove(new String[] { k }, rid);
+        }
       }
     }
 
@@ -1956,6 +2156,16 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
   }
 
   /**
+   * The postings of one token, read as it is stored: no analyzer, no query parser, no score. A token of a single-property index
+   * is stored under its own text (issue #12162), so this answers the records whose value the index analyzer turned into
+   * {@code token}. The cursor sees the writes of the running transaction, as every lookup of the index does. Used by the Cypher
+   * TEXT index search (issue #13472), which builds the tokens with the analyzer of the index itself.
+   */
+  public IndexCursor getToken(final String token) {
+    return underlyingIndex.get(new String[] { FullTextKeys.unqualifiedKey(getPropertyNames(), token) });
+  }
+
+  /**
    * Returns the full-text index metadata.
    *
    * @return the metadata, or null if using defaults
@@ -2018,7 +2228,7 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
         throw new ClassCastException("The class is not a Lucene Analyzer");
       return (Analyzer) clazz.getDeclaredConstructor().newInstance();
     } catch (final Exception e) {
-      throw new IndexException("Cannot instantiate analyzer: " + analyzerClass, e);
+      throw new AnalyzerNotInstantiableException("Cannot instantiate analyzer: " + analyzerClass, e);
     }
   }
 
@@ -2115,14 +2325,26 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * Tokenizes a single non-null value with the analyzer and appends the resulting tokens to {@code tokens}.
    */
   private static void tokenize(final Analyzer analyzer, final Object value, final List<String> tokens) {
+    tokenize(analyzer, value, tokens, Integer.MAX_VALUE);
+  }
+
+  /**
+   * {@link #tokenize(Analyzer, Object, List)} for the text of a direct lookup, refused when the analyzer makes more than
+   * {@code maxTokens} tokens of it. Indexed values have no such bound.
+   */
+  private static void tokenize(final Analyzer analyzer, final Object value, final List<String> tokens, final int maxTokens) {
     final TokenStream tokenizer = analyzer.tokenStream(ANALYZED_FIELD, value.toString());
     try {
       tokenizer.reset();
       final CharTermAttribute termAttribute = tokenizer.getAttribute(CharTermAttribute.class);
 
       try {
-        while (tokenizer.incrementToken())
+        int left = maxTokens;
+        while (tokenizer.incrementToken()) {
+          if (--left < 0)
+            throw tooLongQueryText();
           tokens.add(termAttribute.toString());
+        }
 
       } catch (final IOException e) {
         throw new IndexException("Error on analyzing text", e);
@@ -2223,10 +2445,27 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
 
   /**
    * {@link #searchMoreLikeThis(Set, MoreLikeThisConfig)} stopping through {@code guard} while it walks the postings of the
-   * selected terms, when the statement it runs for is terminated or past its deadline (issue #9894).
+   * selected terms, when the statement it runs for is terminated or past its deadline (issue #9894). This answers for this bucket
+   * alone, its terms selected from this bucket's document frequencies and document count, as {@link #resolveTotalDocs()} does for
+   * a bucket-level lookup: the logical index is searched through {@link FullTextSearch#searchMoreLikeThis}.
    */
   public IndexCursor searchMoreLikeThis(final Set<RID> sourceRids, final MoreLikeThisConfig config, final WorkGuard guard) {
-    // Once per bucket on entry, then every 1024 postings: a bucket's walk can be shorter than the interval
+    // A bucket the caller may not read answers nothing: its matches are not the caller's, and its size is not either
+    return searchMoreLikeThis(isBucketReadable() ? List.of(this) : List.of(), sourceRids, config, guard, null);
+  }
+
+  /**
+   * More Like This over the bucket indexes of one logical index. The terms are selected once, from each term's document frequency
+   * summed over every bucket and from the documents of every bucket, and then matched in each bucket (issue #14748): selecting them
+   * per bucket made minDocFreq, maxDocFreqPercent, the TF-IDF ranking and maxQueryTerms depend on how the records are spread over
+   * the buckets, as the BM25 statistics did before #5267 and the fuzzy expansions before #12478. The caller hands only the buckets
+   * the user may read, so both counts are those of the documents the user may read.
+   *
+   * @param check told the terms selected, to hold a record read after the search to them (issue #16121), or null
+   */
+  static IndexCursor searchMoreLikeThis(final List<LSMTreeFullTextIndex> bucketIndexes, final Set<RID> sourceRids,
+      final MoreLikeThisConfig config, final WorkGuard guard, final MoreLikeThisRecordCheck check) {
+    // Once on entry and once per term and bucket looked up, then every 1024 postings: a walk can be shorter than the interval
     guard.check();
     if (sourceRids == null)
       throw new IllegalArgumentException("sourceRids cannot be null");
@@ -2236,69 +2475,63 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
       throw new IllegalArgumentException(
           "Number of source documents (" + sourceRids.size() + ") exceeds maxSourceDocs (" + config.getMaxSourceDocs() + ")");
 
-    // A bucket the caller may not read answers nothing: its matches are not the caller's, and its size is not either
-    if (!isBucketReadable())
+    if (bucketIndexes.isEmpty())
       return new TempIndexCursor(Collections.emptyList());
 
-    // Step 1 & 2: Extract terms from source documents and count term frequencies
-    final Map<String, Integer> termFreqs = new HashMap<>();
-    final List<String> propertyNames = getPropertyNames();
-
-    if (propertyNames != null && !propertyNames.isEmpty()) {
-      final DatabaseInternal db = underlyingIndex.getComponent().getDatabase();
-      for (final RID sourceRid : sourceRids) {
-        final Identifiable identifiable = db.lookupByRID(sourceRid, true);
-        if (identifiable == null)
-          continue;
-
-        // The terms the index holds for the document, from the keys the writers put: a BY ITEM property is read from its list,
-        // not as a property called "tags by item" that no document has (issue #10209)
-        db.getIndexer().forEachIndexKey(this, (Document) identifiable, keys -> {
-          for (final String token : analyzeText(indexAnalyzer, keys))
-            if (token != null)
-              termFreqs.merge(token, 1, Integer::sum);
-        });
-      }
-    }
-
+    // Step 1 & 2: Extract terms from source documents and count term frequencies. Every bucket index of a logical index shares its
+    // properties and analyzers, so any of them reads the terms of a source the same way
+    final LSMTreeFullTextIndex first = bucketIndexes.getFirst();
+    final Map<String, Integer> termFreqs = first.sourceTermFrequencies(sourceRids);
     if (termFreqs.isEmpty())
       return new TempIndexCursor(Collections.emptyList());
 
-    // Step 3: Get document frequencies for each term
+    final List<String> propertyNames = first.getPropertyNames();
+
+    // Step 3: Get the document frequency of each term over every bucket
     final Map<String, Integer> docFreqs = new HashMap<>();
     int ticks = 0;
     for (final String term : termFreqs.keySet()) {
+      final String key = FullTextKeys.unqualifiedKey(propertyNames, term);
       int docCount = 0;
-      try (final IndexCursor termCursor = underlyingIndex.get(new String[] { term })) {
-        while (termCursor.hasNext()) {
-          guard.checkPeriodically(++ticks);
-          termCursor.next();
-          docCount++;
+      for (final LSMTreeFullTextIndex ftIndex : bucketIndexes) {
+        // Once per lookup: a term no bucket holds has no posting to tick on, and the sources can hold many of them
+        guard.check();
+        try (final IndexCursor termCursor = ftIndex.getPostings(key)) {
+          while (termCursor.hasNext()) {
+            guard.checkPeriodically(++ticks);
+            // a deletion marker carries a negative bucket id: it is not a live document
+            if (termCursor.next().getIdentity().getBucketId() >= 0)
+              docCount++;
+          }
         }
       }
       docFreqs.put(term, docCount);
     }
 
-    // Total documents in this bucket, consistent with the per-bucket document frequencies above. The live bucket record count is
-    // exact and always >= any term's df, unlike the previous max-df proxy which understated IDF for terms shared by many
-    // documents (the most common term defined totalDocs, forcing its IDF toward zero and skewing term selection).
-    final int totalDocs = (int) Math.min(Integer.MAX_VALUE, resolveTotalDocs());
+    // The documents of the same buckets the frequencies above count, so every df is at most N. The live record count is exact,
+    // unlike the max-df proxy used once, which understated the IDF of a term shared by many documents
+    final int totalDocs = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, FullTextSearch.documentsOf(bucketIndexes)));
 
     // Step 4: Select top terms using MoreLikeThisQueryBuilder
-    final MoreLikeThisQueryBuilder queryBuilder = new MoreLikeThisQueryBuilder(config);
-    final List<String> topTerms = queryBuilder.selectTopTerms(termFreqs, docFreqs, totalDocs);
-
+    final List<String> topTerms = new MoreLikeThisQueryBuilder(config).selectTopTerms(termFreqs, docFreqs, totalDocs);
     if (topTerms.isEmpty())
       return new TempIndexCursor(Collections.emptyList());
+    if (check != null)
+      check.add(bucketIndexes, topTerms);
 
-    // Step 5: Execute OR query and accumulate scores
+    // Step 5: Execute OR query in every bucket and accumulate scores
     final Map<RID, Integer> scoreMap = new HashMap<>();
     for (final String term : topTerms) {
-      try (final IndexCursor termCursor = underlyingIndex.get(new String[] { term })) {
-        while (termCursor.hasNext()) {
-          guard.checkPeriodically(++ticks);
-          final RID rid = termCursor.next().getIdentity();
-          scoreMap.merge(rid, 1, Integer::sum);
+      final String key = FullTextKeys.unqualifiedKey(propertyNames, term);
+      for (final LSMTreeFullTextIndex ftIndex : bucketIndexes) {
+        guard.check();
+        try (final IndexCursor termCursor = ftIndex.getPostings(key)) {
+          while (termCursor.hasNext()) {
+            guard.checkPeriodically(++ticks);
+            final RID rid = termCursor.next().getIdentity();
+            if (rid.getBucketId() >= 0)
+              scoreMap.merge(rid, 1, Integer::sum);
+          }
         }
       }
     }
@@ -2316,9 +2549,40 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
 
     if (results.size() > 1) {
       guard.check();
-      results.sort(Comparator.comparingInt((IndexCursorEntry e) -> e.score).reversed());
+      // Best score first, equal scores by RID, as every other ranked result of this index: not the iteration order of `scoreMap`,
+      // which is whatever RID.hashCode() makes it
+      results.sort((a, b) -> {
+        final int byScore = Integer.compare(b.score, a.score);
+        return byScore != 0 ? byScore : a.record.getIdentity().compareTo(b.record.getIdentity());
+      });
     }
 
     return new TempIndexCursor(results);
+  }
+
+  /**
+   * The terms the index holds for the source documents, each with the number of times the sources hold it, from the keys the
+   * writers put: a BY ITEM property is read from its list, not as a property called "tags by item" that no document has (issue
+   * #10209).
+   */
+  private Map<String, Integer> sourceTermFrequencies(final Set<RID> sourceRids) {
+    final Map<String, Integer> termFreqs = new HashMap<>();
+    final List<String> propertyNames = getPropertyNames();
+    if (propertyNames == null || propertyNames.isEmpty())
+      return termFreqs;
+
+    final DatabaseInternal db = underlyingIndex.getComponent().getDatabase();
+    for (final RID sourceRid : sourceRids) {
+      final Identifiable identifiable = db.lookupByRID(sourceRid, true);
+      if (identifiable == null)
+        continue;
+
+      db.getIndexer().forEachIndexKey(this, (Document) identifiable, keys -> {
+        for (final String token : analyzeText(indexAnalyzer, keys))
+          if (token != null)
+            termFreqs.merge(token, 1, Integer::sum);
+      });
+    }
+    return termFreqs;
   }
 }

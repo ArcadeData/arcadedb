@@ -21,6 +21,7 @@ package com.arcadedb.redis.query;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.GlobalVariableStore;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
@@ -29,13 +30,15 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
-import com.arcadedb.utility.CollectionUtils;
+import com.arcadedb.query.sql.executor.HeapEstimator;
 import com.arcadedb.query.sql.executor.IteratorResultSet;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -45,13 +48,14 @@ import com.arcadedb.redis.RedisCounterOperations;
 import com.arcadedb.redis.RedisException;
 import com.arcadedb.redis.RedisIndexKeys;
 import com.arcadedb.redis.RedisRecords;
+import com.arcadedb.redis.RedisReplyHeap;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalEdgeType;
 import com.arcadedb.schema.LocalVertexType;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.CollectionUtils;
 
 import java.util.*;
-import java.util.concurrent.ConcurrentMap;
 import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 import java.util.regex.Matcher;
@@ -86,6 +90,8 @@ public class RedisQueryEngine implements QueryEngine {
   private static final Pattern LINE_SEPARATOR = Pattern.compile("\\R");
   private static final Pattern COMMAND_PATTERN = Pattern.compile("(\\{[^{}]*(?:\\{[^{}]*\\}[^{}]*)*\\})|\"([^\"]*)\"|'([^']*)'|(\\S+)");
   private static final String RAM_OVERLAY_ATTACHMENT = "redis.ramOverlay";
+  // The RESP kind of the one RedisException that is not the caller's mistake: a transient condition of the server (issue #14112)
+  private static final String RETRYABLE_KIND = "TRYAGAIN";
   /** The commands that take a value from the shared RAM map and so keep a {@link RamSlot} across retries. */
   private static final Set<String> RAM_SLOT_COMMANDS = Set.of("INCR", "INCRBY", "INCRBYFLOAT", "DECR", "DECRBY", "GETDEL");
 
@@ -223,18 +229,44 @@ public class RedisQueryEngine implements QueryEngine {
   }
 
   private ResultSet executeRedisCommand(final String query) {
+    // What the answers of HMGET take is accounted to the budget the queries share for as long as they are held: the result set owns
+    // the heap and gives it back when it is closed, and a command that fails gives it back here
+    final RedisReplyHeap heap = new RedisReplyHeap("HMGET reply");
+    boolean answered = false;
     try {
       // Check if this is a multi-command query (contains newlines). Same split as analyze(), which must see
       // exactly the commands that run here (issue #8247).
       final String[] lines = splitBatch(query);
-      if (lines.length > 1) {
-        return executeMultipleCommands(lines);
-      }
-
-      // Single command execution
-      return executeSingleCommand(query);
-    } catch (final RedisException | CommandParsingException | SchemaException e) {
+      final ResultSet resultSet;
+      if (lines.length > 1)
+        resultSet = executeMultipleCommands(lines, heap);
+      else
+        // Single command execution
+        resultSet = executeSingleCommand(query, heap);
+      answered = true;
+      return resultSet;
+    } catch (final RedisException e) {
+      // The refusals this module raises are the CALLER's mistakes: "value is not an integer or out of range", "value is not a valid
+      // float", "increment or decrement would overflow", a composite index key that is not a JSON array. The RESP wire of the same
+      // server answers them with the Redis error reply, so the HTTP surface must answer them as the client errors they are instead of
+      // a 500 "Internal error" that every monitoring counts as an availability problem (issue #14112). Translated the one way this
+      // engine translates every such refusal (the argument count, a malformed RID), so the exception a caller reads does not depend
+      // on which check refused the command.
+      // The one exception is the refusal that carries the RESP kind TRYAGAIN (RedisIndexKeys.lookup: the index is being created,
+      // rebuilt or dropped, issue #9811). The command is right and the same one succeeds a moment later, so it is the retryable
+      // refusal the wire already makes of it: a 503 the client sends again, not a 400 it must never repeat.
+      if (RETRYABLE_KIND.equals(e.getKind()))
+        throw new NeedRetryException(e.getMessage(), e);
+      throw badRequest(e);
+    } catch (final CommandParsingException | SchemaException e) {
       // a missing index is the caller's mistake (issue #11384): neither a server error logged SEVERE nor a command that cannot be read
+      throw e;
+    } catch (final QueryHeapBudgetExceededException | HeapLimitExceededException e) {
+      // The answer did not fit the heap budget the queries share: refused as such (HTTP 503 while other queries hold it), not as a
+      // command that could not be read, and not logged as an error of the server
+      throw e;
+    } catch (final SecurityException e) {
+      // The refusal of the user: answered as such, as every other surface does
       throw e;
     } catch (final NeedRetryException | DuplicatedKeyException e) {
       // Unwrapped rather than folded into the branch below: a conflict a write command's own
@@ -250,6 +282,9 @@ public class RedisQueryEngine implements QueryEngine {
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.SEVERE, "Error executing Redis command: " + query, e);
       throw new CommandParsingException("Error executing Redis command", e);
+    } finally {
+      if (!answered)
+        heap.close();
     }
   }
 
@@ -264,7 +299,7 @@ public class RedisQueryEngine implements QueryEngine {
    * loop at the first EXEC or DISCARD silently dropped every line after it, ran the commands before MULTI inside the
    * transaction, and let an EXEC with no MULTI commit the prefix (issue #8297).
    */
-  private ResultSet executeMultipleCommands(final String[] lines) {
+  private ResultSet executeMultipleCommands(final String[] lines, final RedisReplyHeap heap) {
     // A String is a command run on its own, a List<String> the commands of a block that EXEC commits.
     final List<Object> plan = new ArrayList<>(lines.length);
     List<String> block = null;
@@ -307,21 +342,21 @@ public class RedisQueryEngine implements QueryEngine {
       throw new CommandParsingException("MULTI without EXEC - transaction not committed");
 
     if (plan.isEmpty() && discarded)
-      return createResultSet("OK");
+      return createResultSet("OK", heap);
 
     final List<Object> results = new ArrayList<>();
     int position = 0;
     for (final Object step : plan) {
       if (step instanceof String command)
-        results.add(executeSingleCommandInternal(command, looseSlot(position, command)));
+        results.add(executeSingleCommandInternal(command, looseSlot(position, command), heap));
       else {
         @SuppressWarnings("unchecked")
         final List<String> commands = (List<String>) step;
-        results.addAll(executeTransaction(commands));
+        results.addAll(executeTransaction(commands, heap));
       }
       position++;
     }
-    return createResultSet(results);
+    return createResultSet(results, heap);
   }
 
   /**
@@ -331,7 +366,7 @@ public class RedisQueryEngine implements QueryEngine {
    * {@link RamSlot} instead (issue #8254): a SET is published only when the transaction commits, and an INCR/DECR/GETDEL
    * is applied atomically once, the retry of a conflicting block reusing what its first attempt reserved.
    */
-  private List<Object> executeTransaction(final List<String> commands) {
+  private List<Object> executeTransaction(final List<String> commands, final RedisReplyHeap heap) {
     // Filled fresh on every attempt and published only once the block has returned, the way
     // MCPToolUtils.collectInTransaction does: `database.transaction(...)` retries the block up to
     // arcadedb.txRetries times on an MVCC conflict, rolling the failed attempt back first, and an accumulator
@@ -352,7 +387,7 @@ public class RedisQueryEngine implements QueryEngine {
       final List<Object> attemptResults = new ArrayList<>(commands.size());
       for (int i = 0; i < commands.size(); i++) {
         final String command = commands.get(i);
-        attemptResults.add(executeSingleCommandInternal(command, slotFor(scope, i, command)));
+        attemptResults.add(executeSingleCommandInternal(command, slotFor(scope, i, command), heap));
       }
       committed[0] = attemptResults;
     });
@@ -371,7 +406,10 @@ public class RedisQueryEngine implements QueryEngine {
    * writing straight through.
    */
   private static final class RamOverlay {
-    private final Map<String, Object> values = new HashMap<>();
+    private final Map<String, Object> values  = new HashMap<>();
+    // What every buffered write adds to the global variables, and their sum: asked for when the command runs, not at commit
+    private final Map<String, Long>   growths = new HashMap<>();
+    private       long                pending;
 
     boolean hasKey(final String key) {
       return values.containsKey(key);
@@ -381,18 +419,22 @@ public class RedisQueryEngine implements QueryEngine {
       return values.get(key);
     }
 
-    void set(final String key, final Object value) {
+    void set(final GlobalVariableStore store, final String key, final Object value) {
+      final long growth = value != null ? store.growthOf(key, value) : 0L;
+      final Long previous = growths.get(key);
+      final long total = pending - (previous != null ? previous : 0L) + growth;
+      if (total > pending)
+        store.requireRoom(key, total);
+      pending = total;
+      growths.put(key, growth);
       values.put(key, value);
     }
 
     void publishTo(final DatabaseInternal database) {
-      final ConcurrentMap<String, Object> store = database.getGlobalVariableStore();
+      final GlobalVariableStore store = database.getGlobalVariableStore();
       for (final Map.Entry<String, Object> entry : values.entrySet())
         // a buffered null is GETDEL's delete
-        if (entry.getValue() == null)
-          store.remove(entry.getKey());
-        else
-          store.put(entry.getKey(), entry.getValue());
+        store.publishAccepted(entry.getKey(), entry.getValue());
     }
   }
 
@@ -480,15 +522,16 @@ public class RedisQueryEngine implements QueryEngine {
   /**
    * Executes a single command and returns a ResultSet.
    */
-  private ResultSet executeSingleCommand(final String query) {
-    final Object result = executeSingleCommandInternal(query, looseSlot(0, query));
-    return createResultSet(result);
+  private ResultSet executeSingleCommand(final String query, final RedisReplyHeap heap) {
+    final Object result = executeSingleCommandInternal(query, looseSlot(0, query), heap);
+    return createResultSet(result, heap);
   }
 
   /**
    * @param slot the command's {@link RamSlot} inside a MULTI/EXEC block, null outside one
+   * @param heap what the answer takes is charged to it, see {@link #hMGet}
    */
-  private Object executeSingleCommandInternal(final String query, final RamSlot slot) {
+  private Object executeSingleCommandInternal(final String query, final RamSlot slot, final RedisReplyHeap heap) {
     final List<String> parts = parseCommand(query);
     if (parts.isEmpty()) {
       throw new CommandParsingException("Empty Redis command");
@@ -515,17 +558,13 @@ public class RedisQueryEngine implements QueryEngine {
       case "DECRBY" -> decrBy(parts, slot);
       case "HSET", "HMSET" -> hSet(parts);
       case "HGET" -> hGet(parts);
-      case "HMGET" -> hMGet(parts);
+      case "HMGET" -> hMGet(parts, heap);
       case "HEXISTS" -> hExists(parts);
       case "HDEL" -> hDel(parts);
       default -> throw new CommandParsingException("Command not found: " + cmd);
     };
   }
 
-  /**
-   * A command the caller got wrong (argument count, malformed RID) is a client error, as the per-command checks of this engine always
-   * were: a {@link RedisException} would be answered as an internal error (HTTP 500).
-   */
   /**
    * A RID argument, refused as a bad request when it is not one, like any other malformed argument: only the parse is converted,
    * so a failure of the lookup that follows still reaches the caller as what it is.
@@ -538,6 +577,14 @@ public class RedisQueryEngine implements QueryEngine {
     }
   }
 
+  /**
+   * A command the caller got wrong (argument count, malformed RID, an amount that is not a number) is a client error, as the
+   * per-command checks of this engine always were: a {@link RedisException} would be answered as an internal error (HTTP 500).
+   * <p>
+   * Every {@link RedisException} that leaves this engine is answered this way, except the one of the kind {@link #RETRYABLE_KIND},
+   * so only a refusal of what the caller sent may be raised as one on a path this engine reaches. A fault of the server must be
+   * another exception, or it would be answered as a 400.
+   */
   private static CommandParsingException badRequest(final RedisException e) {
     return new CommandParsingException(e.getMessage(), e);
   }
@@ -561,19 +608,40 @@ public class RedisQueryEngine implements QueryEngine {
     return parts;
   }
 
-  private ResultSet createResultSet(final Object result) {
+  /**
+   * The result set owns {@code heap}, what its answer was charged: it is given back when the result set is closed.
+   */
+  private ResultSet createResultSet(final Object result, final RedisReplyHeap heap) {
     if (result == null)
-      return new IteratorResultSet(Collections.emptyIterator());
+      return new HeapHoldingResultSet(Collections.emptyIterator(), heap);
 
     if (result instanceof Record record) {
       // Return documents directly (consistent with SQL/OpenCypher result format)
       final ResultInternal resultInternal = new ResultInternal(record);
-      return new IteratorResultSet(Collections.singleton((Result) resultInternal).iterator());
+      return new HeapHoldingResultSet(Collections.singleton((Result) resultInternal).iterator(), heap);
     }
 
     final ResultInternal resultInternal = new ResultInternal();
     resultInternal.setProperty("value", result);
-    return new IteratorResultSet(Collections.singleton((Result) resultInternal).iterator());
+    return new HeapHoldingResultSet(Collections.singleton((Result) resultInternal).iterator(), heap);
+  }
+
+  /**
+   * The answer of a command, holding the heap it was charged until it is closed: the answers of the commands of a batch are held
+   * together, and so are they while the response is built from them.
+   */
+  private static final class HeapHoldingResultSet extends IteratorResultSet {
+    private final RedisReplyHeap heap;
+
+    HeapHoldingResultSet(final Iterator<?> iterator, final RedisReplyHeap heap) {
+      super(iterator);
+      this.heap = heap;
+    }
+
+    @Override
+    public void close() {
+      heap.close();
+    }
   }
 
   // --- RAM Commands (default bucket) ---
@@ -601,26 +669,30 @@ public class RedisQueryEngine implements QueryEngine {
    * same starting value - applied once per {@link RamSlot}.
    */
   private Object computeRamVariable(final String key, final UnaryOperator<Object> remapping, final RamSlot slot) {
+    final GlobalVariableStore store = database.getGlobalVariableStore();
+    store.checkMayWrite();
     if (slot != null && slot.reserved)
       return slot.value;
     final RamOverlay overlay = ramOverlay();
     if (overlay != null && overlay.hasKey(key)) {
       final Object newValue = remapping.apply(overlay.get(key));
-      overlay.set(key, newValue);
+      overlay.set(store, key, newValue);
       return newValue;
     }
-    final Object newValue = database.getGlobalVariableStore().compute(key, (k, current) -> remapping.apply(current));
+    final Object newValue = store.compute(key, (k, current) -> remapping.apply(current));
     return slot != null ? slot.reserve(newValue) : newValue;
   }
 
   private String set(final List<String> parts) {
     final String key = parts.get(1);
     final String value = parts.get(2);
+    final GlobalVariableStore store = database.getGlobalVariableStore();
+    store.checkMayWrite();
     final RamOverlay overlay = ramOverlay();
     if (overlay != null)
-      overlay.set(key, value);
+      overlay.set(store, key, value);
     else
-      database.getGlobalVariableStore().put(key, value);
+      store.put(key, value);
     return "OK";
   }
 
@@ -631,17 +703,19 @@ public class RedisQueryEngine implements QueryEngine {
   /** See {@link #computeRamVariable} for when GETDEL stays in the transaction and when it claims from the shared map. */
   private Object getDel(final List<String> parts, final RamSlot slot) {
     final String key = parts.get(1);
+    final GlobalVariableStore store = database.getGlobalVariableStore();
+    store.checkMayWrite();
     if (slot != null && slot.reserved)
       return slot.value;
     final RamOverlay overlay = ramOverlay();
     if (overlay != null && overlay.hasKey(key)) {
       final Object previous = overlay.get(key);
-      overlay.set(key, null);
+      overlay.set(store, key, null);
       return previous;
     }
     // remove atomically returns the previous value - the same reason GETDEL needs it that INCR needs compute (issue #8248): two
     // concurrent GETDEL calls on the same key must not both read it.
-    final Object previous = database.getGlobalVariableStore().remove(key);
+    final Object previous = store.remove(key);
     return slot != null ? slot.reserve(previous) : previous;
   }
 
@@ -760,8 +834,11 @@ public class RedisQueryEngine implements QueryEngine {
    * HMGET command: Retrieves multiple documents from the database.
    * Syntax: HMGET <index> <key> [key ...]
    *         HMGET <rid> [rid ...]
+   * <p>
+   * One entry per key: what each entry takes is charged to {@code heap}, the budget the queries share, while the answer is built,
+   * which refuses it once it does not fit instead of building it. The charge stays until the result set that holds the answer is closed.
    */
-  private List<Object> hMGet(final List<String> parts) {
+  private List<Object> hMGet(final List<String> parts, final RedisReplyHeap heap) {
     if (parts.size() < 2) {
       throw new CommandParsingException("HMGET requires index/rids and keys: HMGET <index> <key> [key ...] or HMGET <rid> [rid ...]");
     }
@@ -776,7 +853,9 @@ public class RedisQueryEngine implements QueryEngine {
         if (!rid.startsWith("#")) {
           throw new CommandParsingException("All arguments must be RIDs when first argument is a RID");
         }
-        results.add(RedisRecords.lookupByRid(database, parseRid(rid)));
+        final Record record = RedisRecords.lookupByRid(database, parseRid(rid));
+        results.add(record);
+        heap.add(HeapEstimator.estimate(record) + HeapEstimator.REFERENCE_BYTES);
       }
     } else {
       // It's an index lookup
@@ -786,9 +865,12 @@ public class RedisQueryEngine implements QueryEngine {
 
       final String indexName = firstArg;
       for (int i = 2; i < parts.size(); i++) {
-        results.add(getRecordByIndex(indexName, parts.get(i)));
+        final Record record = getRecordByIndex(indexName, parts.get(i));
+        results.add(record);
+        heap.add(HeapEstimator.estimate(record) + HeapEstimator.REFERENCE_BYTES);
       }
     }
+    heap.flush();
 
     return results;
   }

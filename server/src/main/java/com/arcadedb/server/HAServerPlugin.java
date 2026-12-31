@@ -27,6 +27,7 @@ import java.net.http.HttpClient;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
 
 /**
  * Public interface for the High Availability server plugin. Consumed by HTTP handlers,
@@ -82,6 +83,19 @@ public interface HAServerPlugin extends ServerPlugin {
   List<String> ALL_SEEDED_SECURITY_DOCUMENTS = List.of("users", "groups", "API tokens");
 
   boolean isLeader();
+
+  /**
+   * Why this server cannot send a request to another server of the cluster in the name of a user, or {@code null} when it can. A
+   * server that left the cluster or was removed from it receives no change of the user list any more, so the users it knows are not the
+   * cluster's: a request goes to a server of the cluster instead, which authenticates the user itself.
+   * <p>
+   * Asked before every request that names a user next to the cluster token, and before this server answers for a session it opened. The
+   * caller refuses with a {@link com.arcadedb.exception.NeedRetryException} that carries the answer. {@code null} when this HA
+   * implementation has no such state, or cannot tell.
+   */
+  default String getForwardRefusal() {
+    return null;
+  }
 
   /**
    * Asked by {@code ArcadeDBServer.getDatabase} on the leader before it reopens a closed copy carrying the
@@ -339,6 +353,25 @@ public interface HAServerPlugin extends ServerPlugin {
   }
 
   /**
+   * Describes why this node's replication has stopped while nothing is recovering it, or {@code null} while it has not
+   * (issue #12552). The Raft implementation reports a terminated StateMachineUpdater thread (no committed entry is
+   * applied, whatever the division reports), a close of a previous Ratis server that never finished (no in-place
+   * restart can run beside it), and a health monitor whose tick loop has died or stalled (nothing recovers the node in
+   * place any more).
+   * <p>
+   * NOT behind {@code arcadedb.server.readinessRequiresHA}, for the reason {@link #getCriticalHaltReason()} gives: the
+   * node is not behind, it has stopped. Unlike the halt it can clear: an in-place restart that succeeds, or a stuck close
+   * that finally ends, brings the node back into the Service on its own.
+   * <p>
+   * Returns {@code null} when this HA implementation has no such concept.
+   *
+   * @return a human-readable description, suitable for a readiness response body, or {@code null}
+   */
+  default String getReplicationFailureReason() {
+    return null;
+  }
+
+  /**
    * Whether this node was added to the cluster's membership by a change it applied while running - an
    * {@code addPeer}, a {@code connect cluster} or a {@code KubernetesAutoJoin} self-join - rather than being a
    * member from the first configuration it observed (issue #7819).
@@ -431,6 +464,21 @@ public interface HAServerPlugin extends ServerPlugin {
     return -1L;
   }
 
+  /**
+   * Closes a replicated database nobody uses on this node (issue #15621), by running {@code close}, which closes and deregisters
+   * {@code database} unless it was used meanwhile and answers whether it did. The implementation runs it only while no entry of
+   * the cluster's log is being applied to the database and none can start, and refuses when it needs the database open. It must
+   * not wait for either: the check that asks has other databases to look at, and asks again.
+   * <p>
+   * The close is this node's own: it is not replicated, and an entry applied later reopens the database.
+   *
+   * @return whether the database was closed; {@code false} when this HA implementation has no such support, which keeps every
+   * replicated database open
+   */
+  default boolean closeIdleDatabase(final String databaseName, final ServerDatabase database, final BooleanSupplier close) {
+    return false;
+  }
+
   String getClusterName();
 
   Map<String, Object> getStats();
@@ -444,6 +492,23 @@ public interface HAServerPlugin extends ServerPlugin {
    */
   default String getClusterToken() {
     return null;
+  }
+
+  /**
+   * Whether this node accepts its own cluster token from a peer. False only for a token derived from the configured root
+   * password while that password is not the root user's, once every peer of the cluster applies the same rule. An
+   * explicit token is always in force.
+   */
+  default boolean isClusterTokenInForce() {
+    return true;
+  }
+
+  /** {@link #isClusterTokenInForce()} of {@code server}'s HA plugin, looked up as {@link #effectiveClusterToken} does. */
+  static boolean isClusterTokenInForce(final ArcadeDBServer server) {
+    HAServerPlugin ha = server.getHA();
+    if (ha == null)
+      ha = registeredHAPlugin(server);
+    return ha == null || ha.isClusterTokenInForce();
   }
 
   /**
@@ -653,9 +718,27 @@ public interface HAServerPlugin extends ServerPlugin {
   void shutdownRemoteServer(String serverName);
 
   /**
-   * Disconnects this node from the cluster (closes Raft server and client).
+   * Disconnects this node from the cluster (closes Raft server and client). On the leader this first hands the
+   * leadership to a follower, as a graceful shutdown does ({@code arcadedb.ha.leaderHandOffOnShutdown}).
    */
   void disconnectCluster();
+
+  /**
+   * Asked by {@code ArcadeDBServer.stopInternal()} as the very first step of a server shutdown, before any plugin is
+   * stopped (issue #15238). {@code PluginManager.stopPlugins()} stops the plugins in the reverse of their discovery order,
+   * which is not the start priority, so a plugin that sorts after the HA plugin is stopped first and may wait for a long
+   * time in its {@code stopService()} (the auto-backup scheduler waits up to 30 s for a running backup). Whatever the HA
+   * plugin must do while the node is still a full member of the cluster, and cannot afford to have delayed by that wait,
+   * is done here: the Raft implementation hands the leadership of a leader to a follower, so a Kubernetes pod that is
+   * killed after its termination grace period has still left the cluster with a leader.
+   * <p>
+   * The step stays part of the implementation's own stop, which runs it when it was not done yet, so a caller that stops
+   * the HA service without this ({@code disconnect cluster}) loses nothing, and a step done here is not repeated there.
+   * The caller ignores any exception: the shutdown goes on whatever this does.
+   */
+  default void prepareForShutdown() {
+    // DEFAULT IMPLEMENTATION: NOTHING TO DO AHEAD OF THE PLUGINS' STOP
+  }
 
   /**
    * Joins the server named by {@code serverAddress} to this node's cluster, the other half of the
@@ -866,11 +949,22 @@ public interface HAServerPlugin extends ServerPlugin {
   }
 
   /**
-   * Tells every other node of the cluster to drop its copy of the authentication session {@code token} (issue
-   * #7424). Best effort and bounded in time: a peer that cannot be reached drops the copy on its own at its next
-   * renewal with the issuer, which no longer holds it.
+   * Revokes the authentication session {@code token} on the node that issued it and tells every other node of the
+   * cluster to drop its copy (issue #7424). Bounded in time. The other copy holders are best effort: a peer that cannot
+   * be reached drops the copy on its own at its next renewal with the issuer. The issuing node has to confirm.
+   *
+   * @return {@code false} when another current member issued the token and did not confirm that it dropped the session
    */
-  default void revokeAuthSession(final String token) {
+  default boolean revokeAuthSession(final String token) {
+    return true;
+  }
+
+  /**
+   * The identity of the node {@code issuerServerName} stands for, so that two spellings of one node share its limit on
+   * lookups in flight.
+   */
+  default String authSessionIssuerKey(final String issuerServerName) {
+    return issuerServerName;
   }
 
   /**
@@ -884,6 +978,54 @@ public interface HAServerPlugin extends ServerPlugin {
    */
   default void awaitLocalApply() {
     // No-op by default; Raft implementation overrides.
+  }
+
+  /**
+   * Returns once the security documents this node holds include every change it knows to be committed, and throws when
+   * they do not within a bounded time. Asked before each document of a cluster security seed is read: a seed submits
+   * whole documents, so it must carry the committed ones. Unlike {@link #awaitLocalApply()} it is not best effort.
+   * Default is a no-op, for an implementation whose nodes have no log to apply.
+   *
+   * @throws NeedRetryException when the documents cannot be seeded from this node now
+   */
+  default void requireCurrentSecurityDocuments() {
+    // No-op by default; Raft implementation overrides.
+  }
+
+  /**
+   * Creates {@code databaseName} on every node through the replicated log, and returns once THIS node has it (issue #11848).
+   * <p>
+   * Log first, files second: the entry is submitted before any node creates the database, and its apply creates it on every
+   * node, the submitting one included. A create that created the database here first and replicated it second left a copy
+   * no other node had whenever the entry never committed (the followers unreachable, then this node lost the leadership
+   * before a quorum appended it), and nothing ever removed it. An entry the cluster gave up on is now one no node applied, and
+   * an entry that commits after the caller gave up waiting creates the database everywhere, this node included.
+   *
+   * @return {@code false} when this implementation replicates no database creation, so the caller creates the database on
+   * this node only; {@code true} once the database is created and this node has applied the entry
+   */
+  default boolean createDatabaseInCluster(final String databaseName) {
+    return false;
+  }
+
+  /**
+   * Waits until THIS node has applied everything the cluster had committed when the call was
+   * made (issue #11739): it asks the leader for its commit index and waits for the local state machine to reach it. Meant for a
+   * command this node forwarded to the leader, whose effect reaches this node only when it applies the entry the leader
+   * committed. {@link #awaitLocalApply()} is not enough there: it waits for the commit index THIS node has heard of, and a
+   * follower hears of a commit only with the leader's next append, which can be after the leader's answer to the command.
+   * <p>
+   * Best effort: it returns {@code false}, without failing, when the leader cannot be asked, when the deadline passes, or
+   * when this node is inside a snapshot resync gap that waiting cannot close. The default, for non-HA setups, has nothing to
+   * wait for.
+   * <p>
+   * Bounded as a whole by the quorum timeout ({@code arcadedb.ha.quorumTimeout}): asking the leader for its commit index (the
+   * ReadIndex round a LINEARIZABLE follower read makes) and the wait for the local apply share that one deadline.
+   *
+   * @return whether this node has applied the leader's commit index
+   */
+  default boolean awaitLeaderCommitApplied() {
+    return true;
   }
 
   /**

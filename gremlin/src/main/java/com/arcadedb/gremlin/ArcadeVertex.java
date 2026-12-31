@@ -27,7 +27,6 @@ import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.LightEdge;
-import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.schema.EdgeType;
 import org.apache.tinkerpop.gremlin.structure.Direction;
@@ -108,10 +107,10 @@ public class ArcadeVertex extends ArcadeElement<com.arcadedb.graph.Vertex> imple
 
     final com.arcadedb.graph.Vertex baseElement = getBaseElement();
 
-    final MutableEdge edge = baseElement.newEdge(label, vertex.getBaseElement());
-    final ArcadeEdge arcadeEdge = new ArcadeEdge(graph, edge, keyValues);
-    edge.save();
-    return arcadeEdge;
+    // THE EDGE IS CREATED WITH ITS PROPERTIES IN ONE SAVE (ISSUE #15443): CREATED BARE AND THEN UPDATED, IT WAS REFUSED ON A PARTITIONED
+    // EDGE TYPE (THE UPDATE CHANGES THE KEY OF A STORED RECORD) AND ON A MANDATORY PROPERTY (THE CREATE HAS NONE)
+    final Object[] properties = propertiesOfNewElement(graph.features().edge().supportsNullPropertyValues(), keyValues);
+    return new ArcadeEdge(graph, baseElement.newEdge(label, vertex.getBaseElement(), properties));
   }
 
   @Override
@@ -126,6 +125,7 @@ public class ArcadeVertex extends ArcadeElement<com.arcadedb.graph.Vertex> imple
     if (keyValues.length > 0)
       throw VertexProperty.Exceptions.metaPropertiesNotSupported();
 
+    final Object stored = ArcadeProperty.storedForm(value);
     this.graph.tx().readWrite();
     checkNotRemoved();
 
@@ -133,7 +133,7 @@ public class ArcadeVertex extends ArcadeElement<com.arcadedb.graph.Vertex> imple
     // The key and value come from the traversal, not from the record read: no stale-read refusal (#8610, #8707)
     mutableElement.clearBasedOnStaleRead();
 
-    mutableElement.set(key, value);
+    mutableElement.set(key, graph.storedValue(stored));
     mutableElement.save();
 
     if (mutableElement != baseElement)
@@ -147,13 +147,14 @@ public class ArcadeVertex extends ArcadeElement<com.arcadedb.graph.Vertex> imple
   public <V> VertexProperty<V> property(final String key, final V value) {
     ElementHelper.validateProperty(key, value);
     ArcadeProperty.validateValue(value);
+    final Object stored = ArcadeProperty.storedForm(value);
     this.graph.tx().readWrite();
     checkNotRemoved();
 
     final MutableVertex mutableElement = baseElement.modify();
     // The key and value come from the traversal, not from the record read: no stale-read refusal (#8610, #8707)
     mutableElement.clearBasedOnStaleRead();
-    mutableElement.set(key, value);
+    mutableElement.set(key, graph.storedValue(stored));
     mutableElement.save();
 
     if (mutableElement != baseElement)
@@ -204,8 +205,9 @@ public class ArcadeVertex extends ArcadeElement<com.arcadedb.graph.Vertex> imple
           props.add(new ArcadeVertexProperty<>(this, p, value));
       }
     } else {
-      props = new ArrayList<>(propertyKeys.length);
-      for (final String p : propertyKeys) {
+      final String[] keys = distinctKeys(propertyKeys);
+      props = new ArrayList<>(keys.length);
+      for (final String p : keys) {
         final V value = (V) baseElement.get(p);
         if (value != null)
           props.add(new ArcadeVertexProperty<>(this, p, value));

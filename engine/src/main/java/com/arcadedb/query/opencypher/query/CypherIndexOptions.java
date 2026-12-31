@@ -18,9 +18,11 @@
  */
 package com.arcadedb.query.opencypher.query;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.fulltext.StandardEnglishStopWordsAnalyzer;
+import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.schema.FullTextIndexMetadata;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.LSMVectorIndexMetadata;
@@ -102,9 +104,11 @@ final class CypherIndexOptions {
    * Every other LSM_VECTOR setting is given under its own name, as in the {@code METADATA} of SQL {@code CREATE INDEX}
    * ({@code efSearch}, {@code quantization: 'PRODUCT'}, ...), and is read and checked by the same reader. Those names have no
    * dot, so they cannot be taken for a Neo4j setting; a setting named both ways is refused rather than one silently winning.
+   * The dimensions are refused above {@code arcadedb.vectorIndex.maxDimensions} of {@code configuration} (issue #12822), and
+   * the graph parameters above their fixed bounds (issue #13134).
    */
   static JSONObject vectorMetadata(final Object options, final String typeName, final String[] propertyNames,
-      final IntSupplier existingDimensions) {
+      final IntSupplier existingDimensions, final ContextConfiguration configuration) {
     final Map<String, Object> config = indexConfig(options, "CREATE VECTOR INDEX");
     final JSONObject metadata = new JSONObject();
     // the Neo4j setting each metadata key was translated from, to refuse the same metadata key named natively too
@@ -184,7 +188,20 @@ final class CypherIndexOptions {
     }
     if (!metadata.has("similarity"))
       metadata.put("similarity", "COSINE");
-    return checked(metadata, new LSMVectorIndexMetadata(typeName, propertyNames, -1), Schema.INDEX_TYPE.LSM_VECTOR);
+    final LSMVectorIndexMetadata definition = new LSMVectorIndexMetadata(typeName, propertyNames, -1);
+    checked(metadata, definition, Schema.INDEX_TYPE.LSM_VECTOR);
+    // Here as well as where the index is created, so the statement is refused before it creates a type or a property for it.
+    // A non-positive 'dimensions' is refused by the rule the SQL path applies: the index creation refuses it too, but as a
+    // failed build (HTTP 500) instead of a client error (issue #13027). The Neo4j spelling of the setting goes through
+    // positiveInt above; the native one arrives here as it was written.
+    try {
+      LSMVectorIndexMetadata.checkDimensionsDeclared(definition.dimensions, definition.sizeOnFirstVector);
+      LSMVectorIndexMetadata.checkDimensionsBound(definition.dimensions, configuration);
+      LSMVectorIndexMetadata.checkGraphParametersBound(definition);
+    } catch (final IllegalArgumentException e) {
+      throw new CommandParsingException("Invalid vector index OPTIONS: " + e.getMessage(), e);
+    }
+    return metadata;
   }
 
   /**
@@ -218,6 +235,14 @@ final class CypherIndexOptions {
     }
     copyNativeSettings(config, metadata, translatedFrom);
     return checked(metadata, new FullTextIndexMetadata(typeName, propertyNames, -1), Schema.INDEX_TYPE.FULL_TEXT);
+  }
+
+  /**
+   * The metadata of a {@code CREATE TEXT INDEX} (issue #13472): a FULL_TEXT index whose analyzer splits the value into
+   * trigrams. Neo4j's TEXT index takes no setting but its provider, so the statement's OPTIONS are not read.
+   */
+  static JSONObject textMetadata() {
+    return new JSONObject().put("analyzer", TextTrigramAnalyzer.class.getName());
   }
 
   /**

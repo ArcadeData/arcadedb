@@ -22,7 +22,6 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.index.IndexInternal;
@@ -77,7 +76,7 @@ import java.util.Set;
  * unanswerable while counting (a refused charge, a record value of another type) runs the normal chain, which reads upstream as if the
  * step were not there.
  */
-public class ColumnarGroupByStep extends AbstractExecutionStep {
+public class ColumnarGroupByStep extends AbstractExecutionStep implements RowCapAwareStep {
   static final String DISABLED = "disabled by " + GlobalConfiguration.COLUMNAR_GROUP_BY_ACCELERATION.getKey();
 
   private final ColumnarGroupByPlan   plan;
@@ -182,7 +181,7 @@ public class ColumnarGroupByStep extends AbstractExecutionStep {
     final ColumnDefinition[] columns = currentColumns(db, type, bucketIds, properties);
 
     // a bucket without a projection, first: the match set would have no entry for it and check nothing of it
-    final ColumnarIndexManager manager = ((LocalDatabase) db.getEmbedded()).getColumnarIndexManager();
+    final ColumnarIndexManager manager = db.getColumnarIndexManager();
     for (final int bucketId : bucketIds)
       if (manager.projection(bucketId) == null)
         throw new Decline(notUsable(db, bucketId));
@@ -400,7 +399,7 @@ public class ColumnarGroupByStep extends AbstractExecutionStep {
   }
 
   private static ColumnarStats stats(final DatabaseInternal db) {
-    return ((LocalDatabase) db.getEmbedded()).getColumnarIndexManager().getStats();
+    return db.getColumnarIndexManager().getStats();
   }
 
   @Override
@@ -431,7 +430,20 @@ public class ColumnarGroupByStep extends AbstractExecutionStep {
 
   @Override
   public String prettyPrint(final int depth, final int indent) {
-    final String spaces = ExecutionStepInternal.getIndent(depth, indent);
+    final StringBuilder result = header(ExecutionStepInternal.getIndent(depth, indent));
+    // the chain that ran, with its own costs
+    if (lastPath != null && !"columnar".equals(lastPath))
+      result.append('\n').append(fallback.prettyPrint(depth + 2, indent));
+    return result.toString();
+  }
+
+  /** The steps of the fallback chain are nodes under this step, each described by its own: only the header lines are this step's. */
+  @Override
+  public String getOwnDescription() {
+    return header("").toString();
+  }
+
+  private StringBuilder header(final String spaces) {
     final StringBuilder result = new StringBuilder();
     result.append(spaces).append("+ AGGREGATE FROM COLUMNAR PROJECTION (").append(plan.typeName()).append('.').append(plan.groupProperty())
         .append(')');
@@ -453,18 +465,24 @@ public class ColumnarGroupByStep extends AbstractExecutionStep {
     if ("columnar".equals(lastPath))
       result.append('\n').append(spaces).append("    path: columnar (segments ").append(segments).append(", patched ").append(patched)
           .append(')');
-    else if (lastPath != null) {
+    else if (lastPath != null)
       result.append('\n').append(spaces).append("    path: normal (reason: ").append(lastPath.substring("normal: ".length())).append(')');
-      // the chain that ran, with its own costs
-      result.append('\n').append(fallback.prettyPrint(depth + 2, indent));
-    }
-    return result.toString();
+    return result;
   }
 
   /** The fallback chain, unless this execution answered from the projection: plan JSON and cost roll-ups include what ran. */
   @Override
   public List<ExecutionStep> getSubSteps() {
     return "columnar".equals(lastPath) ? List.of() : fallback.getSteps();
+  }
+
+  /**
+   * The projection answers every group whatever the caller reads of them, so the cap reaches only the fallback, the normal aggregation
+   * an execution that cannot use the projection runs (issue #12016).
+   */
+  @Override
+  public void applyRowCap(final int rowCap) {
+    fallback.applyRowCap(rowCap);
   }
 
   @Override

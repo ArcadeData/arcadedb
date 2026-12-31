@@ -341,15 +341,23 @@ class RaftReplicationIT {
     return ports[SERVER_COUNT + index];
   }
 
+  /**
+   * Waits for exactly one leader AND for every server to know it. {@code isLeader()} turns true on the winner before the
+   * followers hear its first heartbeat, and until then their {@code getLeaderName()} is null.
+   */
   private void waitForRatisLeader() {
     Awaitility.await()
         .atMost(15, TimeUnit.SECONDS)
-        .pollInterval(500, TimeUnit.MILLISECONDS)
+        .pollInterval(100, TimeUnit.MILLISECONDS)
         .until(() -> {
-          for (final ArcadeDBServer server : servers)
-            if (server.getHA() != null && server.getHA().isLeader())
-              return true;
-          return false;
+          int leaders = 0;
+          for (final ArcadeDBServer server : servers) {
+            if (server.getHA() == null || server.getHA().getLeaderName() == null)
+              return false;
+            if (server.getHA().isLeader())
+              leaders++;
+          }
+          return leaders == 1;
         });
 
     LogManager.instance().log(this, Level.INFO, "Ratis leader elected");

@@ -256,7 +256,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
   void rangeQuerySharesOneTimeoutBudgetAcrossAllSteps() {
     // Issue #5886, 12th review pass: evaluateVectorSelector()/evaluateMatrixSelector() already share one
     // deadline across every row within a single step's scan, but evaluateRange() calls evaluate() once per
-    // step (up to MAX_RANGE_STEPS = 1,000,000), and each of those calls used to compute its own fresh deadline -
+    // step (up to MAX_RANGE_STEPS = 11,000), and each of those calls used to compute its own fresh deadline -
     // the same N-times-timeout shape closed at the row level, reopened here at the step level. The deadline is
     // now cached on the PromQLEvaluator instance itself (safe here since a fresh evaluator is created per
     // top-level query - see SQLFunctionPromQL - never reused across executions the way RegexExpression's AST
@@ -441,6 +441,36 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
         database.command("sql",
             "INSERT INTO " + typeName + " SET ts = " + (i * 1000) + ", value = " + (i * 10.0));
     });
+  }
+
+  /**
+   * Issue #12680: a regex written in backticks reaches the matcher as written, and an escape in a quoted string is read as Go reads
+   * it, so the matcher selects the series the PromQL text names (the backtick form used to lose its backslashes: {@code a\d}
+   * selected the series {@code ad}).
+   */
+  @Test
+  void aMatcherStringIsReadAsPromQLReadsIt() {
+    final String typeName = "promql_string_escapes";
+    database.command("sql", "CREATE TIMESERIES TYPE " + typeName + " TIMESTAMP ts TAGS (host STRING) FIELDS (value DOUBLE)");
+    database.transaction(() -> {
+      int ts = 1000;
+      for (final String host : new String[] { "a1", "ad", "a.b", "aXb", "A" })
+        database.command("sql", "INSERT INTO " + typeName + " SET ts = " + ts++ + ", host = '" + host + "', value = 1.0");
+    });
+
+    assertThat(hostsOf(typeName + "{host=~`a\\d`}")).containsExactly("a1");
+    assertThat(hostsOf(typeName + "{host=~\"a\\\\d\"}")).containsExactly("a1");
+    assertThat(hostsOf(typeName + "{host=~`a\\.b`}")).containsExactly("a.b");
+    assertThat(hostsOf(typeName + "{host=~\"a\\\\.b\"}")).containsExactly("a.b");
+    assertThat(hostsOf(typeName + "{host=\"\\x41\"}")).containsExactly("A");
+    assertThat(hostsOf(typeName + "{host=\"\\u0041\"}")).containsExactly("A");
+    assertThat(hostsOf(typeName + "{host!~`a\\d|A`}")).containsExactlyInAnyOrder("ad", "a.b", "aXb");
+  }
+
+  private List<String> hostsOf(final String query) {
+    final PromQLResult result = new PromQLEvaluator(getDatabaseInternal()).evaluateInstant(new PromQLParser(query).parse(), 6000L);
+    assertThat(result).isInstanceOf(PromQLResult.InstantVector.class);
+    return ((PromQLResult.InstantVector) result).samples().stream().map(s -> s.labels().get("host")).toList();
   }
 
   private void createTypeWithTags(final String typeName) {
@@ -2229,7 +2259,9 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
       final InstantVector iv = (InstantVector) result;
       assertThat(iv.samples()).hasSize(1);
       final VectorSample sample = iv.samples().getFirst();
-      assertThat(sample.timestampMs()).as("the true latest timestamp").isEqualTo(4_000L);
+      // the element of an instant vector is stamped with the evaluation time, as Prometheus does (issue #11990); the value is what
+      // tells the true latest sample from the last one scanned
+      assertThat(sample.timestampMs()).as("the evaluation time").isEqualTo(5_000L);
       assertThat(sample.value()).as("the value paired with the true latest sample, not the last one scanned")
           .isEqualTo(104.0);
     }

@@ -21,6 +21,8 @@ package com.arcadedb.index.sparsevector;
 import com.arcadedb.database.Database;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONObject;
 
 /**
@@ -55,8 +57,11 @@ public final class LSMSparseVectorIndexMetrics {
    * Walks every index registered on the given database, collecting per-{@link LSMSparseVectorIndex}
    * stats and aggregating them under the parent {@link TypeIndex} name. Non-sparse indexes are
    * skipped. Returned object may be empty.
+   *
+   * @param user the reader: an index of a type it may not read is left out, as {@code SELECT FROM schema:indexes} does. Passed
+   *             explicitly because a server endpoint walks a database no request is bound to. {@code null} sees every index
    */
-  public static JSONObject buildJSON(final Database database) {
+  public static JSONObject buildJSON(final Database database, final SecurityDatabaseUser user) {
     final JSONObject out = new JSONObject();
     if (database == null)
       return out;
@@ -71,6 +76,10 @@ public final class LSMSparseVectorIndexMetrics {
       if (engine == null)
         continue;
       final TypeIndex typeIndex = sparse.getTypeIndex();
+      // both, as the row is keyed by the TypeIndex, which may belong to a supertype of the bucket index's type
+      if (!SecurityHelper.canAccessIndex(database, user, sparse)
+          || typeIndex != null && !SecurityHelper.canAccessIndex(database, user, typeIndex))
+        continue;
       final String key = typeIndex != null ? typeIndex.getName() : sparse.getName();
 
       // One snapshot per engine for both counts, so a compaction landing between two separate reads cannot make a

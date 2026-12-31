@@ -26,10 +26,12 @@ import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
 import io.grpc.Status;
 
+import java.util.Set;
 import java.util.logging.Level;
 
 /**
- * Logging interceptor for gRPC requests with compression detection
+ * Logging interceptor for gRPC requests with compression detection. Every text that comes with a call is written as
+ * {@link GrpcLogText} shows it, and the failures of the health and reflection services are written at FINE.
  */
 class GrpcLoggingInterceptor implements ServerInterceptor {
 
@@ -37,6 +39,15 @@ class GrpcLoggingInterceptor implements ServerInterceptor {
       Metadata.Key.of("grpc-encoding", Metadata.ASCII_STRING_MARSHALLER);
   private static final Metadata.Key<String> GRPC_ACCEPT_ENCODING_KEY =
       Metadata.Key.of("grpc-accept-encoding", Metadata.ASCII_STRING_MARSHALLER);
+
+  /**
+   * The calls on the security document, whose failures are recorded by method and code alone: their descriptions repeat the
+   * request's mode, the user, group, token and database names of a refused document, and the reason of an incomplete import,
+   * which the control plane has logged already (issue #15716).
+   */
+  private static final Set<String> UNDESCRIBED_METHODS = Set.of(
+      ArcadeDbAdminServiceGrpc.getExportSecurityMethod().getFullMethodName(),
+      ArcadeDbAdminServiceGrpc.getImportSecurityMethod().getFullMethodName());
 
   @Override
   public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
@@ -53,10 +64,13 @@ class GrpcLoggingInterceptor implements ServerInterceptor {
     boolean requestCompressed = requestEncoding != null && !"identity".equals(requestEncoding);
     boolean clientAcceptsCompression = acceptEncoding != null && acceptEncoding.contains("gzip");
 
+    // The header as the log records show it
+    final String shownRequestEncoding = requestCompressed ? GrpcLogText.clean(requestEncoding) : "none";
+
     LogManager.instance().log(this, Level.FINE, "gRPC call started: %s (request compression: %s, client accepts: %s)",
         methodName,
-        requestCompressed ? requestEncoding : "none",
-        clientAcceptsCompression ? acceptEncoding : "none");
+        shownRequestEncoding,
+        clientAcceptsCompression ? GrpcLogText.clean(acceptEncoding) : "none");
 
     ServerCall<ReqT, RespT> wrappedCall = new ForwardingServerCall.SimpleForwardingServerCall<ReqT, RespT>(call) {
       private String responseCompression = "none";
@@ -85,16 +99,30 @@ class GrpcLoggingInterceptor implements ServerInterceptor {
           LogManager.instance().log(GrpcLoggingInterceptor.this, Level.FINE,
               "gRPC call completed: %s (%sms, req-compression: %s, resp-compression: %s)",
               methodName, duration,
-              requestCompressed ? requestEncoding : "none",
+              shownRequestEncoding,
               responseCompression);
-        } else {
-          LogManager.instance()
-              .log(GrpcLoggingInterceptor.this, Level.WARNING, "gRPC call failed: %s - %s (%sms)", methodName, status, duration);
-        }
+        } else
+          logFailure(methodName, status, duration);
         super.close(status, trailers);
       }
     };
 
     return next.startCall(wrappedCall, headers);
+  }
+
+  private void logFailure(final String methodName, final Status status, final long duration) {
+    // A health probe or a reflection lookup that ends in an error is not an event of the server
+    final Level level = GrpcAuthInterceptor.isHealthOrReflection(methodName) ? Level.FINE : Level.WARNING;
+    if (!LogManager.instance().isLoggable(this, level))
+      return;
+
+    if (UNDESCRIBED_METHODS.contains(methodName))
+      LogManager.instance().log(this, level, "gRPC call failed: %s - code=%s (%sms)", null, methodName, status.getCode(),
+          duration);
+    else
+      // The parts of the status one by one, rather than its toString(), so each text goes through GrpcLogText
+      LogManager.instance().log(this, level, "gRPC call failed: %s - code=%s, description=%s (%sms)",
+          GrpcLogText.forLog(status.getCause()), methodName, status.getCode(), GrpcLogText.clean(status.getDescription()),
+          duration);
   }
 }

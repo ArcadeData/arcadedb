@@ -18,6 +18,8 @@
  */
 package com.arcadedb.graph;
 
+import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -119,6 +121,7 @@ public abstract class IteratorFilterBase<T> extends ResettableIteratorBase<T> {
               throw e;
             } catch (final Exception e) {
               handleCorruption(e, nextEdge, nextVertex);
+              clearPeeked();
               continue;
             }
           } else
@@ -135,6 +138,7 @@ public abstract class IteratorFilterBase<T> extends ResettableIteratorBase<T> {
             throw e;
           } catch (final Exception e) {
             handleCorruption(e, nextEdge, nextVertex);
+            clearPeeked();
             continue;
           }
         }
@@ -155,7 +159,29 @@ public abstract class IteratorFilterBase<T> extends ResettableIteratorBase<T> {
     return false;
   }
 
+  /** An entry that was skipped must not be the one a later call answers with, when it was the last of the list. */
+  private void clearPeeked() {
+    next = null;
+    nextEdge = null;
+    nextVertex = null;
+  }
+
+  /**
+   * #15819: an unavailable or refused linked database is not a corrupted edge, and a record deleted there is expected.
+   *
+   * @return true when the entry names a record of a linked database that is not there any more, false when it is not about one
+   */
+  protected static boolean isOfLinkedDatabase(final Exception e, final RID edge, final RID nextVertex) {
+    if ((nextVertex == null || RID.linkOf(nextVertex.getBucketId()) == 0) && (edge == null || RID.linkOf(edge.getBucketId()) == 0))
+      return false;
+    if (e instanceof RecordNotFoundException)
+      return true;
+    throw e instanceof RuntimeException runtime ? runtime : new DatabaseOperationException("Error on following " + nextVertex, e);
+  }
+
   protected void handleCorruption(final Exception e, final RID edge, final RID nextVertex) {
+    if (isOfLinkedDatabase(e, edge, nextVertex))
+      return;
     if (fullStackTracePrinted < 10) {
       ++fullStackTracePrinted;
       LogManager.instance().log(this, Level.WARNING, "Error on loading edge %s. Skip it.", e, edge);

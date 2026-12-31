@@ -21,6 +21,8 @@ package com.arcadedb.query.sql.antlr;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.query.StatementLengthLimit;
+import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.sql.grammar.SQLLexer;
 import com.arcadedb.query.sql.grammar.SQLParser;
 import com.arcadedb.query.sql.parser.Expression;
@@ -91,21 +93,46 @@ public record SQLAntlrParser(Database database) {
    * @throws CommandSQLParsingException if the SQL is invalid
    */
   public ParsedTree parseWithTree(final String sqlText) throws CommandSQLParsingException {
+    return parseWithTree(sqlText, null);
+  }
+
+  /**
+   * Parses a single SQL statement like {@link #parseWithTree(String)}, from the tokens a lexer already produced for this very
+   * text, so a text the caller had to lex to look at is not lexed twice (issue #13239). The stream is bounded in its nesting depth
+   * exactly as one this parser lexes itself.
+   *
+   * @param sqlText the SQL text
+   * @param lexed   the token stream of {@code sqlText}, filled and read to its end without a lexer error, or null to lex the text
+   *
+   * @return The parsed Statement object and its parse tree
+   * @throws CommandSQLParsingException if the SQL is invalid
+   */
+  public ParsedTree parseWithTree(final String sqlText, final CommonTokenStream lexed) throws CommandSQLParsingException {
+    StatementLengthLimit.checkSql(database, sqlText);
     try {
-      // Create lexer
-      final CharStream input = CharStreams.fromString(sqlText);
-      final SQLLexer lexer = new SQLLexer(input);
-
-      // Remove the default error listener (prints to stderr) and install ours before any token is
-      // pulled from the lexer - tokenize() below fills the whole stream eagerly, so the listener must
-      // already be in place or a lexer-level error (e.g. a malformed string escape) is only logged,
-      // never thrown, and the query silently falls through to parsing a mangled token stream.
       final SQLErrorListener errorListener = new SQLErrorListener(sqlText);
-      lexer.removeErrorListeners();
-      lexer.addErrorListener(errorListener);
 
-      // Create token stream
-      final CommonTokenStream tokens = tokenize(lexer);
+      final CommonTokenStream tokens;
+      if (lexed != null) {
+        // read from the start, whoever has read it before
+        lexed.seek(0);
+        checkExpressionDepth(lexed);
+        tokens = lexed;
+      } else {
+        // Create lexer
+        final CharStream input = CharStreams.fromString(sqlText);
+        final SQLLexer lexer = new SQLLexer(input);
+
+        // Remove the default error listener (prints to stderr) and install ours before any token is
+        // pulled from the lexer - tokenize() below fills the whole stream eagerly, so the listener must
+        // already be in place or a lexer-level error (e.g. a malformed string escape) is only logged,
+        // never thrown, and the query silently falls through to parsing a mangled token stream.
+        lexer.removeErrorListeners();
+        lexer.addErrorListener(errorListener);
+
+        // Create token stream
+        tokens = tokenize(lexer);
+      }
 
       // Create parser
       final SQLParser parser = new SQLParser(tokens);
@@ -132,12 +159,17 @@ public record SQLAntlrParser(Database database) {
       }
 
       // Build AST
-      final SQLASTBuilder builder = new SQLASTBuilder();
+      // The parser has read the whole text (the rule ends in EOF), so every token is in the stream: a bulk text is known before
+      // the tree is built, and the builder keeps each statement it creates out of the plan cache (issue #12605)
+      final boolean bulk = isKeptOutOfCaches(sqlText, tokens);
+      final SQLASTBuilder builder = new SQLASTBuilder(bulk);
       final Statement stmt = (Statement) builder.visit(parseTree);
 
       // Set original statement text (used for caching and error messages)
       if (stmt != null) {
         stmt.originalStatementAsString = sqlText;
+        if (bulk)
+          stmt.excludeFromPlanCache();
       }
 
       return new ParsedTree(stmt, parseTree);
@@ -159,6 +191,7 @@ public record SQLAntlrParser(Database database) {
    * @throws CommandSQLParsingException if any statement is invalid
    */
   public List<Statement> parseScript(final String sqlScript) throws CommandSQLParsingException {
+    StatementLengthLimit.checkSql(database, sqlScript);
     try {
       // Create lexer
       final CharStream input = CharStreams.fromString(sqlScript);
@@ -195,7 +228,11 @@ public record SQLAntlrParser(Database database) {
       }
 
       // Build AST
-      final SQLASTBuilder builder = new SQLASTBuilder();
+      // A script is parsed on every execution, never through the statement cache, so the plan cache is the only one its
+      // statements can reach. The literals are counted over the whole script, so a bulk script keeps all of its statements out,
+      // nested ones included, as the builder creates them (issue #12605). A long script too: the plans are keyed by its text
+      final boolean bulk = isKeptOutOfCaches(sqlScript, tokens);
+      final SQLASTBuilder builder = new SQLASTBuilder(bulk);
       final List<Statement> statements = (List<Statement>) builder.visit(parseTree);
 
       // Set original statement text for each statement
@@ -204,6 +241,8 @@ public record SQLAntlrParser(Database database) {
           // For now, set the entire script as the original text
           // TODO: Track individual statement positions
           stmt.originalStatementAsString = sqlScript;
+          if (bulk)
+            stmt.excludeFromPlanCache();
         }
       }
 
@@ -224,6 +263,7 @@ public record SQLAntlrParser(Database database) {
    * @throws CommandSQLParsingException if the expression is invalid
    */
   public Expression parseExpression(final String exprText) throws CommandSQLParsingException {
+    StatementLengthLimit.checkSql(database, exprText);
     try {
       // Create lexer
       final CharStream input = CharStreams.fromString(exprText);
@@ -279,6 +319,7 @@ public record SQLAntlrParser(Database database) {
    * @throws CommandSQLParsingException if the condition is invalid
    */
   public WhereClause parseCondition(final String conditionText) throws CommandSQLParsingException {
+    StatementLengthLimit.checkSql(database, conditionText);
     try {
       // Create lexer
       final CharStream input = CharStreams.fromString(conditionText);
@@ -334,6 +375,17 @@ public record SQLAntlrParser(Database database) {
   @Override
   public Database database() {
     return database;
+  }
+
+  /**
+   * Whether the text is longer than {@link LiteralParameterizer#MAX_CACHED_TEXT_LENGTH}, or holds more literals than a shape
+   * records, counted as the SQL literal scan counts them (see {@link LiteralParameterizer#holdsMoreLiteralsThanAShape}). The
+   * statement of such a text is kept out of the statement cache (issue #12350) and its plans out of the plan cache
+   * (issue #12605).
+   */
+  private static boolean isKeptOutOfCaches(final String text, final CommonTokenStream tokens) {
+    return text.length() > LiteralParameterizer.MAX_CACHED_TEXT_LENGTH
+        || LiteralParameterizer.holdsMoreLiteralsThanAShape(tokens.getTokens(), SQLLiteralParameterizer::isCandidate);
   }
 
   /**

@@ -20,6 +20,7 @@ package com.arcadedb.postgres;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.index.columnar.LogCapture;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
@@ -45,11 +46,14 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.TimeZone;
+import java.util.logging.Level;
 
 import static com.arcadedb.postgres.PostgresWireMessages.WireMessage;
 import static com.arcadedb.postgres.PostgresWireMessages.errorFields;
@@ -600,6 +604,44 @@ class PostgresSessionSettingsIT extends PostgresWireProtocolTestBase {
         assertThat(sqlStateOf(readUntilReadyForQuery(in))).isEqualTo("42704");
       });
     }
+  }
+
+  @Test
+  @DisplayName("a startup preference the connection refuses is logged on one line, and the connection still starts")
+  void refusedStartupParameterIsLoggedOnOneLine() throws Exception {
+    final List<String> records = new ArrayList<>();
+    try (final LogCapture capture = new LogCapture(); final Socket socket = connect()) {
+      final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+
+      final ByteArrayOutputStream body = new ByteArrayOutputStream();
+      for (final String s : new String[] { "user", "root", "database", getDatabaseName(), "server_version", "marker-wire-one\r\nmarker-wire-two",
+          "options", "-c server_encoding=marker-wire-three\\\nmarker-wire-four", "DateStyle", String.join(",", Collections.nCopies(500, "SQL")) })
+        writeCString(body, s);
+      body.write(0);
+      final byte[] bodyBytes = body.toByteArray();
+      out.writeInt(4 + 4 + bodyBytes.length);
+      out.writeInt(196608); // protocol version 3.0
+      out.write(bodyBytes);
+      out.flush();
+      readMessage(in); // AuthenticationCleartextPassword
+      sendPasswordMessage(out, DEFAULT_PASSWORD_FOR_TESTS);
+      readMessageOfType(in, 'Z');
+
+      assertTimeoutPreemptively(Duration.ofSeconds(30), () -> assertThat(show(out, in, "datestyle")).isEqualTo("ISO, MDY"));
+
+      for (final Level level : new Level[] { Level.SEVERE, Level.WARNING, Level.INFO, Level.CONFIG, Level.FINE, Level.FINER, Level.FINEST }) {
+        records.addAll(capture.messages(level, "marker-wire-"));
+        records.addAll(capture.messages(level, "DateStyle output"));
+      }
+    }
+
+    assertThat(records).as("the refusal of the parameter is reported").anyMatch(record -> record.contains("marker-wire-one"));
+    assertThat(records).as("the refusal of the parameter named by options is reported")
+        .anyMatch(record -> record.contains("marker-wire-three"));
+    for (final String record : records)
+      assertThat(record).doesNotContain("\n", "\r");
+    assertThat(records.stream().filter(record -> record.contains("DateStyle output")).count()).isLessThanOrEqualTo(1);
   }
 
   private void authenticate(final DataOutputStream out, final DataInputStream in, final String user, final String password)
@@ -1497,6 +1539,30 @@ class PostgresSessionSettingsIT extends PostgresWireProtocolTestBase {
 
       // The same statement is a valid one, so the cancellation above was the deadline's doing and nothing else's
       assertThat(messageTypesOf(simple(out, in, "SET statement_timeout = 0"))).doesNotContain('E');
+      assertThat(messageTypesOf(simple(out, in, SLOW_STATEMENT))).doesNotContain('E');
+    });
+  }
+
+  @Test
+  @DisplayName("the database command timeout bounds a statement of a session that set no statement_timeout")
+  void commandTimeoutOfTheDatabaseBoundsTheStatement() throws Exception {
+    run((out, in) -> {
+      final Database database = getServer(0).getDatabaseForOperator(getDatabaseName());
+      database.getSchema().getOrCreateDocumentType("Issue9329Doc");
+      database.transaction(() -> {
+        for (int i = 0; i < 3_000; i++)
+          database.newDocument("Issue9329Doc").set("n", i).save();
+      });
+
+      assertThat(show(out, in, "statement_timeout")).isEqualTo("0");
+      database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, 1L);
+      try {
+        assertThat(sqlStateOf(simple(out, in, SLOW_STATEMENT))).isEqualTo("57014");
+      } finally {
+        database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, 0L);
+      }
+
+      // The same statement is a valid one, so the cancellation above was the setting's doing and nothing else's
       assertThat(messageTypesOf(simple(out, in, SLOW_STATEMENT))).doesNotContain('E');
     });
   }

@@ -20,10 +20,13 @@ package com.arcadedb.query.literal;
 
 import com.arcadedb.log.LogManager;
 import com.arcadedb.utility.SegmentedLRUCache;
+import org.antlr.v4.runtime.Token;
 
 import java.lang.ref.SoftReference;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 
 /**
@@ -64,17 +67,33 @@ public abstract class LiteralParameterizer<S> {
    * Beyond this many literals a text is keyed as written: the shape records literal positions in one character each. Such a
    * text is the data of a bulk write written in, and only an exact resend would share its entry, so it is not cached either, on
    * any path (see {@link #parseAsWritten}): its parse tree holds a node chain per literal, 17 to 34 times the text, for as long
-   * as the entry lives (issue #12350).
+   * as the entry lives (issue #12350). The parsers apply the same limit to the plan caches: a statement parsed from such a text is
+   * never planned into one either, its plan being keyed by a text that holds every literal (issue #12605).
    */
-  private static final int    MAX_LITERALS = 4096;
+  public static final  int    MAX_LITERALS = 4096;
+  /**
+   * A text longer than this many characters is parsed for its execution and not cached, in the statement cache or in a plan
+   * cache: what an entry holds grows with its text.
+   */
+  public static final  int    MAX_CACHED_TEXT_LENGTH = 64 * 1024;
+  /**
+   * What a cached statement and its plan hold in the heap for each character of the text, measured on the statements that hold the
+   * most (a long list of columns).
+   */
+  private static final int    HEAP_BYTES_PER_CACHED_CHARACTER = 551;
+  /**
+   * The most characters of text the entries of one statement cache, or of one plan cache, add up to, whatever their number: an
+   * estimate of a sixteenth of the maximum heap. Counted by the length of the keys, so nothing walks what an entry holds.
+   */
+  public static final  long   MAX_CACHED_TEXT_TOTAL  = maxCachedTextTotal(Runtime.getRuntime().maxMemory());
 
   private final SegmentedLRUCache<String, Lookup<S>> statements;
   private final SegmentedLRUCache<String, byte[]>    policies;
   /**
-   * The lookup of the last text too big to cache (see {@link #MAX_LITERALS}), so a caller that analyzes a statement before it
-   * executes it - classifying it as DDL or as read-only, which the statement cache makes free for every other text - does not
-   * parse a bulk text twice. One entry, held softly: it is replaced by the next bulk text and gives way to the heap before
-   * anything else does, so it never grows into the retention it exists to avoid.
+   * The lookup of the last text too big to cache (see {@link #MAX_LITERALS} and {@link #MAX_CACHED_TEXT_LENGTH}), so a caller
+   * that analyzes a statement before it executes it - classifying it as DDL or as read-only, which the statement cache makes free
+   * for every other text - does not parse a bulk text twice. One entry, held softly: it is replaced by the next bulk text and
+   * gives way to the heap before anything else does, so it never grows into the retention it exists to avoid.
    */
   private volatile SoftReference<Lookup<S>>          lastBulk;
   /**
@@ -144,9 +163,14 @@ public abstract class LiteralParameterizer<S> {
   }
 
   protected LiteralParameterizer(final int size) {
-    this.statements = new SegmentedLRUCache<>(size);
-    this.policies = new SegmentedLRUCache<>(size);
-    this.parameterizedTexts = new SegmentedLRUCache<>(size);
+    this.statements = new SegmentedLRUCache<>(size, MAX_CACHED_TEXT_TOTAL, String::length);
+    this.policies = new SegmentedLRUCache<>(size, MAX_CACHED_TEXT_TOTAL, String::length);
+    this.parameterizedTexts = new SegmentedLRUCache<>(size, MAX_CACHED_TEXT_TOTAL, String::length);
+  }
+
+  static long maxCachedTextTotal(final long maxHeap) {
+    // Heap is unbounded (no -Xmx): what a 2 GB heap gives
+    return (maxHeap == Long.MAX_VALUE ? 2L * 1024 * 1024 * 1024 : maxHeap) / 16 / HEAP_BYTES_PER_CACHED_CHARACTER;
   }
 
   /**
@@ -160,7 +184,10 @@ public abstract class LiteralParameterizer<S> {
     if (cached != null)
       return cached;
     final Lookup<S> bulk = recentBulk(text);
-    return bulk != null ? bulk : parseAsWritten(text);
+    if (bulk != null)
+      return bulk;
+    checkLength(text);
+    return parseAsWritten(text);
   }
 
   /**
@@ -196,15 +223,24 @@ public abstract class LiteralParameterizer<S> {
     if (bulk != null)
       return bulk;
 
+    // before the literals are looked at: whether a text is accepted does not depend on a shorter one of its shape being cached
+    checkLength(text);
+
+    if (text.length() > MAX_CACHED_TEXT_LENGTH)
+      // nothing is made of its literals either: every cache below would keep the text
+      return parseBulk(text, null);
+
     if (!parameterize || !LiteralScan.isEligible(text))
       return parseAsWritten(text);
 
     // from here on the scan has counted the literals: no path below counts them again
     final LiteralScan scan = scan(text);
-    if (scan == null || scan.size() == 0)
-      return parseAndCache(text);
-    if (scan.size() > MAX_LITERALS)
-      return parseBulk(text);
+    if (scan == null)
+      return parseAndCache(text, null);
+    if (scan.isBulk())
+      return parseBulk(text, scan);
+    if (scan.size() == 0)
+      return parseAndCache(text, scan);
 
     final String shape = scan.getShape();
     byte[] policy;
@@ -236,13 +272,14 @@ public abstract class LiteralParameterizer<S> {
       // reuses. The second text of the shape builds it.
       return new Lookup<>(classified.statement(), text, null);
     } else if (policy == KEEP_ALL)
-      return parseAndCache(text);
+      return parseAndCache(text, scan);
 
     final Map<String, Object> values = new HashMap<>();
     final String key = buildKey(scan, policy, values);
-    if (key == null)
-      // A VALUE THE LANGUAGE CANNOT REPRESENT (AN OVERFLOW): THE TEXT AS WRITTEN RAISES THE PARSER'S OWN ERROR
-      return parseAndCache(text);
+    if (key == null || key.length() > MAX_CACHED_TEXT_LENGTH)
+      // A VALUE THE LANGUAGE CANNOT REPRESENT (AN OVERFLOW): THE TEXT AS WRITTEN RAISES THE PARSER'S OWN ERROR.
+      // OR THE PARAMETER NAMES TOOK THE KEY PAST THE LENGTH A CACHE KEEPS: THE TEXT AS WRITTEN IS WITHIN IT
+      return parseAndCache(text, scan);
 
     synchronized (statements) {
       cached = statements.get(key);
@@ -258,7 +295,7 @@ public abstract class LiteralParameterizer<S> {
         synchronized (policies) {
           policies.put(shape, KEEP_ALL);
         }
-        return parseAndCache(text);
+        return parseAndCache(text, scan);
       }
       cached = cache(key, template);
     }
@@ -267,6 +304,25 @@ public abstract class LiteralParameterizer<S> {
       parameterizedTexts.put(text, remembered);
     }
     return new Lookup<>(cached.statement(), key, values);
+  }
+
+  /**
+   * Whether a lexed text holds more literals than a shape records ({@link #MAX_LITERALS}), counted over the default-channel
+   * tokens with the predicate the language's {@link #scan} uses, so the statement and the plan caches agree on which texts are
+   * bulk. A parser asks it of the tokens it already read, so nothing is lexed again, and a text with no more tokens than the
+   * limit is not walked (issue #12605).
+   *
+   * @param tokens    every token of the text, as the parser's buffered stream holds them
+   * @param isLiteral the literal tokens the language's scan records
+   */
+  public static boolean holdsMoreLiteralsThanAShape(final List<? extends Token> tokens, final Predicate<Token> isLiteral) {
+    if (tokens.size() <= MAX_LITERALS)
+      return false;
+    int literals = 0;
+    for (final Token token : tokens)
+      if (token.getChannel() == Token.DEFAULT_CHANNEL && isLiteral.test(token) && ++literals > MAX_LITERALS)
+        return true;
+    return false;
   }
 
   public boolean contains(final String text) {
@@ -353,29 +409,33 @@ public abstract class LiteralParameterizer<S> {
 
   /**
    * Parses a text whose literals have not been counted, and caches it as written unless it is a bulk text (see
-   * {@link #parseBulk}). The count costs one lex of the text, paid only by a text longer than the limit: a literal takes a
-   * character at least, so a shorter one cannot exceed it.
+   * {@link #parseBulk}) or longer than {@link #MAX_CACHED_TEXT_LENGTH}. The count costs one lex of the text, paid only by a text
+   * longer than {@link #MAX_LITERALS} characters: a literal takes a character at least, so a shorter one cannot exceed it.
    */
   private Lookup<S> parseAsWritten(final String text) {
+    if (text.length() > MAX_CACHED_TEXT_LENGTH)
+      return parseBulk(text, null);
     if (text.length() > MAX_LITERALS) {
       final LiteralScan scan = scan(text);
-      if (scan != null && scan.size() > MAX_LITERALS)
-        return parseBulk(text);
+      if (scan != null && scan.isBulk())
+        return parseBulk(text, scan);
+      return parseAndCache(text, scan);
     }
-    return parseAndCache(text);
+    return parseAndCache(text, null);
   }
 
-  private Lookup<S> parseAndCache(final String text) {
-    return cache(text, parse(text));
+  /** Parses a text, from what its scan lexed when the scan kept that (see {@link #parse(String, LiteralScan)}), and caches it. */
+  private Lookup<S> parseAndCache(final String text, final LiteralScan scan) {
+    return cache(text, parse(text, scan));
   }
 
   /**
-   * Parses a text with more literals than {@link #MAX_LITERALS}, keyed as written and not cached: it is the data of a bulk write,
-   * which only an exact resend would share, and its parse tree is a multiple of its size (issue #12350). The lookup is kept as
-   * {@link #lastBulk} for the caller that asks for the same text again at once.
+   * Parses a text with more literals than {@link #MAX_LITERALS}, or longer than {@link #MAX_CACHED_TEXT_LENGTH}, keyed as
+   * written and not cached: its parse tree is a multiple of its size (issue #12350), and a bulk write is shared by an exact resend
+   * only. The lookup is kept as {@link #lastBulk} for the caller that asks for the same text again at once.
    */
-  private Lookup<S> parseBulk(final String text) {
-    final Lookup<S> lookup = new Lookup<>(parse(text), text, null);
+  private Lookup<S> parseBulk(final String text, final LiteralScan scan) {
+    final Lookup<S> lookup = new Lookup<>(parse(text, scan), text, null);
     lastBulk = new SoftReference<>(lookup);
     return lookup;
   }
@@ -428,11 +488,24 @@ public abstract class LiteralParameterizer<S> {
   public record Classified<S>(S statement, byte[] policy) {
   }
 
+  /** Refuses a text over the maximum length of a statement, raising the language's own parsing error. Asked of a text not cached. */
+  protected abstract void checkLength(String text);
+
   /** Lexes the text and records its literal tokens, or returns null when the text must not be parameterized. */
   protected abstract LiteralScan scan(String text);
 
   /** Parses a text, raising the language's own parsing errors. */
   protected abstract S parse(String text);
+
+  /**
+   * Parses a text that {@code scan} has been through, raising the language's own parsing errors. A scan that kept the lexing of its
+   * text ({@link LiteralScan#getLexed}) lets the language parse that and lex the text once, as the scan of a text longer than
+   * {@link #MAX_LITERALS} characters does when it can (issue #13239); by default the text is lexed again. The scan is null when the
+   * text was not scanned, or the scan found a lexer error that the parser reports with its own message.
+   */
+  protected S parse(final String text, final LiteralScan scan) {
+    return parse(text);
+  }
 
   /** Parses the text as written and decides, literal by literal, which ones become parameters. */
   protected abstract Classified<S> parseAndClassify(String text, LiteralScan scan);

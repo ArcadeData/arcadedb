@@ -18,10 +18,14 @@
  */
 package com.arcadedb.server.http.handler;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryAdmissionException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TransactionOutcomeUnknownException;
 import com.arcadedb.graph.GraphBatch;
@@ -31,6 +35,7 @@ import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.network.SilenceBoundedInputStream;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.HAReplicatedDatabase;
 import com.arcadedb.server.HAServerPlugin;
@@ -40,6 +45,8 @@ import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.HttpSession;
 import com.arcadedb.server.http.HttpSessionException;
 import com.arcadedb.server.http.HttpSessionManager;
+import com.arcadedb.server.http.RequestBodyTooLargeException;
+import com.arcadedb.server.http.RequestBodyTooSlowException;
 import com.arcadedb.server.http.handler.batch.BatchRecord;
 import com.arcadedb.server.http.handler.batch.BatchRecordStream;
 import com.arcadedb.server.http.handler.batch.CsvBatchRecordStream;
@@ -205,7 +212,8 @@ import javax.net.ssl.SSLHandshakeException;
  * base-handler status (409/503/403/404/500) and are best-effort for partial-commit reporting.
  * <p>
  * Query parameters (all optional, map to GraphBatch.Builder):
- * - batchSize (int, default 100000)
+ * - batchSize (int, default 100000, at most 5000000: a larger value is lowered to it): edges buffered before a flush.
+ *   The buffers grow as edges arrive
  * - lightEdges (boolean, default false)
  * - wal (boolean, default false)
  * - parallelFlush (boolean, default true)
@@ -223,7 +231,8 @@ import javax.net.ssl.SSLHandshakeException;
  * - vertexBatchSize (int, default 10000): vertices accumulated before they are created and committed in
  *   one transaction. On a replicated database that transaction becomes a single Raft entry, so this is the
  *   knob to lower when the server warns that a replicated entry approaches the maximum entry size
- *   (issue #5470); on an embedded/standalone database it only trades memory for throughput
+ *   (issue #5470); on an embedded/standalone database it only trades memory for throughput. At most 1000000: a
+ *   larger value is lowered to it
  * - idMapping (auto|true|false, default auto): whether the response returns the temporary-id to RID mapping. On
  *   the buffered encoding it is echoed in the terminal object under a size cap - see {@link #echoIdMapping}; on
  *   the streaming one it is handed back one committed chunk at a time and there is no cap, because nothing is
@@ -247,6 +256,8 @@ import javax.net.ssl.SSLHandshakeException;
 public class PostBatchHandler extends AbstractServerHttpHandler {
 
   private static final int        VERTEX_BATCH_SIZE     = 10_000;
+  /** Largest {@code vertexBatchSize} honoured, the same as the gRPC graph batch load. */
+  private static final int        MAX_VERTEX_BATCH_SIZE = 1_000_000;
   private static final HttpString SESSION_ID_HEADER     = new HttpString(HttpSessionManager.ARCADEDB_SESSION_ID);
   /** Value of the {@code phase} field of a progress line while vertices are being committed. */
   private static final String     VERTEX_PHASE          = "vertices";
@@ -261,8 +272,11 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
   private static final int        MAX_ID_MAPPING_IN_RESPONSE = 10_000;
   /** Temporary ids mapped before the first heap warning; every following warning doubles the threshold. */
   private static final int        ID_MAP_WARNING_THRESHOLD   = 250_000;
-  /** Ceiling for the {@code expectedVertexCount} hint, so a wrong one costs a doubling and not the whole heap. */
-  private static final int        MAX_PRESIZED_VERTICES      = 1 << 24;
+  /**
+   * Ceiling for the {@code expectedVertexCount} hint: the vertex references are sized before the first record of the
+   * payload is read, so the hint is honoured up to here (about 16MB) and the references grow by doubling past it.
+   */
+  private static final int        MAX_PRESIZED_VERTICES      = 1 << 20;
   /** How far the tail of a short body is drained before deciding it is a live client rather than a cut upload. */
   private static final int        TRUNCATION_PROBE_BYTES     = 64 * 1024;
   /**
@@ -323,10 +337,8 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
 
   @Override
   protected String parseRequestPayload(final HttpServerExchange e) {
-    // Do NOT load full body. We'll stream from the InputStream in execute().
-    // Just ensure blocking mode is started.
-    if (!e.isInIoThread() && !e.isBlocking())
-      e.startBlocking();
+    // Do NOT load full body. We'll stream from the InputStream in execute(), which starts blocking mode once the request is
+    // authorized: a request refused before that leaves no thread waiting for its body.
     return null;
   }
 
@@ -388,8 +400,12 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
     // The counter is what tells a body that ended early from one that ended (issue #5470): not every premature
     // end of a request body surfaces as an IOException, and a load that silently stops half-way must never be
     // answered with a 200.
+    if (!exchange.isInIoThread() && !exchange.isBlocking())
+      RequestBodyBlockingExchange.start(exchange);
+    final ContextConfiguration configuration = httpServer.getServer().getConfiguration();
     final CountingInputStream inputStream = new CountingInputStream(exchange, exchange.getInputStream(),
-        httpServer.getServer().getConfiguration().getValueAsLong(GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE));
+        configuration.getValueAsLong(GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE),
+        RequestBodyTransferRate.graceNanos(configuration));
 
     // A session id is resolved here, after the body stream exists and before a byte of it is read, so a refusal
     // declines the upload the same way every other early verdict does (issue #7682). See runInSession.
@@ -546,6 +562,14 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       // The principal bound on the database this load runs against: checkAuthorizationOnDatabase could not bind one when
       // the database was on disk but not open yet, which is what getDatabaseForRequest has just changed
       bindPrincipal(user, database);
+      try {
+        // Before the body is read and the batch is opened: the database runs one batch at a time
+        SecurityHelper.checkCreateOnAnyGraphType(database);
+      } catch (final SecurityException e) {
+        // The upload is declined, not drained first, as the other refusals do
+        inputStream.close();
+        throw e;
+      }
       final boolean isCsv = contentType.contains("text/csv");
 
       // Configure GraphBatch from query parameters
@@ -619,8 +643,10 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
 
       // Phase 1: Vertices — accumulate by type for batch creation
       String currentTypeName = null;
-      final List<Object[]> vertexPropsBatch = new ArrayList<>(vertexBatchSize);
-      final List<String> vertexTempIds = new ArrayList<>(vertexBatchSize);
+      // Sized to the default at most: past it the lists grow with the vertices that arrive
+      final int initialVertexCapacity = Math.min(vertexBatchSize, VERTEX_BATCH_SIZE);
+      final List<Object[]> vertexPropsBatch = new ArrayList<>(initialVertexCapacity);
+      final List<String> vertexTempIds = new ArrayList<>(initialVertexCapacity);
       int nextIdMapWarning = ID_MAP_WARNING_THRESHOLD;
 
       while (stream.hasNext()) {
@@ -645,6 +671,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
           if (!vertexPropsBatch.isEmpty()) {
             verticesCreated += flushVertexBatch(batch, currentTypeName, vertexPropsBatch, vertexTempIds, vertexRefs,
                 verticesCreated, mappingSink);
+            stream.releaseEarlierRecords();
             progress.chunk(VERTEX_PHASE, verticesCreated, edgesCreated, stream, vertexRefs, inputStream);
           }
 
@@ -662,6 +689,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
         if (currentTypeName != null && !currentTypeName.equals(rec.typeName)) {
           verticesCreated += flushVertexBatch(batch, currentTypeName, vertexPropsBatch, vertexTempIds, vertexRefs,
               verticesCreated, mappingSink);
+          stream.releaseEarlierRecords();
           progress.chunk(VERTEX_PHASE, verticesCreated, edgesCreated, stream, vertexRefs, inputStream);
         }
         currentTypeName = rec.typeName;
@@ -671,6 +699,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
         if (vertexPropsBatch.size() >= vertexBatchSize) {
           verticesCreated += flushVertexBatch(batch, currentTypeName, vertexPropsBatch, vertexTempIds, vertexRefs,
               verticesCreated, mappingSink);
+          stream.releaseEarlierRecords();
           progress.chunk(VERTEX_PHASE, verticesCreated, edgesCreated, stream, vertexRefs, inputStream);
         }
       }
@@ -679,6 +708,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       if (!vertexPropsBatch.isEmpty()) {
         verticesCreated += flushVertexBatch(batch, currentTypeName, vertexPropsBatch, vertexTempIds, vertexRefs,
             verticesCreated, mappingSink);
+        stream.releaseEarlierRecords();
         progress.chunk(VERTEX_PHASE, verticesCreated, edgesCreated, stream, vertexRefs, inputStream);
       }
 
@@ -699,6 +729,9 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
               + ". All vertices must appear before edges");
         processEdge(batch, rec, vertexRefs, stream.getLineNumber());
         edgesCreated++;
+        // The batch keeps the properties of an edge until it writes its edge buffer
+        if (batch.getBufferedEdgeCount() == 0)
+          stream.releaseEarlierRecords();
         if (++edgesSinceProgress >= progressEveryEdges) {
           progress.chunk(EDGE_PHASE, verticesCreated, edgesCreated, stream, vertexRefs, inputStream);
           edgesSinceProgress = 0;
@@ -761,6 +794,19 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       error.put("partialCommit", verticesCreated > 0 || edgesCreated > 0);
       addLineAccounting(error, stream, vertexRefs, inputStream);
       return new ExecutionResponse(400, error.toString());
+    } catch (final RequestBodyTooLargeException | QueryHeapBudgetExceededException e) {
+      // With nothing written yet the common answer applies. Otherwise the client is given the counts, with a status that does
+      // not invite it to send the same payload again
+      if (verticesCreated == 0 && edgesCreated == 0)
+        throw e;
+      final JSONObject error = new JSONObject();
+      error.put("error", e.getMessage());
+      error.put("exception", e.getClass().getName());
+      error.put("verticesCreated", verticesCreated);
+      error.put("edgesCreated", edgesCreated);
+      error.put("partialCommit", true);
+      addLineAccounting(error, stream, vertexRefs, inputStream);
+      return new ExecutionResponse(413, error.toString());
     } catch (final RequestTooBigException e) {
       // BEFORE the IOException arm below, which it extends. This is not a client that went away: it is this
       // server declining to read past arcadedb.server.httpBodyContentMaxSize, which bounds the INCOMING side of
@@ -1139,7 +1185,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
         exchange.getResponseHeaders().put(X_ACCEL_BUFFERING, "no");
         exchange.setStatusCode(200);
         if (!exchange.isBlocking())
-          exchange.startBlocking();
+          RequestBodyBlockingExchange.start(exchange);
         // Every write of this response is bounded, terminal line and close included, because the whole response
         // is what grows with the size of the load (issue #7381).
         stream = new NdJsonResultStream(new WriteBoundedOutputStream(exchange.getOutputStream(), watchdog));
@@ -1457,6 +1503,8 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
      * length, and that is how a chunked bulk load used to be read without any bound at all (issue #7772).
      */
     private final long              maxBodySize;
+    /** The minimum rate the body has to arrive at, or {@code null} when it is not checked. */
+    private final RequestBodyTransferRate rate;
     /**
      * Written only by the thread reading the body, and stored with {@link #BYTES_READ} in opaque mode: a forwarded body
      * is read on another thread - the JDK client's publisher, or {@link DuplexHttpExchange}'s upload thread on the
@@ -1483,9 +1531,15 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
     }
 
     CountingInputStream(final HttpServerExchange exchange, final InputStream in, final long maxBodySize) {
+      this(exchange, in, maxBodySize, -1);
+    }
+
+    CountingInputStream(final HttpServerExchange exchange, final InputStream in, final long maxBodySize,
+        final long rateGraceNanos) {
       super(in);
       this.exchange = exchange;
       this.maxBodySize = maxBodySize;
+      this.rate = rateGraceNanos < 0 ? null : new RequestBodyTransferRate(exchange, rateGraceNanos);
     }
 
     @Override
@@ -1493,7 +1547,10 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       refuseIfBodyFailed();
       final int read;
       try {
+        final long start = rate != null ? System.nanoTime() : 0;
         read = super.read();
+        if (rate != null)
+          rate.account(start, read < 0 ? -1 : 1);
       } catch (final IOException e) {
         bodyFailure = e;
         throw e;
@@ -1511,7 +1568,10 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       refuseIfBodyFailed();
       final int read;
       try {
+        final long start = rate != null ? System.nanoTime() : 0;
         read = super.read(b, off, len);
+        if (rate != null)
+          rate.account(start, read);
       } catch (final IOException e) {
         bodyFailure = e;
         throw e;
@@ -1556,6 +1616,12 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
      */
     RequestTooBigException refusedOverCap() {
       return bodyFailure instanceof RequestTooBigException tooBig ? tooBig : null;
+    }
+
+    /** The refusal of this body by this node, over the cap or below the minimum rate, or {@code null}. */
+    IOException refusedByThisNode() {
+      final IOException failure = bodyFailure;
+      return failure instanceof RequestTooBigException || failure instanceof RequestBodyTooSlowException ? failure : null;
     }
 
     /**
@@ -1716,7 +1782,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       if (expectedVertices < 0)
         throw new IllegalArgumentException("expectedVertexCount cannot be negative, but was " + expectedVertices);
       // A hint must never be able to allocate the server out of memory on its own: past this the structure simply
-      // grows by doubling, which costs one copy.
+      // grows by doubling.
       expectedVertices = Math.min(expectedVertices, MAX_PRESIZED_VERTICES);
     }
 
@@ -1756,7 +1822,16 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
     final int vertexBatchSize = Integer.parseInt(value);
     if (vertexBatchSize < 1)
       throw new IllegalArgumentException("vertexBatchSize must be greater than 0, but was " + vertexBatchSize);
-    return vertexBatchSize;
+    return atMost("vertexBatchSize", vertexBatchSize, MAX_VERTEX_BATCH_SIZE);
+  }
+
+  /** The requested value of a sizing parameter, lowered to {@code maximum} with a WARNING when it is above it. */
+  private int atMost(final String parameter, final int requested, final int maximum) {
+    if (requested <= maximum)
+      return requested;
+    LogManager.instance().log(this, Level.WARNING, "Batch load: requested %s %d is above the maximum of %d, using the maximum",
+        null, parameter, requested, maximum);
+    return maximum;
   }
 
   /**
@@ -1851,7 +1926,29 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       final int lineNumber) {
     final RID srcRID = resolveRef(rec.fromRef, vertexRefs, lineNumber);
     final RID dstRID = resolveRef(rec.toRef, vertexRefs, lineNumber);
+    requireExistingVertex(batch, rec.fromRef, srcRID, lineNumber);
+    requireExistingVertex(batch, rec.toRef, dstRID, lineNumber);
     batch.newEdge(srcRID, rec.typeName, dstRID, rec.copyEdgeProperties());
+  }
+
+  /**
+   * An endpoint given as a RID comes from the client and is taken on trust by {@link GraphBatch#newEdge}: one that does not
+   * exist, or is not a vertex, used to surface at the close of the batch as a 404 or a 500 after the edge records were
+   * written, with no vertex leading to them (issue #12895). Refused here, on the line that names it, like a malformed RID.
+   * The endpoints given as temporary ids are vertices of this payload and need no check.
+   * <p>
+   * A missing record is re-raised as an {@link IllegalArgumentException} without it as the cause: the record is data of the
+   * payload, not the resource the request addresses, so it is a 400 like the rest of the payload's mistakes and not the 404 of a
+   * missing record (a cause is read by the error classification, which would answer it as one).
+   */
+  private static void requireExistingVertex(final GraphBatch batch, final String ref, final RID rid, final int lineNumber) {
+    if (ref.charAt(0) != '#')
+      return;
+    try {
+      batch.requireVertex(rid);
+    } catch (final IllegalArgumentException | RecordNotFoundException e) {
+      throw new IllegalArgumentException("Edge endpoint '" + ref + "' at line " + lineNumber + ": " + e.getMessage());
+    }
   }
 
   private RID resolveRef(final String ref, final VertexRefResolver vertexRefs, final int lineNumber) {
@@ -1861,10 +1958,16 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       if (colonIdx < 0)
         throw new IllegalArgumentException("Malformed RID '" + ref + "' at line " + lineNumber);
       try {
+        if (ref.indexOf(':', colonIdx + 1) > 0) {
+          // A VERTEX OF A LINKED DATABASE: #link:bucket:position (#15819). THE RID ITSELF IGNORES WHAT FOLLOWS A THIRD NUMBER, AND A LAST SEPARATOR
+          if (ref.endsWith(":") || !RID.is(ref))
+            throw new IllegalArgumentException("Malformed RID '" + ref + "'");
+          return new RID(ref);
+        }
         final int bucketId = Integer.parseInt(ref.substring(1, colonIdx));
         final long position = Long.parseLong(ref.substring(colonIdx + 1));
         return new RID(bucketId, position);
-      } catch (final NumberFormatException e) {
+      } catch (final IllegalArgumentException e) {
         // Surface the handler's clear "Malformed RID" message instead of the raw JDK
         // "For input string: ..." NumberFormatException text (issue #5036 review).
         throw new IllegalArgumentException("Malformed RID '" + ref + "' at line " + lineNumber, e);
@@ -1878,7 +1981,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
   private void configureBuilder(final HttpServerExchange exchange, final GraphBatch.Builder builder) {
     final String batchSize = getQueryParameter(exchange, "batchSize");
     if (batchSize != null)
-      builder.withBatchSize(Integer.parseInt(batchSize));
+      builder.withBatchSize(atMost("batchSize", Integer.parseInt(batchSize), GraphBatch.Builder.MAX_BATCH_SIZE));
 
     // Deprecated: declare LIGHTWEIGHT on the edge type instead. A type that declares it is stored lightweight
     // regardless of this parameter, which now only covers types that declare nothing.
@@ -1943,6 +2046,17 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
   ExecutionResponse forwardBatchToLeader(final HttpServerExchange exchange, final HAServerPlugin ha,
       final String databaseName, final ServerSecurityUser user, final String contentType,
       final CountingInputStream body, final boolean streaming) throws Exception {
+
+    // Every forwarded batch names a user, whatever credential came with it, so there is no relayed one to let through here
+    final String forwardRefusal = ha.getForwardRefusal();
+    if (forwardRefusal != null) {
+      // Refused before a byte of the body was read: the upload is declined, not drained first
+      body.close();
+      return new ExecutionResponse(503, new JSONObject()
+          .put("error", "Cannot forward batch to leader: " + forwardRefusal + ". Nothing was loaded")
+          .put("exception", NeedRetryException.class.getName())
+          .toString());
+    }
 
     // A peer already relayed this load to what it believed was the leader and it landed here, on a node that
     // is not the leader either. Relaying it on would send it round the cycle that wrong address created, one
@@ -2044,7 +2158,9 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       return new ExecutionResponse(401,
           "{ \"error\" : \"Cannot forward batch to leader: no authenticated user in the current security context\"}");
 
-    String path = "/api/v1/batch/" + databaseName;
+    // The name as one segment of the path (issue #15630): as it is, a name with a space made a URL no request can be built
+    // from, and one with a '#', a ';' or a '%' had the leader load the batch into another database.
+    String path = "/api/v1/batch/" + PeerRequest.pathSegment(databaseName);
     final String queryString = exchange.getQueryString();
     if (queryString != null && !queryString.isEmpty())
       path += "?" + queryString;
@@ -2155,7 +2271,9 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       // The leader accepted the connection but did not answer within deadlineMs - the failure #7526/#7542 were
       // filed about: previously nothing bounded this wait at all. The body may have been cut by our own cap first.
       // Not unit-tested: a cap trip aborts the send with an IOException at once, so reaching this arm needs a race.
-      rethrowIfRefusedOverCap(body, databaseName);
+      final ExecutionResponse refused = answerIfRefused(body, databaseName);
+      if (refused != null)
+        return refused;
       LogManager.instance().log(this, Level.WARNING, "Leader at %s did not answer /batch forward within %,dms", url, deadlineMs);
       // On the streaming encoding the window restarts with every byte of the upload relayed (issue #8719), so the
       // message says so. Which side stopped cannot be told from here - the leader no longer taking the upload, or the
@@ -2173,7 +2291,9 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
           .toString());
     } catch (final IOException e) {
       // This node's own body cap tripped mid-relay (issue #8161): the JDK wraps the refusal in a plain IOException.
-      rethrowIfRefusedOverCap(body, databaseName);
+      final ExecutionResponse refused = answerIfRefused(body, databaseName);
+      if (refused != null)
+        return refused;
       // The connection to the leader was lost after it was established - the leader died, or reset it, while the load
       // was in flight. The leader may have committed all of the load, or the chunks it reached, before it went away. It
       // was an untyped 503, which tells a client the load was refused before running (RemoteHttpComponent rebuilds an
@@ -2183,7 +2303,9 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
           e.toString());
       return outcomeUnknown("The connection to the leader at " + url + " was lost before it answered (" + e + ")");
     } catch (final Exception e) {
-      rethrowIfRefusedOverCap(body, databaseName);
+      final ExecutionResponse refused = answerIfRefused(body, databaseName);
+      if (refused != null)
+        return refused;
       LogManager.instance().log(this, Level.WARNING, "Error forwarding /batch to leader at %s: %s", url, e.getMessage());
       return new ExecutionResponse(503, new JSONObject()
           .put("error", "Error forwarding batch to leader: " + e.getMessage())
@@ -2206,16 +2328,33 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
   }
 
   /**
-   * Rethrows the refusal of a forwarded body that this node's own cap cut off mid-relay (issue #8161), so
+   * The answer of a forwarded body this node cut for its rate, or {@code null} when it did not. The leader may have written what
+   * it received, which the answer has to say.
+   */
+  static ExecutionResponse answerIfCutForRate(final CountingInputStream body) {
+    if (body.refusedByThisNode() instanceof RequestBodyTooSlowException tooSlow)
+      return new ExecutionResponse(408, new JSONObject()
+          .put("error", tooSlow.getMessage() + ". The batch may have been applied in part, check before sending it again")
+          .put("exception", tooSlow.getClass().getName())
+          .toString());
+    return null;
+  }
+
+  /**
+   * Answers a forwarded body that this node cut off mid-relay for its rate, and rethrows the refusal of one that this node's own
+   * cap cut off (issue #8161), so
    * sendMappedErrorResponse answers the same 413 the leader would rather than a leader-blaming 503/504. The stream
    * is asked, not the exception, because the JDK client reports the refusal only as the cause of a plain
    * IOException. Connect failures need no check: the body is not read before the connection is up.
    */
-  private void rethrowIfRefusedOverCap(final CountingInputStream body, final String databaseName)
+  private ExecutionResponse answerIfRefused(final CountingInputStream body, final String databaseName)
       throws RequestTooBigException {
+    final ExecutionResponse tooSlow = answerIfCutForRate(body);
+    if (tooSlow != null)
+      return tooSlow;
     final RequestTooBigException tooBig = body.refusedOverCap();
     if (tooBig == null)
-      return;
+      return null;
     // GraphBatch commits incrementally: what the leader loaded before the cut stays loaded, and its log has the counts.
     // A client-caused refusal: logged at the level the leader's own 413 uses, not as a warning per request.
     LogManager.instance().log(this, getUserSevereErrorLogLevel(),
@@ -2394,7 +2533,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
     exchange.getResponseHeaders().put(X_ACCEL_BUFFERING, "no");
     exchange.setStatusCode(200);
     if (!exchange.isBlocking())
-      exchange.startBlocking();
+      RequestBodyBlockingExchange.start(exchange);
 
     // Bounded exactly like the leader's own answer (issue #7381): a follower relaying a stream to a client that
     // stopped reading blocks in the same write, and holds one of ITS worker threads while it does.
@@ -2443,7 +2582,10 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
                 : "The client's stream ends with an in-band 413.")
                 + (leaderBody.hasExpired() ? " The leader had also sent nothing for " + readTimeoutMs + " ms." : ""));
         if (!clientGone)
-          writeRelayedCapRefusal(exchange, databaseName, out, tooBig, lastProgress);
+          writeRelayedRefusal(exchange, databaseName, out, tooBig, lastProgress);
+      } else if (body.refusedByThisNode() instanceof RequestBodyTooSlowException tooSlow && !ended) {
+        if (!clientGone)
+          writeRelayedRefusal(exchange, databaseName, out, tooSlow, lastProgress);
       } else if (relayFailure != null)
         logRelayFailure(relayFailure, leaderBody, url, readTimeoutMs, databaseName);
     } catch (final IOException e) {
@@ -2475,15 +2617,15 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
   }
 
   /**
-   * Writes the in-band 413 of a relay cut by this node's body cap (issue #8674): the line the leader's
+   * Writes the in-band refusal of a relay cut by this node, over its body cap (issue #8674) or below the minimum rate: the line the leader's
    * {@link #streamRecordsAsNdJson} writes for the same refusal, built by the same classifier, in the same
    * {@link NdJsonResultStream} envelope. The counters are those of the last progress line relayed, the same
    * "as of the last acknowledgement" bound the leader's own line carries; {@code commitIndex} is the leader's to
    * state and is left out.
    */
-  private void writeRelayedCapRefusal(final HttpServerExchange exchange, final String databaseName,
-      final OutputStream out, final RequestTooBigException tooBig, final long[] lastProgress) {
-    final JSONObject error = buildStreamedErrorLine(exchange, classifyError(tooBig));
+  private void writeRelayedRefusal(final HttpServerExchange exchange, final String databaseName,
+      final OutputStream out, final Exception refusal, final long[] lastProgress) {
+    final JSONObject error = buildStreamedErrorLine(exchange, classifyError(refusal));
     final long vertices = lastProgress[0];
     final long edges = lastProgress[1];
     error.put("verticesCreated", vertices);

@@ -39,6 +39,8 @@ import java.util.List;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public final class DimCursor implements AutoCloseable {
+  private static final int DIM_BYTES    = 256;
+  private static final int SOURCE_BYTES = 256;
 
   private final int             dimId;
   private final SourceCursor[]  sources;     // sorted oldest -> newest
@@ -89,6 +91,20 @@ public final class DimCursor implements AutoCloseable {
 
   public int dimId() {
     return dimId;
+  }
+
+  /**
+   * The estimated heap this cursor holds with its sources and the traversal state the scorer keeps for it, for the query heap
+   * budget. A segment source allocates the decode buffers of a whole block of {@code blockSize} postings, however few the
+   * dimension has.
+   */
+  long estimatedHeapBytes(final int blockSize) {
+    long bytes = DIM_BYTES;
+    for (final SourceCursor source : sources)
+      bytes += source instanceof PaginatedSegmentDimCursor ?
+          SOURCE_BYTES + (long) blockSize * (Integer.BYTES + Long.BYTES) :
+          SOURCE_BYTES;
+    return bytes;
   }
 
   public RID currentRid() {

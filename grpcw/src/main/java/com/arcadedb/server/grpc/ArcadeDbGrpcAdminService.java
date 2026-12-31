@@ -39,13 +39,19 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ClusterCapabilityNotReadyException;
 import com.arcadedb.server.DatabaseAlreadyExistsException;
+import com.arcadedb.server.ErrorConcealment;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.ServerPlugin;
 import com.arcadedb.server.http.HttpAuthSession;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.security.DatabaseUserContext;
+import com.arcadedb.server.security.SecurityGroupsNotMergeableException;
+import com.arcadedb.server.security.SecurityImportIncompleteException;
+import com.arcadedb.server.security.SecurityImportMode;
+import com.arcadedb.server.security.SecurityImportResult;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.server.security.UserAlreadyExistsException;
@@ -56,10 +62,12 @@ import io.grpc.StatusException;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 
+import java.net.SocketAddress;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 /**
@@ -85,8 +93,14 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
    * A table rather than a ladder of {@code instanceof} tests, because a ladder is what produced #10158: #10089 taught ONE
    * arm to look along the chain the engine wraps a failure in, and the other eleven still read the head frame, so one
    * wrapper turned "that name is taken" or "the quorum is momentarily unreachable" into {@code INTERNAL}. An arm added
-   * here is walked the same way as every other, and {@code Issue10158GrpcWrappedRefusalStatusTest} fails until it has a
+   * here is walked the same way as every other, and {@code GrpcRefusalStatusMappingTest} fails until it has a
    * case of its own.
+   * <p>
+   * The table holds only what this service answers DIFFERENTLY from the data plane, or what {@link ErrorCategory} does not
+   * know at all (the control plane's own types). It is not the classification of the engine's exceptions: a failure no arm
+   * names is answered from its {@link ErrorCategory} by {@link GrpcErrorMapper}, as {@code ExecuteCommand} answers it, so a
+   * category of refusals does not need an arm to stop reading as a server fault (issue #12550). Do not add an arm for an
+   * engine type to give it the status its category already has.
    */
   static final RefusalArm[] REFUSAL_ARMS = {
       // Raised by this class itself; the authorization refusal is checked before the authentication one because it is
@@ -97,13 +111,14 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
       // re-sending credentials will not make the URL acceptable. PERMISSION_DENIED says that; UNAUTHENTICATED would send
       // the caller to fix the wrong thing (issue #7308)
       RefusalArm.own(ServerControlPlane.RestoreImportUrlNotAllowedException.class, Status.Code.PERMISSION_DENIED),
-      RefusalArm.generic(SecurityException.class, Status.Code.UNAUTHENTICATED),
+      RefusalArm.generic(SecurityException.class, Status.Code.UNAUTHENTICATED, ErrorCategory.SECURITY),
       // ServerSecurityException does NOT extend java.lang.SecurityException, so it reaches here rather than the arm
       // above. Authentication failures never do - authenticate() converts those to a plain SecurityException - so what
-      // is left is a security policy refusing the operation's arguments, such as the shared credentials validator
-      // rejecting a short password on createUser. The HTTP control plane answers that 403
+      // is left is a security policy refusing the operation. The HTTP control plane answers that 403
       // (AbstractServerHttpHandler.isSecurityFailure treats the two exception types alike), and PERMISSION_DENIED is the
-      // status that says the same thing
+      // status that says the same thing. The shared credentials validator rejecting a short name or password on
+      // createUser is NOT answered here: ServerControlPlane.validateNewUser raises it as an IllegalArgumentException,
+      // which is found first on the chain and answered INVALID_ARGUMENT, HTTP's 400 (issue #14075)
       RefusalArm.own(ServerSecurityException.class, Status.Code.PERMISSION_DENIED),
       // The operation named a user, group or token that does not exist. HTTP answers these 404, and NOT_FOUND is the
       // status that says the same thing (issue #7309)
@@ -132,7 +147,7 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
       RefusalArm.own(DatabaseOperationInProgressException.class, Status.Code.ABORTED),
       // A rejected argument must not read as a server fault: an empty database name, an unparseable setting value or a
       // backup file name outside the backup directory are all the caller's to fix
-      RefusalArm.generic(IllegalArgumentException.class, Status.Code.INVALID_ARGUMENT),
+      RefusalArm.generic(IllegalArgumentException.class, Status.Code.INVALID_ARGUMENT, ErrorCategory.VALIDATION),
       // The statement an admin RPC runs on the caller's behalf, refused by the database: today the ALIGN DATABASE refusal of
       // #11796 (a CommandSemanticException), out of AlignDatabase. HTTP answers every CommandParsingException 400, and the data
       // plane answers the same statement sent through ExecuteCommand INVALID_ARGUMENT (ErrorCategory.PARSING); without this arm
@@ -153,7 +168,8 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
       // trailers it needs. Named in the class-name trailer (issue #10143): a status-only UNAVAILABLE is what a lost
       // connection looks like, so the client reads it on a write as an outcome that may already have been applied and
       // must not be retried - the opposite of this answer, which is that nothing was applied and sending it again is the fix
-      RefusalArm.generic(NeedRetryException.class, Status.Code.UNAVAILABLE).naming(GrpcErrorMapper.EXCEPTION_CLASS_KEY) };
+      RefusalArm.generic(NeedRetryException.class, Status.Code.UNAVAILABLE, ErrorCategory.RETRY)
+          .naming(GrpcErrorMapper.EXCEPTION_CLASS_KEY) };
 
   /**
    * One classified refusal of {@link #toStatus}: a failure of {@code type}, found anywhere along the cause chain, is
@@ -169,21 +185,43 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
    * {@code trailer}, when not {@code null}, is the trailer the class name of the classified frame is sent in: the arms whose
    * TYPE the client has to act on, and not only their status (issue #10143). {@code null} sends no trailer, and the client
    * maps the status code alone.
+   * <p>
+   * {@code category}, of a {@code broad} arm only, is the {@link ErrorCategory} of the arm's own type. A {@code broad} type
+   * is a supertype the engine also derives its own exceptions from, and {@link ErrorCategory} ranks some of them above it
+   * with another verdict: an {@code EquivalentIndexException} is an {@link IllegalArgumentException} by inheritance and a
+   * name already taken by classification. Such a frame is not this arm's, see {@link #leavesToCategory} (issue #12550).
    */
-  record RefusalArm(Class<? extends Throwable> type, Status.Code code, boolean broad, Metadata.Key<String> trailer) {
+  record RefusalArm(Class<? extends Throwable> type, Status.Code code, boolean broad, Metadata.Key<String> trailer,
+                    ErrorCategory category) {
     /** An ArcadeDB-authored refusal: its sentence is about the request at any depth. */
     static RefusalArm own(final Class<? extends Throwable> type, final Status.Code code) {
-      return new RefusalArm(type, code, false, null);
+      return new RefusalArm(type, code, false, null, null);
     }
 
-    /** A JDK or replication-layer type, whose text is concealed in production when it is found under a wrapper. */
-    static RefusalArm generic(final Class<? extends Throwable> type, final Status.Code code) {
-      return new RefusalArm(type, code, true, null);
+    /**
+     * A JDK or replication-layer type, whose text is concealed in production when it is found under a wrapper.
+     *
+     * @param category the category {@link ErrorCategory} classifies {@code type} itself in
+     */
+    static RefusalArm generic(final Class<? extends Throwable> type, final Status.Code code, final ErrorCategory category) {
+      return new RefusalArm(type, code, true, null, category);
     }
 
     /** This arm, sending the class name of the frame it classified in {@code key}. */
     RefusalArm naming(final Metadata.Key<String> key) {
-      return new RefusalArm(type, code, broad, key);
+      return new RefusalArm(type, code, broad, key, category);
+    }
+
+    /**
+     * Whether {@code frame}, an instance of this arm's type, is one the engine classifies apart from that type, so that its
+     * {@link ErrorCategory} answers it and not this arm: a subtype of a {@code broad} type that {@link ErrorCategory} decides
+     * on the frame itself, in another category than the arm's own type. A plain instance of the type, a subtype the engine
+     * does not single out (a {@code NumberFormatException}, a {@code QuorumNotReachedException}) and a frame that only
+     * CARRIES another verdict in its cause all stay with the arm: a failure raised as itself keeps the answer of its own
+     * type whatever its cause carries (issue #10158).
+     */
+    boolean leavesToCategory(final Throwable frame) {
+      return broad && frame.getClass() != type && ErrorCategory.classifiedCause(frame) == frame && ErrorCategory.of(frame) != category;
     }
 
     /**
@@ -419,8 +457,9 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
       // This reproduces the ACCESS-CONTROL half of checkAuthorizationOnDatabase and not its other half,
       // which binds the authenticated principal onto the database's DatabaseContext so the engine's
       // per-type ACL layer enforces (GHSA-c23x-pqcj-7hfm). Safe here, and only here, because progress is
-      // answered from the OperationProgressRegistry: no database is opened, no record or type is read, so
-      // there is no per-type decision for a bound principal to inform. DO NOT copy this shape into a gRPC
+      // answered from the OperationProgressRegistry: no database is opened and no record is read, and
+      // the one per-type decision progress needs is taken by getProgress(), which is given the user. DO NOT
+      // copy this shape into a gRPC
       // handler that touches data - that handler needs the binding too, or it reopens that advisory.
       //
       // The null arm is unreachable today - authenticate() either returns a user or throws - and is kept
@@ -432,7 +471,7 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
             "User '" + user.getName() + "' is not allowed to access database '" + database + "'");
 
       final GetProgressResponse.Builder builder = GetProgressResponse.newBuilder();
-      for (final OperationProgress operation : controlPlane.getProgress(database))
+      for (final OperationProgress operation : controlPlane.getProgress(database, user))
         builder.addOperations(toProgressInfo(operation));
       return builder.build();
     });
@@ -640,6 +679,100 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
     });
   }
 
+  // ------------------------------------------------------------------------------------
+  // Security: export and import
+  // ------------------------------------------------------------------------------------
+
+  @Override
+  public void exportSecurity(final ExportSecurityRequest req, final StreamObserver<ExportSecurityResponse> resp) {
+    respond(resp, "exportSecurity",
+        () -> securityDocumentCall("export", "ExportSecurity", req.getCredentials(), "", () -> {
+          final JSONObject document = controlPlane.exportSecurity();
+          return new Audited<>(ExportSecurityResponse.newBuilder().setDocumentJson(document.toString()).build(),
+              SecurityImportResult.describeExported(document));
+        }));
+  }
+
+  @Override
+  public void importSecurity(final ImportSecurityRequest req, final StreamObserver<ImportSecurityResponse> resp) {
+    final String mode = req.getMode().isEmpty() ? null : req.getMode();
+    respond(resp, "importSecurity", () -> securityDocumentCall("import", "ImportSecurity", req.getCredentials(),
+        ", mode " + SecurityImportMode.describe(mode) + ", includeRoot " + req.getIncludeRoot(), () -> {
+          final SecurityImportResult result = controlPlane.importSecurity(parseSecurityDocument(req.getDocumentJson()), mode,
+              req.getIncludeRoot());
+          return new Audited<>(ImportSecurityResponse.newBuilder().setUsers(result.users()).setGroups(result.groups())
+              .setApiTokens(result.apiTokens()).build(),
+              SecurityImportResult.describeCompleted(result.users(), result.groups(), result.apiTokens()));
+        }));
+  }
+
+  /** The answer of a call on the security document, and how the log line names it. */
+  private record Audited<T>(T response, String description) {
+  }
+
+  /**
+   * The guards and the log line of the export and the import of the security document (issue #15716): one line for every call
+   * that reaches the RPC, refused ones included, which says nothing the document or a problem with it says. The counterpart of
+   * {@code AbstractSecurityDocumentHandler} on HTTP, where a follower forwards the call that it refuses here.
+   */
+  private <T> T securityDocumentCall(final String request, final String rpc, final DatabaseCredentials credentials,
+      final String options, final Supplier<Audited<T>> body) throws StatusException {
+    // What the log line says when the step that follows is the one that ends the call
+    String outcome = "refused (not authenticated)";
+    // The name the call claims, until the server knows whose it is
+    String userName = credentials.getUsername();
+    try {
+      final ServerSecurityUser user = authenticate(credentials);
+      userName = user.getName();
+      outcome = "refused (not root)";
+      requireServerAdmin(user);
+      outcome = "refused (transport)";
+      requireTransportSafeFor("transfer the security document", "call " + rpc);
+      outcome = "refused (not leader)";
+      requireLeader(rpc);
+
+      outcome = "failed";
+      final Audited<T> result = body.get();
+      outcome = result.description();
+      return result.response();
+    } catch (final IllegalArgumentException e) {
+      outcome = "refused (bad request)";
+      throw e;
+    } catch (final ClusterCapabilityNotReadyException e) {
+      outcome = "refused (cluster not ready)";
+      throw e;
+    } catch (final SecurityGroupsNotMergeableException e) {
+      outcome = "refused (groups in force not mergeable)";
+      // HTTP's 409 (issue #16287): nothing was changed and the same request fails again, so neither the UNAVAILABLE of an
+      // incomplete import, which a client sends again, nor the INVALID_ARGUMENT of a document that cannot be imported. Answered
+      // here because toStatus has no arm for it and would conceal, as INTERNAL, the sentence that names the entries to correct
+      throw Status.FAILED_PRECONDITION.withDescription(e.getMessage()).asException();
+    } catch (final SecurityImportIncompleteException e) {
+      outcome = "incomplete (applied " + e.applied() + ", unconfirmed " + e.unconfirmed() + ", not applied " + e.notApplied()
+          + ")";
+      // Answered here and not by toStatus, which reads the whole cause chain: a leadership lost halfway would answer a redirect
+      // and lose what was applied. Named by its class, so no client takes it for a lost connection (issue #10143)
+      final Metadata trailers = new Metadata();
+      trailers.put(GrpcErrorMapper.EXCEPTION_CLASS_KEY, SecurityImportIncompleteException.class.getName());
+      throw Status.UNAVAILABLE.withDescription(e.getMessage()).asException(trailers);
+    } finally {
+      final SocketAddress peer = GrpcTransportSecurityInterceptor.PEER_ADDRESS_KEY.get();
+      LogManager.instance().log(this, Level.INFO, "Security %s %s: user '%s', remote address %s%s", request, outcome,
+          ErrorConcealment.printable(userName), ErrorConcealment.printable(String.valueOf(peer)), options);
+    }
+  }
+
+  /** Never quotes the document in a refusal, as {@link #parseDocument} does: it holds password hashes. */
+  private static JSONObject parseSecurityDocument(final String json) {
+    if (json.isBlank())
+      throw new IllegalArgumentException("'document_json' is required: the document ExportSecurity returns");
+    try {
+      return new JSONObject(json);
+    } catch (final JSONException e) {
+      throw new IllegalArgumentException("'document_json' must be a JSON object: the document ExportSecurity returns");
+    }
+  }
+
   /**
    * Projects one stored token document onto the wire message. It names every field it copies, so a
    * field later added to the stored document - the plaintext token is already one such field on the
@@ -684,14 +817,19 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
    * stops tokens being minted rather than stopping them being protected.
    */
   static void requireTransportSafeForSecrets() throws StatusException {
+    requireTransportSafeFor("return API token material", "issue the token");
+  }
+
+  /** {@link #requireTransportSafeForSecrets()} for other secrets: {@code refused} and {@code retry} word the refusal. */
+  private static void requireTransportSafeFor(final String refused, final String retry) throws StatusException {
     // Names the trusted-proxy setting because an operator behind a TLS-terminating proxy is reading this
     // message to find out why the mint is refused, and the proxy is the one thing they cannot fix by
     // reconnecting (issue #7821). The forwarded hint is there because a proto-less element refuses the mint even
     // when x-forwarded-proto reports https (issue #7822), which is not what an operator would guess.
     if (!Boolean.TRUE.equals(GrpcTransportSecurityInterceptor.SECRET_SAFE_TRANSPORT_KEY.get()))
       throw Status.FAILED_PRECONDITION.withDescription(
-              "Refusing to return API token material over an unprotected transport. Enable gRPC TLS "
-                  + "(arcadedb.grpc.tls.enabled), issue the token from a client on the loopback interface, or list "
+              "Refusing to " + refused + " over an unprotected transport. Enable gRPC TLS "
+                  + "(arcadedb.grpc.tls.enabled), " + retry + " from a client on the loopback interface, or list "
                   + "the reverse proxy that terminates TLS in front of this server in "
                   + GlobalConfiguration.SERVER_API_TOKEN_TRUSTED_PROXIES.getKey()
                   + " and have it send the x-forwarded-proto or forwarded (RFC 7239) metadata. If the call carries "
@@ -1311,25 +1449,25 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
     // server fault, for an 'open database' or a backup of a mistyped name
     final ErrorCategory category = ErrorCategory.of(e);
     if (ServerIsNotTheLeaderException.refusalIn(e) != null || category == ErrorCategory.TERMINATED
-        || category == ErrorCategory.DATABASE_NOT_FOUND || category == ErrorCategory.UNAVAILABLE) {
-      final StatusRuntimeException mapped = GrpcErrorMapper.toStatusRuntimeException(e, operation, ha(), concealErrors());
-      return new StatusException(mapped.getStatus(), mapped.getTrailers());
-    }
-    // The chain is walked one frame at a time from the head, and the FIRST frame an arm classifies decides. So a wrapper -
-    // a frame no arm classifies, put on by the engine or the control plane - never changes the answer (issue #10158), and a
-    // failure raised as itself keeps the answer it always had whatever its cause carries, as the HTTP control plane
-    // answers a typed exception: a "Cannot create database" IllegalArgumentException stays INVALID_ARGUMENT even when its
-    // cause is a QuorumNotReachedException. A broad type found under a wrapper carries text nobody here wrote, which
-    // production mode conceals like the catch-all's, while the status still says what the client is to do
-    Throwable frame = e;
-    for (int depth = 0; frame != null && depth < CauseChain.MAX_DEPTH; frame = frame.getCause(), depth++)
-      for (final RefusalArm arm : REFUSAL_ARMS)
-        if (arm.type().isInstance(frame)) {
-          final boolean conceal = arm.broad() && depth > 0 && concealErrors();
-          return Status.fromCode(arm.code())
-              .withDescription(conceal ? GrpcErrorMapper.concealableDescription(this, operation, frame, conceal) : frame.getMessage())
-              .asException(arm.trailersFor(frame));
-        }
+        || category == ErrorCategory.DATABASE_NOT_FOUND || category == ErrorCategory.UNAVAILABLE)
+      return answeredByCategory(operation, e);
+
+    final StatusException refused = answeredByAnArm(operation, e);
+    if (refused != null)
+      return refused;
+
+    // No arm names it, and ErrorCategory - the one authority over the engine's exception hierarchy - says it is not a server
+    // fault: a duplicated key, a missing type, a refused value, an arithmetic error, a timeout, raised by what the operation
+    // ran on the caller's data (an import or a restore wraps whatever the importer raises). The data plane answers each of
+    // them a status the caller can act on, and this is the same answer, built by the same mapper: the status of the
+    // category, the class-name trailer the client rebuilds the type from (without it an ALREADY_EXISTS would read as a taken
+    // user, token or database name, and a NOT_FOUND as a missing record), and the mapper's own concealment of ENGINE text,
+    // which these messages are. The table above used to be the whole classification, so every category it did not name
+    // answered INTERNAL here, was logged as a server fault and lost its sentence in production mode, one exception type at a
+    // time (issues #12464, #12550)
+    if (category != ErrorCategory.SERVER)
+      return answeredByCategory(operation, e);
+
     // THE CATCH-ALL: AN UNEXPECTED FAULT, WHOSE MESSAGE IS FREE-FORM ENGINE TEXT AND CAN CARRY FILE PATHS, SCHEMA
     // NAMES AND INTERNALS. THAT IS PRECISELY WHAT PRODUCTION MODE CONCEALS IN THE HTTP BODY'S 'detail' FIELD, AND
     // THIS SURFACE USED TO EMIT IT WHATEVER THE MODE SAID (ISSUE #7472). THE ARMS ABOVE ARE NOT CONCEALED: EACH IS
@@ -1349,6 +1487,44 @@ public class ArcadeDbGrpcAdminService extends ArcadeDbAdminServiceGrpc.ArcadeDbA
     return Status.INTERNAL
         .withDescription(GrpcErrorMapper.concealableDescription(this, operation, e, concealErrors()))
         .asException();
+  }
+
+  /**
+   * The answer the data plane gives {@code e}: status, trailers and description built by {@link GrpcErrorMapper} from the
+   * {@link ErrorCategory} of the whole chain, concealed as the mapper conceals it.
+   */
+  private StatusException answeredByCategory(final String operation, final Exception e) {
+    final StatusRuntimeException mapped = GrpcErrorMapper.toStatusRuntimeException(e, operation, ha(), concealErrors());
+    return new StatusException(mapped.getStatus(), mapped.getTrailers());
+  }
+
+  /**
+   * The answer of the first frame of {@code e}'s cause chain an arm of {@link #REFUSAL_ARMS} classifies, or {@code null}
+   * when the table has no answer and {@link ErrorCategory} is to give it.
+   * <p>
+   * The chain is walked one frame at a time from the head, and the FIRST frame an arm classifies decides. So a wrapper - a
+   * frame no arm classifies, put on by the engine or the control plane - never changes the answer (issue #10158), and a
+   * failure raised as itself keeps the answer it always had whatever its cause carries, as the HTTP control plane answers a
+   * typed exception: a "Cannot create database" IllegalArgumentException stays INVALID_ARGUMENT even when its cause is a
+   * QuorumNotReachedException. A broad type found under a wrapper carries text nobody here wrote, which production mode
+   * conceals like the catch-all's, while the status still says what the client is to do.
+   * <p>
+   * A frame a broad arm matches by inheritance alone, which the engine classifies apart from the arm's type, ends the walk
+   * with no answer ({@link RefusalArm#leavesToCategory}): it is that frame's verdict, so nothing below it is asked either.
+   */
+  private StatusException answeredByAnArm(final String operation, final Exception e) {
+    Throwable frame = e;
+    for (int depth = 0; frame != null && depth < CauseChain.MAX_DEPTH; frame = frame.getCause(), depth++)
+      for (final RefusalArm arm : REFUSAL_ARMS)
+        if (arm.type().isInstance(frame)) {
+          if (arm.leavesToCategory(frame))
+            return null;
+          final boolean conceal = arm.broad() && depth > 0 && concealErrors();
+          return Status.fromCode(arm.code())
+              .withDescription(conceal ? GrpcErrorMapper.concealableDescription(this, operation, frame, conceal) : frame.getMessage())
+              .asException(arm.trailersFor(frame));
+        }
+    return null;
   }
 
   /**
