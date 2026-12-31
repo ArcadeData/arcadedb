@@ -406,6 +406,34 @@ class HttpSessionTimeoutRaceTest {
       assertThat(sessionManager.getSessionDatabaseNames()).isEmpty();
     }
 
+    // Issue #13430: the sessions of a dropped user are unregistered BEFORE they are rolled back, so that none of them resolves any
+    // more, and the rollback of one waits for the request running in another. Until each is rolled back and has handed over the
+    // work its transaction owes, its database still counts as in use: closed in between, it refused that work
+    @Test
+    void databaseCountsAsInUseUntilTheSessionsOfARemovedUserAreRolledBack() throws Exception {
+      openDatabase();
+      final ServerSecurityUser alice = user("alice");
+      final ParkingRollbackTransaction tx = beginParking();
+      final HttpSession session = sessionManager.createSession(alice, tx);
+
+      final Future<Integer> removal = executor.submit(() -> sessionManager.removeSessionsForUser("alice"));
+      assertThat(tx.rollbackEntered.await(HANG_SECONDS, TimeUnit.SECONDS)).as("the removal reached the rollback").isTrue();
+
+      try {
+        assertThat(withoutWaiting(() -> sessionManager.isSessionRegistered(session.id))).as("unregistered first").isFalse();
+        assertThat(withoutWaiting(() -> sessionManager.getSessionById(alice, session.id))).isNull();
+        assertThat(withoutWaiting(() -> sessionManager.hasSessionOnDatabase(database.getName()))).isTrue();
+        assertThat(withoutWaiting(sessionManager::getSessionDatabaseNames)).containsExactly(database.getName());
+      } finally {
+        tx.releaseRollback.countDown();
+      }
+
+      assertThat(removal.get(HANG_SECONDS, TimeUnit.SECONDS)).isEqualTo(1);
+      assertThat(tx.isActive()).isFalse();
+      assertThat(sessionManager.hasSessionOnDatabase(database.getName())).isFalse();
+      assertThat(sessionManager.getSessionDatabaseNames()).isEmpty();
+    }
+
     @Test
     void requestThatResolvedTheSessionBeforeTheSweepRunsNothingInItAfterwards() throws Exception {
       openDatabase();

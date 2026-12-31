@@ -25,6 +25,7 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.DeletedEntityException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -1112,8 +1113,8 @@ class CypherDeletedEntityRegressionTest {
     @Test
     void anOptionalMatchOfAnIndexedPropertySkipsAVertexDeletedAfterTheIndexAnswered() {
       populate("p");
-      // an OPTIONAL MATCH is not planned by the cost-based optimizer: its MATCH NODE step reads the index itself
-      final String query = "OPTIONAL MATCH (n:L {p: 7}) RETURN n.id AS id";
+      // on the steps, where the MATCH NODE step reads the index itself
+      final String query = "OPTIONAL MATCH /*steps*/ (n:L {p: 7}) RETURN n.id AS id";
 
       assertThat(plan(query)).contains("MATCH NODE (n:L)").contains("[index: L[p]]");
       assertSkipsTheDeleted(readDeletingMidway(query));
@@ -1134,7 +1135,7 @@ class CypherDeletedEntityRegressionTest {
      */
     private List<Long> readDeletingMidway(final String query) {
       final List<Long> ids = new ArrayList<>();
-      try (final ResultSet rs = database.query("opencypher", query)) {
+      try (final ResultSet rs = LegacySteps.queryAsMarked(database, query)) {
         ids.add(rs.next().<Number>getProperty("id").longValue());
         database.transaction(() -> database.command("opencypher", "MATCH (n:L) WHERE n.id >= " + KEEP + " AND n.id <= " + TARGET + " DELETE n").close());
         while (rs.hasNext())
@@ -1159,7 +1160,7 @@ class CypherDeletedEntityRegressionTest {
     }
 
     private String plan(final String query) {
-      try (final ResultSet rs = database.query("opencypher", "PROFILE " + query)) {
+      try (final ResultSet rs = LegacySteps.queryAsMarked(database, "PROFILE " + query)) {
         while (rs.hasNext())
           rs.next();
         return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);

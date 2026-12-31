@@ -168,4 +168,87 @@ public class GrpcInsertSummaryErrorCapIT extends BaseGrpcServerTest {
     assertThat(summary.getErrors(0).getMessage()).as("the message says what failed").contains("mandatory");
     assertThat(summary.getSerializedSize()).as("summary size").isLessThan(2 * 1024 * 1024);
   }
+
+  @Test
+  void theSummaryOfAStreamWithOneErrorPerChunkListsABoundedNumberOfThem() throws Exception {
+    final String type = "ErrorCapChunks" + System.currentTimeMillis();
+    cmd("CREATE DOCUMENT TYPE " + type);
+    final int chunks = 300;
+
+    final CountDownLatch done = new CountDownLatch(1);
+    final AtomicReference<InsertSummary> summaryRef = new AtomicReference<>();
+    final StreamObserver<InsertChunk> request = ArcadeDbServiceGrpc.newStub(authenticated).insertStream(new StreamObserver<>() {
+      @Override
+      public void onNext(final InsertSummary summary) {
+        summaryRef.set(summary);
+      }
+
+      @Override
+      public void onError(final Throwable t) {
+        done.countDown();
+      }
+
+      @Override
+      public void onCompleted() {
+        done.countDown();
+      }
+    });
+    // A blank key column is answered once per chunk, with or without rows in it
+    request.onNext(InsertChunk.newBuilder().setOptions(
+        InsertOptions.newBuilder().setDatabase(getDatabaseName()).setTargetClass(type).addKeyColumns(" ")).build());
+    for (int c = 1; c < chunks; c++)
+      request.onNext(InsertChunk.getDefaultInstance());
+    request.onCompleted();
+
+    assertThat(done.await(60, TimeUnit.SECONDS)).as("the stream ends").isTrue();
+    final InsertSummary summary = summaryRef.get();
+    assertThat(summary).isNotNull();
+    assertThat(summary.getFailed()).isEqualTo(chunks);
+    assertThat(summary.getErrorsCount()).as("errors listed").isEqualTo(100);
+    assertThat(summary.getErrors(99).getCode()).isEqualTo("INVALID_KEY_COLUMN");
+  }
+
+  @Test
+  void theSummaryOfASessionWithOneErrorPerChunkListsABoundedNumberOfThem() throws Exception {
+    final String type = "ErrorCapMissing" + System.currentTimeMillis();
+    final int chunks = 150;
+
+    final CountDownLatch done = new CountDownLatch(1);
+    final AtomicReference<InsertSummary> summaryRef = new AtomicReference<>();
+    final AtomicReference<Throwable> errorRef = new AtomicReference<>();
+    final StreamObserver<InsertRequest> request = ArcadeDbServiceGrpc.newStub(authenticated)
+        .insertBidirectional(new StreamObserver<>() {
+          @Override
+          public void onNext(final InsertResponse response) {
+            if (response.hasCommitted())
+              summaryRef.set(response.getCommitted().getSummary());
+          }
+
+          @Override
+          public void onError(final Throwable t) {
+            errorRef.set(t);
+            done.countDown();
+          }
+
+          @Override
+          public void onCompleted() {
+            done.countDown();
+          }
+        });
+    // The target type does not exist: every chunk fails as a whole and the session goes on
+    request.onNext(InsertRequest.newBuilder().setStart(Start.newBuilder()
+        .setOptions(InsertOptions.newBuilder().setDatabase(getDatabaseName()).setTargetClass(type))).build());
+    for (int c = 1; c <= chunks; c++)
+      request.onNext(InsertRequest.newBuilder()
+          .setChunk(InsertChunk.newBuilder().setChunkSeq(c).addRows(GrpcRecord.getDefaultInstance())).build());
+    request.onNext(InsertRequest.newBuilder().setCommit(Commit.newBuilder().setCommit(true)).build());
+
+    assertThat(done.await(60, TimeUnit.SECONDS)).as("the stream ends").isTrue();
+    assertThat(errorRef.get()).isNull();
+    final InsertSummary summary = summaryRef.get();
+    assertThat(summary).isNotNull();
+    assertThat(summary.getFailed()).isEqualTo(chunks);
+    assertThat(summary.getErrorsCount()).as("errors listed").isEqualTo(100);
+    assertThat(summary.getErrors(99).getRowIndex()).isEqualTo(-1);
+  }
 }

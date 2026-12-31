@@ -367,6 +367,44 @@ class DroppedFilesManifestTest extends TestHelper {
     assertThat(file).exists();
   }
 
+  /** Issue #15775: a manifest that is whole and is not one is not what a crash leaves, and the error has to say which file it is. */
+  @Test
+  void aManifestThatParsesAndIsNotOneFailsTheOpenNamingIt() throws IOException {
+    final Path file = createFile(DROPPED);
+    for (final String content : new String[] { "{\"version\":1}", "{\"version\":1,\"files\":[{\"schemaChecksums\":[]}]}",
+        "{\"version\":1,\"files\":[{\"path\":\"" + DROPPED + "\"}]}",
+        "{\"version\":1,\"files\":[{\"path\":\"a\\u0000b\",\"schemaChecksums\":[]}]}" }) {
+      Files.writeString(manifest, content);
+
+      assertThatThrownBy(() -> DroppedFilesManifest.recover((DatabaseInternal) database, ComponentFile.MODE.READ_WRITE)).as(content)
+          .isInstanceOf(IOException.class).hasMessageContaining(manifest.toString());
+
+      assertThat(manifest).exists();
+      assertThat(file).exists();
+    }
+    Files.delete(manifest);
+  }
+
+  /** Issue #15775: an external bucket path that is not mounted at this open holds its file out of reach, which is not gone. */
+  @Test
+  void aFileWhoseExternalDirectoryIsNotThereStaysInTheManifest(@TempDir final Path outside) throws IOException {
+    final Path unmounted = outside.resolve("unmounted");
+    final Path deletable = createFile(DROPPED);
+    writeManifest(entry(DROPPED, schemaChecksum()), entry(unmounted.resolve(ALSO_DROPPED).toString(), schemaChecksum()));
+
+    recover();
+
+    assertThat(deletable).doesNotExist();
+    final JSONObject kept = new JSONObject(Files.readString(manifest));
+    assertThat(kept.getJSONArray("files").length()).isEqualTo(1);
+    assertThat(kept.getJSONArray("files").getJSONObject(0).getString("path")).isEqualTo(unmounted.resolve(ALSO_DROPPED).toString());
+
+    // The path is back, and the file is not in it
+    Files.createDirectory(unmounted);
+    assertThat(recover()).isEmpty();
+    assertThat(manifest).doesNotExist();
+  }
+
   @Test
   void theStagingFileOfAnInterruptedWriteIsRemovedAtOpen() throws IOException {
     database.close();

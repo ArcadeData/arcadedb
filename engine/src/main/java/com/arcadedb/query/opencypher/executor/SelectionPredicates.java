@@ -35,16 +35,20 @@ import com.arcadedb.query.opencypher.ast.ReturnClause;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.utility.LongRangeList;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 /**
  * The predicates that selected the records a row binds, as they stand at one clause of a statement: the inline property maps and
@@ -71,16 +75,26 @@ import java.util.Set;
 public final class SelectionPredicates {
   /** No predicate: the write of a statement whose predicates are not known. */
   public static final SelectionPredicates NONE = new SelectionPredicates(null, null, null, List.of(), null, false);
+  private static final int LIST_ELEMENTS_LOOKED_AT = 8;
   // What a rename answers for an entry that reads a variable the WITH does not pass on: compared by identity
   private static final Map<String, String> DROPPED = Map.of("", "");
 
   // One entry of an inline property map, kept or dropped on its own: a WITH that drops a variable one value reads leaves the other
   // entries in force. reads: the variables the value reads, which select the record of the variable as much as it does. names: the
-  // name the row binds now for each name the entry reads that a WITH renamed since (empty while none was)
-  private record InlineMap(String variable, Map<String, Object> properties, Set<String> reads, Map<String, String> names) {
+  // name the row binds now for each name the entry reads that a WITH renamed since (empty while none was). clauses, position:
+  // the clause that added the entry, by its place in the clauses of its statement or body
+  private record InlineMap(String variable, Map<String, Object> properties, Set<String> reads, Map<String, String> names,
+                           List<ClauseEntry> clauses, int position) {
+    private boolean readsAnotherRecord() {
+      return !reads.isEmpty();
+    }
   }
 
-  private record Condition(BooleanExpression expression, Set<String> variables, Map<String, String> names) {
+  private record Condition(BooleanExpression expression, Set<String> variables, Map<String, String> names, List<ClauseEntry> clauses,
+                           int position) {
+    private boolean readsAnotherRecord() {
+      return variables.size() > 1;
+    }
   }
 
   // The predicates in force where the clauses below start, for the clauses of a body; null for the clauses of a statement
@@ -93,10 +107,13 @@ public final class SelectionPredicates {
   private final Object              clause;
   // Whether the predicates the clause itself adds are in force: those of the pattern of a MERGE, for its own actions
   private final boolean             inclusive;
-  // Collected on the first requireStillSelected(): only a write whose target was reloaded with changed content, or loaded lazily,
-  // needs them, so planning pays nothing for them. Not thread-safe, like the step that holds this: it applies its rows one at a time
+  // Collected on the first write, so planning pays nothing for them. Not thread-safe, like the step that holds this: it applies its rows
+  // one at a time
   private       List<InlineMap>     inlineMaps;
   private       List<Condition>     conditions;
+  // The place of the clause in the clauses, -1 until asked for, and those of positionsReadingRecords(), null until asked for
+  private       int                 writePosition = -1;
+  private       int[]               positionsReadingRecords;
 
   private SelectionPredicates(final SelectionPredicates enclosing, final Set<String> visible, final String hidden,
       final List<ClauseEntry> clauses, final Object clause, final boolean inclusive) {
@@ -158,13 +175,126 @@ public final class SelectionPredicates {
    * Refuses, with a retryable {@link ConcurrentModificationException}, the write of the record {@code rid}, which was reloaded with
    * content a concurrent commit changed since the row read it, when a predicate that reads the record (through any
    * variable of {@code row} bound to it) no longer holds on {@code row}, which binds the reloaded record already. A predicate that
-   * also reads other variables reads them as the row holds them. A predicate is evaluated again as it was the first time, so a
-   * function with side effects runs once more.
+   * also reads other variables reads them as the row holds them and, when it does not hold on those, as they were matched, before
+   * the statement wrote them (issue #16158): what an earlier row wrote never unselects this one. A predicate is evaluated again as it was
+   * the first time, so a function with side effects runs once more, or twice.
    */
   public void requireStillSelected(final RID rid, final Result row, final CommandContext context) {
     if (!holdFor(rid, row, context))
       throw new ConcurrentModificationException("Record " + rid + " was modified by a concurrent transaction after the statement "
           + "selected it, and no longer satisfies the predicates that selected it. Please retry the operation");
+  }
+
+  /**
+   * Called before a clause writes anything for {@code row}: from here on the statement keeps what it needs to tell its own writes from
+   * those of a concurrent commit, when one of the predicates reads two records of the row (issue #16158).
+   */
+  public MatchedContent beforeWrites(final Result row, final CommandContext context) {
+    final MatchedContent matched = MatchedContent.of(context);
+    if (!matched.isStarted() && readsSeveralRecords(row))
+      matched.start();
+    return matched;
+  }
+
+  /** @param row the row about to be written, null when it does not bind every variable the predicates read */
+  private boolean readsSeveralRecords(final Result row) {
+    // A body can write a record that only a predicate it does not see reads, and the row of a CALL body binds what it imports
+    if (enclosing != null && enclosing.readsSeveralRecords(visible == null ? row : null))
+      return true;
+    collectIfNeeded();
+    for (final InlineMap inlineMap : inlineMaps)
+      if (inlineMap.readsAnotherRecord() && countRecords(row, inlineMap.names(), inlineMap.reads()) > 0)
+        return true;
+    for (final Condition condition : conditions)
+      if (condition.readsAnotherRecord() && countRecords(row, condition.names(), condition.variables()) > 1)
+        return true;
+    return false;
+  }
+
+  /** How many of {@code variables} the row binds to a record, or to a path or a list of them: all of them when it is not known. */
+  private static int countRecords(final Result row, final Map<String, String> names, final Set<String> variables) {
+    if (row == null)
+      return variables.size();
+    int records = 0;
+    for (final String variable : variables)
+      if (holdsRecord(row.getProperty(current(names, variable))))
+        records++;
+    return records;
+  }
+
+  /**
+   * Only the first elements of a list are looked at, as it can be long and is asked for at every row: a record past them is missed when
+   * nothing else tells the predicate reads two records, and the predicate is then evaluated on what that record holds now.
+   */
+  private static boolean holdsRecord(final Object value) {
+    if (value instanceof Document || value instanceof RID || value instanceof TraversalPath)
+      return true;
+    if (value instanceof List<?> list && !(list instanceof LongRangeList)) {
+      final int limit = Math.min(list.size(), LIST_ELEMENTS_LOOKED_AT);
+      for (int i = 0; i < limit; i++)
+        if (holdsRecord(list.get(i)))
+          return true;
+    }
+    if (value instanceof Map<?, ?> map)
+      for (final Object element : map.values())
+        if (holdsRecord(element))
+          return true;
+    return false;
+  }
+
+  SelectionPredicates enclosing() {
+    return enclosing;
+  }
+
+  Object clause() {
+    return clause;
+  }
+
+  List<ClauseEntry> clauses() {
+    return clauses;
+  }
+
+  /**
+   * The places in {@link #clauses()} of those that matched the rows of this one with a predicate that reads two records, those of the
+   * enclosing statement left out.
+   */
+  int[] positionsReadingRecords() {
+    if (positionsReadingRecords == null) {
+      collectIfNeeded();
+      final BitSet positions = new BitSet();
+      for (final InlineMap inlineMap : inlineMaps)
+        if (inlineMap.clauses() == clauses && inlineMap.readsAnotherRecord())
+          positions.set(inlineMap.position());
+      for (final Condition condition : conditions)
+        if (condition.clauses() == clauses && condition.readsAnotherRecord())
+          positions.set(condition.position());
+      positionsReadingRecords = positions.stream().toArray();
+    }
+    return positionsReadingRecords;
+  }
+
+  /**
+   * Whether the clause these predicates are in force at writes after the one at {@code position} of {@code statement} has matched: it
+   * is a later clause of it, an action of that very MERGE, or one of a body inside a later clause, or it is not in {@code statement}
+   * at all.
+   */
+  boolean writesAfter(final List<ClauseEntry> statement, final int position) {
+    for (SelectionPredicates level = this; level != null; level = level.enclosing)
+      if (level.clauses == statement && level.clause != null) // NOPMD: the very list of that statement, as the entries keep it
+        return level.inclusive ? level.position() >= position : level.position() > position;
+    return true;
+  }
+
+  private int position() {
+    if (writePosition < 0) {
+      writePosition = clauses.size();
+      for (int i = 0; i < clauses.size(); i++)
+        if (clauses.get(i).getClause() == clause) { // NOPMD: the clause itself, as collectIfNeeded() finds it
+          writePosition = i;
+          break;
+        }
+    }
+    return writePosition;
   }
 
   private boolean holdFor(final RID rid, final Result row, final CommandContext context) {
@@ -174,15 +304,65 @@ public final class SelectionPredicates {
       // A map of another variable whose values read the record no longer selects that variable's record either
       if (boundTo(rid, row, variable) == null && !readsRecord(rid, row, inlineMap.names(), inlineMap.reads()))
         continue;
-      final Document record = InlineProperties.boundRecord(row.getProperty(variable));
-      if (record != null && !InlineProperties.matches(record, inlineMap.properties(), rowFor(inlineMap.names(), row), context))
-        return false;
+      if (!matches(inlineMap, row, context)) {
+        final Result matched = asMatched(rid, row, inlineMap.names(), inlineMap.reads(), variable, inlineMap.clauses(),
+            inlineMap.position(), context);
+        if (matched == row || !matches(inlineMap, matched, context))
+          return false;
+      }
     }
     for (final Condition condition : conditions)
       if (readsRecord(rid, row, condition.names(), condition.variables()) && !condition.expression()
-          .evaluate(rowFor(condition.names(), row), context))
-        return false;
+          .evaluate(rowFor(condition.names(), row), context)) {
+        final Result matched = asMatched(rid, row, condition.names(), condition.variables(), null, condition.clauses(),
+            condition.position(), context);
+        if (matched == row || !condition.expression().evaluate(rowFor(condition.names(), matched), context))
+          return false;
+      }
     return true;
+  }
+
+  private static boolean matches(final InlineMap inlineMap, final Result row, final CommandContext context) {
+    final Document record = InlineProperties.boundRecord(row.getProperty(current(inlineMap.names(), inlineMap.variable())));
+    return record == null || InlineProperties.matches(record, inlineMap.properties(), rowFor(inlineMap.names(), row), context);
+  }
+
+  /**
+   * {@code row} with every record an entry reads, but {@code rid}, as the clause that added the entry matched it (issue #16158).
+   *
+   * @param variable the variable the entry selects by the name the row binds, null when it reads only {@code reads}
+   * @param clauses  the clauses the entry comes from, {@code position} the place of its own among them
+   *
+   * @return {@code row} itself when the statement is not known to have written one of them since
+   */
+  private Result asMatched(final RID rid, final Result row, final Map<String, String> names, final Set<String> reads,
+      final String variable, final List<ClauseEntry> clauses, final int position, final CommandContext context) {
+    final MatchedContent content = MatchedContent.of(context);
+    final boolean ofCurrentRow = inclusive && clauses == this.clauses && position == position();
+    final UnaryOperator<Document> before = record -> rid.equals(record.getIdentity()) ? record :
+        content.asMatched(record, clauses, position, ofCurrentRow);
+    ResultInternal view = variable != null ? replaced(row, null, variable, before) : null;
+    for (final String name : reads)
+      view = replaced(row, view, current(names, name), before);
+    return view != null ? view : row;
+  }
+
+  private static ResultInternal replaced(final Result row, final ResultInternal view, final String name,
+      final UnaryOperator<Document> replacement) {
+    final Object value = row.getProperty(name);
+    final Object matched = RowAliases.liveValue(value, replacement);
+    if (matched == value) // NOPMD: liveValue answers the value itself, by identity, when nothing in it was replaced
+      return view;
+    final ResultInternal answer = view != null ? view : copyOf(row);
+    answer.setProperty(name, matched);
+    return answer;
+  }
+
+  private static ResultInternal copyOf(final Result row) {
+    final ResultInternal copy = new ResultInternal();
+    for (final String property : row.getPropertyNames())
+      copy.setProperty(property, row.getProperty(property));
+    return copy;
   }
 
   private void collectIfNeeded() {
@@ -199,7 +379,8 @@ public final class SelectionPredicates {
         if (inScope(condition.names(), condition.variables()))
           collectedConditions.add(condition);
     }
-    for (final ClauseEntry entry : clauses) {
+    for (int i = 0; i < clauses.size(); i++) {
+      final ClauseEntry entry = clauses.get(i);
       final boolean last = entry.getClause() == clause;
       if (last && !inclusive)
         break;
@@ -208,20 +389,20 @@ public final class SelectionPredicates {
         final MatchClause match = entry.getTypedClause();
         if (!match.isOptional()) {
           for (final PathPattern path : match.getPathPatterns())
-            addPattern(path, collectedMaps);
-          addConditions(match.getWhereClause(), collectedConditions);
+            addPattern(path, collectedMaps, i);
+          addConditions(match.getWhereClause(), collectedConditions, i);
         }
       }
       case MERGE -> {
         // The pattern a MERGE matched selected the record it binds, as a MATCH does. A record the MERGE created is the
         // transaction's own copy, which no write checks again
         final MergeClause merge = entry.getTypedClause();
-        addPattern(merge.getPathPattern(), collectedMaps);
+        addPattern(merge.getPathPattern(), collectedMaps, i);
       }
       case WITH -> {
         final WithClause with = entry.getTypedClause();
         passOn(with, collectedMaps, collectedConditions);
-        addConditions(with.getWhereClause(), collectedConditions);
+        addConditions(with.getWhereClause(), collectedConditions, i);
       }
       default -> {
         // no other clause filters rows or rebinds a variable
@@ -246,30 +427,32 @@ public final class SelectionPredicates {
     return true;
   }
 
-  private static void addPattern(final PathPattern path, final List<InlineMap> inlineMaps) {
+  private void addPattern(final PathPattern path, final List<InlineMap> inlineMaps, final int position) {
     if (path == null)
       return;
     for (final NodePattern node : path.getNodes())
-      addInlineMap(node.getVariable(), node.getProperties(), inlineMaps);
+      addInlineMap(node.getVariable(), node.getProperties(), inlineMaps, position);
     for (final RelationshipPattern relationship : path.getRelationships())
       // A quantified group binds lists of records, which no write target is
       if (!(relationship instanceof QuantifiedPathPattern))
-        addInlineMap(relationship.getVariable(), relationship.getProperties(), inlineMaps);
+        addInlineMap(relationship.getVariable(), relationship.getProperties(), inlineMaps, position);
   }
 
-  private static void addInlineMap(final String variable, final Map<String, Object> properties, final List<InlineMap> inlineMaps) {
+  private void addInlineMap(final String variable, final Map<String, Object> properties, final List<InlineMap> inlineMaps,
+      final int position) {
     if (variable == null || properties == null)
       return;
     for (final Map.Entry<String, Object> entry : properties.entrySet())
       inlineMaps.add(new InlineMap(variable, Collections.singletonMap(entry.getKey(), entry.getValue()),
-          entry.getValue() instanceof Expression expression ? WhereClause.collectExpressionVariables(expression) : Set.of(), Map.of()));
+          entry.getValue() instanceof Expression expression ? WhereClause.collectExpressionVariables(expression) : Set.of(), Map.of(),
+          clauses, position));
   }
 
-  private static void addConditions(final WhereClause where, final List<Condition> conditions) {
+  private void addConditions(final WhereClause where, final List<Condition> conditions, final int position) {
     if (where == null || where.getConditionExpression() == null)
       return;
     for (final BooleanExpression conjunct : WhereClause.conjuncts(where.getConditionExpression()))
-      conditions.add(new Condition(conjunct, WhereClause.collectVariables(conjunct), Map.of()));
+      conditions.add(new Condition(conjunct, WhereClause.collectVariables(conjunct), Map.of(), clauses, position));
   }
 
   /**
@@ -297,7 +480,8 @@ public final class SelectionPredicates {
       if (names == null)
         inlineMaps.remove(i);
       else if (names != inlineMap.names())
-        inlineMaps.set(i, new InlineMap(inlineMap.variable(), inlineMap.properties(), inlineMap.reads(), names));
+        inlineMaps.set(i, new InlineMap(inlineMap.variable(), inlineMap.properties(), inlineMap.reads(), names,
+            inlineMap.clauses(), inlineMap.position()));
     }
     for (int i = conditions.size() - 1; i >= 0; i--) {
       final Condition condition = conditions.get(i);
@@ -305,7 +489,7 @@ public final class SelectionPredicates {
       if (names == null)
         conditions.remove(i);
       else if (names != condition.names())
-        conditions.set(i, new Condition(condition.expression(), condition.variables(), names));
+        conditions.set(i, new Condition(condition.expression(), condition.variables(), names, condition.clauses(), condition.position()));
     }
   }
 
@@ -362,9 +546,7 @@ public final class SelectionPredicates {
   private static Result rowFor(final Map<String, String> names, final Result row) {
     if (names.isEmpty())
       return row;
-    final ResultInternal view = new ResultInternal();
-    for (final String property : row.getPropertyNames())
-      view.setProperty(property, row.getProperty(property));
+    final ResultInternal view = copyOf(row);
     for (final Map.Entry<String, String> renamed : names.entrySet())
       view.setProperty(renamed.getKey(), row.getProperty(renamed.getValue()));
     return view;

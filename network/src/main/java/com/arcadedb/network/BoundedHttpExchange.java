@@ -75,7 +75,8 @@ public final class BoundedHttpExchange {
    * {@link #sendWhileProgressing} is for.
    * <p>
    * The future is cancelled on the deadline and on an interrupt, which aborts the exchange and closes its connection
-   * rather than leaving it to the peer.
+   * rather than leaving it to the peer. A thread that is already interrupted sends nothing (issue #16002): the interrupt is
+   * looked at before the request leaves, and reported with the flag cleared, as every {@link InterruptedException} is.
    *
    * @param deadlineMs the longest to wait, floored at {@link #MIN_DEADLINE_MS}
    */
@@ -94,6 +95,7 @@ public final class BoundedHttpExchange {
   public static <T> HttpResponse<T> send(final HttpClient client, final HttpRequest request,
       final HttpResponse.BodyHandler<T> handler, final long deadlineMs, final String timeoutMessage)
       throws IOException, InterruptedException {
+    refuseWhenInterrupted(request);
     return await(client.sendAsync(request, handler), request, Math.max(deadlineMs, MIN_DEADLINE_MS), null,
         timeoutMessage);
   }
@@ -119,8 +121,18 @@ public final class BoundedHttpExchange {
   public static <T> HttpResponse<T> sendWhileProgressing(final HttpClient client, final HttpRequest request,
       final HttpResponse.BodyHandler<T> handler, final long deadlineMs, final LongSupplier progress,
       final String timeoutMessage) throws IOException, InterruptedException {
+    refuseWhenInterrupted(request);
     return await(client.sendAsync(request, handler), request, Math.max(deadlineMs, MIN_DEADLINE_MS), progress,
         timeoutMessage);
+  }
+
+  /**
+   * The wait alone does not notice every interrupt: {@code CompletableFuture.get} on a future that is already complete hands
+   * its value over without looking at the flag, so whether an interrupted caller went on depended on how fast the peer was.
+   */
+  private static void refuseWhenInterrupted(final HttpRequest request) throws InterruptedException {
+    if (Thread.interrupted())
+      throw new InterruptedException("Interrupted before sending the request to " + request.uri().getAuthority());
   }
 
   /**

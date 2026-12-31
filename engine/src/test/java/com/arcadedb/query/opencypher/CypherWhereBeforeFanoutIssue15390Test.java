@@ -21,11 +21,14 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.TestHelper;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -109,16 +112,18 @@ class CypherWhereBeforeFanoutIssue15390Test extends TestHelper {
 
   @Test
   void anOptionalMatchKeepsItsRowsWhenTheConjunctFails() {
-    // the WHERE of an OPTIONAL MATCH decides which rows are matched, not which input rows survive: it is not moved
-    final List<Object> rows = probed(SOURCES * FANOUT,
+    // the WHERE of an OPTIONAL MATCH decides which rows are matched, not which input rows survive: a row it refuses comes back with nulls
+    final List<Object> rows = probed(SOURCES,
         "MATCH (w:W) WITH w OPTIONAL MATCH (w)-[:L]->(c:C) WHERE " + PROBE + "(w.ok) RETURN w.n AS n, c.m AS m ORDER BY n, m");
     assertThat(rows).hasSize(SOURCES / 2 * FANOUT + SOURCES / 2);
   }
 
-  @Test
-  void aWritingStatementEvaluatesTheConjunctOncePerInputRow() {
+  @ParameterizedTest
+  @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+  void aWritingStatementEvaluatesTheConjunctOncePerInputRow(final String clauseBefore) {
+    // the clause in front keeps the statement on the steps; without it the optimizer plans the second MATCH
     database.transaction(() -> probed(SOURCES,
-        "MATCH (w:W) WITH w MATCH (w)-[:L]->(c:C) WHERE " + PROBE + "(w.ok) SET c.seen = true RETURN c.m AS m"));
+        clauseBefore + "MATCH (w:W) WITH w MATCH (w)-[:L]->(c:C) WHERE " + PROBE + "(w.ok) SET c.seen = true RETURN c.m AS m"));
     try (final ResultSet rs = database.query("opencypher", "MATCH (c:C) WHERE c.seen RETURN count(c) AS c")) {
       assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(SOURCES / 2 * FANOUT);
     }

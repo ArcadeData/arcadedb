@@ -25,15 +25,25 @@ import java.util.function.Consumer;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.mcp.MCPToolArgumentException;
 import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.LocalSourceAccess;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerDatabase;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.mcp.MCPConfiguration;
 import com.arcadedb.mcp.MCPRefusalException;
 import com.arcadedb.mcp.MCPPermissions;
@@ -326,13 +336,16 @@ public class MCPToolUtils {
       final String variable, final String typeName, final JSONObject matchKeys, final String paramPrefix) {
     cypher.append("MERGE (").append(variable).append(':')
         .append(quoteIdentifier("type name", typeName)).append(" {");
+    // The values as Java objects, a list as a List: a JSONArray bound as it is never equals the list a property holds, so a
+    // match key that is a list found no node and every call created another one
+    final Map<String, Object> keyValues = matchKeys.toMap();
     int i = 0;
-    for (final String key : matchKeys.keySet()) {
+    for (final Map.Entry<String, Object> entry : keyValues.entrySet()) {
       if (i > 0)
         cypher.append(", ");
       final String p = paramPrefix + i;
-      cypher.append(quoteIdentifier("match key", key)).append(": $").append(p);
-      params.put(p, matchKeys.get(key));
+      cypher.append(quoteIdentifier("match key", entry.getKey())).append(": $").append(p);
+      params.put(p, entry.getValue());
       i++;
     }
     cypher.append("})");
@@ -364,10 +377,10 @@ public class MCPToolUtils {
    * {@code MERGE ... SET} yields {@code {CREATE, UPDATE}}, so both insert and update must be allowed. Values are
    * supplied through {@code params} as bound parameters; identifiers must already be quoted by the caller. The
    * command runs inside a transaction and each result row is serialized with the same configuration the other
-   * write/read tools use.
+   * write/read tools use. With reads denied the reply carries the count of the rows and none of them.
    */
   public static JSONObject executeParameterizedWrite(final Database database, final String cypher,
-      final Map<String, Object> params, final MCPPermissions permissions) {
+      final Map<String, Object> params, final MCPPermissions permissions, final ResponseHeap heap) {
     final QueryEngine engine = database.getQueryEngine("cypher");
     final QueryEngine.AnalyzedQuery analyzed = engine.analyze(cypher);
     ExecuteCommandTool.checkPermission(analyzed.getOperationTypes(), permissions);
@@ -377,14 +390,39 @@ public class MCPToolUtils {
         .setUseCollectionSize(false)
         .setUseCollectionSizeForEdges(false);
 
-    final JSONArray records = collectInTransaction(database, attemptRecords -> {
+    final boolean withRecords = permissions.isAllowReads();
+    final long[] affected = new long[1];
+    final JSONArray records = collectInTransaction(database, heap, attemptRecords -> {
       try (final ResultSet resultSet = database.command("cypher", cypher, params)) {
-        while (resultSet.hasNext())
-          attemptRecords.put(serializer.serializeResult(database, resultSet.next()));
+        if (withRecords)
+          while (resultSet.hasNext())
+            attemptRecords.put(serializer.serializeResult(database, resultSet.next(), heap.encodingBudget(database)));
+        else
+          affected[0] = countAffected(resultSet, false, Integer.MAX_VALUE);
       }
     });
 
-    return new JSONObject().put("records", records).put("count", records.length());
+    return new JSONObject().put("records", records).put("count", withRecords ? records.length() : affected[0]);
+  }
+
+  /**
+   * How much a write affected, for a reply that carries no record: the number of rows the statement answered with, except where a
+   * row only states a count ({@code UPDATE} and {@code DELETE} with no {@code RETURN}), which is that count.
+   *
+   * @param acknowledgementOnly whether the rows only acknowledge the write ({@code AnalyzedQuery.returnsAcknowledgementOnly()}):
+   *                            a {@code count} property of any other row is data of the caller's and is not read
+   * @param limit               how many rows to read at most, as for a reply that carries them
+   */
+  static long countAffected(final ResultSet resultSet, final boolean acknowledgementOnly, final int limit) {
+    long affected = 0;
+    for (int rows = 0; rows < limit && resultSet.hasNext(); rows++) {
+      final Result row = resultSet.next();
+      if (acknowledgementOnly && !row.isElement() && row.getProperty("count") instanceof Number count)
+        affected += count.longValue();
+      else
+        ++affected;
+    }
+    return affected;
   }
 
   /**
@@ -405,16 +443,43 @@ public class MCPToolUtils {
    * Any per-attempt bound - {@code execute_command}'s {@code limit} - must be counted on the array handed in
    * here, not on a local of the block, for the same reason: a local restarts at 0 on every attempt while the
    * rows it was meant to cap do not.
+   *
+   * @param heap what the collector charges the rows to: an attempt gives back what the one before it charged
    */
-  public static JSONArray collectInTransaction(final Database database, final Consumer<JSONArray> collector) {
+  public static JSONArray collectInTransaction(final Database database, final ResponseHeap heap, final Consumer<JSONArray> collector) {
     final JSONArray[] committed = new JSONArray[1];
-    database.transaction(() -> {
-      // Opened by this server around one tool call: an implicit transaction, where CALL { ... } IN TRANSACTIONS runs (issue #11588)
-      ((DatabaseInternal) database).getTransaction().setImplicit(true);
-      final JSONArray attemptRecords = new JSONArray();
-      collector.accept(attemptRecords);
-      committed[0] = attemptRecords;
-    });
+    final long heldBefore = heap.heldBytes();
+    final TransactionContext[] transaction = new TransactionContext[1];
+    final long[] commitsBefore = new long[1];
+    try {
+      database.transaction(() -> {
+        // The rows of an attempt that did not commit are dropped before their charge is given back
+        committed[0] = null;
+        heap.giveBackTo(heldBefore);
+        heap.beginStatement();
+        // Opened by this server around one tool call: an implicit transaction, where CALL { ... } IN TRANSACTIONS runs (issue #11588)
+        final TransactionContext current = ((DatabaseInternal) database).getTransaction();
+        current.setImplicit(true);
+        // A principal narrowed by the MCP configuration writes in this very transaction on a replica too: a type its statement needs is
+        // then asked to the leader only once this node has checked that the principal may create it
+        final SecurityDatabaseUser user = LocalSourceAccess.currentUser(database);
+        if (user != null && user.isNarrowed())
+          current.setEndedAsOneBlock(true);
+        if (transaction[0] != current) {
+          transaction[0] = current;
+          commitsBefore[0] = current.getCommitCount();
+        }
+        final JSONArray attemptRecords = new JSONArray();
+        collector.accept(attemptRecords);
+        committed[0] = attemptRecords;
+      });
+    } catch (final HeapLimitExceededException | QueryHeapBudgetExceededException | TimeoutException | QueryTerminatedException e) {
+      // An answer can be refused after the statement committed batches of its own: the caller must not read it as "nothing was done"
+      if (TransactionContext.isPartiallyCommitted(transaction[0], commitsBefore[0]))
+        throw new CommandExecutionException(e.getMessage()
+            + ". Part of the command was already committed: check what was applied before running it again", e);
+      throw e;
+    }
     return committed[0];
   }
 }

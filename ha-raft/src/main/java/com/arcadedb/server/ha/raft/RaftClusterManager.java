@@ -86,6 +86,15 @@ class RaftClusterManager {
   private static final int  COMMITTED_PEERS_WAIT_ATTEMPTS = 50;
   private static final long COMMITTED_PEERS_WAIT_MS       = 100L;
 
+  /** The longest a targeted transfer waits for its target to answer this leader before it is refused (issue #15637). */
+  private static final long TARGET_CONTACT_WAIT_MS = 3_000L;
+
+  /**
+   * The longest a targeted transfer waits for its target to be proven reachable: {@link #TARGET_CONTACT_WAIT_MS}.
+   * Package-private and mutable only so unit tests can exercise the refusal without sleeping through the real wait.
+   */
+  long targetContactWaitMs = TARGET_CONTACT_WAIT_MS;
+
   /**
    * The peers of the COMMITTED Raft configuration, and nothing else (issue #10769).
    * <p>
@@ -725,6 +734,12 @@ class RaftClusterManager {
    * A failed call is settled, not sampled (issue #8487): the method waits, within {@code timeoutMs} (never less than
    * {@link #leaderConfirmGraceMs}), for a concrete leader and returns normally only when that leader is the target.
    *
+   * <p>
+   * The target is NOT screened here: this is what the candidate loop of {@link #transferLeadership(long, boolean)}
+   * sends to the peers {@link StepDownTargets#selectStepDownTargets} has just screened. A target that somebody else
+   * named goes through {@link #transferLeadershipToNamedPeer(String, long)}, which is what
+   * {@link RaftHAServer#transferLeadership(String, long)} calls.
+   *
    * @throws NotTheLeaderRefusalException          when this node is not the leader, naming the leader (when known) so
    *                                               the caller can retry against the right node
    * @throws LeadershipTransferInProgressException when Ratis refused it because another transfer, to a different
@@ -749,6 +764,71 @@ class RaftClusterManager {
     } finally {
       targetedTransfersInFlight.decrementAndGet();
     }
+  }
+
+  /**
+   * {@link #transferLeadership(String, long)} for a target the caller named rather than this class picked: an
+   * operator's {@code POST /api/v1/cluster/leader} with a {@code peerId}, the Java API, and the callers that pick a
+   * peer themselves and then name it: {@link RaftHAServer#stepDown()}, the wedged-follower escalation of
+   * {@link PeerChannelRecovery} and the bootstrap election. A target this leader has no proof it reaches is refused
+   * before anything is sent (issue #15637).
+   * <p>
+   * {@code /cluster/leave}, the shutdown hand-off and a leader replacing a database do NOT come through here: they use
+   * the no-target {@link #transferLeadership(long, boolean)}, whose candidate loop screens its peers itself.
+   * <p>
+   * Every automatic hand-off already applied that screen to the peers it picks
+   * ({@link StepDownTargets#handoffReachablePeerIds}); the peer an operator names never got it. Ratis keeps a transfer to
+   * a peer that does not answer pending for the whole timeout, refusing every write on every database meanwhile, and a
+   * target that is told to start its election but cannot win it deposes this leader and leaves the cluster to its
+   * election timers. The time spent waiting for the target comes out of {@code timeoutMs}.
+   *
+   * @throws LeadershipTransferTargetUnreachableException when the target has not answered this leader recently, or
+   *                                                      has acknowledged nothing since this node became the leader;
+   *                                                      this node is still the leader and nothing was sent
+   */
+  void transferLeadershipToNamedPeer(final String targetPeerId, final long timeoutMs) {
+    if (!raftHAServer.isLeader())
+      throw new NotTheLeaderRefusalException("Refusing to transfer leadership to " + targetPeerId,
+          raftHAServer.getLeaderId());
+    transferLeadership(targetPeerId, Math.max(timeoutMs - awaitTargetContact(targetPeerId, timeoutMs), 1));
+  }
+
+  /**
+   * Returns once {@code targetPeerId} is a follower this leader has proof it reaches
+   * ({@link RaftHAServer#followerContactPeers()}: it acknowledged an append since this node became the leader, and
+   * answered within the hand-off contact window), and throws when it is not within
+   * {@link #targetContactWaitMs}, capped by the caller's budget (issue #15637).
+   * <p>
+   * The wait is for the follower that is about to qualify: one whose channel was just rebuilt, or that has not
+   * acknowledged its first append after this node's election, does so within a heartbeat. Nothing is pending in Ratis
+   * while it lasts, so unlike a transfer to that peer it refuses no write. The contact alone is asked, not the lag or
+   * the service-gap screens of {@link RaftHAServer#handoffReachablePeers()}: Ratis itself holds the election back until
+   * the target has the leader's last entry, and a caller that names a peer may know why it wants that one (the
+   * bootstrap election picks its source for the data it holds).
+   *
+   * @return the milliseconds spent waiting, to be taken off the transfer's budget
+   */
+  private long awaitTargetContact(final String targetPeerId, final long timeoutMs) {
+    // A transfer to this node itself is not a hand-off; what Ratis answers to it is unchanged.
+    if (targetPeerId.equals(String.valueOf(raftHAServer.getLocalPeerId())))
+      return 0;
+    final long startedAt = System.currentTimeMillis();
+    final long deadline = startedAt + Math.min(Math.max(timeoutMs, 0), targetContactWaitMs);
+    while (!raftHAServer.followerContactPeers().contains(targetPeerId)) {
+      if (!raftHAServer.isLeader())
+        throw new NotTheLeaderRefusalException("Refusing to transfer leadership to " + targetPeerId,
+            raftHAServer.getLeaderId());
+      if (System.currentTimeMillis() >= deadline)
+        throw new LeadershipTransferTargetUnreachableException(targetPeerId);
+      try {
+        Thread.sleep(LEADER_CONFIRM_POLL_MS);
+      } catch (final InterruptedException ie) {
+        // Not a verdict on the target: the wait was cut short, and the message says so.
+        Thread.currentThread().interrupt();
+        throw LeadershipTransferTargetUnreachableException.interrupted(targetPeerId, ie);
+      }
+    }
+    return System.currentTimeMillis() - startedAt;
   }
 
   private void sendTargetedTransfer(final String targetPeerId, final long timeoutMs) {

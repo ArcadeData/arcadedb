@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -59,15 +60,15 @@ class CypherUnlabelledNodePlanningTest {
    * reached by an expansion that accepts any vertex. A pattern the optimizer would start from a scan of a whole label, or one with
    * no labelled node at all, keeps the traditional plan.
    * <p>
-   * Differential: every statement is checked against the same statement after a leading {@code CALL { RETURN 1 AS one }}, which
-   * keeps it on the traditional plan (a MATCH after a CALL), over a randomized graph with missing properties, values of several types and
+   * Differential: every statement is checked against the same statement after a leading {@link LegacySteps#FIRST_CLAUSE}, which
+   * keeps it on the traditional plan, over a randomized graph with missing properties, values of several types and
    * bounds of several types.
    */
   @Nested
   class UnlabelledNodeOptimizer extends TestHelper {
     private static final int    VERTICES = 240;
     /** A leading clause that keeps the statement on the traditional plan without changing its rows. */
-    private static final String STEPS    = "CALL { RETURN 1 AS one } ";
+    private static final String STEPS    = LegacySteps.FIRST_CLAUSE;
 
     @Override
     protected void beginTest() {
@@ -346,7 +347,7 @@ class CypherUnlabelledNodePlanningTest {
       assertSameRows(query, params);
     }
 
-    /** A MATCH after a CALL keeps the traditional plan, and a leading CALL { RETURN 1 AS one } changes no row. */
+    /** A MATCH after {@link LegacySteps#FIRST_CLAUSE} keeps the traditional plan, and the clause changes no row. */
     private void assertSameRows(final String query, final Map<String, Object> params) {
       final List<String> expected = rowsOf(STEPS + query, params);
       assertThat(explainOf(STEPS + query, params)).as(query).doesNotContain("Cost-Based");
@@ -425,12 +426,12 @@ class CypherUnlabelledNodePlanningTest {
    * under PROFILE) and the answer, compared with the same pattern written from the pinned end.
    * <p>
    * The cost-based optimizer plans a plain MATCH of such a pattern from the labelled node by itself (issue #11904), so every query
-   * here follows a {@code CALL { RETURN 1 AS one }}: a MATCH after a CALL stays on the step-based plan, which is the one under test.
+   * here follows {@link LegacySteps#FIRST_CLAUSE}: a MATCH after it stays on the step-based plan, which is the one under test.
    */
   @Nested
   class UnlabelledSourceReverse {
     private static final String PATH  = "./target/databases/cypher-unlabelled-source-reverse-12149";
-    private static final String STEPS = "CALL { RETURN 1 AS one } ";
+    private static final String STEPS = LegacySteps.FIRST_CLAUSE;
     private static final int    ITEMS = 60;
 
     private Database database;
@@ -522,8 +523,8 @@ class CypherUnlabelledNodePlanningTest {
       assertThat(lineOf(profile(withRow, Map.of()), "IndexNestedLoopJoin")).contains(":Doc) [index=Doc[key], key=k]");
       assertThat(ints(withRow, Map.of())).containsExactlyInAnyOrder(5, 15, 25, 35, 45, 55);
 
-      // an OPTIONAL MATCH keeps the statement on the steps, which start from the Doc once per row
-      final String onTheSteps = "UNWIND $keys AS k MATCH (x)-[:OF]->(:Doc {key: k}) OPTIONAL MATCH (x)-[:NONE]->(z) RETURN x.i AS i";
+      // the steps start from the Doc once per row
+      final String onTheSteps = "UNWIND $keys AS k MATCH (x)-[:OF]->(:Doc {key: k}) OPTIONAL MATCH /*steps*/ (x)-[:NONE]->(z) RETURN x.i AS i";
       final String stepPlan = profile(onTheSteps, params);
       assertThat(stepPlan).doesNotContain("Cost-Based");
       assertThat(stepPlan.indexOf(":Doc)")).as(stepPlan).isLessThan(stepPlan.indexOf("MATCH RELATIONSHIP"));
@@ -695,8 +696,9 @@ class CypherUnlabelledNodePlanningTest {
       for (final String query : queries)
         assertKeepsTheWrittenOrder(query, Map.of());
 
-      // an OPTIONAL MATCH binds its pattern in the order written, whichever plan answers it
-      final String optional = "OPTIONAL MATCH (x)-[:OF]->(d:Doc {key: 1}) RETURN x.i AS i";
+      // on the steps an OPTIONAL MATCH binds its pattern in the order written, on the optimizer it starts from the Doc of the index
+      assertThat(profile("OPTIONAL MATCH (x)-[:OF]->(d:Doc {key: 1}) RETURN x.i AS i", Map.of())).contains("NodeIndexSeek(d:Doc)");
+      final String optional = "OPTIONAL MATCH /*steps*/ (x)-[:OF]->(d:Doc {key: 1}) RETURN x.i AS i";
       assertThat(lineOf(profile(optional, Map.of()), "MATCH NODE")).contains("MATCH NODE (x");
 
       assertThat(ints(STEPS + "MATCH (x)-[:U]->(d:Doc {key: 1}) RETURN x.i AS i", Map.of())).hasSize(6);
@@ -742,7 +744,7 @@ class CypherUnlabelledNodePlanningTest {
 
     private List<Integer> ints(final String query, final Map<String, Object> params) {
       final List<Integer> values = new ArrayList<>();
-      try (final ResultSet rs = database.query("opencypher", query, params)) {
+      try (final ResultSet rs = LegacySteps.queryAsMarked(database, query, params)) {
         while (rs.hasNext())
           values.add(((Number) rs.next().getProperty("i")).intValue());
       }
@@ -750,7 +752,7 @@ class CypherUnlabelledNodePlanningTest {
     }
 
     private String profile(final String query, final Map<String, Object> params) {
-      try (final ResultSet rs = database.query("opencypher", "PROFILE " + query, params)) {
+      try (final ResultSet rs = LegacySteps.queryAsMarked(database, "PROFILE " + query, params)) {
         while (rs.hasNext())
           rs.next();
         return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);

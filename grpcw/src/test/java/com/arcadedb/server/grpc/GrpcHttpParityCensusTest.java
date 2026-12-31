@@ -129,6 +129,8 @@ class GrpcHttpParityCensusTest {
     onGrpc("GET /api/v1/server/api-tokens", "ListApiTokens");
     onGrpc("POST /api/v1/server/api-tokens", "CreateApiToken");
     onGrpc("DELETE /api/v1/server/api-tokens", "DeleteApiToken");
+    onGrpc("GET /api/v1/server/security/export", "ExportSecurity");
+    onGrpc("POST /api/v1/server/security/import", "ImportSecurity");
 
     // Backups and cluster
     onGrpc("DELETE /api/v1/server/backups/{database}/{archive}", "DeleteBackup");

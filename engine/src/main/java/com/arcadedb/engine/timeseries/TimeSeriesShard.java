@@ -320,6 +320,8 @@ public class TimeSeriesShard implements AutoCloseable {
     this.sealedStore = new TimeSeriesSealedStore(shardPath, columns,
         GlobalConfiguration.decodedBlockCacheBytes(database.getConfiguration()), TimeSeriesSealedStore.shardOwner(typeOwner, shardIndex),
         readOnly);
+    this.sealedStore.setDownsampledGranularityWritable(
+        () -> database.getWrappedDatabaseInstance().canWriteDownsampledGranularity());
     mutableBucket.setSealedStore(sealedStore);
 
     // Crash recovery: if a compaction was interrupted, truncate any partial sealed blocks. A READ_ONLY database only hides
@@ -814,8 +816,22 @@ public class TimeSeriesShard implements AutoCloseable {
   public Iterator<Object[]> iterateRange(final long fromTs, final long toTs, final int[] columnIndices,
                                          final TagFilter tagFilter, final FieldFilter fieldFilter, final AggregationMetrics metrics)
       throws IOException {
+    return iterateRange(fromTs, toTs, columnIndices, tagFilter, fieldFilter, metrics, null);
+  }
+
+  /**
+   * Same as above, held to {@code bounds}: the rows of the mutable bucket until the iterator is exhausted, and the rows of one sealed
+   * block at a time. What an iterator left half way still holds is given back when the bounds are closed.
+   *
+   * @param bounds may be {@code null}, see {@link TimeSeriesReadBounds}
+   */
+  Iterator<Object[]> iterateRange(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+                                  final FieldFilter fieldFilter, final AggregationMetrics metrics, final TimeSeriesReadBounds bounds)
+      throws IOException {
     if (fieldFilter != null && columnIndices != null)
       throw new IllegalArgumentException("A field filter needs the rows of every column, not a projection");
+    final TimeSeriesReadBounds.Account sealedAccount = bounds != null ? bounds.open() : null;
+    final TimeSeriesReadBounds.Account mutableAccount = bounds != null ? bounds.open() : null;
     final BlockDirectorySnapshot sealedBlocks;
     final Iterator<Object[]> mutableIter;
     compactionLock.readLock().lock();
@@ -824,15 +840,19 @@ public class TimeSeriesShard implements AutoCloseable {
       // Eagerly materialize the mutable iterator under the lock.
       // A lazy iterator would risk reading stale (cleared) pages if compaction
       // acquires the write lock and clears the bucket before next() is called.
-      final List<Object[]> mutableRows = mutableBucket.scanRange(fromTs, toTs, columnIndices, tagFilter, metrics);
-      if (fieldFilter != null)
+      final List<Object[]> mutableRows = mutableBucket.scanRange(fromTs, toTs, columnIndices, tagFilter, metrics, mutableAccount);
+      if (fieldFilter != null) {
+        final int read = mutableRows.size();
         mutableRows.removeIf(row -> !fieldFilter.matches(row));
+        if (mutableAccount != null)
+          mutableAccount.drop(read - mutableRows.size());
+      }
       mutableIter = mutableRows.iterator();
     } finally {
       compactionLock.readLock().unlock();
     }
     final Iterator<Object[]> sealedIter = sealedStore.iterateRange(sealedBlocks, fromTs, toTs, columnIndices, tagFilter,
-        fieldFilter, metrics);
+        fieldFilter, metrics, sealedAccount);
 
     // Chain sealed then mutable, with inline tag filtering.
     // The sealed iterator reads one block at a time from the snapshot taken above; the mutable rows were
@@ -859,6 +879,8 @@ public class TimeSeriesShard implements AutoCloseable {
           }
           if (switchedToMutable) {
             nextRow = null;
+            if (mutableAccount != null)
+              mutableAccount.release();
             return;
           }
           current = mutableIter;
@@ -934,21 +956,47 @@ public class TimeSeriesShard implements AutoCloseable {
    */
   public boolean forEachRow(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
       final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor) throws IOException {
+    return forEachRow(fromTs, toTs, columnIndices, tagFilter, metrics, visitor, (TimeSeriesReadBounds) null);
+  }
+
+  /**
+   * Same as above, held to {@code bounds}: the rows of the mutable bucket are charged until the visit ends. The rows the visitor
+   * keeps are its own to charge.
+   *
+   * @param bounds may be {@code null}, see {@link TimeSeriesReadBounds}
+   */
+  boolean forEachRow(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor, final TimeSeriesReadBounds bounds) throws IOException {
+    if (bounds == null)
+      return forEachRow(fromTs, toTs, columnIndices, tagFilter, metrics, visitor, (TimeSeriesReadBounds.Account) null);
+    final TimeSeriesReadBounds.Account account = bounds.openScoped();
+    try {
+      return forEachRow(fromTs, toTs, columnIndices, tagFilter, metrics, visitor, account);
+    } finally {
+      account.release();
+    }
+  }
+
+  private boolean forEachRow(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor, final TimeSeriesReadBounds.Account account)
+      throws IOException {
     final BlockDirectorySnapshot sealedBlocks;
     final List<Object[]> mutableRows;
     compactionLock.readLock().lock();
     try {
       sealedBlocks = sealedStore.snapshotBlockDirectory(fromTs, toTs);
       // Filtered by the bucket, on the page: see scanRange (issue #7733).
-      mutableRows = mutableBucket.scanRange(fromTs, toTs, columnIndices, tagFilter, null);
+      mutableRows = mutableBucket.scanRange(fromTs, toTs, columnIndices, tagFilter, null, account);
     } finally {
       compactionLock.readLock().unlock();
     }
 
-    if (!sealedStore.forEachRow(sealedBlocks, fromTs, toTs, columnIndices, tagFilter, metrics, visitor))
+    if (!sealedStore.forEachRow(sealedBlocks, fromTs, toTs, columnIndices, tagFilter, metrics, visitor, account))
       return false;
 
     for (final Object[] row : mutableRows) {
+      if (account != null)
+        account.tick(1);
       if (metrics != null)
         metrics.addMaterializedRows(1);
       if (!visitor.visit(row))
@@ -989,11 +1037,17 @@ public class TimeSeriesShard implements AutoCloseable {
    */
   public boolean hasRowsInRange(final long fromTs, final long toTs, final AggregationMetrics metrics)
       throws IOException {
+    return hasRowsInRange(fromTs, toTs, metrics, null);
+  }
+
+  /** Same as above, held to {@code bounds}, which may be {@code null}. */
+  boolean hasRowsInRange(final long fromTs, final long toTs, final AggregationMetrics metrics, final TimeSeriesReadBounds bounds)
+      throws IOException {
     compactionLock.readLock().lock();
     try {
       // forEachRow answers false when the visitor stopped it, which here means the layer had a row to offer.
       if (!sealedStore.forEachRow(sealedStore.snapshotBlockDirectory(fromTs, toTs), fromTs, toTs, NO_COLUMNS, null,
-          metrics, STOP_AT_THE_FIRST_ROW))
+          metrics, STOP_AT_THE_FIRST_ROW, bounds != null ? bounds.openScoped() : null))
         return true;
 
       return mutableBucket.iterateRange(fromTs, toTs, NO_COLUMNS, metrics).hasNext();
@@ -1022,6 +1076,25 @@ public class TimeSeriesShard implements AutoCloseable {
    */
   public boolean forEachTagCombination(final long fromTs, final long toTs, final int[] columnIndices,
       final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor) throws IOException {
+    return forEachTagCombination(fromTs, toTs, columnIndices, metrics, visitor, (TimeSeriesReadBounds) null);
+  }
+
+  /** Same as above, held to {@code bounds}, which may be {@code null}: the rows of the mutable bucket are charged until the visit ends. */
+  boolean forEachTagCombination(final long fromTs, final long toTs, final int[] columnIndices, final AggregationMetrics metrics,
+      final TimeSeriesRowVisitor visitor, final TimeSeriesReadBounds bounds) throws IOException {
+    if (bounds == null)
+      return forEachTagCombination(fromTs, toTs, columnIndices, metrics, visitor, (TimeSeriesReadBounds.Account) null);
+    final TimeSeriesReadBounds.Account account = bounds.openScoped();
+    try {
+      return forEachTagCombination(fromTs, toTs, columnIndices, metrics, visitor, account);
+    } finally {
+      account.release();
+    }
+  }
+
+  private boolean forEachTagCombination(final long fromTs, final long toTs, final int[] columnIndices,
+      final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor, final TimeSeriesReadBounds.Account account)
+      throws IOException {
     // One window for both layers, then the visit with nothing held - see forEachRow for why each half is the way
     // it is (issue #7897).
     final BlockDirectorySnapshot sealedBlocks;
@@ -1029,15 +1102,17 @@ public class TimeSeriesShard implements AutoCloseable {
     compactionLock.readLock().lock();
     try {
       sealedBlocks = sealedStore.snapshotBlockDirectory(fromTs, toTs);
-      mutableRows = mutableBucket.scanRange(fromTs, toTs, columnIndices);
+      mutableRows = mutableBucket.scanRange(fromTs, toTs, columnIndices, null, null, account);
     } finally {
       compactionLock.readLock().unlock();
     }
 
-    if (!sealedStore.forEachTagCombination(sealedBlocks, fromTs, toTs, columnIndices, metrics, visitor))
+    if (!sealedStore.forEachTagCombination(sealedBlocks, fromTs, toTs, columnIndices, metrics, visitor, account))
       return false;
 
     for (final Object[] row : mutableRows) {
+      if (account != null)
+        account.tick(1);
       if (metrics != null)
         metrics.addMaterializedRows(1);
       if (!visitor.visit(row))
@@ -1065,25 +1140,37 @@ public class TimeSeriesShard implements AutoCloseable {
    *
    * @param metrics optional counters, may be {@code null}. Mutable rows are counted in {@code materializedRows},
    *                exactly as {@link #forEachRow} counts them
+   * @param bounds  what the read is held to, may be {@code null}; the rows of the mutable bucket are charged while they are read
+   * @param kept    where the values added to {@code out} are charged, {@code null} when there are no bounds
    */
   void collectDistinctTagValues(final int schemaColumnIndex, final int nonTsColumnIndex, final long fromTs,
-      final long toTs, final Set<String> out, final AggregationMetrics metrics) throws IOException {
+      final long toTs, final Set<String> out, final AggregationMetrics metrics, final TimeSeriesReadBounds bounds,
+      final TimeSeriesReadBounds.Account kept) throws IOException {
+    final TimeSeriesReadBounds.Account account = bounds != null ? bounds.openScoped() : null;
     compactionLock.readLock().lock();
     try {
-      sealedStore.collectDistinctTagValues(schemaColumnIndex, nonTsColumnIndex, fromTs, toTs, out, metrics);
+      sealedStore.collectDistinctTagValues(schemaColumnIndex, nonTsColumnIndex, fromTs, toTs, out, metrics, account, kept);
 
       final int[] projection = { nonTsColumnIndex };
-      for (final Object[] row : mutableBucket.scanRange(fromTs, toTs, projection)) {
+      for (final Object[] row : mutableBucket.scanRange(fromTs, toTs, projection, null, null, account)) {
         // row is { timestamp, the one projected column }: the layout TimeSeriesBucket.readRow() builds for any
         // projection, and the reason the value is read from slot 1 rather than from the column's schema index.
         if (row.length > 1 && row[1] != null)
-          out.add(row[1].toString());
+          addDistinct(row[1].toString(), out, kept);
         if (metrics != null)
           metrics.addMaterializedRows(1);
       }
     } finally {
       compactionLock.readLock().unlock();
+      if (account != null)
+        account.release();
     }
+  }
+
+  /** Adds {@code value} to {@code out} and, when it was not there yet, charges it to {@code kept}, which may be {@code null}. */
+  static void addDistinct(final String value, final Set<String> out, final TimeSeriesReadBounds.Account kept) {
+    if (out.add(value) && kept != null)
+      kept.hold(value);
   }
 
   /**
@@ -1101,12 +1188,18 @@ public class TimeSeriesShard implements AutoCloseable {
   public List<Object[]> scanRangeDescending(final long fromTs, final long toTs, final int[] columnIndices,
                                             final TagFilter tagFilter, final int limit,
                                             final AggregationMetrics metrics) throws IOException {
+    return scanRangeDescending(fromTs, toTs, columnIndices, tagFilter, limit, metrics, null);
+  }
+
+  /** Same as above, with every row it holds added to {@code account}, which may be {@code null}. */
+  List<Object[]> scanRangeDescending(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final int limit, final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account) throws IOException {
     final int need = limit > 0 ? limit : Integer.MAX_VALUE;
 
     compactionLock.readLock().lock();
     try {
       final List<Object[]> mutableRows = mutableBucket.scanRangeDescending(fromTs, toTs, columnIndices, tagFilter,
-          limit, metrics);
+          limit, metrics, account);
 
       // The mutable tail alone can answer the query when it is complete and strictly newer than
       // anything already sealed: no block has to be decompressed.
@@ -1120,12 +1213,12 @@ public class TimeSeriesShard implements AutoCloseable {
           fromTs;
 
       final List<Object[]> results = sealedStore.scanRangeDescending(sealedFromTs, toTs, columnIndices, tagFilter,
-          limit, metrics);
+          limit, metrics, account);
       if (mutableRows.isEmpty())
         return results;
 
       results.addAll(mutableRows);
-      TimeSeriesSealedStore.trimToDescendingLimit(results, need);
+      TimeSeriesSealedStore.trimToDescendingLimit(results, need, account);
       return results;
     } finally {
       compactionLock.readLock().unlock();
@@ -1148,12 +1241,18 @@ public class TimeSeriesShard implements AutoCloseable {
   public List<Object[]> scanRangeAscending(final long fromTs, final long toTs, final int[] columnIndices,
                                            final TagFilter tagFilter, final int limit,
                                            final AggregationMetrics metrics) throws IOException {
+    return scanRangeAscending(fromTs, toTs, columnIndices, tagFilter, limit, metrics, null);
+  }
+
+  /** Same as above, with every row it holds added to {@code account}, which may be {@code null}. */
+  List<Object[]> scanRangeAscending(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final int limit, final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account) throws IOException {
     final int need = limit > 0 ? limit : Integer.MAX_VALUE;
 
     compactionLock.readLock().lock();
     try {
       final List<Object[]> sealedRows = sealedStore.scanRangeAscending(fromTs, toTs, columnIndices, tagFilter, limit,
-          metrics);
+          metrics, account);
 
       // The sealed head alone can answer the query when it is complete and strictly older than anything still
       // mutable: no page has to be read. An empty bucket answers Long.MAX_VALUE, so it takes this path too.
@@ -1173,7 +1272,7 @@ public class TimeSeriesShard implements AutoCloseable {
       // as UNLIMITED - so the "optimization" is unbounded in the one case it was meant to help.
       // Pinned by TimeSeriesAscendingDescendingLimitTest.AscendingLimit.ascendingScanAsksTheMutableLayerForTheWholeLimitNotTheRemainder.
       final List<Object[]> mutableRows = mutableBucket.scanRangeAscending(fromTs, mutableToTs, columnIndices,
-          tagFilter, limit, metrics);
+          tagFilter, limit, metrics, account);
       if (mutableRows.isEmpty())
         return sealedRows;
       if (sealedRows.isEmpty())
@@ -1182,7 +1281,7 @@ public class TimeSeriesShard implements AutoCloseable {
       final List<Object[]> results = new ArrayList<>(sealedRows.size() + mutableRows.size());
       results.addAll(sealedRows);
       results.addAll(mutableRows);
-      TimeSeriesSealedStore.trimToAscendingLimit(results, need);
+      TimeSeriesSealedStore.trimToAscendingLimit(results, need, account);
       return results;
     } finally {
       compactionLock.readLock().unlock();
@@ -1398,11 +1497,17 @@ public class TimeSeriesShard implements AutoCloseable {
 
         final boolean[] installed = new boolean[1];
         try {
+          // Asked before the session too: a peer never asked before is probed here, and not while the commits of the database wait
+          if (!sealedStore.isReadByEveryPeer(plan.newDirectory()))
+            return false;
+
           db.runWithCompactionReplication(() -> {
             // As retention and the merge do: the local swap lands first and the replication record follows it, so a failure between
             // the two is repaired by the next sealed change shipped for this shard. Only a pass that rewrote the file ships it: a
             // downsample only rewrites blocks that hold two samples of one (tag values, bucket), so a steady-state pass, which finds
             // nothing to fold, never opens a session at all (issue #11984)
+            if (!sealedStore.isReadByEveryPeer(plan.newDirectory()))
+              return false;
             compactionLock.writeLock().lock();
             try {
               if (!sealedStore.commitDownsample(plan))
@@ -1536,6 +1641,10 @@ public class TimeSeriesShard implements AutoCloseable {
         minBlocksSaved);
     if (plan == null)
       return false;
+    if (!sealedStore.isReadByEveryPeer(plan.newDirectory())) {
+      sealedStore.deleteMergeTempFileIfExists();
+      return false;
+    }
 
     final DatabaseInternal db = database.getWrappedDatabaseInstance();
     // As retention and downsampling do: the local swap lands first and the replication record follows it, so a failure
@@ -1713,6 +1822,15 @@ public class TimeSeriesShard implements AutoCloseable {
         prePhase4bHook.run();
       if (phase4aPageCount - 1 > lastFullPage)
         spill = compactFullPages(db, lastFullPage + 1, phase4aPageCount - 1, spill, newBlockDirectory);
+
+      if (!sealedStore.isReadByEveryPeer(newBlockDirectory)) {
+        // Not a failure: Phase 0 committed the crash-recovery flag into the replication session, and a session that throws over a
+        // buffered commit quarantines the database. The finally below clears the flag, and the session ships the two commits
+        LogManager.instance().log(this, Level.WARNING,
+            "Compaction of shard %d of type '%s' dropped: a server of the cluster no longer confirms that it can read the file it "
+                + "wrote. The next compaction writes the format every server reads", shardIndex, typeName);
+        return;
+      }
 
       readyForPhase4c = true;
     } finally {

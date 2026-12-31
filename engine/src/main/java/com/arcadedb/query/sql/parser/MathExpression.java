@@ -26,14 +26,14 @@ import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.*;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.DurationArithmetic;
 import com.arcadedb.utility.NumberUtils;
 
-import com.arcadedb.query.sql.executor.ResultSet;
-
+import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.MathContext;
@@ -968,6 +968,37 @@ public class MathExpression extends SimpleNode {
     public int getPriority() {
       return priority;
     }
+
+    /**
+     * {@link #apply(Object, Object)} for a running query: the text, list or map {@code +} builds is held to the query's limits.
+     */
+    public Object applyWithin(final CommandContext context, final Object left, final Object right) {
+      if (this == PLUS && left != null && right != null && !(left instanceof Number && right instanceof Number))
+        checkResultSize(context, left, right);
+      return apply(left, right);
+    }
+
+    private static void checkResultSize(final CommandContext context, final Object left, final Object right) {
+      if (left instanceof String leftText && right instanceof String rightText) {
+        ExpressionHeapLimit.checkText(context, "string concatenation", (long) leftText.length() + rightText.length());
+        return;
+      }
+      if (left instanceof Collection<?> || MultiValue.isSequenceArray(left))
+        ExpressionHeapLimit.checkElements(context, "list concatenation", sizeOf(left) + sizeOf(right));
+      else if (left instanceof Map<?, ?> map)
+        ExpressionHeapLimit.checkElements(context, "map concatenation", map.size() + sizeOf(right));
+      else
+        ExpressionHeapLimit.checkText(context, "string concatenation",
+            ExpressionHeapLimit.textLength(context, left) + ExpressionHeapLimit.textLength(context, right));
+    }
+
+    private static long sizeOf(final Object value) {
+      if (value instanceof Collection<?> collection)
+        return collection.size();
+      if (value instanceof Map<?, ?> map)
+        return map.size();
+      return value.getClass().isArray() ? Array.getLength(value) : 1L;
+    }
   }
 
   public MathExpression() {
@@ -993,7 +1024,7 @@ public class MathExpression extends SimpleNode {
       if (operators.getFirst() == Operator.NULL_COALESCING && leftValue != null)
         return leftValue;
       final Object rightValue = extractScalarFromResultSet(childExpressions.get(1).execute(currentRecord, context));
-      return operators.getFirst().apply(leftValue, rightValue);
+      return operators.getFirst().applyWithin(context, leftValue, rightValue);
     }
 
     return calculateWithOpPriority(currentRecord, context);
@@ -1014,7 +1045,7 @@ public class MathExpression extends SimpleNode {
       if (operators.getFirst() == Operator.NULL_COALESCING && leftValue != null)
         return leftValue;
       final Object rightValue = extractScalarFromResultSet(childExpressions.get(1).execute(currentRecord, context));
-      return operators.getFirst().apply(leftValue, rightValue);
+      return operators.getFirst().applyWithin(context, leftValue, rightValue);
     }
 
     return calculateWithOpPriority(currentRecord, context);
@@ -1039,7 +1070,7 @@ public class MathExpression extends SimpleNode {
         right = right == NULL_VALUE ? null : right;
         Object left = valuesStack.poll();
         left = left == NULL_VALUE ? null : left;
-        final Object calculatedValue = operatorsStack.poll().apply(left, right);
+        final Object calculatedValue = operatorsStack.poll().applyWithin(context, left, right);
         valuesStack.push(calculatedValue == null ? NULL_VALUE : calculatedValue);
       }
       operatorsStack.push(nextOperator);
@@ -1047,7 +1078,7 @@ public class MathExpression extends SimpleNode {
       valuesStack.push(rightValue == null ? NULL_VALUE : rightValue);
     }
 
-    return iterateOnPriorities(valuesStack, operatorsStack);
+    return iterateOnPriorities(valuesStack, operatorsStack, context);
   }
 
   private Object calculateWithOpPriority(final Identifiable currentRecord, final CommandContext context) {
@@ -1069,7 +1100,7 @@ public class MathExpression extends SimpleNode {
         right = right == NULL_VALUE ? null : right;
         Object left = valuesStack.poll();
         left = left == NULL_VALUE ? null : left;
-        final Object calculatedValue = operatorsStack.poll().apply(left, right);
+        final Object calculatedValue = operatorsStack.poll().applyWithin(context, left, right);
         valuesStack.push(calculatedValue == null ? NULL_VALUE : calculatedValue);
       }
       operatorsStack.push(nextOperator);
@@ -1077,10 +1108,10 @@ public class MathExpression extends SimpleNode {
       valuesStack.push(rightValue == null ? NULL_VALUE : rightValue);
     }
 
-    return iterateOnPriorities(valuesStack, operatorsStack);
+    return iterateOnPriorities(valuesStack, operatorsStack, context);
   }
 
-  private Object iterateOnPriorities(Deque values, Deque<Operator> operators) {
+  private Object iterateOnPriorities(Deque values, Deque<Operator> operators, final CommandContext context) {
     while (true) {
       if (values.isEmpty()) {
         return null;
@@ -1105,7 +1136,7 @@ public class MathExpression extends SimpleNode {
           right = right == NULL_VALUE ? null : right;
           Object left = valuesStack.poll();
           left = left == NULL_VALUE ? null : left;
-          final Object calculatedValue = operatorsStack.poll().apply(left, right);
+          final Object calculatedValue = operatorsStack.poll().applyWithin(context, left, right);
           valuesStack.push(calculatedValue == null ? NULL_VALUE : calculatedValue);
         }
         operatorsStack.push(nextOperator);
@@ -1116,7 +1147,7 @@ public class MathExpression extends SimpleNode {
         right = right == NULL_VALUE ? null : right;
         Object left = valuesStack.poll();
         left = left == NULL_VALUE ? null : left;
-        final Object val = operatorsStack.poll().apply(left, right);
+        final Object val = operatorsStack.poll().applyWithin(context, left, right);
         valuesStack.push(val == null ? NULL_VALUE : val);
       }
 

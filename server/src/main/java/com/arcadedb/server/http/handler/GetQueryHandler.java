@@ -19,6 +19,7 @@
 package com.arcadedb.server.http.handler;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.LocalOnlyScope;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -109,6 +110,8 @@ public class GetQueryHandler extends AbstractQueryHandler {
       final JSONObject response = new JSONObject();
 
       ResultSet qResult = null;
+      // A GET query answers from the database alone. The rows are pulled while they are serialized, so the scope covers that too
+      final boolean outerScope = LocalOnlyScope.enter();
       try {
         final long engineStart = System.nanoTime();
         describeRunningQuery(language, text);
@@ -167,8 +170,12 @@ public class GetQueryHandler extends AbstractQueryHandler {
         } finally {
           // Nested finally so that an unchecked exception from profile recording does not
           // skip the close and leak the ResultSet (caught in #4197 audit follow-up review).
-          if (qResult != null)
-            qResult.close();
+          try {
+            if (qResult != null)
+              qResult.close();
+          } finally {
+            LocalOnlyScope.exit(outerScope);
+          }
         }
       }
 
@@ -199,10 +206,9 @@ public class GetQueryHandler extends AbstractQueryHandler {
 
   /**
    * The command is the last segment of the request path, decoded exactly once from the raw request URI. The template parameter
-   * cannot be used: Undertow decodes the path before matching (a {@code %3F} becomes a {@code ?} that then cuts the segment) but
-   * deliberately keeps {@code %2F} and {@code %5C} encoded, so the engine got {@code a%2Fb} for {@code a/b} (issue #12913). A
-   * {@code +} stays a plus, as in any path. The route has a single {@code {command}} segment, so an unencoded slash is still a 404
-   * and only the encoded spelling reaches the statement.
+   * cannot be used: Undertow decodes the path before matching but deliberately keeps {@code %2F} and {@code %5C} encoded, so the
+   * engine got {@code a%2Fb} for {@code a/b} (issue #12913). A {@code +} stays a plus, as in any path. The route has a single
+   * {@code {command}} segment, so an unencoded slash is still a 404 and only the encoded spelling reaches the statement.
    */
   private String commandSegment(final HttpServerExchange exchange) {
     final String uri = exchange.getRequestURI();

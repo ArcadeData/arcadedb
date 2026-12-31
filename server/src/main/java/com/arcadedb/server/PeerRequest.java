@@ -20,6 +20,7 @@ package com.arcadedb.server;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.remote.RemoteHttpComponent;
 import com.arcadedb.server.security.UserNameCheck;
 
 import java.io.IOException;
@@ -190,6 +191,21 @@ public final class PeerRequest {
         connection.setRequestProperty(FORWARDED_USER_ENCODED_HEADER, encodedUser);
     }
     return connection;
+  }
+
+  /**
+   * A database name as one segment of the path of a peer dial (issue #15630). The server accepts a name with a space, a quote,
+   * a '#', a ';' or a '%' in it, and written into the path as it is such a name makes the URL invalid, ends the path early
+   * ({@code a#b} is served by the peer for the database {@code a}) or is decoded by the peer into another name ({@code x%20y}
+   * into {@code x y}). The encoding of a query string is not a substitute: it writes a space as a '+', which a peer reads in a
+   * path as a plus sign.
+   * <p>
+   * The encoding is the one the remote client uses for the same segment. A peer of any release decodes the path before it reads
+   * the name, and a name that needs no encoding is written as it always was, so nothing changes on the wire for the names that
+   * worked before.
+   */
+  public static String pathSegment(final String databaseName) {
+    return RemoteHttpComponent.pathSegment(databaseName);
   }
 
   /** Whether a request built here carries the credential: what gates any header a peer honors only under the token. */

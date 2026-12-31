@@ -26,6 +26,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentCallback;
 import com.arcadedb.database.DocumentIndexer;
 import com.arcadedb.database.EmbeddedModifier;
+import com.arcadedb.database.GlobalVariableStore;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.LocalTransactionExplicitLock;
 import com.arcadedb.database.MutableDocument;
@@ -83,7 +84,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -782,7 +782,7 @@ class SQLMethodTransformTest {
       }
 
       @Override
-      public ConcurrentMap<String, Object> getGlobalVariableStore() {
+      public GlobalVariableStore getGlobalVariableStore() {
         return null;
       }
     });

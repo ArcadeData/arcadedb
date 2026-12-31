@@ -251,10 +251,9 @@ public class LSMTreeIndexCompactor {
         // later load reported as "File with id N was not found" and served without its sub-index
         throw e;
       // Drain in-flight flushes of the orphan pages FIRST: the flush path's updatePageCount would otherwise
-      // race this rollback and re-raise the count right after it was reset. The cycle in progress too (issue #14339): finishSeries
-      // writes the data pages of a series again synchronously, which takes their queued copies out of the pending count but not one
-      // the flush thread is writing
-      if (mutableIndex.getDatabase().getPageManager().waitAllPagesOfDatabaseAreWritten(mutableIndex.getDatabase()))
+      // race this rollback and re-raise the count right after it was reset. The wait covers the copies finishSeries superseded
+      // (issue #14339): it writes the data pages of a series again synchronously while the flush thread can still be writing one
+      if (mutableIndex.getDatabase().getPageManager().waitAllPagesOfDatabaseAreFlushed(mutableIndex.getDatabase()))
         compactedIndex.rollbackPageCountTo(preCompactionPages);
       else if (!createdCompactedIndex) {
         // A page of the round can still raise the count after a rollback, and the next round would start past it and publish it: the
@@ -298,7 +297,7 @@ public class LSMTreeIndexCompactor {
       return;
     FailPoints.hit(FailPoints.INDEX_SETTLING_OWED_ROLLBACK);
     final DatabaseInternal database = compactedIndex.getDatabase();
-    if (!database.getPageManager().waitAllPagesOfDatabaseAreWritten(database))
+    if (!database.getPageManager().waitAllPagesOfDatabaseAreFlushed(database))
       throw new TimeoutException("Cannot compact index '" + mainIndex.getName() + "' now: the pages of a round that gave up on '"
           + compactedIndex.getName() + "' are not on disk yet");
     compactedIndex.settleOwedRollback();

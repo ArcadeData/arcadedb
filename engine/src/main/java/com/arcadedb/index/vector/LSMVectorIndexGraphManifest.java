@@ -241,8 +241,12 @@ public class LSMVectorIndexGraphManifest {
    * index is on disk (issue #14339), since until then a crash brings the index back with the graph they vouch for.
    */
   void drop(final FileManager fileManager) throws IOException {
-    fileManager.deleteSideFile(ordinalMap.getFilePath());
-    fileManager.deleteSideFile(path);
+    try {
+      fileManager.deleteSideFile(ordinalMap.getFilePath());
+    } finally {
+      // Not kept back by a map that cannot be deleted (issue #15871)
+      fileManager.deleteSideFile(path);
+    }
   }
 
   /**

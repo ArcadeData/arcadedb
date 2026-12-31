@@ -80,7 +80,9 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("security/SecurityHelper#readableTypes", "the readable walk itself: every type, filtered for the bound user"),
       Map.entry("security/SecurityHelper#canReadEveryType", "answers a yes/no on the grants of the user: describes no type"),
       Map.entry("security/SecurityHelper#canReadEveryVertexType", "answers a yes/no on the grants of the user: describes no type"),
+      Map.entry("security/SecurityHelper#checkCreateOnAnyGraphType", "answers a yes/no on the grants of the user: describes no type"),
       Map.entry("server/security/ServerSecurityDatabaseUser#withFileAccess", "derives the per-type permissions themselves"),
+      Map.entry("database/GlobalVariableStore#requireWriteGrant", "answers a yes/no on the grants of the user: describes no type"),
       // SCHEMA
       Map.entry("schema/Schema#hasUnidirectionalEdgeTypes", "answers a yes/no for the engine's own edge handling"),
       Map.entry("schema/MultiTypeIndexes#entries", SCHEMA_INTERNAL),
@@ -89,6 +91,8 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("schema/LocalSchema#getTypeNameDependants",
           "collects the properties declared OF a type for the DROP TYPE guard and the rename carry: a schema write, asked by a "
               + "user granted UPDATE_SCHEMA (issue #11305)"),
+      Map.entry("schema/LocalSchema#getPropertyNamesMissingFromDictionary",
+          "the recovery at open: collects the declared names the dictionary lost, for the warning it logs, answers no caller (issue #16334)"),
       Map.entry("engine/Dictionary#updateName", "renames a dictionary entry in every type that uses it: a schema write"),
       Map.entry("engine/UnreferencedFiles#collectClaimedFileIds", "collects the files a type claims, to tell the unreferenced ones apart"),
       Map.entry("engine/timeseries/TimeSeriesShardOrder#typesOf", "orders the time series types for the engine's own locking"),
@@ -99,6 +103,8 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("schema/LocalEdgeType#findLightweightEdge",
           "DDL: looks for the lightweight edges an ALTER TYPE ... lightweight = false or unique = true would strand or duplicate (issue #12248)"),
       // MAINTENANCE
+      Map.entry("database/LocalDatabase#getExternalBucketFilesOutsideDatabase",
+          "the drop: collects the files of the external buckets to delete with the database, describes no type (issue #16272)"),
       Map.entry("database/DatabaseComparator#compareTypes", MAINTENANCE),
       Map.entry("database/DatabaseComparatorErrorsReporter#compareTypes", MAINTENANCE),
       Map.entry("database/DocumentValidator#findUnsatisfiableDateRegexps", MAINTENANCE),
@@ -109,6 +115,7 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("graph/GraphDatabaseChecker#collectEdgeSegmentBucketIds", MAINTENANCE),
       Map.entry("graph/GraphDatabaseChecker#collectEdgesToReconnect", MAINTENANCE),
       Map.entry("graph/GraphDatabaseChecker#reclaimOrphanedEdgeSegments", MAINTENANCE),
+      Map.entry("graph/LinkedEdgesCheck#findEdgesInto", MAINTENANCE),
       Map.entry("query/opencypher/procedures/db/DbMigrateLegacyTemporals#execute", "a maintenance write, through the per-bucket gate"),
       // GRAPH ENGINE
       Map.entry("graph/GraphEngine#forEachLightEdgeFarCopy", GRAPH_INTERNAL),
@@ -179,6 +186,9 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("gremlin/LightweightEdges#exist", GRAPH_INTERNAL),
       Map.entry("gremlin/LightweightEdges#lightweightTypeNames", GRAPH_INTERNAL),
       // IMPORT / EXPORT / CLIENTS
+      Map.entry("gremlin/integration/importer/format/GraphSONImporterFormat#typeNames",
+          "an import: collects the names of the types the target had before it, to tell an embedded document of a known type from a "
+              + "plain map (issue #14830): describes no type to the caller"),
       Map.entry("integration/exporter/format/JsonlExporterFormat#exportDatabase", IMPORT_EXPORT),
       Map.entry("integration/importer/format/AbstractImporterFormat#countRecordsOfKind", IMPORT_EXPORT),
       Map.entry("integration/importer/format/CSVImporterFormat#findVertexByKey", IMPORT_EXPORT),

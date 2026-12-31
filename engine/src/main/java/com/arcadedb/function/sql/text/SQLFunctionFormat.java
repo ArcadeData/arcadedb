@@ -19,8 +19,9 @@
 package com.arcadedb.function.sql.text;
 
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 import com.arcadedb.utility.StringUtils;
 
@@ -53,6 +54,11 @@ public class SQLFunctionFormat extends SQLFunctionAbstract {
       final Object arg = params[i + 1];
       args[i] = arg != null && arg.getClass().isArray() ? SQLMethodAsString.toText(arg) : arg;
     }
+
+    long length = 0;
+    for (final Object arg : args)
+      length += ExpressionHeapLimit.textLength(context, arg);
+    ExpressionHeapLimit.checkText(context, "format()", length);
 
     // A pattern that does not match its arguments is a mistake in the query, so it answers a typed error rather than
     // the raw java.util.Formatter exception it used to leak (issue #6389).

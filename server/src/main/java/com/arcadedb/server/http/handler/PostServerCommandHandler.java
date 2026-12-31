@@ -109,9 +109,9 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
       checkRootUser(user);
 
     // The database a `create database` or `drop database` names, resolved once. Null for every other command
-    final boolean createsDatabase = command_lc.startsWith(CREATE_DATABASE);
+    final boolean createsDatabase = isCommand(command_lc, CREATE_DATABASE);
     final String targetDatabase = createsDatabase ? extractTarget(command, CREATE_DATABASE)
-        : command_lc.startsWith(DROP_DATABASE) ? extractTarget(command, DROP_DATABASE) : null;
+        : isCommand(command_lc, DROP_DATABASE) ? extractTarget(command, DROP_DATABASE) : null;
 
     // Commands that must run on the leader: forward if this node is a replica
     if (isForwardedToLeader(command_lc)) {
@@ -128,49 +128,49 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
       }
     }
 
-    if (command_lc.startsWith(SHUTDOWN))
+    if (isCommand(command_lc, SHUTDOWN))
       shutdownServer(extractTarget(command, SHUTDOWN));
     else if (createsDatabase)
       createDatabase(targetDatabase);
     else if (targetDatabase != null)
       dropDatabase(targetDatabase);
-    else if (command_lc.startsWith(CLOSE_DATABASE))
+    else if (isCommand(command_lc, CLOSE_DATABASE))
       closeDatabase(extractTarget(command, CLOSE_DATABASE));
-    else if (command_lc.startsWith(OPEN_DATABASE))
+    else if (isCommand(command_lc, OPEN_DATABASE))
       openDatabase(extractTarget(command, OPEN_DATABASE));
-    else if (command_lc.startsWith(CREATE_USER))
+    else if (isCreateUser(command_lc))
       createUser(extractTarget(command, CREATE_USER));
-    else if (command_lc.startsWith(DROP_USER))
+    else if (isCommand(command_lc, DROP_USER))
       dropUser(extractTarget(command, DROP_USER));
-    else if (command_lc.startsWith(CONNECT_CLUSTER))
+    else if (isCommand(command_lc, CONNECT_CLUSTER))
       return connectCluster(extractTarget(command, CONNECT_CLUSTER));
     else if (DISCONNECT_CLUSTER.equals(command_lc))
       disconnectCluster();
-    else if (command_lc.startsWith(SET_DATABASE_SETTING))
+    else if (isCommand(command_lc, SET_DATABASE_SETTING))
       setDatabaseSetting(extractTarget(command, SET_DATABASE_SETTING));
-    else if (command_lc.startsWith(SET_SERVER_SETTING))
+    else if (isCommand(command_lc, SET_SERVER_SETTING))
       setServerSetting(extractTarget(command, SET_SERVER_SETTING));
-    else if (command_lc.startsWith(GET_SERVER_EVENTS))
+    else if (isCommand(command_lc, GET_SERVER_EVENTS))
       response.put("result", getServerEvents(extractTarget(command, GET_SERVER_EVENTS)));
-    else if (command_lc.startsWith(ALIGN_DATABASE))
+    else if (isCommand(command_lc, ALIGN_DATABASE))
       alignDatabase(extractTarget(command, ALIGN_DATABASE));
     else if (GET_BACKUP_CONFIG.equals(command_lc))
       return getBackupConfig();
     else if (SET_BACKUP_CONFIG.equals(command_lc))
       return setBackupConfig(payload);
-    else if (command_lc.startsWith(LIST_BACKUPS))
+    else if (isCommand(command_lc, LIST_BACKUPS))
       return listBackups(extractTarget(command, LIST_BACKUPS));
-    else if (command_lc.startsWith(TRIGGER_BACKUP))
+    else if (isCommand(command_lc, TRIGGER_BACKUP))
       return triggerBackup(extractTarget(command, TRIGGER_BACKUP));
-    else if (command_lc.startsWith(RESTORE_BACKUP))
+    else if (isCommand(command_lc, RESTORE_BACKUP))
       return restoreBackup(extractTarget(command, RESTORE_BACKUP), payload, exchange);
-    else if (command_lc.startsWith(DELETE_BACKUP))
+    else if (isCommand(command_lc, DELETE_BACKUP))
       return deleteBackup(extractTarget(command, DELETE_BACKUP));
-    else if (command_lc.startsWith(RESTORE_DATABASE))
+    else if (isCommand(command_lc, RESTORE_DATABASE))
       return restoreDatabase(extractTarget(command, RESTORE_DATABASE), exchange);
-    else if (command_lc.startsWith(IMPORT_DATABASE))
+    else if (isCommand(command_lc, IMPORT_DATABASE))
       return importDatabase(extractTarget(command, IMPORT_DATABASE), exchange);
-    else if (command_lc.startsWith(PROFILER))
+    else if (isCommand(command_lc, PROFILER))
       return handleProfilerCommand(extractTarget(command, PROFILER));
     else {
       Metrics.counter("http.server-command.invalid").increment();
@@ -198,9 +198,9 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
   // ---------------------------------------------------------------------------------------------
 
   private static boolean isRunningWorkCommand(final String command_lc) {
-    return command_lc.startsWith(LIST_QUERIES) || command_lc.startsWith(TERMINATE_QUERY)
-        || command_lc.startsWith(TERMINATE_QUERIES) || command_lc.startsWith(LIST_TRANSACTIONS)
-        || command_lc.startsWith(TERMINATE_TRANSACTION);
+    return isCommand(command_lc, LIST_QUERIES) || isCommand(command_lc, TERMINATE_QUERY)
+        || isCommand(command_lc, TERMINATE_QUERIES) || isCommand(command_lc, LIST_TRANSACTIONS)
+        || isCommand(command_lc, TERMINATE_TRANSACTION);
   }
 
   /**
@@ -219,7 +219,7 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
       final JSONObject payload) {
     final long waitMs = payload.getLong("wait", -1L);
     final Object result;
-    if (command_lc.startsWith(LIST_QUERIES)) {
+    if (isCommand(command_lc, LIST_QUERIES)) {
       String rest = command.substring(LIST_QUERIES.length()).strip();
       String database = null;
       String tag = null;
@@ -238,21 +238,21 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
       result = controlPlane.listQueries(user, database, tag);
       Metrics.counter("http.list-queries").increment();
 
-    } else if (command_lc.startsWith(TERMINATE_QUERIES)) {
+    } else if (isCommand(command_lc, TERMINATE_QUERIES)) {
       final String rest = command.substring(TERMINATE_QUERIES.length()).strip();
       if (!startsWithKeyword(rest, "tag ") || rest.substring("tag ".length()).isBlank())
         return invalidRunningWorkCommand("terminate queries tag <label>");
       result = controlPlane.terminateQueriesByTag(user, rest.substring("tag ".length()).strip(), waitMs);
       Metrics.counter("http.terminate-query").increment();
 
-    } else if (command_lc.startsWith(TERMINATE_QUERY)) {
+    } else if (isCommand(command_lc, TERMINATE_QUERY)) {
       final String id = command.substring(TERMINATE_QUERY.length()).strip();
       if (id.isEmpty() || id.indexOf(' ') >= 0)
         return invalidRunningWorkCommand("terminate query <id>");
       result = controlPlane.terminateQuery(user, id, waitMs);
       Metrics.counter("http.terminate-query").increment();
 
-    } else if (command_lc.startsWith(LIST_TRANSACTIONS)) {
+    } else if (isCommand(command_lc, LIST_TRANSACTIONS)) {
       if (!command_lc.equals(LIST_TRANSACTIONS))
         return invalidRunningWorkCommand("list transactions");
       result = controlPlane.listTransactions(user);
@@ -266,6 +266,29 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
       Metrics.counter("http.terminate-transaction").increment();
     }
     return new ExecutionResponse(200, new JSONObject().put("result", result).toString());
+  }
+
+  /**
+   * Whether {@code command_lc} (lower-cased and trimmed) is the command spelled {@code keyword}, followed by its arguments or
+   * by nothing. The keyword has to end where the text ends or at a whitespace: a plain prefix test read
+   * {@code create databases foo} as {@code create database} of a database named {@code s foo}, {@code drop databases} as a
+   * drop of a database named {@code s} and {@code create database1} as the creation of {@code 1}. A punctuation mark does not
+   * end the keyword either, otherwise {@code drop database-s} would still drop the database named {@code -s}.
+   */
+  static boolean isCommand(final String command_lc, final String keyword) {
+    if (!command_lc.startsWith(keyword))
+      return false;
+    return command_lc.length() == keyword.length() || Character.isWhitespace(command_lc.charAt(keyword.length()));
+  }
+
+  /**
+   * {@code create user} is the one command whose argument is a JSON object, and the object was always accepted right after
+   * the keyword (<code>create user{"name":...}</code>), so the opening brace ends this keyword too. Shared by the dispatch
+   * and by {@link #isForwardedToLeader}, which have to agree.
+   */
+  static boolean isCreateUser(final String command_lc) {
+    return isCommand(command_lc, CREATE_USER)
+        || (command_lc.startsWith(CREATE_USER) && command_lc.charAt(CREATE_USER.length()) == '{');
   }
 
   private static boolean startsWithKeyword(final String text, final String keyword) {
@@ -424,12 +447,11 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
   }
 
   /**
-   * {@code delete backup <database> <fileName>}.
+   * {@code delete backup <database> <fileName>}. Both the database name and the file name can hold spaces, see
+   * {@link #endOfBackupDatabaseName}.
    */
   private ExecutionResponse deleteBackup(final String args) {
-    final int space = args.indexOf(' ');
-    if (space <= 0)
-      throw new BackupRefusedException("Usage: delete backup <database> <fileName>");
+    final int space = endOfBackupDatabaseName(args, "Usage: delete backup <database> <fileName>");
 
     final String databaseName = args.substring(0, space).trim();
     final String fileName = args.substring(space + 1).trim();
@@ -532,7 +554,7 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
    * choice of progress sink.
    */
   private ExecutionResponse restoreDatabase(final String args, final HttpServerExchange exchange) {
-    final int space = args.indexOf(' ');
+    final int space = endOfNameBeforeUrl(args);
     if (space <= 0)
       throw new BackupRefusedException("Usage: restore database <name> <url>");
 
@@ -569,18 +591,20 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
 
     final String head = args.substring(0, asIdx).trim();
     final String targetDatabase = args.substring(asIdx + 4).trim();
-    final int space = head.indexOf(' ');
-    if (space <= 0 || targetDatabase.isEmpty())
-      throw new BackupRefusedException("Usage: restore backup <database> <fileName> as <targetDatabase>");
-
-    final String databaseName = head.substring(0, space).trim();
-    final String fileName = head.substring(space + 1).trim();
-    if (databaseName.isEmpty() || fileName.isEmpty())
+    if (head.indexOf(' ') <= 0 || targetDatabase.isEmpty())
       throw new BackupRefusedException("Usage: restore backup <database> <fileName> as <targetDatabase>");
 
     final boolean overwrite = payload.getBoolean("overwrite", false);
 
     checkServerIsLeaderIfInHA();
+
+    // After the leader gate: the archives that tell the database name from the file name are the leader's (issue #15762)
+    final int space = endOfBackupDatabaseName(head, "Usage: restore backup <database> <fileName> as <targetDatabase>");
+    final String databaseName = head.substring(0, space).trim();
+    final String fileName = head.substring(space + 1).trim();
+    if (databaseName.isEmpty() || fileName.isEmpty())
+      throw new BackupRefusedException("Usage: restore backup <database> <fileName> as <targetDatabase>");
+
     Metrics.counter("http.restore-backup").increment();
 
     return streamOrRun(exchange, targetDatabase + " restored successfully",
@@ -588,10 +612,88 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
   }
 
   /**
-   * Deletes a single backup file from the configured auto-backup directory. The file name is
-   * validated and resolved server-side to prevent path traversal. Format:
-   * {@code delete backup <database> <fileName>}.
+   * Where the database name of {@code <database> <fileName>} ends, for {@code delete backup} and {@code restore backup}
+   * (issue #15762).
+   * <p>
+   * The command grammar has no quoting and both parts can hold a space: {@code create database} accepts one, {@code trigger
+   * backup} names its archive {@code <database>-backup-<timestamp>.zip}, and the SQL {@code BACKUP DATABASE} statement lets the
+   * caller choose the name. No position of the split is right for every command, so the archives decide: the name ends at the
+   * space where what follows is an archive of what precedes, as {@link ServerControlPlane#resolveBackupFile} resolves it, with
+   * its checks of both names.
+   * <p>
+   * With one space there is nothing to decide. When no split names an archive the first space is returned, so the command is
+   * refused with the message it always had. When more than one does, the command is refused: {@code delete backup} must not
+   * guess which archive to remove, and {@code restore backup} which one to restore. The gRPC RPCs take the two names apart
+   * and reach either.
+   *
+   * @return the index of the space that ends the database name
+   *
+   * @throws BackupRefusedException with {@code usage} when there is no space, or when the command is ambiguous
    */
+  private int endOfBackupDatabaseName(final String args, final String usage) {
+    final int first = args.indexOf(' ');
+    if (first <= 0)
+      throw new BackupRefusedException(usage);
+
+    if (args.indexOf(' ', first + 1) == -1)
+      return first;
+
+    // A run of spaces is one place to split at: the names are trimmed
+    int found = -1;
+    for (int space = first; space > -1; space = args.indexOf(' ', space + 1))
+      if (args.charAt(space - 1) != ' ' && isBackupOf(args, space)) {
+        if (found > -1)
+          throw new BackupRefusedException("Ambiguous database and backup file names: both '" + args.substring(0, found).trim()
+              + "' and '" + args.substring(0, space).trim() + "' have such a backup file");
+        found = space;
+      }
+
+    return found > -1 ? found : first;
+  }
+
+  /** Whether what follows the space at {@code space} is a backup archive of the database named by what precedes it. */
+  private boolean isBackupOf(final String args, final int space) {
+    final String databaseName = args.substring(0, space).trim();
+    final String fileName = args.substring(space + 1).trim();
+    if (databaseName.isEmpty() || fileName.isEmpty())
+      return false;
+
+    try {
+      controlPlane.resolveBackupFile(databaseName, fileName);
+      return true;
+    } catch (final IllegalArgumentException e) {
+      // Not a database name, not an archive name, or no such archive: not the split
+      return false;
+    }
+  }
+
+  /**
+   * Where the database name of {@code <name> <url>} ends, for {@code restore database} and {@code import database}
+   * (issue #15762).
+   * <p>
+   * The command grammar has no quoting, and {@code create database} accepts a name with a space, so the first space is not
+   * the end of the name. A database name holds no {@code /} and no {@code \}, and a URL or a path nearly always does: the
+   * name ends at the last space before the first of them, which is the space before the URL scheme or the path. What follows
+   * it can hold spaces too, as a local path may when the server allows local URLs. Without any separator the name ends at
+   * the last space.
+   * <p>
+   * When no space precedes the first separator, the name is taken up to the first space as it always was, so a name that
+   * holds a separator is still refused as an invalid name by {@link ServerControlPlane}.
+   *
+   * @return the index of the space that ends the name, or -1 when there is none
+   */
+  static int endOfNameBeforeUrl(final String args) {
+    int separator = -1;
+    for (int i = 0; i < args.length() && separator == -1; i++) {
+      final char c = args.charAt(i);
+      if (c == '/' || c == '\\')
+        separator = i;
+    }
+
+    final int space = separator == -1 ? args.lastIndexOf(' ') : args.lastIndexOf(' ', separator);
+    return space > 0 ? space : args.indexOf(' ');
+  }
+
   /**
    * Returns true when {@code host} resolves to (or is) an address in a range that must not be reached
    * from a client-supplied restore/import URL.
@@ -612,7 +714,7 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
    * {@code ImportDatabase} RPC (issue #7308).
    */
   private ExecutionResponse importDatabase(final String args, final HttpServerExchange exchange) {
-    final int space = args.indexOf(' ');
+    final int space = endOfNameBeforeUrl(args);
     if (space <= 0)
       throw new IllegalArgumentException("Usage: import database <name> <url>");
 
@@ -883,12 +985,12 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
    * @param command_lc the command, already lower-cased and trimmed the way {@link #execute} does it
    */
   static boolean isForwardedToLeader(final String command_lc) {
-    return command_lc.startsWith(CREATE_DATABASE) || command_lc.startsWith(DROP_DATABASE) ||
-        command_lc.startsWith(CREATE_USER) || command_lc.startsWith(DROP_USER) ||
-        command_lc.startsWith(RESTORE_BACKUP) || command_lc.startsWith(RESTORE_DATABASE) ||
-        command_lc.startsWith(IMPORT_DATABASE) ||
-        command_lc.startsWith(TRIGGER_BACKUP) || command_lc.startsWith(LIST_BACKUPS) ||
-        command_lc.startsWith(DELETE_BACKUP);
+    return isCommand(command_lc, CREATE_DATABASE) || isCommand(command_lc, DROP_DATABASE) ||
+        isCreateUser(command_lc) || isCommand(command_lc, DROP_USER) ||
+        isCommand(command_lc, RESTORE_BACKUP) || isCommand(command_lc, RESTORE_DATABASE) ||
+        isCommand(command_lc, IMPORT_DATABASE) ||
+        isCommand(command_lc, TRIGGER_BACKUP) || isCommand(command_lc, LIST_BACKUPS) ||
+        isCommand(command_lc, DELETE_BACKUP);
   }
 
   /**
@@ -905,8 +1007,8 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
    * @param command_lc the command, already lower-cased and trimmed the way {@link #execute} does it
    */
   static boolean isLongRunningForwardedCommand(final String command_lc) {
-    return command_lc.startsWith(RESTORE_BACKUP) || command_lc.startsWith(RESTORE_DATABASE) ||
-        command_lc.startsWith(IMPORT_DATABASE) || command_lc.startsWith(TRIGGER_BACKUP);
+    return isCommand(command_lc, RESTORE_BACKUP) || isCommand(command_lc, RESTORE_DATABASE) ||
+        isCommand(command_lc, IMPORT_DATABASE) || isCommand(command_lc, TRIGGER_BACKUP);
   }
 
   private void checkServerIsLeaderIfInHA() {

@@ -387,4 +387,27 @@ class MostUsedCacheTest {
     assertThat(accessTime < 500).as("Access should be very fast").isTrue();
     assertThat(evictionTime < 500).as("Eviction should complete reasonably fast").isTrue();
   }
+
+  @Test
+  void theTotalWeightIsBounded() {
+    final MostUsedCache<String, Integer> cache = new MostUsedCache<>(1000, 100, String::length);
+    cache.put("often", -1);
+    for (int i = 0; i < 500; i++) {
+      cache.get("often");
+      cache.put("k".repeat(1 + i % 30) + i, i);
+      assertThat(cache.weight()).isLessThanOrEqualTo(100);
+      assertThat(cache.weight()).isEqualTo(cache.keySet().stream().mapToLong(String::length).sum());
+    }
+    assertThat(cache.get("often")).isEqualTo(-1);
+
+    final int size = cache.size();
+    cache.put("x".repeat(101), 1);
+    assertThat(cache.containsKey("x".repeat(101))).isFalse();
+    assertThat(cache.size()).isEqualTo(size);
+
+    cache.remove("often");
+    assertThat(cache.weight()).isEqualTo(cache.keySet().stream().mapToLong(String::length).sum());
+    cache.resize(5);
+    assertThat(cache.weight()).isZero();
+  }
 }

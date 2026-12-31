@@ -18,6 +18,7 @@
  */
 package com.arcadedb.security;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
 
 /**
@@ -45,7 +46,15 @@ public interface SecurityDatabaseUser {
   enum DATABASE_ACCESS {
     UPDATE_SECURITY("updateSecurity", "update security"),//
     UPDATE_SCHEMA("updateSchema", "update schema"),//
-    UPDATE_DATABASE_SETTINGS("updateDatabaseSettings", "update database settings");
+    UPDATE_DATABASE_SETTINGS("updateDatabaseSettings", "update database settings"),//
+    /**
+     * Run {@code BACKUP DATABASE} and {@code EXPORT DATABASE} without the right to change anything (issue #11334). A backup
+     * holds the whole database whatever the per-type grants of the user, an export also needs READ_RECORD on what it reads, and
+     * {@link #UPDATE_SECURITY} to replace an existing file. No built-in group but {@code admin} may run them, and that one through
+     * {@link #UPDATE_SECURITY}, which allows them too. The name travels in the replicated security documents: a cluster stores it
+     * only once every peer knows it (capability {@code security-backup-permission}).
+     */
+    BACKUP_DATABASE("backupDatabase", "back up the database");
 
     public final String name;
     public final String fullName;
@@ -92,6 +101,17 @@ public interface SecurityDatabaseUser {
   }
 
   /**
+   * Whether this principal holds less than the user of its name does: a surface that lends the user only a part of its permissions
+   * binds such a principal. Another server knows the user by its name alone, so a statement of this principal runs on the server
+   * that bound it, or is checked there before it is sent to another one.
+   * <p>
+   * Defaults to {@code false}: the name stands for exactly these permissions.
+   */
+  default boolean isNarrowed() {
+    return false;
+  }
+
+  /**
    * An object standing for the per-type and per-file access of this user as it is now: as long as the same instance is returned,
    * {@link #requestAccessOnFile} and {@link #requestAccessOnType} keep their answers, so a caller asking many of them on a hot path
    * may remember what it found. A change of the grants or of the schema's types answers another instance.
@@ -100,6 +120,25 @@ public interface SecurityDatabaseUser {
    */
   default Object getAccessState() {
     return null;
+  }
+
+  /**
+   * The same principal as a user of another database, holding the grants it has there. Asked when a database link is followed
+   * (issue #15819).
+   * <p>
+   * Defaults to {@code null}: a principal that cannot be mapped, or has no access to that database, is refused.
+   */
+  default SecurityDatabaseUser onDatabase(Database database) {
+    return null;
+  }
+
+  /**
+   * Whether this principal has access to the database {@code databaseName}, which may not be open: {@link #onDatabase} needs it open.
+   * <p>
+   * Defaults to {@code false}, as {@link #onDatabase} refuses by default.
+   */
+  default boolean canAccessDatabase(String databaseName) {
+    return false;
   }
 
   String getName();

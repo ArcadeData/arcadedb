@@ -53,6 +53,7 @@ class CypherRowBufferHeapLimitTest extends TestHelper {
   private static final int    BIG_ROWS       = 3_000;
   private static final String FILLER         = "x".repeat(400);
   private static final long   BUDGET_MB      = 1L;
+  private static final long   WRITE_BUDGET_MB = 2L;
   private static final String LIMIT_SETTING  = GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey();
   private static final String PROFILE_SCAN   = "PROFILE MATCH (n:N) RETURN n.id AS id";
   private static final String PROFILE_BIG    = "PROFILE MATCH (p:P) RETURN p.name AS name";
@@ -61,8 +62,8 @@ class CypherRowBufferHeapLimitTest extends TestHelper {
       "MATCH (n:N) CALL { WITH n CREATE (:W {k: n.id}) } IN TRANSACTIONS OF %d ROWS RETURN count(*) AS c";
   private static final String WRITE_IN_BATCH =
       "MATCH (p:P) CALL { WITH p CREATE (:W {k: p.id}) RETURN p.name AS nm } IN TRANSACTIONS OF %d ROWS RETURN nm";
-  // THE ROWS A BATCH COLLECTS FIT THE BUDGET, BUT THEY AND THE ROWS RESERVED TO SERVE THEM DO NOT. MEASURED: 450 AND 700 ROWS ARE
-  // REFUSED WHEN THE ANSWERS ARE RESERVED, 1000 ROWS ALREADY WHILE THEY ARE COLLECTED
+  // THE ROWS A BATCH COLLECTS AND WHAT ITS TRANSACTION WRITES FIT THE BUDGET, BUT THEY AND THE ROWS RESERVED TO SERVE THEM DO NOT.
+  // MEASURED: 600 ROWS ARE REFUSED WHEN THE ANSWERS ARE RESERVED, 800 ROWS ALREADY WHILE THEY ARE COLLECTED
   private static final int    WRITE_BATCH    = 600;
   private static final String BIG_IN_BATCH   =
       "MATCH (p:P) CALL { WITH p RETURN p.name AS nm } IN TRANSACTIONS OF %d ROWS RETURN nm";
@@ -183,10 +184,11 @@ class CypherRowBufferHeapLimitTest extends TestHelper {
   void aBatchWhoseAnswersOutgrowTheHeapBudgetIsRefusedBeforeItCommits() {
     QueryHeapBudgetTestSupport.awaitNoReservationLeft();
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, -1L);
-    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(BUDGET_MB);
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(WRITE_BUDGET_MB);
 
     // What the batch collects fits the budget, what it then holds to serve does not: the writes of the batch are not committed
-    assertThatThrownBy(() -> drainCommand(WRITE_IN_BATCH.formatted(WRITE_BATCH))).isInstanceOf(HeapLimitExceededException.class)
+    assertThatThrownBy(() -> drainCommand(WRITE_IN_BATCH.formatted(WRITE_BATCH)))
+        .isInstanceOf(HeapLimitExceededException.class)
         .hasMessageContaining("CALL subquery batch");
     assertThat(countOf("W")).isZero();
     assertThat(QueryHeapBudget.getReservedBytes()).isZero();

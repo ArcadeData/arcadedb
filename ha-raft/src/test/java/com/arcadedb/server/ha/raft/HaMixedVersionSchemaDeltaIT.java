@@ -22,20 +22,31 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.PendingIndexRebuild;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.utility.FailPoints;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
+import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.function.ToLongFunction;
 import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #7219: a mixed-version cluster, covered by a test rather than by an operator instruction.
@@ -68,7 +79,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * {@link #uniqueName(String)}, and asserts the shipped-delta and shipped-document counters as differences from values it
  * captured itself. The schema-delta gate is recomputed from the live advertisements, and #7219's primer assertion holds after
  * any earlier test because the test itself releases the diff base (its seed runs while deltas are withheld). No test stops,
- * restarts or isolates a node, moves leadership or changes a setting.
+ * restarts or isolates a node. {@link #aPeerOfThePreviousReleaseKeepsTheIndexDefinitionsAndPassesThemOn} moves leadership and
+ * reopens a database, and changes the truncate batch size: it leaves a leader elected, the database open and the setting restored.
  */
 @Tag("slow")
 class HaMixedVersionSchemaDeltaIT extends SharedClusterRaftHATest {
@@ -103,6 +115,9 @@ class HaMixedVersionSchemaDeltaIT extends SharedClusterRaftHATest {
       try {
         if (getServer(i) != null && getServer(i).isStarted() && getRaftPlugin(i) != null && getRaftPlugin(i).getRaftHAServer() != null)
           getRaftPlugin(i).getRaftHAServer().setAdvertisedCapabilities(PeerCapabilities.LOCAL);
+        if (getRaftPlugin(i) != null && getRaftPlugin(i).getRaftHAServer() != null
+            && getRaftPlugin(i).getRaftHAServer().getStateMachine() != null)
+          getRaftPlugin(i).getRaftHAServer().getStateMachine().indexRecovery.disabledForTests = false;
       } catch (final Exception e) {
         LogManager.instance().log(this, Level.WARNING, "TEST: could not restore the advertised capabilities of server %d", e, i);
       }
@@ -202,6 +217,107 @@ class HaMixedVersionSchemaDeltaIT extends SharedClusterRaftHATest {
       assertThat(replicaSchema.getType(prefix + i).existsProperty("added_" + i))
           .as("the property added by delta %d reached the replica", i)
           .isTrue();
+  }
+
+  /**
+   * Issue #14339: the definitions of the indexes a {@code TRUNCATE TYPE} dropped live in the schema extension
+   * {@code pendingIndexRebuild}, a generic section of the schema document, so a peer of the previous release needs no capability for
+   * them. Stand-in for that peer: it advertises no capability (it is sent whole schema documents) and does not act on the definitions
+   * ({@link PendingIndexRebuildRecovery#disabledForTests}), as a build that predates them does not. It applies the entry that drops
+   * the index and records its definition, keeps it when its database is opened again, passes it on when it leads, and the first
+   * upgraded leader creates the index.
+   */
+  @Test
+  void aPeerOfThePreviousReleaseKeepsTheIndexDefinitionsAndPassesThemOn() throws InterruptedException {
+    final String type = uniqueName("Truncated");
+    final String index = type + "[id]";
+    final int batch = 10;
+    final int records = 3 * batch;
+    final int upgraded = findLeaderIndex();
+    assertThat(upgraded).as("A Raft leader must be elected").isGreaterThanOrEqualTo(0);
+    final int previous = upgraded == 0 ? 1 : 0;
+
+    final Database leaderDb = getServerDatabase(upgraded, getDatabaseName());
+    leaderDb.command("sql", "CREATE DOCUMENT TYPE `" + type + "`").close();
+    leaderDb.command("sql", "CREATE PROPERTY `" + type + "`.id INTEGER").close();
+    leaderDb.command("sql", "CREATE INDEX ON `" + type + "` (id) UNIQUE").close();
+    leaderDb.transaction(() -> {
+      for (int i = 0; i < records; i++)
+        leaderDb.newDocument(type).set("id", i).save();
+    });
+    assertClusterConsistency();
+
+    final PendingIndexRebuildRecovery previousRecovery = raftServerOf(previous).getStateMachine().indexRecovery;
+    previousRecovery.disabledForTests = true;
+    raftServerOf(previous).setAdvertisedCapabilities(Set.of());
+    awaitObservedIncapablePeer(upgraded, peerIdForIndex(previous));
+    final int batchSizeBefore = GlobalConfiguration.TRUNCATE_BATCH_SIZE.getValueAsInteger();
+    GlobalConfiguration.TRUNCATE_BATCH_SIZE.setValue(batch);
+    try {
+      // the upgraded leader hands the leadership to the peer of the previous release after the first batch: the truncate stops, and
+      // its creation of the index is refused there, as this node no longer leads
+      final AtomicInteger batches = new AtomicInteger();
+      FailPoints.arm(FailPoints.TRUNCATE_AFTER_BATCH, point -> {
+        if (batches.incrementAndGet() == 1)
+          moveLeadership(upgraded, previous);
+      });
+      assertThatThrownBy(() -> leaderDb.command("sql", "TRUNCATE TYPE `" + type + "`").close()).isInstanceOf(
+          NeedRetryException.class);
+      FailPoints.disarm(FailPoints.TRUNCATE_AFTER_BATCH);
+      waitForAllServers();
+
+      // it applied the entry, and leads without creating the index
+      assertThat(previousRecovery.awaitQueuedRuns(1, TimeUnit.MINUTES)).isTrue();
+      assertKeptAndNotCreated(previous, index);
+
+      // it keeps the definition when its database is opened again from its files
+      final ArcadeDBServer previousServer = getServer(previous);
+      previousServer.getDatabaseForOperator(getDatabaseName()).getEmbedded().close();
+      previousServer.removeDatabase(getDatabaseName());
+      previousServer.getDatabaseForOperator(getDatabaseName());
+      assertKeptAndNotCreated(previous, index);
+
+      // it passes it on: a schema change it publishes as the leader leaves the definition on the upgraded node
+      final Database previousDb = getServerDatabase(previous, getDatabaseName());
+      previousDb.command("sql", "CREATE DOCUMENT TYPE `" + uniqueName("Other") + "`").close();
+      waitForAllServers();
+      assertKeptAndNotCreated(upgraded, index);
+
+      // the upgraded node leads again and creates the index over the records left, on both nodes
+      moveLeadership(previous, upgraded);
+      for (int i = 0; i < getServerCount(); i++) {
+        final int server = i;
+        Awaitility.await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(200)).untilAsserted(() -> {
+          final Database node = getServerDatabase(server, getDatabaseName());
+          assertThat(pendingNames(server)).as("no definition left on server %d", server).doesNotContain(index);
+          assertThat(node.getSchema().existsIndex(index)).as("the index is created on server %d", server).isTrue();
+          assertThat(node.getSchema().getIndexByName(index).countEntries()).as("server %d", server).isEqualTo(records - batch);
+        });
+      }
+    } finally {
+      FailPoints.disarm(FailPoints.TRUNCATE_AFTER_BATCH);
+      GlobalConfiguration.TRUNCATE_BATCH_SIZE.setValue(batchSizeBefore);
+      previousRecovery.disabledForTests = false;
+    }
+    assertClusterConsistency();
+  }
+
+  private void assertKeptAndNotCreated(final int serverIndex, final String index) {
+    assertThat(pendingNames(serverIndex)).as("the definition is kept on server %d", serverIndex).contains(index);
+    assertThat(getServerDatabase(serverIndex, getDatabaseName()).getSchema().existsIndex(index))
+        .as("and the index is not created on server %d", serverIndex).isFalse();
+  }
+
+  private List<String> pendingNames(final int serverIndex) {
+    return ((LocalSchema) getServerDatabase(serverIndex, getDatabaseName()).getSchema().getEmbedded()).getPendingIndexRebuilds()
+        .stream().map(PendingIndexRebuild::name).toList();
+  }
+
+  /** Transfers the leadership from {@code from} to {@code to} and waits until {@code from} no longer leads and {@code to} is ready. */
+  private void moveLeadership(final int from, final int to) {
+    raftServerOf(from).transferLeadership(peerIdForIndex(to), 10_000);
+    Awaitility.await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(50))
+        .until(() -> !raftServerOf(from).isLeader() && raftServerOf(to).isLeaderReady());
   }
 
   private RaftHAServer raftServerOf(final int serverIndex) {

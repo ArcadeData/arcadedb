@@ -35,6 +35,7 @@ import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.GraphBatchInProgressException;
 import com.arcadedb.exception.InvalidPropertyTypeException;
 import com.arcadedb.exception.LeaderNotAvailableException;
+import com.arcadedb.exception.LinkedCommitIncompleteException;
 import com.arcadedb.exception.QueryAdmissionException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.QueryNotIdempotentException;
@@ -265,6 +266,8 @@ class HttpErrorStatusMappingTest {
         new MappedFailure("TransactionCommittedRemotelyException", 409,
             () -> new TransactionCommittedRemotelyException("committed cluster-wide, do not retry",
                 new IllegalStateException("simulated local apply failure"))),
+        new MappedFailure("LinkedCommitIncompleteException", 409,
+            () -> new LinkedCommitIncompleteException("committed, to be completed")),
         // Issue #11887: a write handed on - by the leader to the replication, or by a follower to a leader whose connection was
         // lost mid-request - whose outcome is unknown. It was a 500 "Error on transaction commit" naming the cause
         // (java.io.EOFException on the follower), which a client cannot tell from a server fault.

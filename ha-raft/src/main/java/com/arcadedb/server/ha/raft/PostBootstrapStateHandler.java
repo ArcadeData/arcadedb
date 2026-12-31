@@ -24,6 +24,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.DatabaseIdleCloser.KeepOpen;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.http.handler.ExecutionResponse;
@@ -164,10 +165,10 @@ public class PostBootstrapStateHandler extends AbstractServerHttpHandler {
       response.put("peerId", raftHAServer.getLocalPeerId().toString());
       response.put(UnverifiedClosedCopyCheck.COPY,
           UnverifiedClosedCopyCheck.localCopyState(server, stateMachine, copyOf).toJSON(copyOf));
-      // Whether this node's snapshot endpoint would serve it - registered, and not quarantined (#8468): what a follower
+      // Whether this node's snapshot endpoint would serve it - registered or closed for idleness, and not quarantined (#8468): what a follower
       // re-verifying a copy asks (issue #8606).
       response.put(UnverifiedClosedCopyCheck.SERVES,
-          server.existsDatabase(copyOf) && (stateMachine == null || stateMachine.quarantineCause(copyOf) == null));
+          server.isDatabaseOpenOrIdle(copyOf) && (stateMachine == null || stateMachine.quarantineCause(copyOf) == null));
       return new ExecutionResponse(200, response.toString());
     }
 
@@ -196,13 +197,13 @@ public class PostBootstrapStateHandler extends AbstractServerHttpHandler {
 
   /**
    * The name of every operator-visible database this node holds, as the {@code databases} array of a
-   * {@link #NAMES_ONLY} answer (issue #15526): the registered ones, the same set {@link #localDatabaseStates} walks and
+   * {@link #NAMES_ONLY} answer (issue #15526): the registered ones and those closed because nobody used them, the same set {@link #localDatabaseStates} walks and
    * the only ones this node's snapshot endpoint serves. Nothing is opened or hashed, so the answer costs the same
    * whatever the databases hold.
    */
   static JSONArray localDatabaseNames(final ArcadeDBServer server) {
     final JSONArray dbs = new JSONArray();
-    for (final String dbName : server.getDatabaseNames())
+    for (final String dbName : server.getOpenOrIdleDatabaseNames())
       if (!ArcadeDBServer.isReservedDatabaseName(dbName))
         dbs.put(new JSONObject().put("name", dbName));
     return dbs;
@@ -211,18 +212,21 @@ public class PostBootstrapStateHandler extends AbstractServerHttpHandler {
   /**
    * This node's {@code (fingerprint, lastTxId)} for every operator-visible database, as the {@code databases} array of
    * the answer. A database whose state cannot be read is reported with an empty fingerprint and {@code lastTxId -1}.
+   * One whose fingerprint was computed over files that may miss a committed page carries
+   * {@link BootstrapElection#STATE_SETTLED} {@code false} beside the pair (issue #15924).
    */
   static JSONArray localDatabaseStates(final ArcadeDBServer server) {
     final JSONArray dbs = new JSONArray();
     final long settleDeadline = System.currentTimeMillis() + BootstrapFingerprint.SETTLE_MAX_WAIT_MILLIS;
 
-    for (final String dbName : server.getDatabaseNames()) {
+    for (final String dbName : server.getOpenOrIdleDatabaseNames()) {
       // Reserved internal databases (e.g. ".raft") are not part of the operator-visible state and
       // their fingerprint would be meaningless to a peer that's about to seed itself; skip them.
       if (ArcadeDBServer.isReservedDatabaseName(dbName))
         continue;
 
-      try {
+      // Hashing a large copy is long and moves no activity count
+      try (final KeepOpen ignored = server.getDatabaseIdleCloser().keepOpen(dbName)) {
         // Unwraps to the LocalDatabase under the HA wrapper (same pattern as #4144) and fingerprints the SETTLED copy
         // (issue #8843): the same reading the state machine and the election take of their own state.
         final ArcadeStateMachine.BootstrapBaseline local = ArcadeStateMachine.localBootstrapState(server.getDatabaseForOperator(dbName),
@@ -234,6 +238,10 @@ public class PostBootstrapStateHandler extends AbstractServerHttpHandler {
         dbJson.put("name", dbName);
         dbJson.put("fingerprint", local.fingerprint());
         dbJson.put("lastTxId", local.lastTxId());
+        // Only when it is not (issue #15924): a node that predates the member never sends it, which reads as settled, and
+        // one that predates it ignores it. The two existing members keep their meaning, so no capability gates it
+        if (!local.settled())
+          dbJson.put(BootstrapElection.STATE_SETTLED, false);
         dbs.put(dbJson);
       } catch (final Exception e) {
         // A single broken database must not poison the whole RPC: report it with -1 so the

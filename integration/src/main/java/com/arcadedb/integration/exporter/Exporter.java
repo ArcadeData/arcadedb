@@ -150,8 +150,14 @@ public class Exporter {
       if (context.skippedEdges.get() > 0) {
         result.put("skippedEdges", context.skippedEdges.get());
         logger.logLine(0,
-            "Database export left out %,d edge(s) with a vertex that is not in the file: created after the vertices were exported (the database was being written to), or left out by a type filter",
+            "Database export left out %,d edge(s) with a vertex that is not in the file: created after the vertices were exported (the database was being written to), or left out by a type filter or by includeRecords",
             context.skippedEdges.get());
+      }
+      if (context.linkedEdges.get() > 0) {
+        result.put("linkedEdges", context.linkedEdges.get());
+        logger.logLine(0,
+            "Database export left out %,d edge(s) into linked databases: an export holds one database. Back up the linked databases together to keep them",
+            context.linkedEdges.get());
       }
       if (skippedRecords > 0)
         result.put("skippedRecords", skippedRecords);
@@ -161,8 +167,10 @@ public class Exporter {
       // until the missing records are needed. Symmetric to the importer's default "abort" outcome on a bad row.
       if (skippedRecords > 0)
         throw new ExportException(
-            "Database export completed with %,d record(s) skipped because they could not be serialized: the exported file is incomplete"
-                .formatted(skippedRecords));
+            "Database export completed with %,d record(s) skipped because they could not be serialized: %s"
+                .formatted(skippedRecords, context.previousExportKept ?
+                    "the new export was not published and the previous export was kept" :
+                    "the exported file is incomplete"));
 
       return result;
 

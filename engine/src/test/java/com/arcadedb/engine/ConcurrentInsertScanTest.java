@@ -21,14 +21,17 @@ package com.arcadedb.engine;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -205,6 +208,122 @@ class ConcurrentInsertScanTest extends TestHelper {
 
     all.addAll(commitFromAnotherTransaction(100));
     verify(all);
+  }
+
+  /*
+   * Issue #15832: the page is measured before the slot is reserved. A transaction that committed into the page and gave its
+   * reservations back between the two was seen by neither: the insert was handed the slot that commit had just used, and its
+   * own commit was refused with a ConcurrentModificationException although nobody else wrote its record.
+   */
+  @Test
+  void aCommitBetweenTheMeasureAndTheClaimDoesNotTakeTheSameSlot() throws Exception {
+    createTypeWithRecords();
+
+    final List<RID> theirs = new ArrayList<>();
+    database.begin();
+    final List<RID> all = new ArrayList<>(insertNextWhile(() -> theirs.addAll(commitFromAnotherTransaction(1))));
+    database.commit();
+
+    all.addAll(theirs);
+    verify(all);
+  }
+
+  /** As above, with a transaction that has already measured the page as older than the committed one. */
+  @Test
+  void aSecondCommitBetweenTheMeasureAndTheClaimDoesNotTakeTheSameSlot() throws Exception {
+    createTypeWithRecords();
+
+    final List<RID> theirs = new ArrayList<>();
+    database.begin();
+    // pins the image of the page, without a reservation on it
+    assertThat(database.iterateType("T", true).next().asDocument().modify().set("name", "pinned").save()).isNotNull();
+    theirs.addAll(commitFromAnotherTransaction(1));
+    final List<RID> all = new ArrayList<>(insertNextWhile(() -> theirs.addAll(commitFromAnotherTransaction(3))));
+    all.addAll(insertNext(5));
+    database.commit();
+
+    all.addAll(theirs);
+    verify(all);
+  }
+
+  /**
+   * The same window on a hole left by a delete, while a third transaction holds the page: its reservations outlive the ones of the
+   * commit that filled the hole, so the page counts as shared and the hole was confirmed free, before that commit.
+   */
+  @Test
+  void aHoleFilledBetweenTheMeasureAndTheClaimIsNotFilledTwice() throws Exception {
+    createTypeWithRecords();
+    final RID hole = database.iterateType("T", true).next().getIdentity();
+
+    final CountDownLatch inserted = new CountDownLatch(1);
+    final CountDownLatch finish = new CountDownLatch(1);
+    final List<RID> held = new ArrayList<>();
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final int heldId = nextId++;
+    final Thread holder = new Thread(() -> {
+      try {
+        database.transaction(() -> {
+          held.addAll(insert(heldId, 1));
+          inserted.countDown();
+          try {
+            assertThat(finish.await(60, TimeUnit.SECONDS)).as("the page has to be held until the claim is over").isTrue();
+          } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        }, false, 1);
+      } catch (final Throwable e) {
+        failure.set(e);
+      } finally {
+        inserted.countDown();
+      }
+    });
+    holder.start();
+
+    final List<RID> mine = new ArrayList<>();
+    final List<RID> theirs = new ArrayList<>();
+    try {
+      assertThat(inserted.await(60, TimeUnit.SECONDS)).isTrue();
+      database.transaction(() -> hole.asDocument().delete());
+
+      database.begin();
+      mine.addAll(insertNextWhile(() -> theirs.addAll(commitFromAnotherTransaction(1))));
+      database.commit();
+    } finally {
+      finish.countDown();
+      holder.join();
+    }
+    assertThat(failure.get()).isNull();
+
+    assertThat(theirs).as("the commit in the window has to fill the hole, or this tests nothing").containsExactly(hole);
+    assertThat(mine).doesNotContain(hole).doesNotContainAnyElementsOf(held);
+    // scanned, not the counter the bucket keeps
+    try (final ResultSet count = database.query("sql", "SELECT count(@rid) AS n FROM T")) {
+      assertThat(count.next().<Long>getProperty("n")).isEqualTo(nextId - 1L);
+    }
+    checkDatabaseIntegrity();
+  }
+
+  /** Inserts one record, running {@code work} once after its page was measured and before its slot is reserved. */
+  private List<RID> insertNextWhile(final Callable<?> work) throws Exception {
+    final AtomicBoolean ran = new AtomicBoolean();
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    LocalBucket.insertClaimHookForTesting = () -> {
+      // the inserts of the work reach this point too
+      if (!ran.compareAndSet(false, true))
+        return;
+      try {
+        work.call();
+      } catch (final Throwable e) {
+        failure.set(e);
+      }
+    };
+    try {
+      return insertNext(1);
+    } finally {
+      LocalBucket.insertClaimHookForTesting = null;
+      assertThat(ran.get()).as("the insert has to claim a slot of an existing page").isTrue();
+      assertThat(failure.get()).isNull();
+    }
   }
 
   /** Every record has a position of its own, and holds what was written there. */

@@ -33,6 +33,7 @@ import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
@@ -217,7 +218,7 @@ class OptimizerFailureTest extends TestHelper {
 
   @Test
   void anUnsupportedPatternReadsAsBefore() {
-    final String query = "OPTIONAL MATCH (p:Person) RETURN p";
+    final String query = "MATCH p = shortestPath((a:Person)-[:KNOWS*]->(b:Person)) RETURN p";
     final CypherExecutionPlan plan = new CypherExecutionPlanner((DatabaseInternal) database, parse(query), Map.of(), evaluator(),
         query).createExecutionPlan(database.getConfiguration());
     assertThat(plan.getOptimizerFailure()).isNull();
@@ -360,6 +361,32 @@ class OptimizerFailureTest extends TestHelper {
     assertThat(warnings).isEmpty();
   }
 
+  /**
+   * A run of MATCH clauses of a statement that writes has no fallback either (#15799): what the optimizer throws on it reaches the
+   * user, planning it or running its plan, and the statement writes nothing.
+   */
+  @Test
+  void aFailureOnASegmentOfAStatementThatWritesReachesTheUser() {
+    final long before = OptimizerFailures.getCount();
+    for (final String query : List.of(//
+        "UNWIND ['Alice'] AS n MATCH (p:Person {name: n}) SET p.seen = true",//
+        "UNWIND ['Alice'] AS n MATCH (p:Person {name: n}) CREATE (p)-[:KNOWS]->(:Person {name: 'Carol'})",//
+        "MATCH (p:Person) WITH p SET p.seen = true")) {
+      final CypherExecutionPlanner failingWhilePlanning = new SegmentFailingPlanner((DatabaseInternal) database, parse(query), query, true);
+      assertThatThrownBy(() -> failingWhilePlanning.createExecutionPlan(database.getConfiguration())).as(query).isSameAs(FAILURE);
+
+      final CypherExecutionPlan failingWhileRunning = new SegmentFailingPlanner((DatabaseInternal) database, parse(query), query,
+          false).createExecutionPlan(database.getConfiguration());
+      assertThatThrownBy(() -> database.transaction(() -> failingWhileRunning.execute().close())).as(query).isSameAs(FAILURE);
+    }
+    try (final ResultSet result = database.query("opencypher", "MATCH (p:Person) RETURN p.name AS name, p.seen AS seen")) {
+      assertThat(result.stream().map(r -> r.getProperty("name") + "-" + r.getProperty("seen")).toList())
+          .containsExactlyInAnyOrder("Alice-null", "Bob-null");
+    }
+    assertThat(OptimizerFailures.getCount()).isEqualTo(before);
+    assertThat(warnings).isEmpty();
+  }
+
   /** A run the optimizer declines is not a failure: it keeps its steps, beside the runs the optimizer planned. */
   @Test
   void aDeclinedRunOfMatchClausesKeepsItsSteps() {
@@ -383,9 +410,7 @@ class OptimizerFailureTest extends TestHelper {
   /** A run its route keeps on the steps is never given to the optimizer, so the optimizer cannot fail on it. */
   @Test
   void aRunOfMatchClausesTheStepsKeepNeverReachesTheOptimizer() {
-    // a CALL before the run, whose bindings a segment does not model (a MATCH that looks a node up by a value of the row is planned
-    // by the optimizer since #15778)
-    final String query = "CALL { RETURN 'Alice' AS name } MATCH (p:Person {name: name}) RETURN p.name";
+    final String query = LegacySteps.FIRST_CLAUSE + "MATCH (p:Person {name: 'Alice'}) RETURN p.name";
     final CypherExecutionPlan plan = new CypherExecutionPlanner((DatabaseInternal) database, parse(query), Map.of(), evaluator(), query) {
       @Override
       protected PhysicalPlan optimizeSegment(final MatchSegment segment) {
@@ -474,6 +499,25 @@ class OptimizerFailureTest extends TestHelper {
     @Override
     protected PhysicalPlan optimize() {
       throw FAILURE;
+    }
+  }
+
+  /** A planner whose optimizer throws on every run of MATCH clauses it is given, or plans it with an operator that throws. */
+  private static final class SegmentFailingPlanner extends CypherExecutionPlanner {
+    private final boolean whilePlanning;
+
+    private SegmentFailingPlanner(final DatabaseInternal database, final CypherStatement statement, final String query,
+        final boolean whilePlanning) {
+      super(database, statement, Map.of(), evaluator(), query);
+      this.whilePlanning = whilePlanning;
+    }
+
+    @Override
+    protected PhysicalPlan optimizeSegment(final MatchSegment segment) {
+      if (whilePlanning)
+        throw FAILURE;
+      final PhysicalPlan real = super.optimizeSegment(segment);
+      return new PhysicalPlan(real.getLogicalPlan(), real.getAnchor(), new FailingOperator(), 0, 0);
     }
   }
 

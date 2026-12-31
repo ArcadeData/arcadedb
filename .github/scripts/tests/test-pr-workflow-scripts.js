@@ -562,8 +562,13 @@ const withheldReviewCases = async () => {
   check("withhold: only the lines that name the purpose go", mixed.text.split("\n").filter((l) => !l.startsWith("- (")).join("|"), "Looks fine.|- adds a size check");
   check("withhold: counted", mixed.withheld, 2);
   check("withhold: each withheld line is replaced by a neutral one", mixed.text.split("\n").filter((l) => l.startsWith("- (")).length, 2);
-  for (const word of ["SSRF block-list", "script injection", "permission gap", "privilege escalation", "attacker-chosen keys", "a security issue", "XSS", "path traversal", "CVE-2026-1", "GHSA-xxxx-yyyy-zzzz", "bypass", "unauthorized access", "spoofing"])
+  for (const word of ["SSRF block-list", "script injection", "permission gap", "privilege escalation", "attacker-chosen keys", "a security issue", "XSS", "path traversal", "CVE-2026-1", "GHSA-xxxx-yyyy-zzzz", "bypass", "unauthorized access", "spoofing",
+    "DNS rebinding", "a TOCTOU window", "an information leak", "leaks data", "an untrusted file", "a crafted request", "heap exhaustion", "an OutOfMemoryError",
+    "documents they cannot read", "a count that could make the server allocate a huge list"])
     check(`withhold: ${word}`, withholdPurpose(`- fixes ${word} here`).withheld, 1);
+
+  for (const line of ["- bounds the list by the element cap", "- fixes a connection leak on close", "- the room left in the queue", "- reads the setting once"])
+    check(`withhold: kept: ${line}`, withholdPurpose(line).withheld, 0);
 
   const body = (r) => callsOf(r.log, "createComment")[0]?.args.body ?? "";
   const review = "- adds a size check\n- closes a log injection hole in the parser\n- keeps the old default";
@@ -599,7 +604,55 @@ const withheldReviewCases = async () => {
   check("no branch known: review untouched", body(r).includes("log injection"), true);
 };
 
-const cases = [configCases, parseCases, sanitizeCases, applyCases, withheldReviewCases];
+// The classify job hands the decision over as a file read from the action's result file, already limited where the branch asks.
+const saveDecisionCases = async () => {
+  const { saveDecision, isLimited } = loadApply();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "save-decision-"));
+  TEMP_DIRS.push(dir);
+  const from = path.join(dir, "execution.json");
+  const to = path.join(dir, "out", "decision.json");
+  const save = (content, withhold) => {
+    fs.rmSync(path.dirname(to), { recursive: true, force: true });
+    fs.writeFileSync(from, typeof content === "string" ? content : JSON.stringify(content));
+    const saved = saveDecision({ EXECUTION_FILE: from, DECISION_FILE: to, WITHHOLD: withhold });
+    return { saved, text: fs.existsSync(to) ? fs.readFileSync(to, "utf8") : null };
+  };
+  const answer = {
+    areas: ["engine"], severity: "severity:minor", verdict: "unsafe",
+    review: "- adds a size check\n- closes a log injection hole", security_reason: "a denial\nof service",
+  };
+  const run = [{ type: "assistant", message: "an earlier injection" }, { type: "result", structured_output: answer }];
+
+  check("save: another branch, the decision as it is", JSON.parse(save(run, "false").text), answer);
+  for (const withhold of ["true", "", undefined]) {
+    const r = save(run, withhold);
+    check(`save: limited (${withhold}): saved`, r.saved, true);
+    check(`save: limited (${withhold}): nothing names the purpose`, /injection|denial/i.test(r.text), false);
+    const d = JSON.parse(r.text);
+    check(`save: limited (${withhold}): the rest is untouched`, [d.areas, d.severity, d.verdict, d.review.split("\n")[0]], [["engine"], "severity:minor", "unsafe", "- adds a size check"]);
+  }
+  for (const [name, content] of [["no result", [{ type: "assistant" }]], ["no structured output", [{ type: "result" }]],
+    ["not a list", {}], ["not JSON", "{"], ["empty", ""], ["a list as the answer", [{ type: "result", structured_output: [] }]]])
+    check(`save: ${name}: nothing saved`, save(content, "false"), { saved: false, text: null });
+  check("save: no result file", saveDecision({ EXECUTION_FILE: "", DECISION_FILE: to, WITHHOLD: "false" }), false);
+  check("save: a missing result file", saveDecision({ EXECUTION_FILE: path.join(dir, "none"), DECISION_FILE: to, WITHHOLD: "false" }), false);
+
+  // The comment still says how many lines are missing when they were left out before apply
+  const own = { prHeadRef: "topic/0123456789ab", prHeadRepo: "ArcadeData/arcadedb", withholdRef: "^topic/[0-9a-f]{12}$" };
+  const body = (r) => callsOf(r.log, "createComment")[0]?.args.body ?? "";
+  check("save, then apply: the same comment as before", body(await runApply(save(run, "true").text, own)), body(await runApply(JSON.stringify(answer), own)));
+
+  const before = process.env.WITHHOLD_HEAD_REF;
+  process.env.WITHHOLD_HEAD_REF = own.withholdRef;
+  const pr = (ref, repo) => ({ head: { ref, repo: { full_name: repo } } });
+  check("limited: own branch that matches", isLimited(pr(own.prHeadRef, own.prHeadRepo), own.prHeadRepo), true);
+  check("limited: a fork", isLimited(pr(own.prHeadRef, "someone/arcadedb"), own.prHeadRepo), false);
+  check("limited: another branch", isLimited(pr("fix/1", own.prHeadRepo), own.prHeadRepo), false);
+  if (before === undefined) delete process.env.WITHHOLD_HEAD_REF;
+  else process.env.WITHHOLD_HEAD_REF = before;
+};
+
+const cases = [configCases, parseCases, sanitizeCases, applyCases, withheldReviewCases, saveDecisionCases];
 
 (async () => {
   for (const group of cases) await group();

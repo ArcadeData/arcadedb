@@ -52,7 +52,6 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -68,6 +67,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import java.util.logging.Level;
@@ -79,7 +79,8 @@ import java.util.zip.CRC32;
  * <p>
  * Index file (.ts.sealed) layout — 35-byte header:
  * - [0..3]   magic "TSIX" (4 bytes)
- * - [4]      format version byte ({@value #CURRENT_VERSION} for every file this build writes whole)
+ * - [4]      format version byte (for a file this build writes whole: {@value #CURRENT_VERSION} when it holds a "TSB5" block,
+ *            {@value #OWNED_HEADER_VERSION} otherwise)
  * - [5..6]   column count (short)
  * - [7..10]  block count (int)
  * - [11..18] global min timestamp (long)
@@ -90,7 +91,8 @@ import java.util.zip.CRC32;
  * A file of version 3 or older has the first 27 bytes only, and its blocks start at offset 27.
  * <p>
  * Block entry layout:
- * - magic "TSB3" (4), minTs (8), maxTs (8), sampleCount (4), blockId (8), colSizes (4*colCount)
+ * - magic "TSB4" or "TSB5" (4), minTs (8), maxTs (8), sampleCount (4), blockId (8),
+ *   downsampledGranularityMs (8, "TSB5" only), colSizes (4*colCount)
  * - numericColCount (4), per numeric column in schema order (no colIdx):
  *   GORILLA_XOR: min (8) + max (8) + sum (8) as doubles + count (8)
  *   SIMPLE8B:    min (8) + max (8) + sumLo (8) + sumHi (8) + count (8), all longs (TSB4)
@@ -120,6 +122,14 @@ import java.util.zip.CRC32;
  * column are exact whenever its doubles prove it (see {@link #exactFromDoubles}); the others take the decompressing path until
  * the next rewrite of the block, which writes TSB4.
  * <p>
+ * "TSB5" (issue #12669) is "TSB4" plus the granularity the block was downsampled to ({@link BlockEntry#downsampledGranularityMs}),
+ * written between the block id and the column sizes. It is written for a downsampled block only: a raw block, whose marker is 0,
+ * keeps the TSB4 record, so an append to a file of an older layout never puts a TSB5 block into it. The marker used to live in
+ * memory only, and a restart, an install of the file or a follower taking over as leader read every downsampled block as raw:
+ * the merge of small blocks then put downsampled blocks together with each other and with raw ones, and a finer tier on a grid
+ * not nested in the coarse one folded the merged block and moved its rows into the previous coarse bucket for good. A block of an
+ * older record reads as never downsampled, as it did before, and carries the marker from its next rewrite on.
+ * <p>
  * The file header's version byte is what refuses a file to a build that predates a layout: version 1 (issue #7089)
  * says "blocks are self-describing, TSBL or TSB2", and a version-0 file, which can only hold TSBL blocks, is read
  * as it stands and stamped 1 the next time its header is rewritten. Version 2 (issue #8043) says a block may also
@@ -135,7 +145,14 @@ import java.util.zip.CRC32;
  * owners, which a type created with one never wrote. The refusal is the {@link IOException} a sealed file that cannot be read already
  * raises: the type stays registered with its engine unavailable and says why, nothing is adopted and nothing is overwritten. A store
  * told no owner (a type of a database written before version 4, a direct test of this class) reads any file as before. The header of
- * an older file is rewritten in place in its own 27-byte layout, stamped 3, and a rewrite of the whole file writes version 4.
+ * an older file is rewritten in place in its own 27-byte layout, stamped 3, and a rewrite of the whole file writes the header with the owner.
+ * <p>
+ * Version 5 (issue #12669) says a block may be TSB5, for the same reason as versions 2 and 3. Its header is the one of version 4.
+ * Only a rewrite of the whole file writes a TSB5 block (a downsampling, a merge, a compaction or a truncation that copies one), and
+ * that rewrite stamps the file 5 when it wrote one and 4 when it did not, so every file a build of version 4 can read says so.
+ * On a replicated database a TSB5 block is written only once every peer reads it ({@link #setDownsampledGranularityWritable}): the
+ * file is shipped to the followers as it is, and one of an older build could not open it. Until then a downsampled block is written
+ * TSB4, its marker lives in memory as it did before, and the next rewrite of the block after the upgrade records it.
  * <p>
  * <b>High-Availability / Replication note:</b>
  * Sealed store files ({@code .ts.sealed}) are written via {@link RandomAccessFile} and
@@ -157,10 +174,11 @@ import java.util.zip.CRC32;
  */
 public class TimeSeriesSealedStore implements AutoCloseable {
 
-  public static final  int CURRENT_VERSION  = 4;
+  public static final  int CURRENT_VERSION  = 5;
   // The first version whose header carries the owner (issue #11274); an older file is rewritten in place stamped the one before it
-  private static final int OWNED_HEADER_VERSION   = 4;
-  private static final int LAST_UNOWNED_VERSION   = OWNED_HEADER_VERSION - 1;
+  static final         int OWNED_HEADER_VERSION   = 4;
+  static final         int LAST_UNOWNED_VERSION   = OWNED_HEADER_VERSION - 1;
+  private static final BooleanSupplier ALWAYS     = () -> true;
   /** The owner of a file, or of a store, that was not told one: a store told none reads any file, as before issue #11274. */
   public static final  long NO_OWNER               = 0L;
   private static final int MAGIC_VALUE       = 0x54534958; // "TSIX"
@@ -170,10 +188,14 @@ public class TimeSeriesSealedStore implements AutoCloseable {
   private static final int BLOCK_MAGIC_VALUE_V2 = 0x54534232;
   // "TSB3": TSB2 plus the block's own identity (issue #8043). See BlockEntry.blockId.
   private static final int BLOCK_MAGIC_VALUE_V3 = 0x54534233;
-  // "TSB4": the current layout, TSB3 with exact statistics for a SIMPLE8B column (issues #9720, #9721).
+  // "TSB4": TSB3 with exact statistics for a SIMPLE8B column (issues #9720, #9721). The layout of a block never downsampled.
   private static final int BLOCK_MAGIC_VALUE_V4 = 0x54534234;
+  // "TSB5": TSB4 plus the granularity the block was downsampled to (issue #12669). The layout of a downsampled block.
+  private static final int BLOCK_MAGIC_VALUE_V5 = 0x54534235;
   // Bytes the identity takes in a TSB3 block record, between the sample count and the column sizes.
   private static final int BLOCK_ID_BYTES       = 8;
+  // Bytes the downsampling granularity takes in a TSB5 block record, between the identity and the column sizes.
+  private static final int GRANULARITY_BYTES    = 8;
   // Bytes one column's statistics take in each layout.
   private static final int LEGACY_STATS_BYTES   = 8 + 8 + 8;
   private static final int STATS_BYTES          = 8 + 8 + 8 + 8;
@@ -518,18 +540,22 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     final long     blockId;
     int            storedCRC;        // CRC32 over metadata + compressed columns, as stored after the data
     volatile boolean crcValidated;   // true once the CRC has been checked (volatile: read without lock)
-    // Coarsest granularity (ms) this block has already been downsampled to; 0 = raw / never downsampled.
-    // In-memory only (not persisted): it makes downsampling idempotent across maintenance cycles within a
-    // running process. After a restart the marker resets to 0, and what keeps the first pass from rewriting an
-    // already-coarse block is that a block is only rewritten when two of its samples share a (tag values, bucket),
-    // which a downsampled block never has: see irreducibleOn and downsampleBlocks (issue #11984). What this does not cover is a
-    // block that two passes both reached the same bucket of and that the merge of small blocks then put together after the
-    // restart, when the tiers are on grids that are not nested: only a persisted marker would (issue #12669).
-    long           downsampledGranularityMs;
+    // Coarsest granularity (ms) this block has already been downsampled to; 0 = raw / never downsampled. It makes downsampling
+    // idempotent, and keeps the merge of small blocks from putting blocks of different granularities together. Persisted in the
+    // "TSB5" record (issue #12669), so it survives a restart, an install of the file and a follower taking over as leader: before,
+    // a reload read every downsampled block as raw, the merge put two of them that reached the same bucket together, and a finer
+    // tier on a grid not nested in the coarse one folded the merged block and moved its rows a coarse bucket back for good. A
+    // constructor parameter, like blockId and for the same reason: every site that builds an entry says what it is, and the
+    // record written for the block is built from the same value. A block of an older record reads 0, and what keeps a pass from
+    // rewriting it when it is already coarse is that a block is only rewritten when two of its samples share a
+    // (tag values, bucket): see irreducibleOn and downsampleBlocks (issue #11984).
+    final long     downsampledGranularityMs;
+    // Whether the record of this block in the file is a "TSB5", carrying the marker above: what the version of the file says
+    final boolean  granularityOnDisk;
     // The grids this block was read against and found IRREDUCIBLE on: no two of its samples share a (tag values, bucket)
     // there, so a downsampling pass on such a grid has nothing to fold in it and leaves it alone. Several, because every tier
     // of a type has a grid of its own and a single verdict would be overwritten by each in turn, which reads the block again
-    // on every pass for all of them but one. In-memory only, like the marker above: a restart, or an install of the file,
+    // on every pass for all of them but one. In-memory only, unlike the marker above: a restart, or an install of the file,
     // loses them, and the next pass proves it again by reading the timestamps and tags of the block, which costs a read and
     // never a rewrite. Replaced as a whole, never changed in place. Written by proveBlocksIrreducible, under the directory READ
     // lock and before the rewrite window of the shard opens, and by the selection of prepareDownsample, under the READ lock too, and read
@@ -538,10 +564,10 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     volatile DownsampleGrid[] irreducibleOn = NO_GRIDS;
 
     /**
-     * {@code blockStartOffset} is a CONSTRUCTOR PARAMETER and not a field a caller may forget (#6360 item 3): every
-     * one of the three sites that builds an entry - {@code appendBlock}, {@code writeNewBlockToFile} and
-     * {@code loadDirectory} - knows the offset before it builds one, and the previous shape, where only the last of
-     * them assigned it afterwards, is exactly how two of the three came to hold zero.
+     * {@code blockStartOffset} (and {@code downsampledGranularityMs}, issue #12669) is a CONSTRUCTOR PARAMETER and not a field a
+     * caller may forget (#6360 item 3): every one of the three sites that builds an entry - {@code appendBlock},
+     * {@code writeNewBlockToFile} and {@code loadDirectory} - knows the offset before it builds one, and the previous shape, where
+     * only the last of them assigned it afterwards, is exactly how two of the three came to hold zero.
      * <p>
      * {@code crcValidated} starts FALSE for the same reason. A block this process wrote is byte-for-byte what it
      * computed the CRC over, so re-reading it buys nothing - but that shortcut is granted by
@@ -549,8 +575,10 @@ public class TimeSeriesSealedStore implements AutoCloseable {
      * record one cannot silently inherit the other.
      */
     BlockEntry(final long minTs, final long maxTs, final int sampleCount, final int columnCount, final BlockStats stats,
-        final long blockStartOffset, final long blockId) {
+        final long blockStartOffset, final long blockId, final long downsampledGranularityMs, final boolean granularityOnDisk) {
       this.blockId = blockId;
+      this.downsampledGranularityMs = downsampledGranularityMs;
+      this.granularityOnDisk = granularityOnDisk;
       this.minTimestamp = minTs;
       this.maxTimestamp = maxTs;
       this.sampleCount = sampleCount;
@@ -610,6 +638,9 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    * footprint of a whole type.
    */
   private final TimeSeriesDecodedColumnCache decodedColumnCache;
+
+  // See setDownsampledGranularityWritable
+  private volatile BooleanSupplier downsampledGranularityWritable = ALWAYS;
 
   /**
    * Opens a store whose decoded-column budget comes from the JVM-wide setting.
@@ -726,7 +757,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       // A SIMPLE8B column gets exact statistics (issue #9720): proven by the declared doubles, or computed from its values
       final BlockStats stats = withExactIntegralStats(new BlockStats(columnMins, columnMaxs, columnSums, columnCounts), compressedColumns);
       final long blockId = newBlockId();
-      final ByteBuffer metaBuf = blockMeta(sampleCount, minTs, maxTs, blockId, compressedColumns, stats,
+      // A raw block: never downsampled, so its record is TSB4, which a file of any older version may hold (issue #12669)
+      final ByteBuffer metaBuf = blockMeta(sampleCount, minTs, maxTs, blockId, 0L, compressedColumns, stats,
           buildTagMetadata(tagDistinctValues, colCount));
       final int metaSize = metaBuf.limit();
 
@@ -745,7 +777,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
       // #6360 item 3: the offset is given to the entry rather than patched onto it afterwards, so the entry
       // describes where its block is no matter which side of a restart wrote it.
-      final BlockEntry entry = new BlockEntry(minTs, maxTs, sampleCount, colCount, stats, blockStart, blockId);
+      final BlockEntry entry = new BlockEntry(minTs, maxTs, sampleCount, colCount, stats, blockStart, blockId, 0L, false);
       entry.tagDistinctValues = tagDistinctValues;
       // Write compressed column data
       for (int c = 0; c < colCount; c++) {
@@ -907,6 +939,13 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    */
   Iterator<Object[]> iterateRange(final BlockDirectorySnapshot directorySnapshot, final long fromTs, final long toTs,
       final int[] columnIndices, final TagFilter tagFilter, final FieldFilter fieldFilter, final AggregationMetrics metrics) {
+    return iterateRange(directorySnapshot, fromTs, toTs, columnIndices, tagFilter, fieldFilter, metrics, null);
+  }
+
+  /** Same as above, held to {@code account}, which may be {@code null}. */
+  Iterator<Object[]> iterateRange(final BlockDirectorySnapshot directorySnapshot, final long fromTs, final long toTs,
+      final int[] columnIndices, final TagFilter tagFilter, final FieldFilter fieldFilter, final AggregationMetrics metrics,
+      final TimeSeriesReadBounds.Account account) {
     final List<BlockEntry> blocks = directorySnapshot.blocks();
     return new Iterator<>() {
       private final ArrayList<Object[]> blockRows = new ArrayList<>();
@@ -916,6 +955,9 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       /** Moves to the next block that has a row in range; {@code false} once every block is spent. */
       private boolean fill() {
         while (position >= blockRows.size()) {
+          if (account != null)
+            // The rows of the block were all handed over
+            account.release();
           if (nextBlock >= blocks.size())
             return false;
           blockRows.clear();
@@ -924,7 +966,10 @@ public class TimeSeriesSealedStore implements AutoCloseable {
           final BlockDirectorySnapshot oneBlock = new BlockDirectorySnapshot(List.of(blocks.get(blockIdx)),
               directorySnapshot.firstIndex() + blockIdx, directorySnapshot.downsampleEpoch(), directorySnapshot.origin());
           try {
-            walkBlocks(oneBlock, fromTs, toTs, columnIndices, tagFilter, fieldFilter, metrics, blockRows::add, false);
+            walkBlocks(oneBlock, fromTs, toTs, columnIndices, tagFilter, fieldFilter, metrics, account == null ? blockRows::add : row -> {
+              account.add(row);
+              return blockRows.add(row);
+            }, false, account);
           } catch (final IOException e) {
             throw new DatabaseOperationException("Error reading sealed TimeSeries block from '" + getSealedFileName() + "'", e);
           }
@@ -985,7 +1030,14 @@ public class TimeSeriesSealedStore implements AutoCloseable {
   boolean forEachRow(final BlockDirectorySnapshot directorySnapshot, final long fromTs, final long toTs,
       final int[] columnIndices, final TagFilter tagFilter, final AggregationMetrics metrics,
       final TimeSeriesRowVisitor visitor) throws IOException {
-    return walkBlocks(directorySnapshot, fromTs, toTs, columnIndices, tagFilter, null, metrics, visitor, false);
+    return forEachRow(directorySnapshot, fromTs, toTs, columnIndices, tagFilter, metrics, visitor, null);
+  }
+
+  /** Same as above, held to {@code account}, which may be {@code null}. */
+  boolean forEachRow(final BlockDirectorySnapshot directorySnapshot, final long fromTs, final long toTs,
+      final int[] columnIndices, final TagFilter tagFilter, final AggregationMetrics metrics,
+      final TimeSeriesRowVisitor visitor, final TimeSeriesReadBounds.Account account) throws IOException {
+    return walkBlocks(directorySnapshot, fromTs, toTs, columnIndices, tagFilter, null, metrics, visitor, false, account);
   }
 
   /**
@@ -1187,9 +1239,15 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    * {@link #forEachRow(BlockDirectorySnapshot, long, long, int[], TagFilter, AggregationMetrics, TimeSeriesRowVisitor)} gives.
    */
   boolean forEachTagCombination(final BlockDirectorySnapshot directorySnapshot, final long fromTs, final long toTs,
-      final int[] columnIndices, final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor)
-      throws IOException {
-    return walkBlocks(directorySnapshot, fromTs, toTs, columnIndices, null, null, metrics, visitor, true);
+      final int[] columnIndices, final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor) throws IOException {
+    return forEachTagCombination(directorySnapshot, fromTs, toTs, columnIndices, metrics, visitor, null);
+  }
+
+  /** Same as above, held to {@code account}, which may be {@code null}. */
+  boolean forEachTagCombination(final BlockDirectorySnapshot directorySnapshot, final long fromTs, final long toTs,
+      final int[] columnIndices, final AggregationMetrics metrics, final TimeSeriesRowVisitor visitor,
+      final TimeSeriesReadBounds.Account account) throws IOException {
+    return walkBlocks(directorySnapshot, fromTs, toTs, columnIndices, null, null, metrics, visitor, true, account);
   }
 
   /**
@@ -1210,7 +1268,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    */
   private boolean walkBlocks(final BlockDirectorySnapshot directorySnapshot, final long fromTs, final long toTs,
       final int[] columnIndices, final TagFilter tagFilter, final FieldFilter fieldFilter, final AggregationMetrics metrics,
-      final TimeSeriesRowVisitor visitor, final boolean combinationsOnly) throws IOException {
+      final TimeSeriesRowVisitor visitor, final boolean combinationsOnly, final TimeSeriesReadBounds.Account account)
+      throws IOException {
     final List<BlockEntry> snapshot = directorySnapshot.blocks();
     final WalkOrigin origin = directorySnapshot.origin();
     final int dirSize = snapshot.size();
@@ -1240,6 +1299,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     // searches snapshotBlockDirectory ran under the lock. The two bound tests below are kept because a block at
     // either end of that run can still be out of range on the OTHER bound.
     for (int blockIdx = 0; blockIdx < dirSize; blockIdx++) {
+      if (account != null)
+        account.check();
       final BlockEntry entry = snapshot.get(blockIdx);
 
       // Blocks are sorted, so if minTs > toTs all remaining are past range
@@ -1397,6 +1458,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
         final int selectedCount = FieldFilter.select(fieldFilter.getConditions(), fieldCols, start, end, selectedRows);
         for (int s = 0; s < selectedCount; s++) {
           final int i = selectedRows[s];
+          if (account != null)
+            account.tick(1);
           if (rowFilter != null && !rowFilter.get(i))
             continue;
           final Object[] row = new Object[resultCols];
@@ -1420,6 +1483,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
       final int resultCols = decompCols.length + 1;
       for (int i = start; i < end; i++) {
+        if (account != null)
+          account.tick(1);
         // A merged block read in part: the rows that came from blocks this walk already emitted are not handed over twice
         if (rowFilter != null && !rowFilter.get(i))
           continue;
@@ -1625,9 +1690,12 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    * @param metrics           optional counters, may be {@code null}. A block answered from its directory entry is
    *                          counted as a SKIPPED block, because it is not decompressed; a block that had to be
    *                          read counts as a slow-path block plus its rows
+   * @param account           checked block by block, may be {@code null}
+   * @param kept              where the values added to {@code out} are charged, may be {@code null}
    */
   void collectDistinctTagValues(final int schemaColumnIndex, final int nonTsColumnIndex, final long fromTs,
-      final long toTs, final Set<String> out, final AggregationMetrics metrics) throws IOException {
+      final long toTs, final Set<String> out, final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account,
+      final TimeSeriesReadBounds.Account kept) throws IOException {
     directoryLock.readLock().lock();
     try {
       final boolean declarationIsExact = declaredDistinctValuesAreExact(columns.get(schemaColumnIndex));
@@ -1635,6 +1703,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       final int[] projection = { nonTsColumnIndex };
 
       for (final BlockEntry entry : blockDirectory) {
+        if (account != null)
+          account.check();
         // Outside the range entirely: the directory entry alone settles it, so the block is neither read nor
         // declared from (issue #7709).
         if (entry.maxTimestamp < fromTs || entry.minTimestamp > toTs) {
@@ -1653,7 +1723,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
         if (declared != null) {
           // The whole point of issue #7660: O(cardinality) off the directory entry, with no file read and no decode.
-          Collections.addAll(out, declared);
+          for (final String value : declared)
+            TimeSeriesShard.addDistinct(value, out, kept);
           if (metrics != null)
             metrics.addSkippedBlock();
           continue;
@@ -1682,7 +1753,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
         for (int i = from; i < to; i++) {
           final Object value = decompressed[0][i];
           if (value != null)
-            out.add(value.toString());
+            TimeSeriesShard.addDistinct(value.toString(), out, kept);
         }
         if (metrics != null) {
           metrics.addSlowPathBlock();
@@ -1743,6 +1814,16 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    */
   public List<Object[]> scanRangeDescending(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final int limit, final AggregationMetrics metrics) throws IOException {
+    return scanRangeDescending(fromTs, toTs, columnIndices, tagFilter, limit, metrics, null);
+  }
+
+  /**
+   * Same as above, with every row it holds added to {@code account} as it is read.
+   *
+   * @param account may be {@code null}, which charges nothing and never ends the scan
+   */
+  List<Object[]> scanRangeDescending(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final int limit, final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account) throws IOException {
     final int need = limit > 0 ? limit : Integer.MAX_VALUE;
 
     directoryLock.readLock().lock();
@@ -1785,6 +1866,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
         if (results.size() >= need && runningMax[blockIdx] < cutoffTs)
           break;
 
+        if (account != null)
+          account.check();
         final BlockEntry entry = blockDirectory.get(blockIdx);
 
         if (entry.maxTimestamp < fromTs || entry.minTimestamp > toTs)
@@ -1837,19 +1920,22 @@ public class TimeSeriesSealedStore implements AutoCloseable {
           row[0] = ts[i];
           for (int c = 0; c < rawCols.length; c++)
             row[c + 1] = rawCols[c].valueAt(i);
-          results.add(projection.narrow(row));
+          final Object[] narrowed = projection.narrow(row);
+          if (account != null)
+            account.add(narrowed);
+          results.add(narrowed);
           taken++;
         }
         if (metrics != null)
           metrics.addMaterializedRows(taken);
 
         if (results.size() >= need) {
-          trimToDescendingLimit(results, need);
+          trimToDescendingLimit(results, need, account);
           cutoffTs = (long) results.getLast()[0];
         }
       }
 
-      trimToDescendingLimit(results, need);
+      trimToDescendingLimit(results, need, account);
       return results;
     } finally {
       directoryLock.readLock().unlock();
@@ -1883,6 +1969,16 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    */
   public List<Object[]> scanRangeAscending(final long fromTs, final long toTs, final int[] columnIndices,
       final TagFilter tagFilter, final int limit, final AggregationMetrics metrics) throws IOException {
+    return scanRangeAscending(fromTs, toTs, columnIndices, tagFilter, limit, metrics, null);
+  }
+
+  /**
+   * Same as above, with every row it holds added to {@code account} as it is read.
+   *
+   * @param account may be {@code null}, which charges nothing and never ends the scan
+   */
+  List<Object[]> scanRangeAscending(final long fromTs, final long toTs, final int[] columnIndices, final TagFilter tagFilter,
+      final int limit, final AggregationMetrics metrics, final TimeSeriesReadBounds.Account account) throws IOException {
     final int need = limit > 0 ? limit : Integer.MAX_VALUE;
 
     directoryLock.readLock().lock();
@@ -1905,6 +2001,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       long cutoffTs = Long.MAX_VALUE;
 
       for (int blockIdx = startBlockIdx; blockIdx < dirSize; blockIdx++) {
+        if (account != null)
+          account.check();
         final BlockEntry entry = blockDirectory.get(blockIdx);
 
         // Early termination: blocks are ordered by ascending minTimestamp, so once a block starts after the
@@ -1962,19 +2060,22 @@ public class TimeSeriesSealedStore implements AutoCloseable {
           row[0] = ts[i];
           for (int c = 0; c < rawCols.length; c++)
             row[c + 1] = rawCols[c].valueAt(i);
-          results.add(projection.narrow(row));
+          final Object[] narrowed = projection.narrow(row);
+          if (account != null)
+            account.add(narrowed);
+          results.add(narrowed);
           taken++;
         }
         if (metrics != null)
           metrics.addMaterializedRows(taken);
 
         if (results.size() >= need) {
-          trimToAscendingLimit(results, need);
+          trimToAscendingLimit(results, need, account);
           cutoffTs = (long) results.getLast()[0];
         }
       }
 
-      trimToAscendingLimit(results, need);
+      trimToAscendingLimit(results, need, account);
       return results;
     } finally {
       directoryLock.readLock().unlock();
@@ -1985,7 +2086,14 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    * Sorts the rows by ascending timestamp and drops everything past {@code need}.
    */
   static void trimToAscendingLimit(final List<Object[]> rows, final int need) {
+    trimToAscendingLimit(rows, need, null);
+  }
+
+  /** Same as above, giving back to {@code account}, which may be {@code null}, what the rows it removes were charged. */
+  static void trimToAscendingLimit(final List<Object[]> rows, final int need, final TimeSeriesReadBounds.Account account) {
     rows.sort(Comparator.comparingLong(row -> (long) row[0]));
+    if (account != null)
+      account.drop(rows.size() - need);
     while (rows.size() > need)
       rows.removeLast();
   }
@@ -1994,7 +2102,14 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    * Sorts the rows by descending timestamp and drops everything past {@code need}.
    */
   static void trimToDescendingLimit(final List<Object[]> rows, final int need) {
+    trimToDescendingLimit(rows, need, null);
+  }
+
+  /** Same as above, giving back to {@code account}, which may be {@code null}, what the rows it removes were charged. */
+  static void trimToDescendingLimit(final List<Object[]> rows, final int need, final TimeSeriesReadBounds.Account account) {
     rows.sort((a, b) -> Long.compare((long) b[0], (long) a[0]));
+    if (account != null)
+      account.drop(rows.size() - need);
     while (rows.size() > need)
       rows.removeLast();
   }
@@ -2139,12 +2254,15 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
     final boolean bucketed = bucketIntervalMs > 0;
     final long singleBucketTs = TimeSeriesEngine.singleBucketAnchor(fromTs);
+    final TimeSeriesReadBounds.Account account = result.getReadAccount();
 
     // Hold the read lock for the entire scan including file I/O to prevent stale offsets
     // after atomic file replacement by concurrent writers (truncate/downsample).
     directoryLock.readLock().lock();
     try {
       for (final BlockEntry entry : blockDirectory) {
+        if (account != null)
+          account.check();
         if (result.isOverBucketCeiling())
           // The answer already carries more buckets than the caller will accept, so every remaining block is
           // work whose only possible outcome is a refusal (issue #7724). Asked once per block rather than once
@@ -2322,6 +2440,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
             // pass to count them.
             Arrays.fill(presentBySchemaCol, -1);
             for (int r = 0; r < reqCount; r++) {
+              if (account != null)
+                account.tick(segLen);
               if (isCount[r]) {
                 result.accumulateSingleStat(bucketTs, r, segLen, segLen);
               } else if (exact[r]) {
@@ -2365,6 +2485,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       final List<MultiColumnAggregationRequest> requests, final long bucketIntervalMs, final long bucketOffsetMs, final long singleBucketTs,
       final MultiColumnAggregationResult result) {
     final int reqCount = requests.size();
+    final TimeSeriesReadBounds.Account account = result.getReadAccount();
     final long[] exactOut = new long[2];
     int segStart = 0;
     while (segStart < count) {
@@ -2382,6 +2503,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       }
 
       for (int r = 0; r < reqCount; r++) {
+        if (account != null)
+          account.tick(segEnd - segStart);
         if (isCount[r]) {
           result.accumulateSingleStat(bucketTs, r, segEnd - segStart, segEnd - segStart);
           continue;
@@ -2597,10 +2720,13 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     final long singleBucketTs = TimeSeriesEngine.singleBucketAnchor(fromTs);
     final List<FieldFilter.Condition> fieldConditions = fieldFilter != null ? fieldFilter.getConditions() : null;
     int[] selected = null;
+    final TimeSeriesReadBounds.Account account = result.getReadAccount();
 
     directoryLock.readLock().lock();
     try {
       for (final BlockEntry entry : blockDirectory) {
+        if (account != null)
+          account.check();
         if (result.isOverBucketCeiling())
           break;
 
@@ -2730,6 +2856,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
           final int i = rowFieldFilter ? selected[k] : rangeStart + k;
           if (needRowTagFilter && !tagRowMatches[i])
             continue;
+          if (account != null)
+            account.tick(reqCount);
 
           MultiColumnAggregationResult group;
           if (groupCount == 1) {
@@ -4377,9 +4505,9 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       }
     }
 
+    // every block of a run has the same marker (planMergeGroups), and the merged block keeps it
     final BlockEntry merged = writeNewBlockToFile(tempFile, total, ts[0], ts[total - 1], compressedCols, stats.build(), colCount,
-        tagDistinctValues, newBlockId());
-    merged.downsampledGranularityMs = run.getFirst().downsampledGranularityMs;
+        tagDistinctValues, newBlockId(), run.getFirst().downsampledGranularityMs);
     target.add(merged);
     recordMergeLink(links, merged, run, order);
     return true;
@@ -4506,6 +4634,12 @@ public class TimeSeriesSealedStore implements AutoCloseable {
         this::readCheckedColumns);
 
     refuseSwapOfClosedStore();
+    try {
+      stampTempFile(tempPath, newDirectory);
+    } catch (final IOException | RuntimeException e) {
+      deleteTempFileIfExists();
+      throw e;
+    }
 
     // Atomic file swap: close handles first (required on Windows), then atomically replace.
     // If the move fails, reopen the original file so the store remains usable.
@@ -4604,10 +4738,10 @@ public class TimeSeriesSealedStore implements AutoCloseable {
             final int b = spec.idx();
             final long[] meta = newBlocks.meta(b);
             final NewBlock block = newBlocks.build(b);
+            // Marked with the granularity it was downsampled to, in its record too, so future cycles at the same (or finer)
+            // granularity skip it, after a restart as well (issue #12669)
             final BlockEntry entry = writeNewBlockToFile(tempFile, (int) meta[2], meta[0], meta[1], block.compressed(), block.stats(),
-                colCount, block.tagDistinctValues(), newBlockId());
-            // Mark the freshly downsampled block so future cycles at the same (or finer) granularity skip it.
-            entry.downsampledGranularityMs = block.granularityMs();
+                colCount, block.tagDistinctValues(), newBlockId(), block.granularityMs());
             newDirectory.add(entry);
             if (written != null)
               written[b] = entry;
@@ -4650,19 +4784,23 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       final byte[][] compressedCols, final int colCount) throws IOException {
     final BlockEntry newEntry = writeNewBlockToFile(tempFile, oldEntry.sampleCount, oldEntry.minTimestamp,
         oldEntry.maxTimestamp, compressedCols, blockStatsOf(oldEntry, compressedCols), colCount,
-        oldEntry.tagDistinctValues, oldEntry.blockId);
-    // Preserve the in-memory downsampling marker across the file rewrite so idempotency survives compaction. So does the
-    // verdict that the block cannot be reduced: the samples are the same, and losing it would have the next pass read the
+        oldEntry.tagDistinctValues, oldEntry.blockId, oldEntry.downsampledGranularityMs);
+    // The downsampling marker is carried into the record above, so idempotency survives the rewrite (and a restart after it). So
+    // does the verdict that the block cannot be reduced: the samples are the same, and losing it would have the next pass read the
     // whole history again to prove it (issue #11984).
-    newEntry.downsampledGranularityMs = oldEntry.downsampledGranularityMs;
     newEntry.irreducibleOn = oldEntry.irreducibleOn;
     return newEntry;
   }
 
   /**
-   * The metadata record of a block in the current ("TSB4") layout, flipped and ready to write: magic, timestamps, sample count,
-   * identity, column sizes, the statistics of every numeric column - exact longs for a SIMPLE8B one, doubles for a GORILLA_XOR
-   * one - and the tag metadata. The one writer of the record, shared by {@link #appendBlock} and {@link #writeNewBlockToFile}.
+   * The metadata record of a block in the current layout, flipped and ready to write: magic, timestamps, sample count,
+   * identity, the granularity the block was downsampled to, column sizes, the statistics of every numeric column - exact longs for
+   * a SIMPLE8B one, doubles for a GORILLA_XOR one - and the tag metadata. The one writer of the record, shared by
+   * {@link #appendBlock} and {@link #writeNewBlockToFile}.
+   * <p>
+   * A block given a granularity is written "TSB5", which carries it (issue #12669); one given 0, a raw block or a downsampled one
+   * whose marker the peers of the cluster could not all read, is written "TSB4", the same record without it. So the layout a raw block takes is the one every build since version 3 reads, and
+   * {@link #appendBlock}, which writes into the file as it stands (a file of an older version included), never writes a TSB5.
    * <p>
    * Which columns carry statistics is keyed off the codec ({@link #hasNumericStats}), never off the VALUE of the declared
    * minimum: a NaN minimum is a legitimate declaration ("this column holds no real sample", the absent marker of issue #7043),
@@ -4670,7 +4808,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    * following column's statistics onto the wrong column.
    */
   private ByteBuffer blockMeta(final int sampleCount, final long minTs, final long maxTs, final long blockId,
-      final byte[][] compressedCols, final BlockStats stats, final byte[] tagMeta) {
+      final long downsampledGranularityMs, final byte[][] compressedCols, final BlockStats stats, final byte[] tagMeta) {
     final int colCount = columns.size();
     int numericColCount = 0;
     int statsBytes = 0;
@@ -4680,13 +4818,17 @@ public class TimeSeriesSealedStore implements AutoCloseable {
         statsBytes += columns.get(c).storesExactIntegers() ? INTEGRAL_STATS_BYTES : STATS_BYTES;
       }
 
-    final int metaSize = 4 + 8 + 8 + 4 + BLOCK_ID_BYTES + 4 * colCount + 4 + statsBytes + tagMeta.length;
+    final boolean downsampled = downsampledGranularityMs != 0L;
+    final int metaSize = 4 + 8 + 8 + 4 + BLOCK_ID_BYTES + (downsampled ? GRANULARITY_BYTES : 0) + 4 * colCount + 4 + statsBytes
+        + tagMeta.length;
     final ByteBuffer metaBuf = ByteBuffer.allocate(metaSize);
-    metaBuf.putInt(BLOCK_MAGIC_VALUE_V4);
+    metaBuf.putInt(downsampled ? BLOCK_MAGIC_VALUE_V5 : BLOCK_MAGIC_VALUE_V4);
     metaBuf.putLong(minTs);
     metaBuf.putLong(maxTs);
     metaBuf.putInt(sampleCount);
     metaBuf.putLong(blockId);
+    if (downsampled)
+      metaBuf.putLong(downsampledGranularityMs);
     for (final byte[] col : compressedCols)
       metaBuf.putInt(col.length);
     metaBuf.putInt(numericColCount);
@@ -4876,10 +5018,14 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    */
   private BlockEntry writeNewBlockToFile(final RandomAccessFile tempFile, final int sampleCount,
       final long minTs, final long maxTs, final byte[][] compressedCols, final BlockStats stats,
-      final int colCount, final String[][] tagDistinctValues, final long blockId) throws IOException {
+      final int colCount, final String[][] tagDistinctValues, final long blockId, final long downsampledGranularityMs)
+      throws IOException {
 
     final BlockStats exactStats = withExactIntegralStats(stats, compressedCols);
-    final ByteBuffer metaBuf = blockMeta(sampleCount, minTs, maxTs, blockId, compressedCols, exactStats,
+    // Asked once per block: the record and the entry that describes it have to say the same
+    final boolean granularityOnDisk = downsampledGranularityMs != 0L && downsampledGranularityWritable.getAsBoolean();
+    final ByteBuffer metaBuf = blockMeta(sampleCount, minTs, maxTs, blockId, granularityOnDisk ? downsampledGranularityMs : 0L,
+        compressedCols, exactStats,
         buildTagMetadata(tagDistinctValues, colCount));
     final int metaSize = metaBuf.limit();
 
@@ -4895,7 +5041,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
     // #6360 item 3: the temp file becomes the live file by an atomic move, so an offset into it is the offset the
     // block will have - exactly as the column offsets set below already are.
-    final BlockEntry newEntry = new BlockEntry(minTs, maxTs, sampleCount, colCount, exactStats, blockStart, blockId);
+    final BlockEntry newEntry = new BlockEntry(minTs, maxTs, sampleCount, colCount, exactStats, blockStart, blockId,
+        downsampledGranularityMs, granularityOnDisk);
     newEntry.tagDistinctValues = tagDistinctValues;
     for (int c = 0; c < colCount; c++) {
       newEntry.columnOffsets[c] = dataOffset;
@@ -4974,9 +5121,10 @@ public class TimeSeriesSealedStore implements AutoCloseable {
         } else {
           final int b = spec.idx();
           final long[] meta = newMeta.get(b);
+          // a block a compaction seals is raw
           entry = writeNewBlockToFile(tempFile, (int) meta[2], meta[0], meta[1],
               newCompressed.get(b), newStats.get(b), colCount,
-              newTagDistinctValues != null ? newTagDistinctValues.get(b) : null, newBlockId());
+              newTagDistinctValues != null ? newTagDistinctValues.get(b) : null, newBlockId(), 0L);
         }
         newDirectory.add(entry);
       }
@@ -5032,6 +5180,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     directoryLock.writeLock().lock();
     try {
       refuseSwapOfClosedStore();
+      stampTempFile(tempPath, newBlockDirectory);
 
       // Atomic file swap: close handles first (required on Windows), then atomically replace.
       // If the move fails, reopen the original file so the store remains usable.
@@ -5135,7 +5284,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
         final long[] meta = newMeta.get(b);
         final BlockEntry entry = writeNewBlockToFile(tempFile, (int) meta[2], meta[0], meta[1],
             newCompressed.get(b), newStats.get(b), colCount,
-            newTagDV != null ? newTagDV.get(b) : null, newBlockId());
+            newTagDV != null ? newTagDV.get(b) : null, newBlockId(), 0L);
         directory.add(entry);
         if (meta[0] < curGlobalMin)
           curGlobalMin = meta[0];
@@ -5308,6 +5457,12 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       }
 
       refuseSwapOfClosedStore();
+      try {
+        stampTempFile(tempPath, newDirectory);
+      } catch (final IOException | RuntimeException e) {
+        deleteTempFileIfExists();
+        throw e;
+      }
 
       // Atomic file swap: close handles first (required on Windows), then atomically replace.
       // If the move fails, reopen the original file so the store remains usable.
@@ -5906,7 +6061,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
   private static boolean isBlockMagic(final int magic) {
     return magic == BLOCK_MAGIC_VALUE || magic == BLOCK_MAGIC_VALUE_V2 || magic == BLOCK_MAGIC_VALUE_V3
-        || magic == BLOCK_MAGIC_VALUE_V4;
+        || magic == BLOCK_MAGIC_VALUE_V4 || magic == BLOCK_MAGIC_VALUE_V5;
   }
 
   /**
@@ -6746,10 +6901,13 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     writeHeader(ownedHeader(columns.size(), 0, Long.MAX_VALUE, Long.MIN_VALUE), true);
   }
 
-  /** The header of a file this store writes whole: the current version, and its owner (issue #11274). */
+  /**
+   * The header of a file this store writes whole, and its owner (issue #11274). It holds no block yet: {@link #rewriteHeader} stamps
+   * the version its blocks ask for once they are written.
+   */
   private ByteBuffer ownedHeader(final int colCount, final int blockCount, final long minTs, final long maxTs) {
     final ByteBuffer buf = ByteBuffer.allocate(HEADER_SIZE);
-    putSharedHeader(buf, CURRENT_VERSION, colCount, blockCount, minTs, maxTs);
+    putSharedHeader(buf, OWNED_HEADER_VERSION, colCount, blockCount, minTs, maxTs);
     buf.putLong(owner);
     buf.flip();
     return buf;
@@ -6797,7 +6955,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
   /**
    * Rewrites the shared part of the header in the layout of the file on disk, whichever path put it there (issue #11274): a rewrite of
-   * the whole file swaps in a version-4 file, whose owner is left as written, and the header of an older file, whose blocks start
+   * the whole file swaps in a file whose owner is left as written, stamped 5 only when a block of it is a TSB5, and the header of an older file, whose blocks start
    * right after its 27 bytes, can only be stamped with the last version of that layout.
    */
   private void rewriteHeaderOnce() throws IOException {
@@ -6805,10 +6963,68 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     readExactly(indexChannel, versionBuf, 4, "the header version");
     final int onDisk = versionBuf.get(0) & 0xFF;
     final ByteBuffer buf = ByteBuffer.allocate(LEGACY_HEADER_SIZE);
-    putSharedHeader(buf, onDisk >= OWNED_HEADER_VERSION ? CURRENT_VERSION : LAST_UNOWNED_VERSION, columns.size(), blockDirectory.size(),
+    putSharedHeader(buf, onDisk >= OWNED_HEADER_VERSION ? ownedVersion(blockDirectory) : LAST_UNOWNED_VERSION, columns.size(), blockDirectory.size(),
         globalMinTs, globalMaxTs);
     buf.flip();
     writeHeaderOnce(buf, false);
+  }
+
+  /**
+   * Writes the final header of a rewritten file, whose blocks are {@code directory}, and forces the file to disk, BEFORE it is moved
+   * over the live one (issue #12669). The placeholder {@link #openTempFileForRewrite} wrote says version 4: a file installed with it,
+   * because the header write that follows the move failed or the process died before it, would hold TSB5 blocks an older build does not
+   * expect, and that build ends its directory scan at the first of them without an error.
+   */
+  private void stampTempFile(final String tempPath, final List<BlockEntry> directory) throws IOException {
+    // "rw" would create a file that is gone, and the move would then install it as an empty store
+    if (!new File(tempPath).isFile())
+      throw new NoSuchFileException(tempPath);
+
+    long minTs = Long.MAX_VALUE;
+    long maxTs = Long.MIN_VALUE;
+    for (final BlockEntry block : directory) {
+      minTs = Math.min(minTs, block.minTimestamp);
+      maxTs = Math.max(maxTs, block.maxTimestamp);
+    }
+    final ByteBuffer buf = ByteBuffer.allocate(LEGACY_HEADER_SIZE);
+    putSharedHeader(buf, ownedVersion(directory), columns.size(), directory.size(), minTs, maxTs);
+    buf.flip();
+    try (final RandomAccessFile tempFile = openTempFile(tempPath)) {
+      final FileChannel channel = channelOf(tempFile);
+      FileUtils.writeFully(channel, buf, 0);
+      FileUtils.force(channel, false);
+    }
+  }
+
+  /** The version of a file with the owner in its header: the lowest one a build has to know to read every block of it. */
+  private static int ownedVersion(final List<BlockEntry> directory) {
+    return holdsGranularityRecord(directory) ? CURRENT_VERSION : OWNED_HEADER_VERSION;
+  }
+
+  private static boolean holdsGranularityRecord(final List<BlockEntry> directory) {
+    for (final BlockEntry block : directory)
+      if (block.granularityOnDisk)
+        return true;
+    return false;
+  }
+
+  /**
+   * Whether a rewritten file whose blocks are {@code directory} may still be installed and shipped: false when it holds a TSB5 block
+   * and a peer that does not read it has shown up since the block was written (issue #12669). A rewrite prepared without holding a lock
+   * can take long, so it asks again right before the install, and is dropped on a no: the next one writes TSB4. May ask the peers over
+   * the network, so not to be called holding a lock the readers of the shard wait for.
+   */
+  boolean isReadByEveryPeer(final List<BlockEntry> directory) {
+    return !holdsGranularityRecord(directory) || downsampledGranularityWritable.getAsBoolean();
+  }
+
+  /**
+   * Sets who says whether a downsampled block may record its granularity, in the "TSB5" record of issue #12669. {@code null}, as well
+   * as a store never told, allows it. A replicated database answers no until every peer advertised that it reads the record: the file
+   * is shipped to them as it is. Asked for each downsampled block a rewrite writes.
+   */
+  void setDownsampledGranularityWritable(final BooleanSupplier writable) {
+    downsampledGranularityWritable = writable != null ? writable : ALWAYS;
   }
 
   /**
@@ -6940,13 +7156,13 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     long pos = headerSizeOf(version);
 
     // magic + minTs + maxTs + sampleCount + colSizes: what every generation of the record carries. A TSB3 block
-    // (issue #8043) carries BLOCK_ID_BYTES more, between the sample count and the column sizes, and the magic is
-    // the first thing read - so one positional read asks for the larger of the two and the magic then says how
-    // much of it belongs to this block's header.
+    // (issue #8043) carries BLOCK_ID_BYTES more, between the sample count and the column sizes, a TSB5 block (issue #12669)
+    // GRANULARITY_BYTES more after them, and the magic is the first thing read - so one positional read asks for the largest
+    // of them and the magic then says how much of it belongs to this block's header.
     final int shortestBaseMetaSize = 4 + 8 + 8 + 4 + 4 * colCount;
 
     while (pos + shortestBaseMetaSize <= fileLength) {
-      final int readSize = (int) Math.min(shortestBaseMetaSize + (long) BLOCK_ID_BYTES, fileLength - pos);
+      final int readSize = (int) Math.min(shortestBaseMetaSize + (long) BLOCK_ID_BYTES + GRANULARITY_BYTES, fileLength - pos);
       final ByteBuffer metaBuf = ByteBuffer.allocate(readSize);
       // Every read of the scan loops until the buffer is full or the file ends (issue #9640): a short count is then
       // the unfinished tail of an interrupted write, never a read that merely came back short - taking one of those
@@ -6962,12 +7178,15 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       final boolean legacyStats = blockMagic == BLOCK_MAGIC_VALUE;
       final int statsBytes = legacyStats ? LEGACY_STATS_BYTES : STATS_BYTES;
       // ... and whether the record carries the block's own identity (issue #8043).
-      final boolean carriesBlockId = blockMagic == BLOCK_MAGIC_VALUE_V3 || blockMagic == BLOCK_MAGIC_VALUE_V4;
+      final boolean carriesBlockId =
+          blockMagic == BLOCK_MAGIC_VALUE_V3 || blockMagic == BLOCK_MAGIC_VALUE_V4 || blockMagic == BLOCK_MAGIC_VALUE_V5;
       // ... and whether a SIMPLE8B column's statistics are exact longs (issue #9720).
-      final boolean exactIntegralStats = blockMagic == BLOCK_MAGIC_VALUE_V4;
-      final int baseMetaSize = shortestBaseMetaSize + (carriesBlockId ? BLOCK_ID_BYTES : 0);
+      final boolean exactIntegralStats = blockMagic == BLOCK_MAGIC_VALUE_V4 || blockMagic == BLOCK_MAGIC_VALUE_V5;
+      // ... and whether the record says what the block was downsampled to (issue #12669).
+      final boolean carriesGranularity = blockMagic == BLOCK_MAGIC_VALUE_V5;
+      final int baseMetaSize = shortestBaseMetaSize + (carriesBlockId ? BLOCK_ID_BYTES : 0) + (carriesGranularity ? GRANULARITY_BYTES : 0);
       if (readSize < baseMetaSize)
-        break; // a TSB3 record the file ends in the middle of: the same unfinished write a short read means
+        break; // a TSB3 or TSB5 record the file ends in the middle of: the same unfinished write a short read means
 
       final long minTs = metaBuf.getLong();
       final long maxTs = metaBuf.getLong();
@@ -6975,6 +7194,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       // Read here because the record puts it here, kept until the column sizes are in: a file written before
       // #8043 records no identity and the one derived for it takes them as an input (see legacyBlockId).
       final long persistedBlockId = carriesBlockId ? metaBuf.getLong() : BlockEntry.NO_BLOCK_ID;
+      // A block of an older record was never downsampled as far as the file knows: 0, as every block read before issue #12669
+      final long downsampledGranularityMs = carriesGranularity ? metaBuf.getLong() : 0L;
 
       final int[] colSizes = new int[colCount];
       for (int c = 0; c < colCount; c++)
@@ -7099,7 +7320,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
         }
       }
 
-      final BlockEntry entry = new BlockEntry(minTs, maxTs, sampleCount, colCount, stats.build(), pos, blockId);
+      final BlockEntry entry = new BlockEntry(minTs, maxTs, sampleCount, colCount, stats.build(), pos, blockId,
+          downsampledGranularityMs, carriesGranularity);
       entry.tagDistinctValues = blockTagDistinctValues;
       long dataPos = tagEndPos;
       for (int c = 0; c < colCount; c++) {

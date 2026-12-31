@@ -23,7 +23,10 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.TransactionException;
+import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
@@ -37,14 +40,17 @@ import org.junit.jupiter.api.Timeout;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.channels.ClosedByInterruptException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -210,6 +216,41 @@ class PendingIndexRebuildsTest extends TestHelper {
     assertThat(localSchema().getPendingIndexRebuilds()).isEmpty();
   }
 
+  /**
+   * A definition marked as failed is reported with a SEVERE line the first time this process sees it, and only at FINE by the next runs
+   * (each election of a leader, each open), which would otherwise repeat the same SEVERE line every time.
+   */
+  @Test
+  void aFailedDefinitionIsLoggedSevereOncePerProcess() {
+    docWithTwoIndexes();
+    // a key of its own, so no other test of this process logged the same failure before
+    final String key = "k-" + UUID.randomUUID();
+    database.transaction(() -> database.command("sql", "INSERT INTO Doc SET k = ?, v = 'x'", key));
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+    database.transaction(() -> database.command("sql", "INSERT INTO Doc SET k = ?, v = 'z'", key));
+    assertThat(schema.rebuildPendingIndexes(definition -> true)).isNotNull();
+    assertThat(schema.getPendingIndexRebuild("Doc[k]").failure()).isNotNull();
+
+    final List<String> logged = new CopyOnWriteArrayList<>();
+    final Logger original = LogManager.instance().getLogger();
+    LogManager.instance().setLogger(capturing(original, logged));
+    try {
+      schema.rebuildPendingIndexesAsLeader(definition -> true);
+      schema.rebuildPendingIndexesAsLeader(definition -> true);
+      database.close();
+      database = factory.open();
+      localSchema().rebuildPendingIndexesAsLeader(definition -> true);
+    } finally {
+      LogManager.instance().setLogger(original);
+    }
+
+    final List<String> reports = logged.stream().filter(line -> line.contains("is not tried again") && line.contains("Doc[k]")).toList();
+    assertThat(reports).as("one report per run").hasSize(4);
+    assertThat(reports.stream().filter(line -> line.startsWith("SEVERE "))).as("SEVERE the first time only").hasSize(1);
+    assertThat(reports.stream().filter(line -> line.startsWith("FINE "))).as("FINE afterwards").hasSize(3);
+  }
+
   @Test
   void aFailedRebuildIsMarkedAndNotTriedAgain() {
     docWithTwoIndexes();
@@ -259,6 +300,75 @@ class PendingIndexRebuildsTest extends TestHelper {
     assertThat(schema.rebuildPendingIndexes(definition -> true)).isNull();
     assertThat(schema.getPendingIndexRebuilds()).isEmpty();
     assertThat(schema.getType("Doc").getAllIndexes(false)).hasSize(2);
+  }
+
+  /**
+   * A transaction block that committed part of its work reports a retryable refusal as a {@link TransactionException} carrying it as
+   * a SUPPRESSED exception, not as its cause: how the build of an index on a leader that is stopping fails. The definition stays
+   * unmarked, for the next leader to build.
+   */
+  @Test
+  void aRetryableFailureSuppressedByAPartialCommitIsNotMarked() {
+    docWithTwoIndexes();
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD, point -> {
+      final TransactionException partial = new TransactionException("Transaction block committed part of its work before failing");
+      partial.addSuppressed(new NeedRetryException("Raft transaction broker is not available (server may be stopping)"));
+      throw new SchemaException("Error on creating index", partial);
+    });
+    final RuntimeException failure = schema.rebuildPendingIndexes(definition -> true);
+    FailPoints.disarmAll();
+
+    assertThat(failure).isInstanceOf(SchemaException.class);
+    assertThat(schema.getPendingIndexRebuilds()).hasSize(2).extracting(PendingIndexRebuild::failure).containsOnlyNulls();
+
+    assertThat(schema.rebuildPendingIndexes(definition -> true)).isNull();
+    assertThat(schema.getPendingIndexRebuilds()).isEmpty();
+  }
+
+  /**
+   * A build interrupted by the shutdown of the node that runs it: whatever it fails with (the interrupt in the chain, a channel closed
+   * by it, or a generic error while the thread is interrupted), the definition stays unmarked, for the next leader or open to build. A
+   * FAILED mark would need an operator's REBUILD INDEX.
+   */
+  @Test
+  void aBuildInterruptedByAShutdownIsNotMarked() {
+    docWithTwoIndexes();
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+
+    assertNotMarkedWhenTheBuildFails(schema, () -> new SchemaException("Error on creating index", new InterruptedException("stopping")));
+
+    assertNotMarkedWhenTheBuildFails(schema, () -> {
+      final TransactionException partial = new TransactionException("Transaction block committed part of its work before failing");
+      partial.addSuppressed(new ClosedByInterruptException());
+      return new SchemaException("Error on creating index", partial);
+    });
+
+    assertNotMarkedWhenTheBuildFails(schema, () -> {
+      Thread.currentThread().interrupt();
+      return new IndexException("Error on building the index: the page could not be read");
+    });
+    assertThat(Thread.interrupted()).as("the build left the interrupt for its caller").isTrue();
+
+    assertThat(schema.rebuildPendingIndexes(definition -> true)).isNull();
+    assertThat(schema.getPendingIndexRebuilds()).isEmpty();
+  }
+
+  private static void assertNotMarkedWhenTheBuildFails(final LocalSchema schema, final Supplier<RuntimeException> failure) {
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD, point -> {
+      throw failure.get();
+    });
+    final RuntimeException thrown;
+    try {
+      thrown = schema.rebuildPendingIndexes(definition -> true);
+    } finally {
+      FailPoints.disarmAll();
+    }
+    assertThat(thrown).isNotNull();
+    assertThat(schema.getPendingIndexRebuilds()).hasSize(2).extracting(PendingIndexRebuild::failure).containsOnlyNulls();
   }
 
   @Test
@@ -385,6 +495,66 @@ class PendingIndexRebuildsTest extends TestHelper {
           .as("another thread skips the definitions of a running truncate").containsExactly("Doc[k]");
     }
     assertThat(schema.rebuildPendingIndexes(definition -> true)).isNull();
+    assertThat(schema.getPendingIndexRebuilds()).isEmpty();
+  }
+
+  /**
+   * A truncate of the type while a rebuild (the leader's recovery, a REBUILD INDEX) is about to build one of its definitions: the
+   * rebuild holds the definition while it builds it, so the truncate is refused with a retryable conflict before it drops or deletes
+   * anything. Before, the truncate claimed and dropped between the rebuild's check and its build, the build then made the index live
+   * under the truncate's deletes (#4352) and removed the definition the truncate had just recorded.
+   */
+  @Test
+  @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD) // a hang detector, not a bound
+  void aTruncateDuringTheRebuildOfItsDefinitionIsRefusedBeforeItDropsAnything() {
+    docWithTwoIndexes();
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO Doc SET k = 'a', v = 'x'");
+      database.command("sql", "INSERT INTO Doc SET k = 'b', v = 'y'");
+    });
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+
+    // the rebuild of this thread checked and read its first definition, and has not built it yet: a truncate of the type runs now
+    final Thread rebuilder = Thread.currentThread();
+    final Throwable[] truncateFailure = new Throwable[1];
+    final AtomicBoolean once = new AtomicBoolean();
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD, point -> {
+      if (Thread.currentThread() != rebuilder || !once.compareAndSet(false, true))
+        return;
+      final CountDownLatch ended = new CountDownLatch(1);
+      final Thread truncate = new Thread(() -> {
+        try {
+          database.command("sql", "TRUNCATE TYPE Doc").close();
+        } catch (final Throwable e) {
+          truncateFailure[0] = e;
+        } finally {
+          ended.countDown();
+        }
+      });
+      truncate.start();
+      awaitLatch(ended);
+    });
+
+    final RuntimeException failure;
+    try {
+      failure = schema.rebuildPendingIndexes(definition -> true);
+    } finally {
+      FailPoints.disarmAll();
+    }
+
+    assertThat(once.get()).as("the truncate ran during the rebuild").isTrue();
+    assertThat(truncateFailure[0]).as("the truncate is refused").isNotNull();
+    assertThat(causesOf(truncateFailure[0])).as("with a retryable conflict").anyMatch(ConcurrentModificationException.class::isInstance);
+    assertThat(scannedCount("Doc")).as("nothing deleted").isEqualTo(2);
+    assertThat(failure).as("the rebuild built its definitions").isNull();
+    assertThat(schema.getPendingIndexRebuilds()).isEmpty();
+    assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
+
+    // once the rebuild ended, the truncate runs
+    database.command("sql", "TRUNCATE TYPE Doc").close();
+    assertThat(scannedCount("Doc")).isZero();
+    assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
     assertThat(schema.getPendingIndexRebuilds()).isEmpty();
   }
 
@@ -885,6 +1055,56 @@ class PendingIndexRebuildsTest extends TestHelper {
 
     assertThat(schema.rebuildPendingIndexes(definition -> true)).isNull();
     assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactly("Doc[k]");
+  }
+
+  /**
+   * A build of a definition (the open, the leader of a cluster, a REBUILD INDEX) holds it the way a truncate does: a DROP INDEX of it,
+   * or a DROP INDEX *, from another thread is refused with the same retryable error while the build runs, and the build then creates
+   * the index.
+   */
+  @Test
+  void aDropIndexIsRefusedWhileABuildHoldsTheDefinition() throws Exception {
+    docWithTwoIndexes();
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+
+    final CountDownLatch building = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final AtomicBoolean first = new AtomicBoolean(true);
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD, point -> {
+      if (first.compareAndSet(true, false)) {
+        building.countDown();
+        try {
+          release.await(30, TimeUnit.SECONDS);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+    });
+    final RuntimeException[] buildFailure = new RuntimeException[1];
+    final Thread builder = new Thread(() -> buildFailure[0] = schema.rebuildPendingIndexes(definition -> definition.name().equals("Doc[k]")));
+    final List<Throwable> refused = new CopyOnWriteArrayList<>();
+    try {
+      builder.start();
+      assertThat(building.await(30, TimeUnit.SECONDS)).as("the build reached its definition").isTrue();
+
+      for (final String statement : new String[] { "DROP INDEX `Doc[k]`", "DROP INDEX *" })
+        try {
+          database.command("sql", statement).close();
+        } catch (final Throwable e) {
+          refused.add(e);
+        }
+    } finally {
+      release.countDown();
+      builder.join();
+      FailPoints.disarmAll();
+    }
+
+    assertThat(refused).as("both refused").hasSize(2)
+        .allSatisfy(e -> assertThat(causesOf(e)).anyMatch(ConcurrentModificationException.class::isInstance));
+    assertThat(buildFailure[0]).isNull();
+    assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactly("Doc[k]");
+    assertThat(schema.getPendingIndexRebuilds()).extracting(PendingIndexRebuild::name).containsExactly("Doc[v]");
   }
 
   /**

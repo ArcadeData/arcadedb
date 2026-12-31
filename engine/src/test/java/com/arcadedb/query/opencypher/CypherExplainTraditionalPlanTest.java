@@ -20,15 +20,20 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.ExecutionStep;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
+import com.arcadedb.schema.VertexType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -76,7 +81,7 @@ class CypherExplainTraditionalPlanTest {
     parameters.put("sourceId", aliceRid);
     parameters.put("targetId", bobRid);
 
-    final String plan = explain("CALL { RETURN 1 AS one } MATCH (a),(b) WHERE ID(a) = $sourceId AND ID(b) = $targetId RETURN a, b", parameters);
+    final String plan = explain(LegacySteps.FIRST_CLAUSE + "MATCH (a),(b) WHERE ID(a) = $sourceId AND ID(b) = $targetId RETURN a, b", parameters);
 
     assertThat(plan)
         .contains("Using Traditional Execution (Non-Optimized)")
@@ -96,7 +101,7 @@ class CypherExplainTraditionalPlanTest {
     final Map<String, Object> parameters = new HashMap<>();
     parameters.put("sourceId", aliceRid);
 
-    assertThat(explain("CALL { RETURN 1 AS one } MATCH (a) WHERE ID(a) = $sourceId RETURN a", parameters)).contains("[id: " + aliceRid + "]");
+    assertThat(explain(LegacySteps.FIRST_CLAUSE + "MATCH (a) WHERE ID(a) = $sourceId RETURN a", parameters)).contains("[id: " + aliceRid + "]");
   }
 
   /**
@@ -258,6 +263,142 @@ class CypherExplainTraditionalPlanTest {
   void explainStillDescribesTheOptimizedPlanWhenThereIsOne() {
     final String plan = explain("MATCH (n:Person) RETURN count(n) AS c", Map.of());
     assertThat(plan).containsAnyOf("Using Count Push-Down", "Using Cost-Based Query Optimizer");
+  }
+
+  /**
+   * Issue #15736: the index was recorded when the step ran, so EXPLAIN printed a lookup as the scan of the whole type. Each statement
+   * names in EXPLAIN what PROFILE says was read.
+   */
+  @Test
+  void explainNamesTheIndexTheStepIsGoingToRead() {
+    createIndexedTypes();
+
+    final Map<String, String> indexOf = new LinkedHashMap<>();
+    indexOf.put("UNWIND [1, 2, 3] AS k MATCH (n:Big {key: k}) RETURN n.key", "[index: Big[key]]");
+    indexOf.put("UNWIND [1, 2, 3] AS k MATCH (n:Big) WHERE n.key = k RETURN n.key", "[index: Big[key]]");
+    indexOf.put("MATCH (n:Big {key: 5}) RETURN n.key", "[index: Big[key]]");
+    indexOf.put("MATCH (n:Big {key: $five}) RETURN n.key", "[index: Big[key]]");
+    indexOf.put("MATCH (n:Big {key: 5, other: 5}) RETURN n.key", "[index: Big[key]]");
+    indexOf.put("MATCH (n:Big {other: 5}) WHERE n.key = 5 RETURN n.key", "[index: Big[key]]");
+    indexOf.put("MATCH (n:Big) WHERE n.key IN [1, 2] RETURN n.key", "[index: Big[key]]");
+    indexOf.put("MATCH (n:Sub {key: 7}) RETURN n.key", "[index: Big[key]]");
+    indexOf.put("MATCH (n:Pair {a: 1, b: 1}) RETURN n.a", "[index: Pair[a, b]]");
+    indexOf.put("MATCH (n:Pair {a: 1}) RETURN n.a", "[index: Pair[a, b], prefix: a]");
+    indexOf.put("MATCH (n:Hashed {d: 1.5}) RETURN n.d", "[index: Hashed[d]]");
+    indexOf.put("MATCH (n:Big|Pair {key: 5}) RETURN n", null);
+    indexOf.put("MATCH (n:Big|Other {key: 5}) RETURN n", "[index: Big[key], Other[key]]");
+    indexOf.put("MATCH (n:Big|Other) WHERE n.key IN [1, 2] RETURN n", "[index: Big[key], Other[key]]");
+    // nothing answers these: the step reads the type
+    indexOf.put("MATCH (n:Big {other: 5}) RETURN n.key", null);
+    indexOf.put("MATCH (n:Big) RETURN n.key", null);
+    indexOf.put("MATCH (n:Pair {b: 1}) RETURN n.a", null);
+    indexOf.put("MATCH (n:Big {key: $missing}) RETURN n.key", null);
+
+    for (final Map.Entry<String, String> entry : indexOf.entrySet()) {
+      final String query = LegacySteps.FIRST_CLAUSE + entry.getKey();
+      final String explained = matchNodeLine(explain(query, Map.of("five", 5)));
+      if (entry.getValue() == null)
+        assertThat(explained).as(entry.getKey()).doesNotContain("[index:");
+      else {
+        assertThat(explained).as(entry.getKey()).contains(entry.getValue());
+        assertThat(matchNodeLine(explain("PROFILE " + query, Map.of("five", 5)))).as("PROFILE " + entry.getKey()).contains(entry.getValue());
+      }
+    }
+  }
+
+  /** The index is named only when it is certain to be read: what depends on the value of the row, or on what a range holds, is not. */
+  @Test
+  void explainNamesNoIndexTheStepMayDecline() {
+    createIndexedTypes();
+
+    for (final String query : new String[] {
+        // a hash index does not find the DOUBLE keys a FLOAT equals, and only the row tells which one it holds
+        "UNWIND [1.5] AS d MATCH (n:Hashed {d: d}) RETURN n.d",
+        // an integer can be sought in both indexes, a text in none
+        "UNWIND [1] AS k MATCH (n:Big|Other {key: k}) RETURN n",
+        "UNWIND [[1]] AS keys MATCH (n:Big) WHERE n.key IN keys RETURN n.key",
+        // the step reads the type when the range holds too much of it
+        "MATCH (n:Big) WHERE n.key > 0 RETURN n.key" })
+      assertThat(matchNodeLine(explain(LegacySteps.FIRST_CLAUSE + query, Map.of()))).as(query).doesNotContain("[index:");
+  }
+
+  /** A node the row holds already is checked, not looked for: no index is read for it. */
+  @Test
+  void explainNamesNoIndexForANodeTheRowHolds() {
+    createIndexedTypes();
+
+    final String query = LegacySteps.FIRST_CLAUSE + "MATCH (n:Big) WITH n MATCH (n:Big {key: 5}) RETURN n.key";
+    assertThat(explain(query, Map.of())).contains("[properties: {key: 5}]").doesNotContain("[index:");
+    assertThat(explain("PROFILE " + query, Map.of())).contains("[properties: {key: 5}]").doesNotContain("[index:");
+  }
+
+  /** The first step of an OPTIONAL MATCH gets its row when the statement runs, so EXPLAIN sees it with no step before it. */
+  @Test
+  void explainNamesTheIndexOfAnOptionalMatch() {
+    createIndexedTypes();
+
+    final String query = LegacySteps.FIRST_CLAUSE + "MATCH (b:Big {other: 5}) OPTIONAL MATCH (n:Pair {a: b.key, b: b.other}) RETURN n.a";
+    assertThat(explain(query, Map.of())).contains("[index: Pair[a, b]]");
+    assertThat(explain("PROFILE " + query, Map.of())).contains("[index: Pair[a, b]]");
+  }
+
+  /** Issue #15736: the inline property map was dropped from the step in EXPLAIN and in PROFILE. */
+  @Test
+  void theInlinePropertyMapIsPrinted() {
+    createIndexedTypes();
+
+    final String query = LegacySteps.FIRST_CLAUSE + "UNWIND [1] AS k MATCH (n:Big {key: k, name: 'it\\'s', other: $five}) RETURN n.key";
+    for (final String prefix : new String[] { "EXPLAIN ", "PROFILE " })
+      assertThat(matchNodeLine(explain(prefix + query, Map.of("five", 5)))).as(prefix)
+          .contains("[properties: {key: k, name: 'it\\'s', other: $five}]");
+    assertThat(matchNodeLine(explain(LegacySteps.FIRST_CLAUSE + "MATCH (n:Big) RETURN n.key", Map.of()))).doesNotContain("[properties");
+  }
+
+  /**
+   * Issue #15736: the scan of a type for an equality no index answers reads the whole type, so it costs what an unfiltered scan does.
+   * The rows stay the ones it keeps, which is what the operators above it get.
+   */
+  @Test
+  void aFilteredScanCostsTheRecordsItReads() {
+    createIndexedTypes();
+
+    assertThat(explain("MATCH (n:Big) WHERE n.other = 5 RETURN n.key", Map.of())).contains("NodeByLabelScan(n:Big)").contains("[cost=100.00, rows=10]");
+    assertThat(explain("MATCH (n:Big) RETURN n.key", Map.of())).contains("NodeByLabelScan(n:Big)").contains("[cost=100.00, rows=100]");
+  }
+
+  private void createIndexedTypes() {
+    final Schema schema = database.getSchema();
+    final VertexType big = schema.createVertexType("Big");
+    big.createProperty("key", Type.INTEGER);
+    big.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "key");
+    schema.createVertexType("Sub").addSuperType("Big");
+    final VertexType other = schema.createVertexType("Other");
+    other.createProperty("key", Type.INTEGER);
+    other.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "key");
+    final VertexType pair = schema.createVertexType("Pair");
+    pair.createProperty("a", Type.INTEGER).setNotNull(true).setMandatory(true);
+    pair.createProperty("b", Type.INTEGER).setNotNull(true).setMandatory(true);
+    pair.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "a", "b");
+    final VertexType hashed = schema.createVertexType("Hashed");
+    hashed.createProperty("d", Type.DOUBLE);
+    hashed.createTypeIndex(Schema.INDEX_TYPE.HASH, false, "d");
+    database.transaction(() -> {
+      for (int i = 0; i < 99; i++)
+        database.newVertex("Big").set("key", i, "other", i).save();
+      database.newVertex("Sub").set("key", 7).save();
+      database.newVertex("Other").set("key", 5).save();
+      database.newVertex("Pair").set("a", 1, "b", 1).save();
+      database.newVertex("Pair").set("a", 5, "b", 5).save();
+      database.newVertex("Hashed").set("d", 1.5D).save();
+    });
+  }
+
+  /** The line of the step that matches {@code n}. */
+  private static String matchNodeLine(final String plan) {
+    for (final String line : stepLinesRaw(plan))
+      if (line.startsWith("+ MATCH NODE (n"))
+        return line;
+    throw new AssertionError("no MATCH NODE (n) in " + plan);
   }
 
   /**

@@ -45,6 +45,7 @@ import java.util.List;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.zip.GZIPOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -194,13 +195,90 @@ class CypherLoadCsvRecordReadingTest extends TestHelper {
   }
 
   @Test
-  void aRecordOnOneLineIsNotBoundedByTheSpanningLength() throws IOException {
-    final String url = write("oneline.csv", "\"a quoted field longer than the limit\",and,more\n");
+  void aRecordOnOneLineIsBoundedByTheConfiguredLength() throws IOException {
+    final String fits = write("oneline-fits.csv", "123456,8\r\n123456,8\r123456,8\n123456,8");
+    final String tooLong = write("oneline-toolong.csv", "a,b\n123456,89\n");
+
+    final String key = GlobalConfiguration.OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH.getKey();
+    // The line terminator, in any of its spellings, is not part of the record
+    database.getConfiguration().setValue(GlobalConfiguration.OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH, 8);
+
+    assertThat(read("LOAD CSV FROM '" + fits + "' AS row RETURN row")).hasSize(4).containsOnly(List.of("123456", "8"));
+
+    assertThatThrownBy(() -> read("LOAD CSV FROM '" + tooLong + "' AS row RETURN row"))//
+        .isInstanceOf(ExternalResourceException.class)//
+        .hasMessageContaining("record 2")//
+        .hasMessageContaining(tooLong)//
+        .hasMessageContaining(key);
+
+    database.getConfiguration().setValue(GlobalConfiguration.OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH, 0);
+
+    assertThat(read("LOAD CSV FROM '" + tooLong + "' AS row RETURN row")).containsExactly(//
+        List.of("a", "b"), //
+        List.of("123456", "89"));
+  }
+
+  @Test
+  void theHeaderLineIsBoundedByTheConfiguredLength() throws IOException {
+    final String url = write("long-header.csv", "first,second\n1,2\n");
 
     database.getConfiguration().setValue(GlobalConfiguration.OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH, 8);
 
-    assertThat(read("LOAD CSV FROM '" + url + "' AS row RETURN row")).containsExactly(
-        List.of("a quoted field longer than the limit", "and", "more"));
+    assertThatThrownBy(() -> read("LOAD CSV WITH HEADERS FROM '" + url + "' AS row RETURN row"))//
+        .isInstanceOf(ExternalResourceException.class)//
+        .hasMessageContaining("record 1")//
+        .hasMessageContaining(GlobalConfiguration.OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH.getKey());
+  }
+
+  @Test
+  void theConfiguredLengthAppliesToTheDecompressedText() throws IOException {
+    final Path file = dataDir.resolve("oneline.csv.gz");
+    try (final OutputStream os = new GZIPOutputStream(Files.newOutputStream(file))) {
+      os.write("a".repeat(100_000).getBytes(StandardCharsets.UTF_8));
+    }
+    final String url = file.toAbsolutePath().toUri().toString();
+
+    database.getConfiguration().setValue(GlobalConfiguration.OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH, 50_000);
+
+    assertThatThrownBy(() -> read("LOAD CSV FROM '" + url + "' AS row RETURN count(row) AS row"))//
+        .isInstanceOf(ExternalResourceException.class)//
+        .hasMessageContaining(GlobalConfiguration.OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH.getKey());
+  }
+
+  @Test
+  void aLineStillBeingSentIsRefusedAsSoonAsItPassesTheLength() throws IOException {
+    database.getConfiguration().setValue(GlobalConfiguration.OPENCYPHER_LOAD_CSV_BLOCKED_IP_RANGES, "");
+    database.getConfiguration().setValue(GlobalConfiguration.OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH, 100);
+
+    final AtomicBoolean stop = new AtomicBoolean();
+    // No line terminator: the line lasts as long as the source
+    final HttpServer server = startTricklingSource("a", "abcdefghi", stop);
+    try {
+      final StallAwareStopwatch watch = StallAwareStopwatch.start();
+      assertThatThrownBy(() -> read("LOAD CSV FROM '" + urlOf(server) + "' AS row RETURN row"))//
+          .isInstanceOf(ExternalResourceException.class)//
+          .hasMessageContaining(GlobalConfiguration.OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH.getKey());
+      watch.assertGaveUpWithin(TRIPWIRE_MS, "a read that stops at the record length from one that waits for the end of the line");
+    } finally {
+      stop.set(true);
+      server.stop(0);
+    }
+  }
+
+  @Test
+  void linesLongerThanTheReadBufferAreSplitAtEveryKindOfTerminator() throws IOException {
+    final Random random = new Random(7);
+    final String[] terminators = { "\n", "\r\n", "\r" };
+    final StringBuilder csv = new StringBuilder("\uFEFF");
+    final List<List<String>> expected = new ArrayList<>();
+    for (int i = 0; i < 300; i++) {
+      final String value = String.valueOf((char) ('a' + i % 26)).repeat(1 + random.nextInt(i % 50 == 0 ? 40_000 : 200));
+      expected.add(List.of(value));
+      csv.append(value).append(terminators[random.nextInt(terminators.length)]);
+    }
+    final String url = write("terminators.csv", csv.toString());
+
+    assertThat(read("LOAD CSV FROM '" + url + "' AS row RETURN row")).isEqualTo(expected);
   }
 
   @Test

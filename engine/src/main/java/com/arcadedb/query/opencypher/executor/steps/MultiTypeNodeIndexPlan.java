@@ -22,10 +22,12 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.engine.Bucket;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -39,6 +41,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -108,6 +111,11 @@ public final class MultiTypeNodeIndexPlan {
       return index != null;
     }
 
+    /** The seek as a plan prints it. */
+    String seekName() {
+      return index.getTypeName() + "[" + String.join(", ", propertyNames) + "]";
+    }
+
     /** The walk of one bucket. */
     static Part walkOf(final String bucketName) {
       return new Part(null, null, null, false, null, new String[] { bucketName }, null);
@@ -169,6 +177,27 @@ public final class MultiTypeNodeIndexPlan {
             return false;
     }
     return true;
+  }
+
+  /**
+   * Whether the plan walks the buckets of a seek its values key: a FLOAT against the DOUBLE keys of an index with no key order equals
+   * several of them, which such an index cannot find ({@link MultiTypeNodeLookup#lookupByKey}, #15884).
+   */
+  public boolean walksForALooseKey(final Map<String, Object> pinned) {
+    try {
+      for (int p = 0; p < parts.size(); p++) {
+        final Part part = parts.get(p);
+        if (part.isSeek())
+          for (int i = 0; i < part.propertyNames().length; i++)
+            if (FloatingKeyBound.canBeLoose(part.keyTypes()[i])
+                && FloatingKeyBound.isLoose(part.keyTypes()[i].getBinaryType(), pinned.get(part.propertyNames()[i]))
+                && !part.index().supportsOrderedIterations())
+              return true;
+      }
+      return false;
+    } catch (final IndexException e) {
+      return true; // dropped or rebuilt since the plan named it: its buckets are walked
+    }
   }
 
   /** {@link #seeksAreKeyableBy} for the keys of a list: every key can be keyed by every seek. */
@@ -310,6 +339,17 @@ public final class MultiTypeNodeIndexPlan {
     return false;
   }
 
+  /** The indexes the plan seeks, as a plan prints them, or null when it has a record to walk beside them. */
+  String seekNamesIfNothingIsWalked(final Database database) {
+    if (walksARecord(database))
+      return null;
+    final Set<String> names = new LinkedHashSet<>();
+    for (final Part part : parts)
+      if (part.isSeek())
+        names.add(part.seekName());
+    return names.isEmpty() ? null : String.join(", ", names);
+  }
+
   /**
    * What the index covers if it can answer the pinned values, null otherwise: it is ready for queries, it is a key index, every
    * property of its key is pinned, and each value can be keyed by it. {@code unkeyable[0]} is set when the index is one that
@@ -320,7 +360,7 @@ public final class MultiTypeNodeIndexPlan {
     try {
       if (!index.isReadyForQueries())
         return null; // an index a concurrent DDL is rebuilding answers nothing yet
-      final List<String> properties = index.getPropertyNamesIfExactKeyLookup();
+      final List<String> properties = WithoutKeyIndexes.keyPropertiesOf(index);
       if (properties == null || properties.isEmpty())
         return null; // not a key index (a FULL_TEXT index answers by token, issue #8439) or dropped meanwhile
       final Type[] keyTypes = index.getKeyTypes();
@@ -355,7 +395,7 @@ public final class MultiTypeNodeIndexPlan {
     try {
       if (!index.isReadyForQueries())
         return null; // an index a concurrent DDL is rebuilding answers nothing yet
-      final List<String> properties = index.getPropertyNamesIfExactKeyLookup();
+      final List<String> properties = WithoutKeyIndexes.keyPropertiesOf(index);
       // not a key index (a FULL_TEXT index answers by token, issue #8439), dropped meanwhile, or a key that is more than the
       // property: a list is no equality on the whole key of an index on more columns
       if (properties == null || properties.size() != 1 || !properties.getFirst().equals(property))

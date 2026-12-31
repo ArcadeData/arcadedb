@@ -174,4 +174,23 @@ class LogFormatterMessageFormatTest {
 
     assertThat(formatted).contains("line%nseparator and %tY year");
   }
+
+  @Test
+  void aLongMessageFullOfColorCodesIsFormatted() {
+    final int codes = 20_000;
+    final LogRecord record = new LogRecord(Level.INFO, "Error on: " + "$ANSI{red a}".repeat(codes));
+    record.setLoggerName("com.arcadedb.server.ArcadeDBServer");
+
+    assertThat(new LogFormatter().format(record)).contains("Error on: " + "a".repeat(codes));
+    assertThat(new AnsiLogFormatter().format(record)).contains("Error on: ").doesNotContain("$ANSI{");
+  }
+
+  @Test
+  void aRecordWithNoMessageIsFormatted() {
+    final LogRecord record = new LogRecord(Level.INFO, null);
+    record.setLoggerName("com.arcadedb.server.ArcadeDBServer");
+
+    assertThat(new LogFormatter().format(record)).contains("INFO");
+    assertThat(new AnsiLogFormatter().format(record)).contains("INFO");
+  }
 }

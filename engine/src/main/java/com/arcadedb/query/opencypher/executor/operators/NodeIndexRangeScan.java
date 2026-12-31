@@ -18,15 +18,17 @@
  */
 package com.arcadedb.query.opencypher.executor.operators;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
-import com.arcadedb.engine.Bucket;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IntegralKeyBound;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
@@ -41,6 +43,7 @@ import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexEntrySkip;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.executor.OrderedIndexRange;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
 import com.arcadedb.query.sql.executor.PhysicalOrderRidFetcher;
 import com.arcadedb.query.sql.executor.QueryHelper;
@@ -52,7 +55,7 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
-import com.arcadedb.serializer.BinaryTypes;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.math.BigInteger;
 import java.time.temporal.TemporalAmount;
@@ -117,6 +120,13 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    * filtered {@link NodeByLabelScan} does, rather than handing every vertex of the label to a Filter on the calling thread.
    */
   private BooleanExpression whereFilter;
+  /**
+   * Ranges of other indexes the same WHERE bounds, any of which can serve the scan in place of its own (issue #16307): each execution
+   * reads the one with the fewest entries, see {@link #narrowestOf}. Only their range is used, never the rest of their state.
+   */
+  private List<NodeIndexRangeScan> alternatives = List.of();
+  /** The index the calling thread's last execution read, when there was a choice. Same lifetime as {@link #servedByScan}. */
+  private final ThreadLocal<String> servedByIndex = new ThreadLocal<>();
 
   /**
    * Create a range scan operator from range predicates.
@@ -161,6 +171,16 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
 
   public boolean isAdaptive() {
     return adaptive;
+  }
+
+  /**
+   * Adds the range of another index that holds every row this scan has to serve, for the scan to read instead when it has fewer
+   * entries (issue #16307). The whole WHERE is evaluated on the rows whichever range they come from.
+   */
+  public void addAlternative(final NodeIndexRangeScan alternative) {
+    if (alternatives.isEmpty())
+      alternatives = new ArrayList<>(2);
+    alternatives.add(alternative);
   }
 
   /**
@@ -283,7 +303,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
 
   /**
    * Makes the scan produce its rows in index key order, which the plan then uses in place of a sort (issue #8422): no
-   * adaptive serving, which loads the rows in another order.
+   * adaptive serving, which loads the rows in another order. A vertex is then served at the position of the key it holds only,
+   * whatever commits land while the rows are pulled, see {@link OrderedIndexRange} (issue #16288).
    *
    * @param ascending the direction to walk the index in
    * @param nullKeys  where the vertices with no value for the key come, for a scan with no bound
@@ -293,6 +314,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     this.ascending = ascending;
     this.nullKeys = nullKeys;
     this.adaptive = false;
+    // The order is the one of this index
+    this.alternatives = List.of();
   }
 
   public boolean isIndexOrdered() {
@@ -340,6 +363,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     final boolean parallelFilter = filter != null && ParallelSafeExpressions.isParallelSafe(filter, variable);
     return new RangeRows() {
       private IndexCursor cursor = null;
+      // Index order: the vertices of the entries, read in place of the cursor
+      private OrderedIndexRange orderedRange;
       private final List<Result> buffer = new ArrayList<>();
       private int bufferIndex = 0;
       private boolean finished = false;
@@ -407,7 +432,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         if (!opened) {
           opened = true;
           servedInParallel.set(false);
-          range = resolveRange(context);
+          range = chooseRange(context);
           if (range == null) {
             finished = true;
             return;
@@ -421,7 +446,15 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
             fetchAdaptively(n);
             return;
           }
+          if (indexOrdered) {
+            orderedRange = openOrdered(range, context, guard);
+            readOrdered(n);
+            return;
+          }
           cursor = openCursor(range);
+        } else if (orderedRange != null) {
+          readOrdered(n);
+          return;
         } else if (entryBuckets != null) {
           serveEntries(n);
           return;
@@ -461,6 +494,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
             nullKeyCursor.close();
             nullKeyCursor = null;
           }
+          // A pass that failed half way still holds what the scan read ahead
+          ScanPressureReporter.release(nullKeyScan);
           nullKeyScan = null;
         }
         finished = false;
@@ -511,6 +546,31 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         entryBuckets[entries] = rid.getBucketId();
         entryPositions[entries] = rid.getPosition();
         ++entries;
+      }
+
+      /**
+       * Reads on from where the ordered read stands, until the buffer holds n rows or the range is done. The vertices a scan of the label
+       * finds without a key come before the entries of the index descending, after them ascending.
+       */
+      private void readOrdered(final int n) {
+        if (nullKeys == NullKeys.FIRST_FROM_LABEL && !nullKeysDone) {
+          if (!fetchNullKeys(n))
+            return;
+          nullKeysDone = true;
+        }
+
+        while (!valuesDone && buffer.size() < n) {
+          // A skipped row is counted from its entry, unloaded, when nothing but the label decides whether the vertex is a row
+          if (toSkip > 0 && filter == null)
+            toSkip -= orderedRange.skipUnloaded(toSkip);
+          if (!orderedRange.hasNext())
+            valuesDone = true;
+          else if (orderedRange.next() instanceof Vertex vertex)
+            addVertex(vertex);
+        }
+
+        if (valuesDone)
+          finished = nullKeys != NullKeys.LAST_FROM_LABEL || fetchNullKeys(n);
       }
 
       /** Reads on from where the passes over the range stand, until the buffer holds n rows or the range is done. */
@@ -598,8 +658,17 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         while (buffer.size() < n && nullKeyScan.hasNext()) {
           guard.check();
           final Vertex vertex = nullKeyScan.next().asVertex();
-          if (vertex.get(propertyName) == null)
-            addVertex(vertex);
+          if (vertex.get(propertyName) != null)
+            continue;
+          if (orderedRange != null) {
+            // Served once, also when a commit takes the key from a vertex served by it, or gives one to a vertex served without
+            if (nullKeys == NullKeys.LAST_FROM_LABEL) {
+              if (orderedRange.wasServed(vertex.getIdentity()))
+                continue;
+            } else
+              orderedRange.remember(vertex.getIdentity());
+          }
+          addVertex(vertex);
         }
         if (nullKeyScan.hasNext())
           return false;
@@ -655,10 +724,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
        */
       private PhysicalOrderRidFetcher.Outcome readRangeToDecide() {
         // Read per execution, not at planning: the plan is cached, and buckets can be added to the type in between
-        final DocumentType type = context.getDatabase().getSchema().getType(label);
-        final List<Integer> bucketIds = new ArrayList<>();
-        for (final Bucket bucket : type.getBuckets(true))
-          bucketIds.add(bucket.getFileId());
+        final List<Integer> bucketIds = context.getDatabase().getSchema().getType(label).getBucketIds(true);
         final int scanWorkers = parallelFilter ? ParallelRecordScan.plannedWorkers(context, bucketIds) : 1;
         final long scanThreshold = PhysicalOrderRidFetcher.scanThreshold(context.getDatabase(), bucketIds, scanWorkers);
         if (scanThreshold < 0)
@@ -689,7 +755,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         servedInParallel.set(false);
         if (!parallelFilter)
           return null;
-        range = resolveRange(context);
+        range = chooseRange(context);
         if (range == null)
           return null;
         final PhysicalOrderRidFetcher.Outcome outcome = readRangeToDecide();
@@ -825,6 +891,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
           cursor.close();
           cursor = null;
         }
+        if (orderedRange != null)
+          orderedRange.close();
         if (nullKeyCursor != null) {
           nullKeyCursor.close();
           nullKeyCursor = null;
@@ -838,6 +906,9 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
           parallelRows.close();
           parallelRows = null;
         }
+        // A label scan stopped before its end gives its read-ahead back to the pool now, not when it is collected
+        ScanPressureReporter.release(labelScan);
+        ScanPressureReporter.release(nullKeyScan);
         rows.forgetRejected();
         releaseEntries();
       }
@@ -845,8 +916,86 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
   }
 
   /** The index a pass over the range reads and the bounds it reads between, with the parameters bound. */
-  private record Range(TypeIndex index, boolean inherited, Object lower, boolean lowerInclusive, Object upper,
+  public record Range(TypeIndex index, boolean inherited, Object lower, boolean lowerInclusive, Object upper,
                        boolean upperInclusive) {
+  }
+
+  /**
+   * The range this execution reads: its own, or the {@link #addAlternative alternative} with fewer entries between the bounds of
+   * this execution (issue #16307).
+   *
+   * @return null when no node can match: the predicates of every range are conjuncts of the WHERE, so one that no key satisfies
+   * leaves no row
+   */
+  private Range chooseRange(final CommandContext context) {
+    if (alternatives.isEmpty())
+      return resolveRange(context);
+
+    // Before anything returns: an execution that reads no range must not report the index of the one before
+    servedByIndex.remove();
+    final Range own = resolveRange(context);
+    if (own == null)
+      return null;
+
+    final List<Range> ranges = new ArrayList<>(alternatives.size() + 1);
+    final List<String> names = new ArrayList<>(alternatives.size() + 1);
+    ranges.add(own);
+    names.add(indexName);
+    for (final NodeIndexRangeScan alternative : alternatives) {
+      final Range range;
+      try {
+        range = alternative.resolveRange(context);
+      } catch (final IndexException e) {
+        // A concurrent DDL took this index away: the scan answers without it, only its own index can fail it
+        continue;
+      }
+      if (range == null)
+        return null;
+      ranges.add(range);
+      names.add(alternative.indexName);
+    }
+
+    final int narrowest = Math.max(0, narrowestOf(context, ranges));
+    servedByIndex.set(names.get(narrowest));
+    return ranges.get(narrowest);
+  }
+
+  /**
+   * Which of several ranges that all hold the answer has the fewest entries (issue #16307). How many a range holds depends on its
+   * bounds, and a plan is made once for a statement and run with other bounds, the literals of its text included: so this is asked
+   * when the statement runs, for about what opening a cursor on each range costs.
+   *
+   * @return the position of the narrowest range, the first one on a tie, or -1 when an index cannot tell or is being changed by a
+   * concurrent DDL: the caller then reads the range it prefers, and answers for its index
+   */
+  public static int narrowestOf(final CommandContext context, final List<Range> ranges) {
+    // The pages read only to choose are not part of what a REPEATABLE_READ transaction read: they are released, and those its
+    // statements pinned before are kept
+    final TransactionContext tx = ((DatabaseInternal) context.getDatabase()).getTransactionIfExists();
+    final int mark = tx != null ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
+    try {
+      int narrowest = -1;
+      long fewest = Long.MAX_VALUE;
+      for (int i = 0; i < ranges.size(); i++) {
+        final Range range = ranges.get(i);
+        final long entries = range.index().estimateRange(range.lower() != null ? new Object[] { range.lower() } : null,
+            range.lowerInclusive(), range.upper() != null ? new Object[] { range.upper() } : null, range.upperInclusive());
+        if (entries < 0)
+          return -1;
+        if (entries < fewest) {
+          fewest = entries;
+          narrowest = i;
+        }
+      }
+      return narrowest;
+    } catch (final IndexException | IllegalArgumentException e) {
+      return -1;
+    } finally {
+      if (tx != null) {
+        tx.releasePinsSince(mark);
+        tx.endPinRecording(mark);
+      }
+    }
   }
 
   /**
@@ -987,30 +1136,18 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
       upperBound = mapped;
       upperInclusive = true;
     }
-    // A DOUBLE or FLOAT bound on a DECIMAL key is equal to every decimal that narrows to it, which the index holds under keys of their
-    // own: the range reads the decimals next to the bound too, inclusive, and the comparison of the query evaluated on each vertex
-    // keeps the ones it selects (issue #14700)
-    if (keyTypes != null && keyTypes.length > 0 && keyTypes[0] == Type.DECIMAL) {
-      if (lowerBound != null && FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, lowerBound)) {
-        lowerBound = FloatingKeyBound.below(BinaryTypes.TYPE_DECIMAL, lowerBound);
+    // A DOUBLE or FLOAT bound on a DECIMAL key is equal to every decimal that narrows to it (issue #14700), and a FLOAT bound on a
+    // DOUBLE key to every double (issue #12664), which the index holds under keys of their own on both sides of the one the bound
+    // converts to: the range reads the keys next to the bound too, inclusive, and the comparison of the query evaluated on each vertex
+    // keeps the ones it selects. Read as the one key, n.d >= $float lost the doubles just below the float, which the comparison accepts
+    if (keyTypes != null && keyTypes.length > 0 && FloatingKeyBound.canBeLoose(keyTypes[0])) {
+      final byte keyType = keyTypes[0].getBinaryType();
+      if (FloatingKeyBound.isLoose(keyType, lowerBound)) {
+        lowerBound = FloatingKeyBound.below(keyType, lowerBound);
         lowerInclusive = true;
       }
-      if (upperBound != null && FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, upperBound)) {
-        upperBound = FloatingKeyBound.above(BinaryTypes.TYPE_DECIMAL, upperBound);
-        upperInclusive = true;
-      }
-    }
-    // A FLOAT bound on a DOUBLE key is equal to every double that narrows to it, which the index holds under keys of their own on
-    // both sides of the one the bound widens to: the range reads the doubles up to the floats next to the bound, inclusive, and
-    // the comparison of the query evaluated on each vertex keeps the ones it selects. Read as the one key, n.d >= $float lost the
-    // doubles just below the float, which the comparison accepts (issue #12664)
-    if (keyTypes != null && keyTypes.length > 0 && keyTypes[0] == Type.DOUBLE) {
-      if (lowerBound instanceof Float lower && Float.isFinite(lower)) {
-        lowerBound = (double) Math.nextDown(lower);
-        lowerInclusive = true;
-      }
-      if (upperBound instanceof Float upper && Float.isFinite(upper)) {
-        upperBound = (double) Math.nextUp(upper);
+      if (FloatingKeyBound.isLoose(keyType, upperBound)) {
+        upperBound = FloatingKeyBound.above(keyType, upperBound);
         upperInclusive = true;
       }
     }
@@ -1037,6 +1174,12 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
       return false; // compares with nothing, and no key range says so
     final int keyCategory = categoryOf(keyTypes[0]);
     return keyCategory != 0 && keyCategory == categoryOfBound(bound) && boundMatchesIndexKey(keyTypes[0], bound);
+  }
+
+  /** Whether the leading key of {@code typeIndex} is of a kind {@link #isBoundOfKeyKind} knows the bounds of. */
+  public static boolean isRangeKey(final TypeIndex typeIndex) {
+    final Type[] keyTypes = typeIndex.getKeyTypes();
+    return keyTypes != null && keyTypes.length > 0 && keyTypes[0] != null && categoryOf(keyTypes[0]) != 0;
   }
 
   /**
@@ -1080,6 +1223,19 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         new Object[] { upperBound }, range.upperInclusive());
   }
 
+  /** Opens the range for a read whose order answers the ORDER BY of the statement (issue #16288). */
+  private OrderedIndexRange openOrdered(final Range range, final CommandContext context, final WorkGuard guard) {
+    final OrderedIndexRange ordered = new OrderedIndexRange(context.getDatabase(), range.index(),
+        new OrderedIndexRange.Bounds(range.lower(), range.lowerInclusive(), range.upper(), range.upperInclusive()),
+        ascending, switch (nullKeys) {
+          case NONE, LAST_FROM_LABEL, FIRST_FROM_LABEL -> OrderedIndexRange.NullKeys.AS_INDEXED;
+          case SKIPPED_IN_INDEX -> OrderedIndexRange.NullKeys.SKIPPED;
+          case PLACED_FROM_INDEX -> OrderedIndexRange.NullKeys.ABOVE_VALUES;
+        }, range.inherited() ? label : null, guard);
+    ordered.open();
+    return ordered;
+  }
+
   /**
    * Counts the index entries of the range, up to a cap, without loading a record (issue #11889). The planner's estimate of
    * a range is a fixed share of its label whatever the bounds, so it cannot tell a range of a few keys from one of most of
@@ -1090,11 +1246,24 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    * <p>
    * The refusals of {@link #resolveRange} ("re-plan the query", an index the schema no longer offers), the stale-index refusal of
    * the guarded cursor (an index a DDL is changing, issue #14062) and a timeout are not caught: the plan was built from the schema
-   * this call reads, so a failure here is a statement racing a DDL, which the scan refuses with the same exception.
+   * this call reads, so a failure here is a statement racing a DDL, which the scan refuses with the same exception. The index of an
+   * alternative is the exception: the scan does without it, and so does this count.
    *
-   * @return the entries of the range, or {@code cap} when it reads that many or more
+   * @return the entries of the range, of the one with the fewest when the scan has {@link #addAlternative alternatives}, or
+   * {@code cap} when it reads that many or more
    */
   public long countEntries(final CommandContext context, final long cap) {
+    long fewest = countOwnEntries(context, cap);
+    for (final NodeIndexRangeScan alternative : alternatives)
+      try {
+        fewest = alternative.countOwnEntries(context, fewest);
+      } catch (final IndexException e) {
+        // Taken away by a concurrent DDL: the scan does without it too
+      }
+    return fewest;
+  }
+
+  private long countOwnEntries(final CommandContext context, final long cap) {
     if (cap < 1L)
       return cap;
     final Range range = resolveRange(context);
@@ -1162,6 +1331,17 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         case PLACED_FROM_INDEX -> ", null keys from the index]";
         default -> "]";
       });
+    if (!alternatives.isEmpty()) {
+      final String served = servedByIndex.get();
+      if (served != null)
+        sb.append(" [narrowest range: ").append(served).append("]");
+      else {
+        sb.append(" [or the narrowest range of:");
+        for (final NodeIndexRangeScan alternative : alternatives)
+          sb.append(" ").append(alternative.indexName);
+        sb.append("]");
+      }
+    }
     if (readsEntriesFirst)
       sb.append(" [range read first: the statement writes its key]");
     else if (adaptive) {
@@ -1200,6 +1380,16 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
 
   public List<String> getIndexProperties() {
     return indexProperties;
+  }
+
+  /** Every property of every index an execution of the scan can read, its {@link #addAlternative alternatives} included. */
+  public List<String> getPropertiesOfEveryIndex() {
+    if (alternatives.isEmpty())
+      return indexProperties;
+    final List<String> properties = new ArrayList<>(indexProperties);
+    for (final NodeIndexRangeScan alternative : alternatives)
+      properties.addAll(alternative.indexProperties);
+    return properties;
   }
 
   /**
@@ -1260,7 +1450,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
       case BYTE, SHORT, INTEGER, LONG, FLOAT, DOUBLE, DECIMAL -> 1;
       case STRING -> 2;
       case BOOLEAN -> 3;
-      case DATE, DATETIME -> 4;
+      case DATE, DATETIME, DATETIME_SECOND, DATETIME_MICROS, DATETIME_NANOS -> 4;
       default -> 0;
     };
   }

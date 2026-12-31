@@ -18,12 +18,14 @@
  */
 package com.arcadedb.query.sql.antlr;
 
+import com.arcadedb.database.RID;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.engine.timeseries.DownsamplingTier;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.function.FunctionRegistry;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -74,6 +76,7 @@ import com.arcadedb.query.sql.parser.ContainsTextCondition;
 import com.arcadedb.query.sql.parser.ContainsValueCondition;
 import com.arcadedb.query.sql.parser.CreateBucketStatement;
 import com.arcadedb.query.sql.parser.CreateContinuousAggregateStatement;
+import com.arcadedb.query.sql.parser.CreateDatabaseLinkStatement;
 import com.arcadedb.query.sql.parser.CreateDocumentTypeStatement;
 import com.arcadedb.query.sql.parser.CreateEdgeStatement;
 import com.arcadedb.query.sql.parser.CreateEdgeTypeStatement;
@@ -91,6 +94,7 @@ import com.arcadedb.query.sql.parser.DeleteFunctionStatement;
 import com.arcadedb.query.sql.parser.DeleteStatement;
 import com.arcadedb.query.sql.parser.DropBucketStatement;
 import com.arcadedb.query.sql.parser.DropContinuousAggregateStatement;
+import com.arcadedb.query.sql.parser.DropDatabaseLinkStatement;
 import com.arcadedb.query.sql.parser.DropGraphAnalyticalViewStatement;
 import com.arcadedb.query.sql.parser.DropIndexStatement;
 import com.arcadedb.query.sql.parser.DropMaterializedViewStatement;
@@ -3371,7 +3375,9 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         final String token = ctx.getStart().getText();
         final int colon = token.indexOf(':');
         item.leftIdentifier = new Identifier(token.substring(0, colon));
-        item.right = new SQLAntlrParser(null).parseExpression(token.substring(colon + 1));
+        final String value = token.substring(colon + 1);
+        // a part of a text accepted already, whatever the limit of the database it was accepted for
+        item.right = StatementLengthLimit.allowing(value, () -> new SQLAntlrParser(null).parseExpression(value));
         return item;
       } else if (ctx.MAXDEPTH() != null) {
         // the keyword is case-insensitive but the option consumers look the key up as spelled: normalise it
@@ -4861,6 +4867,9 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     } else if (ctx.bucket != null && ctx.position != null) {
       // Legacy format: #bucket:position or bucket:position (supports negative numbers)
       rid.bucket = ridPart(ctx.bucketSign, ctx.bucket);
+      if (ctx.link != null)
+        // #link:bucket:position, A RECORD OF A LINKED DATABASE (ISSUE #15819)
+        rid.bucket.setValue(RID.linkedBucketId(ridPart(null, ctx.link).getValue().longValue(), rid.bucket.getValue().longValue()));
       rid.position = ridPart(ctx.positionSign, ctx.position);
       rid.legacy = true;
     }
@@ -4959,17 +4968,27 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       indexId.indexName = (Identifier) visit(ctx.identifier());
       indexId.type = IndexIdentifier.Type.INDEX;
     } else if (ctx.INDEXVALUES_IDENTIFIER() != null) {
-      indexId.indexNameString = ctx.INDEXVALUES_IDENTIFIER().getText();
+      indexId.indexName = indexValuesName(ctx.INDEXVALUES_IDENTIFIER().getText());
       indexId.type = IndexIdentifier.Type.VALUES;
     } else if (ctx.INDEXVALUESASC_IDENTIFIER() != null) {
-      indexId.indexNameString = ctx.INDEXVALUESASC_IDENTIFIER().getText();
+      indexId.indexName = indexValuesName(ctx.INDEXVALUESASC_IDENTIFIER().getText());
       indexId.type = IndexIdentifier.Type.VALUESASC;
     } else if (ctx.INDEXVALUESDESC_IDENTIFIER() != null) {
-      indexId.indexNameString = ctx.INDEXVALUESDESC_IDENTIFIER().getText();
+      indexId.indexName = indexValuesName(ctx.INDEXVALUESDESC_IDENTIFIER().getText());
       indexId.type = IndexIdentifier.Type.VALUESDESC;
     }
 
     return indexId;
+  }
+
+  /**
+   * The index name of an {@code indexvalues:}, {@code indexvaluesasc:} or {@code indexvaluesdesc:} token, which the lexer reads as
+   * one token with its prefix: the name is what follows the colon, so the index is looked up by its own name. A back-tick quoted
+   * name is read as a quoted identifier is anywhere else, which is how an index named {@code Type[property]} is written.
+   */
+  private static Identifier indexValuesName(final String tokenText) {
+    final String name = tokenText.substring(tokenText.indexOf(':') + 1);
+    return name.charAt(0) == '`' ? Identifier.quoted(name) : new Identifier(name);
   }
 
   /**
@@ -5868,6 +5887,10 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       }
       stmt.batch = batch;
     }
+
+    // TIMEOUT clause (issue #14812: documented, but the grammar never had it)
+    if (deleteCtx.timeout() != null)
+      stmt.timeout = (Timeout) visit(deleteCtx.timeout());
 
     // UNSAFE flag
     stmt.unsafe = deleteCtx.UNSAFE() != null;
@@ -7337,6 +7360,25 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     // IF EXISTS
     stmt.ifExists = bodyCtx.IF() != null && bodyCtx.EXISTS() != null;
 
+    return stmt;
+  }
+
+  @Override
+  public CreateDatabaseLinkStatement visitCreateDatabaseLinkStmt(final SQLParser.CreateDatabaseLinkStmtContext ctx) {
+    final SQLParser.CreateDatabaseLinkBodyContext body = ctx.createDatabaseLinkBody();
+    final CreateDatabaseLinkStatement stmt = new CreateDatabaseLinkStatement();
+    stmt.target = (Identifier) visit(body.identifier());
+    stmt.unidirectional = body.UNIDIRECTIONAL() != null;
+    stmt.ifNotExists = body.IF() != null;
+    return stmt;
+  }
+
+  @Override
+  public DropDatabaseLinkStatement visitDropDatabaseLinkStmt(final SQLParser.DropDatabaseLinkStmtContext ctx) {
+    final SQLParser.DropDatabaseLinkBodyContext body = ctx.dropDatabaseLinkBody();
+    final DropDatabaseLinkStatement stmt = new DropDatabaseLinkStatement();
+    stmt.target = (Identifier) visit(body.identifier());
+    stmt.ifExists = body.IF() != null;
     return stmt;
   }
 

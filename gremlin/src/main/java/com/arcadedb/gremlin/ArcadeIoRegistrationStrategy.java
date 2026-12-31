@@ -18,6 +18,7 @@
  */
 package com.arcadedb.gremlin;
 
+import com.arcadedb.database.LocalOnlyScope;
 import com.arcadedb.gremlin.io.ArcadeIoRegistry;
 import org.apache.tinkerpop.gremlin.process.traversal.IO;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
@@ -48,6 +49,7 @@ public class ArcadeIoRegistrationStrategy extends AbstractTraversalStrategy<Trav
     for (final Object step : traversal.getSteps())
       if (step instanceof IoStep ioStep) {
         if (!checked) {
+          LocalOnlyScope.check("the io() step");
           checkIoPermission(traversal);
           checked = true;
         }

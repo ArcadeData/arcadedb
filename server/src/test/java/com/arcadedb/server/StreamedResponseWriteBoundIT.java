@@ -228,6 +228,107 @@ class StreamedResponseWriteBoundIT extends BaseGraphServerTest {
     assertStreamCutShort(body, "{\"record\"", "{\"stats\"");
   }
 
+  /** The buffered encoding of the same answer, which a request without the {@code Accept} header gets. */
+  @Test
+  @Timeout(300)
+  void aBufferedPostQueryKeepsToTheWriteBudget() throws Exception {
+    createBigRows();
+    final String answer = requestAndDrainLate("POST", "/api/v1/query/" + getDatabaseName(), "application/json",
+        new JSONObject().put("language", "sql").put("command", "select from Big7806").toString());
+    assertBufferedAnswerCutShort(answer, "HTTP/1.1 200", (long) ROWS * ROW_PAYLOAD);
+  }
+
+  /** An error answer is as large as what it quotes: here the name of a query language that does not exist. */
+  @Test
+  @Timeout(300)
+  void aBufferedErrorAnswerKeepsToTheWriteBudget() throws Exception {
+    final String language = "x".repeat(ROWS * ROW_PAYLOAD / 2);
+    final String answer = requestAndDrainLate("POST", "/api/v1/query/" + getDatabaseName(), "application/json",
+        new JSONObject().put("language", language).put("command", "select 1").toString());
+    assertBufferedAnswerCutShort(answer, "HTTP/1.1 4", language.length());
+  }
+
+  /** The answers replayed from the idempotency cache, asked for several times on one connection. */
+  @Test
+  @Timeout(300)
+  void replayedAnswersKeepToTheWriteBudget() throws Exception {
+    createBigRows();
+    final int port = getServer(0).getHttpServer().getPort();
+    final String payload = new JSONObject().put("language", "sql").put("command", "select from Big7806 limit 200").toString();
+    final String head = "POST /api/v1/command/" + getDatabaseName() + " HTTP/1.1\r\n"
+        + "Host: 127.0.0.1:" + port + "\r\n"
+        + "Authorization: " + rootAuthorization() + "\r\n"
+        + "X-Request-Id: replayed-answer\r\n"
+        + "Content-Type: application/json\r\n"
+        + "Content-Length: " + payload.getBytes(StandardCharsets.UTF_8).length + "\r\n";
+
+    final HttpResponse<byte[]> first = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+            URI.create(getServerHttpUrl("/api/v1/command/" + getDatabaseName())))
+        .header("Authorization", rootAuthorization())
+        .header("X-Request-Id", "replayed-answer")
+        .header("Content-Type", "application/json")
+        .POST(HttpRequest.BodyPublishers.ofString(payload)).build(), HttpResponse.BodyHandlers.ofByteArray());
+    assertThat(first.statusCode()).isEqualTo(200);
+
+    final int copies = 40;
+    try (final Socket socket = new Socket()) {
+      socket.setReceiveBufferSize(4096);
+      socket.connect(new InetSocketAddress("127.0.0.1", port), 30_000);
+      socket.setSoTimeout(HANG_DETECT_MS);
+      final OutputStream out = socket.getOutputStream();
+      for (int i = 0; i < copies; i++)
+        out.write((head + (i == copies - 1 ? "Connection: close\r\n" : "") + "\r\n" + payload).getBytes(StandardCharsets.UTF_8));
+      out.flush();
+
+      Thread.sleep(NOT_READING_MS);
+
+      assertThat((long) readRemaining(socket.getInputStream()).length)
+          .as("the server must give up on replayed answers that are not read and close the connection")
+          .isLessThan((long) copies * first.body().length);
+    }
+  }
+
+  /** A buffered answer on HTTP/2, where only the stream of the response is ended. */
+  @Test
+  @Timeout(300)
+  void aBufferedPostQueryOnHttp2KeepsToTheWriteBudget() throws Exception {
+    final Database db = getServerDatabase(0, getDatabaseName());
+    db.getSchema().createDocumentType("Huge15629");
+    final String padding = "x".repeat(ROW_PAYLOAD);
+    db.transaction(() -> {
+      for (int i = 0; i < 2 * ROWS; i++)
+        db.newDocument("Huge15629").set("n", i).set("payload", padding).save();
+    });
+
+    final CountDownLatch givenUp = new CountDownLatch(1);
+    final Logger logger = onWriteGivenUp(givenUp);
+    final HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_2).build();
+    try {
+      assertThat(client.send(queryRequest("select 1 as one"), HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(200);
+
+      final HttpResponse<InputStream> response = client.send(HttpRequest.newBuilder(
+              URI.create(getServerHttpUrl("/api/v1/query/" + getDatabaseName())))
+          .header("Authorization", rootAuthorization())
+          .header("Content-Type", "application/json")
+          .POST(HttpRequest.BodyPublishers.ofString(
+              new JSONObject().put("language", "sql").put("command", "select from Huge15629").toString()))
+          .build(), HttpResponse.BodyHandlers.ofInputStream());
+      assertThat(response.statusCode()).isEqualTo(200);
+      assertThat(response.version()).isEqualTo(HttpClient.Version.HTTP_2);
+
+      assertThat(givenUp.await(60, TimeUnit.SECONDS)).as("the server must give up on the response").isTrue();
+      Awaitility.await().atMost(60, TimeUnit.SECONDS).until(() -> !isAWorkerWriting());
+      try (final InputStream body = response.body()) {
+        assertThatThrownBy(body::readAllBytes).as("the response must not look complete").isInstanceOf(IOException.class);
+      }
+    } finally {
+      client.shutdownNow();
+      LogManager.instance().setLogger(logger);
+    }
+    assertThat(HttpClient.newHttpClient().send(queryRequest("select 1 as one"), HttpResponse.BodyHandlers.ofString()).statusCode())
+        .as("the server still answers").isEqualTo(200);
+  }
+
   @Test
   @Timeout(300)
   void aStreamedCommandNobodyReadsIsGivenUpOn() throws Exception {
@@ -280,6 +381,24 @@ class StreamedResponseWriteBoundIT extends BaseGraphServerTest {
     } finally {
       conn.disconnect();
     }
+  }
+
+  private void assertBufferedAnswerCutShort(final String answer, final String status, final long atLeast) {
+    assertThat(answer).startsWith(status);
+    final int endOfHead = answer.indexOf("\r\n\r\n");
+    final String lengthHeader = "content-length: ";
+    final int from = answer.toLowerCase(Locale.ROOT).indexOf(lengthHeader) + lengthHeader.length();
+    final long declared = Long.parseLong(answer.substring(from, answer.indexOf("\r\n", from)).trim());
+    assertThat(declared).as("the answer must be larger than the socket buffers can hold").isGreaterThan(atLeast);
+    // The answer is ASCII, so characters are bytes
+    assertThat((long) answer.length() - endOfHead - 4)
+        .as("the server must give up on a buffered response that is not read and close the connection")
+        .isLessThan(declared);
+  }
+
+  private static String rootAuthorization() {
+    return "Basic " + Base64.getEncoder()
+        .encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8));
   }
 
   private void createBigRows() {

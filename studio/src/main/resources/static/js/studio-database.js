@@ -632,7 +632,7 @@ function buildDatasetCardHtml(ds, fromModal) {
   return '<div class="col-md-4">' +
     '<div class="card quick-start-card">' +
       '<div class="card-body text-center" style="padding: 20px 16px;">' +
-        '<i class="fa ' + escapeHtml(ds.icon) + '" aria-hidden="true" style="font-size: 2rem; color: #00aeee; margin-bottom: 10px; display: block;"></i>' +
+        '<i class="fa ' + escapeHtml(ds.icon) + '" aria-hidden="true" style="font-size: 2rem; color: var(--color-brand-text); margin-bottom: 10px; display: block;"></i>' +
         '<div style="font-weight: 600; font-size: 0.95rem; margin-bottom: 4px;">' +
           '<button type="button" class="quick-start-card-button"' + studioAction("importSampleDatabase", importArgs) + ' aria-label="Import sample database ' + escapeHtml(ds.name) + '">' + escapeHtml(ds.name) + '</button>' +
           infoLink +
@@ -666,9 +666,9 @@ function importSampleDatabase(name, path, format, fromModal) {
   var isRestore = (format === "arcadedb");
 
   $(overlay).html(
-    '<div class="spinner-border text-primary" style="width: 3rem; height: 3rem;"></div>' +
+    '<div class="import-progress"><div class="spinner-border text-primary" style="width: 3rem; height: 3rem;"></div>' +
     '<h5 id="importProgressTitle" style="margin-top: 16px; font-weight: 600;">Importing ' + escapeHtml(name) + '...</h5>' +
-    '<p id="importProgressMsg" style="color: var(--text-secondary, #888);">Connecting to server...</p>'
+    '<p id="importProgressMsg" style="color: var(--text-secondary, #888);">Connecting to server...</p></div>'
   ).css("display", "flex");
 
   var onComplete = function() {
@@ -1030,13 +1030,16 @@ function runRepartition(typeName) {
         .done(function (data) {
           let moved = 0;
           let rebuilt = 0;
+          let warning = null;
           if (data && data.result && data.result.length > 0) {
             moved = data.result[0].recordsMoved || 0;
             rebuilt = data.result[0].recordsRebuilt || 0;
+            warning = data.result[0].warning;
           }
-          globalNotify("Repartition complete",
-            "Type " + typeName + ": " + rebuilt + " records walked, " + moved + " moved.",
-            "success");
+          // A warning says what is left to do, for example that the partitioning changed again while the rebuild ran
+          globalNotify(warning ? "Repartition not complete" : "Repartition complete",
+            "Type " + typeName + ": " + rebuilt + " records walked, " + moved + " moved." + (warning ? " " + warning : ""),
+            warning ? "warning" : "success");
           // Reload the schema and re-render the type detail so the warning banner clears.
           displaySchema(function () { showTypeDetail(typeName); });
         })
@@ -2990,7 +2993,7 @@ function populateReferencePanel() {
       var subcats = cats[section];
       for (var cat in subcats) {
         html += "<div class='fn-ref-category' data-category='" + escapeHtml(cat) + "'>";
-        html += "<div style='font-size:0.75rem;font-weight:600;color:var(--color-brand);margin:4px 0 2px;'>" + escapeHtml(cat) + "</div>";
+        html += "<div style='font-size:0.75rem;font-weight:600;color:var(--color-brand-text);margin:4px 0 2px;'>" + escapeHtml(cat) + "</div>";
         var funcs = subcats[cat];
         for (var i = 0; i < funcs.length; i++) {
           var fn = funcs[i];
@@ -4811,7 +4814,14 @@ $(document).ready(function () {
       loadStorageIndexes();
     } else if (activeTab == "tab-db-dictionary-sel") {
       loadStorageDictionary();
+    } else if (activeTab == "tab-db-links-sel") {
+      loadDatabaseLinks();
     }
+  });
+
+  $(document).on("databaseChanged", function () {
+    if ($("#tab-db-links-sel").hasClass("active"))
+      loadDatabaseLinks();
   });
 
   $("#dbMetricsAutoRefresh").on("change", function () {
@@ -6695,4 +6705,88 @@ function loadStorageDictionary() {
   }).fail(function (jqXHR) {
     globalNotifyError(jqXHR.responseText);
   });
+}
+
+// ===== Links Tab (issue #15819) =====
+
+function databaseLinkCommand(database, command) {
+  return jQuery.ajax({
+    type: "POST",
+    url: "api/v1/command/" + encodeDatabaseName(database),
+    data: JSON.stringify({ language: "sql", command: command }),
+    beforeSend: function (xhr) { xhr.setRequestHeader("Authorization", globalCredentials); },
+  }).fail(function (jqXHR) {
+    globalNotifyError(jqXHR.responseText);
+  });
+}
+
+function loadDatabaseLinks() {
+  let database = getCurrentDatabase();
+  if (!database) return;
+
+  // Never the links of the previous database under the name of this one: Drop acts on what is listed
+  $("#dbLinksList").html("");
+  databaseLinkCommand(database, "SELECT FROM schema:databaseLinks").done(function (data) {
+    if (getCurrentDatabase() === database)
+      $("#dbLinksList").html(renderDatabaseLinks(database, data.result || []));
+  });
+}
+
+function renderDatabaseLinks(database, links) {
+  if (links.length === 0)
+    return "<p>The database has no links.</p>";
+
+  let html = "<table class='table table-striped table-sm'><thead><tr><th scope='col'>Number</th>" +
+    "<th scope='col'>Database</th><th scope='col'>Status</th><th scope='col'><span class='visually-hidden'>Actions</span></th></tr></thead><tbody>";
+  for (const link of links)
+    html += "<tr><td>" + escapeHtml(String(link.id)) + "</td><td>" + escapeHtml(link.database) + "</td><td>" +
+      (link.available ? "Available" : "Not available") + "</td><td class='text-end'><button class='btn btn-sm db-action-btn'" +
+      studioAction("dropDatabaseLink", [database, link.database]) + " aria-label='Drop the link to " + escapeHtml(link.database) + "'>" +
+      "<i class='fa fa-trash'></i> Drop</button></td></tr>";
+  return html + "</tbody></table>";
+}
+
+function createDatabaseLink() {
+  let database = getCurrentDatabase();
+  if (!database) {
+    globalNotify("Error", "Database not selected", "danger");
+    return;
+  }
+
+  let options = "";
+  for (const name of globalDatabaseList || [])
+    if (name !== database)
+      options += "<option value='" + escapeHtml(name) + "'></option>";
+
+  let html = "<label for='inputLinkDatabase'>Database to link:</label>" +
+    "<input class='form-control mt-1 mb-2' id='inputLinkDatabase' list='linkDatabases' autocomplete='off' data-enter-click='globalModalConfirmBtn'>" +
+    "<datalist id='linkDatabases'>" + options + "</datalist>" +
+    "<label for='inputLinkDirection'>Direction:</label>" +
+    "<select class='form-select mt-1' id='inputLinkDirection'><option value='both' selected>Both directions</option>" +
+    "<option value='one'>Only from " + escapeHtml(database) + "</option></select>" +
+    "<div class='form-text'>Edges of a bidirectional type need both directions.</div>";
+
+  globalPrompt("Create a database link", html, "Create", function (values) {
+    let target = (values["inputLinkDatabase"] || "").trim();
+    if (target === "") {
+      globalNotify("Error", "The database to link is required", "danger");
+      return;
+    }
+
+    let oneWay = values["inputLinkDirection"] === "one";
+    databaseLinkCommand(database, "CREATE DATABASE LINK TO " + quoteSqlName(target) + (oneWay ? " UNIDIRECTIONAL" : "")).done(loadDatabaseLinks);
+  });
+}
+
+function dropDatabaseLink(database, target) {
+  globalConfirm(
+    "Drop database link",
+    "Are you sure you want to drop the link of the database <b>" + escapeHtml(database) + "</b> to <b>" + escapeHtml(target) + "</b>?<br>" +
+      "The link in the opposite direction, if there is one, stays.<br>" +
+      "The edges that cross it stay stored, and cannot be followed until a link to the same database is created again.",
+    "warning",
+    function () {
+      databaseLinkCommand(database, "DROP DATABASE LINK TO " + quoteSqlName(target)).done(loadDatabaseLinks);
+    },
+  );
 }

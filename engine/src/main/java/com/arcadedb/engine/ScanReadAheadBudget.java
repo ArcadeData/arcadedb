@@ -27,15 +27,18 @@ import java.util.concurrent.atomic.AtomicLong;
  * The bytes the scans of the JVM have read ahead of the queries that consume them, shared by every bucket of every database
  * (issue #9404).
  * <p>
- * A scan reads its records in batches, and a record that spans several pages is assembled into a buffer of its own. Those buffers
- * belong to no query: they are what the scan holds between reading a batch and handing it over, so the query heap budget does not
- * see them. {@link GlobalConfiguration#QUERY_BATCH_MAX_BYTES} bounds one batch; this pool bounds the sum of all of them, so a
+ * A scan reads its records in batches. A record that spans several pages is assembled into a buffer of its own, and one that fits its
+ * page is a view that keeps the whole page image in the heap once the page cache has let it go (issue #15811). Those buffers and
+ * images belong to no query: they are what the scan holds between reading a batch and handing it over, so the query heap budget does
+ * not see them. {@link GlobalConfiguration#QUERY_BATCH_MAX_BYTES} bounds one batch; this pool bounds the sum of all of them, so a
  * hundred queries scanning a hundred buckets cannot hold a hundred times the bound. A scan reads {@link #getAvailableBytes()} / a
- * share of what is left, so its batches get smaller as the pool fills - down to one record at a time - instead of failing.
+ * share of what is left, so its batches get smaller as the pool fills - down to one record, or the records of one page, at a time -
+ * instead of failing.
  * <p>
- * It is a soft limit: a batch always holds at least one record, and the bytes are reserved after the batch is read, so the pool can
- * go past its limit by the records scans hold at once. A scan gives its bytes back when it has handed its batch over, and - for one
- * the caller abandoned half way - when the garbage collector finds it (the same {@link Cleaner} approach as the query heap budget).
+ * It is a soft limit: a batch always holds at least one record (with its page), and the bytes are reserved after the batch is read,
+ * so the pool can go past its limit by the records scans hold at once. A scan gives its bytes back when it has handed its batch
+ * over, and - for one the caller abandoned half way - when the garbage collector finds it (the same {@link Cleaner} approach as the
+ * query heap budget).
  * <p>
  * The rows the producers of a parallel type scan queue for its consumer are read ahead too, and are charged here until the consumer
  * takes them (issue #15491), each one with the whole page image it keeps in the heap (issue #15315): a producer waits for room before

@@ -32,6 +32,7 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -57,6 +58,8 @@ public class DropIndexStatement extends DDLStatement {
 
   @Override
   public ResultSet executeDDL(final CommandContext context) {
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final InternalResultSet rs = new InternalResultSet();
     final Database db = context.getDatabase();
 
@@ -105,6 +108,10 @@ public class DropIndexStatement extends DDLStatement {
         MultiTypeIndexes.requireNotMember(schema, indexName);
         // the bucket index of a type index goes with the type index, never alone (#11303)
         TypeIndex.requireNotABucketIndex(schema, indexName);
+        schema.dropIndex(indexName);
+      } else if (schema.getEmbedded().isLostIndex(indexName)) {
+        // no index of the schema: the first page of its file is lost, and only its definition is left (issue #16253)
+        MultiTypeIndexes.requireNotMember(schema, indexName);
         schema.dropIndex(indexName);
       } else if (!schema.getEmbedded().forgetPendingIndexRebuild(indexName) && !ifExists)
         // neither an index nor the definition of one a truncate dropped and did not create again, which the test discards (#14339)

@@ -234,4 +234,39 @@ class VariableParserTest {
 
     assertThat(result).isEqualTo("<a>-<b>-<c>");
   }
+
+  @Test
+  void aLongTextFullOfVariablesIsResolved() {
+    final int variables = 20_000;
+    assertThat(VariableParser.resolveVariables("-${a}".repeat(variables), "${", "}", variable -> "x")).isEqualTo("-x".repeat(variables));
+    assertThat(VariableParser.resolveVariables("${a}".repeat(variables), "${", "}", variable -> "x")).isEqualTo("x".repeat(variables));
+  }
+
+  @Test
+  void aVariableWithoutItsEndLeavesTheTextBeforeItAsItIs() {
+    assertThat(VariableParser.resolveVariables("${a} ${b", "${", "}", variable -> "x")).isEqualTo("${a} ${b");
+    assertThat(VariableParser.resolveVariables("${a ${b} c}", "${", "}", variable -> "x")).isEqualTo("${a x c}");
+  }
+
+  @Test
+  void aVariableAloneIsAnsweredAsTheObjectItResolvesTo() {
+    final Object value = new Object();
+    assertThat(VariableParser.resolveVariables("${a}", "${", "}", variable -> value)).isSameAs(value);
+    assertThat(VariableParser.resolveVariables("${a}", "${", "}", variable -> null)).isNull();
+  }
+
+  @Test
+  void variablesWithNoValueNextToEachOtherAreRemoved() {
+    assertThat(VariableParser.resolveVariables("${a}${b}${c}", "${", "}", variable -> "b".equals(variable) ? null : variable)).isEqualTo("ac");
+    assertThat(VariableParser.resolveVariables("${a}${c}", "${", "}", variable -> "a".equals(variable) ? null : variable)).isEqualTo("c");
+  }
+
+  @Test
+  void aVariableThatCannotBeResolvedStaysAsItIsWithTheTextBeforeIt() {
+    assertThat(VariableParser.resolveVariables("${a} ${b} ${c}", "${", "}", variable -> {
+      if ("b".equals(variable))
+        throw new IllegalStateException("not resolved");
+      return "x";
+    })).isEqualTo("${a} ${b} x");
+  }
 }

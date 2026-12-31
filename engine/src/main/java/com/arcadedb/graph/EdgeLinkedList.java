@@ -20,6 +20,7 @@ package com.arcadedb.graph;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
@@ -84,8 +85,16 @@ public class EdgeLinkedList {
         direction);
   }
 
+  /**
+   * {@link #entryIterator} for a caller that takes an entry it does not find for a removed one: a part of the list that cannot be read
+   * right now is a {@link ConcurrentModificationException} to retry, never a shorter list.
+   */
+  public Iterator<Pair<RID, RID>> wholeEntryIterator() {
+    return entryIterator();
+  }
+
   public Iterator<Edge> edgeIterator(final String... edgeTypes) {
-    if (edgeTypes == null || edgeTypes.length == 0)
+    if (isUnfiltered(edgeTypes))
       return withCensus(new EdgeIterator(lastSegment, vertex.getIdentity(), direction));
     return withCensus(new EdgeIteratorFilter((DatabaseInternal) vertex.getDatabase(), vertex, direction, lastSegment, edgeTypes));
   }
@@ -126,7 +135,7 @@ public class EdgeLinkedList {
    * following a ghost fails and the traversals skip it.
    */
   public Iterator<Edge> edgeIteratorKnowingEndpoints(final String... edgeTypes) {
-    if (edgeTypes == null || edgeTypes.length == 0)
+    if (isUnfiltered(edgeTypes))
       return withCensus(new EdgeIterator(lastSegment, vertex.getIdentity(), direction, true));
     return withCensus(
         new EdgeIteratorFilter((DatabaseInternal) vertex.getDatabase(), vertex, direction, lastSegment, edgeTypes, true));
@@ -157,6 +166,7 @@ public class EdgeLinkedList {
   Iterator<Edge> edgeIteratorForRemoval(final DeletedSelfLoops deletedSelfLoops) {
     final EdgeIterator iterator = withCensus(new EdgeIterator(lastSegment, vertex.getIdentity(), direction));
     iterator.skipDeletedSelfLoops(deletedSelfLoops);
+    iterator.forRemoval();
     return iterator;
   }
 
@@ -243,7 +253,7 @@ public class EdgeLinkedList {
    */
   public Iterator<Edge> edgeIteratorConnectedTo(final RID neighbor, final String... edgeTypes) {
     final ResettableIteratorBase<Edge> iterator;
-    if (edgeTypes == null || edgeTypes.length == 0)
+    if (isUnfiltered(edgeTypes))
       iterator = new EdgeIterator(lastSegment, vertex.getIdentity(), direction);
     else
       iterator = new EdgeIteratorFilter((DatabaseInternal) vertex.getDatabase(), vertex, direction, lastSegment, edgeTypes);
@@ -253,7 +263,7 @@ public class EdgeLinkedList {
   }
 
   public Iterator<Vertex> vertexIterator(final String... edgeTypes) {
-    if (edgeTypes == null || edgeTypes.length == 0)
+    if (isUnfiltered(edgeTypes))
       return new VertexIterator((DatabaseInternal) vertex.getDatabase(), lastSegment, vertex.getIdentity(), direction);
     return new VertexIteratorFilter((DatabaseInternal) vertex.getDatabase(), lastSegment, edgeTypes, vertex.getIdentity(),
         direction);
@@ -268,7 +278,7 @@ public class EdgeLinkedList {
    * is decoded only if it is asked for (issue #10148, see {@link EdgeEntryRIDIterator}).
    */
   public EdgeEntryRIDIterator entryRidIterator(final String... edgeTypes) {
-    if (edgeTypes == null || edgeTypes.length == 0)
+    if (isUnfiltered(edgeTypes))
       return new RIDIterator(lastSegment);
     return new RIDIteratorFilter((DatabaseInternal) vertex.getDatabase(), lastSegment, edgeTypes);
   }
@@ -452,6 +462,15 @@ public class EdgeLinkedList {
     return guard != null && guard.revisits(previousRID) ? null : previousRID;
   }
 
+  /**
+   * Whether a walk yields every entry. With no type asked for it does, unless the list can hold edges of a linked database the caller may
+   * not access (issue #15819): those are left out, by the filter a walk over some types has anyway.
+   */
+  private boolean isUnfiltered(final String[] edgeTypes) {
+    return (edgeTypes == null || edgeTypes.length == 0) && (direction == Vertex.DIRECTION.OUT || !DatabaseLinks.canHideEdges(
+        (DatabaseInternal) vertex.getDatabase()));
+  }
+
   private static RID previousRIDOf(final EdgeSegment current) {
     return previousRIDOf(current, null);
   }
@@ -467,7 +486,7 @@ public class EdgeLinkedList {
   public long count(final String... edgeTypes) {
     // THE SAME PRIMITIVE BUCKET MASK THE FILTERED ITERATORS USE (#8417): NO BOXED SET BUILT AND PROBED PER CALL (#9539)
     final EdgeBucketMask mask;
-    if (edgeTypes != null && edgeTypes.length > 0) {
+    if (!isUnfiltered(edgeTypes)) {
       mask = EdgeBucketMask.of((DatabaseInternal) vertex.getDatabase(), edgeTypes);
       if (mask == null)
         return 0;
@@ -508,11 +527,14 @@ public class EdgeLinkedList {
 
   public void add(final RID edgeRID, final RID vertexRID) {
     final DatabaseInternal database = (DatabaseInternal) vertex.getDatabase();
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null)
+      // #15840: whichever way this append is committed, the vertex must not have been deleted meanwhile
+      tx.noteEdgeListOwner(vertex.getIdentity());
     if (lastSegment.add(edgeRID, vertexRID)) {
       database.updateRecord(lastSegment);
       // Record the in-chunk append as commutative: at commit, a page-version conflict on this chunk caused only
       // by concurrent appends can be resolved by replaying the append instead of retrying the whole transaction.
-      final TransactionContext tx = database.getTransactionIfExists();
       if (tx != null)
         tx.trackEdgeAppend(lastSegment.getIdentity(), edgeRID, vertexRID, vertex.getIdentity(), direction == Vertex.DIRECTION.OUT);
     } else {
@@ -552,6 +574,10 @@ public class EdgeLinkedList {
     final Set<Record> recordsToUpdate = new HashSet<>();
 
     final DatabaseInternal database = (DatabaseInternal) vertex.getDatabase();
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null)
+      // #15840: see add()
+      tx.noteEdgeListOwner(vertex.getIdentity());
 
     Vertex currentVertex = vertex;
 
@@ -600,7 +626,6 @@ public class EdgeLinkedList {
     // addAll batches its updateRecord calls and does not register individual appends: every touched segment is
     // written as a rewrite, excluding its page from the append-merge so a concurrent-append rebase can never lose these
     // edges.
-    final TransactionContext tx = database.getTransactionIfExists();
     for (final Record r : recordsToUpdate) {
       // A vertex is in the set for its head pointer only: its own bookkeeping, which no listener hears (issue #10207)
       if (r instanceof MutableVertex)
