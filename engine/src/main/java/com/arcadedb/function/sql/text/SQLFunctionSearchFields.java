@@ -268,17 +268,29 @@ public class SQLFunctionSearchFields extends SQLFunctionAbstract implements Inde
    * took the search away from a word index on the same property when its name sorted first (issue #13934).
    */
   private static FullTextFunctionSearch search(final DocumentType type, final List<String> fieldNames, final String queryString) {
-    TypeIndex best = null;
-    for (final TypeIndex typeIndex : TypeIndex.filterReadyForQueries(type.getAllIndexes(true)))
-      if (typeIndex.getType() == Schema.INDEX_TYPE.FULL_TEXT && covers(typeIndex.getPropertyNames(), fieldNames) && isBetter(
-          typeIndex, best) && !TextTrigramAnalyzer.isTextIndex(typeIndex))
-        best = typeIndex;
+    final Collection<TypeIndex> indexes = type.getAllIndexes(true);
+    TypeIndex best = bestIndex(TypeIndex.filterReadyForQueries(indexes), fieldNames);
+    if (best == null) {
+      // Only an index can answer: one created after this transaction wrote to the type is refused, not reported as missing (#14689)
+      best = bestIndex(TypeIndex.filterHiddenFromTransaction(indexes), fieldNames);
+      if (best != null)
+        best.requireVisibleToTransaction();
+    }
 
     if (best == null)
       return null;
     // The field names are distinct (see fieldNames): the index covers exactly them when it has no other property
     final boolean exactly = best.getPropertyNames().size() == fieldNames.size();
     return new FullTextFunctionSearch(best, queryString, exactly ? null : fieldNames);
+  }
+
+  private static TypeIndex bestIndex(final List<TypeIndex> indexes, final List<String> fieldNames) {
+    TypeIndex best = null;
+    for (final TypeIndex typeIndex : indexes)
+      if (typeIndex.getType() == Schema.INDEX_TYPE.FULL_TEXT && covers(typeIndex.getPropertyNames(), fieldNames) && isBetter(
+          typeIndex, best) && !TextTrigramAnalyzer.isTextIndex(typeIndex))
+        best = typeIndex;
+    return best;
   }
 
   /** Fewer properties first, then the name, so that every evaluation of a statement picks the same index. */

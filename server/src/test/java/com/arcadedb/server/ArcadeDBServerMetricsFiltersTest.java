@@ -19,10 +19,13 @@
 package com.arcadedb.server;
 
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
+import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import com.arcadedb.server.monitor.MicrometerQueryMetricsRecorder;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -38,6 +41,17 @@ import static org.assertj.core.api.Assertions.assertThat;
  * {@code MeterFilter} can never be removed from a registry once installed.
  */
 class ArcadeDBServerMetricsFiltersTest {
+
+  /**
+   * The budgets of the db tag are JVM-wide, like the caches they bound, and the filters ask them: whatever ran before in this
+   * fork has admitted its own database names, and the tests below count from zero and leave nothing behind.
+   */
+  @BeforeEach
+  @AfterEach
+  void startFromEmptyDatabaseBudgets() {
+    MicrometerQueryMetricsRecorder.invalidateTimerCache();
+    AbstractServerHttpHandler.invalidateTimerCache();
+  }
 
   @Test
   void theLanguageTagOfTheQueryTimerIsCappedInTheRegistry() {
@@ -64,8 +78,7 @@ class ArcadeDBServerMetricsFiltersTest {
     final MeterRegistry registry = new SimpleMeterRegistry();
     ArcadeDBServer.installCardinalityMeterFilters(registry.config());
 
-    final int budget = MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES
-        + MicrometerQueryMetricsRecorder.RESERVED_DB_TAG_VALUES;
+    final int budget = MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES;
     for (int i = 0; i < budget; i++)
       queryTimer(registry, "sql", "db" + i);
 
@@ -74,6 +87,63 @@ class ArcadeDBServerMetricsFiltersTest {
     assertThat(registry.find("arcadedb.query.duration").tag("db", "one-database-too-many").timer())
         .as("database-name churn must not grow the registry without bound").isNull();
     assertThat(registry.find("arcadedb.query.duration").timers()).hasSize(budget);
+
+    // The value the names past the budget are collapsed onto is no name: it is registered with the budget full (issue #15077)
+    queryTimer(registry, "sql", "other");
+    assertThat(registry.find("arcadedb.query.duration").tag("db", "other").timer()).isNotNull();
+  }
+
+  @Test
+  void theDatabaseTagOfTheHttpTimerIsCappedInTheRegistry() {
+    final MeterRegistry registry = new SimpleMeterRegistry();
+    ArcadeDBServer.installCardinalityMeterFilters(registry.config());
+
+    final int budget = AbstractServerHttpHandler.MAX_DB_TAG_VALUES;
+    for (int i = 0; i < budget; i++)
+      Timer.builder("arcadedb.http.requests").tag("path", "/p").tag("db", "db" + i).register(registry);
+
+    Timer.builder("arcadedb.http.requests").tag("path", "/p").tag("db", "one-database-too-many").register(registry);
+
+    assertThat(registry.find("arcadedb.http.requests").tag("db", "one-database-too-many").timer())
+        .as("database-name churn must not grow the registry without bound").isNull();
+    assertThat(registry.find("arcadedb.http.requests").timers()).hasSize(budget);
+
+    // The three values that name no database are registered with the budget full
+    for (final String reserved : new String[] { "none", "unknown", "other" }) {
+      Timer.builder("arcadedb.http.requests").tag("path", "/p").tag("db", reserved).register(registry);
+      assertThat(registry.find("arcadedb.http.requests").tag("db", reserved).timer()).isNotNull();
+    }
+  }
+
+  /**
+   * The names the filter counts are the ones that have series now. {@code MeterFilter.maximumAllowableTags} counted every name
+   * the JVM ever saw, so a server that creates and drops databases ran out of names after a thousand drops and every database
+   * created afterwards was denied by the registry, or collapsed onto "other" by the cache, until the JVM restarted (issue #15077).
+   */
+  @Test
+  void aDroppedDatabaseGivesItsNameBackToTheRegistryFilter() {
+    final MeterRegistry registry = new SimpleMeterRegistry();
+    ArcadeDBServer.installCardinalityMeterFilters(registry.config());
+
+    for (int i = 0; i < MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES; i++) {
+      queryTimer(registry, "sql", "db" + i);
+      Timer.builder("arcadedb.http.requests").tag("path", "/p").tag("db", "db" + i).register(registry);
+    }
+    queryTimer(registry, "sql", "created-later");
+    Timer.builder("arcadedb.http.requests").tag("path", "/p").tag("db", "created-later").register(registry);
+    assertThat(registry.find("arcadedb.query.duration").tag("db", "created-later").timer()).isNull();
+    assertThat(registry.find("arcadedb.http.requests").tag("db", "created-later").timer()).isNull();
+
+    DroppedDatabaseMetrics.remove("db7");
+
+    queryTimer(registry, "sql", "created-later");
+    Timer.builder("arcadedb.http.requests").tag("path", "/p").tag("db", "created-later").register(registry);
+    assertThat(registry.find("arcadedb.query.duration").tag("db", "created-later").timer()).isNotNull();
+    assertThat(registry.find("arcadedb.http.requests").tag("db", "created-later").timer()).isNotNull();
+
+    // One slot was freed, not the whole budget
+    queryTimer(registry, "sql", "one-database-too-many");
+    assertThat(registry.find("arcadedb.query.duration").tag("db", "one-database-too-many").timer()).isNull();
   }
 
   @Test

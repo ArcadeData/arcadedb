@@ -20,6 +20,7 @@ package com.arcadedb.query.sql.method.geo;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.function.sql.geo.GeoUtils;
+import com.arcadedb.function.sql.geo.GeometryTooComplexException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
 import org.locationtech.spatial4j.shape.Shape;
@@ -71,6 +72,9 @@ public abstract class AbstractSQLGeoRelationMethod extends AbstractSQLMethod {
     final Shape target;
     try {
       target = GeoUtils.parseGeometry(value);
+    } catch (final GeometryTooComplexException e) {
+      // a geometry the method does not work on is reported, as the geo.* functions do, not filtered out
+      throw e;
     } catch (final IllegalArgumentException e) {
       return null;
     }

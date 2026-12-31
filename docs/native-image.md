@@ -561,12 +561,21 @@ binaries, the OTLP exporters (`smoke.sh`'s stand-in collector) and the Raft clus
 
 ### JVector and SIMD
 
-The build passes `--add-modules=jdk.incubator.vector` so the JDK's Vector API module is available in
-the image, and JVector (ArcadeDB's vector-index library) can load and run. Whether `native-image`
-generates the same SIMD-intrinsic code paths the JIT produces on the JVM, or falls back to scalar
-execution for some of those operations, has not been rigorously benchmarked here. Treat this as a
-possible performance gap under the native image, not a correctness concern - vector search results
-should be identical either way.
+The build passes `--add-modules=jdk.incubator.vector` so the JDK's Vector API module is available in the image, but native-image does not
+compile its calls to SIMD instructions, and they end up slower than plain Java. JVector's scalar provider runs instead (#10072).
+native-image does not vectorize a plain Java loop either, so the three distances every graph build and every search consist of (dot product,
+cosine, and squared Euclidean distance) are written in C: `native/src/main/resources/com/arcadedb/nativeimage/vector-kernels.c`.
+
+`VectorKernelsFeature` compiles that file while the image is built, with the C compiler native-image links with, for the `-march` of the
+image, and links it into the executable. There is no library to ship or to load, so it also works in the fully static `linux/amd64`
+executable, which cannot load one. `VectorKernelsSubstitution` puts the C functions in the place of JVector's scalar ones. The other methods
+of JVector's scalar provider are unchanged, and so is the JVM distribution.
+
+The distances were checked for `x86-64-v3`, `x86-64-v2`, and `compatibility` on x86-64 and for `armv8-a` on ARM64, with GCC, Apple's Clang,
+and Microsoft's compiler. The flags for `x86-64-v4` (AVX-512) are there, but nothing was run with them.
+
+The feature uses classes of the image builder that are not public API (checked with GraalVM 25.0.2), so a new GraalVM version has to be
+checked against it: the build fails if one of them moved. When native-image compiles the Vector API to SIMD instructions, all of this can go.
 
 ### CA trust nuance
 

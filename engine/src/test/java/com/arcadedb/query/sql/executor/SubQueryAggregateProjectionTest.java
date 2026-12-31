@@ -162,4 +162,103 @@ class SubQueryAggregateProjectionTest extends TestHelper {
       ids.add(row.getProperty("id"));
     assertThat(ids).isEqualTo(expected);
   }
+
+  // Issue #15401: the explicit LET form. A LET variable the planner moves into the global LET holds one value per execution, as
+  // the lifted sub-query of #13378 does, so it can be combined with an aggregate in one projection item.
+
+  @Test
+  void anAggregateTimesAGlobalLetQueryPerGroup() {
+    final String sql = "SELECT g, sum(id) * $x[0].m AS s FROM T LET $x = (SELECT max(id) AS m FROM U) GROUP BY g ORDER BY g";
+    // twice: the second execution is answered by the cached plan
+    for (int run = 0; run < 2; run++) {
+      final List<Result> rows = run(sql);
+      assertThat(rows).hasSize(7);
+      for (final Result row : rows) {
+        final int g = row.getProperty("g");
+        assertThat(row.<Number>getProperty("s").longValue()).isEqualTo(sumOfGroup(g) * (N - 1));
+      }
+    }
+  }
+
+  @Test
+  void anAggregateTimesAGlobalLetLiteralPerGroup() {
+    final List<Result> rows = run("SELECT g, sum(id) * $x AS s FROM T LET $x = 3 GROUP BY g ORDER BY g");
+    assertThat(rows).hasSize(7);
+    for (final Result row : rows) {
+      final int g = row.getProperty("g");
+      assertThat(row.<Number>getProperty("s").longValue()).isEqualTo(sumOfGroup(g) * 3);
+    }
+  }
+
+  @Test
+  void aParenthesizedAggregateAndGlobalLetPerGroup() {
+    final List<Result> rows = run(
+        "SELECT g, (sum(id) + $x[0].m) * 2 AS s FROM T LET $x = (SELECT max(id) AS m FROM U) GROUP BY g ORDER BY g");
+    assertThat(rows).hasSize(7);
+    for (final Result row : rows) {
+      final int g = row.getProperty("g");
+      assertThat(row.<Number>getProperty("s").longValue()).isEqualTo((sumOfGroup(g) + N - 1) * 2);
+    }
+  }
+
+  @Test
+  void anAggregateAndAGlobalLetWithoutGroupBy() {
+    final long total = (long) N * (N - 1) / 2;
+
+    final List<Result> rows = run("SELECT sum(id) * $x[0].m AS s FROM T LET $x = (SELECT max(id) AS m FROM U)");
+    assertThat(rows).hasSize(1);
+    assertThat(rows.getFirst().<Number>getProperty("s").longValue()).isEqualTo(total * (N - 1));
+
+    final List<Result> left = run("SELECT $x - count(*) AS s FROM T LET $x = 5");
+    assertThat(left).hasSize(1);
+    assertThat(left.getFirst().<Number>getProperty("s").longValue()).isEqualTo(5L - N);
+  }
+
+  @Test
+  void aGlobalLetReadingAnotherGlobalLetIsGlobalToo() {
+    // $y reads only $x, which is global: $y is one value per execution as well
+    final List<Result> rows = run(
+        "SELECT g, sum(id) * $y AS s FROM T LET $x = (SELECT max(id) AS m FROM U), $y = $x[0].m * 2 GROUP BY g ORDER BY g");
+    assertThat(rows).hasSize(7);
+    for (final Result row : rows) {
+      final int g = row.getProperty("g");
+      assertThat(row.<Number>getProperty("s").longValue()).isEqualTo(sumOfGroup(g) * (N - 1) * 2);
+    }
+
+    // and a per-record LET reading it still sees its value on every row
+    final List<Result> perRow = run("SELECT id, $z AS z FROM T LET $x = 10, $y = $x * 2, $z = id + $y WHERE id < 3 ORDER BY id");
+    assertThat(perRow).hasSize(3);
+    for (final Result row : perRow)
+      assertThat(row.<Number>getProperty("z").intValue()).isEqualTo(row.<Integer>getProperty("id") + 20);
+  }
+
+  @Test
+  void aLetReadingTheRowIsStillRefused() {
+    assertThatThrownBy(() -> run("SELECT g, sum(id) * $x AS s FROM T LET $x = id GROUP BY g"))
+        .isInstanceOf(ArcadeDBException.class)
+        .hasMessageContaining("Cannot mix aggregate");
+  }
+
+  @Test
+  void aLetReadingAPerRecordLetIsStillRefused() {
+    assertThatThrownBy(() -> run("SELECT g, sum(id) * $y AS s FROM T LET $x = id, $y = $x * 2 GROUP BY g"))
+        .isInstanceOf(ArcadeDBException.class)
+        .hasMessageContaining("Cannot mix aggregate");
+  }
+
+  @Test
+  void aLetQueryCorrelatedThroughParentIsStillRefused() {
+    assertThatThrownBy(
+        () -> run("SELECT g, sum(id) * $x[0].m AS s FROM T LET $x = (SELECT max(id) AS m FROM U WHERE id < $parent.$current.id) GROUP BY g"))
+        .isInstanceOf(ArcadeDBException.class)
+        .hasMessageContaining("Cannot mix aggregate");
+  }
+
+  @Test
+  void aLetQueryReadingAPerRecordLetIsStillRefused() {
+    assertThatThrownBy(
+        () -> run("SELECT g, sum(id) * $x[0].m AS s FROM T LET $a = id, $x = (SELECT max(id) AS m FROM U WHERE id < $a) GROUP BY g"))
+        .isInstanceOf(ArcadeDBException.class)
+        .hasMessageContaining("Cannot mix aggregate");
+  }
 }

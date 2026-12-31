@@ -167,6 +167,16 @@ public class AndBlock extends BooleanExpression {
     return true;
   }
 
+  @Override
+  public boolean keepsNoReferenceToTheRow() {
+    if (subBlocks.isEmpty())
+      return false;
+    for (final BooleanExpression child : subBlocks)
+      if (child == null || !child.keepsNoReferenceToTheRow())
+        return false;
+    return true;
+  }
+
   /** What each child sets, worked out once: {@link #NO_SCORING_CHILD} when no child sets {@code $score}. */
   private byte[] scoringChildren(final CommandContext context) {
     byte[] children = scoringChildren;

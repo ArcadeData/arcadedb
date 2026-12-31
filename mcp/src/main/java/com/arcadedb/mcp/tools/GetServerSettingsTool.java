@@ -25,6 +25,7 @@ import com.arcadedb.mcp.MCPRefusalException;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.Set;
@@ -72,7 +73,7 @@ public class GetServerSettingsTool {
       // The EFFECTIVE value, resolved through this server's overlay rather than the process-wide enum: the
       // sibling of the GetServerHandler fix for issue #7784. An LLM asked to diagnose the configuration was
       // handed the enum's numbers while the server ran on the overlay's.
-      setting.put("value", cfg.publishableValue(srvCfg.getValue(cfg)));
+      setting.put("value", ServerControlPlane.publishableSettingValue(cfg, srvCfg.getValue(cfg), user));
       setting.put("description", cfg.getDescription());
       setting.put("overridden", contextKeys.contains(cfg.getKey()));
       setting.put("default", cfg.publishableValue(cfg.getDefValue()));

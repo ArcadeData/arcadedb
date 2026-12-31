@@ -24,8 +24,11 @@ import org.junit.jupiter.api.Test;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -59,7 +62,7 @@ public class PostgresPreAuthCapIT extends PostgresWireProtocolTestBase {
 
   // Regression: #6412
   @Test
-  void connectionsPastTheCapAreClosedWithoutBeingGivenAThread() throws Exception {
+  void theOldestUnauthenticatedConnectionIsClosedToAdmitOneMore() throws Exception {
     final List<Socket> sockets = new ArrayList<>();
     try {
       // Fill the pre-auth budget with connections that say nothing at all, which is exactly what the flood
@@ -67,20 +70,19 @@ public class PostgresPreAuthCapIT extends PostgresWireProtocolTestBase {
       for (int i = 0; i < MAX_PREAUTH; i++)
         sockets.add(openSocket());
 
-      try (final Socket refused = openSocket()) {
-        // Well under the 30s handshake timeout that would eventually close an *accepted* connection: the
-        // refusal has to happen on the accept path, not by letting the connection in and timing it out. If
-        // this read times out instead of returning EOF, the cap did not apply.
-        refused.setSoTimeout(10_000);
-        assertThat(refused.getInputStream().read())
-            .as("a connection over the pre-authentication cap must be closed straight away")
-            .isEqualTo(-1);
-      }
+      final Socket oneMore = openSocket();
+      sockets.add(oneMore);
 
-      // The cap must not be a one-way door: authenticating one of the held connections hands its permit
-      // back, and the next client gets in.
-      authenticate(sockets.get(0));
+      // Well under the 30s handshake timeout that would eventually close an *accepted* connection: the
+      // oldest one has to go when the new one is admitted, not by timing out. If this read times out instead
+      // of returning EOF, the cap did not apply.
+      sockets.get(0).setSoTimeout(10_000);
+      assertThat(closedByServer(sockets.get(0)))
+          .as("the oldest unauthenticated connection must be closed when one more is admitted")
+          .isTrue();
+      authenticate(oneMore);
 
+      // Authenticating hands the permit back, so the next client gets in and nobody is closed for it
       try (final Socket admitted = openSocket()) {
         final DataOutputStream out = new DataOutputStream(admitted.getOutputStream());
         final DataInputStream in = new DataInputStream(admitted.getInputStream());
@@ -88,6 +90,7 @@ public class PostgresPreAuthCapIT extends PostgresWireProtocolTestBase {
         assertThat(readMessageType(in))
             .as("the permit released by an authenticated connection must let the next one in")
             .isEqualTo('R');
+        authenticate(sockets.get(1));
       }
     } finally {
       for (final Socket socket : sockets)
@@ -110,6 +113,17 @@ public class PostgresPreAuthCapIT extends PostgresWireProtocolTestBase {
     } finally {
       for (final Socket socket : sockets)
         socket.close();
+    }
+  }
+
+  /** Whether the server hung up on {@code socket}: end of stream or a reset. */
+  private static boolean closedByServer(final Socket socket) throws IOException {
+    try {
+      return socket.getInputStream().read() == -1;
+    } catch (final SocketTimeoutException e) {
+      return false;
+    } catch (final SocketException e) {
+      return true;
     }
   }
 

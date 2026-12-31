@@ -18,7 +18,6 @@
  */
 package com.arcadedb.query.opencypher.executor;
 
-import com.arcadedb.database.RID;
 import com.arcadedb.function.graph.IdFunction;
 import com.arcadedb.schema.Type;
 
@@ -36,11 +35,15 @@ public final class RidTextKeys {
   /**
    * @param keyType the type of the index column the value is sought in; null when unknown, which keeps the value
    *
-   * @return the id the value encodes when it is the text of a RID and the column holds numbers; the value otherwise
+   * @return the id the value encodes when it is the text of a RID and the column holds numbers; the value otherwise, a RID no id can
+   * encode included: {@code =} reads it as a text, which equals no number, and the index holds no such key (issue #15795)
    */
   public static Object keyFor(final Object value, final Type keyType) {
-    if (value instanceof String text && keyType != null && isNumeric(keyType) && RID.is(text))
-      return IdFunction.encodeRidAsLong(new RID(text));
+    if (value instanceof String text && keyType != null && isNumeric(keyType)) {
+      final Long id = IdFunction.encodeRidTextAsLong(text);
+      if (id != null)
+        return id;
+    }
     return value;
   }
 

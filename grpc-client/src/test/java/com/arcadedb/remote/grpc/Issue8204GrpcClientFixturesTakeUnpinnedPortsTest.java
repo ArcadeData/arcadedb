@@ -32,7 +32,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Issue #8204: the single-server tests of this module started the gRPC plugin on the production port 50051 and
  * connected to it by number, so a server from the previous class that had not released the port yet, or any other
  * local gRPC server, failed the next test or answered its calls. Issue #8209 moved them onto
- * {@link BaseGrpcClientServerTest}, which binds port {@code 0} and exposes the port actually bound.
+ * {@link BaseGrpcClientServerTest}, which draws a free port (issue #16324) and exposes the port actually bound.
  * <p>
  * The defect is not observable from inside one test class, only as a collision between two of them on a busy
  * machine, so this source-level guard holds the line: every class here that starts the gRPC plugin must extend that

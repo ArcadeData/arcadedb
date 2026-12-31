@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.ArrayList;
@@ -56,8 +57,18 @@ public class ArrayLiteralExpression extends MathExpression {
   @Override
   public Object execute(final Identifiable currentRecord, final CommandContext context) {
     final List<Object> result = new ArrayList<>(items.size());
-    for (final Expression item : items) {
-      result.add(item.execute(currentRecord, context));
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final Expression item : items) {
+        final Object value = item.execute(currentRecord, context);
+        result.add(value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", items.size(), result, value);
+      }
+      if (limit != null)
+        limit.completeLiteral(result);
+    } finally {
+      if (limit != null)
+        limit.release();
     }
     return result;
   }
@@ -65,8 +76,18 @@ public class ArrayLiteralExpression extends MathExpression {
   @Override
   public Object execute(final Result currentRecord, final CommandContext context) {
     final List<Object> result = new ArrayList<>(items.size());
-    for (final Expression item : items) {
-      result.add(item.execute(currentRecord, context));
+    ExpressionHeapLimit limit = null;
+    try {
+      for (final Expression item : items) {
+        final Object value = item.execute(currentRecord, context);
+        result.add(value);
+        limit = ExpressionHeapLimit.addToLiteral(limit, context, "list literal", items.size(), result, value);
+      }
+      if (limit != null)
+        limit.completeLiteral(result);
+    } finally {
+      if (limit != null)
+        limit.release();
     }
     return result;
   }

@@ -34,6 +34,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.*;
 import java.util.stream.Collectors;
@@ -70,6 +71,8 @@ public class CreatePropertyStatement extends DDLStatement {
    */
   @Override
   public ResultSet executeDDL(final CommandContext context) {
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String typeName = resolveTypeName(context);
     final ResultInternal result = new ResultInternal(context.getDatabase());
     result.setProperty("operation", "create property");

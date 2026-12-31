@@ -356,7 +356,7 @@ class CypherLabelExpressionRegressionTest extends TestHelper {
   void conjunctionIsPrintedAsConjunctionInExplain() {
     try (final ResultSet rs = database.query("opencypher", "EXPLAIN MATCH (n:A:B) RETURN n")) {
       final String plan = rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
-      assertThat(plan).contains("MATCH NODE (n:A:B)").doesNotContain("(n:A|B)");
+      assertThat(plan).contains("NodeByLabelScan(n:A~B)").doesNotContain("A|B");
     }
     assertThat(column("MATCH (n:A:B) RETURN n.id AS id", "id")).containsExactly(3);
   }

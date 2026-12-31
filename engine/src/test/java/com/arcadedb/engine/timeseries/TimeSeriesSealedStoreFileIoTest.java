@@ -1236,7 +1236,7 @@ class TimeSeriesSealedStoreFileIoTest {
       }
       try (final RandomAccessFile raf = new RandomAccessFile(path + TimeSeriesSealedStore.FILE_EXTENSION, "r")) {
         raf.seek(4);
-        assertThat(raf.readByte()).isEqualTo((byte) TimeSeriesSealedStore.CURRENT_VERSION);
+        assertThat(raf.readByte()).isEqualTo((byte) TimeSeriesSealedStore.OWNED_HEADER_VERSION);
         raf.seek(27);
         assertThat(raf.readLong()).as("the owner, after the 27 bytes every version shares").isEqualTo(first);
       }
@@ -1302,7 +1302,8 @@ class TimeSeriesSealedStoreFileIoTest {
       }
       try (final RandomAccessFile raf = new RandomAccessFile(path + TimeSeriesSealedStore.FILE_EXTENSION, "r")) {
         raf.seek(4);
-        assertThat(raf.readByte()).as("an in-place header rewrite keeps the 27-byte layout").isEqualTo((byte) 3);
+        assertThat(raf.readByte()).as("an in-place header rewrite keeps the 27-byte layout")
+            .isEqualTo((byte) TimeSeriesSealedStore.LAST_UNOWNED_VERSION);
       }
       try (final TimeSeriesSealedStore store = new TimeSeriesSealedStore(path, columns)) {
         assertThat(store.getBlockCount()).isEqualTo(2);
@@ -1312,7 +1313,7 @@ class TimeSeriesSealedStoreFileIoTest {
       }
       try (final RandomAccessFile raf = new RandomAccessFile(path + TimeSeriesSealedStore.FILE_EXTENSION, "r")) {
         raf.seek(4);
-        assertThat(raf.readByte()).isEqualTo((byte) TimeSeriesSealedStore.CURRENT_VERSION);
+        assertThat(raf.readByte()).isEqualTo((byte) TimeSeriesSealedStore.OWNED_HEADER_VERSION);
       }
       try (final TimeSeriesSealedStore store = new TimeSeriesSealedStore(path, columns)) {
         assertThat(store.getBlockCount()).isEqualTo(1);

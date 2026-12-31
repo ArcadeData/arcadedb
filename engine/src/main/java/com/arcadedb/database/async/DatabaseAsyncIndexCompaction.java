@@ -67,6 +67,11 @@ public class DatabaseAsyncIndexCompaction extends DatabaseAsyncAbstractTask {
   }
 
   @Override
+  boolean runsAsSubmitter() {
+    return false;
+  }
+
+  @Override
   public String toString() {
     return "IndexCompaction(" + index.getName() + ")";
   }

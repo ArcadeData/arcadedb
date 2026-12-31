@@ -26,6 +26,7 @@ import com.arcadedb.engine.timeseries.promql.PromQLParser;
 import com.arcadedb.engine.timeseries.promql.PromQLResult;
 import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr;
 import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.monitor.TimeSeriesReadMetrics;
@@ -91,7 +92,7 @@ public class GetPromQLQueryHandler extends AbstractObservabilityHandler {
 
     final DatabaseInternal database = (DatabaseInternal) db;
 
-    try {
+    try (final TimeSeriesQueryBounds bounds = TimeSeriesQueryBounds.forCurrentUser(database)) {
       final PromQLExpr expr = new PromQLParser(query).parse();
       final String lookbackStr = getQueryParameter(exchange, "lookback_delta");
       final PromQLEvaluator evaluator = lookbackStr != null && !lookbackStr.isBlank()
@@ -103,6 +104,7 @@ public class GetPromQLQueryHandler extends AbstractObservabilityHandler {
       // expression can select several metrics, so there is no single type to name here.
       final AggregationMetrics readMetrics = TimeSeriesReadMetrics.start();
       evaluator.setReadMetrics(readMetrics);
+      evaluator.setCommandContext(bounds.getContext(), bounds);
       final PromQLResult result;
       try {
         result = evaluator.evaluateInstant(expr, evalTimeMs);
@@ -110,7 +112,7 @@ public class GetPromQLQueryHandler extends AbstractObservabilityHandler {
         TimeSeriesReadMetrics.publish(readMetrics, database.getName(), TimeSeriesReadMetrics.TYPE_EXPRESSION,
             TimeSeriesReadMetrics.SURFACE_PROM_QUERY);
       }
-      return new ExecutionResponse(200, PromQLResponseFormatter.formatSuccess(result));
+      return new ExecutionResponse(200, PromQLResponseFormatter.formatSuccess(result, bounds.getRowLimit()));
     } catch (final IllegalArgumentException | HeapLimitExceededException e) {
       // a selector that would hold more than the evaluation may is the request's to narrow
       return new ExecutionResponse(400, PromQLResponseFormatter.formatError("bad_data", e.getMessage()));

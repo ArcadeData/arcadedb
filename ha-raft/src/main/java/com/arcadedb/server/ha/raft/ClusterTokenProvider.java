@@ -24,6 +24,7 @@ import com.arcadedb.exception.ConfigurationException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityException;
+import com.arcadedb.server.security.ServerSecurityUser;
 
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.PBEKeySpec;
@@ -40,13 +41,15 @@ import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 /**
  * Derives and caches the cluster token used for inter-node authentication.
  * The token is either explicitly configured or derived from the cluster name
  * and root password using PBKDF2-HMAC-SHA256. The root password is taken inline or,
- * failing that, from the file at {@code arcadedb.server.rootPasswordPath}.
+ * failing that, from the file at {@code arcadedb.server.rootPasswordPath}. A derived token is accepted only while that
+ * password is the root user's, see {@link #isTokenInForce()}.
  */
 class ClusterTokenProvider {
 
@@ -73,6 +76,13 @@ class ClusterTokenProvider {
     DERIVED_FILE
   }
 
+  /** The root user's stored hash the configured password was last compared with, and the outcome. */
+  private record RootPasswordCheck(String storedHash, boolean matches) {
+  }
+
+  private static final String TOKEN_REMEDY =
+      "Set arcadedb.ha.clusterToken or arcadedb.ha.clusterTokenPath to the same value on every node and restart all nodes";
+
   private final    ContextConfiguration configuration;
   private final    AtomicLong           lastRefusalReportMs = new AtomicLong(Long.MIN_VALUE);
   private volatile String               clusterToken;
@@ -83,8 +93,120 @@ class ClusterTokenProvider {
   private volatile String               rootPasswordPath;
   private volatile byte[]               rootPasswordDigest;
 
+  // The users a derived token is checked against, or null without a server (unit tests)
+  private final    Supplier<ServerSecurity> security;
+  // Where appliedByEveryPeer is kept across restarts, or null when this node keeps nothing across them
+  private final    File                     appliedByEveryPeerFile;
+  // Whether every peer has advertised that it checks a derived token too. Kept while a peer is merely unreachable
+  private volatile boolean                  appliedByEveryPeer;
+  // Whether the file does not say what appliedByEveryPeer does: its last update failed, and the next review() repeats it
+  private          boolean                  appliedByEveryPeerUnsaved;
+  // Only for a derived token: the password it was derived from, and its last comparison with the root user's
+  private volatile String                   derivedFromPassword;
+  private volatile RootPasswordCheck        rootPasswordCheck;
+  // What review() last reported, touched by the capability monitor thread only
+  private          RootPasswordCheck        reportedCheck;
+  private          boolean                  reportedInForce;
+
   ClusterTokenProvider(final ContextConfiguration configuration) {
+    this(configuration, null, null);
+  }
+
+  ClusterTokenProvider(final ContextConfiguration configuration, final Supplier<ServerSecurity> security,
+      final File appliedByEveryPeerFile) {
     this.configuration = configuration;
+    this.security = security;
+    this.appliedByEveryPeerFile = appliedByEveryPeerFile;
+    this.appliedByEveryPeer = appliedByEveryPeerFile != null && appliedByEveryPeerFile.exists();
+  }
+
+  /**
+   * Whether this node accepts its own token from a peer. An explicit token always is in force. A token derived from the
+   * configured root password is while that password is the root user's: the setting only creates the root user at the
+   * first start, so the two part when the user's password is changed on a running server.
+   * <p>
+   * Enforced only once every peer has advertised {@link PeerCapabilities#DERIVED_TOKEN_CHECK}, so a rolling upgrade goes on
+   * with the token it started with. The comparison runs again only when the stored hash changes: on the request path this
+   * is a map lookup.
+   */
+  boolean isTokenInForce() {
+    return !appliedByEveryPeer || matchesRootUser();
+  }
+
+  private boolean matchesRootUser() {
+    final String password = derivedFromPassword;
+    final ServerSecurity users = password != null && security != null ? security.get() : null;
+    if (users == null)
+      return true;
+    final ServerSecurityUser root = users.getUser("root");
+    if (root == null)
+      // No users at all: they are not loaded yet, or the security service has stopped. No principal resolves then
+      return users.getUsers().isEmpty();
+    final String storedHash = root.getPassword();
+    if (storedHash == null)
+      return false;
+    final RootPasswordCheck check = rootPasswordCheck;
+    return check != null && check.storedHash().equals(storedHash) ? check.matches() : compare(users, password, storedHash);
+  }
+
+  /** Synchronized so that the requests that meet a changed hash together pay for one comparison. */
+  private synchronized boolean compare(final ServerSecurity users, final String password, final String storedHash) {
+    RootPasswordCheck check = rootPasswordCheck;
+    if (check == null || !check.storedHash().equals(storedHash)) {
+      check = new RootPasswordCheck(storedHash, users.passwordMatch(password, storedHash));
+      rootPasswordCheck = check;
+    }
+    return check.matches();
+  }
+
+  /**
+   * Takes what a capability round learnt and reports, once per change, a derived token that does not match the root user.
+   *
+   * @param everyPeerApplies  every peer, and this node, advertises {@link PeerCapabilities#DERIVED_TOKEN_CHECK}
+   * @param somePeerDoesNot   one is known not to. Neither is true while a peer cannot be asked, which changes nothing
+   */
+  void review(final boolean everyPeerApplies, final boolean somePeerDoesNot) {
+    if (everyPeerApplies || somePeerDoesNot)
+      setAppliedByEveryPeer(!somePeerDoesNot);
+
+    if (matchesRootUser()) {
+      reportedCheck = null;
+      return;
+    }
+    final RootPasswordCheck check = rootPasswordCheck;
+    final boolean inForce = isTokenInForce();
+    if (check == null || check.equals(reportedCheck) && inForce == reportedInForce)
+      return;
+    reportedCheck = check;
+    reportedInForce = inForce;
+    LogManager.instance().log(this, Level.SEVERE,
+        "The cluster token of this node was " + describeSource() + ", which is not the root user's current password. " + (inForce ?
+            "The token is still accepted because a peer has not been upgraded yet, and will not be once every node is. " :
+            "The token is not accepted: requests between the nodes, such as writes sent to a follower and database "
+                + "snapshots, are refused. ") + TOKEN_REMEDY);
+  }
+
+  private void setAppliedByEveryPeer(final boolean value) {
+    if (value == appliedByEveryPeer && !appliedByEveryPeerUnsaved)
+      return;
+    final boolean retry = value == appliedByEveryPeer;
+    appliedByEveryPeer = value;
+    if (appliedByEveryPeerFile == null)
+      return;
+    try {
+      final Path path = appliedByEveryPeerFile.toPath();
+      if (value) {
+        Files.createDirectories(path.toAbsolutePath().getParent());
+        Files.writeString(path, "", StandardCharsets.UTF_8);
+      } else
+        Files.deleteIfExists(path);
+      appliedByEveryPeerUnsaved = false;
+    } catch (final IOException e) {
+      appliedByEveryPeerUnsaved = true;
+      LogManager.instance().log(this, retry ? Level.FINE : Level.WARNING,
+          "Cannot update '%s': until it can be, after a restart this node asks its peers again before it checks a derived cluster token", e,
+          appliedByEveryPeerFile.getAbsolutePath());
+    }
   }
 
   /**
@@ -135,6 +257,8 @@ class ClusterTokenProvider {
       this.rootPasswordPath = nonEmptyValue(configuration, GlobalConfiguration.SERVER_ROOT_PASSWORD_PATH);
       this.rootPasswordDigest = sha256(rootPasswordStr);
     }
+    // Before the token: a reader that sees the token must see what it is checked against
+    this.derivedFromPassword = rootPasswordStr;
     this.clusterToken = deriveTokenInternal(clusterName, rootPasswordStr);
 
     if ("production".equals(configuration.getValueAsString(GlobalConfiguration.SERVER_MODE)))
@@ -155,7 +279,8 @@ class ClusterTokenProvider {
         + "). The token is derived again at every start and never stored: changing either input - including rewriting "
         + "the root password file in place, as rotating a mounted Kubernetes Secret does - changes the token at the next "
         + "start of each node, and nodes holding different tokens refuse each other's requests with 401 'Invalid cluster "
-        + "token'. Rewriting the file does not change the password of an existing root user either. To decouple the "
+        + "token'. Rewriting the file does not change the password of an existing root user either, and a derived token is "
+        + "accepted only while the configured password is the root user's current one. To decouple the "
         + "token from the root password, set arcadedb.ha.clusterToken or arcadedb.ha.clusterTokenPath to the same value "
         + "on every node and restart all nodes";
   }
@@ -229,6 +354,9 @@ class ClusterTokenProvider {
         .append(": the caller's cluster token does not match this node's, which was ")
         .append(describeSource())
         .append('.');
+    if (!isTokenInForce())
+      return sb.append(" This node's token is not in force: that password is not the root user's current one. ").append(TOKEN_REMEDY)
+          .toString();
     final String fileChange = rootPasswordFileChange();
     if (fileChange != null)
       sb.append(fileChange);
@@ -308,8 +436,9 @@ class ClusterTokenProvider {
               differs from the one it last ran with (recorded in '%s'). \
               The password has changed since this node last started (e.g. a rotated Kubernetes Secret); a node starting \
               with the new token is refused with 401 'Invalid cluster token' by every peer still holding the old one. \
-              Restore the previous password, or rotate deliberately: set arcadedb.ha.clusterTokenAllowRotation=true on \
-              every node and restart all of them together, or decouple the token from the root password with an explicit \
+              Restore the previous password, or rotate deliberately: make the configured password the root \
+              user's, set arcadedb.ha.clusterTokenAllowRotation=true on every node and restart all of them together, or \
+              decouple the token from the root password with an explicit \
               arcadedb.ha.clusterToken or arcadedb.ha.clusterTokenPath""".formatted(passwordSetting,
               fingerprintFile.getAbsolutePath()));
         LogManager.instance().log(this, Level.WARNING,

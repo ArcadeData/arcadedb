@@ -34,13 +34,15 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * An open Postgres connection must stop working when its user is deleted, loses the database grant or has its password
- * rotated: it used to keep the access it had at login time while HTTP refused the same credentials.
+ * rotated: it used to keep the access it had at login time while HTTP refused the same credentials. The same holds when the
+ * permissions of its new groups cannot be computed.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 class PostgresStaleSessionRevalidationIT extends PostgresWireProtocolTestBase {
   private static final String USER     = "pgStaleUser";
   private static final String PASSWORD = "pgStalePassword1";
+  private static final String GROUP    = "pgPartialGroup";
 
   @AfterEach
   @Override
@@ -48,6 +50,7 @@ class PostgresStaleSessionRevalidationIT extends PostgresWireProtocolTestBase {
     final ServerSecurity security = getServer(0).getSecurity();
     if (security.getUser(USER) != null)
       security.dropUser(USER);
+    security.deleteGroup(getDatabaseName(), GROUP);
     super.endTest();
   }
 
@@ -70,7 +73,19 @@ class PostgresStaleSessionRevalidationIT extends PostgresWireProtocolTestBase {
             .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin")))));
   }
 
-  private void run(final Consumer<ServerSecurity> change) throws Exception {
+  @Test
+  void groupWhosePermissionsCannotBeComputedIsCutOff() throws Exception {
+    final Throwable refusal = run(security -> {
+      // a limit that is not a number: the permissions of the group's members cannot be computed
+      security.saveGroup(getDatabaseName(), GROUP, new JSONObject().put("resultSetLimit", "unlimited"));
+      security.updateUser(new JSONObject().put("name", USER).put("password", security.getUser(USER).getPassword())
+          .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray().put(GROUP))));
+    });
+    assertThat(refusal).hasMessageContaining("Cannot compute the permissions");
+  }
+
+  /** Applies {@code change} under an open connection and returns what its next statement was refused with. */
+  private Throwable run(final Consumer<ServerSecurity> change) throws Exception {
     final ServerSecurity security = getServer(0).getSecurity();
     security.createUser(new JSONObject().put("name", USER).put("password", security.encodePassword(PASSWORD))
         .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin"))));
@@ -84,7 +99,10 @@ class PostgresStaleSessionRevalidationIT extends PostgresWireProtocolTestBase {
 
       final Throwable thrown = catchThrowable(() -> statement.execute("INSERT INTO StaleDoc (name) VALUES ('after')"));
       assertThat(thrown).as("a connection whose user was revoked must be refused").isNotNull();
+      assertThat(catchThrowable(() -> statement.execute("INSERT INTO StaleDoc (name) VALUES ('again')")))
+          .as("the next statement of the same connection").isNotNull();
       assertThat(getServerDatabase(0, getDatabaseName()).countType("StaleDoc", false)).isEqualTo(1L);
+      return thrown;
     }
   }
 }

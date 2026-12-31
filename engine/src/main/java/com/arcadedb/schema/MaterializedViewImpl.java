@@ -111,6 +111,10 @@ public class MaterializedViewImpl implements MaterializedView, TypeNameDependant
   private final AtomicLong errorCount           = new AtomicLong(0);
   private final AtomicLong lastRefreshDurationMs = new AtomicLong(0);
 
+  // Who created it: its refreshes run with the permissions of this user. Null when no user was bound, or for one stored by a version
+  // that did not record it
+  private String creator;
+
   public MaterializedViewImpl(final Database database, final String name, final String query,
       final String backingTypeName, final List<String> sourceTypeNames,
       final MaterializedViewRefreshMode refreshMode, final boolean simpleQuery,
@@ -761,6 +765,7 @@ public class MaterializedViewImpl implements MaterializedView, TypeNameDependant
     copy.setStatus(this.persistedStatus);
     // The rows keep their link whatever the new mode (issue #11475); the derived query is rebuilt by the copy on first use
     copy.perRecord = this.perRecord;
+    copy.creator = this.creator;
     // What this view still owes goes with it: a full pass owed after a failed pass, dropped here, let the copy's next delta pass
     // end VALID over the records the failure lost. Copied, not drained: a pass of this instance still running drains its own.
     // A copy that is no longer INCREMENTAL keeps it until its next full REFRESH, which drains it
@@ -776,12 +781,21 @@ public class MaterializedViewImpl implements MaterializedView, TypeNameDependant
 
   @Override
   public void refresh() {
+    CreatorScope.checkMayAskForRefresh(database, creator, backingTypeName);
     MaterializedViewRefresher.fullRefresh(database, this);
   }
 
   @Override
   public void drop() {
     database.getSchema().dropMaterializedView(name);
+  }
+
+  String getCreator() {
+    return creator;
+  }
+
+  void setCreator(final String creator) {
+    this.creator = creator;
   }
 
   @Override
@@ -796,6 +810,8 @@ public class MaterializedViewImpl implements MaterializedView, TypeNameDependant
     json.put("lastRefreshTime", lastRefreshTime);
     json.put("status", persistedStatus.name());
     json.put("perRecord", perRecord);
+    if (creator != null)
+      json.put("creator", creator);
     final JSONArray srcTypes = new JSONArray();
     for (final String src : sourceTypeNames)
       srcTypes.put(src);
@@ -825,6 +841,7 @@ public class MaterializedViewImpl implements MaterializedView, TypeNameDependant
     view.lastRefreshTime = json.getLong("lastRefreshTime", 0);
     view.setStatus(MaterializedViewStatus.valueOf(json.getString("status", "VALID")));
     view.perRecord = json.getBoolean("perRecord", false);
+    view.creator = json.getString("creator", null);
     return view;
   }
 

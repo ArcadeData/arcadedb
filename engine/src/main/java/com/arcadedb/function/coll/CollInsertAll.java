@@ -19,6 +19,7 @@
 package com.arcadedb.function.coll;
 
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -55,6 +56,7 @@ public class CollInsertAll extends AbstractCollFunction {
     final List<Object> values = asList(args[2]);
     if (list == null || index < 0 || values == null || values.isEmpty() || index > list.size())
       return list;
+    ExpressionHeapLimit.checkElements(context, getName() + "()", (long) list.size() + values.size());
     final List<Object> result = new ArrayList<>(list);
     result.addAll((int) index, values);
     return result;

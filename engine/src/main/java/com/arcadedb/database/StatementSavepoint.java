@@ -28,6 +28,7 @@ import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.FullTextIndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.RidHashSet;
 
@@ -80,6 +81,11 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   private static final byte OP_PAGE_COUNTER    = 9;
   private static final byte OP_CALLBACK_KEY    = 10;
   private static final byte OP_CORPUS          = 11;
+  private static final byte OP_VERTEX_READ     = 12;
+  private static final byte OP_EDGE_LIST_OWNER = 13;
+  private static final byte OP_IMMEDIATE_WRITE = 14;
+  private static final byte OP_SNAPSHOT        = 15;
+  private static final byte OP_UPDATE_USER     = 16;
 
   /** Larger log buffers are not kept for the next statement. */
   static final         int  MAX_RETAINED_JOURNAL = 4096;
@@ -99,8 +105,10 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   // The marks of the append-only structures, taken when the statement begins
   private long    completedRecordWrites;
   private int     newRecordsMark;
+  private int     linkedChangesMark;
   private int     reservationMark;
   private int     callbackMark;
+  private long    heldHeapMark;
   private long    mergedEdgeMark;
   private int     indexJournalMark;
   private long    unidirectionalSequence;
@@ -137,6 +145,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   private List<Binary> pendingBuffers   = new ArrayList<>();
   private boolean[]    pendingDirty     = new boolean[8];
   private boolean[]    pendingAssigned  = new boolean[8];
+  private boolean[]    pendingUnsaved   = new boolean[8];
 
   private PageUndoLog[] logs = new PageUndoLog[8];
   private int           logCount;
@@ -159,8 +168,10 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
 
     completedRecordWrites = tx.getCompletedRecordWrites();
     newRecordsMark = tx.getNewRecordsCount();
+    linkedChangesMark = tx.getLinkedChangesCount();
     reservationMark = tx.getInsertReservationCount();
     callbackMark = tx.getAfterCommitCallbackCount();
+    heldHeapMark = tx.getHeldHeapBytes();
     mergedEdgeMark = tx.getMergedEdgeMark();
     unidirectionalSequence = tx.getUnidirectionalSequence();
     scanEpoch = tx.getUnidirectionalScanEpoch();
@@ -185,7 +196,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     return size > 0 || logCount > 0 || !pendingRecords.isEmpty() || !obtained.isEmpty()
         || tx.getIndexChanges().getStatementJournalSize(indexJournalMark) > 0 || tx.getUnidirectionalScanEpoch() != scanEpoch
         || tx.getScannedBucketsCount() != scannedBucketsCount || tx.getAfterCommitCallbackCount() != callbackMark
-        || tx.getMergedEdgeMark() != mergedEdgeMark
+        || tx.getMergedEdgeMark() != mergedEdgeMark || tx.getLinkedChangesCount() != linkedChangesMark
         || isQueuedRecordNotKept();
   }
 
@@ -271,14 +282,17 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     return true;
   }
 
-  /** {@code modifiedRecordsCache.put(rid, record)} replaced {@code previous}, which is null when there was none. */
-  void modifiedCachePut(final RID rid, final Record previous, final Record record) {
-    add(OP_MODIFIED_CACHE, rid, previous, record, 0, 0);
+  /**
+   * {@code modifiedRecordsCache.put(rid, record)} replaced {@code previous}, which is null when there was none and was accounted for
+   * {@code charged} bytes of heap otherwise.
+   */
+  void modifiedCachePut(final RID rid, final Record previous, final Record record, final int charged) {
+    add(OP_MODIFIED_CACHE, rid, previous, record, charged, 0);
   }
 
   /** {@code modifiedRecordsCache.remove(rid)} removed {@code previous}. */
   void modifiedCacheRemoved(final RID rid, final Record previous) {
-    add(OP_MODIFIED_CACHE, rid, previous, null, 0, 0);
+    add(OP_MODIFIED_CACHE, rid, previous, null, TransactionHeap.chargedOf(previous), 0);
   }
 
   /**
@@ -286,19 +300,19 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
    * what that statement did to the record until the commit writes it: a statement that mutates that very instance and fails leaves
    * it half changed with nothing to restore it from.
    */
-  void updatedPut(final RID rid, final Record previous, final Record record) {
+  void updatedPut(final RID rid, final Record previous, final Record record, final int charged) {
     if (queuedInStatement == null)
       queuedInStatement = new RidHashSet(64);
     if (queuedInStatement.add(rid) && previous != null && previous == record && (snapshotted == null || !snapshotted.contains(rid))) {
       markUnrestorable("the statement changed again the record " + rid + ", updated by an earlier statement of the transaction");
       readQueuedRecord = true;
     }
-    add(OP_UPDATED, rid, previous, null, 0, 0);
+    add(OP_UPDATED, rid, previous, null, charged, 0);
   }
 
   /** {@code updatedRecords.remove(rid)} removed {@code previous}. */
   void updatedRemoved(final RID rid, final Record previous) {
-    add(OP_UPDATED, rid, previous, null, 0, 0);
+    add(OP_UPDATED, rid, previous, null, TransactionHeap.chargedOf(previous), 0);
   }
 
   /**
@@ -357,6 +371,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
       if (index == pendingDirty.length) {
         pendingDirty = Arrays.copyOf(pendingDirty, index << 1);
         pendingAssigned = Arrays.copyOf(pendingAssigned, index << 1);
+        pendingUnsaved = Arrays.copyOf(pendingUnsaved, index << 1);
       }
       if (segment) {
         pendingSnapshots.add(((MutableEdgeSegment) record).snapshotContent());
@@ -370,6 +385,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
         pendingBuffers.add(document.getBuffer());
         pendingDirty[index] = document.isDirty();
         pendingAssigned[index] = document.arePropertiesAssigned();
+        pendingUnsaved[index] = document.isAssignedAfterSave();
       }
       pendingRecords.add(record);
     } catch (final RuntimeException e) {
@@ -379,6 +395,16 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
 
   void deletedAdded(final RID rid) {
     add(OP_DELETED_ADDED, rid, null, null, 0, 0);
+  }
+
+  /** The statement wrote or deleted a record the transaction kept the snapshot of. */
+  void snapshotForgotten(final RID rid, final long[] chain, final byte[] content) {
+    add(OP_SNAPSHOT, rid, chain, content, 0, 0);
+  }
+
+  /** The statement is the first of the transaction to write the record at once. */
+  void immediateWriteAdded(final RID rid) {
+    add(OP_IMMEDIATE_WRITE, rid, null, null, 0, 0);
   }
 
   void bucketDelta(final int bucketId, final int delta) {
@@ -393,12 +419,25 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     add(OP_INDEX_SNAPSHOT, rid, previous, null, 0, 0);
   }
 
+  /** The user the queued update of the record is written as was {@code previous}, null for the one who commits. */
+  void updateUserChanged(final RID rid, final SecurityDatabaseUser previous) {
+    add(OP_UPDATE_USER, rid, previous, null, 0, 0);
+  }
+
   void offPageFingerprintChanged(final RID rid, final Long previous) {
     add(OP_OFF_PAGE, rid, previous, null, 0, 0);
   }
 
   void unidirectionalTargetAdded(final long target) {
     add(OP_UNIDIR_TARGET, null, null, null, target, 0);
+  }
+
+  void vertexReadByRidAdded(final RID rid) {
+    add(OP_VERTEX_READ, rid, null, null, 0, 0);
+  }
+
+  void edgeListOwnerAdded(final RID rid) {
+    add(OP_EDGE_LIST_OWNER, rid, null, null, 0, 0);
   }
 
   void callbackKeyAdded(final String key) {
@@ -513,16 +552,19 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     // THE JOURNAL, newest first, so a key changed twice ends with the value it had before the statement
     final List<Record> mutatedInPlace = new ArrayList<>();
     RidHashSet deleted = null;
+    RidHashSet verticesRead = null;
+    RidHashSet edgeListOwners = null;
+    RidHashSet immediateWrites = null;
     List<Long> unidirectional = null;
     for (int i = size - 1; i >= 0; i--) {
       switch (ops[i]) {
       case OP_MODIFIED_CACHE -> {
         final Record previous = (Record) b[i];
-        tx.restoreModifiedRecord((RID) a[i], previous);
+        tx.restoreModifiedRecord((RID) a[i], previous, (int) n[i]);
         if (previous != null && previous == c[i])
           mutatedInPlace.add(previous);
       }
-      case OP_UPDATED -> tx.restoreUpdatedRecord((RID) a[i], (Record) b[i]);
+      case OP_UPDATED -> tx.restoreUpdatedRecord((RID) a[i], (Record) b[i], (int) n[i]);
       case OP_DELETED_ADDED -> {
         if (deleted == null)
           deleted = new RidHashSet(16);
@@ -531,6 +573,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
       case OP_BUCKET_DELTA -> tx.updateBucketRecordDelta((int) n[i], -(int) m[i]);
       case OP_LIGHT_EDGE -> tx.restoreLightEdgeCounter((TransactionContext.LightEdgeEntry) a[i], (int) n[i], (int) m[i]);
       case OP_INDEX_SNAPSHOT -> tx.restoreIndexSnapshot((RID) a[i], (Document) b[i]);
+      case OP_UPDATE_USER -> tx.restoreUpdateUser((RID) a[i], (SecurityDatabaseUser) b[i]);
       case OP_OFF_PAGE -> tx.restoreOffPageFingerprint((RID) a[i], (Long) b[i]);
       case OP_UNIDIR_TARGET -> {
         if (unidirectional == null)
@@ -543,6 +586,22 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
         tx.poisonPageMerges(pageId);
       }
       case OP_PAGE_COUNTER -> tx.restorePageCounter((int) n[i], m[i] < 0 ? null : (int) m[i]);
+      case OP_VERTEX_READ -> {
+        if (verticesRead == null)
+          verticesRead = new RidHashSet(16);
+        verticesRead.add((RID) a[i]);
+      }
+      case OP_EDGE_LIST_OWNER -> {
+        if (edgeListOwners == null)
+          edgeListOwners = new RidHashSet(16);
+        edgeListOwners.add((RID) a[i]);
+      }
+      case OP_IMMEDIATE_WRITE -> {
+        if (immediateWrites == null)
+          immediateWrites = new RidHashSet(16);
+        immediateWrites.add((RID) a[i]);
+      }
+      case OP_SNAPSHOT -> tx.restoreSnapshot((RID) a[i], (long[]) b[i], (byte[]) c[i]);
       case OP_CALLBACK_KEY -> tx.restoreCallbackKey((String) a[i]);
       case OP_CORPUS -> ((FullTextCorpusDeltas) a[i]).retract((FullTextIndexMetadata) b[i], (String) c[i], (int) n[i], m[i]);
       default -> throw new IllegalStateException("Unknown savepoint operation " + ops[i]);
@@ -550,10 +609,18 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     }
     if (deleted != null)
       tx.restoreDeletedRecords(deleted);
+    if (verticesRead != null)
+      tx.restoreVerticesReadByRid(verticesRead);
+    if (edgeListOwners != null)
+      tx.restoreEdgeListOwners(edgeListOwners);
+    if (immediateWrites != null)
+      tx.restoreImmediateWrites(immediateWrites);
     if (unidirectional != null)
       tx.restoreUnidirectionalTargets(unidirectional);
 
-    tx.restoreAppendOnlyState(newRecordsMark, reservationMark, callbackMark, completedRecordWrites, unidirectionalSequence);
+    tx.restoreAppendOnlyState(newRecordsMark, reservationMark, callbackMark, completedRecordWrites, unidirectionalSequence,
+        heldHeapMark);
+    tx.truncateLinkedChanges(linkedChangesMark);
     tx.restoreMergedEdges(mergedEdgeMark);
     tx.restoreUnidirectionalScan(scanEpoch, scannedBuckets);
     // handed to the transaction: the next statement takes its own copy
@@ -568,7 +635,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
         directory.restoreContent(pendingSnapshots.get(i));
       else
         ((MutableDocument) record).restoreQueuedContent(pendingSnapshots.get(i), pendingBuffers.get(i), pendingDirty[i],
-            pendingAssigned[i]);
+            pendingAssigned[i], pendingUnsaved[i]);
     }
 
     // A record the statement changed in place, or read clean and left dirty, holds content that never reached a page
@@ -639,6 +706,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
       pendingBuffers = new ArrayList<>();
       pendingDirty = new boolean[8];
       pendingAssigned = new boolean[8];
+      pendingUnsaved = new boolean[8];
     } else {
       pendingRecords.clear();
       pendingSnapshots.clear();

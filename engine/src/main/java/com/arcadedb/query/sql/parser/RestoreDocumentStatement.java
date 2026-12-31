@@ -68,7 +68,7 @@ public class RestoreDocumentStatement extends SimpleExecStatement {
     RestoreStatementSupport.applyBody(doc, insertBody, context);
 
     final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(rid.getBucketId());
-    final RID restoredRid = database.restoreRecord(doc, bucket, rid.getPosition());
+    final RID restoredRid = RestoreStatementSupport.restoreRecord(database, doc, bucket, rid.getPosition(), context);
 
     final ResultInternal result = new ResultInternal(database);
     result.setProperty("operation", "restore document");

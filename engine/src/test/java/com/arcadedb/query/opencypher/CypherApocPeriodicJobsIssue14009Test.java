@@ -23,9 +23,12 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.OperationType;
+import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.RunningQueryRegistry;
 import com.arcadedb.query.opencypher.procedures.periodic.PeriodicJobs;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -40,6 +43,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -257,6 +262,43 @@ class CypherApocPeriodicJobsIssue14009Test extends TestHelper {
     } finally {
       context.setCurrentUser(previous);
     }
+  }
+
+  /** The run may have started after the user was removed, when a user of the same name was created again meanwhile. */
+  @Test
+  void theJobsOfARemovedUserEndWithTheRunUnderWay() {
+    final RunningQueryRegistry registry = new RunningQueryRegistry();
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    final SecurityDatabaseUser previous = context.getCurrentUser();
+    final AtomicInteger runs = new AtomicInteger();
+    final AtomicReference<RunningQuery> running = new AtomicReference<>();
+    final long removedAt;
+    try (final RunningQuery ignored = registry.register(database.getName(), "alice", "http", null, null, RunningQuery.Client.NONE)) {
+      context.setCurrentUser(userWithoutDelete("alice"));
+      removedAt = System.nanoTime();
+      PeriodicJobs.start((DatabaseInternal) database, "removed-job", 0, 1, 1, () -> {
+        runs.incrementAndGet();
+        final RunningQuery entry = RunningQuery.current();
+        running.set(entry);
+        Awaitility.await().atMost(Duration.ofSeconds(30)).until(entry::isTerminated);
+        return true;
+      });
+    } finally {
+      context.setCurrentUser(previous);
+    }
+    Awaitility.await().atMost(Duration.ofSeconds(30)).until(() -> running.get() != null);
+    final RunningQuery run = running.get();
+
+    assertThat(run.isOpenedAfter(removedAt)).isTrue();
+    assertThat(PeriodicJobs.cancelJobsOf(registry, "bob", removedAt)).isZero();
+    assertThat(PeriodicJobs.cancelJobsOf(new RunningQueryRegistry(), "alice", removedAt)).isZero();
+    assertThat(run.isTerminated()).isFalse();
+    assertThat(PeriodicJobs.cancelJobsOf(registry, "alice", removedAt)).isEqualTo(1);
+
+    assertThat(run.isUserRemoved()).isTrue();
+    Awaitility.await().atMost(Duration.ofSeconds(30)).until(() -> registry.size() == 0);
+    assertThat(PeriodicJobs.activeJobs(database.getDatabasePath())).isZero();
+    assertThat(runs).hasValue(1);
   }
 
   private long count(final String label) {

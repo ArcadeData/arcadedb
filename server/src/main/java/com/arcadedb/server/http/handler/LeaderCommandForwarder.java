@@ -20,6 +20,7 @@ package com.arcadedb.server.http.handler;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.serializer.json.JSONObject;
@@ -27,6 +28,7 @@ import com.arcadedb.server.ForwardedRequestIdContext;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.LeaderForwardContext;
 import com.arcadedb.server.PeerRequest;
+import com.arcadedb.server.http.HttpAuthSessionManager;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.IdempotencyCache;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -38,6 +40,7 @@ import io.undertow.util.HttpString;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpConnectTimeoutException;
@@ -172,8 +175,8 @@ public final class LeaderCommandForwarder {
    * If this node is an HA replica, forwards the request to the leader and returns its response.
    *
    * @param exchange   the exchange being served, read for the request method and the caller's credentials
-   * @param user       the authenticated principal, used to name the caller when the credentials are a
-   *                   per-node session token that the leader cannot resolve
+   * @param user       the authenticated principal, used to name the caller when the leader cannot check its
+   *                   credentials itself: a per-node session token, or the cluster token with a forwarded user
    * @param targetPath path (with query string) to dial on the leader, e.g. {@code /api/v1/server/users?name=bob}
    * @param body       request body to relay, or null for a request that has none
    *
@@ -183,6 +186,16 @@ public final class LeaderCommandForwarder {
   public ExecutionResponse forwardIfReplica(final HttpServerExchange exchange, final ServerSecurityUser user,
       final String targetPath, final String body) throws IOException {
     return forwardIfReplica(exchange, user, targetPath, body, false);
+  }
+
+  /**
+   * As {@link #forwardIfReplica(HttpServerExchange, ServerSecurityUser, String, String)}, for a request whose {@code body} carries
+   * the secret of {@code operation}: when that operation requires a safe transport, the body is not sent to the leader
+   * over a connection that is not, and the refusal is the answer (issue #15716).
+   */
+  ExecutionResponse forwardSecretIfReplica(final HttpServerExchange exchange, final ServerSecurityUser user,
+      final String targetPath, final String body, final SecretOperation operation) throws IOException {
+    return forwardIfReplica(exchange, user, targetPath, body, false, false, operation);
   }
 
   /**
@@ -217,6 +230,13 @@ public final class LeaderCommandForwarder {
   public ExecutionResponse forwardIfReplica(final HttpServerExchange exchange, final ServerSecurityUser user,
       final String targetPath, final String body, final boolean longRunningCommand, final boolean relayEventStream)
       throws IOException {
+    return forwardIfReplica(exchange, user, targetPath, body, longRunningCommand, relayEventStream, null);
+  }
+
+  /** @param secretBody the operation whose secret {@code body} carries, or null when it carries none */
+  private ExecutionResponse forwardIfReplica(final HttpServerExchange exchange, final ServerSecurityUser user,
+      final String targetPath, final String body, final boolean longRunningCommand, final boolean relayEventStream,
+      final SecretOperation secretBody) throws IOException {
     final HAServerPlugin ha = httpServer.getServer().getHA();
     if (ha == null || ha.isLeader())
       return null;
@@ -330,6 +350,16 @@ public final class LeaderCommandForwarder {
           .toString());
     }
 
+    HttpClient client = dial.client();
+    if (secretBody != null && !dial.https()) {
+      if (leaderUri.getHost() != null && PostApiTokenHandler.isTransportSafeForSecrets(leaderUri.getScheme(),
+          new InetSocketAddress(leaderUri.getHost(), Math.max(0, leaderUri.getPort()))))
+        // Safe because the leader is on this machine, which a proxy of the JVM may not be
+        client = transport.directClient();
+      else if (secretBody.requiresSafeTransport(httpServer.getServer().getConfiguration()))
+        return PostApiTokenHandler.unsafeForwardRefusal(secretBody);
+    }
+
     // The secret cluster members authenticate to each other with, and the only thing that makes the one-hop
     // marker below believable on the far end. Resolved through the shared helper the receiving node uses, so
     // the two ends of the same hop cannot read different values - this used to read the raw
@@ -338,20 +368,33 @@ public final class LeaderCommandForwarder {
     final String clusterToken = HAServerPlugin.effectiveClusterToken(httpServer.getServer());
 
     // The credential goes through PeerRequest, the one place every peer dial spells it (issue #10068), in the only two shapes this
-    // forward has. A per-node session token ("Bearer AU-") means nothing to the leader, so this node names the principal instead
-    // and the cluster token is what makes that substitution believable: the pair. Basic auth or an API token is stateless and the
-    // leader can check it itself, so it is relayed unchanged rather than swapped for a forwarded-user assertion - an API token
-    // carries scopes that resolving the user by name on the leader would silently discard - with the token proving the hop and
-    // deliberately no principal beside it, which is what keeps the leader validating what the client actually sent (issue #7516).
-    final boolean sessionToken = authHeader != null && authHeader.startsWith("Bearer AU-");
-    final String sessionUser = sessionToken && user != null ? user.getName() : null;
-    final String principal = sessionUser != null && !sessionUser.isBlank() ? sessionUser : null;
+    // forward has. A caller with no credential the leader could check is named by this node instead, and the cluster token is
+    // what makes that substitution believable: the pair. There are two such callers. One holds a per-node session token
+    // ("Bearer AU-"), which means nothing to the leader. The other was itself authenticated here by the pair, the cluster token
+    // with a forwarded user (issue #15642): it has no Authorization header this node read, and until that issue its forward
+    // carried the token alone, which the leader answers 401 "Missing forwarded user". Which caller is the second kind is what
+    // AbstractServerHttpHandler recorded after it validated the token, never what the request's own headers say here.
+    // Basic auth or an API token is stateless and the leader can check it itself, so it is relayed unchanged rather than swapped
+    // for a forwarded-user assertion - an API token carries scopes that resolving the user by name on the leader would silently
+    // discard - with the token proving the hop and deliberately no principal beside it, which is what keeps the leader
+    // validating what the client actually sent (issue #7516).
+    final boolean sessionToken = carriesSessionToken(authHeader);
+    // An Authorization header beside the pair was never checked on this node, so it is not relayed either
+    final boolean namedByThisNode =
+        sessionToken || exchange.getAttachment(AbstractServerHttpHandler.PRINCIPAL_NAMED_UNDER_CLUSTER_TOKEN) != null;
+    final String namedUser = namedByThisNode && user != null ? user.getName() : null;
+    final String principal = namedUser != null && !namedUser.isBlank() ? namedUser : null;
+    // Only for a user this node names: a credential relayed as it is, is checked by the leader
+    final String forwardRefusal = principal != null ? ha.getForwardRefusal() : null;
+    if (forwardRefusal != null)
+      throw new NeedRetryException("Cannot forward the server command to the leader: " + forwardRefusal);
+
     final boolean sslEnabled = httpServer.getServer().getConfiguration().getValueAsBoolean(GlobalConfiguration.NETWORK_USE_SSL);
     final HttpRequest.Builder start = principal != null ?
         PeerRequest.newRequest(leaderUri.toString(), sslEnabled, LeaderCommandForwarder.class,
             "forwarding a server command to the leader", clusterToken, principal) :
         PeerRequest.newRelayRequest(leaderUri.toString(), sslEnabled, LeaderCommandForwarder.class,
-            "forwarding a server command to the leader", clusterToken, sessionToken ? null : authHeader);
+            "forwarding a server command to the leader", clusterToken, namedByThisNode ? null : authHeader);
 
     // Transport.newRequest is the only way this class turns that start into a request, and it attaches the response deadline
     // unconditionally - so no call site can end up issuing an unbounded forward (issue #7507).
@@ -389,6 +432,8 @@ public final class LeaderCommandForwarder {
     // The encoding the client negotiated, so the leader streams a restore's or an import's progress when it was
     // asked to rather than answering one buffered object at the end (issue #7603).
     relayHeader(exchange, builder, ACCEPT_HEADER);
+    // The answer goes to the client as the leader gives it, so the leader has to know what the client reads (issue #15819)
+    relayHeader(exchange, builder, DatabaseAbstractHandler.LINKED_RIDS_HEADER);
     // The label the client gave the work, so the leader lists the statement it runs under it too (issue #9680)
     relayHeader(exchange, builder, AbstractServerHttpHandler.QUERY_TAG_HEADER);
 
@@ -397,11 +442,24 @@ public final class LeaderCommandForwarder {
     // neither scheme can produce an unbounded forward (issues #7507 and #7508).
     final HttpRequest request = builder.build();
     final ExecutionResponse response = relayEventStream && isEventStreamRequested(exchange) ?
-        transport.stream(dial.client(), request, dial.address(), longRunningCommand, streamTargetFactory.apply(exchange)) :
-        transport.send(dial.client(), request, dial.address(), longRunningCommand);
+        transport.stream(client, request, dial.address(), longRunningCommand, streamTargetFactory.apply(exchange)) :
+        transport.send(client, request, dial.address(), longRunningCommand);
     final String holdLeaderId = LeaderForwardContext.holdLeaderId(intendedLeaderId, leaderIdBeforeDial, leaderIdAfterDial);
     return holdUnnamedNotTheLeaderRefusal(response, ha, holdLeaderId,
         httpServer.getServer().getConfiguration());
+  }
+
+  /**
+   * Whether an {@code Authorization} header value carries a per-node session token ({@code Bearer AU-...}). The scheme is read
+   * as the handler that authenticated the request read it, in any case ({@code RFC 9110 11.1}, issue #14600): a session token
+   * sent as {@code bearer AU-...} is accepted on this node, and relayed raw it would be one the leader has never heard of.
+   */
+  static boolean carriesSessionToken(final String authHeader) {
+    if (!AbstractServerHttpHandler.hasAuthorizationScheme(authHeader, AbstractServerHttpHandler.AUTHORIZATION_BEARER))
+      return false;
+    // The token is read exactly as the Bearer branch of AbstractServerHttpHandler reads it
+    return authHeader.substring(AbstractServerHttpHandler.AUTHORIZATION_BEARER.length()).trim()
+        .startsWith(HttpAuthSessionManager.TOKEN_PREFIX);
   }
 
   /**
@@ -545,21 +603,40 @@ public final class LeaderCommandForwarder {
      */
     private final Set<GlobalConfiguration> clampWarned = ConcurrentHashMap.newKeySet();
     private final HttpClient               client;
+    /** See {@link #directClient()}: null until the first use. Guarded by this. */
+    private       HttpClient               directClient;
+    private       boolean                  closed;
 
     Transport(final ContextConfiguration configuration) {
       this.configuration = configuration;
       // An HttpClient's connect timeout is fixed at build time, so this one is read once. The response
       // deadlines below are read per request instead, so SET SERVER SETTING moves them without a restart.
-      this.client = HttpClient.newBuilder()
+      this.client = newClientBuilder().build();
+    }
+
+    private HttpClient.Builder newClientBuilder() {
+      return HttpClient.newBuilder()
           // HTTP/1.1, not the default HTTP/2: see LeaderDial.FORWARD_HTTP_VERSION (issue #12442)
           .version(LeaderDial.FORWARD_HTTP_VERSION)
           .connectTimeout(bounded(GlobalConfiguration.HA_PROXY_CONNECT_TIMEOUT,
-              configuration.getValueAsLong(GlobalConfiguration.HA_PROXY_CONNECT_TIMEOUT)))
-          .build();
+              configuration.getValueAsLong(GlobalConfiguration.HA_PROXY_CONNECT_TIMEOUT)));
     }
 
     HttpClient client() {
       return client;
+    }
+
+    /**
+     * As {@link #client()}, which follows the proxy settings of the JVM, but always connected to the address itself (issue
+     * #15716). Built on the first use: only a secret forwarded to a leader on this machine needs it.
+     */
+    synchronized HttpClient directClient() {
+      if (directClient == null) {
+        if (closed)
+          return client;
+        directClient = newClientBuilder().proxy(HttpClient.Builder.NO_PROXY).build();
+      }
+      return directClient;
     }
 
     /**
@@ -834,6 +911,13 @@ public final class LeaderCommandForwarder {
      */
     void close() {
       LeaderDial.releaseBounded(client);
+      final HttpClient direct;
+      synchronized (this) {
+        closed = true;
+        direct = directClient;
+      }
+      if (direct != null)
+        LeaderDial.releaseBounded(direct);
     }
 
     private static GlobalConfiguration deadlineSetting(final boolean longRunningCommand) {

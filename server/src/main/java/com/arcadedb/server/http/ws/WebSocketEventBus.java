@@ -20,10 +20,13 @@ package com.arcadedb.server.http.ws;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.DatabaseNotAvailableException;
+import com.arcadedb.exception.LinkedRecordsNotSupportedException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.security.ServerSecurity;
@@ -50,6 +53,8 @@ public class WebSocketEventBus {
   private final       ArcadeDBServer                                                               arcadeServer;
   public static final String                                                                       CHANNEL_ID       = "ID";
   public static final String                                                                       USER             = "USER";
+  /** The property of a subscribe message a client declares with that it reads the RIDs of linked databases (issue #15819). */
+  public static final String                                                                       LINKED_RIDS      = "linkedRids";
   /** How many times a subscribe resolves a name whose instance is closed under it before it refuses (issue #10801). */
   private static final int MAX_SUBSCRIBE_RESOLUTIONS = 10;
 
@@ -80,10 +85,17 @@ public class WebSocketEventBus {
    * stream too.
    */
   public void subscribe(final String databaseName, final String type, final Set<ChangeEvent.TYPE> changeTypes, final WebSocketChannel channel) {
+    subscribe(databaseName, type, changeTypes, false, channel);
+  }
+
+  /** @param readsLinkedRIDs whether the client declares that it reads the RIDs of linked databases (issue #15819) */
+  public void subscribe(final String databaseName, final String type, final Set<ChangeEvent.TYPE> changeTypes, final boolean readsLinkedRIDs,
+      final WebSocketChannel channel) {
     // Resolved outside the per-database lock: the snapshot installer holds the registry lock while it reports the instance it
     // registered, and that report takes the per-database lock (onDatabaseRegistered)
     for (int attempt = 0; attempt <= MAX_SUBSCRIBE_RESOLUTIONS; attempt++)
-      if (subscribeTo(this.arcadeServer.getDatabaseForClient(databaseName), databaseName, type, changeTypes, channel))
+      if (subscribeTo(this.arcadeServer.getDatabaseForClient(databaseName), databaseName, type, changeTypes, readsLinkedRIDs,
+          channel))
         return;
     throw new DatabaseNotAvailableException("Database '" + databaseName + "' is not available: it keeps being closed");
   }
@@ -95,7 +107,7 @@ public class WebSocketEventBus {
    * {@code close database} its refusal.
    */
   private boolean subscribeTo(final ServerDatabase database, final String databaseName, final String type,
-      final Set<ChangeEvent.TYPE> changeTypes, final WebSocketChannel channel) {
+      final Set<ChangeEvent.TYPE> changeTypes, final boolean readsLinkedRIDs, final WebSocketChannel channel) {
     synchronized (lockFor(databaseName)) {
       if (!database.isOpen())
         return false;
@@ -112,8 +124,12 @@ public class WebSocketEventBus {
       }
 
       final var channelId = (UUID) channel.getAttribute(CHANNEL_ID);
-      this.subscribers.computeIfAbsent(databaseName, k -> new ConcurrentHashMap<>())
-          .computeIfAbsent(channelId, k -> new EventWatcherSubscription(databaseName, channel)).add(type, changeTypes);
+      final EventWatcherSubscription subscription = this.subscribers.computeIfAbsent(databaseName, k -> new ConcurrentHashMap<>())
+          .computeIfAbsent(channelId, k -> new EventWatcherSubscription(databaseName, channel));
+      // Before the types, so no change is matched while the declaration is not seen yet
+      if (readsLinkedRIDs)
+        subscription.declareLinkedRIDs();
+      subscription.add(type, changeTypes);
       return true;
     }
   }
@@ -188,6 +204,7 @@ public class WebSocketEventBus {
     final ConcurrentHashMap<UUID, EventWatcherSubscription> databaseSubscribers;
     final int bucketId;
     final String json;
+    final boolean hasLinkedRIDs;
     try {
       recordDatabase = event.getRecord().getDatabase();
       databaseName = recordDatabase.getName();
@@ -203,6 +220,7 @@ public class WebSocketEventBus {
       // record.toJSON(true) + String materialization, so per-subscriber serialization is O(N x record size) on the single
       // watcher thread and can back up the bounded queue and drop events.
       json = event.toJSON();
+      hasLinkedRIDs = DatabaseLinks.hasLinks(recordDatabase) && DatabaseLinks.containsLinkedRID(json);
     } catch (final RuntimeException | StackOverflowError e) {
       // A change that cannot be prepared is skipped and the watcher thread goes on with the next one, as it does for a failure on
       // one subscription (issue #4479). The error is of this one conversion too: the stack is unwound by the time it is caught
@@ -282,6 +300,12 @@ public class WebSocketEventBus {
         if (delivery == Delivery.SKIP)
           return;
 
+        // An older client reads a RID of a linked database as the one of another record: it is told, not left with a missing change
+        if (hasLinkedRIDs && !subscription.readsLinkedRIDs()) {
+          sendLinkedRIDsRefusal(subscription.getChannel());
+          return;
+        }
+
         if (!subscription.reservePending(messageSize, maxPendingBytes)) {
           LogManager.instance().log(this, Level.WARNING,
               "Evicting slow change-stream subscriber %s on database '%s': more than %d bytes are still outstanding "
@@ -336,6 +360,13 @@ public class WebSocketEventBus {
       if (toStop != null)
         toStop.shutdown();
     });
+  }
+
+  private void sendLinkedRIDsRefusal(final WebSocketChannel channel) {
+    final JSONObject refusal = new JSONObject().put("result", "error").put("error", "Linked records not supported")
+        .put("detail", LinkedRecordsNotSupportedException.undeclaredInSubscription(LINKED_RIDS));
+    final long maxPending = this.arcadeServer.getConfiguration().getValueAsLong(GlobalConfiguration.SERVER_WS_MAX_PENDING_CONTROL_BYTES);
+    WebSocketFrameSender.sendBudgeted(channel, refusal.toString(), maxPending);
   }
 
   /** What one change is to do for one subscriber. */

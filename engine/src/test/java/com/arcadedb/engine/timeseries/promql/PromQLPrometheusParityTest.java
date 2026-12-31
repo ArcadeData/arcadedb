@@ -333,4 +333,27 @@ class PromQLPrometheusParityTest extends TestHelper {
   private Map<String, Double> byJob(final String query, final long atMs) {
     return evaluate(query, atMs).samples().stream().collect(Collectors.toMap(s -> s.labels().get("job"), VectorSample::value));
   }
+
+  // Regression: #16263
+  /**
+   * {@code Inf} and {@code NaN} were read as metric names, so {@code a / b < Inf} answered nothing. The expected values are what
+   * Prometheus v3.5.0 answers for the same samples.
+   */
+  @Test
+  void comparingWithInfDropsTheSeriesDividedByZero() {
+    for (final String type : List.of("num", "den"))
+      database.command("sql", "CREATE TIMESERIES TYPE " + type + " TIMESTAMP ts TAGS (host STRING) FIELDS (value DOUBLE)");
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO num SET ts = " + T + ", host = 'a', value = 10.0");
+      database.command("sql", "INSERT INTO den SET ts = " + T + ", host = 'a', value = 2.0");
+      database.command("sql", "INSERT INTO num SET ts = " + T + ", host = 'b', value = 1.0");
+      database.command("sql", "INSERT INTO den SET ts = " + T + ", host = 'b', value = 0.0");
+    });
+
+    for (final String query : new String[] { "num / den < Inf", "num / den < +Inf", "num / den != inf" })
+      assertThat(byHost(query, T)).as(query).containsExactly(Map.entry("a", 5.0));
+    assertThat(byHost("-num / den > -Inf", T)).containsExactly(Map.entry("a", -5.0));
+    assertThat(byHost("num / den == Inf", T)).containsExactly(Map.entry("b", Double.POSITIVE_INFINITY));
+    assertThat(byHost("num / den != NaN", T)).containsOnlyKeys("a", "b");
+  }
 }

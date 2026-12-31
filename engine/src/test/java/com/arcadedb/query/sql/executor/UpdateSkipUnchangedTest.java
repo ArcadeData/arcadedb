@@ -26,6 +26,8 @@ import com.arcadedb.schema.Type;
 
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
+import java.util.Map;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -189,5 +191,41 @@ public class UpdateSkipUnchangedTest extends TestHelper {
 
     assertThat(database.query("sql", "SELECT price FROM Account").next().<Object>getProperty("price"))
         .isInstanceOf(Double.class).isEqualTo(1.0);
+  }
+
+  /** The same number as another of FLOAT, DOUBLE and DECIMAL is a write on an undeclared property: they compare differently. */
+  // Regression: #15826
+  @Test
+  void updateToAnotherFractionalClassWritesUndeclaredProperty() {
+    final Object[] values = { 0.5f, 0.5d, new BigDecimal("0.5") };
+    final String[] types = { "FLOAT", "DOUBLE", "DECIMAL" };
+    for (final Object from : values)
+      for (int i = 0; i < types.length; i++) {
+        final String type = types[i];
+        database.transaction(() -> database.command("sql", "UPDATE Account SET ratio = ?", from));
+        database.transaction(() -> database.command("sql", "UPDATE Account SET ratio = ratio.convert('" + type + "')"));
+        assertThat(database.query("sql", "SELECT ratio FROM Account").next().<Object>getProperty("ratio"))
+            .as(from.getClass().getSimpleName() + " to " + type).isEqualTo(values[i]);
+      }
+  }
+
+  /** Two decimals that round to the same double are two values: the second is written over the first. */
+  // Regression: #15826
+  @Test
+  void updateToADecimalThatRoundsToTheSameDoubleIsWritten() {
+    database.command("sql", "CREATE VERTEX TYPE Money");
+    database.command("sql", "CREATE PROPERTY Money.amount DECIMAL");
+    database.transaction(() -> database.command("sql", "INSERT INTO Money SET id = 1"));
+    for (final String language : new String[] { "sql", "opencypher" }) {
+      final BigDecimal first = new BigDecimal("12345678901234567890.01");
+      final BigDecimal second = new BigDecimal("12345678901234567890.02");
+      final String update = language.equals("sql") ?
+          "UPDATE Money SET amount = :v" :
+          "MERGE (n:Money {id: 1}) ON MATCH SET n.amount = $v";
+      database.transaction(() -> database.command("sql", "UPDATE Money SET amount = ?", first));
+      database.transaction(() -> database.command(language, update, Map.of("v", second)));
+      assertThat(database.query("sql", "SELECT amount FROM Money").next().<Object>getProperty("amount")).as(language)
+          .isEqualTo(second);
+    }
   }
 }

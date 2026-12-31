@@ -24,6 +24,7 @@ import com.arcadedb.engine.timeseries.TagFilter;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.engine.timeseries.TimeSeriesNaN;
+import com.arcadedb.engine.timeseries.TimeSeriesReadBounds;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.schema.LocalTimeSeriesType;
@@ -34,6 +35,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 
@@ -89,6 +91,8 @@ public class FetchFromTimeSeriesStep extends AbstractExecutionStep implements Ro
   private       String[]            projectedColumns;
   private       Iterator<Object[]>  resultIterator;
   private       boolean             fetched = false;
+  /** What the rows held in heap are charged to until the last one is read, {@code null} once they were given back. */
+  private       TimeSeriesReadBounds bounds;
   // THE DATE OF THE LAST TIMESTAMP TURNED INTO A DATE-TIME: THE ROWS COME IN TIMESTAMP ORDER, SO CONSECUTIVE ONES SHARE THEIR DAY AND
   // ITS CALENDAR COMPUTATION IS DONE ONCE PER DAY INSTEAD OF ONCE PER ROW (issue #10324)
   private       long                cachedEpochDay = Long.MIN_VALUE;
@@ -171,16 +175,20 @@ public class FetchFromTimeSeriesStep extends AbstractExecutionStep implements Ro
           // unbounded ascending read: it streams the sealed layer one block per shard (issue #9420), so a SELECT with
           // no LIMIT holds a block per shard and the mutable buckets, not the series.
           final int scanLimit = scanLimit();
+          bounds = TimeSeriesQueryBounds.forCommand(context);
           resultIterator = descending
-              ? engine.queryDescending(fromTs, toTs, null, tagFilter, scanLimit, null).iterator()
+              ? engine.queryDescending(fromTs, toTs, null, tagFilter, scanLimit, null, bounds).iterator()
               : scanLimit > 0
-                  ? engine.queryAscending(fromTs, toTs, null, tagFilter, scanLimit, null).iterator()
-                  : engine.iterateQuery(fromTs, toTs, null, tagFilter, fieldFilter, null);
+                  ? engine.queryAscending(fromTs, toTs, null, tagFilter, scanLimit, null, bounds).iterator()
+                  : engine.iterateQuery(fromTs, toTs, null, tagFilter, fieldFilter, null, bounds);
           fetched = true;
         } catch (final CommandExecutionException e) {
           throw e;
         } catch (final IOException e) {
           throw new CommandExecutionException("Error querying TimeSeries engine", e);
+        } finally {
+          if (!fetched)
+            releaseBounds();
         }
       } else
         // A cursor kept open between two pulls asks for the grant again: the first pull asked it when the cursor was opened
@@ -229,7 +237,12 @@ public class FetchFromTimeSeriesStep extends AbstractExecutionStep implements Ro
         public boolean hasNext() {
           final long begin1 = context.isProfiling() ? System.nanoTime() : 0;
           try {
-            return count < nRecords && resultIterator.hasNext();
+            if (count >= nRecords)
+              return false;
+            if (resultIterator.hasNext())
+              return true;
+            releaseBounds();
+            return false;
           } finally {
             if (context.isProfiling())
               cost += System.nanoTime() - begin1;
@@ -304,6 +317,22 @@ public class FetchFromTimeSeriesStep extends AbstractExecutionStep implements Ro
       if (context.isProfiling())
         cost += System.nanoTime() - begin;
     }
+  }
+
+  private void releaseBounds() {
+    if (bounds != null) {
+      // The rows go with their charge: a result set that is over can be kept by its caller
+      if (resultIterator != null)
+        resultIterator = Collections.emptyIterator();
+      bounds.close();
+      bounds = null;
+    }
+  }
+
+  @Override
+  public void close() {
+    releaseBounds();
+    super.close();
   }
 
   /**
