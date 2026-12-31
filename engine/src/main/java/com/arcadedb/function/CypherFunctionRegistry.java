@@ -68,6 +68,7 @@ import java.util.Collections;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 
@@ -100,6 +101,9 @@ public final class CypherFunctionRegistry {
   private static final Map<String, StatelessFunction> FUNCTIONS = new ConcurrentHashMap<>();
   // What the registry held once the built-ins were registered, to tell a built-in from a function registered over it
   private static final Map<String, StatelessFunction> BUILT_INS;
+  // Every function an application registered, also after it is unregistered, for as long as something (a cached plan) still calls it
+  private static final Set<StatelessFunction> USER_FUNCTIONS = Collections.synchronizedSet(
+      Collections.newSetFromMap(new WeakHashMap<>()));
 
   // Static initialization block to register built-in functions
   static {
@@ -127,6 +131,7 @@ public final class CypherFunctionRegistry {
       LogManager.instance().log(CypherFunctionRegistry.class, Level.WARNING,
           "Function already registered, ignoring: " + name);
     } else {
+      rememberUserFunction(name, function);
       // Also register in the unified FunctionRegistry for cross-engine access
       FunctionRegistry.register(function);
     }
@@ -142,6 +147,7 @@ public final class CypherFunctionRegistry {
    */
   public static void registerOrReplace(final StatelessFunction function) {
     final String name = function.getName().toLowerCase(Locale.ROOT);
+    rememberUserFunction(name, function);
     FUNCTIONS.put(name, function);
     // Also register in the unified FunctionRegistry for cross-engine access
     FunctionRegistry.registerOrReplace(function);
@@ -185,6 +191,22 @@ public final class CypherFunctionRegistry {
     final String normalized = normalizeApocName(name);
     final StatelessFunction current = FUNCTIONS.get(normalized);
     return current == null || current == BUILT_INS.get(normalized);
+  }
+
+  /**
+   * Whether {@code function} is one an application registered, now or before it was unregistered: a call of a cached plan goes on with
+   * the function it resolved first, whatever its name answers for now.
+   *
+   * @param function the function a call resolved, null when it has resolved none yet
+   */
+  public static boolean isUserFunction(final StatelessFunction function) {
+    return function != null && USER_FUNCTIONS.contains(function);
+  }
+
+  private static void rememberUserFunction(final String name, final StatelessFunction function) {
+    // Null while the built-ins themselves are registered
+    if (BUILT_INS != null && BUILT_INS.get(name) != function)
+      USER_FUNCTIONS.add(function);
   }
 
   /**

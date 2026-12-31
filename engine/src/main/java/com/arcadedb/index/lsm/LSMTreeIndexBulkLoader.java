@@ -24,6 +24,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionIndexContext;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.index.EqualNumberKeys;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.HeapEstimator;
@@ -117,6 +118,7 @@ public final class LSMTreeIndexBulkLoader implements AutoCloseable {
   private       byte[]                     binaryKeyTypes;
   private       Boolean                    unique;
   private       long                       totalEntries;
+  private       boolean                    largeIntegerKeys;
   private       long                       inMemorySortNanos;
   private       long                       finalStreamAndWriteNanos;
   private       long                       attachmentNanos;
@@ -290,6 +292,14 @@ public final class LSMTreeIndexBulkLoader implements AutoCloseable {
     }
   }
 
+  /**
+   * Whether a unique build wrote the text of an integer of 16 digits or more, which can be one of the two texts of a number
+   * ({@link EqualNumberKeys}).
+   */
+  public boolean hasLargeIntegerKeys() {
+    return largeIntegerKeys;
+  }
+
   public long size() {
     return totalEntries;
   }
@@ -327,6 +337,8 @@ public final class LSMTreeIndexBulkLoader implements AutoCloseable {
             && !LSMTreeIndexAbstract.isKeyNull(current.key().values)
             && !current.rid().equals(previousEntry.rid()))
           throw new DuplicatedKeyException(indexName, Arrays.toString(current.key().values), previousEntry.rid());
+        if (!largeIntegerKeys && Boolean.TRUE.equals(unique))
+          largeIntegerKeys = EqualNumberKeys.mayHaveEqualText(current.key().values);
         previousEntry = current;
 
         if (groupFirst == null || current.index() != groupFirst.index()

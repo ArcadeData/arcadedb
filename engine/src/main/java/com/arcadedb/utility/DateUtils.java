@@ -1357,10 +1357,9 @@ public class DateUtils {
         if (subMillisecondNanos == 0)
           return 1;
       }
-      // The decimal the double reads as, its shortest spelling, not its binary expansion: the reading of a double against a decimal
-      // everywhere else (Type.floatingToBigDecimal), and of an index key against its bound (FloatingKeyBound.isLossy). With the
+      // The decimal the double is compared as everywhere else (Type.floatingToBigDecimal), its shortest spelling below 2^53, and of an index key against its bound (FloatingKeyBound.isLossy). With the
       // expansion a DOUBLE holding 100.0005 was above the datetime at 100.0005 ms, while an index on it found the key (issue #14658)
-      exact = BigDecimal.valueOf(value);
+      exact = Type.floatingToBigDecimal(value);
     }
 
     final BigDecimal dateTimeMillis = BigDecimal.valueOf(millis).add(BigDecimal.valueOf(subMillisecondNanos, 6));

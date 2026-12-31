@@ -268,8 +268,9 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
       assertThat(seqs(query.replace(" RETURN", OPTIONAL + " RETURN"), params)).as(query + " + optional").containsExactlyElementsOf(expected);
       // looked up by the value of the row on the optimizer (#15778)
       assertThat(plan(query, params)).as(query).contains("IndexNestedLoopJoin(n:Chunk) [index=Chunk[external_id], external_id=eid]");
-      // the steps seek it per row too
-      assertThat(plan(withOptional(query), params)).as(query + " + optional").contains("[index: Chunk[external_id]]");
+      // the steps seek it per row too, except for the null, which is no key: the range is read for that row when there is one
+      assertThat(plan(withOptional(query), params)).as(query + " + optional").contains(
+          query.contains("n.seq >= 0") ? "[index: Chunk[external_id], Chunk[seq], range]" : "[index: Chunk[external_id]]");
     }
   }
 

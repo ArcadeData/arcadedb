@@ -36,6 +36,7 @@ import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.index.EqualNumberKeys;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexBuildTestHooks;
@@ -1260,6 +1261,8 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     try (final CommittedReadScope committedOnly = CommittedReadScope.open(database)) {
       database.transaction(() -> {
         try (final IndexCursor cursor = index.iterator(true)) {
+          // an integer past 2^53 and the FLOAT holding the same number can be under two keys that are not next to each other (issue #16337)
+          final boolean equalNumbersApart = index.mayHoldEqualNumbersApart();
           Object[] previousKeys = null;
           RID previousRid = null;
           while (cursor.hasNext()) {
@@ -1271,6 +1274,11 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
                 && LSMTreeIndexAbstract.compareKeys(cursor.getComparator(), cursor.getBinaryKeyTypes(), previousKeys, keys) == 0
                 && (!confirmWithLookup || isKeyHeldByMoreThanOneRecord(index, keys)))
               throw new DuplicatedKeyException(indexName, Arrays.toString(keys), previousRid);
+            if (equalNumbersApart && EqualNumberKeys.mayHaveEqualText(keys)) {
+              final RID holder = index.findHolderOfEqualNumber(rid, keys);
+              if (holder != null)
+                throw new DuplicatedKeyException(indexName, Arrays.toString(keys), holder);
+            }
             previousKeys = keys;
             previousRid = rid;
           }
@@ -1360,6 +1368,13 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       logicalEntries = bulkLoader.size();
       stageMetrics = bulkLoader.getStageMetrics();
       publishIndexes(indexes);
+      if (unique && bulkLoader.hasLargeIntegerKeys()) {
+        // THE SORT PUTS TWO EQUAL KEYS NEXT TO EACH OTHER, NOT THE TWO TEXTS OF ONE NUMBER (ISSUE #16337): READ ONCE MORE, ONLY WHEN A KEY
+        // CAN HAVE TWO
+        final TypeIndex built = type.getIndexByProperties(metadata.propertyNames);
+        if (built != null && built.mayHoldEqualNumbersApart())
+          verifyUniqueKeys(built);
+      }
     }
 
     LogManager.instance().log(this, Level.INFO,

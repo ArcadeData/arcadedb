@@ -31,6 +31,7 @@ import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.StaleIndexException;
@@ -49,6 +50,7 @@ import com.arcadedb.query.opencypher.executor.RidTextKeys;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.SchemaIndexes;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
+import com.arcadedb.query.opencypher.executor.operators.IndexEntryEstimate;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.temporal.CypherDate;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
@@ -85,6 +87,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Leading (seed) execution step that drives a single-hop relationship pattern from the edge type's own
@@ -133,7 +136,10 @@ import java.util.Set;
  */
 public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   /** One seek per relationship type of the pattern, walked in order. */
-  private final List<EdgeIndexSeedPlanner.TypeSeek> seeks;
+  private final List<EdgeIndexSeedPlanner.TypeSeek> plannedSeeks;
+  /** The seeks this execution reads: the planned ones, or the narrower {@link EdgeIndexSeedPlanner.TypeSeek#alternatives} of them. */
+  private       List<EdgeIndexSeedPlanner.TypeSeek> seeks;
+  private       boolean                             seeksChosen;
   private final Direction direction;
   private final String    sourceVariable;
   private final String    relationshipVariable; // may be null when the edge is anonymous
@@ -174,6 +180,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
    * that a PROFILE does not report a seek where the type was scanned (issue #13966).
    */
   private volatile boolean answeredByTypeScan;
+  /** Told the seeks an execution reads when they are not the planned ones, by the plan operator that reports them; null for none. */
+  private Consumer<List<EdgeIndexSeedPlanner.TypeSeek>> narrowerSeekListener;
   /** Told when an execution reads a type in place of its seek, by the plan operator that reports it; null for none. */
   private Runnable typeScanListener;
 
@@ -210,6 +218,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks)
       if (!seek.isRange() && seek.propertyNames().length != seek.keyValues().length)
         throw new IllegalArgumentException("One key value per covered index column is required");
+    this.plannedSeeks = seeks;
     this.seeks = seeks;
     this.direction = direction;
     this.sourceVariable = sourceVariable;
@@ -450,6 +459,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
         if (!initialized) {
           initialized = true;
           requireReadable();
+          chooseSeeks();
           if (wideRangeScan != null) {
             decideHowToServeRanges(guard);
             if (typeScan != null) {
@@ -881,6 +891,11 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     this.typeScanListener = listener;
   }
 
+  /** Tells {@code listener} the seeks an execution reads when it finds narrower ones than those planned, as its plan reports. */
+  public void onNarrowerSeeks(final Consumer<List<EdgeIndexSeedPlanner.TypeSeek>> listener) {
+    this.narrowerSeekListener = listener;
+  }
+
   private void reportTypeScan() {
     answeredByTypeScan = true;
     if (typeScanListener != null)
@@ -920,8 +935,81 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     if (wideRangeScan == null)
       return null;
     requireReadable();
+    chooseSeeks();
     decideHowToServeRanges(WorkGuard.forCommandDeadline(context));
     return typeScan != null ? typeScan.planParallelRows(context, filters) : null;
+  }
+
+  /** Takes for each type the seek with the fewest entries between the values of this execution (issue #16308). */
+  private void chooseSeeks() {
+    if (seeksChosen)
+      return;
+    seeksChosen = true;
+    List<EdgeIndexSeedPlanner.TypeSeek> chosen = null;
+    for (int i = 0; i < plannedSeeks.size(); i++) {
+      final EdgeIndexSeedPlanner.TypeSeek planned = plannedSeeks.get(i);
+      final EdgeIndexSeedPlanner.TypeSeek narrowest = planned.alternatives().isEmpty() ? planned : narrowestOf(planned);
+      if (narrowest == planned)
+        continue;
+      if (chosen == null)
+        chosen = new ArrayList<>(plannedSeeks);
+      chosen.set(i, narrowest);
+    }
+    if (chosen == null)
+      return;
+    seeks = chosen;
+    if (narrowerSeekListener != null)
+      narrowerSeekListener.accept(chosen);
+  }
+
+  private EdgeIndexSeedPlanner.TypeSeek narrowestOf(final EdgeIndexSeedPlanner.TypeSeek planned) {
+    final Index index = indexOf(planned);
+    if (!(index instanceof TypeIndex plannedIndex))
+      return planned;
+
+    List<Object[]> keys = null;
+    if (!planned.isRange()) {
+      keys = resolveSeekKeys(planned.keyValues(), ridTextKeyTypes(planned, plannedIndex.getKeyTypes()), planned.edgeType());
+      if (keys != null
+          && IndexEntryEstimate.ofKeys(context, plannedIndex, keys, IndexEntryEstimate.FEW) <= IndexEntryEstimate.FEW)
+        return planned;
+    }
+
+    EdgeIndexSeedPlanner.TypeSeek narrowest = null;
+    long fewest = Long.MAX_VALUE;
+    if (planned.isRange()) {
+      final NodeIndexRangeScan.KeyBounds bounds = resolveRange(planned, orderedIndexOf(planned, index));
+      if (bounds == null)
+        return planned;
+      narrowest = planned;
+      fewest = IndexEntryEstimate.ofRange(context, plannedIndex, bounds);
+      if (fewest < 0)
+        return planned;
+    }
+    for (final EdgeIndexSeedPlanner.TypeSeek alternative : planned.alternatives()) {
+      final long entries;
+      try {
+        final TypeIndex rangeIndex = orderedIndexOf(alternative, indexOf(alternative));
+        final NodeIndexRangeScan.KeyBounds bounds = resolveRange(alternative, rangeIndex);
+        if (bounds == null)
+          // No edge satisfies it, and it is a conjunct of the WHERE
+          return alternative;
+        entries = isUnbounded(bounds) ? IndexEntryEstimate.UNKNOWN : IndexEntryEstimate.ofRange(context, rangeIndex, bounds);
+      } catch (final IndexException e) {
+        // A concurrent DDL took this index away: the planned one answers without it
+        continue;
+      }
+      if (entries >= 0 && entries < fewest) {
+        fewest = entries;
+        narrowest = alternative;
+      }
+    }
+    if (planned.isRange() || narrowest == null)
+      return narrowest == null ? planned : narrowest;
+    // Null keys: the list is longer than the type, which is then read whole
+    final long found = keys == null ? context.getDatabase().countType(planned.edgeType(), true) :
+        IndexEntryEstimate.ofKeys(context, plannedIndex, keys, fewest);
+    return found > fewest ? narrowest : planned;
   }
 
   private void decideHowToServeRanges(final WorkGuard guard) {
@@ -1165,6 +1253,12 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       final List<String> wholeKey = SchemaIndexes.findPropertyNames(schema, seek.indexName());
       final List<String> indexKey = wholeKey != null ? wholeKey : List.of(seek.propertyNames());
       builder.append(" [index: ").append(seek.indexName()).append(" on ").append(String.join(",", indexKey)).append("]");
+      if (!seek.alternatives().isEmpty()) {
+        builder.append(" [or a narrower range of:");
+        for (final EdgeIndexSeedPlanner.TypeSeek alternative : seek.alternatives())
+          builder.append(" ").append(alternative.indexName());
+        builder.append("]");
+      }
       if (seek.isRange()) {
         builder.append(" [range: ");
         final String prop = seek.propertyNames()[0];

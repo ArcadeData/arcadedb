@@ -169,6 +169,8 @@ public enum Type {
    * double. See {@link #isExactAsDouble}.
    */
   private static final long                EXACT_INTEGRAL_DOUBLE = 1L << 53;
+  /** 2^63: the end of the {@code long} range, excluded. */
+  private static final double              LONG_RANGE_END        = 0x1p63;
   /**
    * Significant digits a double carries: a decimal with no more than this is the double it narrows to, one with more
    * says something no double can (issue #8872, the same bound the SQL parser applies to a suffix-less literal).
@@ -2500,22 +2502,53 @@ public enum Type {
   }
 
   /**
-   * Builds the {@link BigDecimal} that reads the same in decimal as the given floating point operand, so an
-   * integral operand too large for {@code double} can be compared against it exactly. A {@code Float} goes through
-   * {@link #floatToBigDecimal} and everything else through {@code BigDecimal.valueOf(double)}, both of which read
-   * the shortest decimal that round-trips the value rather than its binary expansion - the same decimal
-   * {@link #widenFloat} reads, so the exact path and the {@code double} path order the same pairs the same way.
+   * Answers whether the given {@code double} is an integer past 2^53 in the {@code long} range, {@code -2^63} included: every double of
+   * that magnitude is an integer, which its shortest decimal is not always ({@code 2^60} prints as {@code 1.152921504606847E18}). Such
+   * a double is compared, and keyed, as the {@code long} it holds (issue #16338).
+   */
+  public static boolean isLargeIntegralDouble(final double d) {
+    // a NaN fails every comparison
+    return d > EXACT_INTEGRAL_DOUBLE && d < LONG_RANGE_END || d < -EXACT_INTEGRAL_DOUBLE && d >= -LONG_RANGE_END;
+  }
+
+  /**
+   * The {@link BigDecimal} a floating point operand is compared as with a number a {@code double} cannot hold. It is the shortest
+   * decimal that round-trips the value rather than its binary expansion, the one {@link #widenFloat} reads, so that {@code 0.1} is one
+   * tenth; except past 2^53 in the {@code long} range, where it is the integer the {@code double} holds
+   * ({@link #isLargeIntegralDouble}): with the shortest decimal the double 2^60 was not equal to the LONG 2^60, and was equal to
+   * another one (issue #16338). A {@code Float} is widened through its decimal form first.
+   * <p>
+   * Either reading lies in the rounding interval of the value, so the readings order the values as the values order themselves, and
+   * comparing numbers of every class by them is one total order.
    *
    * @param value the operand, which must be finite
    *
-   * @return the decimal that reads the same
+   * @return the decimal it is compared as
    */
   public static BigDecimal floatingToBigDecimal(final Number value) {
-    if (value instanceof Float float1)
-      return floatToBigDecimal(float1);
     if (value instanceof BigDecimal bigDecimal)
       return bigDecimal;
-    return BigDecimal.valueOf(value.doubleValue());
+    final double d = value instanceof Float float1 ? widenFloat(float1) : value.doubleValue();
+    if (isLargeIntegralDouble(d))
+      return BigDecimal.valueOf((long) d);
+    return value instanceof Float float1 ? floatToBigDecimal(float1) : BigDecimal.valueOf(d);
+  }
+
+  /**
+   * Answers whether {@code key}, a number as {@link #normalizeNumberForKey} keys one, is the shortest decimal of a {@code double} that
+   * holds another integer. A version before issue #16338 keyed the double so, and keys it now as the integer it holds: what persists such
+   * keys cannot tell whether this one stands for that double or for the number it spells.
+   */
+  public static boolean mayBeDecimalKeyOfLargeDouble(final Object key) {
+    if (key instanceof Long l) {
+      final double d = l;
+      return isLargeIntegralDouble(d) && (long) d != l && BigDecimal.valueOf(d).compareTo(BigDecimal.valueOf(l)) == 0;
+    }
+    if (key instanceof BigDecimal decimal) {
+      final double d = decimal.doubleValue();
+      return isLargeIntegralDouble(d) && BigDecimal.valueOf(d).compareTo(decimal) == 0;
+    }
+    return false;
   }
 
   /**
@@ -2604,7 +2637,9 @@ public enum Type {
       return false;
     if (bd.precision() <= MAX_DOUBLE_DIGITS)
       return BinaryComparator.compareDoubles(d, bd.doubleValue()) == 0;
-    return new BigDecimal(d).compareTo(bd) == 0;
+    // the decimal a large double prints as equals it too, however many of its digits are zeros: 1152921504606847000 has 19, and is 2^60.
+    // Any other double is ordered as that decimal, which needs no loosening
+    return new BigDecimal(d).compareTo(bd) == 0 || isLargeIntegralDouble(d) && BigDecimal.valueOf(d).compareTo(bd) == 0;
   }
 
   // Deliberately as loose as the index key: Type.convert narrows the operand, so 1e-50 reads as 0.0f and finds it (#8882)
@@ -2764,7 +2799,7 @@ public enum Type {
           right = widenFloat(float1);
         } else {
           left = BigDecimal.valueOf(left.longValue());
-          right = floatToBigDecimal(float1);
+          right = floatingToBigDecimal(float1);
         }
       } else if (right instanceof Double double1) {
         // Same 2^53 bound as the Float branch above (issue #7628)
@@ -2772,7 +2807,7 @@ public enum Type {
           left = left.doubleValue();
         else {
           left = BigDecimal.valueOf(left.longValue());
-          right = BigDecimal.valueOf(double1);
+          right = floatingToBigDecimal(double1);
         }
       } else if (right instanceof BigDecimal)
         left = new BigDecimal(left.longValue());
@@ -2789,7 +2824,7 @@ public enum Type {
         left = widenFloat(left.floatValue());
       else if (right instanceof BigDecimal bigDecimal) {
         if (isFinite(left))
-          left = floatToBigDecimal(left.floatValue());
+          left = floatingToBigDecimal(left);
         else {
           left = left.doubleValue();
           right = finiteDoubleValue(bigDecimal);
@@ -2808,7 +2843,7 @@ public enum Type {
           left = widenFloat(float1);
           right = right.doubleValue();
         } else {
-          left = floatToBigDecimal(float1);
+          left = floatingToBigDecimal(float1);
           right = BigDecimal.valueOf(right.longValue());
         }
       } else if (right instanceof BigInteger bigInteger1) {
@@ -2817,7 +2852,7 @@ public enum Type {
         // double instead - Double.compare() already orders NaN/Infinity totally (issue #7669 review, CodeRabbit).
         final float float1 = left.floatValue();
         if (Float.isFinite(float1)) {
-          left = floatToBigDecimal(float1);
+          left = floatingToBigDecimal(float1);
           right = new BigDecimal(bigInteger1);
         } else {
           left = widenFloat(float1);
@@ -2829,7 +2864,7 @@ public enum Type {
       // DOUBLE
       if (right instanceof BigDecimal bigDecimal) {
         if (isFinite(left))
-          left = BigDecimal.valueOf(left.doubleValue());
+          left = floatingToBigDecimal(left);
         else
           right = finiteDoubleValue(bigDecimal);
       } else if (right instanceof Float float1)
@@ -2840,7 +2875,7 @@ public enum Type {
         if (isExactAsDouble(long1) || !Double.isFinite(double1))
           right = right.doubleValue();
         else {
-          left = BigDecimal.valueOf(double1);
+          left = floatingToBigDecimal(double1);
           right = BigDecimal.valueOf(long1);
         }
       } else if (right instanceof Byte || right instanceof Short || right instanceof Integer)
@@ -2850,7 +2885,7 @@ public enum Type {
         // NaN/Infinity (issue #7669 review, CodeRabbit).
         final double double1 = left.doubleValue();
         if (Double.isFinite(double1)) {
-          left = BigDecimal.valueOf(double1);
+          left = floatingToBigDecimal(double1);
           right = new BigDecimal(bigInteger1);
         } else
           right = finiteDoubleValue(bigInteger1);
@@ -2870,7 +2905,7 @@ public enum Type {
         // CodeRabbit): floatToBigDecimal() throws NumberFormatException on NaN/Infinity.
         if (Float.isFinite(float1)) {
           left = new BigDecimal(bigInteger);
-          right = floatToBigDecimal(float1);
+          right = floatingToBigDecimal(float1);
         } else {
           left = finiteDoubleValue(bigInteger);
           right = widenFloat(float1);
@@ -2880,7 +2915,7 @@ public enum Type {
         // CodeRabbit): BigDecimal.valueOf(double) throws NumberFormatException on NaN/Infinity.
         if (Double.isFinite(double1)) {
           left = new BigDecimal(bigInteger);
-          right = BigDecimal.valueOf(double1);
+          right = floatingToBigDecimal(double1);
         } else
           left = finiteDoubleValue(bigInteger);
       } else if (right instanceof Short short1) {
@@ -2902,7 +2937,7 @@ public enum Type {
         right = new BigDecimal(long1);
       else if (right instanceof Float float1) {
         if (isFinite(float1))
-          right = floatToBigDecimal(float1);
+          right = floatingToBigDecimal(float1);
         else {
           // an infinity or NaN has no decimal form: both meet at double, the decimal clamped so it still orders below an infinity (issue #12694)
           left = finiteDoubleValue(bigDecimal);
@@ -2910,7 +2945,7 @@ public enum Type {
         }
       } else if (right instanceof Double double1) {
         if (Double.isFinite(double1))
-          right = BigDecimal.valueOf(double1);
+          right = floatingToBigDecimal(double1);
         else
           left = finiteDoubleValue(bigDecimal);
       } else if (right instanceof Short short1)
@@ -2955,9 +2990,9 @@ public enum Type {
    * with trailing zeros stripped for any other value. Non-finite floating point values (NaN, +/-Infinity) cannot be
    * represented as BigDecimal and are returned unchanged; all non-numeric values are returned unchanged.
    * <p>
-   * The value is the one the stripped BigDecimal of {@link BigDecimal#valueOf(double)} - the decimal form - holds, as it
-   * always was: the {@code Long} only stands in for the BigDecimal of an integer, so two numbers share a key exactly when
-   * their stripped BigDecimals are equal. It spares the integral keys - the most common numeric GROUP BY key - a
+   * The value is the one the stripped BigDecimal of {@link #floatingToBigDecimal} holds, the one the comparison operators read: the
+   * {@code Long} only stands in for the BigDecimal of an integer, so two numbers share a key exactly when their stripped
+   * BigDecimals are equal. It spares the integral keys - the most common numeric GROUP BY key - a
    * BigDecimal and the divisions that strip it on every row (issue #9496).
    *
    * @param value the value to normalise (may be {@code null})
@@ -2985,7 +3020,8 @@ public enum Type {
           return value;
         // AN INTEGRAL DOUBLE UP TO 2^53 IS AN INTEGER ITS DECIMAL FORM WRITES EXACTLY (THE SHORTEST DIGITS THAT TELL IT FROM
         // ITS NEIGHBOURS, WHICH ARE AT MOST 1 APART): BigDecimal.valueOf(d) WOULD HOLD THAT INTEGER, KEYED AS ITS Long
-        if (d == Math.rint(d) && Math.abs(d) <= EXACT_INTEGRAL_DOUBLE)
+        // PAST IT, IN THE RANGE OF A long, IT IS THE INTEGER IT HOLDS, AS THE COMPARISON WITH A LONG READS IT (ISSUE #16338)
+        if (d == Math.rint(d) && Math.abs(d) <= EXACT_INTEGRAL_DOUBLE || isLargeIntegralDouble(d))
           return (long) d;
         return integralAsLong(BigDecimal.valueOf(d).stripTrailingZeros());
       }
