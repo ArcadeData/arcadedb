@@ -28,6 +28,8 @@ import com.arcadedb.query.opencypher.paths.BothPaths;
 import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.opencypher.paths.Outcome;
 import com.arcadedb.query.opencypher.paths.Verdict;
+import com.arcadedb.query.opencypher.paths.Outcome;
+import com.arcadedb.query.opencypher.paths.Verdict;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -156,7 +158,8 @@ class CypherMatchQuantifiedPathTest extends TestHelper {
       "MATCH (a)((m)-[r:R]->(n)){1,2}(b:B {id: 5}) WITH DISTINCT a CREATE (a)-[:T]->(:A {id: 100 + a.id})",
       "MATCH (a:A {id: 4})((m)-[r:R]->(n)){1,2}(b) FOREACH (q IN r | DELETE q)" })
   void aGroupInAStatementThatWrites(final String query) {
-    BothPaths.assertBothPathsWriteAlike(CypherMatchQuantifiedPathTest::createGraph, query, Map.of());
+    final Outcome outcome = BothPaths.compareWrites(CypherMatchQuantifiedPathTest::createGraph, query, Map.of());
+    assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isEqualTo(Verdict.AGREE);
   }
 
   /** Each condition of a group, and the same one on the lists the group binds. {@code i} is the repetition. */
@@ -239,6 +242,32 @@ class CypherMatchQuantifiedPathTest extends TestHelper {
           assertSame(shape.formatted(guarded), shape.formatted(plain));
         }
     assertPlannedAlike("MATCH (a:A)((m)-[r:R]->(n) WHERE b.x <> 0 AND n.id = b.id AND 6 / n.x > 1){1}(b) RETURN a, b");
+  }
+
+  /** The guard is false for each row, and what comes after it fails wherever it is judged first. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      // both ends on the row: the guard is judged at the last node of the repetition, the division could be at the first
+      "MATCH (a:A), (b) WITH a, b MATCH (a)((m)-[:R]->(n)-[:R]->(o) WHERE o.id + b.id < 0 AND 6 / m.x > 0){1}(b) RETURN a, b",
+      "MATCH (a:A), (b) WITH a, b MATCH (a)((m)-[:R]->(n)-[:R]->(o) WHERE o.id + b.id < 0 AND m.id >= 0 AND 6 / m.x > 0 AND 6 / n.x > 0){1}(b) RETURN a, b",
+      "MATCH (a:A), (b) WITH a, b MATCH (a)((m)-[:R]->(n)-[:R]->(o) WHERE o.id + b.id < 0 AND b.id >= 0 AND 6 / m.x > 0){1}(b) RETURN a, b",
+      // a value of the row that has no properties
+      "MATCH (a:A) WITH a, 0 AS v MATCH (a)((m)-[:R]->(n) WHERE b.id < 0 AND v.foo = 1){1,2}(b) RETURN a, b",
+      "MATCH (a:A) WITH a, 0 AS v MATCH (a)((m)-[:R]->(n) WHERE c.id < 0 AND v.foo = 1){1,2}(b)-[:R]->(c) RETURN a, b" })
+  void aGuardThatIsFalseKeepsTheRestFromFailing(final String query) {
+    assertThat(rows(database.query("opencypher", query))).as("%s", query).isEmpty();
+    assertThat(rows(LegacySteps.query(database, query))).as("%s on the steps", query).isEmpty();
+  }
+
+  /** The WHERE of the clause sees the paths the group lets through, and no other. */
+  @Test
+  void aConditionOfTheGroupOnThePathComesBeforeTheWhereOfTheClause() {
+    for (final String hop : new String[] { "", "-[:R]->(c)" }) {
+      final int shortest = hop.isEmpty() ? 1 : 2;
+      final String pattern = "MATCH p = (a:A)((m)-[r:R]->(n)%s){1,2}(b)" + hop + " WHERE %s RETURN a, b, r";
+      assertSame(pattern.formatted(" WHERE length(p) = " + (shortest + 1), "6 / (length(p) - " + shortest + ") > 0"),
+          pattern.formatted("", "size(r) = 2"));
+    }
   }
 
   /** A group of one hop between bare nodes, which is read as a relationship of variable length unless its filter reads another name. */

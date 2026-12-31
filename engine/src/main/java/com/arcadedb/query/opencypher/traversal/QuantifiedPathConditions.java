@@ -98,11 +98,12 @@ public final class QuantifiedPathConditions {
   /**
    * @param nodes         the nodes of the pattern the group repeats, in the order of the walk
    * @param relationships its relationships, in the order of the walk
+   * @param startVariable the variable of the node the walk starts from, or null
    * @param endVariable   the variable of the node the walk goes to, or null
    * @param boundLater    the names of the pattern that neither the input row nor the walk binds
    */
   private QuantifiedPathConditions(final QuantifiedPathPattern group, final List<NodePattern> nodes,
-      final List<RelationshipPattern> relationships, final String endVariable, final Set<String> boundLater) {
+      final List<RelationshipPattern> relationships, final String startVariable, final String endVariable, final Set<String> boundLater) {
     this.nodes = nodes;
     this.relationships = relationships;
     this.endVariable = endVariable;
@@ -125,7 +126,7 @@ public final class QuantifiedPathConditions {
       }
     }
 
-    final Sorter sorter = new Sorter(positions, boundLater);
+    final Sorter sorter = new Sorter(positions, startVariable, boundLater);
     for (int i = 0; i < nodes.size(); i++) {
       final NodePattern node = nodes.get(i);
       if (node.hasProperties())
@@ -163,22 +164,23 @@ public final class QuantifiedPathConditions {
   }
 
   /**
-   * The conditions of {@code group} for a walk to {@code endVariable}.
+   * The conditions of {@code group} for a walk from {@code startVariable} to {@code endVariable}.
    *
    * @param backwards  whether the walk starts from the right end of the group
    * @param boundLater the names of the pattern that neither the input row nor the walk binds
    */
-  public static QuantifiedPathConditions of(final QuantifiedPathPattern group, final boolean backwards, final String endVariable,
-      final Set<String> boundLater) {
+  public static QuantifiedPathConditions of(final QuantifiedPathPattern group, final boolean backwards, final String startVariable,
+      final String endVariable, final Set<String> boundLater) {
     final List<NodePattern> nodes = group.getInnerPattern().getNodes();
     final List<RelationshipPattern> relationships = group.getInnerPattern().getRelationships();
     return new QuantifiedPathConditions(group, backwards ? nodes.reversed() : nodes, backwards ? relationships.reversed() : relationships,
-        endVariable, boundLater);
+        startVariable, endVariable, boundLater);
   }
 
   /** Puts each condition where it is judged. */
   private final class Sorter {
     private final Map<String, Integer> positions;
+    private final String               startVariable;
     private final Set<String>          boundLater;
     private final List<Entry>          entries      = new ArrayList<>();
     private final List<Condition>      whileMatched = new ArrayList<>();
@@ -188,10 +190,13 @@ public final class QuantifiedPathConditions {
     // Whether a conjunct of the WHERE of the group that is written before the next one waits for the end of the walk, or for after it
     private       boolean              oneWaitsForTheEnd;
     private       boolean              oneWaitsForAfterTheWalk;
+    // Where the last of those that wait for the end is judged when the end is known from the start
+    private       int                  positionOfTheLastAtTheEnd;
     private       double               selectivity  = 1;
 
-    private Sorter(final Map<String, Integer> positions, final Set<String> boundLater) {
+    private Sorter(final Map<String, Integer> positions, final String startVariable, final Set<String> boundLater) {
       this.positions = positions;
+      this.startVariable = startVariable;
       this.boundLater = boundLater;
     }
 
@@ -226,13 +231,17 @@ public final class QuantifiedPathConditions {
         position = addWhere(conjunct, earliest);
       else {
         final CypherReferencedVariables reads = CypherReferencedVariables.freeOf(conjunct);
-        final Condition condition = new Condition(-1, -1, null, null, conjunct, positionOf(reads, earliest), true);
+        final Condition condition = new Condition(-1, -1, null, null, conjunct,
+            positionOf(reads, Math.max(earliest, positionOfTheLastAtTheEnd)), true);
         if (oneWaitsForAfterTheWalk || readsBoundLater(reads))
           postpone(condition, reads);
         else
           atTheEnd.add(condition);
       }
-      oneWaitsForTheEnd |= atTheEnd.size() > judged;
+      if (atTheEnd.size() > judged) {
+        oneWaitsForTheEnd = true;
+        positionOfTheLastAtTheEnd = Math.max(positionOfTheLastAtTheEnd, atTheEnd.getLast().position());
+      }
       oneWaitsForAfterTheWalk |= afterTheWalk.size() > postponed;
       return position;
     }
@@ -284,6 +293,26 @@ public final class QuantifiedPathConditions {
       return position;
     }
 
+    /** Whether a predicate compares nothing but names, properties of records, literals and parameters, which answers for any value. */
+    private boolean cannotFail(final BooleanExpression predicate) {
+      if (predicate instanceof ComparisonExpression comparison)
+        return cannotFail(comparison.getLeft()) && cannotFail(comparison.getRight());
+      if (predicate instanceof LogicalExpression logical)
+        return cannotFail(logical.getLeft()) && (logical.getRight() == null || cannotFail(logical.getRight()));
+      return predicate instanceof IsNullExpression isNull && cannotFail(isNull.getExpression());
+    }
+
+    private boolean cannotFail(final Expression expression) {
+      return expression instanceof VariableExpression || expression instanceof LiteralExpression || expression instanceof ParameterExpression
+          || expression instanceof PropertyAccessExpression property && isRecord(property.getVariableName())
+          || expression instanceof BooleanWrapperExpression wrapper && cannotFail(wrapper.getBooleanExpression());
+    }
+
+    /** Whether a name is known to be a node or a relationship: another one may be a value that has no properties, which fails. */
+    private boolean isRecord(final String name) {
+      return positions.containsKey(name) || name.equals(startVariable) || name.equals(endVariable);
+    }
+
     private Condition[][] byPosition(final boolean endIsBound) {
       final Condition[][] result = new Condition[nodes.size()][];
       for (int i = 0; i < result.length; i++) {
@@ -300,21 +329,6 @@ public final class QuantifiedPathConditions {
       }
       return result;
     }
-  }
-
-  /** Whether a predicate compares nothing but names, their properties, literals and parameters, which answers for any value. */
-  private static boolean cannotFail(final BooleanExpression predicate) {
-    if (predicate instanceof ComparisonExpression comparison)
-      return cannotFail(comparison.getLeft()) && cannotFail(comparison.getRight());
-    if (predicate instanceof LogicalExpression logical)
-      return cannotFail(logical.getLeft()) && (logical.getRight() == null || cannotFail(logical.getRight()));
-    return predicate instanceof IsNullExpression isNull && cannotFail(isNull.getExpression());
-  }
-
-  private static boolean cannotFail(final Expression expression) {
-    return expression instanceof PropertyAccessExpression || expression instanceof VariableExpression || expression instanceof LiteralExpression
-        || expression instanceof ParameterExpression
-        || expression instanceof BooleanWrapperExpression wrapper && cannotFail(wrapper.getBooleanExpression());
   }
 
   /** The share of the repetitions one condition is taken to let through. */

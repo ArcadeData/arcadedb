@@ -814,7 +814,7 @@ final class MatchStepBuilder {
     boundLater.removeAll(boundVariables);
     group.getGroupVariables().forEach(boundLater::remove);
 
-    final QuantifiedPathConditions conditions = QuantifiedPathConditions.of(group, false, targetVariable, boundLater);
+    final QuantifiedPathConditions conditions = QuantifiedPathConditions.of(group, false, sourceVariable, targetVariable, boundLater);
     QuantifiedPathWalk.Lists lists = QuantifiedPathWalk.Lists.of(group,
         QuantifiedPathWalk.anonymousRelationshipVariables(group, hopNeedsEdgeTracking, this::nextAnonymousId));
     if (conditions.hasPostponed()) {

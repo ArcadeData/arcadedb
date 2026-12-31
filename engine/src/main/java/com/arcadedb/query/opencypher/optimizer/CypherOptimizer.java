@@ -890,23 +890,19 @@ public class CypherOptimizer {
 
   /**
    * Puts the operator that assembles the named paths of the pattern above {@code root}, and the predicates that read one above it: a
-   * path is whole only when every hop is done, and only the rows that passed every other predicate need one (#15593).
+   * path is whole only when every hop is done, and only the rows that passed every other predicate need one (#15593). The conditions
+   * left by the groups come first: they are part of the pattern, and the WHERE is not to see a path they reject.
    */
   private PhysicalOperator bindNamedPaths(final LogicalPlan logicalPlan, final PhysicalOperator root) {
-    PhysicalOperator bound = assembleNamedPaths(logicalPlan, root);
-    // One may read a path
+    PhysicalOperator bound = root;
+    if (!namedPaths.isEmpty())
+      bound = new BindPath(root, namedPaths, root.getEstimatedCost() + root.getEstimatedCardinality() * costModel.FILTER_COST_PER_ROW,
+          root.getEstimatedCardinality());
     for (final BooleanExpression condition : postponedConditions)
       bound = filter(bound, condition);
-    return bound;
-  }
-
-  private PhysicalOperator assembleNamedPaths(final LogicalPlan logicalPlan, final PhysicalOperator root) {
-    if (namedPaths.isEmpty())
-      return root;
-    final long rows = root.getEstimatedCardinality();
-    final PhysicalOperator bound = new BindPath(root, namedPaths, root.getEstimatedCost() + rows * costModel.FILTER_COST_PER_ROW, rows);
-    if (logicalPlan.getPathFilters().isEmpty())
+    if (namedPaths.isEmpty() || logicalPlan.getPathFilters().isEmpty())
       return bound;
+    final long rows = bound.getEstimatedCardinality();
     return new FilterOperator(bound, and(logicalPlan.getPathFilters()), bound.getEstimatedCost() + rows * costModel.FILTER_COST_PER_ROW,
         (long) (rows * DEFAULT_FILTER_SELECTIVITY));
   }
