@@ -88,15 +88,12 @@ public class CypherPlanCache {
   /**
    * The key of the plan of a subquery body (#15593): the body as parsed, which the statement cache hands to every execution of its
    * statement, the names of the row it starts from, and the dynamic labels the plan was made for, {@link KnownLabels#cacheId()}.
-   * {@code fineGrained} keeps the plans of the users with a read rule apart, as {@link SecurityHelper#planCacheKey} does for a query.
    */
-  private record Body(CypherStatement body, Set<String> seedNames, boolean seedsGlobal, boolean withoutViews, Object labels,
-                      boolean fineGrained) {
+  private record Body(CypherStatement body, Set<String> seedNames, boolean seedsGlobal, boolean withoutViews, Object labels) {
     @Override
     public boolean equals(final Object other) {
       return other instanceof Body that && body == that.body // NOPMD: by identity, the plan is of this parsed body
-          && seedsGlobal == that.seedsGlobal && withoutViews == that.withoutViews && fineGrained == that.fineGrained
-          && seedNames.equals(that.seedNames)
+          && seedsGlobal == that.seedsGlobal && withoutViews == that.withoutViews && seedNames.equals(that.seedNames)
           && Objects.equals(labels, that.labels);
     }
 
@@ -173,16 +170,14 @@ public class CypherPlanCache {
   /** The plan cached for a subquery body started from a row of these names, with these dynamic labels, or null. */
   public PhysicalPlan getBody(final CypherStatement body, final Set<String> seedNames, final boolean seedsGlobal,
       final boolean withoutViews, final KnownLabels labels) {
-    return isBypassed() || !labels.isCacheable() ? null :
-        cache.get(new Body(body, seedNames, seedsGlobal, withoutViews, labels.cacheId(), SecurityHelper.hasFineGrainedReadRules(database)));
+    return isBypassed() || !labels.isCacheable() ? null : cache.get(new Body(body, seedNames, seedsGlobal, withoutViews, labels.cacheId()));
   }
 
   /** As {@link #put}, for the plan of a subquery body: only {@link #getBody} returns it. */
   public void putBody(final CypherStatement body, final Set<String> seedNames, final boolean seedsGlobal, final boolean withoutViews,
       final KnownLabels labels, final PhysicalPlan plan, final long planningEpoch) {
     if (labels.isCacheable())
-      putPlan(new Body(body, Set.copyOf(seedNames), seedsGlobal, withoutViews, labels.cacheId(),
-          SecurityHelper.hasFineGrainedReadRules(database)), plan, planningEpoch);
+      putPlan(new Body(body, Set.copyOf(seedNames), seedsGlobal, withoutViews, labels.cacheId()), plan, planningEpoch);
   }
 
   /**
