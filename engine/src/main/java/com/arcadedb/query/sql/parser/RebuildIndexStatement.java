@@ -51,6 +51,7 @@ import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.PendingIndexRebuild;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import com.arcadedb.schema.UnavailableIndex;
 import com.arcadedb.security.SecurityDatabaseUser;
 
@@ -582,6 +583,8 @@ public class RebuildIndexStatement extends DDLStatement {
         // answers the current page size unless it is not legal to create with, in which case it repairs it.
         final int pageSize = ((IndexInternal) idx).getPageSizeForNewFile();
         final LSMTreeIndexAbstract.NULL_STRATEGY nullStrategy = idx.getNullStrategy();
+        // What an undeclared property is keyed as, which nothing but the index tells (issue #16374)
+        final Type[] keyTypes = ((IndexInternal) idx).getKeyTypes();
         // Get index metadata (includes vector-specific settings like dimensions, similarity, etc.) through the
         // accessor that answers with the type-specific configuration a WRAPPER index keeps outside the underlying
         // LSM-Tree, so the rebuild preserves the analyzers, the geohash resolution and the sparse dimensionality
@@ -649,7 +652,8 @@ public class RebuildIndexStatement extends DDLStatement {
             // A replay of the type's own index: an index a super type declares on the same properties (the type was linked to it after
             // its index was created) must not refuse it once the own index is dropped, or the type loses it (issue #15279)
             created[0] = database.getSchema().buildTypeIndex(typeName, propertyNames.toArray(new String[propertyNames.size()]))
-                .withType(type).withReplayOfOwnIndex(true).withUnique(unique).withPageSize(pageSize).withCallback(buildCallback)
+                .withType(type).withReplayOfOwnIndex(true).withDefaultKeyTypesForUndeclaredProperties(keyTypes)
+                .withUnique(unique).withPageSize(pageSize).withCallback(buildCallback)
                 .withBatchSize(batchSize).withMaxAttempts(maxAttempts).withNullStrategy(strategy)
                 .withMetadata(rebuildMetadata)
                 .withIndexName(idx.getName())
@@ -661,6 +665,7 @@ public class RebuildIndexStatement extends DDLStatement {
                     propertyNames.toArray(new String[propertyNames.size()])).withType(type).withPuttingBack(true).withUnique(unique)
                 .withPageSize(pageSize).withCallback(buildCallback).withBatchSize(batchSize).withMaxAttempts(maxAttempts)
                 .withNullStrategy(strategy)
+                .withKeyTypes(keyTypes)
                 .withMetadata(rebuildMetadata)
                 .withIndexName(ownerTypeIndex != null ? ownerTypeIndex.getName() : null)
                 .create();

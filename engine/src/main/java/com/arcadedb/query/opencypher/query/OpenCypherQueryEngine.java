@@ -91,6 +91,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.MultiTypeIndexes;
+import com.arcadedb.schema.PendingIndexRebuild;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -1483,11 +1484,13 @@ public class OpenCypherQueryEngine implements QueryEngine {
         // refused as a duplicate of the 2 already there. Its index keys an undeclared property as text, as CREATE INDEX does.
         // An existence constraint (NOT NULL, NODE KEY) needs a declared property to be mandatory, so it keeps the inference.
         final Type inferred = kind == CypherDDLStatement.ConstraintKind.UNIQUE ? null : inferPropertyTypeFromExistingData(typeName, propName);
-        if (inferred != null) {
+        if (inferred != null && kind == CypherDDLStatement.ConstraintKind.NOT_NULL) {
           schema.getType(typeName).createProperty(propName, inferred);
           declared.add(propName);
         } else {
-          defaultKeyTypes[i] = Type.STRING;
+          // A NODE KEY declares the property once its index is built, with the type the index keys it as: a duplicate refuses the
+          // build, and a declaration made before it could not be taken back from under an index put back over it (issue #16374)
+          defaultKeyTypes[i] = inferred != null ? inferred : Type.STRING;
           anyUndeclared = true;
         }
       }
@@ -1495,6 +1498,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
 
     // What this statement created, recorded under the constraint's name so DROP CONSTRAINT can undo exactly that (#9646)
     String ownedIndex = null;
+    // The index the constraint's unique index took the place of, put back when the constraint is dropped (issue #16374)
+    PendingIndexRebuild replacedIndex = null;
     final List<String> ownedMandatory = new ArrayList<>(propertyNames.length);
     boolean changed;
 
@@ -1506,13 +1511,16 @@ public class OpenCypherQueryEngine implements QueryEngine {
       b.withUnique(true);
       b.withIgnoreIfExists(ddl.isIfNotExists());
       // A constraint says what the data must satisfy, so a plain index already on the property is upgraded rather than
-      // reported as being in the way. Neo4j keeps the range index and the constraint as two objects; ArcadeDB has one
-      // index per property set, and a unique one indexes the same keys, so this is the equivalent end state (#5675).
+      // reported as being in the way (#5675): ArcadeDB has one index per property set, and a unique one indexes the same keys.
+      // Neo4j refuses the constraint with IndexAlreadyExists instead (#14495). The index comes back when the constraint is
+      // dropped (#16374).
       b.withReplaceIfIncompatible(true);
       if (anyUndeclared)
         b.withDefaultKeyTypesForUndeclaredProperties(defaultKeyTypes);
       final TypeIndex created = createConstraintIndex(b, ddl, schema, typeName);
-      changed = !existedBefore;
+      replacedIndex = b.getReplacedIndex();
+      // a unique index of another kind (HASH) was there before, and is replaced as well
+      changed = !existedBefore || replacedIndex != null;
       if (changed) {
         ownedIndex = created.getName();
         stats.incConstraintsAdded();
@@ -1555,21 +1563,29 @@ public class OpenCypherQueryEngine implements QueryEngine {
       if (anyUndeclared)
         b.withDefaultKeyTypesForUndeclaredProperties(defaultKeyTypes);
       final TypeIndex created = createConstraintIndex(b, ddl, schema, typeName);
-      if (!existedBefore)
+      replacedIndex = b.getReplacedIndex();
+      final boolean indexAdded = !existedBefore || replacedIndex != null;
+      if (indexAdded)
         ownedIndex = created.getName();
-      for (final String propName : propertyNames) {
-        Property prop = schema.getType(typeName).getPropertyIfExists(propName);
-        if (prop == null) {
-          prop = schema.getType(typeName).createProperty(propName, Type.STRING);
-          declared.add(propName);
+      try {
+        for (int i = 0; i < propertyNames.length; i++) {
+          final String propName = propertyNames[i];
+          Property prop = schema.getType(typeName).getPropertyIfExists(propName);
+          if (prop == null) {
+            prop = schema.getType(typeName).createProperty(propName, defaultKeyTypes[i] != null ? defaultKeyTypes[i] : Type.STRING);
+            declared.add(propName);
+          }
+          if (!prop.isMandatory()) {
+            prop.setMandatory(true);
+            ownedMandatory.add(propName);
+          }
         }
-        if (!prop.isMandatory()) {
-          prop.setMandatory(true);
-          ownedMandatory.add(propName);
-        }
+      } catch (final RuntimeException e) {
+        undoUniqueness(schema, typeName, ownedIndex, replacedIndex, ownedMandatory, declared, e);
+        throw e;
       }
-      changed = !existedBefore || !ownedMandatory.isEmpty();
-      if (!existedBefore)
+      changed = indexAdded || !ownedMandatory.isEmpty();
+      if (indexAdded)
         stats.incConstraintsAdded();
       break;
     }
@@ -1594,13 +1610,52 @@ public class OpenCypherQueryEngine implements QueryEngine {
     final String recordedOfType = isTyped ? explicitPropertyType.ofType() : null;
     String recordAs = constraintName;
     final int recordedDimension = isTyped ? explicitPropertyType.dimension() : CypherTypeName.NO_DIMENSION;
-    if (recordAs == null && changed && CypherConstraintRegistry.findEquivalent(constrained, kind, ddl.getPropertyNames(), recordedType,
-        recordedOfType, recordedDimension) == null)
-      recordAs = CypherConstraintRegistry.freeGeneratedName(schema, typeName, kind, ddl.getPropertyNames());
-    if (recordAs != null && (changed || !ddl.isIfNotExists()))
-      CypherConstraintRegistry.register(constrained, recordAs, kind, propertyNames,
-          new CypherConstraintRegistry.Ownership(ownedIndex, ownedMandatory, declared, previous, recordedType, recordedOfType,
-              recordedDimension, ownedBounds, isTyped ? ddl.getTypedName().toString() : null));
+    try {
+      final JSONObject recordedReplaced = CypherConstraintRegistry.describeReplacedIndex(constrained, replacedIndex);
+      if (recordAs == null && changed) {
+        final String equivalent = CypherConstraintRegistry.findEquivalent(constrained, kind, ddl.getPropertyNames(), recordedType,
+            recordedOfType, recordedDimension);
+        if (equivalent == null)
+          recordAs = CypherConstraintRegistry.freeGeneratedName(schema, typeName, kind, ddl.getPropertyNames());
+        else if (ownedIndex != null)
+          CypherConstraintRegistry.ownIndex(constrained, equivalent, ownedIndex, recordedReplaced);
+      }
+      if (recordAs != null && (changed || !ddl.isIfNotExists()))
+        CypherConstraintRegistry.register(constrained, recordAs, kind, propertyNames,
+            new CypherConstraintRegistry.Ownership(ownedIndex, recordedReplaced, ownedMandatory, declared, previous, recordedType,
+                recordedOfType, recordedDimension, ownedBounds, isTyped ? ddl.getTypedName().toString() : null));
+    } catch (final RuntimeException e) {
+      // nothing records that the unique index took the place of another one: neither may stay
+      if (ownedIndex != null)
+        undoUniqueness(schema, typeName, ownedIndex, replacedIndex, ownedMandatory, declared, e);
+      throw e;
+    }
+    CypherConstraintRegistry.forgetReplacedIndex(constrained, replacedIndex);
+  }
+
+  /**
+   * Takes back what a UNIQUE or NODE KEY constraint did before it was refused with its index built already: a property that cannot be
+   * declared or made mandatory (a sub type declares it with another type, say), or an entry the schema does not take. The refused
+   * statement leaves the type as it found it, with the index it had replaced (issue #16374).
+   */
+  private static void undoUniqueness(final Schema schema, final String typeName, final String ownedIndex,
+      final PendingIndexRebuild replacedIndex, final List<String> ownedMandatory, final List<String> declared,
+      final RuntimeException failure) {
+    try {
+      final DocumentType type = schema.getType(typeName);
+      if (ownedIndex != null)
+        schema.dropIndex(ownedIndex);
+      for (final String propName : ownedMandatory)
+        type.getProperty(propName).setMandatory(false);
+      for (final String propName : declared)
+        CypherConstraintRegistry.undeclareIfUnused(type, propName);
+      if (replacedIndex != null)
+        replacedIndex.create(schema, restore -> restore.withReplayOfOwnIndex(true));
+    } catch (final RuntimeException undoFailure) {
+      failure.addSuppressed(undoFailure);
+      LogManager.instance().log(OpenCypherQueryEngine.class, Level.SEVERE,
+          "Cannot undo the refused constraint on type '%s'", undoFailure, typeName);
+    }
   }
 
   /**
