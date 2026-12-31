@@ -1186,7 +1186,7 @@ public final class CypherEagernessAnalyzer {
    * creates when it runs once per row: the nodes and relationships of its CREATE and MERGE clauses, at any depth, in every UNION
    * branch and in the bodies of its FOREACH clauses. A node that names a variable bound when its clause runs (imported, matched or
    * created by an earlier clause of the body) is a reference and creates nothing; a name an explicit {@code WITH} of the body drops
-   * is a new variable when a later clause names it again. A DELETE of the body counts as a DELETE of the outer statement
+   * is a new variable when a later clause names it again, but for one a scope clause imports. A DELETE of the body counts as a DELETE of the outer statement
    * ({@link #needsBarrierForDeletedReads}). A body with no clause order, or one that calls a write procedure, is taken to create
    * any label and any relationship type.
    *
@@ -1240,13 +1240,14 @@ public final class CypherEagernessAnalyzer {
     final CypherStatement body = subqueryClause.getInnerStatement();
     final Set<String> outer = boundVariables != null ? boundVariables : Set.of();
     final List<String> scope = subqueryClause.getScopeVariables();
-    if (scope != null)
-      walkBody(body, scope.size() == 1 && "*".equals(scope.getFirst()) ? outer : new HashSet<>(scope), visitor);
-    else if (body instanceof UnionStatement union)
+    if (scope != null) {
+      final Set<String> imported = scope.size() == 1 && "*".equals(scope.getFirst()) ? outer : new HashSet<>(scope);
+      walkBody(body, imported, imported, visitor);
+    } else if (body instanceof UnionStatement union)
       for (final CypherStatement branch : union.getLeafQueries())
-        walkBody(branch, namesImportedByStar(branch, outer), visitor);
+        walkBody(branch, namesImportedByStar(branch, outer), Set.of(), visitor);
     else if (body != null)
-      walkBody(body, namesImportedByStar(body, outer), visitor);
+      walkBody(body, namesImportedByStar(body, outer), Set.of(), visitor);
   }
 
   private static Set<String> namesImportedByStar(final CypherStatement body, final Set<String> outer) {
@@ -1256,14 +1257,16 @@ public final class CypherEagernessAnalyzer {
   /**
    * Hands every clause of a {@code CALL { ... }} body to {@code visitor}, at any depth, in every UNION branch and in the bodies of its
    * FOREACH clauses, with the names bound when the clause runs. A branch that writes and kept no clause order is handed over as null.
+   *
+   * @param global the names a scope clause imports, which a WITH of the body that does not list them leaves in scope (issue #14315)
    */
-  private static void walkBody(final CypherStatement body, final Set<String> imported,
+  private static void walkBody(final CypherStatement body, final Set<String> imported, final Set<String> global,
       final BiConsumer<ClauseEntry, Set<String>> visitor) {
     if (body == null)
       return;
     if (body instanceof UnionStatement union) {
       for (final CypherStatement branch : union.getQueries())
-        walkBody(branch, imported, visitor);
+        walkBody(branch, imported, global, visitor);
       return;
     }
     final List<ClauseEntry> clauses = body.getClausesInOrder();
@@ -1275,10 +1278,10 @@ public final class CypherEagernessAnalyzer {
     final Set<String> bound = new HashSet<>(imported);
     final Set<String> own = new HashSet<>();
     for (final ClauseEntry clause : clauses)
-      walkBodyClause(clause, bound, own, visitor);
+      walkBodyClause(clause, bound, own, global, visitor);
   }
 
-  private static void walkBodyClause(final ClauseEntry clause, final Set<String> bound, final Set<String> own,
+  private static void walkBodyClause(final ClauseEntry clause, final Set<String> bound, final Set<String> own, final Set<String> global,
       final BiConsumer<ClauseEntry, Set<String>> visitor) {
     visitor.accept(clause, bound);
     switch (clause.getType()) {
@@ -1305,7 +1308,10 @@ public final class CypherEagernessAnalyzer {
     case CALL -> bindYielded(clause.getTypedClause(), bound, own);
     case UNWIND -> bindName(((UnwindClause) clause.getClause()).getVariable(), bound, own);
     case LOAD_CSV -> bindName(((LoadCSVClause) clause.getClause()).getVariable(), bound, own);
-    case WITH -> projectBodyScope(((WithClause) clause.getClause()).getItems(), bound, own);
+    case WITH -> {
+      projectBodyScope(((WithClause) clause.getClause()).getItems(), bound, own);
+      bound.addAll(global);
+    }
     default -> {
     }
     }
@@ -1318,7 +1324,7 @@ public final class CypherEagernessAnalyzer {
       inner.add(foreach.getVariable());
     final Set<String> innerOwn = new HashSet<>(own);
     for (final ClauseEntry innerClause : foreach.getInnerClauses())
-      walkBodyClause(innerClause, inner, innerOwn, visitor);
+      walkBodyClause(innerClause, inner, innerOwn, Set.of(), visitor);
   }
 
   /**
@@ -1418,6 +1424,7 @@ public final class CypherEagernessAnalyzer {
    * since. Two MERGE of the same label or type conflict by {@link #readsCreated} already, which weighs the upsert exemption too. A
    * node with no label, or with one computed per row, is weighed here when it does not start the pattern: it is no lookup by label
    * then, but it is created, and an earlier MERGE that names no label finds it (one with a computed label, any earlier MERGE may).
+   * Only a MERGE of the statement is taken as a lookup, so what a CALL IN TRANSACTIONS creates has no part in it.
    */
   private boolean createsSubtypeOfLookedUp(final PathPattern pathPattern, final Set<String> boundVariables) {
     for (final NodePattern node : pathPattern.getNodes()) {

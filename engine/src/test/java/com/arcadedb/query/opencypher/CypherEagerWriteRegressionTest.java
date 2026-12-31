@@ -1617,6 +1617,7 @@ class CypherEagerWriteRegressionTest {
             "CALL { WITH * MATCH (p)-[:R]->(x) RETURN count(x) AS n } ",
             "CALL (p) { CALL { WITH * MATCH (p)-[:R]->(x) RETURN count(x) AS n } RETURN n } ",
             "CALL (p) { CALL (p) { WITH p AS q RETURN * } MATCH (q)-[:R]->(x) RETURN count(x) AS n } ",
+            "CALL (p) { WITH 1 AS one MATCH (p)-[:R]->(x) RETURN count(x) AS n } ",
             "CALL (p) { MATCH (p) ((x)-[:R]->(y)){1,2} (b) RETURN count(b) AS n } "))
           assertThat(explain(ROWS + write + body + "RETURN sum(n) AS c")).as(write + body).doesNotContain("EAGER");
       assertThat(explain(ROWS + "MERGE (p:P {id: i}) CALL { MATCH (b:P) RETURN count(b) AS n } RETURN sum(n) AS c")).contains("EAGER");
