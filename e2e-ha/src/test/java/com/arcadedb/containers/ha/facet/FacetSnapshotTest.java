@@ -117,6 +117,16 @@ class FacetSnapshotTest {
     assertThat(withSources(3, "index").settled()).isFalse();
   }
 
+  // Issue #16103: under writes the lag seldom reads 0, and an exact answer from the index is what is owed then
+  @Test
+  void servedByIndexNeedsExactAndIndexEverywhereAtAnyLag() {
+    assertThat(withSources(500, "index", "index").servedByIndex()).isTrue();
+    assertThat(withSources(0, "index", "scan").servedByIndex()).isFalse();
+    assertThat(withSources(0, "index", "unavailable").servedByIndex()).isFalse();
+    assertThat(snapshot(false, 5).servedByIndex()).isFalse();
+    assertThat(FacetSnapshot.parse(new JSONObject("{\"result\":[]}")).servedByIndex()).isFalse();
+  }
+
   @Test
   void comparableNeedsExactAndNoUnavailable() {
     assertThat(withSources(0, "index", "scan").comparable()).isTrue();

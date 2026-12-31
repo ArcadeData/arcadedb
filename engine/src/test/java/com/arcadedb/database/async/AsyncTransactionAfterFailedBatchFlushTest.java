@@ -1,0 +1,217 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.database.async;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * An {@code async().transaction()} task first commits the shared batch its worker holds. When that commit fails, the
+ * failure belongs to the earlier tasks of the batch (they are told), and the transaction task itself must still run and
+ * report: it used to be dropped, its block never executed and neither of its callbacks called.
+ */
+class AsyncTransactionAfterFailedBatchFlushTest extends TestHelper {
+
+  @Test
+  @Timeout(60)
+  void transactionBlockRunsWhenTheBatchCommittedBeforeItFails() throws Exception {
+    database.getSchema().createDocumentType("T").createProperty("id", Type.INTEGER);
+    database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "T", "id");
+
+    database.async().setParallelLevel(1);
+
+    final AtomicInteger createErrors = new AtomicInteger();
+    final AtomicInteger executorErrors = new AtomicInteger();
+    final AtomicInteger blockRuns = new AtomicInteger();
+    final AtomicInteger txOk = new AtomicInteger();
+    final AtomicInteger txErrors = new AtomicInteger();
+    final AtomicReference<Throwable> competitorFailure = new AtomicReference<>();
+    database.async().onError(e -> executorErrors.incrementAndGet());
+
+    // The create is applied to the worker's batch. While its callback runs, another thread commits the same unique key,
+    // so the batch can no longer be committed: what two workers inserting one key concurrently produce, deterministically.
+    database.async().createRecord(database.newDocument("T").set("id", 1), record -> {
+      final Thread competitor = new Thread(() -> {
+        try {
+          database.transaction(() -> database.newDocument("T").set("id", 1).save());
+        } catch (final Throwable e) {
+          competitorFailure.set(e);
+        }
+      });
+      competitor.start();
+      try {
+        // a hang detector: a competitor that never ends leaves the key uncommitted, and the assertions below say so
+        competitor.join(30_000);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }, error -> createErrors.incrementAndGet());
+
+    // queued behind the create, on the same worker
+    database.async().transaction(() -> {
+      blockRuns.incrementAndGet();
+      database.newDocument("T").set("id", 2).save();
+    }, 3, txOk::incrementAndGet, error -> txErrors.incrementAndGet());
+
+    database.async().waitCompletion();
+
+    assertThat(competitorFailure.get()).isNull();
+    // the abandoned batch is reported to the create that was in it, and to the executor-wide callback, once
+    assertThat(createErrors.get()).isEqualTo(1);
+    assertThat(executorErrors.get()).isEqualTo(1);
+    // the transaction was not part of that batch: it runs, and its submitter is told it committed
+    assertThat(blockRuns.get()).isEqualTo(1);
+    assertThat(txOk.get()).isEqualTo(1);
+    assertThat(txErrors.get()).isZero();
+    assertThat(database.lookupByKey("T", "id", 2).hasNext()).isTrue();
+    // only the competitor's record of the abandoned batch's key is there
+    // count(@rid) scans the records: countType() would answer from the bucket counter without looking at them
+    assertThat(database.query("sql", "select count(@rid) as c from T").next().<Long>getProperty("c")).isEqualTo(2L);
+  }
+
+  /**
+   * An {@link Error} out of that same flush is not an {@link Exception} the task can carry on after: it ends the task, as it
+   * always did. It must still tell the transaction's own error callback, as the retry loop below it does for an Error of the
+   * block (#9575): a caller that waits for completion and then asks the callback what failed would otherwise take a
+   * transaction that never ran for one that committed.
+   * <p>
+   * The commit cannot raise one itself, {@code LocalDatabase.executeInReadLock()} wraps whatever is not a runtime exception
+   * into a {@code DatabaseOperationException}. What reaches the Error branch is what runs right after a commit that went
+   * through: the executor-wide ok callback, which the executor guards against an {@link Exception} only.
+   */
+  @Test
+  @Timeout(60)
+  void anErrorAfterTheFlushOfTheBatchStillReachesTheErrorCallbackOfTheTransaction() {
+    database.getSchema().createDocumentType("T");
+
+    database.async().setParallelLevel(1);
+
+    final AtomicBoolean okFailed = new AtomicBoolean();
+    final AtomicInteger executorErrors = new AtomicInteger();
+    final AtomicInteger createErrors = new AtomicInteger();
+    final AtomicInteger blockRuns = new AtomicInteger();
+    final AtomicInteger txOk = new AtomicInteger();
+    final AtomicReference<Throwable> txError = new AtomicReference<>();
+    // the first durable commit of the worker is the flush the transaction below starts with: the callback fails that one only
+    database.async().onOk(() -> {
+      if (okFailed.compareAndSet(false, true))
+        throw new AssertionError("simulated");
+    });
+    database.async().onError(e -> executorErrors.incrementAndGet());
+
+    // a record in the worker's batch, so the transaction below has a batch to flush
+    database.async().createRecord(database.newDocument("T").set("id", 1), record -> {
+    }, error -> createErrors.incrementAndGet());
+
+    // queued behind the create, on the same worker
+    database.async().transaction(blockRuns::incrementAndGet, 3, txOk::incrementAndGet, txError::set);
+
+    database.async().waitCompletion();
+
+    assertThat(okFailed.get()).isTrue();
+    // the Error ends the transaction task before its block: its submitter is told it did not run, and never that it did
+    assertThat(blockRuns.get()).isZero();
+    assertThat(txOk.get()).isZero();
+    assertThat(txError.get()).isInstanceOf(AssertionError.class).hasMessage("simulated");
+    // and the executor-wide callback hears of it once
+    assertThat(executorErrors.get()).isEqualTo(1);
+    // the flush itself went through before the callback failed: the create of that batch is durable and is not told otherwise
+    assertThat(createErrors.get()).isZero();
+    assertThat(database.query("sql", "select count(@rid) as c from T").next().<Long>getProperty("c")).isEqualTo(1L);
+  }
+
+  /**
+   * The flush is the same commit of the worker's batch as the periodic boundary, so a retryable conflict on it is retried by
+   * replaying the buffered commands, as the boundary does, instead of abandoning the batch at the first conflict.
+   * <p>
+   * The conflict is a real one: while the buffered UPDATE's callback runs on the worker, another thread commits a change to the
+   * same record, so the batch holds a stale image of it when the transaction task flushes it.
+   */
+  @Test
+  @Timeout(60)
+  void aConflictOnTheFlushIsRetriedByReplayingTheBufferedCommands() {
+    database.getSchema().createDocumentType("T");
+    database.transaction(() -> database.newDocument("T").set("id", 1, "v", 0, "w", 0).save());
+
+    database.async().setParallelLevel(1);
+    database.async().setCommitEvery(1_000);
+
+    final AtomicInteger commandErrors = new AtomicInteger();
+    final AtomicInteger executorErrors = new AtomicInteger();
+    final AtomicInteger txOk = new AtomicInteger();
+    final AtomicReference<Throwable> txError = new AtomicReference<>();
+    final AtomicReference<Throwable> competitorFailure = new AtomicReference<>();
+    database.async().onError(e -> executorErrors.incrementAndGet());
+
+    database.async().command("sql", "UPDATE T SET v = v + 1 WHERE id = 1", new AsyncResultsetCallback() {
+      @Override
+      public void onComplete(final ResultSet resultset) {
+        // called once, on the first execution: a replay does not call it again
+        final Thread competitor = new Thread(() -> {
+          try {
+            database.transaction(() -> database.command("sql", "UPDATE T SET w = 1 WHERE id = 1"));
+          } catch (final Throwable e) {
+            competitorFailure.set(e);
+          }
+        });
+        competitor.start();
+        try {
+          // the worker waits here for a thread that takes none of its locks: a hang detector only
+          competitor.join(30_000);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+
+      @Override
+      public void onError(final Exception exception) {
+        commandErrors.incrementAndGet();
+      }
+    });
+
+    // queued behind the update, on the same worker
+    database.async().transaction(() -> database.newDocument("T").set("id", 2).save(), 3, txOk::incrementAndGet, txError::set);
+
+    database.async().waitCompletion();
+
+    assertThat(competitorFailure.get()).isNull();
+    // the replayed update landed on top of the competitor's: nobody is told of a conflict the retry absorbed
+    assertThat(commandErrors.get()).isZero();
+    assertThat(executorErrors.get()).isZero();
+    assertThat(txError.get()).isNull();
+    assertThat(txOk.get()).isEqualTo(1);
+    try (final ResultSet rs = database.query("sql", "select v, w from T where id = 1")) {
+      final Result row = rs.next();
+      assertThat(row.<Integer>getProperty("v")).isEqualTo(1);
+      assertThat(row.<Integer>getProperty("w")).isEqualTo(1);
+    }
+    assertThat(database.query("sql", "select count(@rid) as c from T").next().<Long>getProperty("c")).isEqualTo(2L);
+  }
+}

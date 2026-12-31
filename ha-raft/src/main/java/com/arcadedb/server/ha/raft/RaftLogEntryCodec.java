@@ -20,9 +20,11 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.compression.CompressionFactory;
+import com.arcadedb.database.Binary;
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.network.binary.ReplicatedEntryTooLargeException;
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
+import org.apache.ratis.thirdparty.com.google.protobuf.UnsafeByteOperations;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -134,6 +136,9 @@ public final class RaftLogEntryCodec {
    */
   static final int EXTENSION_MAGIC = 0x41444258;
 
+  /** Room for the fixed fields of a TX_ENTRY and its {@link #TX_PREPARED_AT_SECTION}: a sizing hint, not a bound. */
+  private static final int TX_ENTRY_FIXED_BYTES = 64;
+
   /** Bytes one extension frame spends on its header ({@link #EXTENSION_MAGIC} + length). */
   private static final int EXTENSION_HEADER_BYTES = 8;
 
@@ -185,12 +190,12 @@ public final class RaftLogEntryCodec {
    */
   public static ByteString appendExtensionSection(final ByteString entry, final byte[] payload) {
     try {
-      final ByteArrayOutputStream baos = new ByteArrayOutputStream(entry.size() + EXTENSION_HEADER_BYTES + payload.length);
+      final EntryOutputStream baos = new EntryOutputStream(entry.size() + EXTENSION_HEADER_BYTES + payload.length);
       final DataOutputStream dos = new DataOutputStream(baos);
       entry.writeTo(dos);
       writeExtensionSection(dos, payload);
       dos.flush();
-      return ByteString.copyFrom(baos.toByteArray());
+      return baos.toByteString();
     } catch (final IOException e) {
       throw new IllegalStateException("Failed to append an extension section to a Raft log entry", e);
     }
@@ -198,6 +203,29 @@ public final class RaftLogEntryCodec {
 
   private RaftLogEntryCodec() {
     // utility class
+  }
+
+  /**
+   * The buffer an entry is encoded into, handed over as a {@link ByteString} without copying it. An entry can be tens of
+   * megabytes, and every copy of it is garbage on the commit path. Not to be written to after {@link #toByteString()}.
+   */
+  private static final class EntryOutputStream extends ByteArrayOutputStream {
+    private EntryOutputStream() {
+    }
+
+    private EntryOutputStream(final int size) {
+      super(size);
+    }
+
+    /**
+     * Copies only when more than an eighth of the buffer is unused: the Raft log caches the entry, and would keep the
+     * unused bytes on the heap with it.
+     */
+    private ByteString toByteString() {
+      if (buf.length - count > buf.length >> 3)
+        return ByteString.copyFrom(buf, 0, count);
+      return UnsafeByteOperations.unsafeWrap(buf, 0, count);
+    }
   }
 
   private static void checkByteLength(final int length, final String context) {
@@ -544,18 +572,21 @@ public final class RaftLogEntryCodec {
       final Map<Integer, Integer> bucketRecordDelta, final long preparedAtIndex,
       final List<FullTextCorpusDeltas.CorpusDelta> corpusDeltas) {
     try {
-      final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+      checkProducedPayloadLength(walData.length, databaseName, "Transaction WAL");
+
+      final Binary compressed = CompressionFactory.getDefault().compress(new Binary(walData));
+
+      // Sized for the whole entry up front, so that a large WAL is written once and never moved by a growth
+      final EntryOutputStream baos = new EntryOutputStream(
+          compressed.size() + TX_ENTRY_FIXED_BYTES + databaseName.length() + 8 * bucketRecordDelta.size());
       final DataOutputStream dos = new DataOutputStream(baos);
 
       dos.writeByte(RaftLogEntryType.TX_ENTRY.getId());
       dos.writeUTF(databaseName);
 
-      checkProducedPayloadLength(walData.length, databaseName, "Transaction WAL");
-
-      final byte[] compressed = CompressionFactory.getDefault().compress(walData);
       dos.writeInt(walData.length);       // uncompressed length (for decompression)
-      dos.writeInt(compressed.length);    // compressed length
-      dos.write(compressed);
+      dos.writeInt(compressed.size());    // compressed length
+      dos.write(compressed.getContent(), compressed.getContentBeginOffset(), compressed.size());
 
       dos.writeInt(bucketRecordDelta.size());
       for (final Map.Entry<Integer, Integer> entry : bucketRecordDelta.entrySet()) {
@@ -588,7 +619,7 @@ public final class RaftLogEntryCodec {
       }
 
       dos.flush();
-      return ByteString.copyFrom(baos.toByteArray());
+      return baos.toByteString();
     } catch (final IOException e) {
       throw new IllegalStateException("Failed to encode TX entry", e);
     }
@@ -721,7 +752,7 @@ public final class RaftLogEntryCodec {
       final Map<Integer, String> filesToRename) {
     final boolean renames = filesToRename != null && !filesToRename.isEmpty();
     try {
-      final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+      final EntryOutputStream baos = new EntryOutputStream();
       final DataOutputStream dos = new DataOutputStream(baos);
 
       dos.writeByte(RaftLogEntryType.SCHEMA_ENTRY.getId());
@@ -834,7 +865,7 @@ public final class RaftLogEntryCodec {
         writeFileMap(dos, filesToRename);
 
       dos.flush();
-      return ByteString.copyFrom(baos.toByteArray());
+      return baos.toByteString();
     } catch (final IOException e) {
       throw new IllegalStateException("Failed to encode SCHEMA entry", e);
     }
@@ -874,7 +905,7 @@ public final class RaftLogEntryCodec {
   public static ByteString encodeInstallDatabaseEntry(final String databaseName, final boolean forceSnapshot,
       final long restoreFenceTerm) {
     try {
-      final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+      final EntryOutputStream baos = new EntryOutputStream();
       final DataOutputStream dos = new DataOutputStream(baos);
 
       dos.writeByte(RaftLogEntryType.INSTALL_DATABASE_ENTRY.getId());
@@ -883,7 +914,7 @@ public final class RaftLogEntryCodec {
       writeRestoreFenceSection(dos, restoreFenceTerm);
 
       dos.flush();
-      return ByteString.copyFrom(baos.toByteArray());
+      return baos.toByteString();
     } catch (final IOException e) {
       throw new IllegalStateException("Failed to encode INSTALL_DATABASE entry", e);
     }
@@ -941,7 +972,7 @@ public final class RaftLogEntryCodec {
   private static ByteString encodeSecurityEntry(final RaftLogEntryType type, final String json,
       final String expectedFingerprint) {
     try {
-      final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+      final EntryOutputStream baos = new EntryOutputStream();
       final DataOutputStream dos = new DataOutputStream(baos);
 
       dos.writeByte(type.getId());
@@ -956,7 +987,7 @@ public final class RaftLogEntryCodec {
         writeExtensionSection(dos, securityPreconditionSection(expectedFingerprint));
 
       dos.flush();
-      return ByteString.copyFrom(baos.toByteArray());
+      return baos.toByteString();
     } catch (final IOException e) {
       throw new IllegalStateException("Failed to encode " + type + " entry", e);
     }
@@ -991,7 +1022,7 @@ public final class RaftLogEntryCodec {
     if (fingerprint == null)
       throw new IllegalArgumentException("fingerprint is required");
     try {
-      final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+      final EntryOutputStream baos = new EntryOutputStream();
       final DataOutputStream dos = new DataOutputStream(baos);
 
       dos.writeByte(RaftLogEntryType.BOOTSTRAP_FINGERPRINT_ENTRY.getId());
@@ -1002,7 +1033,7 @@ public final class RaftLogEntryCodec {
       dos.writeLong(lastTxId);
 
       dos.flush();
-      return ByteString.copyFrom(baos.toByteArray());
+      return baos.toByteString();
     } catch (final IOException e) {
       throw new IllegalStateException("Failed to encode BOOTSTRAP_FINGERPRINT entry", e);
     }
@@ -1021,7 +1052,7 @@ public final class RaftLogEntryCodec {
    */
   public static ByteString encodeDatabaseConfigurationEntry(final String databaseName, final String configurationJson) {
     try {
-      final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+      final EntryOutputStream baos = new EntryOutputStream();
       final DataOutputStream dos = new DataOutputStream(baos);
 
       dos.writeByte(RaftLogEntryType.DATABASE_CONFIGURATION_ENTRY.getId());
@@ -1031,7 +1062,7 @@ public final class RaftLogEntryCodec {
       dos.write(bytes);
 
       dos.flush();
-      return ByteString.copyFrom(baos.toByteArray());
+      return baos.toByteString();
     } catch (final IOException e) {
       throw new IllegalStateException("Failed to encode DATABASE_CONFIGURATION entry", e);
     }
@@ -1053,7 +1084,7 @@ public final class RaftLogEntryCodec {
    */
   public static ByteString encodeDropDatabaseEntry(final String databaseName, final long restoreFenceTerm) {
     try {
-      final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+      final EntryOutputStream baos = new EntryOutputStream();
       final DataOutputStream dos = new DataOutputStream(baos);
 
       dos.writeByte(RaftLogEntryType.DROP_DATABASE_ENTRY.getId());
@@ -1061,7 +1092,7 @@ public final class RaftLogEntryCodec {
       writeRestoreFenceSection(dos, restoreFenceTerm);
 
       dos.flush();
-      return ByteString.copyFrom(baos.toByteArray());
+      return baos.toByteString();
     } catch (final IOException e) {
       throw new IllegalStateException("Failed to encode DROP_DATABASE entry", e);
     }

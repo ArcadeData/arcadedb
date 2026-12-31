@@ -118,7 +118,7 @@ class PrometheusApiSpecTest {
     }
 
     final Schema<?> schema = openAPI.getComponents().getSchemas().get("PromQLLabelsResponse");
-    assertThat(schema.getProperties().keySet()).containsExactlyInAnyOrder("status", "data");
+    assertThat(schema.getProperties().keySet()).containsExactlyInAnyOrder("status", "data", "truncated", "warnings");
     assertThat(schema.getProperties().get("data").getItems().getType()).isEqualTo("string");
   }
 
@@ -142,7 +142,7 @@ class PrometheusApiSpecTest {
   @Test
   void dataResponseCarriesResultTypeAndResult() {
     final Schema<?> schema = openAPI.getComponents().getSchemas().get("PromQLDataResponse");
-    assertThat(schema.getProperties().keySet()).containsExactlyInAnyOrder("status", "data");
+    assertThat(schema.getProperties().keySet()).containsExactlyInAnyOrder("status", "data", "truncated", "warnings");
     final Schema<?> data = schema.getProperties().get("data");
     assertThat(data.getProperties().keySet()).containsExactlyInAnyOrder("resultType", "result");
     final Schema resultType = data.getProperties().get("resultType");

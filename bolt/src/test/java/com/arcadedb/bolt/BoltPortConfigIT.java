@@ -57,7 +57,7 @@ public class BoltPortConfigIT extends BaseBoltServerTest {
   public void setTestConfiguration() {
     super.setTestConfiguration();
     GlobalConfiguration.SERVER_PLUGINS.setValue("Neo4j-Bolt:com.arcadedb.bolt.BoltProtocolPlugin");
-    // After super.setTestConfiguration(), which sets the ephemeral port 0 this test deliberately overrides
+    // After super.setTestConfiguration(), which sets a port of its own this test deliberately overrides
     customBoltPort = allocateFreePorts(1)[0];
     GlobalConfiguration.BOLT_PORT.setValue(customBoltPort);
   }

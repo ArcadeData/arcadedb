@@ -412,7 +412,7 @@ public class FullTextWorkload implements Workload {
   }
 
   private static boolean indexReady(final RemoteDatabase db, final String index) {
-    try (final ResultSet rs = db.query("sql", "SELECT FROM schema:indexes WHERE name = '" + index + "'")) {
+    try (final ResultSet rs = db.query("sql", "SELECT FROM schema:indexes WHERE name = '" + index + "' AND pendingRebuild IS NULL")) {
       return rs.hasNext();
     } catch (final RuntimeException e) {
       return false;

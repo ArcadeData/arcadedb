@@ -99,7 +99,7 @@ function globalPrompt(title, bodyHtml, confirmText, callback) {
   function onConfirm() {
     confirmed = true;
     // Capture input values before hiding the modal
-    var inputs = body.querySelectorAll('input, textarea');
+    var inputs = body.querySelectorAll('input, textarea, select');
     for (var i = 0; i < inputs.length; i++)
       if (inputs[i].id) inputValues[inputs[i].id] = inputs[i].value;
     modal.hide();
@@ -159,6 +159,7 @@ function globalEraseCookie(key) {
 function escapeHtml(unsafe) {
   if (unsafe == null) return null;
 
+  // an exact number (studioParseJson) is an object whose toJSON gives its digits, so JSON.stringify prints it unquoted
   if (typeof unsafe === "object") unsafe = JSON.stringify(unsafe);
   else unsafe = unsafe.toString();
 
@@ -189,6 +190,45 @@ function encodeDatabaseName(database) {
  */
 function quoteSqlName(name) {
   return "`" + String(name).replace(/[\\`]/g, "\\$&") + "`";
+}
+
+/**
+ * The value `object` holds under `key` as an own property, or undefined. Used for maps keyed by a type or property name, which is
+ * free-form: on a plain object `map["constructor"]` or `map["toString"]` answers a function that is not an entry.
+ */
+function ownProperty(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key) ? object[key] : undefined;
+}
+
+/**
+ * Wraps a value in single quotes so it can be embedded in a SQL command as a string literal. A backslash is the escape
+ * character inside the literal, so both the backslash and the quote are escaped with one (`\d+` becomes `'\\d+'`, `it's`
+ * becomes `'it\'s'`); a quote doubled the way ANSI SQL does it is not read as an escaped quote by this parser.
+ */
+function quoteSqlString(value) {
+  return "'" + String(value).replace(/[\\']/g, "\\$&") + "'";
+}
+
+/**
+ * The elements of a jQuery collection whose attribute `attribute` is exactly `value`.
+ *
+ * A database or type name is free-form, so it must never be spliced into an attribute selector such as `li[data-db="NAME"]`:
+ * a quote in the name ends the selector's value early and jQuery throws a syntax error (a database named `a"b` stopped the
+ * whole Studio from loading, a type named `it's` stopped a permission row from being added). The comparison is made on the
+ * attribute itself, so no name can change what is being asked.
+ */
+function filterByAttribute(elements, attribute, value) {
+  return elements.filter(function () {
+    return $(this).attr(attribute) === value;
+  });
+}
+
+/**
+ * Whether the `<select>` holds an option whose value is exactly `value`. The value is a database or type name, so it is
+ * compared as it is and never spliced into an `option[value="..."]` selector (see filterByAttribute).
+ */
+function hasOptionWithValue(select, value) {
+  return filterByAttribute(select.find("option"), "value", value).length > 0;
 }
 
 function arrayRemove(array, predicate) {
@@ -398,4 +438,87 @@ function globalFormatSpace(value) {
   if (value > 1000000) return globalFormatDouble(value / 1000000) + "MB";
   if (value > 1000) return globalFormatDouble(value / 1000) + "KB";
   return value;
+}
+
+/**
+ * JSON numbers the browser cannot hold exactly. JSON.parse reads every number as a double, so a LONG above 2^53 (a snowflake
+ * id, a hash) or a DECIMAL with more than 15 significant digits that the server sent exactly came out rounded in the table,
+ * the Json tab, the graph and the record editor (9007199254740993 shown as 9007199254740992, -9223372036854775808 as
+ * -9223372036854776000, 12345678901234567890.123456789 as 12345678901234567000).
+ *
+ * studioParseJson() is the parser of every Studio request (see the ajax converter below). A number whose double would not
+ * print as the digits the server sent is kept as an exact number: an object that prints as the server's text (toString,
+ * JSON.stringify through JSON.rawJSON, the table's escapeHtml) and still counts as its approximation in arithmetic (valueOf,
+ * the charts). Every other number stays a plain number. A browser that lacks the source text of a number (JSON.parse reviver
+ * context) or JSON.rawJSON, which prints it back unquoted, parses as before: a wrapper whose JSON form were a string would
+ * make the record editor write an untouched field as text.
+ *
+ * The wrapper is marked with a symbol key: a property of a record with the same name, which is plain JSON, cannot carry it.
+ */
+function studioExactNumber(source) {
+  const wrapper = {
+    toString: function () {
+      return source;
+    },
+    valueOf: function () {
+      return Number(source);
+    },
+    toJSON: function () {
+      return JSON.rawJSON(source);
+    },
+  };
+  wrapper[Symbol.for("arcadedb.studio.exactNumber")] = true;
+  return wrapper;
+}
+
+function studioIsExactNumber(value) {
+  return value !== null && typeof value === "object" && value[Symbol.for("arcadedb.studio.exactNumber")] === true;
+}
+
+// The digits and the decimal exponent of a number's text, without sign, leading or trailing zeros: two texts of the same
+// number have the same form ("1.0" and "1", "0.10" and "0.1").
+function studioNumberForm(text) {
+  const parts = text.replace(/^-/, "").toLowerCase().split("e");
+  const mantissa = parts[0];
+  let exponent = parts.length > 1 ? parseInt(parts[1], 10) : 0;
+  const dot = mantissa.indexOf(".");
+  const integerLength = dot < 0 ? mantissa.length : dot;
+  let digits = mantissa.replace(".", "");
+  const leading = /^0*/.exec(digits)[0].length;
+  digits = digits.substring(leading).replace(/0+$/, "");
+  if (digits === "") return "0";
+  return digits + "e" + (exponent + integerLength - leading);
+}
+
+function studioParseJson(text) {
+  // a number needs more than 15 significant digits to be rounded: no run of 16 digits (a point may split it) means none is
+  if (typeof text !== "string" || !/\d[\d.]{15,}/.test(text)) return JSON.parse(text);
+
+  let withSource = false;
+  JSON.parse("1", function (key, value, context) {
+    withSource = context != null && context.source === "1";
+    return value;
+  });
+  if (!withSource || typeof JSON.rawJSON !== "function") return JSON.parse(text);
+
+  return JSON.parse(text, function (key, value, context) {
+    if (typeof value === "number" && (!isFinite(value) || studioNumberForm(context.source) !== studioNumberForm(String(value))))
+      return studioExactNumber(context.source);
+    return value;
+  });
+}
+
+if (typeof $ !== "undefined" && $.ajaxSetup) $.ajaxSetup({ converters: { "text json": studioParseJson } });
+
+// Studio reads the RIDs of linked databases, #<link>:<bucket>:<position>: the server refuses an answer that holds one to a client that
+// does not say so (issue #15819). Never sent to another site, where a header of ours would only cost a CORS preflight.
+function declareLinkedRids(options, originalOptions, jqXHR) {
+  if (!options.crossDomain) jqXHR.setRequestHeader("X-ArcadeDB-Linked-RIDs", "true");
+}
+
+if (typeof $ !== "undefined" && $.ajaxPrefilter) $.ajaxPrefilter(declareLinkedRids);
+
+// Whether a RID, or the element id of a lightweight edge, is of a record of a linked database. Such a record is read-only from here.
+function isLinkedRid(rid) {
+  return /^#\d+:\d+:-?\d+/.test(String(rid));
 }

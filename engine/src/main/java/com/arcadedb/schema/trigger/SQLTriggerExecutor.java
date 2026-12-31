@@ -23,17 +23,19 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.CreatorScope;
 import com.arcadedb.schema.Trigger;
 
 import java.util.HashMap;
 import java.util.Map;
-import java.util.logging.Level;
 
 /**
  * Executor for SQL-based trigger actions.
@@ -70,6 +72,15 @@ public class SQLTriggerExecutor implements TriggerExecutor {
 
   @Override
   public boolean execute(final Database database, final Record record, final Record oldRecord) {
+    final int outerNesting = UserCodeNesting.enter(database, "SQL trigger", triggerName);
+    try {
+      return executeNested(database, record, oldRecord);
+    } finally {
+      UserCodeNesting.exit(outerNesting);
+    }
+  }
+
+  private boolean executeNested(final Database database, final Record record, final Record oldRecord) {
     try {
       // Bound both ways: as $record/$oldRecord (a CommandContext variable, so $record.field navigation works -
       // see #command's javadoc) and as record/oldRecord (an input parameter, so :record/? substitution works
@@ -82,10 +93,12 @@ public class SQLTriggerExecutor implements TriggerExecutor {
         bindings.put("$oldRecord", oldRecord);
       }
 
-      final String sql = trigger.getActionCode();
-      return consume(database, sql, sqlEngine(database).command(sql, new ContextConfiguration(), bindings, bindings));
+      return run(database, bindings, record, oldRecord);
+    } catch (final UserCodeNesting.UserCodeNestingException e) {
+      throw e;
     } catch (final Exception e) {
-      LogManager.instance().log(this, Level.SEVERE, "Error executing SQL trigger '%s': %s", e, triggerName, e.getMessage());
+      LogManager.instance().log(this, TriggerFailures.logLevel(e), "Error executing SQL trigger '%s': %s", e, triggerName,
+          e.getMessage());
       throw new TriggerExecutionException("SQL trigger '" + triggerName + "' failed: " + e.getMessage(), e);
     }
   }
@@ -98,16 +111,46 @@ public class SQLTriggerExecutor implements TriggerExecutor {
    */
   @Override
   public boolean executeBeforeRead(final Database database, final RID rid) {
+    final int outerNesting = UserCodeNesting.enter(database, "SQL trigger", triggerName);
+    try {
+      return executeBeforeReadNested(database, rid);
+    } finally {
+      UserCodeNesting.exit(outerNesting);
+    }
+  }
+
+  private boolean executeBeforeReadNested(final Database database, final RID rid) {
     try {
       final Map<String, Object> bindings = new HashMap<>();
       bindings.put("rid", rid);
       bindings.put("$rid", rid);
 
-      final String sql = trigger.getActionCode();
-      return consume(database, sql, sqlEngine(database).command(sql, new ContextConfiguration(), bindings, bindings));
+      return run(database, bindings, null, null);
+    } catch (final UserCodeNesting.UserCodeNestingException e) {
+      throw e;
     } catch (final Exception e) {
-      LogManager.instance().log(this, Level.SEVERE, "Error executing SQL trigger '%s': %s", e, triggerName, e.getMessage());
+      LogManager.instance().log(this, TriggerFailures.logLevel(e), "Error executing SQL trigger '%s': %s", e, triggerName,
+          e.getMessage());
       throw new TriggerExecutionException("SQL trigger '" + triggerName + "' failed: " + e.getMessage(), e);
+    }
+  }
+
+  /**
+   * Runs the body to its end as the creator of the trigger, whoever fired it (see {@link CreatorScope}). The scope covers the body and
+   * nothing else: the result set is drained inside it, as it is what runs a body that reads.
+   */
+  private boolean run(final Database database, final Map<String, Object> bindings, final Record record, final Record oldRecord) {
+    try (final CreatorScope scope = CreatorScope.openForTrigger(database, trigger.getCreator(), triggerName, false)) {
+      scope.checkMayReceive(record);
+      scope.checkMayReceive(oldRecord);
+      final String sql = trigger.getActionCode();
+      // for the whole execution: the statements of the body are parsed on the way, see StatementLengthLimit.allow
+      final long outerLength = StatementLengthLimit.allow(sql.length());
+      try {
+        return consume(database, sql, sqlEngine(database).command(sql, new ContextConfiguration(), bindings, bindings));
+      } finally {
+        StatementLengthLimit.restore(outerLength);
+      }
     }
   }
 

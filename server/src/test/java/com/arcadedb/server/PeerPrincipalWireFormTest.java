@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server;
 
+import com.arcadedb.server.security.UserNameCheck;
 import io.undertow.Undertow;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -36,14 +37,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * The principal names {@link PeerRequest} accepts are checked against a real HTTP listener: every name over a small alphabet that it
- * accepts is sent in the principal header, and the value the listener reads must be the name that was sent. The alphabet holds the
- * space and the tab, the characters at the edge of ISO-8859-1 and the ones that only look like whitespace.
+ * accepts is sent, and the principal the listener reads must be the name that was sent. The alphabet holds the space and the tab,
+ * the characters at the edge of ISO-8859-1, one outside it and the ones that only look like whitespace.
+ * <p>
+ * Every name a user can be created under is accepted (issue #13941): the ones a header cannot carry as they are written travel
+ * encoded, and the scan shows both that they are read back exactly and that, written as they are, they would not have been.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 class PeerPrincipalWireFormTest {
 
-  private static final char[] ALPHABET   = { 'a', ' ', '\t', '\u00e9', '\u00a0', '\u00ff' };
+  private static final char[] ALPHABET   = { 'a', ' ', '\t', '\u00e9', '\u00a0', '\u00ff', '\u0418' };
   private static final int    MAX_LENGTH = 4;
 
   private Undertow  listener;
@@ -52,10 +56,14 @@ class PeerPrincipalWireFormTest {
 
   @BeforeEach
   void startListener() {
-    // The receiving side answers with the value its parser read for the principal header, and nothing else
+    // The receiving side answers with the principal it reads from the two headers, the way AbstractServerHttpHandler does, and
+    // nothing else. Under /raw it answers with the value its parser read for the plain header, as it is
     listener = Undertow.builder().addHttpListener(0, "127.0.0.1").setHandler(exchange -> {
-      final String read = exchange.getRequestHeaders().getFirst(PeerRequest.FORWARDED_USER_HEADER);
-      exchange.getResponseSender().send(read == null ? "<none>" : "[" + read + "]", StandardCharsets.ISO_8859_1);
+      final String plain = exchange.getRequestHeaders().getFirst(PeerRequest.FORWARDED_USER_HEADER);
+      final String read = exchange.getRequestPath().startsWith("/raw") ?
+          plain :
+          PeerRequest.forwardedUserOf(plain, exchange.getRequestHeaders().getFirst(PeerRequest.FORWARDED_USER_ENCODED_HEADER));
+      exchange.getResponseSender().send(read == null ? "<none>" : "[" + read + "]", StandardCharsets.UTF_8);
     }).build();
     listener.start();
     listenerUrl = "http://127.0.0.1:" + ((InetSocketAddress) listener.getListenerInfo().get(0).getAddress()).getPort() + "/";
@@ -69,28 +77,45 @@ class PeerPrincipalWireFormTest {
 
   @Test
   void everyPrincipalNameAcceptedIsReadByTheListenerAsSent() throws Exception {
-    int accepted = 0;
+    int writtenAsItIs = 0;
+    int encoded = 0;
+    int refused = 0;
     int readDifferently = 0;
+    int cannotBeSent = 0;
 
     for (final String name : namesOver(ALPHABET, MAX_LENGTH)) {
-      final HttpRequest.Builder builder;
+      final HttpRequest request;
       try {
-        builder = PeerRequest.newRequest(listenerUrl, false, PeerPrincipalWireFormTest.class, "testing", "s3cr3t", name);
-      } catch (final IllegalArgumentException refused) {
-        // Refused: the scan has to reach names the listener would read differently
-        final String read = readByTheListener(name);
-        if (read != null && !read.equals("[" + name + "]"))
-          readDifferently++;
+        request = PeerRequest.newRequest(listenerUrl, false, PeerPrincipalWireFormTest.class, "testing", "s3cr3t", name).GET().build();
+      } catch (final IllegalArgumentException e) {
+        // Refused: only a name no user can be created under
+        assertThat(UserNameCheck.storedNameProblem(name)).as("the refused principal '%s'", PeerRequestTest.printable(name)).isNotNull();
+        refused++;
         continue;
       }
-      accepted++;
-      final HttpResponse<String> answer = client.send(builder.GET().build(),
-          HttpResponse.BodyHandlers.ofString(StandardCharsets.ISO_8859_1));
+      assertThat(UserNameCheck.storedNameProblem(name)).as("the accepted principal '%s'", PeerRequestTest.printable(name)).isNull();
+
+      if (request.headers().firstValue(PeerRequest.FORWARDED_USER_ENCODED_HEADER).isPresent()) {
+        encoded++;
+        // Encoded: the scan has to reach names the listener would read differently, or that cannot be sent, written as they are
+        final String raw = readByTheListener(name);
+        if (raw == null)
+          cannotBeSent++;
+        else if (!raw.equals("[" + name + "]"))
+          readDifferently++;
+      } else
+        writtenAsItIs++;
+
+      final HttpResponse<String> answer = client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
       assertThat(answer.body()).as("the principal '%s' as the listener read it", PeerRequestTest.printable(name)).isEqualTo("[" + name + "]");
     }
 
-    assertThat(accepted).as("the scan reached names PeerRequest accepts").isGreaterThan(ALPHABET.length);
-    assertThat(readDifferently).as("the scan reached names that are refused and that the listener reads differently")
+    assertThat(writtenAsItIs).as("the scan still reaches names PeerRequest writes as they are").isGreaterThan(MAX_LENGTH);
+    assertThat(encoded).as("the scan still reaches names PeerRequest encodes").isGreaterThan(ALPHABET.length);
+    assertThat(refused).as("the scan still reaches names PeerRequest refuses").isGreaterThan(0);
+    assertThat(readDifferently).as("the scan still reaches encoded names the listener reads differently when written as they are")
+        .isGreaterThan(0);
+    assertThat(cannotBeSent).as("the scan still reaches encoded names the HTTP client cannot send written as they are")
         .isGreaterThan(0);
   }
 
@@ -98,11 +123,11 @@ class PeerPrincipalWireFormTest {
   private String readByTheListener(final String name) throws Exception {
     final HttpRequest request;
     try {
-      request = HttpRequest.newBuilder().uri(URI.create(listenerUrl)).header(PeerRequest.FORWARDED_USER_HEADER, name).GET().build();
+      request = HttpRequest.newBuilder().uri(URI.create(listenerUrl + "raw")).header(PeerRequest.FORWARDED_USER_HEADER, name).GET().build();
     } catch (final IllegalArgumentException cannotBeSent) {
       return null;
     }
-    return client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.ISO_8859_1)).body();
+    return client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)).body();
   }
 
   private static List<String> namesOver(final char[] alphabet, final int maxLength) {

@@ -78,13 +78,8 @@ final class PostgresQueryLanguages {
    */
   Selection select(final String statement) {
     final int start = firstTokenOffset(statement);
-    if (start >= statement.length() || statement.charAt(start) != '{')
-      return new Selection(SQL, statement);
-
-    int end = start + 1;
-    while (end < statement.length() && isMarkerChar(statement.charAt(end)))
-      ++end;
-    if (end == start + 1 || end >= statement.length() || statement.charAt(end) != '}')
+    final int end = endOfMarker(statement, start);
+    if (end < 0)
       // Not a marker: the statement is handed to SQL as it is, whose parser answers for it
       return new Selection(SQL, statement);
 
@@ -102,13 +97,29 @@ final class PostgresQueryLanguages {
   }
 
   /**
-   * Offset of the first character of {@code text} that is neither whitespace nor part of a comment: a {@code --} comment
-   * runs to the end of the line, a C-style comment ends at its matching terminator and nests, as in PostgreSQL. An unterminated comment
+   * The index of the closing brace of the {@code {language}} marker at {@code start}, or -1 when there is none.
+   */
+  static int endOfMarker(final String text, final int start) {
+    if (start >= text.length() || text.charAt(start) != '{')
+      return -1;
+    int end = start + 1;
+    while (end < text.length() && isMarkerChar(text.charAt(end)))
+      ++end;
+    return end == start + 1 || end >= text.length() || text.charAt(end) != '}' ? -1 : end;
+  }
+
+  static int firstTokenOffset(final String text) {
+    return firstTokenOffset(text, 0);
+  }
+
+  /**
+   * Offset of the first character of {@code text} at or after {@code from} that is neither whitespace nor part of a comment: a
+   * {@code --} comment runs to the end of the line, a C-style comment ends at its matching terminator and nests, as in PostgreSQL. An unterminated comment
    * leaves no token, and so no marker.
    */
-  static int firstTokenOffset(final String text) {
+  static int firstTokenOffset(final String text, final int from) {
     final int length = text.length();
-    int i = 0;
+    int i = from;
     while (i < length) {
       final char c = text.charAt(i);
       if (Character.isWhitespace(c))

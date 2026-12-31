@@ -310,7 +310,10 @@ public final class PairHashJoinOp implements CountOp {
 
       final List<RID> next = new ArrayList<>();
       for (final RID rid : current) {
-        final Vertex v = rid.asVertex();
+        // the scan or the previous hop named it: one a commit deleted since then has no path left (issue #14615)
+        final Vertex v = CSRCountUtils.lookupVertexOrNull(db, rid);
+        if (v == null)
+          continue;
         for (final RID neighborRid : SelfLoops.connectedVertexRIDs(v, directions[hop], edgeTypes[hop])) {
           if (labelBuckets != null && !labelBuckets.contains(neighborRid.getBucketId()))
             continue;

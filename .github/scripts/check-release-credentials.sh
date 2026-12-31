@@ -142,18 +142,39 @@ else
     fi
 fi
 
+# Effective expiry of key <fpr> in the keyring <homedir>, for signatures made by <signing fpr> (the primary key or one
+# of its subkeys): the earlier of the primary key's expiry and the signing subkey's, since a signature is good only
+# while both are. A subkey without an expiry of its own is listed without one even when the primary expires, so the
+# primary's date must be read too. Prints the epoch, `never`, `revoked`, or nothing when the key is not there.
+key_expiry() {
+    gpg --homedir "$1" --batch --with-colons --list-keys "$2" 2>/dev/null |
+        awk -F: -v sig="$3" '
+            $1 == "pub" { rec = "pub"; pexp = $7; if ($2 == "r") revoked = 1; next }
+            $1 == "sub" { rec = "sub"; sexp = $7; next }
+            $1 == "fpr" {
+                if (rec == "pub" && ($10 == sig || sig == "")) { found = 1; until = "" }
+                if (rec == "sub" && $10 == sig) { found = 1; until = sexp }
+                rec = ""
+            }
+            END {
+                if (!found) exit
+                if (revoked) { print "revoked"; exit }
+                if (pexp != "" && (until == "" || pexp + 0 < until + 0)) until = pexp
+                print (until == "" ? "never" : until)
+            }'
+}
+
+days_until() { echo $((($1 - $(date +%s)) / 86400)); }
+
+local_expiry=""
 if [[ -n $signed_by ]]; then
-    # Expiry of the key that made the signature: the record whose fpr line is the signing key's.
-    # Prints the expiry epoch, `never`, or nothing when the key is not found (a failure, never "does not expire").
-    expires="$(gpg --batch --with-colons --list-keys "$signed_by" 2>/dev/null |
-        awk -F: -v fpr="$signed_by" '$1 == "pub" || $1 == "sub" { until = ($7 == "" ? "never" : $7) }
-            $1 == "fpr" && $10 == fpr { print until; exit }')"
-    if [[ -z $expires ]]; then
-        fail "could not read the expiry of the signing key ${signed_by}"
-    elif [[ $expires == never ]]; then
+    local_expiry="$(key_expiry "$GNUPGHOME" "$signed_by" "$signed_by")"
+    if [[ -z $local_expiry || $local_expiry == revoked ]]; then
+        fail "could not read the expiry of the signing key ${signed_by} (${local_expiry:-not found})"
+    elif [[ $local_expiry == never ]]; then
         ok "the signing key does not expire"
     else
-        days=$(((expires - $(date +%s)) / 86400))
+        days="$(days_until "$local_expiry")"
         if ((days < EXPIRY_FAIL_DAYS)); then
             fail "the signing key expires in ${days} days: extend it (gpg --quick-set-expire), republish it and update MAVEN_GPG_PRIVATE_KEY"
         elif ((days < EXPIRY_WARN_DAYS)); then
@@ -165,21 +186,53 @@ if [[ -n $signed_by ]]; then
 fi
 
 # Maven Central is the only consumer that looks the key up on a keyserver, so a rehearsal (SKIP_CENTRAL=true, signing
-# with a throwaway test key) skips this with it.
+# with a throwaway test key) skips this with it. An HTTP 200 is not enough: each answer is imported into a keyring of
+# its own, and a server counts only when it serves this key with an expiry no earlier than the local one. A key
+# extended locally but never republished is still served with its old date, and Central rejects the signatures once
+# that date passes.
 if [[ ${SKIP_CENTRAL:-false} == true ]]; then
     echo "skipped - keyservers (SKIP_CENTRAL=true)"
 elif [[ -n $expected_fpr ]]; then
     found=()
     missing=()
-    code="$(http_get "https://keyserver.ubuntu.com/pks/lookup?op=get&options=mr&search=0x${expected_fpr}" "$work/ubuntu.key")"
-    if [[ $code == 200 ]]; then found+=(keyserver.ubuntu.com); else missing+=(keyserver.ubuntu.com); fi
-    code="$(http_get "https://keys.openpgp.org/vks/v1/by-fingerprint/${expected_fpr}" "$work/openpgp.key")"
-    if [[ $code == 200 ]]; then found+=(keys.openpgp.org); else missing+=(keys.openpgp.org); fi
+    stale_fail=()
+    stale_warn=()
+    for server in keyserver.ubuntu.com keys.openpgp.org; do
+        if [[ $server == keyserver.ubuntu.com ]]; then
+            url="https://keyserver.ubuntu.com/pks/lookup?op=get&options=mr&search=0x${expected_fpr}"
+        else
+            url="https://keys.openpgp.org/vks/v1/by-fingerprint/${expected_fpr}"
+        fi
+        code="$(http_get "$url" "$work/$server.key")"
+        # A short name: gpg's socket path in the keyring directory must stay under the 104-byte limit of macOS.
+        home="$work/k${#found[@]}${#missing[@]}"
+        mkdir -m 700 "$home"
+        published=""
+        if [[ $code == 200 ]] && gpg --homedir "$home" --batch --import "$work/$server.key" >/dev/null 2>&1; then
+            published="$(key_expiry "$home" "$expected_fpr" "${signed_by:-$expected_fpr}")"
+        fi
+        gpgconf --homedir "$home" --kill gpg-agent >/dev/null 2>&1
+        if [[ -z $published || $published == revoked ]]; then
+            missing+=("$server")
+        elif [[ $published != never && (-z $local_expiry || $local_expiry == never || $published -lt $local_expiry) ]]; then
+            days="$(days_until "$published")"
+            if ((days < EXPIRY_FAIL_DAYS)); then stale_fail+=("${server} (${days} days)"); else stale_warn+=("${server} (${days} days)"); fi
+            found+=("$server")
+        else
+            found+=("$server")
+        fi
+    done
+    republish="gpg --keyserver hkps://keyserver.ubuntu.com --send-keys ${expected_fpr} and gpg --export ${expected_fpr} | curl -T - https://keys.openpgp.org"
+    if [[ ${#stale_fail[@]} -gt 0 ]]; then
+        fail "the keyservers serve a copy of ${expected_fpr} that expires sooner than the key: ${stale_fail[*]}; republish it: ${republish}"
+    elif [[ ${#stale_warn[@]} -gt 0 ]]; then
+        warn "the keyservers serve a copy of ${expected_fpr} that expires sooner than the key: ${stale_warn[*]}; republish it: ${republish}"
+    fi
     if [[ ${#found[@]} -eq 0 ]]; then
         fail "the public key ${expected_fpr} is on neither keyserver.ubuntu.com nor keys.openpgp.org: Maven Central will reject the signatures"
     elif [[ ${#missing[@]} -gt 0 ]]; then
         warn "the public key ${expected_fpr} is on ${found[*]} but not on ${missing[*]}"
-    else
+    elif [[ ${#stale_fail[@]} -eq 0 && ${#stale_warn[@]} -eq 0 ]]; then
         ok "the public key is on ${found[*]}"
     fi
 fi
@@ -196,11 +249,12 @@ else
         "$work/central.json" "$header")"
     case "$code" in
     200)
-        if [[ "$(jq -r '.published' "$work/central.json" 2>/dev/null)" == true ]]; then
-            fail "${CENTRAL_NAMESPACE}:${CENTRAL_ARTIFACT}:${VERSION} is already published on Maven Central: pick another version"
-        else
-            ok "the Maven Central token is accepted and ${VERSION} is not published yet"
-        fi
+        # Only an explicit boolean counts: a truncated body or a missing field is not "not published".
+        case "$(jq -er '.published | if type == "boolean" then tostring else error("not a boolean") end' "$work/central.json" 2>/dev/null)" in
+        true) fail "${CENTRAL_NAMESPACE}:${CENTRAL_ARTIFACT}:${VERSION} is already published on Maven Central: pick another version" ;;
+        false) ok "the Maven Central token is accepted and ${VERSION} is not published yet" ;;
+        *) fail "the Maven Central token is accepted, but could not read the publication status of ${VERSION}: $(head -c 300 "$work/central.json" 2>/dev/null)" ;;
+        esac
         ;;
     401 | 403) fail "Maven Central rejects MAVEN_CENTRAL_USERNAME / MAVEN_CENTRAL_PASSWORD (HTTP ${code}): generate a new Portal user token" ;;
     *) fail "Maven Central answered HTTP ${code} to the credential check: $(head -c 300 "$work/central.json" 2>/dev/null) $(cat "$work/curl.err" 2>/dev/null)" ;;

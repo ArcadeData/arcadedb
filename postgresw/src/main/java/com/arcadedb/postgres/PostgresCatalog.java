@@ -25,6 +25,8 @@ import com.arcadedb.postgres.PostgresCatalogSyntax.FromEntry;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Join;
 import com.arcadedb.postgres.PostgresCatalogSyntax.SetOperation;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Statement;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.sql.parser.FromItem;
 import com.arcadedb.query.sql.parser.SelectStatement;
 import com.arcadedb.schema.ContinuousAggregate;
@@ -159,12 +161,31 @@ public class PostgresCatalog {
   private record Column(String name, PostgresType type, boolean notNull, Object defaultValue) {
   }
   /**
-   * How much work one statement may do, in rows read, values projected and sub-select tokens re-read. Nesting depth alone does not
+   * How much work one statement may do, in rows read, values projected, sub-select tokens re-read and the nodes of the
+   * expressions evaluated (see {@link PostgresCatalogExpression#NODES_PER_UNIT}). Nesting depth alone does not
    * bound it: a correlated sub-select runs once per row of the query around it, so {@code EXISTS} nested 32 deep
-   * over three rows is 3^32 evaluations. psql's {@code \d} on a table of a hundred columns spends a few thousand
+   * over three rows is 3^32 evaluations. Nor do the rows alone: an expression is evaluated for each of them, however wide it is.
+   * psql's {@code \d} on a table of a hundred columns spends a few thousand
    * units; past the budget the statement is refused with {@link WorkLimitExceeded}.
    */
   private static final long WORK_BUDGET = 5_000_000L;
+  /**
+   * How many characters of text the expressions of one statement may build in all: the texts a function or an operator makes of other
+   * texts, and the texts an aggregate joins. Every one of them is kept in the answer until it is sent, and a statement of a few nodes
+   * can make a text of any length, so the rows or the nodes of a statement do not bound what its values take. The names a catalog
+   * holds are some tens of characters, and a definition some hundreds.
+   */
+  private static final long TEXT_BUDGET = 32_000_000L;
+  /**
+   * How many FROM entries a node of an expression looks through at the price of one: a statement a client writes has a handful,
+   * and one with more is charged for each further {@code FROM_ENTRIES_PER_NODE} as for another evaluation of its expressions.
+   */
+  private static final int  FROM_ENTRIES_PER_NODE = 16;
+  /**
+   * What building the row an expression of a join is evaluated against costs, in nodes: a row, its map and its resolver are made
+   * for every evaluation, and the entries bound so far are put in it.
+   */
+  private static final int  JOIN_ROW_NODES        = 16;
   /**
    * The most columns the projection of a statement may have, once every {@code *} is listed: the most PostgreSQL's own select list
    * may have. No client reads more, and every column is an item, a key and a value for each row.
@@ -665,6 +686,15 @@ public class PostgresCatalog {
   }
 
   /**
+   * Whether answering the query takes any work here: {@link #mightBeAnswered}, less a statement that is no SELECT and merely
+   * holds a set-operation word ({@code INSERT ... 'every row except one'}), which nothing in this catalog reads.
+   */
+  static boolean mightBeEvaluated(final String query) {
+    // startsAsQuery first: it reads a few characters, where the search for the words reads the whole statement
+    return mightBeCatalogQuery(query) || startsAsQuery(query) && mightBeSetOperation(query);
+  }
+
+  /**
    * A single pass for the three set-operation keywords as whole words, so an ordinary query pays one scan rather
    * than three, and a name that merely contains one - {@code exceptions}, {@code reunion} - is not tokenized for it.
    */
@@ -917,6 +947,9 @@ public class PostgresCatalog {
    * with the parameter values in hand rather than at Parse time, because the driver's table and column lists
    * put their name filters in parameters: without this, {@code getColumns("Article")} would be answered with
    * every column of every type.
+   * <p>
+   * A parameter that is not bound yet is not in {@code parameters} at all: the array is shorter than the statement's placeholders
+   * while a Parse or a Describe has no values, so a null element is always a NULL the client bound.
    */
   private static void substituteParameters(final List<PostgresCatalogToken> tokens, final Object[] parameters) {
     if (parameters == null || parameters.length == 0)
@@ -937,7 +970,10 @@ public class PostgresCatalog {
       if (index < 1 || index > parameters.length)
         continue;
 
-      final PostgresCatalogToken literal = PostgresCatalogToken.literal(parameters[index - 1]);
+      // A NULL the client bound is the value NULL, not a parameter with no value yet: pgjdbc binds one for the schema of a type
+      // name written without any, and left in place it made the lookup unreadable and so refused (issue #13730)
+      final Object value = parameters[index - 1];
+      final PostgresCatalogToken literal = value == null ? PostgresCatalogToken.keyword("NULL") : PostgresCatalogToken.literal(value);
       if (literal != null)
         tokens.set(i, literal);
     }
@@ -1295,6 +1331,9 @@ public class PostgresCatalog {
   private static Answer resolveJoined(final Statement statement, final List<FromEntry> from, final Context context,
       final RowResolver outer) {
     final int size = from.size();
+    // before any row of any entry is read: see PostgresCatalogJoin.MAX_ENTRIES
+    if (size > PostgresCatalogJoin.MAX_ENTRIES)
+      throw new PostgresCatalogExpression.BudgetExceeded();
 
     // What each entry reads, built once: the rows of a relation, or of a derived table or a table function
     final JoinedEntry[] entries = new JoinedEntry[size];
@@ -1374,12 +1413,14 @@ public class PostgresCatalog {
     }
 
     final PostgresCatalogJoin.Evaluator evaluator = (expression, bound, nulled) -> {
+      // every evaluation of a condition builds its row, and is charged for it as well as for the condition
+      context.evaluated(JOIN_ROW_NODES + bound.length);
       final Row row = new Row();
       row.keys = keys;
       for (int i = 0; i < bound.length; i++)
         if (bound[i] != null)
           row.relations.put(keys[i], bound[i]);
-      return expression.evaluate(new RowResolver(row, nulled, from, context, outer));
+      return expression.evaluateCharged(new RowResolver(row, nulled, from, context, outer));
     };
 
     final List<PostgresCatalogJoin.Binding> bindings;
@@ -1477,7 +1518,7 @@ public class PostgresCatalog {
       final PostgresCatalogExpression expression = tokens.isEmpty() ? null : PostgresCatalogExpression.parse(tokens);
       if (expression == null)
         return null;
-      final Object value = expression.evaluate(resolver);
+      final Object value = expression.evaluateCharged(resolver);
       if (value == PostgresCatalogExpression.UNKNOWN)
         return null;
       arguments.add(value);
@@ -1937,6 +1978,8 @@ public class PostgresCatalog {
     private Map<String, DocumentType> typesByFoldedName;
     /** The types that hold the rows of a materialized view or a continuous aggregate, by name (issue #10691). */
     private Map<String, MaterializedRelation> materializedRelations;
+    /** Whether the principal may be given the defining query of each materialized view asked for, see {@link #definitionOf}. */
+    private final Map<String, Boolean>        readableDefinitions = new HashMap<>();
     /** The columns of each relation, by type name: built at most once per statement, see {@link #columnsOf}. */
     private final Map<String, List<Column>>   columnsByType = new HashMap<>();
     /**
@@ -1947,11 +1990,22 @@ public class PostgresCatalog {
     private final Map<Family, List<Row>> rowsByFamily = new EnumMap<>(Family.class);
     private int                          nesting;
     private long                         work;
+    /** The nodes of expressions evaluated that no whole unit of {@link #work} has been charged for yet. */
+    private int                          unchargedNodes;
+    /** The characters of text the expressions of the statement have built so far, see {@link #TEXT_BUDGET}. */
+    private long                         text;
     /**
      * The character reads the text patterns of the statement may make in all: one for every expression of it, and for every
      * sub-select parsed again for a row of the query around it (see {@link PostgresCatalogExpression.StatementPatterns}).
      */
     private final PostgresCatalogExpression.StatementPatterns patterns = new PostgresCatalogExpression.StatementPatterns();
+    /**
+     * What stops the statement besides its {@link #WORK_BUDGET}, which bounds how much it does and not how long it takes: the
+     * command timeout it runs under - the {@code statement_timeout} of the session or {@code arcadedb.command.timeout} - and a
+     * cancel or a termination of its running-statement entry, as for a statement of the query engine. Both are read off the
+     * thread that resolves the statement.
+     */
+    private final WorkGuard                                   guard;
 
     private List<PostgresCatalogIndexes.Info>         indexes;
     private Set<String>                               indexedTypes;
@@ -1964,6 +2018,7 @@ public class PostgresCatalog {
       this.database = database;
       this.userName = userName;
       this.settings = settings;
+      this.guard = WorkGuard.forCommandDeadline(new BasicCommandContext().setDatabase(database));
     }
 
     /** The run-time parameters of the connection that asked, which {@code pg_settings} lists (issue #10591). */
@@ -2030,6 +2085,20 @@ public class PostgresCatalog {
     }
 
     /**
+     * The defining query of the materialized view {@code typeName} holds the rows of, as the principal may be given it: null for a
+     * name that is no materialized view, for a view the principal may not read and for a query that reads what the principal may
+     * not, the rule {@code SELECT FROM schema:materializedViews} applies. Every relation that gives the query reads it from here.
+     */
+    String definitionOf(final String typeName) {
+      final MaterializedRelation view = materializedRelation(typeName);
+      if (view == null)
+        return null;
+      final boolean readable = readableDefinitions.computeIfAbsent(typeName, name -> typeNamed(name) != null
+          && SecurityHelper.canReadQuery(database, SecurityHelper.currentUser(database), view.definition()));
+      return readable ? view.definition() : null;
+    }
+
+    /**
      * The columns of a relation, the one list every surface numbering or counting them reads - {@code pg_attribute},
      * {@code relnatts}, {@code information_schema.columns} and the {@code indkey} of an index - so no two of them can disagree:
      * the declared properties of a table, and the columns the query of a materialized view projects (issue #10799).
@@ -2093,11 +2162,45 @@ public class PostgresCatalog {
       --nesting;
     }
 
-    /** @throws PostgresCatalogExpression.BudgetExceeded once this statement has spent its {@link #WORK_BUDGET} */
+    /**
+     * Charges the work budget. First fails a statement that was cancelled or has run longer than it may (see {@link #guard}):
+     * a charge of nothing is how a loop that spends no budget asks only that.
+     *
+     * @throws PostgresCatalogExpression.BudgetExceeded once this statement has spent its {@link #WORK_BUDGET}
+     */
     void charge(final int units) {
+      guard.check();
       work += units;
       if (work > WORK_BUDGET)
         throw new PostgresCatalogExpression.BudgetExceeded();
+    }
+
+    /**
+     * Charges the evaluation of expressions of {@code nodes} nodes in all, {@link PostgresCatalogExpression#NODES_PER_UNIT} of them
+     * to the unit: what a row costs is what is evaluated against it, so a wide expression read for every row of a statement is
+     * paid for as often as the rows are.
+     *
+     * @throws PostgresCatalogExpression.BudgetExceeded once this statement has spent its {@link #WORK_BUDGET}
+     */
+    void evaluated(final long nodes) {
+      final long total = unchargedNodes + nodes;
+      unchargedNodes = (int) (total % PostgresCatalogExpression.NODES_PER_UNIT);
+      charge(unitsOf(total / PostgresCatalogExpression.NODES_PER_UNIT));
+    }
+
+    /**
+     * Charges the statement for a text of {@code characters} characters an expression is about to build, or is adding to the one
+     * it is building: against the text a statement may build in all, and as the work of reading as much text as a literal of that
+     * length is, see {@link PostgresCatalogExpression#CHARACTERS_PER_NODE}.
+     *
+     * @throws PostgresCatalogExpression.BudgetExceeded once this statement has built the text it may, {@link #TEXT_BUDGET}
+     */
+    void built(final long characters) {
+      // compared before it is added: a text as long as a call can announce does not wrap the sum around
+      if (characters > TEXT_BUDGET - text)
+        throw new PostgresCatalogExpression.BudgetExceeded();
+      text += characters;
+      evaluated(characters / PostgresCatalogExpression.CHARACTERS_PER_NODE);
     }
 
     PostgresCatalogExpression.StatementPatterns patterns() {
@@ -2487,7 +2590,7 @@ public class PostgresCatalog {
 
     if (view != null)
       return row.with("pg_matviews", "schemaname", schema, "matviewname", name, "matviewowner", context.userName(),//
-          "hasindexes", hasIndexes, "ispopulated", view.populated(), "definition", view.definition());
+          "hasindexes", hasIndexes, "ispopulated", view.populated(), "definition", context.definitionOf(name));
 
     return row//
         .with("pg_tables", "schemaname", schema, "tablename", name, "tableowner", context.userName(),//
@@ -3075,6 +3178,23 @@ public class PostgresCatalog {
   }
 
   /**
+   * The name of the relation row type {@code oid} is, as {@code format_type} prints it, among the relations the user bound to
+   * {@code database}'s context may read (issue #13978), or null for an OID that is none: what a refused Bind parameter is named by.
+   * Name order decides a collision, as in {@link Context#rowTypeNamed}. Walks the schema, so it is for an error path only.
+   */
+  static String rowTypeNameOf(final Database database, final long oid) {
+    if (database == null || oid < FIRST_USER_OID || oid >= FIRST_USER_OID + OID_SPACE)
+      return null;
+    String found = null;
+    for (final DocumentType type : readableTypes(database)) {
+      final String name = type.getName();
+      if (rowTypeOidOf(name) == oid && (found == null || name.compareTo(found) < 0))
+        found = name;
+    }
+    return found == null ? null : PostgresCatalogIndexes.quoteIdentifier(found);
+  }
+
+  /**
    * The OID of the {@code _RETURN} rule of a materialized view, its {@code pg_rewrite.oid} (issue #10976): stable for the same reason
    * {@link #oidOf} is, and drawn apart from the view's own OID and its row type's.
    */
@@ -3157,7 +3277,7 @@ public class PostgresCatalog {
         // In FROM order, so that a condition reading an earlier outer-joined relation sees it already nulled.
         for (int i = 0; i < outerJoins.length; i++)
           if (outerJoins[i] != null) {
-            final Object matched = outerJoins[i].evaluate(resolver);
+            final Object matched = outerJoins[i].evaluateCharged(resolver);
             if (matched != PostgresCatalogExpression.UNKNOWN && !PostgresCatalogExpression.isTrue(matched))
               nulled[i] = true;
           }
@@ -3251,9 +3371,12 @@ public class PostgresCatalog {
       context.charge(unitsOf((long) result.size() * projection.items.size()));
       final List<Map<String, Object>> distinct = new ArrayList<>(result.size());
       final Set<PostgresCatalogRowKey> seen = new HashSet<>();
-      for (final Map<String, Object> row : result)
+      for (final Map<String, Object> row : result) {
+        // keying a row reads every value of it, however large
+        context.charge(0);
         if (seen.add(PostgresCatalogRowKey.of(row.values())))
           distinct.add(row);
+      }
       result = distinct;
     }
 
@@ -3272,7 +3395,7 @@ public class PostgresCatalog {
   private static Map<String, Object> projectRow(final Projection projection, final RowResolver resolver) {
     final Map<String, Object> projected = new LinkedHashMap<>(projection.items.size());
     for (final ProjectionItem item : projection.items) {
-      final Object value = item.expression.evaluate(resolver);
+      final Object value = item.expression.evaluateCharged(resolver);
       if (value == PostgresCatalogExpression.UNKNOWN)
         return null;
       projected.put(item.alias, value);
@@ -3287,7 +3410,7 @@ public class PostgresCatalog {
   private static Object passes(final List<PostgresCatalogExpression> filters, final RowResolver resolver) {
     boolean unknown = false;
     for (final PostgresCatalogExpression filter : filters) {
-      final Object value = filter.evaluate(resolver);
+      final Object value = filter.evaluateCharged(resolver);
       if (value == PostgresCatalogExpression.UNKNOWN)
         unknown = true;
       else if (!PostgresCatalogExpression.isTrue(value))
@@ -3338,7 +3461,7 @@ public class PostgresCatalog {
         final RowResolver resolver = new RowResolver(joined.row(), joined.nulled(), from, context, outer);
         final List<Object> key = new ArrayList<>(keys.size());
         for (final PostgresCatalogExpression expression : keys) {
-          final Object value = expression.evaluate(resolver);
+          final Object value = expression.evaluateCharged(resolver);
           if (value == PostgresCatalogExpression.UNKNOWN)
             return null;
           key.add(value);
@@ -3432,7 +3555,7 @@ public class PostgresCatalog {
         final RowResolver resolver = new RowResolver(rows.get(i).row(), rows.get(i).nulled(), from, context, outer);
         final List<Object> key = new ArrayList<>(call.partitionBy.size());
         for (final PostgresCatalogExpression expression : call.partitionBy) {
-          final Object value = expression.evaluate(resolver);
+          final Object value = expression.evaluateCharged(resolver);
           if (value == PostgresCatalogExpression.UNKNOWN)
             return null;
           key.add(value);
@@ -3449,10 +3572,11 @@ public class PostgresCatalog {
                 outer);
             final List<Object> key = new ArrayList<>(call.orderBy.size());
             for (final PostgresCatalogExpression expression : call.orderBy)
-              key.add(expression.evaluate(resolver));
+              key.add(expression.evaluateCharged(resolver));
             keys.put(index, key);
           }
           partition.sort((left, right) -> {
+            context.charge(0);
             final List<Object> l = keys.get(left);
             final List<Object> r = keys.get(right);
             for (int i = 0; i < l.size(); i++) {
@@ -3652,6 +3776,8 @@ public class PostgresCatalog {
 
     final List<Map<String, Object>> sorted = new ArrayList<>(projected);
     sorted.sort((left, right) -> {
+      // a comparison reads the values of both rows, however large
+      context.charge(0);
       for (int i = 0; i < columns.length; i++) {
         final int comparison = compareValues(left.get(columns[i]), right.get(columns[i]));
         if (comparison != 0)
@@ -3901,6 +4027,22 @@ public class PostgresCatalog {
       return context.patterns();
     }
 
+    /** A column reference finds its FROM entry by looking through them, so the more there are the more a node costs. */
+    @Override
+    public void evaluating(final int nodes) {
+      context.evaluated((long) nodes * (1 + from.size() / FROM_ENTRIES_PER_NODE));
+    }
+
+    @Override
+    public void checkStopped(final int iteration) {
+      context.guard.checkPeriodically(iteration);
+    }
+
+    @Override
+    public void building(final long characters) {
+      context.built(characters);
+    }
+
     @Override
     public Object window(final PostgresCatalogExpression.WindowCall call) {
       if (windows == null)
@@ -3976,7 +4118,7 @@ public class PostgresCatalog {
           continue;
         }
         final RowResolver resolver = new RowResolver(joined.row(), joined.nulled(), from, context, outer);
-        final Object value = call.argument.evaluate(resolver);
+        final Object value = call.argument.evaluateCharged(resolver);
         if (value == PostgresCatalogExpression.UNKNOWN)
           return PostgresCatalogExpression.UNKNOWN;
         // Aggregates skip NULLs; array_agg is the one that collects them.
@@ -3987,14 +4129,14 @@ public class PostgresCatalog {
         values.add(value);
         if (separators != null) {
           // string_agg's delimiter is read off each row, as PostgreSQL does: the one before a value is its row's.
-          final Object separator = call.extraArguments.get(0).evaluate(resolver);
+          final Object separator = call.extraArguments.get(0).evaluateCharged(resolver);
           if (separator == PostgresCatalogExpression.UNKNOWN)
             return PostgresCatalogExpression.UNKNOWN;
           separators.add(separator);
         }
       }
 
-      return aggregateOf(call.name, values, separators);
+      return aggregateOf(call.name, values, separators, context::charge, this);
     }
 
     @Override
@@ -4008,6 +4150,10 @@ public class PostgresCatalog {
         // Everything this catalog produces is visible to the connection that asked: there is one schema and
         // it is on the search path by definition.
         case "pg_table_is_visible", "pg_type_is_visible", "pg_function_is_visible" -> Boolean.TRUE;
+        // ArcadeDB has no temporary schemas, so none is ever another session's: pgjdbc 42.7.15 filters every type-name lookup
+        // on it (issue #13730). NULL for a NULL argument, as the function is strict.
+        case "pg_is_other_temp_schema" -> arguments.size() != 1 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
+            PostgresCatalogExpression.UNKNOWN : arguments.get(0) == null ? null : Boolean.FALSE;
         case "pg_encoding_to_char" -> "UTF8";
         // Both tablespaces there are live in the data directory, which PostgreSQL answers with an empty location (issue #10591)
         case "pg_tablespace_location" -> arguments.size() != 1 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
@@ -4018,6 +4164,7 @@ public class PostgresCatalog {
         // argument type means.
         case "regclass", "to_regclass" -> regClass(arguments, context);
         case "regtype", "to_regtype" -> regType(arguments, context);
+        case "regproc" -> regProc(arguments);
         // The one expression this catalog stores is a column default, whose text pg_attrdef.adbin holds
         // (issue #10228). Anything else - a partition bound, a policy - has no ArcadeDB equivalent, and NULL is
         // what PostgreSQL answers for an object that has none.
@@ -4029,12 +4176,12 @@ public class PostgresCatalog {
         // object that has none.
         case "obj_description", "col_description", "shobj_description" -> null;
         // The query of a materialized view (issue #10691), which psql's \d+ prints under the view's columns
-        case "pg_get_viewdef" -> viewDefinition(arguments);
+        case "pg_get_viewdef" -> definition(viewDefinition(arguments));
         // The _RETURN rule of a materialized view, the one rule pg_rewrite lists (issue #10976)
-        case "pg_get_ruledef" -> ruleDefinition(arguments);
+        case "pg_get_ruledef" -> definition(ruleDefinition(arguments));
         // The statement that creates an index, and the constraint a unique index is (issue #10473)
-        case "pg_get_indexdef" -> indexDefinition(arguments);
-        case "pg_get_constraintdef" -> constraintDefinition(arguments);
+        case "pg_get_indexdef" -> definition(indexDefinition(arguments));
+        case "pg_get_constraintdef" -> definition(constraintDefinition(arguments));
         // The session probes a client sends schema-qualified, which ArcadeDB's SQL engine cannot read (issue #10695)
         case "pg_backend_pid" -> {
           final Integer pid = arguments.isEmpty() ? PostgresBackendFunctions.currentProcessId(null) : null;
@@ -4067,7 +4214,8 @@ public class PostgresCatalog {
 
     /**
      * {@code pg_get_viewdef(view [, pretty])}: the query of a materialized view, named by its OID or by its name (issue #10691).
-     * NULL for any other relation, and for an argument this catalog cannot read, which is what it answered before it had views.
+     * NULL for any other relation, for one whose query the principal may not be given ({@link Context#definitionOf}), and for an
+     * argument this catalog cannot read, which is what it answered before it had views.
      */
     private Object viewDefinition(final List<Object> arguments) {
       if (arguments.isEmpty())
@@ -4080,8 +4228,7 @@ public class PostgresCatalog {
         name = text;
       else
         return null;
-      final MaterializedRelation view = name == null ? null : context.materializedRelation(name);
-      return view == null ? null : view.definition();
+      return name == null ? null : context.definitionOf(name);
     }
 
     /**
@@ -4095,11 +4242,11 @@ public class PostgresCatalog {
       if (!(arguments.get(0) instanceof Number oid))
         return null;
       final String name = context.ruleViewNamed(oid.intValue());
-      final MaterializedRelation view = name == null ? null : context.materializedRelation(name);
-      if (view == null)
+      final String definition = name == null ? null : context.definitionOf(name);
+      if (definition == null)
         return null;
       final boolean pretty = arguments.size() > 1 && PostgresCatalogExpression.truth(arguments.get(1));
-      final String query = view.definition().strip();
+      final String query = definition.strip();
       // the view's name quoted as quote_ident does: PostgreSQL would read a bare Owners as owners
       return "CREATE RULE \"" + VIEW_RULE_NAME + "\" AS" + (pretty ? "\n    " : " ") + "ON SELECT TO "
           + PostgresCatalogIndexes.quoteIdentifier(name) + " DO INSTEAD  " + query + (query.endsWith(";") ? "" : ";");
@@ -4136,20 +4283,38 @@ public class PostgresCatalog {
      * declining the query, which is what it always answered: psql's {@code \d+} builds the reloptions list with
      * one out of a sub-select over {@code unnest()}, and a table here has no options to list.
      */
-    private static Object arrayToString(final List<Object> arguments) {
+    private Object arrayToString(final List<Object> arguments) {
       if (arguments.size() < 2 || !(arguments.get(0) instanceof List<?> list) || arguments.get(1) == null
           || arguments.get(1) == PostgresCatalogExpression.UNKNOWN)
         return null;
       final String separator = PostgresCatalogExpression.asString(arguments.get(1));
       final StringBuilder buffer = new StringBuilder();
+      int read = 0;
       for (final Object element : list) {
+        checkStopped(read++);
         if (element == null)
           continue;
-        if (!buffer.isEmpty())
+        final String text = PostgresCatalogExpression.asString(element);
+        final boolean separated = !buffer.isEmpty();
+        // each element is charged before it is joined, so the one that takes the result past what is allowed is never copied
+        building((separated ? separator.length() : 0L) + (long) text.length());
+        if (separated)
           buffer.append(separator);
-        buffer.append(PostgresCatalogExpression.asString(element));
+        buffer.append(text);
       }
       return buffer.toString();
+    }
+
+    /**
+     * The text of a definition ({@code pg_get_viewdef}, {@code pg_get_indexdef}, ...), which a statement is given as often as it asks
+     * for it, however it is found: it counts for its length in the text the statement builds, as one it had joined would.
+     *
+     * @return {@code definition}
+     */
+    private Object definition(final Object definition) {
+      if (definition instanceof String text)
+        building(text.length());
+      return definition;
     }
 
 
@@ -4264,6 +4429,27 @@ public class PostgresCatalog {
       // the row type of a relation is a type of the same name (issue #10873)
       final DocumentType relation = context.typeNamed(name);
       return relation == null ? null : rowTypeOidOf(relation.getName());
+    }
+
+    /**
+     * {@code regproc}: a function, which this catalog holds by its name wherever PostgreSQL holds a {@code regproc} - the four I/O
+     * columns of {@code pg_type} (see {@link PostgresTypeCatalog}). So a name written as a literal is that same name, without the
+     * {@code pg_catalog} every one of those functions lives in: pgjdbc asks whether a type is an array with
+     * {@code typinput = 'pg_catalog.array_in'::regproc}, and read as plain text the qualified literal equalled no input function, so
+     * no type was an array (issue #13730). Anything else - an OID, a column that is a name already - is left as it is, which is what
+     * the cast did before it was read.
+     */
+    private static Object regProc(final List<Object> arguments) {
+      if (arguments.size() != 1)
+        return PostgresCatalogExpression.UNKNOWN;
+
+      final Object value = arguments.get(0);
+      if (!(value instanceof String written))
+        return value;
+
+      final String name = written.trim();
+      final String qualifier = PG_CATALOG_SCHEMA + ".";
+      return name.regionMatches(true, 0, qualifier, 0, qualifier.length()) ? name.substring(qualifier.length()) : name;
     }
 
     /** The name of a relation's row type as {@code format_type} and {@code regtype} print it, or null for an OID that is none. */

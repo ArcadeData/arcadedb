@@ -42,6 +42,12 @@ public class TypeLSMVectorIndexBuilder extends TypeIndexBuilder {
    * drops the index before it creates it again, so refusing the definition there would cost the type an index it already had.
    */
   private boolean dimensionsDeclared;
+  /**
+   * Whether this builder was told a graph parameter (maxConnections, beamWidth, neighborOverflowFactor,
+   * alphaDiversityRelaxation), as opposed to carrying the ones of an existing index. Only declared ones are held to their
+   * upper bounds (issue #13134), for the reason {@link #dimensionsDeclared} gives.
+   */
+  private boolean graphParametersDeclared;
 
   protected TypeLSMVectorIndexBuilder(final TypeIndexBuilder copyFrom) {
     // Every common setting is carried over by the shared copy constructor, which is the ONE place a new builder field
@@ -92,6 +98,7 @@ public class TypeLSMVectorIndexBuilder extends TypeIndexBuilder {
    */
   public TypeLSMVectorIndexBuilder withMaxConnections(final int maxConnections) {
     vectorMetadata().setMaxConnections(maxConnections);
+    graphParametersDeclared = true;
     return this;
   }
 
@@ -104,6 +111,7 @@ public class TypeLSMVectorIndexBuilder extends TypeIndexBuilder {
    */
   public TypeLSMVectorIndexBuilder withBeamWidth(final int beamWidth) {
     vectorMetadata().setBeamWidth(beamWidth);
+    graphParametersDeclared = true;
     return this;
   }
 
@@ -189,6 +197,7 @@ public class TypeLSMVectorIndexBuilder extends TypeIndexBuilder {
    */
   public TypeLSMVectorIndexBuilder withNeighborOverflowFactor(final float neighborOverflowFactor) {
     vectorMetadata().setNeighborOverflowFactor(neighborOverflowFactor);
+    graphParametersDeclared = true;
     return this;
   }
 
@@ -202,6 +211,7 @@ public class TypeLSMVectorIndexBuilder extends TypeIndexBuilder {
    */
   public TypeLSMVectorIndexBuilder withAlphaDiversityRelaxation(final float alphaDiversityRelaxation) {
     vectorMetadata().setAlphaDiversityRelaxation(alphaDiversityRelaxation);
+    graphParametersDeclared = true;
     return this;
   }
 
@@ -377,7 +387,8 @@ public class TypeLSMVectorIndexBuilder extends TypeIndexBuilder {
   }
 
   /**
-   * The upper bound of the dimensions (issue #12822), asked here rather than where each bucket index is created: a refusal
+   * The upper bound of the dimensions (issue #12822) and of the graph parameters (issue #13134), asked here rather than where
+   * each bucket index is created: a refusal
    * from this hook reaches the caller as it is, an {@link IllegalArgumentException} answered with a 400, where one from the bucket
    * index creation is wrapped as a failed build. Reached only when an index is about to be created, so an {@code IF NOT EXISTS}
    * answered by an index persisted with a larger value is not refused, and asked only of dimensions this builder was told, see
@@ -387,6 +398,8 @@ public class TypeLSMVectorIndexBuilder extends TypeIndexBuilder {
   protected void checkUnderSchemaLock(final LocalDocumentType type, final TypeIndex replacing) {
     if (dimensionsDeclared)
       LSMVectorIndexMetadata.checkDimensionsBound(vectorMetadata().dimensions, database.getConfiguration());
+    if (graphParametersDeclared)
+      LSMVectorIndexMetadata.checkGraphParametersBound(vectorMetadata());
   }
 
   @Override
@@ -399,6 +412,7 @@ public class TypeLSMVectorIndexBuilder extends TypeIndexBuilder {
     this.metadata = metadata;
     // the definition of an existing index, dimensions included: not a declaration
     dimensionsDeclared = false;
+    graphParametersDeclared = false;
     return this;
   }
 
@@ -415,6 +429,7 @@ public class TypeLSMVectorIndexBuilder extends TypeIndexBuilder {
   public void withMetadata(final JSONObject json) {
     vectorMetadata().fromUserMetadata(json, Schema.INDEX_TYPE.LSM_VECTOR);
     dimensionsDeclared = true;
+    graphParametersDeclared = true;
   }
 
   /**
@@ -432,6 +447,8 @@ public class TypeLSMVectorIndexBuilder extends TypeIndexBuilder {
       readPersistedDefinition(vectorMetadata(), json);
       // an import creates the index on this database, whatever the one it was exported from allowed
       dimensionsDeclared = true;
+      // the graph parameters of the exported index are not: their bounds are fixed (issue #13134), so an index that was
+      // persisted above one before the bounds existed could never be imported again
     }
     return this;
   }

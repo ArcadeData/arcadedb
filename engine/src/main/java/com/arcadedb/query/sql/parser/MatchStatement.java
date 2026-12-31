@@ -413,10 +413,14 @@ public class MatchStatement extends Statement {
     this.skip = skip;
   }
 
+  /**
+   * A MATCH used as a sub-query ({@code LET $m = (MATCH ...)}, {@code x IN (MATCH ...)}) is correlated when a filter or a RETURN
+   * item of it names {@code $parent}. The answer used to be a constant {@code false}, which planned every such MATCH as a
+   * global LET: it ran once, before the first row, and each row was given that one result.
+   */
   @Override
   public boolean refersToParent() {
-    // TODO check this!
-    return false;
+    return namesParentVariable();
   }
 
   /**

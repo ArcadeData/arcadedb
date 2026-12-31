@@ -52,7 +52,8 @@ import java.util.zip.Deflater;
  * is no steady-state pool for {@code PoolMetrics} to report on. Saturation is handled by construction rather than by a
  * rejection policy: at most {@code threads * 2} chunks are in flight, which both bounds peak heap (that many input plus
  * output buffers, roughly 4 MB per thread at the default chunk size) and applies backpressure to the producer, so the
- * queue cannot fill and the caller-runs policy installed as a backstop never has to fire.
+ * queue cannot fill and the caller-runs policy installed as a backstop never has to fire. {@code threads} here is the
+ * requested count reduced by {@link #boundThreads} to the available processors.
  * <p>
  * <b>Thread confinement.</b> Everything but the workers' {@link Deflater} pool is touched only by the single thread that
  * calls {@link #submit} and {@link #drainAll}: it takes a buffer before submitting a chunk and puts it back when the chunk
@@ -87,7 +88,7 @@ public final class ParallelDeflater implements AutoCloseable {
 
   /**
    * @param compressionLevel deflate level, 0 (stored) to 9 (smallest)
-   * @param threads          compression threads, at least 1
+   * @param threads          compression threads, at least 1; reduced by {@link #boundThreads}
    * @param chunkSize        uncompressed bytes per unit of work, at least 1 KB
    * @param threadName       prefix of the worker thread names
    * @param subject          what is being compressed, for the error messages ("the backup archive", "the export file")
@@ -101,14 +102,16 @@ public final class ParallelDeflater implements AutoCloseable {
     if (compressionLevel < Deflater.NO_COMPRESSION || compressionLevel > Deflater.BEST_COMPRESSION)
       throw new IllegalArgumentException("Compression level must be between 0 and 9, found " + compressionLevel);
 
+    final int poolSize = boundThreads(threads);
+
     this.compressionLevel = compressionLevel;
     this.chunkSize = chunkSize;
     this.outputBufferSize = deflateBound(chunkSize);
-    this.maxChunksInFlight = threads * 2;
+    this.maxChunksInFlight = poolSize * 2;
     this.subject = subject;
 
     final AtomicInteger threadId = new AtomicInteger();
-    this.executor = new ThreadPoolExecutor(threads, threads, 0L, TimeUnit.MILLISECONDS,
+    this.executor = new ThreadPoolExecutor(poolSize, poolSize, 0L, TimeUnit.MILLISECONDS,
         new ArrayBlockingQueue<>(maxChunksInFlight), r -> {
       final Thread t = new Thread(r, threadName + "-" + threadId.incrementAndGet());
       t.setDaemon(true);
@@ -124,6 +127,14 @@ public final class ParallelDeflater implements AutoCloseable {
    */
   public static int autoThreads(final int availableProcessors) {
     return Math.max(1, Math.min(availableProcessors / 2, 8));
+  }
+
+  /**
+   * The number of compression threads actually used for a requested count: never more than the available processors.
+   * Threads beyond those add no throughput, while each one keeps its own buffers in flight.
+   */
+  public static int boundThreads(final int threads) {
+    return Math.min(threads, Runtime.getRuntime().availableProcessors());
   }
 
   public int getChunkSize() {

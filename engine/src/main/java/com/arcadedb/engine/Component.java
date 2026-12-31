@@ -63,6 +63,19 @@ public abstract class Component {
     // NO ACTIONS
   }
 
+  /** Who learns of the pages of this component written from a WAL entry, or null (the default) when nobody has to. */
+  public PageApplyListener getPageApplyListener() {
+    return null;
+  }
+
+  /**
+   * Whether a replicated entry with a page of this component tells the listener before its first page is written
+   * ({@link PageApplyListener#replicatedApplyStarted()}).
+   */
+  public boolean announcesPageApply() {
+    return false;
+  }
+
   public String getName() {
     return componentName;
   }

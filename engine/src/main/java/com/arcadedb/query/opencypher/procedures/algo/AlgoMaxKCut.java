@@ -52,7 +52,8 @@ import java.util.stream.Stream;
  *       <li>{@code maxIterations} (int, default 100, minimum 1) – local-search passes per restart</li>
  *       <li>{@code restarts} (int, default 3, minimum 1) – number of random restarts</li>
  *       <li>{@code weightProperty} (String, default null) – edge weight property name; every weight must be finite
- *           and non-negative, or the call is refused</li>
+ *           and non-negative, or the call is refused. A cut whose weight is beyond what a double holds is reported as
+ *           Infinity</li>
  *       <li>{@code relTypes} (String, default all)</li>
  *       <li>{@code direction} (String, default BOTH)</li>
  *       <li>{@code seed} (long, default -1)</li>
@@ -146,7 +147,14 @@ public class AlgoMaxKCut extends AbstractAlgoProcedure {
     if (weightProperty != null)
       requireFiniteNonNegativeWeights(weighted, weightProperty, guard);
     final int[][] adj = weighted.neighbors();
-    final double[][] adjW = weighted.weights();
+    // Finite weights can still sum to more than a double holds: the gains and the cut, which is summed over both ends of every
+    // edge, then became Infinity, so the search could not tell partitions apart and a cut that fits a double was reported as
+    // Infinity. The search runs on the weights brought to a scale where no sum overflows, which picks the same partition, and
+    // the cut is scaled back: Infinity only when the cut itself is beyond a double (issue #13634).
+    final ScaledWeights scaled = weightProperty != null ?
+        weightsSummingWithin(weighted.weights(), Double.MAX_VALUE, graph.memory(), guard) :
+        new ScaledWeights(weighted.weights(), 1.0);
+    final double[][] adjW = scaled.weights();
 
     final Random rng = seed >= 0 ? new Random(seed) : new Random();
     int[] bestAssign = new int[n];
@@ -202,7 +210,8 @@ public class AlgoMaxKCut extends AbstractAlgoProcedure {
       }
     }
 
-    final double finalCut = bestCut;
+    // dividing by a power of two is exact, so a cut that was never scaled comes back unchanged
+    final double finalCut = bestCut / scaled.scale();
     final int[] finalAssign = bestAssign;
     return IntStream.range(0, n).mapToObj(i -> {
       final ResultInternal r = new ResultInternal();

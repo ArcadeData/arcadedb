@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.io.RandomAccessFile;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
@@ -118,6 +119,30 @@ class ArcadeStateMachineBootstrapDivergenceTest {
     assertThat(sm.getBootstrapUnreconciledDatabases())
         .as("the database kept by the overwrite guard is reported as diverged")
         .containsExactly(DB_A);
+  }
+
+  /**
+   * Issue #16334: a copy whose dictionary a power loss emptied is not "fresher", whatever its last transaction id says: opening it
+   * commits transactions of its own. It is quarantined for the resync, not kept behind the overwrite guard.
+   */
+  @Test
+  void aDamagedCopyIsQuarantinedInsteadOfKeptAsFresher() throws Exception {
+    localDbA.getSchema().createDocumentType("Account").createProperty("acctId", Long.class);
+    final File dictionaryFile = localDbA.getSchema().getEmbedded().getDictionary().getOSFile();
+    localDbA.close();
+    server.removeDatabase(DB_A);
+    try (final RandomAccessFile raf = new RandomAccessFile(dictionaryFile, "rw")) {
+      raf.setLength(0);
+    }
+    localDbA = (LocalDatabase) new DatabaseFactory(dbAPath).open();
+    server.registerDatabase(DB_A, localDbA);
+
+    final ArcadeStateMachine sm = newStateMachine();
+    sm.setRaftHAServer(FakeRaftHAServer.detached());
+    applyStaleBaseline(sm);
+
+    assertThat(sm.quarantineCause(DB_A)).isEqualTo(DivergenceCause.EMPTY_DICTIONARY);
+    assertThat(sm.getBootstrapUnreconciledDatabases()).as("nothing for an operator to preserve").isEmpty();
   }
 
   /**

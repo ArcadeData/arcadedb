@@ -62,7 +62,9 @@ public class MapUnflatten extends AbstractMapFunction {
     final String delimiterRegex = Pattern.quote(delimiter);
 
     for (final Map.Entry<String, Object> entry : map.entrySet()) {
-      final String[] parts = entry.getKey().split(delimiterRegex);
+      // -1 keeps the trailing empty parts, as APOC splits the key: a key made only of the delimiter split into no part at all and
+      // failed with an ArrayIndexOutOfBoundsException (issue #14396), and "a." lost its empty last level
+      final String[] parts = entry.getKey().split(delimiterRegex, -1);
       setNestedValue(result, parts, entry.getValue());
     }
 

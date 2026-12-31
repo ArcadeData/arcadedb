@@ -213,11 +213,11 @@ class LSMVectorIndexRebuildRacingWritesTest {
 
   /** A full rebuild that runs {@code inBetween} after reading the live set from the pages and before publishing it. */
   private static void rebuildCommittingInBetween(final LSMVectorIndex index, final Runnable inBetween) {
-    index.setAfterLiveSetReadForTest(inBetween);
+    index.graphBuilder().setAfterLiveSetReadForTest(inBetween);
     try {
       index.buildVectorGraphNow();
     } finally {
-      index.setAfterLiveSetReadForTest(null);
+      index.graphBuilder().setAfterLiveSetReadForTest(null);
     }
   }
 

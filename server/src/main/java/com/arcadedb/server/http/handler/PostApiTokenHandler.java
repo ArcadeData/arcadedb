@@ -46,20 +46,21 @@ import java.util.logging.Level;
  * reproduce and that authenticates its holder, so it must not be written back over a connection that
  * puts it on the wire in the clear. gRPC has refused that since 26.10.1
  * ({@code GrpcTransportSecurityInterceptor}); this route now applies the same rule - HTTPS, or a
- * loopback peer - but only when {@link GlobalConfiguration#SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT}
- * is on. It is off by default because Studio's own token UI mints over this route, so refusing by
- * default would break every Studio served over plain HTTP from a remote host: tightening a route that
- * has always behaved this way is a compatibility decision, and it is the operator's to take. With the
- * setting off, an unprotected mint is logged at WARNING rather than passing unremarked (issue #7372).
+ * loopback peer - when {@link GlobalConfiguration#SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT} is on.
+ * Issue #7372 shipped it off, because Studio's own token UI mints over this route and refusing by
+ * default would have broken every Studio served over plain HTTP from a remote host before Studio could
+ * explain the refusal. With the setting off, an unprotected mint is logged at WARNING rather than passing
+ * unremarked.
  * <p>
- * Issue #7804 settled the two questions that left open. The default flips in 27.1.1, stated on the
- * setting itself so an operator reads the window rather than discovering it; and a TLS-terminating
- * reverse proxy can vouch for the leg it terminated, but only from a peer address the operator listed
- * in {@link GlobalConfiguration#SERVER_API_TOKEN_TRUSTED_PROXIES} - see {@link #isTransportSafeForSecrets}. The proxy
+ * Issue #7804 settled the two questions that left open: Studio renders the 412 through
+ * {@code apiTokenTransportRefusal()} in {@code studio-security.js}, and a TLS-terminating reverse proxy can
+ * vouch for the leg it terminated, but only from a peer address the operator listed in
+ * {@link GlobalConfiguration#SERVER_API_TOKEN_TRUSTED_PROXIES} - see {@link #isTransportSafeForSecrets}. The proxy
  * reports the scheme through {@code X-Forwarded-Proto} or the RFC 7239 {@code Forwarded} header (issue #7822). The gRPC
  * mint reads the same list, through the {@code x-forwarded-proto} and {@code forwarded} metadata keys, with the same
  * {@link ApiTokenTrustedProxies} helpers (issue #7821).
- * Studio renders the 412 through {@code apiTokenTransportRefusal()} in {@code studio-security.js}.
+ * With both in place the default is on since 27.1.1 (issue #7823); setting it back to false is the
+ * operator's explicit opt-out.
  * <p>
  * <b>On an HA cluster the mint is forwarded to the leader</b>, as {@code /server/users} is (issue #8109), and the
  * transport is then checked on BOTH legs the plaintext token travels back over. The follower checks the client's
@@ -88,17 +89,10 @@ public class PostApiTokenHandler extends AbstractServerHttpHandler {
       final JSONObject payload) throws IOException {
     checkRootUser(user);
 
-    final ContextConfiguration configuration = httpServer.getServer().getConfiguration();
-
-    // Parsed per request rather than cached so SET SERVER SETTING takes effect on the next mint. Minting is
-    // an administrative operation measured in units per day, and the list is a handful of entries, so the
-    // parse is not on any path where it could be measured.
-    final ExecutionResponse refusal = checkTransport(exchange.getRequestScheme(), exchange.getSourceAddress(),
-        forwardedProtoOf(exchange.getRequestHeaders()),
-        parseTrustedProxies(configuration.getValueAsString(GlobalConfiguration.SERVER_API_TOKEN_TRUSTED_PROXIES)),
-        configuration.getValueAsBoolean(GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT));
+    final ExecutionResponse refusal = transportRefusal(exchange, httpServer.getServer().getConfiguration(),
+        SecretOperation.API_TOKEN_MINT);
     if (refusal != null)
-      return refusalForThisLeg(refusal);
+      return refusal;
 
     // After the transport check, which is about the client's own connection and only this node can see it, and
     // before any validation of the request, which the leader does (issue #8109).
@@ -133,23 +127,51 @@ public class PostApiTokenHandler extends AbstractServerHttpHandler {
   }
 
   /**
+   * The refusal to answer a request with when the connection it arrived on is not safe for what {@code operation} carries, or
+   * {@code null} to let it proceed. Shared by every route that carries secrets (issue #15716).
+   * <p>
+   * The settings are parsed per request rather than cached so SET SERVER SETTING takes effect on the next one. These are
+   * administrative operations measured in units per day, and the list is a handful of entries, so the parse is not on any path
+   * where it could be measured.
+   */
+  static ExecutionResponse transportRefusal(final HttpServerExchange exchange, final ContextConfiguration configuration,
+      final SecretOperation operation) {
+    final ExecutionResponse refusal = checkTransport(exchange.getRequestScheme(), exchange.getSourceAddress(),
+        forwardedProtoOf(exchange.getRequestHeaders()),
+        parseTrustedProxies(configuration.getValueAsString(GlobalConfiguration.SERVER_API_TOKEN_TRUSTED_PROXIES)),
+        operation.requiresSafeTransport(configuration), operation);
+    return refusal != null ? refusalForThisLeg(refusal, operation) : null;
+  }
+
+  /**
    * The transport refusal to answer on the connection this mint arrived on: {@code refusal} as {@link #checkTransport}
    * built it for a client, or - when that connection is a trusted hop from a follower that forwarded the mint - the
    * refusal the leader answers a mint a follower forwarded to it over a connection that is not safe for secrets
    * (issue #8109). The client's own leg was already checked by the follower, so "connect over TLS" would send the
    * client after the wrong connection: what is unprotected is the hop between the two nodes.
    */
-  static ExecutionResponse refusalForThisLeg(final ExecutionResponse refusal) {
-    return LeaderForwardContext.isAlreadyForwarded() ? forwardedHopRefusal() : refusal;
+  static ExecutionResponse refusalForThisLeg(final ExecutionResponse refusal, final SecretOperation operation) {
+    return LeaderForwardContext.isAlreadyForwarded() ? forwardedHopRefusal(operation) : refusal;
   }
 
-  private static ExecutionResponse forwardedHopRefusal() {
+  /**
+   * The answer of a follower that does not send a request to the leader, because its body carries the secret and the connection
+   * between the two nodes is not safe for it. The leader refuses it too, but only once the body has crossed the network.
+   */
+  static ExecutionResponse unsafeForwardRefusal(final SecretOperation operation) {
     return new ExecutionResponse(412, new JSONObject().put("error",
-        "API tokens can only be minted over HTTPS or from a loopback client, and this mint reached the cluster "
-            + "leader from another node over a connection that is neither: the token would cross the network between "
-            + "the two nodes in the clear. Enable HTTPS between the cluster nodes, send the request to the leader "
-            + "directly, or set " + GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey()
-            + "=false to allow it").toString());
+        operation.requirement + " over HTTPS or from a loopback client, and this " + operation.request + " would be forwarded to "
+            + "the cluster leader over a connection that is neither: " + operation.secret
+            + " would cross the network between the two nodes in the clear. "
+            + operation.remedies("Enable HTTPS between the cluster nodes", "send the request to the leader directly")).toString());
+  }
+
+  private static ExecutionResponse forwardedHopRefusal(final SecretOperation operation) {
+    return new ExecutionResponse(412, new JSONObject().put("error",
+        operation.requirement + " over HTTPS or from a loopback client, and this " + operation.request + " reached the cluster "
+            + "leader from another node over a connection that is neither: " + operation.secret
+            + " would cross the network between the two nodes in the clear. "
+            + operation.remedies("Enable HTTPS between the cluster nodes", "send the request to the leader directly")).toString());
   }
 
   /**
@@ -174,6 +196,11 @@ public class PostApiTokenHandler extends AbstractServerHttpHandler {
    */
   static ExecutionResponse checkTransport(final String scheme, final InetSocketAddress peer,
       final String forwardedProto, final IPAddressBlocklist trustedProxies, final boolean requireSecure) {
+    return checkTransport(scheme, peer, forwardedProto, trustedProxies, requireSecure, SecretOperation.API_TOKEN_MINT);
+  }
+
+  private static ExecutionResponse checkTransport(final String scheme, final InetSocketAddress peer, final String forwardedProto,
+      final IPAddressBlocklist trustedProxies, final boolean requireSecure, final SecretOperation operation) {
     if (isTransportSafeForSecrets(scheme, peer, forwardedProto, trustedProxies))
       return null;
 
@@ -182,16 +209,16 @@ public class PostApiTokenHandler extends AbstractServerHttpHandler {
       // What is wrong is the connection it arrived on, which is the caller's to fix by reconnecting, not an
       // authorization decision to appeal.
       return new ExecutionResponse(412, new JSONObject().put("error",
-          "API tokens can only be minted over HTTPS or from a loopback client. Connect over TLS, set "
-              + GlobalConfiguration.SERVER_API_TOKEN_TRUSTED_PROXIES.getKey()
-              + " if a reverse proxy terminates TLS in front of this server, or set "
-              + GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey() + "=false to allow it. "
+          operation.requirement + " over HTTPS or from a loopback client. "
+              + operation.remedies("Connect over TLS", "set " + GlobalConfiguration.SERVER_API_TOKEN_TRUSTED_PROXIES.getKey()
+              + " if a reverse proxy terminates TLS in front of this server") + ". "
               + "If the request carries a Forwarded header, every element of it must include proto=https")
           .toString());
 
     LogManager.instance().log(PostApiTokenHandler.class, Level.WARNING,
         "Minting an API token over an unprotected transport (scheme=%s, peer=%s): the token is readable on the "
-            + "wire. Set %s=true to refuse this", null, scheme, peer,
+            + "wire. It was allowed only because %s is set to false: remove that override to refuse this", null,
+        scheme, peer,
         GlobalConfiguration.SERVER_API_TOKEN_REQUIRE_SECURE_TRANSPORT.getKey());
     return null;
   }

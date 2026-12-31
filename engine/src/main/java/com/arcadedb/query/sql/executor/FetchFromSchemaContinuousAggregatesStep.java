@@ -18,7 +18,10 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.schema.ContinuousAggregate;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.Arrays;
 import java.util.Comparator;
@@ -33,20 +36,31 @@ public class FetchFromSchemaContinuousAggregatesStep extends AbstractFetchFromSc
 
   @Override
   protected void fetchListing(final CommandContext context) {
-    final ContinuousAggregate[] aggregates = context.getDatabase().getSchema().getContinuousAggregates();
+    final DatabaseInternal database = context.getDatabase();
+    final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
+    // asked once for the whole listing: a user who reads every type is given every query
+    final boolean readsEveryType = SecurityHelper.canReadEveryType(database, user);
+    final ContinuousAggregate[] aggregates = database.getSchema().getContinuousAggregates();
 
     final List<ContinuousAggregate> ordered = Arrays.stream(aggregates)
         .sorted(Comparator.comparing(ContinuousAggregate::getName, String::compareToIgnoreCase))
         .collect(Collectors.toList());
 
     for (final ContinuousAggregate ca : ordered) {
-      final ResultInternal r = new ResultInternal(context.getDatabase());
+      // An aggregate is listed to a user who may read its backing type, as schema:types lists that type
+      if (!SecurityHelper.canAccessType(user, ca.getBackingType(), SecurityDatabaseUser.ACCESS.READ_RECORD))
+        continue;
+
+      final ResultInternal r = new ResultInternal(database);
       result.add(r);
 
       r.setProperty("name", ca.getName());
-      r.setProperty("query", ca.getQuery());
+      if (readsEveryType || SecurityHelper.canReadQuery(database, user, ca.getQuery()))
+        r.setProperty("query", ca.getQuery());
       r.setProperty("backingType", ca.getBackingType().getName());
-      r.setProperty("sourceType", ca.getSourceTypeName());
+      if (SecurityHelper.canAccessType(user, database.getSchema().getTypeOrNull(ca.getSourceTypeName()),
+          SecurityDatabaseUser.ACCESS.READ_RECORD))
+        r.setProperty("sourceType", ca.getSourceTypeName());
       r.setProperty("bucketIntervalMs", ca.getBucketIntervalMs());
       r.setProperty("bucketColumn", ca.getBucketColumn());
       r.setProperty("timestampColumn", ca.getTimestampColumn());

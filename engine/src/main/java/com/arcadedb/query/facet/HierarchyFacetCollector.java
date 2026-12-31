@@ -19,7 +19,6 @@
 package com.arcadedb.query.facet;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.index.columnar.ColumnDefinition;
 import com.arcadedb.index.columnar.ColumnKind;
 import com.arcadedb.index.columnar.ColumnReader;
@@ -453,7 +452,7 @@ public final class HierarchyFacetCollector implements FacetCollector, OrdinalCon
     }
 
     private String open(final long deadlineMs) {
-      manager = ((LocalDatabase) database.getEmbedded()).getColumnarIndexManager().hierarchy(declaringType, property);
+      manager = database.getColumnarIndexManager().hierarchy(declaringType, property);
       if (manager == null)
         return "no hierarchy on " + declaringType + "." + property;
       // the shared view is built with no user: this check is what keeps the tag paths from a user who may not read them

@@ -46,6 +46,7 @@ import com.arcadedb.server.grpc.DeleteGroupRequest;
 import com.arcadedb.server.grpc.DeleteUserRequest;
 import com.arcadedb.server.grpc.DisconnectClusterRequest;
 import com.arcadedb.server.grpc.DropDatabaseRequest;
+import com.arcadedb.server.grpc.ExportSecurityRequest;
 import com.arcadedb.server.grpc.GetBackupConfigRequest;
 import com.arcadedb.server.grpc.GetBackupConfigResponse;
 import com.arcadedb.server.grpc.GetProgressRequest;
@@ -54,6 +55,8 @@ import com.arcadedb.server.grpc.GetServerEventsResponse;
 import com.arcadedb.server.grpc.HealthRequest;
 import com.arcadedb.server.grpc.ImportDatabaseRequest;
 import com.arcadedb.server.grpc.ImportProgress;
+import com.arcadedb.server.grpc.ImportSecurityRequest;
+import com.arcadedb.server.grpc.ImportSecurityResponse;
 import com.arcadedb.server.grpc.ListApiTokensRequest;
 import com.arcadedb.server.grpc.ListBackupsRequest;
 import com.arcadedb.server.grpc.ListDatabasesRequest;
@@ -95,10 +98,13 @@ import io.grpc.DecompressorRegistry;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.StatusException;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.netty.shaded.io.netty.channel.EventLoopGroup;
 import io.grpc.netty.shaded.io.netty.channel.nio.NioEventLoopGroup;
 import io.grpc.netty.shaded.io.netty.channel.socket.nio.NioSocketChannel;
+import io.grpc.netty.shaded.io.netty.handler.ssl.SslContext;
+import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
 import io.grpc.stub.AbstractStub;
 import io.grpc.stub.BlockingClientCall;
 
@@ -155,6 +161,7 @@ public class RemoteGrpcServer implements AutoCloseable {
 
   private final List<ClientInterceptor> interceptors;
   private final boolean                 plaintext;
+  private final GrpcClientTls           tls;
   private final boolean                 allowInsecureCredentials;
   // Whole decision is fixed at construction (host/plaintext/opt-in are all final): true means credentials would
   // travel in cleartext to a non-loopback host and must be refused. Resolving it once keeps the credential-attach
@@ -196,7 +203,23 @@ public class RemoteGrpcServer implements AutoCloseable {
 
   public RemoteGrpcServer(final String host, final int port, final String user, final String pass, boolean plaintext,
       List<ClientInterceptor> interceptors, final long defaultTimeoutMs, final boolean allowInsecureCredentials) {
+    this(host, port, user, pass, plaintext, null, interceptors, defaultTimeoutMs, allowInsecureCredentials);
+  }
 
+  /**
+   * Opens a TLS channel configured by {@code tls}: which certificates to trust, an optional client certificate and an optional
+   * authority override (issue #14401). Credentials always travel over TLS here, so the cleartext guard does not apply.
+   */
+  public RemoteGrpcServer(final String host, final int port, final String user, final String pass, final GrpcClientTls tls,
+      List<ClientInterceptor> interceptors, final long defaultTimeoutMs) {
+    this(host, port, user, pass, false, Objects.requireNonNull(tls, "tls"), interceptors, defaultTimeoutMs, false);
+  }
+
+  private RemoteGrpcServer(final String host, final int port, final String user, final String pass, final boolean plaintext,
+      final GrpcClientTls tls, List<ClientInterceptor> interceptors, final long defaultTimeoutMs,
+      final boolean allowInsecureCredentials) {
+
+    this.tls = tls;
     this.host = Objects.requireNonNull(host, "host");
 
     this.port = port;
@@ -227,6 +250,9 @@ public class RemoteGrpcServer implements AutoCloseable {
 //				.decompressorRegistry(DecompressorRegistry.getDefaultInstance())
 //				.compressorRegistry(CompressorRegistry.getDefaultInstance());
 
+    // Built BEFORE the event loop group: a certificate that cannot be read fails here, with nothing allocated to release
+    final SslContext sslContext = !plaintext && tls != null ? buildSslContext() : null;
+
     eventLoopGroup = new NioEventLoopGroup();
 
     NettyChannelBuilder chBuilder = NettyChannelBuilder.forAddress(host, port)
@@ -245,9 +271,27 @@ public class RemoteGrpcServer implements AutoCloseable {
 
     if (plaintext)
       chBuilder.usePlaintext();
+    else if (sslContext != null) {
+      chBuilder.sslContext(sslContext);
+      if (tls.getAuthority() != null)
+        chBuilder.overrideAuthority(tls.getAuthority());
+    }
 
     channel = chBuilder.build();
     channelGeneration++;
+  }
+
+  private SslContext buildSslContext() {
+    try {
+      final SslContextBuilder ssl = GrpcSslContexts.forClient();
+      if (tls.getTrustCertificate() != null)
+        ssl.trustManager(tls.getTrustCertificate().toFile());
+      if (tls.getClientCertificate() != null)
+        ssl.keyManager(tls.getClientCertificate().toFile(), tls.getClientPrivateKey().toFile());
+      return ssl.build();
+    } catch (final Exception e) {
+      throw new IllegalStateException("Cannot build the TLS context of the gRPC channel to '" + host + "': " + e.getMessage(), e);
+    }
   }
 
   /**
@@ -480,6 +524,10 @@ public class RemoteGrpcServer implements AutoCloseable {
       // has always thrown, so a caller matching on it (e.g. an ALREADY_EXISTS refusal) sees no change (issue #8822)
       if (GrpcClientErrorMapper.outcomeUnknown(e))
         throw GrpcClientErrorMapper.toAutoCommitWriteException(e, "create database");
+      // A failed TLS handshake proves nothing was sent, so it is not an unknown outcome; it is reported as the TLS error it
+      // is rather than as the generic wrapper below (issue #14401)
+      if (GrpcClientErrorMapper.isTlsHandshakeFailure(e))
+        throw GrpcClientErrorMapper.toException(e);
       // A taken name is the one refusal with a type of its own (#10075): still a RuntimeException, and the message still
       // carries the status name callers match on
       if (GrpcClientErrorMapper.isNameTaken(e))
@@ -516,6 +564,8 @@ public class RemoteGrpcServer implements AutoCloseable {
       // Same split as createDatabase: only the unknown outcome changes type
       if (GrpcClientErrorMapper.outcomeUnknown(e))
         throw GrpcClientErrorMapper.toAutoCommitWriteException(e, "drop database");
+      if (GrpcClientErrorMapper.isTlsHandshakeFailure(e))
+        throw GrpcClientErrorMapper.toException(e);
       throw new RuntimeException("Failed to drop database: " + e.getMessage(), e);
     }
   }
@@ -690,6 +740,44 @@ public class RemoteGrpcServer implements AutoCloseable {
   public void deleteApiToken(final String tokenHash) {
     callWrite("delete api token", stub -> stub.deleteApiToken(DeleteApiTokenRequest.newBuilder()
         .setCredentials(buildCredentials()).setTokenHash(tokenHash).build()));
+  }
+
+  /**
+   * The users, groups and API tokens of the server as one document (root only, leader only, issue #15716). A database backup
+   * does not contain them. The document carries the password hashes, so it is a secret: like {@link #createApiToken}, this call
+   * is refused over a plaintext channel to a non-loopback host, and the server refuses a transport that does not protect it.
+   */
+  public JSONObject exportSecurity() {
+    return new JSONObject(call("export security", stub -> stub.exportSecurity(
+        ExportSecurityRequest.newBuilder().setCredentials(buildCredentials()).build())).getDocumentJson());
+  }
+
+  /**
+   * Installs a document {@link #exportSecurity()} returned (root only, leader only, issue #15716). A document that cannot be
+   * imported is refused with every reason, and changes nothing. An import the server could not complete raises a
+   * {@link NeedRetryException} whose message names what is in force: running the same import again is safe. A merge that the
+   * server's own groups cannot take, because their entry of a database of the document is not a JSON object, raises a
+   * {@link RemoteException} instead: nothing was changed, and the message names the databases to correct on the server.
+   * <p>
+   * A document over 1 MiB is refused by the request limit of the gRPC admin service: {@code RemoteServer} imports it.
+   *
+   * @param mode        {@code merge}: an imported entry wins over the one with the same name, the others stay. {@code replace}:
+   *                    only the imported entries stay, plus {@code root}
+   * @param includeRoot whether {@code root} is imported too, instead of being left as it is
+   *
+   * @return how many {@code users}, {@code groups} and {@code apiTokens} were imported
+   */
+  public JSONObject importSecurity(final JSONObject document, final String mode, final boolean includeRoot) {
+    if (document == null)
+      throw new IllegalArgumentException("Security document is required");
+    if (mode == null || mode.isBlank())
+      throw new IllegalArgumentException("Import mode is required");
+
+    final ImportSecurityRequest request = ImportSecurityRequest.newBuilder().setCredentials(buildCredentials())
+        .setDocumentJson(document.toString()).setMode(mode).setIncludeRoot(includeRoot).build();
+    final ImportSecurityResponse response = callWrite("import security", stub -> stub.importSecurity(request));
+    return new JSONObject().put("users", response.getUsers()).put("groups", response.getGroups())
+        .put("apiTokens", response.getApiTokens());
   }
 
   public GetBackupConfigResponse getBackupConfig() {

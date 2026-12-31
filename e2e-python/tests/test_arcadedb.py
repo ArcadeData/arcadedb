@@ -17,21 +17,22 @@
 import json
 import random
 import string
-import time
-from time import sleep
 
 import psycopg
 import pytest
-import requests
 from pytest_check import check
 from testcontainers.core.container import DockerContainer
 
-arcadedb = (DockerContainer("arcadedata/arcadedb:latest")
-            .with_exposed_ports(2480, 2424, 5432)
-            .with_env("JAVA_OPTS",
-                      "-Darcadedb.server.rootPassword=playwithdata "
-                      "-Darcadedb.server.defaultDatabases=beer[root]{import:https://github.com/ArcadeData/arcadedb-datasets/raw/main/orientdb/OpenBeer.gz} "
-                      "-Darcadedb.server.plugins=PostgresProtocolPlugin,GremlinServerPlugin,PrometheusMetricsPlugin"))
+from beer_dataset import BEER_DATASET_URL, with_beer_dataset
+from container_startup import wait_until_ready
+
+arcadedb = with_beer_dataset(
+    DockerContainer("arcadedata/arcadedb:latest")
+        .with_exposed_ports(2480, 2424, 5432)
+        .with_env("JAVA_OPTS",
+                  "-Darcadedb.server.rootPassword=playwithdata "
+                  "-Darcadedb.server.defaultDatabases=beer[root]{import:" + BEER_DATASET_URL + "} "
+                  "-Darcadedb.server.plugins=PostgresProtocolPlugin,GremlinServerPlugin,PrometheusMetricsPlugin"))
 
 
 def get_connection_params(container):
@@ -47,39 +48,14 @@ def get_connection_params(container):
     }
 
 
-def wait_for_http_endpoint(container, path, port, expected_status, timeout=60):
-    """
-    Wait for an HTTP endpoint to return the expected status code.
-
-    Args:
-        path: The HTTP path to check
-        port: The port to connect to
-        expected_status: The expected HTTP status code
-        timeout: Maximum time to wait in seconds
-    """
-    host = container.get_container_host_ip()
-    url = f"http://{host}:{container.get_exposed_port(port)}{path}"
-
-    start_time = time.time()
-    while time.time() - start_time < timeout:
-        try:
-            response = requests.get(url, timeout=2)
-            if response.status_code == expected_status:
-                return True
-
-        except (requests.exceptions.ConnectionError,
-                requests.exceptions.Timeout) as e:
-            pass
-
-        sleep(1)
-    raise TimeoutError(f"Container didn't respond with status {expected_status} at {url} within {timeout} seconds")
-
-
 @pytest.fixture(scope="module", autouse=True)
 def setup(request):
     arcadedb.start()
-    # wait_for_logs(arcadedb, "started", 60)
-    wait_for_http_endpoint(arcadedb, "/api/v1/ready", 2480, 204, 10)
+    try:
+        wait_until_ready(arcadedb)
+        yield
+    finally:
+        arcadedb.stop()
 
 
 def test_psycopg2_basic_queries():

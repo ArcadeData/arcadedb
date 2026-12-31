@@ -56,10 +56,10 @@ class StatementAcknowledgementCensusTest {
     // every schema change (DDLStatement): its row describes the change (issue #11312)
     for (final String ddl : List.of("AlterDatabaseStatement", "AlterGraphAnalyticalViewStatement",
         "AlterMaterializedViewStatement", "AlterPropertyStatement", "AlterTimeSeriesTypeStatement", "AlterTypeStatement",
-        "CompactIndexStatement", "CompactTimeSeriesTypeStatement", "CreateBucketStatement", "CreateContinuousAggregateStatement",
+        "CompactIndexStatement", "CompactTimeSeriesTypeStatement", "CreateBucketStatement", "CreateContinuousAggregateStatement", "CreateDatabaseLinkStatement",
         "CreateDocumentTypeStatement", "CreateEdgeTypeStatement", "CreateGraphAnalyticalViewStatement", "CreateIndexStatement",
         "CreateMaterializedViewStatement", "CreatePropertyStatement", "CreateTimeSeriesTypeStatement", "CreateTriggerStatement",
-        "CreateVertexTypeStatement", "DropBucketStatement", "DropContinuousAggregateStatement", "DropGraphAnalyticalViewStatement",
+        "CreateVertexTypeStatement", "DropBucketStatement", "DropContinuousAggregateStatement", "DropDatabaseLinkStatement", "DropGraphAnalyticalViewStatement",
         "DropIndexStatement", "DropMaterializedViewStatement", "DropPropertyStatement", "DropTriggerStatement", "DropTypeStatement",
         "RebuildGraphAnalyticalViewStatement", "RebuildIndexStatement", "RebuildTypeStatement", "RefreshContinuousAggregateStatement",
         "RefreshMaterializedViewStatement", "TruncateBucketStatement", "TruncateTypeStatement"))
@@ -80,7 +80,7 @@ class StatementAcknowledgementCensusTest {
     for (final String rows : List.of("SelectStatement", "SelectWithoutTargetStatement", "MatchStatement", "TraverseStatement",
         "ExplainStatement", "ProfileStatement", "FindReferencesStatement", "CheckDatabaseStatement", "AlignDatabaseStatement",
         "BackupDatabaseStatement", "ExportDatabaseStatement", "ImportDatabaseStatement", "MoveVertexStatement", "ExpressionStatement",
-        "ReturnStatement", "BreakStatement", "IfStatement", "ForEachBlock", "WhileBlock", "Statement"))
+        "ReturnStatement", "BreakStatement", "IfStatement", "ForEachBlock", "WhileBlock", "Statement", "EmptyStatement"))
       VERDICTS.put(rows, false);
   }
 

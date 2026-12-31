@@ -229,7 +229,7 @@ class SQLFunctionArgumentRegressionTest {
       final String sql = "SELECT `vector.sparseCreate`(" + indices + ", " + values + (dimensions != null ? ", " + dimensions : "")
           + ") AS v";
       try (final ResultSet rs = database.query("sql", sql)) {
-        return rs.next().getProperty("v");
+        return SparseVector.of(rs.next().getProperty("v"));
       }
     }
 

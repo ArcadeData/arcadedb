@@ -20,7 +20,6 @@ package com.arcadedb.query.facet;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.BrokenChunkChainException;
@@ -255,7 +254,7 @@ public final class FacetPatcher {
           dictionaries[f] = empty;
         }
       }
-      manager = ((LocalDatabase) db.getEmbedded()).getColumnarIndexManager();
+      manager = db.getColumnarIndexManager();
     }
 
     /**
