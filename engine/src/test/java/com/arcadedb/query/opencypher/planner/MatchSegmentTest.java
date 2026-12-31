@@ -112,6 +112,12 @@ class MatchSegmentTest extends TestHelper {
             List.of(segment(1, 1, 1, Set.of(), LegacyRoute.RANGE_FROM_THE_INPUT_ROW))),//
         Arguments.of("UNWIND ['a'] AS p MATCH (n:A) WHERE n.id STARTS WITH p RETURN n",
             List.of(segment(1, 1, 1, Set.of(), LegacyRoute.RANGE_FROM_THE_INPUT_ROW))),//
+        // the line of a LOAD CSV belongs to the input row, though no variable names it; a later clause may read it
+        Arguments.of("LOAD CSV FROM 'f' AS x MATCH (n:A {id: linenumber()}) RETURN n",
+            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.LINE_OF_A_CSV))),//
+        Arguments.of("LOAD CSV FROM 'f' AS x MATCH (n:A) WHERE FILE() = 'f' RETURN n",
+            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.LINE_OF_A_CSV))),//
+        Arguments.of("LOAD CSV FROM 'f' AS x MATCH (n:A {id: x[0]}) RETURN linenumber()", List.of(segment(1, 1, 1, Set.of(), null))),//
         Arguments.of("UNWIND [1] AS x MATCH (n:A) WHERE n.id > 3 RETURN n", List.of(segment(1, 1, 1, Set.of(), null))),//
         Arguments.of("UNWIND [1] AS x MATCH (n:B) WHERE n.id > x RETURN n", List.of(segment(1, 1, 1, Set.of(), null))),//
         // nor one on a node a relationship of the input row binds

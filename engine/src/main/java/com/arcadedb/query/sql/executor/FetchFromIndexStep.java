@@ -568,7 +568,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         return;
       final Object[] converted;
       try {
-        converted = index.convertLookupKeys(recordKeys);
+        converted = index.convertWrittenKeys(recordKeys);
       } catch (final IllegalArgumentException e) {
         // a value of the record the key type cannot read is not indexed under any key, so it matches none
         LogManager.instance().log(this, Level.FINE, "Indexed values %s cannot be read as a key of the index", e, Arrays.toString(recordKeys));

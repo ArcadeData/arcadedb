@@ -576,7 +576,7 @@ public class DocumentIndexer {
   }
 
   /**
-   * The tuples as the index stores them: converted to its key types and folded where it folds ({@link IndexInternal#convertLookupKeys}),
+   * The tuples as the index stores them: converted to its key types and folded where it folds ({@link IndexInternal#convertWrittenKeys}),
    * with a DECIMAL in one scale ({@link BinaryComparator#canonicalizeForByteEquality(Object[])}), so two tuples the index reads as one
    * key compare equal. A tuple the index cannot convert is kept as it is: its put is refused as before.
    */
@@ -587,7 +587,7 @@ public class DocumentIndexer {
     for (final Object[] tuple : tuples) {
       Object[] key;
       try {
-        key = BinaryComparator.canonicalizeForByteEquality(internal.convertLookupKeys(tuple));
+        key = BinaryComparator.canonicalizeForByteEquality(internal.convertWrittenKeys(tuple));
       } catch (final IllegalArgumentException e) {
         key = tuple;
       }

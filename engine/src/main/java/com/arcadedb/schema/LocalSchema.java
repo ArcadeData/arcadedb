@@ -87,6 +87,7 @@ import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexFactory;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.SubMillisKeys;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.columnar.ColumnarIndex;
 import com.arcadedb.index.columnar.ColumnarIndexFactoryHandler;
@@ -1179,6 +1180,17 @@ public class LocalSchema implements Schema {
     // maps the load built are safely published rather than handed over through a plain field (PR #8001 review).
     final SchemaState previous = published;
     final Set<RecordEventsRegistry> listenersKept = pairWithReplaced(superseded, previous.bucketId2TypeMap(), publishedTypes);
+    final Map<LocalDocumentType, Map<Integer, LocalDocumentType>> splitTypes = findSplitTypes(superseded, previous.bucketId2TypeMap(),
+        publishedTypes);
+    final Map<LocalDocumentType, LocalDocumentType> pairedWithSplit = new IdentityHashMap<>();
+    if (!splitTypes.isEmpty())
+      for (final LocalDocumentType type : publishedTypes.values())
+        for (final LocalDocumentType split : splitTypes.keySet())
+          if (type != split && type.isPairedWith(split)) {
+            pairedWithSplit.put(split, type);
+            type.startIncarnation();
+            break;
+          }
     // Before the swap, so that no commit reads a changed declaration without its sequence...
     final boolean declarationsChanged = takeDeclarationSequences(superseded, publishedTypes);
     // Nothing fails from here to the swap. The writes ask this map whether any trigger listens at all: it must say so before
@@ -1192,6 +1204,8 @@ public class LocalSchema implements Schema {
     if (superseded != null) {
       for (final LocalDocumentType type : publishedTypes.values())
         type.markCurrent();
+      for (final Map.Entry<LocalDocumentType, Map<Integer, LocalDocumentType>> split : splitTypes.entrySet())
+        split.getKey().markSplit(split.getValue(), pairedWithSplit.get(split.getKey()));
       for (final LocalDocumentType type : superseded.values())
         if (publishedTypes.get(type.getName()) != type)
           type.markSuperseded();
@@ -1300,6 +1314,48 @@ public class LocalSchema implements Schema {
       }
     }
     return kept;
+  }
+
+  /**
+   * The types of the previous generation the load cannot tell what became of, each with the types that have its buckets now (issue
+   * #16348): no type has both its name and a bucket of it, and one that can be the renamed type has some of its buckets, not all.
+   * Called once the types are paired and before they are published.
+   */
+  private static Map<LocalDocumentType, Map<Integer, LocalDocumentType>> findSplitTypes(final Map<String, LocalDocumentType> previousTypes,
+      final Map<Integer, LocalDocumentType> previousOwners, final Map<String, LocalDocumentType> newTypes) {
+    if (previousTypes == null || previousTypes.isEmpty())
+      return Collections.emptyMap();
+
+    Map<LocalDocumentType, Map<Integer, LocalDocumentType>> splitTypes = null;
+    for (final LocalDocumentType type : newTypes.values()) {
+      if (isSameType(previousTypes.get(type.getName()), type))
+        continue;
+      for (final Integer bucketId : type.getBucketIds(false)) {
+        final LocalDocumentType owner = previousOwners.get(bucketId);
+        if (owner == null || type.getBucketIds(false).containsAll(owner.getBucketIds(false)) || isSameType(owner,
+            newTypes.get(owner.getName())))
+          continue;
+        if (splitTypes == null)
+          splitTypes = new IdentityHashMap<>();
+        splitTypes.put(owner, new HashMap<>());
+      }
+    }
+    if (splitTypes == null)
+      return Collections.emptyMap();
+
+    for (final LocalDocumentType type : newTypes.values())
+      for (final Integer bucketId : type.getBucketIds(false)) {
+        final Map<Integer, LocalDocumentType> byBucket = splitTypes.get(previousOwners.get(bucketId));
+        if (byBucket != null)
+          byBucket.put(bucketId, type);
+      }
+    return splitTypes;
+  }
+
+  /** Whether the two, either of which can be null, are of one name and have a bucket in common. */
+  private static boolean isSameType(final LocalDocumentType previous, final LocalDocumentType type) {
+    return previous != null && type != null && previous.getName().equals(type.getName()) && !Collections.disjoint(
+        previous.getBucketIds(false), type.getBucketIds(false));
   }
 
   private boolean hasAnyBucket(final List<Integer> bucketIds) {
@@ -10670,6 +10726,8 @@ public class LocalSchema implements Schema {
         .withMetadata(metadata);
 
     final IndexInternal index = indexFactory.createIndex(builder);
+    // The type's own index only: it is the one the new bucket index joins, not the one of a super type
+    SubMillisKeys.choose(index, propIndex != null ? propIndex : type.getIndexByProperties(Arrays.asList(propertyNames), indexType), database);
 
     // Copy collation settings from builder metadata to the index
     if (metadata != null && metadata.collations != null)

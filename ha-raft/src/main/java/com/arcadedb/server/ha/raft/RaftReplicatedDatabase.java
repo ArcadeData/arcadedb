@@ -798,6 +798,16 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     return raft != null && raft.canWriteDownsampledGranularity();
   }
 
+  /**
+   * Only once every peer has advertised that it keeps the digits (issue #16367). Asked once per index created, and asked now rather than
+   * read from the cache: a "no" that is no longer true would leave the index with cut keys until its next rebuild.
+   */
+  @Override
+  public boolean canKeepSubMillisKeys() {
+    final RaftHAServer raft = raftHAServer;
+    return raft != null && raft.peersMissingCapabilityNow(PeerCapabilities.SUB_MILLIS_KEYS).isEmpty();
+  }
+
   /** Whether a {@code recordFileChanges} session of this database has begun and its outcome is not settled yet. */
   boolean isSchemaSessionInFlight() {
     return schemaSessions.inFlight() > 0;

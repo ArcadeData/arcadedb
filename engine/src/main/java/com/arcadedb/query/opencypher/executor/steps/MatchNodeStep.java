@@ -35,6 +35,7 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.LoadCSVRowContext;
 import com.arcadedb.query.opencypher.executor.DistinctKeySeek;
 import com.arcadedb.query.opencypher.executor.PartitionPruning;
 import com.arcadedb.query.opencypher.executor.RidTextKeys;
@@ -1452,7 +1453,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         final CypherReferencedVariables referenced = CypherReferencedVariables.of(element);
         if (referenced.referencesAny(List.of(variable)))
           return;
-        rowIndependent &= referenced.getNames().isEmpty();
+        rowIndependent &= referenced.getNames().isEmpty() && !LoadCSVRowContext.isReadBy(element);
       }
       seeks.add(new InListSeek(in, property.getPropertyName(), rowIndependent));
     } else if (expr instanceof LogicalExpression logical && logical.getOperator() == LogicalExpression.Operator.AND) {

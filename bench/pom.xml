@@ -33,6 +33,9 @@
         <!-- Nothing here is published to Maven Central, so no SBOM is built for it. -->
         <cyclonedx.skip>true</cyclonedx.skip>
         <allowIncompleteProjects>true</allowIncompleteProjects>
+        <!-- No coverage report: this is the benchmark harness, it ships in no distribution and its workloads run for real
+             in the nightly performance runs. Its unit tests still run in CI. -->
+        <jacoco.skip>true</jacoco.skip>
         <postgresql.version>42.7.15</postgresql.version>
         <!-- The Neo4j driver (neo4j-java-driver 6.3.0) brings Netty 4.2.17.Final, which has CVE-2026-89044 (HTTP request
              smuggling in the Transfer-Encoding handling, fixed in 4.2.21.Final), and reactor-core 3.7.19, which has

@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.function.CypherFunctionRegistry;
+import com.arcadedb.query.opencypher.LoadCSVRowContext;
 import com.arcadedb.query.opencypher.ast.ChainedPropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.CollectExpression;
@@ -55,9 +56,9 @@ import java.util.Set;
  * <p>
  * A value qualifies when it reads no variable and gives the same answer for every row of the statement: a literal, a parameter, a
  * field of a parameter ({@code $d.u}, {@code $d['u']}, {@code $ids[0]}), and any deterministic function, arithmetic, list or map of
- * those ({@code toLower($name)}, {@code date($day)}). It does not when it reads a variable ({@code other.key}: only a row binds it),
- * reads the graph (a pattern, a subquery: the statement may be writing what it reads), calls a function that answers differently on
- * each call ({@code rand()}) or aggregates.
+ * those ({@code toLower($name)}, {@code date($day)}). It does not when it reads a variable ({@code other.key}: only a row binds it)
+ * or the line of a LOAD CSV ({@code linenumber()}), reads the graph (a pattern, a subquery: the statement may be writing what it
+ * reads), calls a function that answers differently on each call ({@code rand()}) or aggregates.
  * <p>
  * Two degrees: {@link #isRowIndependent} is every such value, which the relationship seek takes (it unwraps the Cypher temporal
  * values itself); {@link #isParameterDerived} is the part of it the node seeks take, what the caller passed: a literal, a parameter
@@ -183,7 +184,7 @@ public final class RowIndependentValues {
     final CypherReferencedVariables referenced = CypherReferencedVariables.of(expression);
     if (!referenced.isComplete() || !referenced.getNames().isEmpty())
       return false;
-    return isDeterministic(expression);
+    return isDeterministic(expression) && !LoadCSVRowContext.isReadBy(expression);
   }
 
   /**

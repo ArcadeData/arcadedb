@@ -195,7 +195,7 @@ final class LSMTreeIndexLegacyKeys {
     index.getDatabase().getIndexer().forEachIndexKey(index, document, keys -> {
       if (!holds[0])
         try {
-          holds[0] = sameKey(index, index.convertLookupKeys(keys), convertedKeys);
+          holds[0] = sameKey(index, index.convertWrittenKeys(keys), convertedKeys);
         } catch (final IllegalArgumentException e) {
           // a value the key type cannot read holds no key here
         }
@@ -218,7 +218,7 @@ final class LSMTreeIndexLegacyKeys {
     index.getDatabase().getIndexer().forEachIndexKey(index, document, keys -> {
       if (legacyKeys[0] == null)
         try {
-          if (sameKey(index, index.convertLookupKeys(keys), convertedKeys))
+          if (sameKey(index, index.convertWrittenKeys(keys), convertedKeys))
             legacyKeys[0] = index.mutable.legacyKeys(keys, convertedKeys);
         } catch (final IllegalArgumentException e) {
           // a value the key type cannot read holds no key here

@@ -1126,6 +1126,12 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   }
 
   @Override
+  public Object[] convertWrittenKeys(final Object[] keys) {
+    checkIsValid();
+    return getFirstUnderlyingIndex().convertWrittenKeys(keys);
+  }
+
+  @Override
   public byte[] getBinaryKeyTypes() {
     checkIsValid();
     return getFirstUnderlyingIndex().getBinaryKeyTypes();

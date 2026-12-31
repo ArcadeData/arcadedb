@@ -200,6 +200,17 @@ public final class PeerCapabilities {
   public static final String DERIVED_TOKEN_CHECK = "derived-token-check";
 
   /**
+   * This node reads the {@code subMillisKeys} marker of an index entry of the schema, and keeps every digit of the DATETIME_MICROS and
+   * DATETIME_NANOS keys of an index that carries it (issues #16039 and #16367).
+   * <p>
+   * Not a Raft section: with {@code arcadedb.dateTimeImplementation} set to a {@code Date} or a {@code Calendar}, a build that predates
+   * the marker cuts every such key it writes or looks up to milliseconds, and any node can commit. So under those settings an index is
+   * created with the cut keys while any peer has not advertised this token, or its pages would hold both forms. Withholding costs what
+   * the cut keys always cost, until a {@code REBUILD INDEX} once every peer is upgraded.
+   */
+  public static final String SUB_MILLIS_KEYS = "sub-millis-keys";
+
+  /**
    * Everything this build can decode. Immutable, and deliberately a whitelist written out by hand rather than
    * derived from anything: a capability is a promise about the wire format, and the only thing that can make it
    * true is a human having checked that the decoder is present.
@@ -207,7 +218,7 @@ public final class PeerCapabilities {
   public static final Set<String> LOCAL = Set.of(SCHEMA_DELTA, SECURITY_PRECONDITION, SECURITY_GROUPS_ENTRY,
       SECURITY_API_TOKENS_ENTRY, TX_PREPARED_AT_INDEX, SCHEMA_FILE_RENAMES, DATABASE_CONFIGURATION_ENTRY,
       TX_FULLTEXT_CORPUS_DELTAS, FIXED_WIDTH_FLOAT_ARRAYS, RESTORE_FENCE, TS_DOWNSAMPLED_GRANULARITY,
-      SECURITY_BACKUP_PERMISSION, DATABASE_LINKS, DERIVED_TOKEN_CHECK);
+      SECURITY_BACKUP_PERMISSION, DATABASE_LINKS, DERIVED_TOKEN_CHECK, SUB_MILLIS_KEYS);
 
   private PeerCapabilities() {
     // utility class

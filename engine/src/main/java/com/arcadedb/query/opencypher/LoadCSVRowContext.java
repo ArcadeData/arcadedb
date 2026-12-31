@@ -18,6 +18,10 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.query.opencypher.ast.ClauseEntry;
+import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
+import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -56,6 +60,30 @@ public final class LoadCSVRowContext {
 
   private LoadCSVRowContext() {
     // utility class
+  }
+
+  /** Whether {@code expression} calls {@code file()} or {@code linenumber()}: it depends on the row then, though it names no variable. */
+  public static boolean isReadBy(final Expression expression) {
+    final Detector detector = new Detector();
+    CypherExpressionWalker.walk(expression, detector);
+    return detector.found;
+  }
+
+  /** {@link #isReadBy(Expression)}, for a clause. */
+  public static boolean isReadBy(final ClauseEntry clause) {
+    final Detector detector = new Detector();
+    CypherExpressionWalker.walk(clause, detector);
+    return detector.found;
+  }
+
+  private static final class Detector implements CypherExpressionWalker.Visitor {
+    private boolean found;
+
+    @Override
+    public void visit(final Expression node) {
+      found |= node instanceof FunctionCallExpression call
+          && ("linenumber".equalsIgnoreCase(call.getFunctionName()) || "file".equalsIgnoreCase(call.getFunctionName()));
+    }
   }
 
   /**

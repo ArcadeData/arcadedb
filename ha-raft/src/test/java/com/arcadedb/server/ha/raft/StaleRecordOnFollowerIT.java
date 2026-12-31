@@ -29,6 +29,9 @@ import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.security.ServerSecurity;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -174,6 +177,55 @@ class StaleRecordOnFollowerIT extends BaseRaftHATest {
       for (final String property : new String[] { "declared", "undeclared" })
         assertThat(stored.getEmbedded(property).getTypeName()).as(property).isEqualTo(TYPE + "Emb2");
     });
+  }
+
+  /** Refused on every server, where a follower took the record for one of the type that got the bucket (issue #16348). */
+  @Test
+  @Timeout(240)
+  void aRecordWhoseBucketWentToAnotherTypeIsRefused() throws Exception {
+    createRecords();
+    onLeader("CREATE VERTEX TYPE " + TYPE + "Other BUCKETS 1");
+    final Document onFollower = load();
+    final Document onTheLeader = leaderDb.lookupByRID(vertex, true).asDocument();
+    final String bucket = leaderDb.getSchema().getBucketById(vertex.getBucketId()).getName();
+    final JSONObject groups = grantTypeToEveryGroup();
+    try {
+      onLeader("ALTER TYPE " + TYPE + " BUCKET -" + bucket, "ALTER TYPE " + TYPE + "Other BUCKET +" + bucket);
+    } finally {
+      for (final String name : groups.keySet())
+        leaderSecurity().saveGroupClusterWide("*", name, groups.getJSONObject(name));
+    }
+
+    final String refusal = "refusing to dispatch it to the listeners of the wrong type";
+    assertThat(catchThrowable(() -> leaderDb.transaction(() -> onTheLeader.modify().set("n", 6).save(), false, 1)))
+        .hasStackTraceContaining(refusal);
+    assertThat(catchThrowable(() -> followerDb.transaction(() -> onFollower.modify().set("n", 6).save(), false, 1)))
+        .hasStackTraceContaining(refusal);
+    assertThat(catchThrowable(() -> followerDb.transaction(onFollower::delete, false, 1))).hasStackTraceContaining(refusal);
+
+    followerDb.transaction(() -> load().modify().set("n", 7).save(), false, 1);
+    onEveryServer(db -> {
+      final Document stored = db.lookupByRID(vertex, true).asDocument();
+      assertThat(stored.getTypeName()).isEqualTo(TYPE + "Other");
+      assertThat(stored.getInteger("n")).isEqualTo(7);
+    });
+  }
+
+  /** A server detaches a bucket that holds records only from a type no group restricts. Returns the groups as they were. */
+  private JSONObject grantTypeToEveryGroup() {
+    final JSONObject groups = leaderSecurity().groupsToJSON().getJSONObject("databases").getJSONObject("*").getJSONObject("groups").copy();
+    for (final String name : groups.keySet()) {
+      final JSONObject group = groups.getJSONObject(name).copy();
+      final JSONObject types = group.getJSONObject("types", new JSONObject());
+      types.put(TYPE, new JSONObject().put("access",
+          new JSONArray().put("createRecord").put("readRecord").put("updateRecord").put("deleteRecord")));
+      leaderSecurity().saveGroupClusterWide("*", name, group.put("types", types));
+    }
+    return groups;
+  }
+
+  private ServerSecurity leaderSecurity() {
+    return getServer(requireLeaderIndex()).getSecurity();
   }
 
   private static void write(final String event, final Document loaded, final MutableDocument created) {
