@@ -45,10 +45,10 @@ import java.util.Set;
  * constraint stays legal, yet it can no longer take any update, and the planners trust MANDATORY + NOTNULL to mean "an
  * index on the property holds every record", so such a record silently vanishes from an index-ordered read.
  * <p>
- * Each check reads the whole type, polymorphically, and stops at the first offender, naming its RID. Best effort: not
- * atomic with the schema change (CREATE PROPERTY creates the property first and drops it again if the scan refuses it, so for that
- * window concurrent writers already see the new constraints), so a writer racing the DDL can still slip a record in, and the Java schema API
- * ({@code Property.setMandatory()}) is not guarded at all.
+ * Each check reads the whole type, polymorphically, and stops at the first offender, naming its RID. CREATE
+ * PROPERTY and ALTER PROPERTY run it under the write lock that publishes the declaration, so no transaction commits between the two, and
+ * the records of a transaction still open, which only its own thread can read, are checked by its commit ({@link PendingRecordsCheck},
+ * issue #14770). The Java schema API ({@code Property.setMandatory()}) does not check the records already committed.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -413,7 +413,7 @@ public final class ExistingRecordsCheck {
     return refused + ": record " + document.getIdentity() + " violates it, " + reason + ". " + remedy;
   }
 
-  private static ValidationException.Kind kindOf(final DocumentValidator.ExistenceConstraint unmet) {
+  static ValidationException.Kind kindOf(final DocumentValidator.ExistenceConstraint unmet) {
     return unmet == DocumentValidator.ExistenceConstraint.MANDATORY ? ValidationException.Kind.MANDATORY : ValidationException.Kind.NOT_NULL;
   }
 }

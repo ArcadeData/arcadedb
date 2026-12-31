@@ -63,6 +63,7 @@ function appearanceOf(style) {
     [
       "function saveGraphTypeStyles() {}",
       extractFn(utilsSrc, "escapeHtml"),
+      extractFn(utilsSrc, "ownProperty"),
       extractFn(widgetSrc, "getOrCreateStyleTypeAttrib"),
       extractFn(editorSrc, "renderGraphAppearanceSection"),
       extractFn(editorSrc, "renderColorSelect"),

@@ -31,6 +31,7 @@ import com.arcadedb.exception.PageSnapshotException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.DatabaseIdleCloser.KeepOpen;
 import com.arcadedb.server.LeaderForwardContext;
 import com.arcadedb.server.PeerRequest;
@@ -59,7 +60,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.logging.Level;
-import java.util.regex.Pattern;
 import java.util.zip.CRC32;
 
 /**
@@ -107,8 +107,6 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
    * are read from, or {@code null} on the flush-suspension fallback.
    */
   static volatile Consumer<PageSnapshot> whileChecksummingForTesting;
-  /** Valid database name: alphanumeric, underscore, hyphen, dot. No path traversal sequences. */
-  static final         Pattern VALID_DATABASE_NAME     = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_\\-.]*");
 
   private final RaftHAPlugin    plugin;
   /**
@@ -145,6 +143,23 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
     peerQueryExecutor.shutdownNow();
   }
 
+  /**
+   * Whether the server accepts {@code databaseName} as the name of a database: the rule of every HA endpoint that reads a name
+   * from its path (verify, resync, accept-copy), which is the server's own ({@link ArcadeDBServer#checkDatabaseNameIsValid}) and
+   * no stricter one (issue #15643). A rule of their own refused the names the server lets a database be created under (a space,
+   * a {@code #}, a {@code ;}, a {@code %}, a letter outside ASCII), so such a database replicated and could not be verified,
+   * resynced or accepted. What is still refused is what the server refuses everywhere: an empty name, a path separator, a
+   * {@code ..}, a null byte, a {@code *}, and a name that resolves outside the databases directory.
+   */
+  static boolean isServedDatabaseName(final ArcadeDBServer server, final String databaseName) {
+    try {
+      server.checkDatabaseNameIsValid(databaseName);
+      return true;
+    } catch (final IllegalArgumentException e) {
+      return false;
+    }
+  }
+
   @Override
   protected boolean mustExecuteOnWorkerThread() {
     return true;
@@ -161,17 +176,19 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
 
     // Extract database name from path: /api/v1/cluster/verify/{database}
     final String path = exchange.getRelativePath();
-    final String databaseName = (path.startsWith("/") ? path.substring(1) : path).trim();
+    // The name as it was sent, never trimmed: ' a' is not 'a' (issues #15630, #15643)
+    final String databaseName = path.startsWith("/") ? path.substring(1) : path;
 
     if (databaseName.isEmpty())
       return new ExecutionResponse(400, "{ \"error\" : \"Database name is required in path\"}");
 
-    if (!VALID_DATABASE_NAME.matcher(databaseName).matches())
+    final var server = httpServer.getServer();
+    if (!isServedDatabaseName(server, databaseName))
       return new ExecutionResponse(400, "{ \"error\" : \"Invalid database name\"}");
 
-    final var server = httpServer.getServer();
     if (!server.isDatabaseOpenOrIdle(databaseName))
-      return new ExecutionResponse(404, "{ \"error\" : \"Database '" + databaseName + "' not found\"}");
+      // Built as JSON: a name the server accepts can hold a quote
+      return new ExecutionResponse(404, new JSONObject().put("error", "Database '" + databaseName + "' not found").toString());
 
     // Compute local checksums with file type categorization
     final JSONObject localChecksums = new JSONObject();

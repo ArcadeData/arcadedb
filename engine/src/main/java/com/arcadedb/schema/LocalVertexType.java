@@ -47,7 +47,7 @@ public class LocalVertexType extends LocalDocumentType implements VertexType {
 
   @Override
   public MutableVertex newRecord() {
-    return schema.getDatabase().newVertex(name);
+    return schema.getDatabase().newVertex(getCurrent(null).name);
   }
 
   /**

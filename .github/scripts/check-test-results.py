@@ -53,6 +53,11 @@
 # @EnabledIf, @EnabledOnOs, @DisabledIf - which surefire records as disabled, not as aborted: that
 # is the opt-out, and it keeps the decision in the source where a reviewer sees it.
 #
+# So is an integration test run that did not complete (issue #16106). A test JVM that dies writes no TEST*.xml for the class it
+# was running, nor for the ones still to run, so the classes before it are all there is to read and they passed: a nightly
+# that stopped after 2 of 39 tests was green. Failsafe records the crash, and its own timeout, in failsafe-summary.xml.
+# Surefire writes no such file, so a crash of the unit tests is caught here only when no class completed.
+#
 # Usage:
 #   check-test-results.py surefire-reports            # unit tests
 #   check-test-results.py failsafe-reports            # integration tests
@@ -70,9 +75,16 @@ from xml.etree import ElementTree
 MAX_LISTED = 25
 
 
+# How many lines of a crash to repeat: the exception of the fork comes first and the one that killed it right after.
+MAX_CRASH_LINES = 4
+
+SUMMARY = "failsafe-summary.xml"
+
+
 def report_files(root, reports_dir):
-    """Every TEST*.xml written by surefire/failsafe under a directory named reports_dir."""
+    """(every TEST*.xml, every failsafe-summary.xml) written by surefire/failsafe under a directory named reports_dir."""
     found = []
+    summaries = []
     for current, directories, files in os.walk(root):
         # Nothing puts reports there, and walking them on a full build costs seconds.
         directories[:] = [d for d in directories if d not in (".git", "node_modules")]
@@ -81,7 +93,29 @@ def report_files(root, reports_dir):
         for name in files:
             if name.startswith("TEST") and name.endswith(".xml"):
                 found.append(Path(current) / name)
-    return sorted(found)
+            elif name == SUMMARY:
+                summaries.append(Path(current) / name)
+    return sorted(found), sorted(summaries)
+
+
+def incomplete_reason(path):
+    """Why the run of one failsafe-summary.xml did not complete, or None when it did."""
+    try:
+        root = ElementTree.parse(path).getroot()
+    except (ElementTree.ParseError, OSError):
+        return "the summary is unreadable"
+    message = (root.findtext("failureMessage") or "").strip()
+    if message:
+        lines = [line.strip() for line in message.splitlines()]
+        return "\n    ".join([line for line in lines if line and not line.startswith("at ")][:MAX_CRASH_LINES])
+    return "failsafe stopped it on its timeout" if root.get("timeout") == "true" else None
+
+
+def print_incomplete(incomplete, root):
+    for path, reason in incomplete[:MAX_LISTED]:
+        print("  %s: the test run did not complete: %s" % (path.relative_to(root), reason), file=sys.stderr)
+    if len(incomplete) > MAX_LISTED:
+        print("  ... and %d more" % (len(incomplete) - MAX_LISTED), file=sys.stderr)
 
 
 def suite_counts(path):
@@ -147,7 +181,8 @@ def main(arguments):
         sys.exit("usage: check-test-results.py <surefire-reports|failsafe-reports> [--root DIR]")
     reports_dir = positional[0]
 
-    files = report_files(root, reports_dir)
+    files, summaries = report_files(root, reports_dir)
+    incomplete = [(path, reason) for path, reason in ((path, incomplete_reason(path)) for path in summaries) if reason]
     if not files:
         print(
             "check-test-results: no %s/TEST*.xml under %s.\n"
@@ -155,6 +190,7 @@ def main(arguments):
             "Maven step above: a module that failed to compile leaves exactly this trace." % (reports_dir, root),
             file=sys.stderr,
         )
+        print_incomplete(incomplete, root)
         return 1
 
     tests = failures = errors = skipped = aborted = 0
@@ -197,10 +233,11 @@ def main(arguments):
         if len(aborting) > MAX_LISTED:
             print("  ... and %d more" % (len(aborting) - MAX_LISTED))
 
-    if not failed and not broken and not all_aborted:
+    if not failed and not broken and not all_aborted and not incomplete:
         return 0
 
     print("", file=sys.stderr)
+    print_incomplete(incomplete, root)
     for path, suite_failures, suite_errors in failed[:MAX_LISTED]:
         print("  %s: %d failure(s), %d error(s)" % (path.relative_to(root), suite_failures, suite_errors), file=sys.stderr)
     if len(failed) > MAX_LISTED:

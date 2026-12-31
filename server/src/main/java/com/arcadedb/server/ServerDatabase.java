@@ -25,6 +25,8 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentCallback;
 import com.arcadedb.database.DocumentIndexer;
 import com.arcadedb.database.EmbeddedModifier;
+import com.arcadedb.database.GlobalVariableStore;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.MutableEmbeddedDocument;
@@ -81,7 +83,6 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentMap;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
@@ -220,6 +221,16 @@ public class ServerDatabase implements DatabaseInternal {
   @Override
   public GraphBatch.Builder batch() {
     return current().batch();
+  }
+
+  @Override
+  public LinkedCommit.Replication getLinkedCommitReplication() {
+    return current().getLinkedCommitReplication();
+  }
+
+  @Override
+  public void checkDatabaseLinksCanBeCreated() {
+    current().checkDatabaseLinksCanBeCreated();
   }
 
   @Override
@@ -836,6 +847,16 @@ public class ServerDatabase implements DatabaseInternal {
   }
 
   @Override
+  public boolean limitsSchemaDocumentSize() {
+    return current().limitsSchemaDocumentSize();
+  }
+
+  @Override
+  public String refuseSchemaDocumentSize(final long size, final long growth, final long sizeBefore, final boolean publishes) {
+    return current().refuseSchemaDocumentSize(size, growth, sizeBefore, publishes);
+  }
+
+  @Override
   public void checkFileRenamesCanBePublished() {
     current().checkFileRenamesCanBePublished();
   }
@@ -964,7 +985,7 @@ public class ServerDatabase implements DatabaseInternal {
   }
 
   @Override
-  public ConcurrentMap<String, Object> getGlobalVariableStore() {
+  public GlobalVariableStore getGlobalVariableStore() {
     return current().getGlobalVariableStore();
   }
 

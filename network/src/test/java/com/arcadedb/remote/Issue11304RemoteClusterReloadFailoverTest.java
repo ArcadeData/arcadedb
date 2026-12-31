@@ -257,6 +257,7 @@ class Issue11304RemoteClusterReloadFailoverTest {
     replica.answer(cluster(replica.address(), ""));
     lastReplica.answer(cluster(lastReplica.address(), ""));
     client = connect(original);
+    final int askedOnConnect = original.requestsTo(SERVER_ROUTE);
 
     Thread.currentThread().interrupt();
     try {
@@ -265,6 +266,9 @@ class Issue11304RemoteClusterReloadFailoverTest {
     } finally {
       Thread.interrupted();
     }
+    // Issue #16002: an interrupted thread sends nothing, not even to the first candidate
+    assertThat(original.requestsTo(SERVER_ROUTE)).isEqualTo(askedOnConnect);
+    assertThat(replica.requestsTo(SERVER_ROUTE)).isZero();
     assertThat(lastReplica.requestsTo(SERVER_ROUTE)).isZero();
   }
 

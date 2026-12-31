@@ -23,6 +23,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -412,7 +413,7 @@ class SqlIndexSelectionTest extends TestHelper {
   /**
    * A MATCH after an UNWIND seeks per row from the same equality predicates as a MATCH of a parameter: the negated inequality has to
    * be one of them there too, or the same statement scans the label once per row. The optimizer plans it as an index nested loop
-   * join (#15778); behind a CALL subquery it stays on {@code MatchNodeStep}, which must read it the same way.
+   * join (#15778); behind {@link LegacySteps#FIRST_CLAUSE} it stays on {@code MatchNodeStep}, which must read it the same way.
    */
   @Test
   @SuppressWarnings("unchecked")
@@ -420,7 +421,7 @@ class SqlIndexSelectionTest extends TestHelper {
     createReversedComparisonData();
     final Map<String, Object> params = Map.of("ks", List.of(5, 1999, 2000, 7));
     // the prefix, and what its plan shows: the optimizer, or the steps a CALL subquery in front keeps
-    final String[][] routes = { { "", "OPTIMIZED MATCH" }, { "CALL { RETURN 1 AS one } ", "MATCH NODE" } };
+    final String[][] routes = { { "", "OPTIMIZED MATCH" }, { LegacySteps.FIRST_CLAUSE, "MATCH NODE" } };
     for (final String[] route : routes) {
       final String equality = route[0] + "UNWIND $ks AS k MATCH (n:V) WHERE n.id = k RETURN n.id AS id";
       final String equalityProfile = profile(equality, params);

@@ -23,6 +23,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.PeerRequest;
+import com.arcadedb.server.http.HttpAuthSessionManager;
 import com.arcadedb.server.http.handler.LeaderDial;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
@@ -33,6 +34,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -104,16 +106,27 @@ final class PeerAuthSessionQuery {
   }
 
   /**
-   * Tells every other peer of the configured group to drop its copy of {@code token}. All peers are dialled at
-   * once and the call returns when they have answered or {@code timeoutMs} has passed, whichever is first: a
-   * peer that is down must not hold a logout hostage, and it drops the copy on its own at the next renewal.
+   * Revokes {@code token} on the node that issued it, then tells every other peer to drop its copy.
+   * <p>
+   * The issuer is asked first and its answer counts, since the session lives there. The other peers are best effort: all are dialled at once and the wait ends when they have
+   * answered or {@code timeoutMs} has passed, whichever is first - a peer that is down must not hold a logout hostage,
+   * and it drops the copy on its own at the next renewal with the issuer.
+   *
+   * @return {@code false} when another current member issued the token and did not answer with a 2xx. A token this node
+   * issued, or one whose issuer is not a member any more, needs no confirmation
    */
-  static void revokeEverywhere(final RaftHAServer raft, final String token, final long timeoutMs) {
+  static boolean revokeEverywhere(final RaftHAServer raft, final String token, final long timeoutMs) {
+    final String issuerName = HttpAuthSessionManager.issuerOf(token);
+    RaftPeerId issuer = issuerName != null ? raft.resolvePeerIdByServerName(issuerName) : null;
+    if (issuer != null && (issuer.equals(raft.getLocalPeerId()) || !mayBeMember(raft, issuer)))
+      issuer = null;
+    final boolean confirmed = issuer == null || revokeOnIssuer(raft, issuer, token, timeoutMs);
+
     final List<CompletableFuture<HttpResponse<Void>>> pending = new ArrayList<>();
     // EVERY KNOWN PEER: A PEER THAT JOINED AT RUNTIME HOLDS A COPY TOO, AND THE SERVER LIST DOES NOT NAME IT (issue #10861)
     for (final RaftPeer peer : raft.knownPeers()) {
       final RaftPeerId peerId = peer.getId();
-      if (peerId.equals(raft.getLocalPeerId()))
+      if (peerId.equals(raft.getLocalPeerId()) || peerId.equals(issuer))
         continue;
       final PeerDialAddress dial = PeerDialAddress.resolve(raft, peerId, "holder of an authentication session copy");
       if (dial.refused()) {
@@ -130,7 +143,7 @@ final class PeerAuthSessionQuery {
       }
     }
     if (pending.isEmpty())
-      return;
+      return confirmed;
     try {
       CompletableFuture.allOf(pending.toArray(new CompletableFuture[0])).get(timeoutMs, TimeUnit.MILLISECONDS);
     } catch (final InterruptedException e) {
@@ -147,6 +160,42 @@ final class PeerAuthSessionQuery {
       for (final CompletableFuture<HttpResponse<Void>> send : pending)
         send.cancel(true);
     }
+    return confirmed;
+  }
+
+  /** {@code false} only when the committed configuration can be read and does not hold {@code peerId}. */
+  private static boolean mayBeMember(final RaftHAServer raft, final RaftPeerId peerId) {
+    final Collection<RaftPeer> committed = raft.getCommittedPeersOrNull();
+    if (committed == null)
+      return true;
+    for (final RaftPeer peer : committed)
+      if (peer.getId().equals(peerId))
+        return true;
+    return false;
+  }
+
+  /** @return {@code true} when the issuer answered with a 2xx that it dropped the session */
+  private static boolean revokeOnIssuer(final RaftHAServer raft, final RaftPeerId issuer, final String token,
+      final long timeoutMs) {
+    final PeerDialAddress dial = PeerDialAddress.resolve(raft, issuer, "issuer of the authentication token");
+    String failure = dial.refusal();
+    if (!dial.refused())
+      try {
+        final HttpRequest request = request(raft, dial, token, "revoke", timeoutMs);
+        final int status = LeaderDial.sendBounded(client(raft, request), request, HttpResponse.BodyHandlers.discarding(),
+            timeoutMs).statusCode();
+        if (status / 100 == 2)
+          return true;
+        failure = "HTTP " + status;
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        failure = "interrupted";
+      } catch (final IOException e) {
+        failure = e.getMessage();
+      }
+    LogManager.instance().log(PeerAuthSessionQuery.class, Level.WARNING,
+        "Node %s did not confirm the logout of an authentication session it issued: %s", issuer, failure);
+    return false;
   }
 
   private static HttpRequest request(final RaftHAServer raft, final PeerDialAddress dial, final String token,

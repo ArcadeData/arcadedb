@@ -37,6 +37,8 @@ import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.InlineProperties;
+import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.InExpression;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
@@ -47,6 +49,7 @@ import com.arcadedb.query.opencypher.executor.RidTextKeys;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.SchemaIndexes;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
+import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.temporal.CypherDate;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
@@ -55,6 +58,10 @@ import com.arcadedb.query.opencypher.temporal.CypherTime;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
+import com.arcadedb.query.sql.executor.OrderedIndexRange;
+import com.arcadedb.query.sql.executor.ParallelRecordScan;
+import com.arcadedb.query.sql.executor.PhysicalOrderRidFetcher;
+import com.arcadedb.query.sql.executor.QueryHelper;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -64,6 +71,7 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
+import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.ArrayDeque;
@@ -117,6 +125,12 @@ import java.util.Set;
  * Since issue #15858, in a statement that writes a column of an index it seeks, the entries of every key of every type are read
  * before the first row is passed on, or the statement would meet again the entries it moved ahead of the walk and never meet the ones
  * it moved behind it.
+ * <p>
+ * Since issue #15654 a seek may be the range a comparison or a {@code STARTS WITH} puts on the leading column of the index, read in
+ * the order of its keys: when that is the order the statement asks for, the plan has no sort above and a LIMIT stops the walk. An edge is
+ * then served at the position of the key it holds only, whatever commits land during the walk ({@link OrderedIndexRange}, issue #16288).
+ * Where the order cannot show, the entries of the range are read first and either the edges are loaded in physical order or, when they are
+ * most of the type, a scan of it answers ({@link #giveWayToAScan}).
  */
 public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   /** One seek per relationship type of the pattern, walked in order. */
@@ -141,6 +155,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   // FetchFromIndexStep). A prefix seek opens a live range cursor over the ordered index, so unlike the
   // full-key lookup (which returns an already-drained collection) it can hold LSM resources across pulls.
   private IndexCursor cursor;
+  /** What a range read in the order the statement asks for is read by, in place of {@link #cursor}. */
+  private OrderedIndexRange orderedRange;
 
   /** What each type's seek found, read before the first row, see {@link #readsEntriesFirst}: emptied as the walk reaches each type. */
   private final Deque<ReadFirstSeek>    readFirst = new ArrayDeque<>();
@@ -162,12 +178,24 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   /** Told when an execution reads a type in place of its seek, by the plan operator that reports it; null for none. */
   private Runnable typeScanListener;
 
+  /** The WHERE conjuncts that read only the relationship, decided on each edge before its endpoints are bound; null for none. */
+  private BooleanExpression               relationshipFilter;
+  /** The scan the ranges give way to when they hold most of the types; null when the edges are served in the order of the seeks. */
+  private MatchEdgeByTypeScanStep.Pattern wideRangeScan;
+  /** Whether it was decided how to serve the ranges, by {@link #typeScan}, by {@link #fetcher} or, with none, by their cursors. */
+  private boolean                         rangesDecided;
+  private MatchEdgeByTypeScanStep         typeScan;
+  private PhysicalOrderRidFetcher         fetcher;
+
   // Read-only empty row used to evaluate the (row-independent) key value expressions - literals,
   // parameters and functions such as date('...'). Mirrors MatchNodeStep.EMPTY_RESULT.
   private static final Result EMPTY_RESULT = new ResultInternal(Collections.emptyMap());
 
   /** What the plan says of a seek that read its relationship type instead (issue #13966). */
-  public static final String TYPE_SCAN_NOTE = " [read by a scan of the type: the computed IN list is longer than the type]";
+  public static final String TYPE_SCAN_NOTE       = " [read by a scan of the type: the computed IN list is longer than the type]";
+  /** The same for a range (issue #15654). */
+  public static final String TYPE_SCAN_RANGE_NOTE =
+      " [read by a scan of the type: the range holds most of it, or no key of the index bounds it]";
 
   /**
    * @param seeks                  one per relationship type, see {@link EdgeIndexSeedPlanner#planSeeks}
@@ -181,7 +209,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       final Map<String, Object> relationshipProperties, final CommandContext context) {
     super(context);
     for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks)
-      if (seek.propertyNames().length != seek.keyValues().length)
+      if (!seek.isRange() && seek.propertyNames().length != seek.keyValues().length)
         throw new IllegalArgumentException("One key value per covered index column is required");
     this.seeks = seeks;
     this.direction = direction;
@@ -216,6 +244,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       private boolean        widened;
       private List<Object[]> seekKeys  = Collections.emptyList();
       private int            seekIndex = 0;
+      /** The bounds of the current range seek until its cursor is opened, null otherwise. */
+      private NodeIndexRangeScan.KeyBounds range;
       /** Whether the edges of the type are read in place of the seek, whose keys would outnumber them (issue #13966). */
       private boolean                          scanType;
       /** What the current seek reads from: the cursor of its current key, or the scan of its type. */
@@ -224,6 +254,10 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       private Set<RID>       seen;
       /** Whether the walk serves {@link #readFirst} rather than opening its cursors as it goes. */
       private boolean        entriesReadFirst;
+      /** The rows of the scan of the types the ranges gave way to, null when they did not. */
+      private ResultSet      scanRows;
+      /** The row the last edge {@link #relationshipFilter} rejected was bound to, for the next one. */
+      private ResultInternal rejected;
 
       @Override
       public boolean hasNext() {
@@ -248,6 +282,20 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
           seek = seeks.get(typeIndex);
           index = indexOf(seek);
           keyTypes = index instanceof IndexInternal internal ? internal.getKeyTypes() : null;
+          range = null;
+          if (seek.isRange()) {
+            seekKeys = Collections.emptyList();
+            seen = null;
+            range = resolveRange(seek, orderedIndexOf(seek, index));
+            if (range == null)
+              continue;
+            scanType = isUnbounded(range) && seek.rangeOrder() == EdgeIndexSeedPlanner.RangeOrder.ANY && propertyWrites.isReadOnly();
+            if (scanType) {
+              range = null;
+              reportTypeScan();
+            }
+            return true;
+          }
           seekKeys = resolveSeekKeys(seek.keyValues(), ridTextKeyTypes(seek, keyTypes), seek.edgeType());
           seekIndex = 0;
           if (seekKeys == null) {
@@ -256,16 +304,14 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
             seekKeys = Collections.emptyList();
             seen = null;
             scanType = true;
-            answeredByTypeScan = true;
-            if (typeScanListener != null)
-              typeScanListener.run();
+            reportTypeScan();
             return true;
           }
           scanType = false;
           wholeKey = !seekKeys.isEmpty() && seekKeys.getFirst().length == index.getPropertyNames().size();
           widened = false;
           for (final Object[] key : seekKeys)
-            if (FloatingKeyBound.hasLossyDecimal(keyTypes, key)) {
+            if (FloatingKeyBound.hasLooseSlot(keyTypes, key)) {
               widened = true;
               break;
             }
@@ -282,12 +328,28 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
         releaseCursor();
         if (entriesReadFirst)
           return nextReadFirstSeek();
-        // A scan is read to its end, then the next type's seek
+        // A scan or a range is read to its end, then the next type's seek
         if (seekIndex >= seekKeys.size() && !nextTypeSeek())
           return false;
         if (scanType) {
           source = scanOf(seek);
           scanType = false;
+          return true;
+        }
+        if (range != null && seek.rangeOrder() != EdgeIndexSeedPlanner.RangeOrder.ANY) {
+          final TypeIndex ordered = orderedIndexOf(seek, index);
+          orderedRange = new OrderedIndexRange(context.getDatabase(), ordered,
+              new OrderedIndexRange.Bounds(range.lower(), range.lowerInclusive(), range.upper(), range.upperInclusive()),
+              seek.rangeOrder() == EdgeIndexSeedPlanner.RangeOrder.ASCENDING, OrderedIndexRange.NullKeys.SKIPPED,
+              Labels.isInheritedIndex(ordered, seek.edgeType()) ? seek.edgeType() : null, guard);
+          range = null;
+          source = orderedRange;
+          return true;
+        }
+        if (range != null) {
+          cursor = openRange(seek, range);
+          range = null;
+          source = cursor;
           return true;
         }
 
@@ -322,6 +384,12 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
               // An update never changes the RID of a record, so the scan of a type meets each edge once whatever the statement writes
               scanType = false;
               readFirst.add(new ReadFirstSeek(seek, null, false));
+              continue;
+            }
+            if (range != null) {
+              readFirst.add(new ReadFirstSeek(seek, ReadFirstIndexCursor.ofEach(context, "MatchEdgeByIndex", List.of(range),
+                  bounds -> openRange(seek, bounds)), false));
+              range = null;
               continue;
             }
             final TypeIndex guardable = guardable();
@@ -361,16 +429,16 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
 
       /**
        * A key covering every index column identifies at most one entry per RID; a shorter one matches a contiguous range of the
-       * ordered index, which only the range cursor can walk. A DOUBLE or FLOAT value of a DECIMAL column is equal to every decimal
-       * that narrows to it, each held under a key of its own, so the keys from the decimal below to the one above are read, and the
+       * ordered index, which only the range cursor can walk. A DOUBLE or FLOAT value of a DECIMAL column, or a FLOAT one of a DOUBLE
+       * column, is equal to every key that narrows to it, so the keys from the one below to the one above are read, and the
        * inline map and the WHERE filter keep the equal ones (issue #14700). The index of a relationship seek is always an ordered one.
        */
       private IndexCursor openKeyCursor(final TypeIndex guardable, final Object[] key) {
-        final boolean widenKey = widened && FloatingKeyBound.hasLossyDecimal(keyTypes, key);
+        final boolean widenKey = widened && FloatingKeyBound.hasLooseSlot(keyTypes, key);
         if (wholeKey && !widenKey)
           return guardable != null ? guardable.getForQuery(key) : index.get(key);
-        final Object[] from = widenKey ? FloatingKeyBound.widenedDecimals(keyTypes, key, false) : key;
-        final Object[] to = widenKey ? FloatingKeyBound.widenedDecimals(keyTypes, key, true) : key;
+        final Object[] from = widenKey ? FloatingKeyBound.widenedKey(keyTypes, key, false) : key;
+        final Object[] to = widenKey ? FloatingKeyBound.widenedKey(keyTypes, key, true) : key;
         return guardable != null ?
             guardable.rangeForQuery(true, from, true, to, true) :
             ((RangeIndex) index).range(true, from, true, to, true);
@@ -383,7 +451,27 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
         if (!initialized) {
           initialized = true;
           requireReadable();
-          answeredByTypeScan = false;
+          if (wideRangeScan != null) {
+            decideHowToServeRanges(guard);
+            if (typeScan != null) {
+              scanRows = typeScan.syncPull(context, nRecords);
+            } else if (fetcher != null) {
+              // The edges of every type, checked against it when their entries were read
+              typeIndex = seeks.size();
+              source = fetchedRecords();
+            }
+          } else
+            answeredByTypeScan = false;
+        }
+
+        if (scanRows != null) {
+          while (buffer.size() < n && scanRows.hasNext())
+            buffer.add(scanRows.next());
+          finished = buffer.size() < n;
+          return;
+        }
+
+        if (source == null) {
           entriesReadFirst = readsEntriesFirst();
           if (entriesReadFirst)
             readEntriesFirst();
@@ -396,6 +484,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
         while (buffer.size() < n) {
           guard.check();
 
+          // an ordered range loads the record here
+          final long begin = context.isProfiling() ? System.nanoTime() : 0;
           if (!source.hasNext()) {
             if (!openNextCursor()) {
               finished = true;
@@ -404,12 +494,14 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
             continue;
           }
 
-          final long begin = context.isProfiling() ? System.nanoTime() : 0;
           try {
             if (context.isProfiling())
               rowCount++;
 
             final Identifiable identifiable = source.next();
+            // a range answers null at its tail when the keys left are all deleted
+            if (identifiable == null)
+              continue;
 
             // Set semantics over several seek keys: an edge reached through two of them is one answer.
             if (seen != null && !seen.add(identifiable.getIdentity()))
@@ -435,7 +527,9 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
             // type, while the record here is already loaded (the Edge cast above needs it), so the check is
             // one instanceOf on a type reference already in hand and a flag to skip it would cost more to
             // carry than to ignore.
-            if (!edge.getType().instanceOf(seek.edgeType()))
+            if (seek != null && !edge.getType().instanceOf(seek.edgeType()))
+              continue;
+            if (relationshipFilter != null && !passesRelationshipFilter(edge))
               continue;
 
             bindEdgeRows(edge, direction, sourceVariable, relationshipVariable, targetVariable, selfLoopOnly,
@@ -447,8 +541,17 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
         }
       }
 
+      private boolean passesRelationshipFilter(final Edge edge) {
+        if (rejected == null || !rejected.rebindSingleProperty(relationshipVariable, edge)) {
+          rejected = new ResultInternal();
+          rejected.setProperty(relationshipVariable, edge);
+        }
+        return relationshipFilter.evaluate(rejected, context);
+      }
+
       @Override
       public void close() {
+        rejected = null;
         // A scan of the type a LIMIT stops early gives its read-ahead back to the pool now, as MatchNodeStep does
         if (source instanceof ScanPressureReporter reporter)
           reporter.releaseReadAhead();
@@ -461,6 +564,10 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   public void close() {
     releaseCursor();
     releaseReadFirst();
+    if (fetcher != null)
+      fetcher.close();
+    if (typeScan != null)
+      typeScan.close();
     super.close();
   }
 
@@ -541,6 +648,10 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     if (cursor != null) {
       cursor.close();
       cursor = null;
+    }
+    if (orderedRange != null) {
+      orderedRange.close();
+      orderedRange = null;
     }
   }
 
@@ -778,6 +889,234 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     this.typeScanListener = listener;
   }
 
+  private void reportTypeScan() {
+    answeredByTypeScan = true;
+    if (typeScanListener != null)
+      typeScanListener.run();
+  }
+
+  /** What the plan says when {@code seeks} read their relationship types instead. */
+  public static String typeScanNote(final List<EdgeIndexSeedPlanner.TypeSeek> seeks) {
+    for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks)
+      if (!seek.isRange())
+        return TYPE_SCAN_NOTE;
+    return TYPE_SCAN_RANGE_NOTE;
+  }
+
+  /** Has the step decide {@code filter}, which reads only the relationship, on each edge before its endpoints are bound. */
+  public MatchEdgeByIndexStep filteredBy(final BooleanExpression filter) {
+    this.relationshipFilter = filter;
+    return this;
+  }
+
+  /**
+   * Has the step, whose seeks are all ranges, read their entries first and then load the edges in physical order, or give way to a
+   * scan of {@code pattern} when they are most of its types, as {@link NodeIndexRangeScan#setAdaptive} does for a label (issue
+   * #8333): the bounds are known only here, and a range of most of a type costs more read by the index, one random access at a time.
+   * Only for a statement that writes nothing and cannot show the order its rows come in.
+   */
+  public MatchEdgeByIndexStep giveWayToAScan(final MatchEdgeByTypeScanStep.Pattern pattern) {
+    this.wideRangeScan = pattern;
+    return this;
+  }
+
+  /**
+   * The parallel scan that answers this execution with {@code filters} evaluated in the workers too, for an aggregation that consumes
+   * its rows there ({@link ParallelRowSource}), or null when the rows of {@link #syncPull} answer it: they serve what was read here.
+   */
+  public ParallelRecordScan planParallelRows(final CommandContext context, final List<BooleanExpression> filters) {
+    if (wideRangeScan == null)
+      return null;
+    requireReadable();
+    decideHowToServeRanges(WorkGuard.forCommandDeadline(context));
+    return typeScan != null ? typeScan.planParallelRows(context, filters) : null;
+  }
+
+  private void decideHowToServeRanges(final WorkGuard guard) {
+    if (rangesDecided)
+      return;
+    rangesDecided = true;
+    answeredByTypeScan = false;
+
+    final Schema schema = context.getDatabase().getSchema();
+    final List<Integer> bucketIds = new ArrayList<>();
+    for (final String edgeType : wideRangeScan.edgeTypes())
+      bucketIds.addAll(schema.getType(edgeType).getBucketIds(true));
+    final int scanWorkers = MatchEdgeByTypeScanStep.parallelVariable(wideRangeScan) != null ?
+        ParallelRecordScan.plannedWorkers(context, bucketIds) : 1;
+    final long scanThreshold = PhysicalOrderRidFetcher.scanThreshold(context.getDatabase(), bucketIds, scanWorkers);
+    if (scanThreshold < 0)
+      // No record count to take the share of, or the choice is turned off
+      return;
+
+    final List<EdgeIndexSeedPlanner.TypeSeek> ranges = new ArrayList<>(seeks.size());
+    final List<NodeIndexRangeScan.KeyBounds> bounds = new ArrayList<>(seeks.size());
+    for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks) {
+      final NodeIndexRangeScan.KeyBounds resolved = resolveRange(seek, orderedIndexOf(seek, indexOf(seek)));
+      if (resolved == null)
+        continue;
+      if (isUnbounded(resolved)) {
+        serveByTypeScan();
+        return;
+      }
+      ranges.add(seek);
+      bounds.add(resolved);
+    }
+
+    fetcher = new PhysicalOrderRidFetcher(() -> new RangeEntries(ranges, bounds, guard), scanThreshold);
+    if (fetcher.start(guard) == PhysicalOrderRidFetcher.Outcome.SCAN) {
+      fetcher.close();
+      fetcher = null;
+      serveByTypeScan();
+    }
+  }
+
+  private void serveByTypeScan() {
+    typeScan = new MatchEdgeByTypeScanStep(wideRangeScan, relationshipProperties, relationshipFilter, context);
+    reportTypeScan();
+  }
+
+  /** One pass over the entries of the ranges, those of an inherited index that name an edge of another type left out unloaded. */
+  private final class RangeEntries implements PhysicalOrderRidFetcher.Source {
+    private final List<EdgeIndexSeedPlanner.TypeSeek> ranges;
+    private final List<NodeIndexRangeScan.KeyBounds>  bounds;
+    private final WorkGuard                           guard;
+    private       int                                 next;
+    private       IndexCursor                         entries;
+    private       String                              inheritedBy;
+    private       int                                 skipped;
+
+    private RangeEntries(final List<EdgeIndexSeedPlanner.TypeSeek> ranges, final List<NodeIndexRangeScan.KeyBounds> bounds,
+        final WorkGuard guard) {
+      this.ranges = ranges;
+      this.bounds = bounds;
+      this.guard = guard;
+    }
+
+    @Override
+    public Object next() {
+      final Schema schema = context.getDatabase().getSchema();
+      while (true) {
+        while (entries != null && entries.hasNext()) {
+          final Identifiable entry = entries.next();
+          if (entry != null && (inheritedBy == null || Labels.carriesLabel(schema, entry, inheritedBy)))
+            return entry.getIdentity();
+          // the fetcher checks the deadline on the entries it is given only
+          guard.checkPeriodically(skipped++);
+        }
+        close();
+        if (next == ranges.size())
+          return null;
+        final EdgeIndexSeedPlanner.TypeSeek range = ranges.get(next);
+        inheritedBy = Labels.isInheritedIndex(indexOf(range), range.edgeType()) ? range.edgeType() : null;
+        entries = openRange(range, bounds.get(next++));
+      }
+    }
+
+    @Override
+    public void close() {
+      if (entries != null) {
+        entries.close();
+        entries = null;
+      }
+    }
+  }
+
+  private Iterator<Identifiable> fetchedRecords() {
+    return new Iterator<>() {
+      private Object next = fetcher.nextRecord(context.getDatabase());
+
+      @Override
+      public boolean hasNext() {
+        return next != null;
+      }
+
+      @Override
+      public Identifiable next() {
+        if (next == null)
+          throw new NoSuchElementException();
+        final Identifiable record = (Identifiable) next;
+        next = fetcher.nextRecord(context.getDatabase());
+        return record;
+      }
+    };
+  }
+
+  private static TypeIndex orderedIndexOf(final EdgeIndexSeedPlanner.TypeSeek seek, final Index index) {
+    if (index instanceof TypeIndex typeIndex && typeIndex.supportsOrderedIterations())
+      return typeIndex;
+    throw new StaleIndexException(
+        "Index '" + seek.indexName() + "' on type '" + seek.edgeType() + "' cannot be read in key order now: re-plan the query");
+  }
+
+  /** Whether the range is every key of the index: no bound of it is one an index key is compared with. */
+  private static boolean isUnbounded(final NodeIndexRangeScan.KeyBounds bounds) {
+    return bounds.lower() == null && bounds.upper() == null;
+  }
+
+  /** Opens the walk of the keys between {@code bounds}, all but the null ones when there is none, in the order the seek asks for. */
+  private IndexCursor openRange(final EdgeIndexSeedPlanner.TypeSeek seek, final NodeIndexRangeScan.KeyBounds bounds) {
+    final TypeIndex index = orderedIndexOf(seek, indexOf(seek));
+    if (seek.rangeOrder() != EdgeIndexSeedPlanner.RangeOrder.DESCENDING)
+      return isUnbounded(bounds) ? index.iteratorForQuery(true, new Object[] { null }, false) :
+          NodeIndexRangeScan.openAscending(index, bounds);
+    return isUnbounded(bounds) ? index.iteratorForQuery(false) :
+        index.rangeForQuery(false, bounds.upper() != null ? new Object[] { bounds.upper() } : null, bounds.upperInclusive(),
+            bounds.lower() != null ? new Object[] { bounds.lower() } : null, bounds.lowerInclusive());
+  }
+
+  /**
+   * The bounds of a range seek, with the parameters of this execution. Every bound is a conjunct of the {@code WHERE}, which is
+   * evaluated above on each edge: one the keys of the index are not compared with (of another kind, an empty prefix) is left to it,
+   * and the edges read are a superset whichever of two bounds of a side is taken.
+   *
+   * @return the bounds, with neither side set when the whole index has to be read, or null when no edge satisfies them: a comparison
+   *     with null is true for none
+   */
+  private NodeIndexRangeScan.KeyBounds resolveRange(final EdgeIndexSeedPlanner.TypeSeek seek, final TypeIndex index) {
+    Object lower = null;
+    boolean lowerInclusive = false;
+    Object upper = null;
+    boolean upperInclusive = false;
+    for (final EdgeIndexSeedPlanner.RangeBoundExpr bound : seek.rangeBounds()) {
+      final Object value = coerceForIndexKey(evaluator.evaluate(bound.value(), EMPTY_RESULT, context));
+      if (value == null)
+        return null;
+      if (!NodeIndexRangeScan.isBoundOfKeyKind(index, value))
+        continue;
+      Object below = bound.lower() ? value : null;
+      Object above = bound.lower() ? null : value;
+      if (bound.prefix()) {
+        if (!(value instanceof String prefix) || prefix.isEmpty())
+          continue;
+        // [abc, abd), open above when no string comes after every one with the prefix
+        above = QueryHelper.prefixSuccessor(prefix);
+      }
+      if (below != null && isTighter(below, bound.inclusive(), lower, lowerInclusive, 1)) {
+        lower = below;
+        lowerInclusive = bound.inclusive();
+      }
+      final boolean aboveInclusive = bound.inclusive() && !bound.prefix();
+      if (above != null && isTighter(above, aboveInclusive, upper, upperInclusive, -1)) {
+        upper = above;
+        upperInclusive = aboveInclusive;
+      }
+    }
+    return NodeIndexRangeScan.keyBounds(index, lower, lowerInclusive, upper, upperInclusive);
+  }
+
+  /** Whether {@code value} bounds less than {@code current} on the side {@code sign} says: 1 for a lower bound, -1 for an upper one. */
+  private static boolean isTighter(final Object value, final boolean inclusive, final Object current, final boolean currentInclusive,
+      final int sign) {
+    if (current == null)
+      return true;
+    // Two temporals of different classes may not be comparable: the first one is as good
+    if (value.getClass() != current.getClass() && !(value instanceof Number && current instanceof Number))
+      return false;
+    final int compared = BinaryComparator.compareTo(value, current) * sign;
+    return compared > 0 || (compared == 0 && !inclusive && currentInclusive);
+  }
+
   private static void addValue(final Set<Object> values, final Object value) {
     if (value != null)
       values.add(value);
@@ -834,23 +1173,45 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       final List<String> wholeKey = SchemaIndexes.findPropertyNames(schema, seek.indexName());
       final List<String> indexKey = wholeKey != null ? wholeKey : List.of(seek.propertyNames());
       builder.append(" [index: ").append(seek.indexName()).append(" on ").append(String.join(",", indexKey)).append("]");
-      builder.append(" [key: ");
-      for (int i = 0; i < seek.propertyNames().length; i++) {
-        if (i > 0)
-          builder.append(", ");
-        builder.append(seek.propertyNames()[i]);
-        if (seek.keyValues()[i] instanceof InListValues inList) {
-          builder.append(" IN [");
-          for (int j = 0; j < inList.getValues().size(); j++) {
-            if (j > 0)
-              builder.append(", ");
-            builder.append(inList.getValues().get(j).getText());
-          }
-          builder.append("]");
-        } else
-          builder.append(" = ").append(((Expression) seek.keyValues()[i]).getText());
+      if (seek.isRange()) {
+        builder.append(" [range: ");
+        final String prop = seek.propertyNames()[0];
+        final List<EdgeIndexSeedPlanner.RangeBoundExpr> rangeBounds = seek.rangeBounds();
+        for (int i = 0; i < rangeBounds.size(); i++) {
+          if (i > 0)
+            builder.append(" AND ");
+          final EdgeIndexSeedPlanner.RangeBoundExpr b = rangeBounds.get(i);
+          builder.append(prop);
+          if (b.prefix())
+            builder.append(" STARTS WITH ");
+          else if (b.lower())
+            builder.append(b.inclusive() ? " >= " : " > ");
+          else
+            builder.append(b.inclusive() ? " <= " : " < ");
+          builder.append(b.value().getText());
+        }
+        builder.append("]");
+        if (seek.rangeOrder() != EdgeIndexSeedPlanner.RangeOrder.ANY)
+          builder.append(seek.rangeOrder() == EdgeIndexSeedPlanner.RangeOrder.ASCENDING ? " [in key order]" : " [in key order DESC]");
+      } else {
+        builder.append(" [key: ");
+        for (int i = 0; i < seek.propertyNames().length; i++) {
+          if (i > 0)
+            builder.append(", ");
+          builder.append(seek.propertyNames()[i]);
+          if (seek.keyValues()[i] instanceof InListValues inList) {
+            builder.append(" IN [");
+            for (int j = 0; j < inList.getValues().size(); j++) {
+              if (j > 0)
+                builder.append(", ");
+              builder.append(inList.getValues().get(j).getText());
+            }
+            builder.append("]");
+          } else
+            builder.append(" = ").append(((Expression) seek.keyValues()[i]).getText());
+        }
+        builder.append("]");
       }
-      builder.append("]");
     }
     return builder.toString();
   }
@@ -865,7 +1226,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     builder.append("  ".repeat(Math.max(0, depth * indent)));
     builder.append("+ ").append(describe(context.getDatabase().getSchema()));
     if (answeredByTypeScan)
-      builder.append(TYPE_SCAN_NOTE);
+      builder.append(typeScanNote(seeks));
     if (context.isProfiling()) {
       builder.append(" (").append(getCostFormatted());
       if (rowCount > 0)

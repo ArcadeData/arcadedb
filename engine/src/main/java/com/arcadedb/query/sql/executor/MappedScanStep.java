@@ -20,7 +20,6 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.BucketIterator;
-import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.utility.ScanPressureReporter;
 
@@ -68,10 +67,7 @@ final class MappedScanStep extends AbstractExecutionStep {
     // A filter that rejects every record scans the whole bucket inside one hasNext() (issue #6266)
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     if (iterator == null) {
-      if (fromPage > -1)
-        iterator = ((LocalBucket) context.getDatabase().getSchema().getBucketById(bucketId)).iterator(fromPage, toPage);
-      else
-        iterator = context.getDatabase().getSchema().getBucketById(bucketId).iterator();
+      iterator = RidPageRange.open(context.getDatabase().getSchema().getBucketById(bucketId), null, fromPage, toPage, false, context);
       mapper = mapperPerUnit.get();
     }
     final ParallelRecordScan.RowMapper mapper = this.mapper;

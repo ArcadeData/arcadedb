@@ -332,7 +332,7 @@ class CypherMatchPlanningRegressionTest {
 
       final String plan = profile(query);
       assertThat(plan).as(plan).doesNotContain("MATCH NODE (friend").contains("OPTIONAL MATCH");
-      assertThat(optionalSection(plan)).as(plan).contains("MATCH NODE (forum");
+      assertThat(optionalSection(plan)).as(plan).contains("InputRows(forum)");
 
       final List<String> rows = rows(query, "id", "postCount");
       assertThat(rows).isEqualTo(expectedPostCounts());
@@ -390,7 +390,7 @@ class CypherMatchPlanningRegressionTest {
           MATCH p = (friend)<-[:HAS_CREATOR]-(post)<-[:CONTAINER_OF]-(forum)
           RETURN post.id AS id, head(nodes(p)) = friend AND last(nodes(p)) = forum AND nodes(p)[1] = post AS ordered
           ORDER BY id""";
-      assertThat(profile(query)).contains("MATCH NODE (friend");
+      assertThat(profile(query)).contains("BindPath(p)").doesNotContain("MATCH NODE (friend");
       final List<String> rows = rows(query, "id", "ordered");
       assertThat(rows).hasSize(POSTS / (FORUMS - 1)).allMatch(row -> row.endsWith(":true"));
     }
@@ -494,13 +494,13 @@ class CypherMatchPlanningRegressionTest {
     // Regression: #13621
     @Test
     void aFirstNodeTheReversedChainCouldNotCheckOrALookupAnswersKeepsTheWrittenOrder() {
-      // dynamic labels on the first node are checked by its node step
+      // a label written as an expression is planned as the label is: the same rows, from either end
       final String dynamicLabel = """
           MATCH (p:Person {id: 3})
           WITH p
           MATCH (a:$('Person'))-[:KNOWS]->(b)-[:KNOWS]->(p)
           RETURN a.id AS a, b.id AS b""";
-      assertThat(profile(dynamicLabel)).contains("MATCH NODE (a");
+      assertThat(profile(dynamicLabel)).doesNotContain("MATCH NODE (a");
       assertThat(rows(dynamicLabel, "a", "b")).containsExactly("1:2");
 
       // an inline WHERE on the first node the planner lifts into a filter after the walk: reversed, same rows

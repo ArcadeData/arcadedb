@@ -34,17 +34,17 @@ import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
 import com.arcadedb.utility.Pair;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
-import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
+import org.assertj.core.data.Offset;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.AbstractSet;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -62,6 +62,30 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Search with a metadata prefilter (allow list, selective walk, approximate and grouped). Each nested class keeps the fixture of the regression test it was folded from.
  */
 class VectorPrefilterTest {
+  /** Two searches can compute one distance with different kernels, whose sums round differently: see {@link #assertSameAnswer}. */
+  private static final Offset<Float> ROUNDING = Offset.offset(1e-6f);
+
+  /**
+   * The same RIDs, rank by rank, at the same distances up to {@link #ROUNDING}. The JIT compiler can replace the code that scores a
+   * vector between the two searches a test compares, and the last digits of a distance change with it. For the same reason two rows
+   * whose distances differ by less than that can swap ranks, and only they can.
+   */
+  private static void assertSameAnswer(final List<Pair<RID, Float>> actual, final List<Pair<RID, Float>> expected, final String claim) {
+    assertThat(actual).as(claim).hasSameSizeAs(expected);
+    final Map<RID, Float> expectedDistances = new HashMap<>();
+    for (final Pair<RID, Float> row : expected)
+      expectedDistances.put(row.getFirst(), row.getSecond());
+    final Set<RID> seen = new HashSet<>();
+    for (int i = 0; i < expected.size(); i++) {
+      final RID rid = actual.get(i).getFirst();
+      final Float distance = actual.get(i).getSecond();
+      assertThat(seen.add(rid)).as("%s: %s is answered once", claim, rid).isTrue();
+      assertThat(expectedDistances).as(claim).containsKey(rid);
+      assertThat(distance).as("%s: distance of %s", claim, rid).isCloseTo(expectedDistances.get(rid), ROUNDING);
+      assertThat(expectedDistances.get(rid)).as("%s: %s at rank %d", claim, rid, i).isCloseTo(expected.get(i).getSecond(), ROUNDING);
+    }
+  }
+
   /**
    * Regression for #6502: vector prefilter regression.
    * <p>
@@ -122,9 +146,7 @@ class VectorPrefilterTest {
       database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, 0f);
       try {
         final List<Pair<RID, Float>> graphWalked = index.findNeighborsFromVector(query, K, -1, allowed);
-        assertThat(ridsIn(preFiltered)).as("the pre-filter plan must answer exactly what the graph walk answers")
-            .isEqualTo(ridsIn(graphWalked));
-        assertThat(distancesIn(preFiltered)).isEqualTo(distancesIn(graphWalked));
+        assertSameAnswer(preFiltered, graphWalked, "the pre-filter plan must answer exactly what the graph walk answers");
       } finally {
         database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
             GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY.getDefValue());
@@ -253,10 +275,7 @@ class VectorPrefilterTest {
           reference.add(candidate);
 
       assertThat(reference).as("the fixture has to leave something for the comparison to be about").hasSize(k);
-      assertThat(ridsIn(preFiltered))
-          .as("the closest k overall must survive truncation, not the closest k of either source alone")
-          .isEqualTo(ridsIn(reference));
-      assertThat(distancesIn(preFiltered)).isEqualTo(distancesIn(reference));
+      assertSameAnswer(preFiltered, reference, "the closest k overall must survive truncation, not the closest k of either source alone");
     }
 
     /**
@@ -298,7 +317,7 @@ class VectorPrefilterTest {
     }
 
     /**
-     * Direct coverage of {@link LSMVectorIndex#shortfallIsAllowListDriven}, the predicate that decides whether the
+     * Direct coverage of {@link VectorSearch#shortfallIsAllowListDriven}, the predicate that decides whether the
      * issue #3722 shortfall log line comes out at FINE (the allow-list itself made the shortfall unavoidable) or
      * WARNING (the graph may genuinely need attention). Exercised without a real degraded-graph fixture: JVector's
      * graph builder is not guaranteed to produce the same structure run to run, so pinning a specific log level on a
@@ -312,16 +331,16 @@ class VectorPrefilterTest {
       final RID b = new RID(1, 1);
       final RID c = new RID(1, 2);
 
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(Set.of(a, b), 5))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(Set.of(a, b), 5))
           .as("an allow-list narrower than expectedResults is what the pre-filter plan could not fully answer")
           .isTrue();
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(null, 5))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(null, 5))
           .as("no allow-list at all is the original issue #3722 degraded-graph case").isFalse();
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(Set.of(), 5))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(Set.of(), 5))
           .as("an empty allow-list means \"no filter\", not \"filter to nothing\"").isFalse();
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(Set.of(a, b, c), 3))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(Set.of(a, b, c), 3))
           .as("an allow-list at least as wide as expectedResults did not force the shortfall by itself").isFalse();
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(Set.of(a, b, c), 2))
+      assertThat(VectorSearch.shortfallIsAllowListDriven(Set.of(a, b, c), 2))
           .as("wider than expectedResults is the same case, comfortably so").isFalse();
     }
 
@@ -408,13 +427,6 @@ class VectorPrefilterTest {
       return rids;
     }
 
-    private static List<Float> distancesIn(final List<Pair<RID, Float>> results) {
-      final List<Float> distances = new ArrayList<>(results.size());
-      for (final Pair<RID, Float> r : results)
-        distances.add(r.getSecond());
-      return distances;
-    }
-
     private LSMVectorIndex vectorIndex() {
       final TypeIndex typeIndex = (TypeIndex) database.getSchema().getIndexByName("Doc[embedding]");
       return (LSMVectorIndex) typeIndex.getIndexesOnBuckets()[0];
@@ -490,13 +502,13 @@ class VectorPrefilterTest {
    * pathology as #6502, no pre-filter equivalent before this fix.
    * <p>
    * The fix scores an allow-list narrower than {@link GlobalConfiguration#VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY}
-   * directly against the PQ score function (via {@code LSMVectorIndex#preFilterApproximate}), never touching a raw
+   * directly against the PQ score function (via {@code VectorExactScan#preFilterApproximate}), never touching a raw
    * vector, so it stays zero-disk-I/O like the graph-walk path it replaces. Since the graph walk's own final score for
    * a node is that same PQ function (the reranker forwards to it - see {@code findNeighborsFromVectorApproximate}),
    * the two plans must agree exactly on both ranking and score for any candidate they can both reach.
    * <ul>
    *   <li>{@link #aNarrowAllowListTakesThePreFilterPlanAndMatchesTheGraphAnswer} - the plan switches on below the
-   *       threshold and answers exactly what the graph walk (forced by disabling the plan) answers.</li>
+   *       threshold and scores each row exactly as the graph walk (forced by disabling the plan) does.</li>
    *   <li>{@link #aWideAllowListStaysOnTheGraphWalk} - above the threshold the graph walk is still used.</li>
    *   <li>{@link #disablingThePlanViaZeroSelectivityAlwaysUsesTheGraphWalk} - the escape hatch still works.</li>
    *   <li>{@link #thePreFilterPlanSeesVectorsStillInTheDeltaBuffer} - a delta-buffered allowed vector is merged in.</li>
@@ -534,17 +546,30 @@ class VectorPrefilterTest {
       assertThat(index.getStats().get("preFilterSearches")).as("the narrow allow-list must take the pre-filter plan")
           .isEqualTo(preFilterBefore + 1);
       assertThat(preFiltered).hasSize(K);
+      final List<Pair<RID, Float>> everyAllowedRow = index.findNeighborsFromVectorApproximate(query, allowed.size(), allowed);
+      assertThat(everyAllowedRow).hasSize(allowed.size());
+      for (int i = 0; i < K; i++)
+        assertThat(preFiltered.get(i).getSecond()).as("distance at rank %d", i).isCloseTo(everyAllowedRow.get(i).getSecond(), ROUNDING);
 
       GlobalConfiguration.VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY.setValue(0f);
       try {
-        // The pre-filter plan scores every allowed vector; a filtered walk with a beam of K can step past one of only six
-        // allowed nodes and answer the next one instead. A beam as wide as the graph makes the walk reach all six, so the
-        // comparison is between the two plans' scoring, not the walk's recall. The scores are the same PQ function either way.
+        // The pre-filter plan scores every allowed vector, a walk only those it reaches, and the parallel build can leave a node
+        // that not even a beam as wide as the graph reaches (issue #15909). So the walk is held to the scoring, not to its
+        // recall: a row it answers has the score the pre-filter plan gives it, and it is never nearer, rank by rank.
         final List<Pair<RID, Float>> graphWalked = index.findNeighborsFromVectorApproximate(query, K, VERTICES, 0, allowed,
             WorkGuard.forCommandDeadline(null));
-        assertThat(ridsIn(preFiltered)).as("the pre-filter plan must answer exactly what the graph walk answers")
-            .isEqualTo(ridsIn(graphWalked));
-        assertThat(distancesIn(preFiltered)).isEqualTo(distancesIn(graphWalked));
+        assertThat(ridsIn(graphWalked)).hasSize(K).doesNotHaveDuplicates();
+
+        final Map<RID, Float> scoredByThePlan = new HashMap<>();
+        for (final Pair<RID, Float> row : everyAllowedRow)
+          scoredByThePlan.put(row.getFirst(), row.getSecond());
+        for (int i = 0; i < K; i++) {
+          final Pair<RID, Float> walked = graphWalked.get(i);
+          assertThat(walked.getSecond()).as("both plans must give row %s the same score", walked.getFirst())
+              .isCloseTo(scoredByThePlan.get(walked.getFirst()), ROUNDING);
+          assertThat(preFiltered.get(i).getSecond()).as("the pre-filter plan must not miss a row nearer than its rank %d", i)
+              .isLessThanOrEqualTo(walked.getSecond() + ROUNDING.value);
+        }
       } finally {
         GlobalConfiguration.VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY.reset();
       }
@@ -694,13 +719,6 @@ class VectorPrefilterTest {
       return rids;
     }
 
-    private static List<Float> distancesIn(final List<Pair<RID, Float>> results) {
-      final List<Float> distances = new ArrayList<>(results.size());
-      for (final Pair<RID, Float> r : results)
-        distances.add(r.getSecond());
-      return distances;
-    }
-
     private LSMVectorIndex vectorIndex() {
       final TypeIndex typeIndex = (TypeIndex) database.getSchema().getIndexByName("Doc[embedding]");
       return (LSMVectorIndex) typeIndex.getIndexesOnBuckets()[0];
@@ -725,7 +743,7 @@ class VectorPrefilterTest {
    * passes to fill groups that barely exist under the filter.
    * <p>
    * The fix scores an allow-list narrower than {@link GlobalConfiguration#VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY}
-   * directly (via {@code LSMVectorIndex#preFilterGrouped}) instead of walking the graph, applying the same
+   * directly (via {@code VectorGroupedSearch#preFilterGrouped}) instead of walking the graph, applying the same
    * {@code GroupAdmissionState} cap the graph-walk path applies to its own output. The tests below pin:
    * <ul>
    *   <li>{@link #aNarrowAllowListTakesThePreFilterPlanAndMatchesTheGraphAnswer} - the plan switches on below the
@@ -787,9 +805,7 @@ class VectorPrefilterTest {
       GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY.setValue(0f);
       try {
         final List<Pair<RID, Float>> graphWalked = grouped(query, 4, 2, allowed);
-        assertThat(ridsIn(preFiltered)).as("the pre-filter plan must answer exactly what the graph walk answers")
-            .isEqualTo(ridsIn(graphWalked));
-        assertThat(distancesIn(preFiltered)).isEqualTo(distancesIn(graphWalked));
+        assertSameAnswer(preFiltered, graphWalked, "the pre-filter plan must answer exactly what the graph walk answers");
       } finally {
         GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY.reset();
       }
@@ -955,20 +971,6 @@ class VectorPrefilterTest {
       }
     }
 
-    private static List<RID> ridsIn(final List<Pair<RID, Float>> results) {
-      final List<RID> rids = new ArrayList<>(results.size());
-      for (final Pair<RID, Float> r : results)
-        rids.add(r.getFirst());
-      return rids;
-    }
-
-    private static List<Float> distancesIn(final List<Pair<RID, Float>> results) {
-      final List<Float> distances = new ArrayList<>(results.size());
-      for (final Pair<RID, Float> r : results)
-        distances.add(r.getSecond());
-      return distances;
-    }
-
     private LSMVectorIndex vectorIndex() {
       final TypeIndex typeIndex = (TypeIndex) database.getSchema().getIndexByName("Doc[embedding]");
       return (LSMVectorIndex) typeIndex.getIndexesOnBuckets()[0];
@@ -1015,7 +1017,7 @@ class VectorPrefilterTest {
 
       assertThat(predicate).isInstanceOf(PredicateRidSet.class);
       assertThat(predicate.size()).as("the reason size cannot decide it").isEqualTo(Integer.MAX_VALUE);
-      assertThat(LSMVectorIndex.shortfallIsAllowListDriven(predicate, 5)).isTrue();
+      assertThat(VectorSearch.shortfallIsAllowListDriven(predicate, 5)).isTrue();
     }
   }
 
@@ -1265,10 +1267,7 @@ class VectorPrefilterTest {
           reference.add(candidate);
 
       assertThat(reference).as("the fixture has to leave something for the comparison to be about").hasSize(3);
-      assertThat(ridsIn(filtered)).as("the allow-list walk must return the same RIDs, in the same order")
-          .isEqualTo(ridsIn(reference));
-      assertThat(distancesIn(filtered)).as("and the same distances, computed from the same vectors")
-          .isEqualTo(distancesIn(reference));
+      assertSameAnswer(filtered, reference, "the allow-list walk must return the same RIDs, in the same order");
     }
 
     @Test
@@ -1292,8 +1291,7 @@ class VectorPrefilterTest {
           reference.add(candidate);
 
       assertThat(filtered).as("k caps the filtered answer exactly as it caps the full scan").hasSize(k);
-      assertThat(ridsIn(filtered)).isEqualTo(ridsIn(reference));
-      assertThat(distancesIn(filtered)).isEqualTo(distancesIn(reference));
+      assertSameAnswer(filtered, reference, "both plans must give the same answer");
     }
 
     /**
@@ -1543,10 +1541,7 @@ class VectorPrefilterTest {
     private void invokeBruteForceScan(final LSMVectorIndex index, final float[] query, final int k,
         final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final RandomAccessVectorValues vectors,
         final int[] ordinalMap) throws Exception {
-      final Method bruteForceScan = LSMVectorIndex.class.getDeclaredMethod("bruteForceScan", VectorFloat.class, int.class,
-          Set.class, List.class, RandomAccessVectorValues.class, int[].class);
-      bruteForceScan.setAccessible(true);
-      bruteForceScan.invoke(index, VTS.createFloatVector(query), k, allowedRIDs, results, vectors, ordinalMap);
+      index.exactScan().bruteForceScan(VTS.createFloatVector(query), k, allowedRIDs, results, vectors, ordinalMap);
     }
 
     /**
@@ -1589,13 +1584,6 @@ class VectorPrefilterTest {
       for (final Pair<RID, Float> r : results)
         rids.add(r.getFirst());
       return rids;
-    }
-
-    private static List<Float> distancesIn(final List<Pair<RID, Float>> results) {
-      final List<Float> distances = new ArrayList<>(results.size());
-      for (final Pair<RID, Float> r : results)
-        distances.add(r.getSecond());
-      return distances;
     }
 
     private LSMVectorIndex vectorIndex() {

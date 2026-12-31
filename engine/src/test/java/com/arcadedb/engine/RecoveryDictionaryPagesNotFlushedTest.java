@@ -27,6 +27,8 @@ import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -40,7 +42,9 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -243,5 +247,139 @@ class RecoveryDictionaryPagesNotFlushedTest {
     } finally {
       factory.close();
     }
+  }
+
+  /**
+   * Issue #16334: a power loss on a node of an HA cluster left the schema with its properties, the dictionary's page as it was
+   * created, with no name, and no WAL. The schema reload registered the names itself, in transactions of its own: the replicated log
+   * then skipped the pages that hold the real ids as superseded, records read back without their properties, and the copy passed for
+   * fresher than the cluster's. The names are left to the log, which gives every one its id back.
+   */
+  @Test
+  void aNodeOfAClusterLeavesTheNamesThePowerLossDroppedToTheReplicatedLog() throws Exception {
+    final DatabaseFactory factory = new DatabaseFactory(DB_PATH);
+    try {
+      final List<WALFile.WALTransaction> replicatedLog = powerLossAfterTheSchemaIsSaved(factory);
+
+      factory.setReplicatedNode(true);
+      final LocalDatabase reopened = (LocalDatabase) factory.open();
+      try {
+        final LocalSchema schema = reopened.getSchema().getEmbedded();
+        assertThat(schema.getType("Account").existsProperty("acctId")).as("the schema was saved").isTrue();
+        assertThat(schema.getPropertyNamesMissingFromDictionary()).containsExactly("acctId", "balance");
+        assertThat(schema.getType("Account").getProperty("acctId").getId()).isEqualTo(-1);
+        assertThat(schema.isDictionaryLostForExistingTypes()).as("the log holds the names, nothing is lost").isFalse();
+        assertThat(reopened.getLastTransactionId()).as("the open commits nothing of its own")
+            .isLessThan(replicatedLog.getFirst().txId);
+
+        // What the state machine does with the entries past its last checkpoint
+        for (final WALFile.WALTransaction tx : replicatedLog)
+          reopened.getTransactionManager().applyChanges(tx, Map.of(), false);
+
+        assertThat(schema.getPropertyNamesMissingFromDictionary()).isEmpty();
+        assertThat(schema.getDictionary().getIdByName("Account", false)).isZero();
+        assertThat(schema.getType("Account").getProperty("balance").getId()).isEqualTo(1);
+        assertThat(schema.getType("Account").getProperty("acctId").getId()).isEqualTo(2);
+        try (final ResultSet rs = reopened.query("sql", "SELECT acctId, balance FROM Account")) {
+          final Result row = rs.next();
+          assertThat(row.<Long>getProperty("acctId")).isEqualTo(7L);
+          assertThat(row.<Long>getProperty("balance")).isEqualTo(100L);
+          assertThat(rs.hasNext()).isFalse();
+        }
+
+        // The property that learnt its id from the log is the one a later load reads with it
+        final Property recovered = schema.getType("Account").getProperty("acctId");
+        schema.load(ComponentFile.MODE.READ_WRITE, true);
+        assertThat(schema.getType("Account").getProperty("acctId")).isNotSameAs(recovered).isEqualTo(recovered)
+            .hasSameHashCodeAs(recovered);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      factory.close();
+    }
+  }
+
+  /** Without a log to restore them, the first record that uses the names registers them. */
+  @Test
+  void aNodeOfAClusterRegistersALostNameWithTheFirstRecordThatUsesIt() throws Exception {
+    final DatabaseFactory factory = new DatabaseFactory(DB_PATH);
+    try {
+      powerLossAfterTheSchemaIsSaved(factory);
+
+      factory.setReplicatedNode(true);
+      final Database reopened = factory.open();
+      try {
+        reopened.transaction(() -> reopened.newDocument("Account").set("acctId", 9L, "balance", 5L).save());
+
+        assertThat(((DatabaseInternal) reopened).getSchema().getEmbedded().getPropertyNamesMissingFromDictionary()).isEmpty();
+        try (final ResultSet rs = reopened.query("sql", "SELECT acctId, balance FROM Account WHERE acctId = 9")) {
+          assertThat(rs.next().<Long>getProperty("balance")).isEqualTo(5L);
+        }
+
+        // Only the names of a schema that is read are left out: a declaration registers its own
+        assertThat(reopened.getSchema().getType("Account").createProperty("owner", String.class).getId()).isNotNegative();
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      factory.close();
+    }
+  }
+
+  /** A database that is not replicated has no log to wait for: its open registers the names, as before. */
+  @Test
+  void aStandaloneDatabaseStillRegistersTheNamesAtTheOpen() throws Exception {
+    final DatabaseFactory factory = new DatabaseFactory(DB_PATH);
+    try {
+      powerLossAfterTheSchemaIsSaved(factory);
+
+      final DatabaseInternal reopened = (DatabaseInternal) factory.open();
+      try {
+        assertThat(reopened.getSchema().getEmbedded().getPropertyNamesMissingFromDictionary()).isEmpty();
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      factory.close();
+    }
+  }
+
+  /**
+   * Leaves on disk what the power loss of issue #16334 did - schema.json with the type and its properties, every other file as it was
+   * before the type was created, the WAL gone - and answers the transactions the WAL held, which a node replays from the Raft log.
+   */
+  private static List<WALFile.WALTransaction> powerLossAfterTheSchemaIsSaved(final DatabaseFactory factory) throws Exception {
+    factory.create().close();
+    final DatabaseInternal db = (DatabaseInternal) factory.open();
+    final File dictionaryFile = db.getSchema().getEmbedded().getDictionary().getOSFile();
+    final byte[] nameless = Files.readAllBytes(dictionaryFile.toPath());
+
+    db.getConfiguration().setValue(GlobalConfiguration.TX_WAL_FLUSH, 2);
+    final DocumentType account = db.getSchema().createDocumentType("Account", 1);
+    account.createProperty("balance", Long.class);
+    account.createProperty("acctId", Long.class);
+    db.transaction(() -> db.newDocument("Account").set("acctId", 7L, "balance", 100L).save());
+    db.getPageManager().waitAllPagesOfDatabaseAreFlushed(db);
+    final File bucketFile = db.getFileManager().getFile(account.getBuckets(false).getFirst().getFileId()).getOSFile();
+    ((LocalDatabase) db).kill();
+    db.close();
+
+    final List<WALFile.WALTransaction> transactions = new ArrayList<>();
+    for (final File file : new File(DB_PATH).listFiles((dir, name) -> name.endsWith(".wal"))) {
+      final WALFile wal = new WALFile(file.getPath());
+      for (WALFile.WALTransaction tx = wal.getFirstTransaction(); tx != null; tx = wal.getTransaction(tx.endPositionInLog))
+        transactions.add(tx);
+      wal.close();
+      Files.delete(file.toPath());
+    }
+    transactions.sort(Comparator.comparingLong(tx -> tx.txId));
+    assertThat(transactions).as("the names and the row are in the log").hasSizeGreaterThanOrEqualTo(4);
+
+    Files.write(dictionaryFile.toPath(), nameless);
+    try (final RandomAccessFile raw = new RandomAccessFile(bucketFile, "rw")) {
+      raw.setLength(0);
+    }
+    return transactions;
   }
 }

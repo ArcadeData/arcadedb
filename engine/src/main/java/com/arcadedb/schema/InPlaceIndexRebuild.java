@@ -216,6 +216,9 @@ public final class InPlaceIndexRebuild {
       LogManager.instance().log(InPlaceIndexRebuild.class, Level.INFO, "Rebuilt index '%s': %d of %d bucket indexes (%,d entries so far)",
           typeIndex.getName(), i + 1, toRebuild, indexed.get());
     }
+    if (filledMissing)
+      // the files these bucket indexes replace, when it is a lost first page that left them out (issue #16253)
+      database.getSchema().getEmbedded().unavailableIndexReplaced(typeIndex);
     if (toRebuild > 0)
       strategy.afterTypeIndexRebuilt(database, typeIndex, filledMissing);
     if (typeIndex.isUnique() && onBuckets.length > 1 && toRebuild > 0)
@@ -324,7 +327,7 @@ public final class InPlaceIndexRebuild {
           }, false, maxAttempts, null, null);
         }
         return null;
-      });
+      }, () -> SchemaDocumentSize.ofIndex(typeIndex.getMetadata(), missing.size()));
     } finally {
       type.endIndexConstruction(propertyNames, family);
     }

@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Property;
@@ -732,9 +733,9 @@ class CypherIndexKeyTypeTest {
         "MATCH ()-[r:{E}]->() WHERE r.w <> {R} RETURN count(*) AS v => [39]",
         "OPTIONAL MATCH (p:{V}) WHERE p.id = {R} RETURN p.id AS v => [null]",
         "OPTIONAL MATCH (p:{V}) WHERE p.id IN [{R}, 2] RETURN p.id AS v => [2]",
-        "CALL { RETURN 1 AS one } MATCH (p:{V}) WHERE p.id = {R} RETURN p.id AS v => []",
-        "CALL { RETURN 1 AS one } MATCH (p:{V}) WHERE p.hd IN [{R}, 2] RETURN p.id AS v => [2]",
-        "CALL { RETURN 1 AS one } MATCH ()-[r:{E}]->() WHERE r.w IN [{R}, 2] RETURN r.w AS v => [2]",
+        LegacySteps.FIRST_CLAUSE + "MATCH (p:{V}) WHERE p.id = {R} RETURN p.id AS v => []",
+        LegacySteps.FIRST_CLAUSE + "MATCH (p:{V}) WHERE p.hd IN [{R}, 2] RETURN p.id AS v => [2]",
+        LegacySteps.FIRST_CLAUSE + "MATCH ()-[r:{E}]->() WHERE r.w IN [{R}, 2] RETURN r.w AS v => [2]",
         "UNWIND [{R}, 2] AS r MATCH (p:{V}) WHERE p.id = r RETURN p.id AS v => [2]",
         "UNWIND [{R}, 2] AS r MATCH (p:{V} {id: r}) RETURN p.id AS v => [2]",
         "UNWIND [{R}, 2] AS r MATCH (p:{V}) WHERE p.h = r RETURN p.id AS v => [2]",

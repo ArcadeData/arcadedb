@@ -18,14 +18,25 @@
  */
 package com.arcadedb.query.polyglot;
 
+import com.arcadedb.ContextConfiguration;
+import com.arcadedb.database.DataEncryption;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.RecordEvents;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.FileManager;
+import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.function.FunctionDefinition;
+import com.arcadedb.function.FunctionLibraryDefinition;
+import com.arcadedb.function.polyglot.PolyglotFunctionDefinition;
+import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.QueryEngineManager;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.security.SecurityUser;
@@ -86,6 +97,8 @@ public class GraalPolyglotEngine implements AutoCloseable {
 
   /** How long a termination waits for a guest program to unwind before giving up on it (issue #9689). */
   private static final Duration   TERMINATION_INTERRUPT_GRACE = Duration.ofSeconds(5);
+  /** How long after an interrupt that did not end the work the next one is sent. */
+  private static final long       DEADLINE_INTERRUPT_RETRY_MS = 200;
 
   /**
    * Host-access policy for scripts. It starts from {@link HostAccess#ALL} (so the bound {@code database} object's public
@@ -117,13 +130,21 @@ public class GraalPolyglotEngine implements AutoCloseable {
    * {@link Readable}, {@link Flushable}, {@link Closeable} and {@link AutoCloseable} declare themselves are denied, but
    * not their subtypes: a type that declares its own {@code close()} or {@code append()}, like a database, a result set or
    * a string builder, keeps it.
+   * <p>
+   * The configuration of the database, its record listeners and the internals of the transaction are for host code too: a setting is
+   * changed with {@code ALTER DATABASE}, an event is handled with a trigger, and a transaction is driven through the database. What a
+   * script passes as a callback is called while the call it is passed to runs, or as the user who ran the script: a type whose
+   * instances the database keeps and calls on its own later is not one a script can implement ({@link #notFromAScript}).
    */
-  private static final HostAccess SANDBOXED_HOST_ACCESS = HostAccess.newBuilder(HostAccess.ALL)//
+  private static final HostAccess SANDBOXED_HOST_ACCESS = notFromAScript(HostAccess.newBuilder(HostAccess.ALL)//
       .denyAccess(Class.class)//
       .denyAccess(ClassLoader.class)//
       .denyAccess(java.lang.reflect.AccessibleObject.class)//
       .denyAccess(java.lang.reflect.Member.class)//
       .denyAccess(DatabaseContext.DatabaseContextTL.class)//
+      .denyAccess(TransactionContext.class)//
+      .denyAccess(ContextConfiguration.class)//
+      .denyAccess(RecordEvents.class)//
       .denyAccess(SecurityDatabaseUser.class)//
       .denyAccess(SecurityUser.class)//
       // USERS BELONG TO THE SERVER, NOT TO THE DATABASE A SCRIPT WORKS WITH
@@ -164,8 +185,18 @@ public class GraalPolyglotEngine implements AutoCloseable {
       .denyAccess(AutoCloseable.class, false)//
       // A PROXY THAT STANDS FOR A JAVA OBJECT (THE RECORD OF A TRIGGER) REACHES A HOST METHOD AS THAT OBJECT, NEVER AS THE PROXY
       .targetTypeMapping(Value.class, Object.class, GraalPolyglotEngine::isHostBackedProxy,
-          GraalPolyglotEngine::hostObjectOfProxy, HostAccess.TargetMappingPrecedence.HIGHEST)//
-      .build();
+          GraalPolyglotEngine::hostObjectOfProxy, HostAccess.TargetMappingPrecedence.HIGHEST), //
+      FunctionLibraryDefinition.class, FunctionDefinition.class, PolyglotFunctionDefinition.class, DataEncryption.class,
+      GraphEngine.EdgeWriteListener.class).build();
+
+  /** Refuses to turn a value of a script into an instance of {@code types}. The instances the database hands to a script are accepted. */
+  private static HostAccess.Builder notFromAScript(final HostAccess.Builder builder, final Class<?>... types) {
+    for (final Class<?> type : types)
+      builder.targetTypeMapping(Value.class, type, value -> !value.isNull() && !value.isHostObject(), value -> {
+        throw new ClassCastException("A script cannot implement " + type.getSimpleName());
+      }, HostAccess.TargetMappingPrecedence.HIGHEST);
+    return builder;
+  }
 
   private static boolean isHostBackedProxy(final Value value) {
     return value.isProxyObject() && value.asProxyObject() instanceof HostBackedProxy;
@@ -452,6 +483,49 @@ public class GraalPolyglotEngine implements AutoCloseable {
     }
   }
 
+  /**
+   * {@link #runTerminable(RunningQuery, String, Work)} for work that also ends with the deadline of the statement it runs for: the
+   * context is interrupted once the deadline has passed, under the same rule, so only this work is ever hit. An interrupt that finds the
+   * work in host code may stop nothing, so it is repeated until the work returns.
+   * <p>
+   * The failure the interrupted work raises is reported as the check of the deadline reports it, see {@link WorkGuard#check()}.
+   *
+   * @param statement the statement the work runs for, or {@code null} for work no statement asked for, which has no deadline
+   */
+  public <T, E extends Exception> T runTerminable(final RunningQuery query, final String what, final CommandContext statement,
+      final Work<T, E> work) throws E {
+    final long deadline = statement != null ? statement.getCommandDeadline() : Long.MAX_VALUE;
+    if (deadline == Long.MAX_VALUE)
+      return runTerminable(query, what, work);
+
+    final WorkGuard guard = WorkGuard.forCommandDeadline(statement);
+    guard.check();
+
+    final DeadlineInterrupt interrupt = new DeadlineInterrupt(deadline);
+    ScriptDeadlineWatch.add(interrupt);
+    final T result;
+    try {
+      result = runTerminable(query, what, work);
+    } catch (final QueryTerminatedException e) {
+      throw e;
+    } catch (final Exception e) {
+      // Whatever the interrupted guest raised, the reason it stopped is the deadline
+      guard.check();
+      throw e;
+    } finally {
+      // Disarmed first: an interrupt puts the work back under watch for as long as it is armed
+      interrupt.disarm();
+      ScriptDeadlineWatch.remove(interrupt);
+      // The interruption of a context also interrupts a thread it finds in host code. The flag was meant for this work: left set, it
+      // would fail what the thread, which may be pooled, does next
+      if (interrupt.sent)
+        Thread.interrupted();
+    }
+    // Work that ended in host code, where the interrupt may stop nothing, is as late as the work it stopped
+    guard.check();
+    return result;
+  }
+
   /** Work run on the context, see {@link #runTerminable}. */
   @FunctionalInterface
   public interface Work<T, E extends Exception> {
@@ -459,8 +533,8 @@ public class GraalPolyglotEngine implements AutoCloseable {
   }
 
   /** Interrupts the context while the work it was armed for runs, never after. */
-  private final class TerminationInterrupt implements Runnable {
-    private boolean armed = true;
+  private class TerminationInterrupt implements Runnable {
+    protected boolean armed = true;
 
     /**
      * Never on the terminating thread: it may be a network I/O thread, and the interrupt waits for the guest to unwind.
@@ -471,15 +545,46 @@ public class GraalPolyglotEngine implements AutoCloseable {
       Thread.ofPlatform().daemon().name("ArcadeDB-ScriptTermination").start(this::interruptIfArmed);
     }
 
-    private synchronized void interruptIfArmed() {
+    protected synchronized void interruptIfArmed() {
       if (armed && !interrupt(TERMINATION_INTERRUPT_GRACE))
         LogManager.instance().log(this, Level.WARNING,
-            "A terminated script did not unwind within %s: it is blocked in a host call that cannot be interrupted",
+            "An interrupted script did not unwind within %s: it is blocked in a host call that cannot be interrupted",
             TERMINATION_INTERRUPT_GRACE);
     }
 
     synchronized void disarm() {
       armed = false;
+    }
+  }
+
+  /** The {@link TerminationInterrupt} of a deadline, which stays passed: it is sent again until the work returns. */
+  private final class DeadlineInterrupt extends TerminationInterrupt implements ScriptDeadlineWatch.Watched {
+    private volatile long    nextAttempt;
+    /** Written under the monitor, read by the thread of the work after {@link #disarm()}. */
+    private          boolean sent;
+
+    private DeadlineInterrupt(final long deadline) {
+      this.nextAttempt = deadline;
+    }
+
+    @Override
+    public long getDeadline() {
+      return nextAttempt;
+    }
+
+    @Override
+    public void expire() {
+      run();
+    }
+
+    @Override
+    protected synchronized void interruptIfArmed() {
+      if (!armed)
+        return;
+      sent = true;
+      super.interruptIfArmed();
+      nextAttempt = System.currentTimeMillis() + DEADLINE_INTERRUPT_RETRY_MS;
+      ScriptDeadlineWatch.add(this);
     }
   }
 

@@ -330,7 +330,7 @@ public class JSONImporterFormat implements FormatImporter {
           // rolls it back (issue #11208). In "abort" mode only every -commitEvery records: one commit per record made a
           // large array import dominated by the write-ahead log and the page flush, not by parsing (issue #12739).
           // A -commitEvery of zero or less has no batch to fill, so every record commits, as it did before.
-          if (ownsTransaction && (!batched || pendingRecords >= settings.commitEvery)) {
+          if (ownsTransaction && (!batched || pendingRecords >= settings.commitEvery || ImporterTransactions.isBatchLarge(ownTx[0]))) {
             ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
             if (batched) {
               committedRecords += pendingRecords;

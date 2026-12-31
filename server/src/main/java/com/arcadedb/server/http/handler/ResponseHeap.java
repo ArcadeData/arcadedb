@@ -19,12 +19,17 @@
 package com.arcadedb.server.http.handler;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.query.sql.executor.CommandTimeoutOverride;
 import com.arcadedb.query.sql.executor.HeapEstimator;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.serializer.JsonEncodingBudget;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import io.undertow.server.HttpServerExchange;
@@ -41,7 +46,10 @@ import io.undertow.server.HttpServerExchange;
  * <p>
  * What is added is the size of a value as it is held once; the response is held in several copies at its peak, so {@link #COPIES} times
  * that is charged. The charges reach the tracker in batches of {@link #FORWARD_BYTES}, and a response that stays below one never
- * creates it: a small response costs a walk of its rows and a comparison. Nothing is walked while the budget is disabled.
+ * creates it.
+ * <p>
+ * The rows are charged while they are serialized, through {@link #encodingBudget}. What is added already built
+ * ({@link #add(JSONObject)}) must not have been serialized through it, or it is charged twice.
  * <p>
  * Not thread-safe: one request is served by one thread. Whoever builds a response closes the heap when it is gone, with
  * try-with-resources; a response that is complete hands what it holds to the exchange ({@link #holdUntilSent}), which gives it back
@@ -62,6 +70,13 @@ public final class ResponseHeap implements AutoCloseable {
   private       QueryHeapTracker tracker;
   // what the response added and has not charged yet
   private       long             pending;
+  // when the statement whose response this is started, for the deadline its serialization shares with it
+  private       long             startedAt;
+  // created with the first row serialized through it
+  private       JsonEncodingBudget encodingBudget;
+  // created when a serialization is large enough to be checked
+  private       WorkGuard        guard;
+  private       Database         database;
 
   /**
    * @param operation what holds the response, as the refusal names it
@@ -69,11 +84,65 @@ public final class ResponseHeap implements AutoCloseable {
   public ResponseHeap(final String operation) {
     this.operation = operation;
     this.enabled = QueryHeapBudget.isEnabled();
+    this.startedAt = System.currentTimeMillis();
   }
 
   /** Whether the heap is charged at all: not while the budget is disabled. */
   public boolean isEnabled() {
     return enabled;
+  }
+
+  /**
+   * What the serializers count the rows of the response against while they build their JSON. It charges this heap, so what is
+   * serialized through it must not be added again; while the heap is disabled it applies its own fixed limit. A long serialization
+   * also stops when the running statement is terminated, or passes the {@code arcadedb.command.timeout} of the database, counted
+   * from {@link #beginStatement()}.
+   *
+   * @param database the database the rows come from, or {@code null} for no deadline
+   */
+  public JsonEncodingBudget encodingBudget(final Database database) {
+    if (encodingBudget == null || database != this.database) {
+      this.database = database;
+      guard = null;
+      encodingBudget = new JsonEncodingBudget(enabled ? bytes -> charge(bytes * COPIES) : null, this::checkStatement);
+    }
+    return encodingBudget;
+  }
+
+  /** Stops the work done for the response when its statement was terminated or its deadline passed, see {@link #encodingBudget}. */
+  void checkStatement() {
+    if (guard == null) {
+      final long timeout = CommandTimeoutOverride.effectiveTimeout(database instanceof DatabaseInternal internal ? internal : null);
+      final long deadline = timeout > 0 && timeout < Long.MAX_VALUE - startedAt ? startedAt + timeout : Long.MAX_VALUE;
+      guard = WorkGuard.forDeadline("The serialization of the result", deadline);
+    }
+    guard.check();
+  }
+
+  /**
+   * Another statement serves the response from here on: its serialization has a deadline of its own and obeys its own termination.
+   * Creating and closing the heap do the same.
+   */
+  public void beginStatement() {
+    guard = null;
+    startedAt = System.currentTimeMillis();
+  }
+
+  /** What the response holds charged now, for {@link #giveBackTo}. */
+  public long heldBytes() {
+    return pending + (tracker != null ? tracker.getUsedBytes() : 0L);
+  }
+
+  /** Gives back what was charged since {@link #heldBytes()} answered {@code bytes}: the part of the response built since is dropped. */
+  public void giveBackTo(final long bytes) {
+    long excess = heldBytes() - bytes;
+    if (excess <= 0)
+      return;
+    final long notForwarded = Math.min(pending, excess);
+    pending -= notForwarded;
+    excess -= notForwarded;
+    if (excess > 0)
+      tracker.release(excess);
   }
 
   /**
@@ -122,6 +191,9 @@ public final class ResponseHeap implements AutoCloseable {
       tracker.release(held - bytes);
     else if (held < bytes)
       charge(bytes - held);
+    // what is still below a batch is part of the response too, once there is a tracker to hold it
+    if (tracker != null && pending > 0)
+      forward();
 
     final QueryHeapTracker handedOver = tracker;
     pending = 0L;
@@ -141,6 +213,7 @@ public final class ResponseHeap implements AutoCloseable {
   @Override
   public void close() {
     pending = 0L;
+    beginStatement();
     if (tracker != null)
       tracker.close();
   }
@@ -154,8 +227,8 @@ public final class ResponseHeap implements AutoCloseable {
   private void forward() {
     if (tracker == null)
       tracker = new QueryHeapTracker();
-    final long bytes = pending;
+    // kept as pending until the tracker took it: a refused charge leaves what was added before still counted, for giveBackTo
+    tracker.charge(pending, operation);
     pending = 0L;
-    tracker.charge(bytes, operation);
   }
 }

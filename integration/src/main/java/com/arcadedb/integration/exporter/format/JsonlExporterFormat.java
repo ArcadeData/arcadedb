@@ -22,6 +22,8 @@ import com.arcadedb.Constants;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.DatabaseLinkTable;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
@@ -43,6 +45,7 @@ import com.arcadedb.schema.LocalEdgeType;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.LocalVertexType;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.JsonGraphSerializer;
 import com.arcadedb.serializer.json.JSONArray;
@@ -53,6 +56,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -79,9 +84,10 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
   private              OutputStreamWriter writer;
   protected final      JSONObject         sharedJson = new JSONObject();
   /**
-   * The vertices written to the file, by RID (issue #14636), or {@code null} when an edge is not asked for its vertices: no vertex
-   * type is exported (the edges alone are what was asked for), or {@code includeRecords} names the records itself. Filled by the
-   * walk of the vertices, which ends before the walk of the edges starts.
+   * The vertices written to the file, by RID (issue #14636), or {@code null} when the edges alone are what was asked for: no vertex
+   * type is exported, or {@code includeRecords} names no vertex ({@link #namesAVertex}). Filled by the walk of the vertices, which ends
+   * before the walk of the edges starts. Kept when {@code includeRecords} names a vertex too: an edge named without one of its
+   * vertices made a file the importer refuses, like the edge of a vertex type a filter left out (issue #15117).
    */
   private              RidSet             exportedVertices;
 
@@ -110,81 +116,112 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
       exportFile = new File(settings.file);
 
     final File lock = claimExportFile(exportFile);
-    try (final OutputStreamWriter fileWriter = new OutputStreamWriter(openCompressedOutput(exportFile),
-        DatabaseFactory.getDefaultCharset())) {
-      writer = fileWriter;
+    File     tempFile  = null;
+    boolean  committed = false;
+    try {
+      // Written to a temp file beside the target and renamed onto it only once complete, so a failure half way
+      // leaves no archive under the requested name and never truncates a previous export (issue #15976)
+      tempFile = createTempExportFile(exportFile);
 
-      writeJsonLine("info", new JSONObject().put("description", EXPORT_DESCRIPTION).put("exporterVersion", VERSION)//
-          .put("dbVersion", Constants.getRawVersion()).put("dbBranch", Constants.getBranch())
-          .put("dbBuild", Constants.getBuildNumber()).put("dbTimestamp", Constants.getTimestamp()));
+      try (final OutputStreamWriter fileWriter = new OutputStreamWriter(openCompressedOutput(tempFile),
+          DatabaseFactory.getDefaultCharset())) {
+        writer = fileWriter;
 
-      final long now = System.currentTimeMillis();
-      writeJsonLine("db",
-          new JSONObject().put("name", database.getName()).put("executedOn", dateFormat.format(Instant.ofEpochMilli(now)))
-              .put("executedOnTimestamp", now));
+        writeJsonLine("info", new JSONObject().put("description", EXPORT_DESCRIPTION).put("exporterVersion", VERSION)//
+            .put("dbVersion", Constants.getRawVersion()).put("dbBranch", Constants.getBranch())
+            .put("dbBuild", Constants.getBuildNumber()).put("dbTimestamp", Constants.getTimestamp()));
 
-      writeJsonLine("schema", exportedSchema((LocalSchema) database.getSchema()));
+        final long now = System.currentTimeMillis();
+        writeJsonLine("db",
+            new JSONObject().put("name", database.getName()).put("executedOn", dateFormat.format(Instant.ofEpochMilli(now)))
+                .put("executedOnTimestamp", now));
 
-      final List<String> vertexTypes = new ArrayList<>();
-      final List<String> edgeTypes = new ArrayList<>();
-      final List<String> documentTypes = new ArrayList<>();
-      final List<String> timeSeriesTypes = new ArrayList<>();
-      // EVERY VERTEX TYPE, FILTERED OR NOT: A LIGHTWEIGHT EDGE LIVES IN ITS SOURCE VERTEX, AND IS SELECTED BY ITS OWN TYPE
-      // LIKE A REGULAR EDGE IS. WALKING ONLY THE SELECTED VERTEX TYPES DROPPED EVERY LIGHTWEIGHT EDGE OF AN INCLUDED EDGE
-      // TYPE WHOSE SOURCE VERTEX TYPE WAS NOT LISTED, WITHOUT A WORD (issue #11523)
-      final List<String> allVertexTypes = new ArrayList<>();
+        writeJsonLine("schema", exportedSchema((LocalSchema) database.getSchema()));
 
-      for (final DocumentType type : database.getSchema().getTypes()) {
-        final String typeName = type.getName();
+        final List<String> vertexTypes = new ArrayList<>();
+        final List<String> edgeTypes = new ArrayList<>();
+        final List<String> documentTypes = new ArrayList<>();
+        final List<String> timeSeriesTypes = new ArrayList<>();
+        // EVERY VERTEX TYPE, FILTERED OR NOT: A LIGHTWEIGHT EDGE LIVES IN ITS SOURCE VERTEX, AND IS SELECTED BY ITS OWN TYPE
+        // LIKE A REGULAR EDGE IS. WALKING ONLY THE SELECTED VERTEX TYPES DROPPED EVERY LIGHTWEIGHT EDGE OF AN INCLUDED EDGE
+        // TYPE WHOSE SOURCE VERTEX TYPE WAS NOT LISTED, WITHOUT A WORD (issue #11523)
+        final List<String> allVertexTypes = new ArrayList<>();
 
-        if (type instanceof LocalVertexType)
-          allVertexTypes.add(typeName);
+        for (final DocumentType type : database.getSchema().getTypes()) {
+          final String typeName = type.getName();
 
-        if (settings.includeTypes != null && !settings.includeTypes.contains(typeName))
-          continue;
-        if (settings.excludeTypes != null && settings.excludeTypes.contains(typeName))
-          continue;
+          // What the engine owes to the linked databases: the import has no link, and no user may write it (issue #15819)
+          if (LinkedCommit.PENDING_TYPE.equals(typeName))
+            continue;
 
-        // Checked before LocalVertexType/LocalEdgeType only for symmetry with them; a TimeSeries type is a
-        // LocalDocumentType and would otherwise fall through to documentTypes, where iterateType() finds nothing
-        // because the type owns no record bucket - its samples live in its own engine (issue #7032).
-        if (type instanceof LocalTimeSeriesType)
-          timeSeriesTypes.add(typeName);
-        else if (type instanceof LocalVertexType)
-          vertexTypes.add(typeName);
-        else if (type instanceof LocalEdgeType)
-          edgeTypes.add(typeName);
-        else
-          documentTypes.add(typeName);
+          if (type instanceof LocalVertexType)
+            allVertexTypes.add(typeName);
+
+          if (settings.includeTypes != null && !settings.includeTypes.contains(typeName))
+            continue;
+          if (settings.excludeTypes != null && settings.excludeTypes.contains(typeName))
+            continue;
+
+          // Checked before LocalVertexType/LocalEdgeType only for symmetry with them; a TimeSeries type is a
+          // LocalDocumentType and would otherwise fall through to documentTypes, where iterateType() finds nothing
+          // because the type owns no record bucket - its samples live in its own engine (issue #7032).
+          if (type instanceof LocalTimeSeriesType)
+            timeSeriesTypes.add(typeName);
+          else if (type instanceof LocalVertexType)
+            vertexTypes.add(typeName);
+          else if (type instanceof LocalEdgeType)
+            edgeTypes.add(typeName);
+          else
+            documentTypes.add(typeName);
+        }
+
+        final JSONObject recordJson = new JSONObject();
+
+        // Issue #6455: the importer feeds the exported JSON straight back through MutableDocument.fromMap(), so
+        // DATE/DATETIME_MICROS/DATETIME_NANOS must be encoded the way that schema-typed write-back path decodes
+        // them, not as the epoch-millis number the default (HTTP graph-mode) encoding uses.
+        // Issue #7032: a vertex line used to carry the RID of every one of its edges, in both directions, and no
+        // import path has ever read them - edges are rebuilt from the "e" lines. On a graph of average degree d that
+        // was 2d RIDs per vertex of pure overhead, in the one thing an export cannot promise to honour on the way
+        // back in. Edges keep their endpoints; only the vertex-side duplicate goes.
+        final JsonGraphSerializer graphSerializer = JsonGraphSerializer.createJsonGraphSerializer()
+            .setSharedJson(recordJson)
+            .setIncludeMetadata(false)
+            .setIncludeVertexEdgeMetadata(false)
+            .setPrecisionAwareTemporals(true);
+
+        // The vertices come first and an edge is written only when both of its vertices are in the file: a commit between the two
+        // walks adds edges whose vertices the first walk did not see, and the importer refuses such a line (issue #14636). The same
+        // holds for an edge includeRecords names without one of its vertices (issue #15117)
+        exportedVertices = !vertexTypes.isEmpty() && (settings.includeRecords == null || namesAVertex(settings.includeRecords)) ?
+            new RidSet() :
+            null;
+
+        exportVertices(vertexTypes, graphSerializer);
+        exportDocuments(documentTypes, graphSerializer);
+        exportEdges(edgeTypes, graphSerializer);
+        // NO EDGE TYPE SELECTED, NO EDGE TO FIND: THE WALK READS EVERY VERTEX, SO IT IS SKIPPED RATHER THAN RUN TO FILTER OUT ALL
+        if (!edgeTypes.isEmpty())
+          exportLightweightEdges(allVertexTypes, new HashSet<>(edgeTypes), graphSerializer);
+        exportTimeSeries(timeSeriesTypes);
       }
-
-      final JSONObject recordJson = new JSONObject();
-
-      // Issue #6455: the importer feeds the exported JSON straight back through MutableDocument.fromMap(), so
-      // DATE/DATETIME_MICROS/DATETIME_NANOS must be encoded the way that schema-typed write-back path decodes
-      // them, not as the epoch-millis number the default (HTTP graph-mode) encoding uses.
-      // Issue #7032: a vertex line used to carry the RID of every one of its edges, in both directions, and no
-      // import path has ever read them - edges are rebuilt from the "e" lines. On a graph of average degree d that
-      // was 2d RIDs per vertex of pure overhead, in the one thing an export cannot promise to honour on the way
-      // back in. Edges keep their endpoints; only the vertex-side duplicate goes.
-      final JsonGraphSerializer graphSerializer = JsonGraphSerializer.createJsonGraphSerializer()
-          .setSharedJson(recordJson)
-          .setIncludeMetadata(false)
-          .setIncludeVertexEdgeMetadata(false)
-          .setPrecisionAwareTemporals(true);
-
-      // The vertices come first and an edge is written only when both of its vertices are in the file: a commit between the two
-      // walks adds edges whose vertices the first walk did not see, and the importer refuses such a line (issue #14636)
-      exportedVertices = !vertexTypes.isEmpty() && settings.includeRecords == null ? new RidSet() : null;
-
-      exportVertices(vertexTypes, graphSerializer);
-      exportDocuments(documentTypes, graphSerializer);
-      exportEdges(edgeTypes, graphSerializer);
-      // NO EDGE TYPE SELECTED, NO EDGE TO FIND: THE WALK READS EVERY VERTEX, SO IT IS SKIPPED RATHER THAN RUN TO FILTER OUT ALL
-      if (!edgeTypes.isEmpty())
-        exportLightweightEdges(allVertexTypes, new HashSet<>(edgeTypes), graphSerializer);
-      exportTimeSeries(timeSeriesTypes);
+      // AN INCOMPLETE TEMP MUST NOT REPLACE THE PREVIOUS GOOD EXPORT: Exporter reports the skipped records
+      // (issue #6471) only after this method returns, so committing here published the gap over the old archive.
+      // With no existing target there is nothing to protect, and the best-effort archive still publishes.
+      if (settings.overwriteFile && context.skippedRecords.get() > 0
+          && Files.exists(exportFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+        logger.logLine(1, "Not publishing the incomplete export over '%s': %,d record(s) were skipped", exportFile,
+            context.skippedRecords.get());
+        context.previousExportKept = true;
+      } else {
+        commitExportFile(tempFile, exportFile);
+        committed = true;
+      }
     } finally {
+      // FINALLY, NOT CATCH: an Error is not an Exception, and catch (Exception) cleanup missed it, leaving the
+      // lock and temp behind. Runs for both; the commit ran only after the writer was closed.
+      if (!committed)
+        deleteTempExportFile(tempFile);
       exportedVertices = null;
       releaseExportFile(lock);
     }
@@ -252,10 +289,16 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
   /**
    * Whether both vertices of {@code edge} are in the file, which the importer needs to load the edge (issue #14636). An edge with
    * a vertex the walk of the vertices did not write was created after that walk: it is left out and counted in
-   * {@link ExporterContext#skippedEdges}, and the file stays a file the importer can load. Always true when no walk of the
-   * vertices recorded them ({@link #exportedVertices}).
+   * {@link ExporterContext#skippedEdges}, and the file stays a file the importer can load. The same goes for an edge
+   * {@code includeRecords} names without one of its vertices (issue #15117). Always true when no walk of the vertices recorded
+   * them ({@link #exportedVertices}), but for an edge into a linked database, which never is in the file (issue #15819).
    */
   private boolean hasBothVertices(final Edge edge) {
+    if (RID.linkOf(edge.getOut().getBucketId()) != 0 || RID.linkOf(edge.getIn().getBucketId()) != 0) {
+      context.linkedEdges.incrementAndGet();
+      return false;
+    }
+
     if (exportedVertices == null)
       return true;
 
@@ -267,6 +310,27 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
     context.skippedEdges.incrementAndGet();
     LogManager.instance().log(this, Level.FINE, "Edge of type '%s' from %s to %s left out of the export: a vertex of it is not in the file",
         null, edge.getTypeName(), out, in);
+    return false;
+  }
+
+  /**
+   * Whether {@code includeRecords} names a record of a vertex bucket. When it names none, the edges it names are the edges alone, as an
+   * export of the edge types alone is, and are written without asking for their vertices. Decided from the request rather than from
+   * the vertices the walk wrote: a named vertex that is no longer there writes no line, and its edges must still be left out.
+   */
+  private boolean namesAVertex(final Set<String> includeRecords) {
+    final Schema schema = database.getSchema();
+    for (final String record : includeRecords) {
+      final int bucketId;
+      try {
+        bucketId = new RID(record).getBucketId();
+      } catch (final IllegalArgumentException e) {
+        // NOT A RID: IT NAMES NO RECORD, SO NO VERTEX EITHER
+        continue;
+      }
+      if (schema.getTypeByBucketId(bucketId) instanceof LocalVertexType)
+        return true;
+    }
     return false;
   }
 
@@ -512,16 +576,41 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
 
   /**
    * The schema as the database holds it, without what is internal to it: the definitions of the indexes one of its truncates owes
-   * (issue #14339), which the database the export is imported into does not owe.
+   * (issue #14339), which the database the export is imported into does not owe, its links to other databases and the type of the notes of the
+   * commits over them (issue #15819).
    */
   static JSONObject exportedSchema(final LocalSchema schema) {
     final JSONObject json = schema.toJSON();
+    final JSONObject types = json.getJSONObject("types");
+    if (types.remove(LinkedCommit.PENDING_TYPE) != null)
+      for (final String name : types.keySet())
+        withoutPendingType(types.getJSONObject(name));
     final JSONObject extensions = json.getJSONObject("extensions", null);
     if (extensions != null) {
       extensions.remove(LocalSchema.PENDING_INDEX_REBUILD);
+      extensions.remove(DatabaseLinkTable.EXTENSION);
       if (extensions.length() == 0)
         json.remove("extensions");
     }
     return json;
+  }
+
+  /** The importer refuses a type whose parent, or a property whose {@code of} type, it does not find. */
+  private static void withoutPendingType(final JSONObject type) {
+    final JSONObject properties = type.getJSONObject("properties", null);
+    if (properties != null)
+      for (final String name : properties.keySet()) {
+        final JSONObject property = properties.getJSONObject(name);
+        if (LinkedCommit.PENDING_TYPE.equals(property.getString("of", null)))
+          property.remove("of");
+      }
+    final JSONArray parents = type.getJSONArray("parents", null);
+    if (parents == null)
+      return;
+    final JSONArray kept = new JSONArray();
+    for (int i = 0; i < parents.length(); i++)
+      if (!LinkedCommit.PENDING_TYPE.equals(parents.getString(i)))
+        kept.put(parents.getString(i));
+    type.put("parents", kept);
   }
 }

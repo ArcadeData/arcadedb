@@ -269,7 +269,7 @@ class CypherGhostEdgeTest {
             .as("aggregated: %s", hop).containsExactly("gc");
         assertThat(names(FROM_GA + "-[r" + hop + "]->(b:G) RETURN DISTINCT b.name AS name, size(r) AS n", "name"))
             .as("relationship returned: %s", hop).containsExactly("gc");
-        assertThat(names("MATCH p = (a:G {name: 'ga'})-[" + hop + "]->(b:G) RETURN DISTINCT b.name AS name", "name"))
+        assertThat(names("MATCH p = (a:G {name: 'ga'})-[" + hop + "]->(b:G) RETURN DISTINCT b.name AS name, length(p) AS n", "name"))
             .as("path returned: %s", hop).containsExactly("gc");
       }
     }
@@ -762,7 +762,7 @@ class CypherGhostEdgeTest {
             .containsExactly("gc");
         assertThat(rows(FROM_GA + "-[r" + hop + "]-(b:G) RETURN DISTINCT b.name AS name, size(r) AS n")).as("relationship returned: %s",
             hop).containsExactly("gc");
-        assertThat(rows("MATCH p = (a:G {name: 'ga'})-[" + hop + "]-(b:G) RETURN DISTINCT b.name AS name")).as("path returned: %s", hop)
+        assertThat(rows("MATCH p = (a:G {name: 'ga'})-[" + hop + "]-(b:G) RETURN DISTINCT b.name AS name, length(p) AS n")).as("path returned: %s", hop)
             .containsExactly("gc");
       }
     }
@@ -853,7 +853,7 @@ class CypherGhostEdgeTest {
       final long before = GhostEdgeReporter.getTotalSkipped();
       assertThat(rows("MATCH (a:G {name: 'ga'})-[r:B*1..3]-(b:G) RETURN b.name AS name")).containsExactly("gc");
       assertThat(rows("MATCH (a:G {name: 'gb'})-[r:B*1..3]-(b:G) RETURN b.name AS name")).isEmpty();
-      assertThat(rows("MATCH p = (a:G {name: 'ga'})-[:B*1..3]-(b:G) RETURN b.name AS name")).containsExactly("gc");
+      assertThat(rows("MATCH p = (a:G {name: 'ga'})-[:B*1..3]-(b:G) RETURN b.name AS name, length(p) AS n")).containsExactly("gc");
       assertThat(GhostEdgeReporter.getTotalSkipped()).as("the ghost is reported").isGreaterThan(before);
     }
 

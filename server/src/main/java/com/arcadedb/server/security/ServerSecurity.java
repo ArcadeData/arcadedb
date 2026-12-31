@@ -22,15 +22,21 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.query.RunningQueryRegistry;
+import com.arcadedb.query.opencypher.procedures.periodic.PeriodicJobs;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ClusterCapabilityNotReadyException;
 import com.arcadedb.server.DefaultConsoleReader;
 import com.arcadedb.server.HAServerPlugin;
+import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.ServerException;
 import com.arcadedb.server.ServerPlugin;
 import com.arcadedb.server.http.HttpServer;
@@ -60,8 +66,11 @@ import java.security.spec.KeySpec;
 import java.util.*;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 import static com.arcadedb.GlobalConfiguration.SERVER_SECURITY_ALGORITHM;
@@ -117,6 +126,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
       "The 'root' user has no password and there is no console input to ask for one: set `arcadedb.server.rootPassword` "
           + "(or `arcadedb.server.rootPasswordPath`) and start the server again";
   public static final  int                             SALT_SIZE            = 32;
+  static final         int                             PASSWORD_DIGEST_BITS = 256;
 
   // Backoff bounds for the seed retry of issue #7521. Short first wait, because the common failure is an
   // election in flight that settles in well under a second; capped so a longer operator-configured budget
@@ -150,6 +160,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   private static final int                                MAX_TOKEN_FAILURES   = 5;
   private static final long                               TOKEN_LOCKOUT_MS     = 30_000;
   private final        ConcurrentHashMap<String, long[]>  tokenFailures        = new ConcurrentHashMap<>();
+  // The users of the API tokens that views and triggers name as their creator, by user name, see userOfApiTokenNamed()
+  private final        Map<String, TokenUser>             tokenUsers           = new ConcurrentHashMap<>();
   private              Timer                               tokenFailureCleanupTimer;
   private static final int                                MAX_PASSWORD_FAILURES = 5;
   private static final long                               PASSWORD_LOCKOUT_MS   = 30_000;
@@ -203,6 +215,36 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
   private final        ThreadPoolExecutor                 permissionsRefreshExecutor = createPermissionsRefreshExecutor();
 
+  /** How many removed users are remembered before the ones removed more than {@link #REMOVED_USER_MEMORY_MS} ago are forgotten. */
+  private static final int                                REMOVED_USERS_KEPT         = 1_024;
+  /** Longer than a request takes from the moment its user is read to the one its statement is listed. */
+  private static final long                               REMOVED_USER_MEMORY_MS     = 3_600_000L;
+
+  /**
+   * The users and the API tokens removed from this node, by the name their statements are listed under, with the time of the
+   * removal: what {@link #isRemovedUser} answers from. A name in use again is told from a removed one by looking it up, so
+   * nothing has to be taken out of here when a user is created.
+   */
+  private final        Map<String, Removal>               removedUsers               = new ConcurrentHashMap<>();
+
+  /** When a user was removed: the wall clock its memory is bounded by, and the {@link System#nanoTime()} its work is told by. */
+  private record Removal(long atMillis, long atNanos) {
+  }
+
+  /**
+   * Single daemon worker that stops the statements of the users a replicated or a reloaded document removed. The Raft
+   * state-machine apply thread must never do it itself: a termination tells the listeners of the statement, and work that is
+   * not this class's may be slow. Core 0, so an idle server carries no thread, and an unbounded queue, because no request may be
+   * dropped or run by the submitter, and there is one small task per change that removes a user. A task refused after
+   * {@link #stopService()} is dropped: the server is closing the databases the statements run on.
+   */
+  private final        ThreadPoolExecutor                 userRemovalExecutor        = new ThreadPoolExecutor(0, 1, 30L,
+      TimeUnit.SECONDS, new LinkedBlockingQueue<>(), r -> {
+    final Thread thread = new Thread(r, "arcadedb-security-user-removal");
+    thread.setDaemon(true);
+    return thread;
+  }, new ThreadPoolExecutor.DiscardPolicy());
+
   /**
    * Serialises {@link #updateSchema}, so the document a refresh read and the permissions it publishes cannot be
    * separated by another refresh. See that method for why an unsynchronised read-then-publish is a lost update on
@@ -241,6 +283,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     });
 
     apiTokenConfig = new ApiTokenConfiguration(configPath);
+    apiTokenConfig.onTokensRemoved(names -> scheduleStopWorkOf(names.stream().map(name -> UserNameCheck.RESERVED_NAME_PREFIX + name).toList()));
 
     replicatedFingerprints = new ReplicatedSecurityFingerprintRepository(configPath);
 
@@ -513,9 +556,20 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
   /** Builds a users map from the records of {@code server-users.jsonl}; throws {@link JSONException} on a record that is not a user. */
   private Map<String, ServerSecurityUser> toUsers(final List<JSONObject> records) {
+    return toUsers(records, Map.of());
+  }
+
+  /**
+   * As above, except that a user {@code current} holds with the same record stays the same object. A statement in flight holds the
+   * permissions cached in it, and {@link #updateSchema} reaches only those of the users in force: with a new object for everybody,
+   * a group revoked together with the installation of a list would stay granted to that statement (issue #15716).
+   */
+  private Map<String, ServerSecurityUser> toUsers(final List<JSONObject> records, final Map<String, ServerSecurityUser> current) {
     final Map<String, ServerSecurityUser> result = new ConcurrentHashMap<>();
     for (final JSONObject userJson : records) {
-      final ServerSecurityUser user = new ServerSecurityUser(server, userJson);
+      final ServerSecurityUser inForce = current.get(userJson.getString("name"));
+      final ServerSecurityUser user = inForce != null && inForce.toJSON().equals(userJson) ? inForce :
+          new ServerSecurityUser(server, userJson);
       result.put(user.getName(), user);
     }
     return result;
@@ -543,6 +597,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     // exactly one behaviour: an already-running walk finishes, nothing else starts.
     permissionsRefreshExecutor.shutdown();
     permissionsRefreshExecutor.getQueue().clear();
+    userRemovalExecutor.shutdown();
+    userRemovalExecutor.getQueue().clear();
 
     // And then WAIT for the walk that was already running, briefly. ArcadeDBServer.stopInternal() calls this
     // method immediately before the loop that closes every ServerDatabase, so without this the worker would still
@@ -861,13 +917,18 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    */
   public boolean dropUserLocally(final String userName) {
     refuseDroppingRoot(userName);
+    final long removedAt;
     synchronized (this) {
       if (!users.containsKey(userName))
         return false;
       // Persist before publishing, as in createUser()/updateUser(): a failed save must not leave a user
       // removed in memory and still present on disk, which a restart would resurrect.
       persistAndPublishLocalChange(userName, null, null);
+      // In the same step: a user created again under this name, and what it runs, come after it
+      removedAt = rememberRemoval(userName);
     }
+    // Before the sessions: the rollback of a session waits for the statement running in it
+    stopWorkOf(userName, removedAt);
     // Invalidate the dropped principal's live HTTP transaction sessions so a recreated same-name principal
     // cannot adopt (and commit) the prior principal's still-open session. Done OUTSIDE the security monitor:
     // session.cancel() waits (unbounded, by design) on the per-session lock for any in-flight command, and
@@ -1102,7 +1163,12 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
     // Same rationale (and the same OUTSIDE-the-monitor placement) as dropUser(): a recreated same-name
     // principal must not adopt the prior principal's still-open transaction session. Local only - the peers
-    // apply the replicated user list on their state machine thread, which must never block on a session lock.
+    // apply the replicated user list on their state machine thread, which must never block on a session lock. The
+    // statements first: the rollback of a session waits for the one running in it. The time of the removal is the one the
+    // installation of the replicated list recorded: a later one would take in the work of a user created again since.
+    final Removal removal = removedUsers.get(userName);
+    if (removal != null)
+      stopWorkOf(userName, removal.atNanos());
     invalidateHttpSessions(userName);
     return true;
   }
@@ -1144,17 +1210,92 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   }
 
   /**
+   * Whether {@code name}, a user or an API token as its statements are listed, was removed from this node and does not exist
+   * again. A name this node never knew is not a removed one. Asked for every statement: one lookup in a map that is empty on a
+   * server that removed nobody.
+   */
+  public boolean isRemovedUser(final String name) {
+    if (!removedUsers.containsKey(name))
+      return false;
+    return name.startsWith(UserNameCheck.RESERVED_NAME_PREFIX) ?
+        apiTokenConfig.getTokenByName(name.substring(UserNameCheck.RESERVED_NAME_PREFIX.length())) == null :
+        !users.containsKey(name);
+  }
+
+  /**
+   * Remembers that {@code name} was removed. Called once the list without it is in force. Never blocks.
+   *
+   * @return the {@link System#nanoTime()} of the removal: {@link #isRemovedUser} covers the statements opened from then on, and
+   * {@link #stopWorkOf} the ones opened before
+   */
+  private long rememberRemoval(final String name) {
+    final long now = System.currentTimeMillis();
+    if (removedUsers.size() >= REMOVED_USERS_KEPT)
+      removedUsers.values().removeIf(removal -> now - removal.atMillis() > REMOVED_USER_MEMORY_MS);
+    final Removal removal = new Removal(now, System.nanoTime());
+    removedUsers.put(name, removal);
+    return removal.atNanos();
+  }
+
+  /**
+   * Asks everything {@code name} has running or queued on this node to stop: its statements, whatever protocol they came in on
+   * and whether or not a client waits for them, and its background jobs. Does not wait for them to end. A statement or a job
+   * opened after {@code removedAt} is left alone: it may belong to a user created since under the same name.
+   */
+  private void stopWorkOf(final String name, final long removedAt) {
+    final RunningQueryRegistry registry = server != null ? server.getRunningQueries() : null;
+    if (registry == null)
+      return;
+    // The jobs first: a run that ends because it is terminated must not find its job still scheduled to repeat
+    final int jobs = PeriodicJobs.cancelJobsOf(registry, name, removedAt);
+    final int statements = registry.terminateStatementsOf(name, removedAt);
+    if (jobs > 0 || statements > 0)
+      LogManager.instance().log(this, Level.INFO, "User '%s' was removed: %d running statements and %d background jobs asked to stop",
+          name, statements, jobs);
+  }
+
+  /** {@link #stopWorkOf} on {@link #userRemovalExecutor}, for a thread that may not do it itself. Never blocks. */
+  private void scheduleStopWorkOf(final List<String> names) {
+    if (server == null || names.isEmpty())
+      return;
+    long removedAt = 0L;
+    for (final String name : names)
+      removedAt = rememberRemoval(name);
+    final long last = removedAt;
+    userRemovalExecutor.execute(() -> {
+      for (final String name : names)
+        try {
+          stopWorkOf(name, last);
+        } catch (final Exception e) {
+          LogManager.instance().log(this, Level.SEVERE, "Error on stopping the statements of the removed user '%s'", e, name);
+        }
+    });
+  }
+
+  /** Load of {@link #userRemovalExecutor}, published as the {@code pool=security_user_removal} executor row. */
+  public PoolStats getUserRemovalPoolStats() {
+    return PoolMetrics.statsOf(userRemovalExecutor);
+  }
+
+  /**
    * Drops the authentication sessions of every principal that the replicated user list removed or whose
-   * password it changed. Called on each peer after {@link #applyReplicatedUsers} has installed the new list,
+   * password it changed, and has the statements of the removed ones stopped by another thread.
+   * Called on each peer after {@link #applyReplicatedUsers} has installed the new list,
    * so a cluster-wide drop or password change revokes the login tokens a peer had already issued rather than
    * leaving them valid until they idle-expire.
    * <p>
-   * Only the authentication sessions are touched here: unlike {@code HttpSessionManager.removeSessionsForUser},
+   * Of the sessions, only the authentication ones are touched here: unlike {@code HttpSessionManager.removeSessionsForUser},
    * {@code HttpAuthSessionManager.removeSessionsForUser} does no blocking work, so it is safe on the Raft
    * state-machine apply thread, which must never wait on a session lock.
    */
   private void invalidateAuthSessionsOfRevokedPrincipals(final Map<String, ServerSecurityUser> previousUsers,
       final Map<String, ServerSecurityUser> currentUsers) {
+    final List<String> removed = new ArrayList<>();
+    for (final String name : previousUsers.keySet())
+      if (!currentUsers.containsKey(name))
+        removed.add(name);
+    scheduleStopWorkOf(removed);
+
     final HttpServer httpServer = server != null ? server.getHttpServer() : null;
     if (httpServer == null)
       return;
@@ -1286,6 +1427,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
       for (final ServerSecurityUser user : users.values())
         user.refreshDatabaseConfiguration(database, groupConfiguration);
+      for (final TokenUser tokenUser : tokenUsers.values())
+        tokenUser.user().refreshDatabaseConfiguration(database, groupConfiguration);
     }
   }
 
@@ -1307,8 +1450,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   /**
    * Per-bucket permissions follow the type that owns the bucket, and a bucket of no type is restricted by none: detaching a
    * bucket of records from a type would open them to everybody. Refused unless every group, and every API token, of the
-   * database grants the type every record access. Attaching a bucket of no type to a type can only narrow who can read it,
-   * so it is not checked.
+   * database grants the type every record access. Attaching a bucket is not checked here: ALTER TYPE asks for the caller's own
+   * record grants on the type, both to attach and to detach.
    */
   @Override
   public void checkBucketDetach(final DatabaseInternal database, final String bucketName, final String typeName) {
@@ -1496,6 +1639,13 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * same thing instead of a second hand-written copy of it (issue #7510). It reads the current document rather
    * than a snapshot handed to it, which is what lets a queued refresh stand in for the ones coalesced behind it.
    * <p>
+   * It opens no database (issue #16322). A name in the registry whose database is not open - closed under the
+   * iteration by a {@code close database}, an idle close, a drop or a server stop, or closed and still registered
+   * as a snapshot swap leaves it - is skipped, and counted neither as refreshed nor as a failure: its permissions
+   * are derived from the document in force when it is opened, by {@code LocalDatabase.open()} or by the server
+   * registering an instance it found open. Resolving the name through the loading lookup instead reopened the
+   * database behind whoever had closed it, and dropped the mark of a {@code close database} with it.
+   * <p>
    * Blocking, by nature: {@link #updateSchema} walks every user that has cached a
    * {@link ServerSecurityDatabaseUser} for each open database. Callers on a thread that may not block - the Raft
    * state-machine apply thread above all - must go through {@link #scheduleDatabasePermissionsRefresh()}.
@@ -1513,15 +1663,15 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
     for (final String databaseName : server.getDatabaseNames())
       try {
-        updateSchema(server.getDatabaseForOperator(databaseName));
+        final ServerDatabase database = openDatabaseOrNull(databaseName);
+        if (database == null)
+          continue;
+        updateSchema(database);
         ++refreshed;
       } catch (final Exception e) {
         ++failures;
-        // Guarded PER DATABASE, not once around the loop. server.getDatabase() can refuse a name this iteration
-        // has already seen - it is dropped meanwhile, or its directory still carries the interrupted-snapshot
-        // marker ArcadeDBServer.getDatabase() throws DatabaseNotAvailableException for - and a peer mid-snapshot
-        // install is precisely a node that also receives replicated group entries. One such refusal must cost
-        // that database's refresh only: aborting the sweep would leave every database after it in the iteration
+        // Guarded PER DATABASE, not once around the loop: one database that cannot be re-derived must cost that
+        // database's refresh only. Aborting the sweep would leave every database after it in the iteration
         // waiting for the reload tick, which is the lag this method exists to remove.
         LogManager.instance().log(this, Level.WARNING,
             "Could not refresh the cached permissions of database '%s'; it converges on the '%s' reload tick, or "
@@ -1534,9 +1684,24 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     permissionRefreshMetrics.sweepCompleted(refreshed, failures);
   }
 
+  /**
+   * The database registered under {@code databaseName} when it is open, null when it is not. Never opens one: the
+   * lookup that does not load refuses a database that is not open, or one dropped meanwhile, with the exception
+   * caught here.
+   */
+  private ServerDatabase openDatabaseOrNull(final String databaseName) {
+    try {
+      final ServerDatabase database = server.getDatabase(databaseName, false, false);
+      return database != null && database.isOpen() ? database : null;
+    } catch (final DatabaseNotAvailableException e) {
+      return null;
+    }
+  }
+
   public String getEncodedHash(final String password, final String salt, final int iterations) {
     // Returns only the last part of whole encoded password
-    final KeySpec keySpec = new PBEKeySpec(password.toCharArray(), salt.getBytes(StandardCharsets.UTF_8), iterations, 256);
+    final KeySpec keySpec = new PBEKeySpec(password.toCharArray(), salt.getBytes(StandardCharsets.UTF_8), iterations,
+        PASSWORD_DIGEST_BITS);
     final SecretKey secret;
     try {
       secret = secretKeyFactory.generateSecret(keySpec);
@@ -1751,10 +1916,14 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
   /** The user list of {@code users} in the shape {@link #getUsersJsonPayload} produces for the live map. */
   private static String usersJsonOf(final Map<String, ServerSecurityUser> users) {
+    return usersArrayOf(users).toString();
+  }
+
+  private static JSONArray usersArrayOf(final Map<String, ServerSecurityUser> users) {
     final JSONArray array = new JSONArray();
     for (final ServerSecurityUser user : users.values())
       array.put(user.toJSON());
-    return array.toString();
+    return array;
   }
 
   /**
@@ -1817,22 +1986,21 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     for (int i = 0; i < array.length(); i++)
       list.add(array.getJSONObject(i));
 
-    // Build the in-memory map from the authoritative Raft payload, not from the file, BEFORE the file is
-    // written: constructing a ServerSecurityUser can reject a malformed entry, and a payload that cannot be
-    // turned into users must leave both the file and this node's users untouched rather than persisting a
-    // snapshot the node itself could not load. Everything that can throw therefore still happens before any
-    // mutation, which is the ordering ArcadeStateMachine relies on (see the note above).
-    final Map<String, ServerSecurityUser> newUsers = new ConcurrentHashMap<>();
-    for (final JSONObject userJson : list)
-      newUsers.put(userJson.getString("name"), new ServerSecurityUser(server, userJson));
-
-    // Save and swap are ONE step against a local user change (issue #10481): see usersFileLock. Taken here, after everything that can
-    // throw has run, and released before anything that can wait.
+    // Save and swap are ONE step against a local user change (issue #10481): see usersFileLock. Released before anything that can
+    // wait.
     final Exception persistFailure;
     final Map<String, ServerSecurityUser> previousUsers;
+    final Map<String, ServerSecurityUser> newUsers;
     synchronized (usersFileLock) {
       // What this swap replaces, read under the lock: a local change made since the payload was parsed is part of it
       previousUsers = this.users;
+
+      // Build the in-memory map from the authoritative Raft payload, not from the file, BEFORE the file is
+      // written: constructing a ServerSecurityUser can reject a malformed entry, and a payload that cannot be
+      // turned into users must leave both the file and this node's users untouched rather than persisting a
+      // snapshot the node itself could not load. Everything that can throw therefore still happens before any
+      // mutation, which is the ordering ArcadeStateMachine relies on (see the note above).
+      newUsers = toUsers(list, previousUsers);
 
       // A local persistence failure is captured, not thrown, and reported only AFTER the swap below (issue
       // #7137). Returning early here would leave this node authenticating against the PREVIOUS user list - so a
@@ -2441,8 +2609,10 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * living on exactly the node that was already behind.
    * <p>
    * What closes the window instead is having a single seeder: one node, one monitor, one read-and-submit
-   * sequence per admission (issue #7834). The residual window - a security change committed on ANOTHER node
-   * between this read and this entry's apply - is pre-existing and is not made worse by any of that.
+   * sequence per admission (issue #7834). Each read also waits until this node has applied every committed entry it
+   * knows of, see {@link HAServerPlugin#requireCurrentSecurityDocuments()}. The residual window - a security change
+   * committed on ANOTHER node between this read and this entry's apply - is pre-existing and is not made worse by any of
+   * that.
    * <p>
    * This form makes one attempt per document. An admission path wants
    * {@link #seedSecurityStateClusterWide(long)} instead, which retries the ones that failed (issue #7521).
@@ -2568,25 +2738,35 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     }
   }
 
+  /**
+   * Runs {@code readAndSubmit} under this monitor, once this node has applied every committed entry it knows of. When it
+   * cannot get there in time nothing is read, and the document is reported as not seeded.
+   * <p>
+   * Asked twice on purpose: outside the monitor, so a long backlog does not hold up the other security changes of this
+   * node, and again inside it, where the answer is normally immediate, because entries can commit while this thread waits
+   * for the monitor.
+   */
+  private void submitCurrentDocument(final HAServerPlugin ha, final Runnable readAndSubmit) {
+    ha.requireCurrentSecurityDocuments();
+    synchronized (this) {
+      ha.requireCurrentSecurityDocuments();
+      readAndSubmit.run();
+    }
+  }
+
   /** Reads and submits the user list under this monitor. See {@link #seedSecurityStateClusterWide}. */
   private void seedUsersClusterWide(final HAServerPlugin ha) {
-    synchronized (this) {
-      ha.replicateSecurityUsers(getUsersJsonPayload());
-    }
+    submitCurrentDocument(ha, () -> ha.replicateSecurityUsers(getUsersJsonPayload()));
   }
 
   /** Reads and submits the group document under this monitor. See {@link #seedSecurityStateClusterWide}. */
   private void seedGroupsClusterWide(final HAServerPlugin ha) {
-    synchronized (this) {
-      ha.replicateSecurityGroups(getGroupsJsonPayload());
-    }
+    submitCurrentDocument(ha, () -> ha.replicateSecurityGroups(getGroupsJsonPayload()));
   }
 
   /** Reads and submits the API-token document under this monitor. See {@link #seedSecurityStateClusterWide}. */
   private void seedApiTokensClusterWide(final HAServerPlugin ha) {
-    synchronized (this) {
-      ha.replicateSecurityApiTokens(getApiTokensJsonPayload());
-    }
+    submitCurrentDocument(ha, () -> ha.replicateSecurityApiTokens(getApiTokensJsonPayload()));
   }
 
   /**
@@ -2703,6 +2883,311 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    */
   public String getApiTokensJsonPayload() {
     return apiTokenConfig.toJsonPayload();
+  }
+
+  /**
+   * The users, groups and API tokens in force as one document, which {@link #importSecurityClusterWide} installs (issue
+   * #15716). It is a copy, and it carries password hashes.
+   * <p>
+   * On a cluster this node first makes sure it has applied every committed security change, asked twice for the reason
+   * {@link #submitCurrentDocument} gives. An entry the import would refuse is logged, so it is found before the document is
+   * needed, and does not fail the export.
+   */
+  public JSONObject exportSecurity() {
+    final HAServerPlugin ha = server != null ? server.getHA() : null;
+    if (ha != null)
+      ha.requireCurrentSecurityDocuments();
+
+    final JSONObject document;
+    synchronized (this) {
+      if (ha != null)
+        ha.requireCurrentSecurityDocuments();
+      document = SecurityBackupDocument.of(usersArrayOf(users), groupsToJSON(), new JSONObject(getApiTokensJsonPayload())).copy();
+    }
+
+    // The problems of a merge and the one only a replace has
+    final List<String> problems = SecurityBackupDocument.problems(document, SecurityImportMode.REPLACE, algorithm, saltIteration);
+    if (!problems.isEmpty())
+      LogManager.instance().log(this, Level.WARNING,
+          "The exported security document holds entries that an import refuses. Correct them on this server and export again: %s",
+          String.join("; ", problems));
+    return document;
+  }
+
+  /**
+   * Installs the groups, then the users, then the API tokens of a document {@link #exportSecurity} built (issue #15716): on every
+   * node when the server is part of an HA cluster, through the replicated entry of each document, and on this node when it is not.
+   * <p>
+   * Each document is one change, with the monitor and the compare-and-set of {@link #createUserClusterWide}, and is built again
+   * from the state in force at every attempt. The three are not one change: a failure stops the import where it is. The sessions
+   * and the work of the users the import removed, and the sessions of those whose password it changed, are ended also then, once
+   * no document is being changed and outside the monitor.
+   * <p>
+   * The cached permissions of the open databases are refreshed by the caller, as for {@link #saveGroupClusterWide}.
+   *
+   * @throws IllegalArgumentException           when the document cannot be imported, with every reason: nothing was changed
+   * @throws ClusterCapabilityNotReadyException  when the cluster is not ready for the first document, as for a change of the
+   *                                             groups alone: nothing was changed
+   * @throws SecurityGroupsNotMergeableException in a merge, when the groups in force on this server hold an entry the merge
+   *                                             cannot read: nothing was changed, and the same import fails again until
+   *                                             the entry is corrected (issue #16287)
+   * @throws SecurityImportIncompleteException   when a document was not applied for any other reason, the first one included,
+   *                                             or the cluster is not ready for a later one
+   */
+  public SecurityImportResult importSecurityClusterWide(final JSONObject document, final SecurityImportMode mode,
+      final boolean includeRoot) {
+    if (mode == null)
+      throw new IllegalArgumentException("The import mode is required");
+
+    final List<String> problems = SecurityBackupDocument.problems(document, mode, algorithm, saltIteration);
+    if (!problems.isEmpty())
+      throw new IllegalArgumentException(
+          "The security document cannot be imported, nothing was changed: " + String.join("; ", problems));
+
+    final JSONObject groups = document.getJSONObject("groups");
+    final JSONArray users = document.getJSONArray("users");
+    final JSONObject apiTokens = document.getJSONObject("apiTokens");
+    // One reading for every attempt and for the count
+    final long now = System.currentTimeMillis();
+
+    final HAServerPlugin ha = server != null ? server.getHA() : null;
+    final UserListChange userChange = new UserListChange();
+    final Map<String, Runnable> pending = new LinkedHashMap<>(4);
+    if (ha != null) {
+      pending.put("groups", () -> importGroupsClusterWide(ha, groups, mode));
+      pending.put("users", () -> importUsersClusterWide(ha, users, mode, includeRoot, userChange));
+      pending.put("API tokens", () -> importApiTokensClusterWide(ha, apiTokens, mode, now));
+    } else {
+      pending.put("groups", () -> importGroupsLocally(groups, mode));
+      pending.put("users", () -> importUsersLocally(users, mode, includeRoot, userChange));
+      pending.put("API tokens", () -> importApiTokensLocally(apiTokens, mode, now));
+    }
+
+    final SecurityImportIncompleteException failure = importDocuments(pending);
+    endSessionsOfReplacedUsers(userChange);
+    if (failure != null)
+      throw failure;
+
+    return new SecurityImportResult(SecurityBackupDocument.countUsers(users, includeRoot),
+        SecurityBackupDocument.countGroups(groups), SecurityBackupDocument.countApiTokens(apiTokens, now));
+  }
+
+  /**
+   * Runs the changes in order, up to the first that fails: {@code null} when none did.
+   *
+   * @throws ClusterCapabilityNotReadyException  when it refused the first change
+   * @throws SecurityGroupsNotMergeableException when the first change, the groups, was refused by the groups in force
+   */
+  private static SecurityImportIncompleteException importDocuments(final Map<String, Runnable> changes) {
+    final List<String> notApplied = new ArrayList<>(changes.keySet());
+    final List<String> applied = new ArrayList<>(notApplied.size());
+    for (final Map.Entry<String, Runnable> change : changes.entrySet())
+      try {
+        change.getValue().run();
+        notApplied.remove(change.getKey());
+        applied.add(change.getKey());
+      } catch (final UnconfirmedChangeException e) {
+        notApplied.remove(change.getKey());
+        return new SecurityImportIncompleteException(applied, List.of(change.getKey()), notApplied, e.getCause());
+      } catch (final RuntimeException e) {
+        // Nothing was changed, so the caller gets the refusal itself, with the status it has for a change of the groups alone
+        if (applied.isEmpty() && e instanceof ClusterCapabilityNotReadyException)
+          throw e;
+        // Nothing was changed either, and running the import again cannot complete it (issue #16287)
+        if (applied.isEmpty() && e instanceof SecurityGroupsNotMergeableException)
+          throw e;
+        return new SecurityImportIncompleteException(applied, List.of(), notApplied, e);
+      }
+    return null;
+  }
+
+  /**
+   * The submit of a replicated change failed with its cause, so whether the cluster applies the change is not known. Or the save
+   * of a local one did: it can fail after the file was replaced, and then the next reload or restart applies the change.
+   */
+  private static final class UnconfirmedChangeException extends RuntimeException {
+    private UnconfirmedChangeException(final RuntimeException cause) {
+      super(cause);
+    }
+  }
+
+  /** The users in force before and after an import. Both are empty when it did not change them. */
+  private static final class UserListChange {
+    private Map<String, ServerSecurityUser> before = Map.of();
+    private Map<String, ServerSecurityUser> after  = Map.of();
+  }
+
+  /**
+   * One document of an import, with the compare-and-set retry of {@link #createUserClusterWide}.
+   * <p>
+   * Every attempt first makes sure this node has applied every committed security change it knows of, asked twice for the reason
+   * {@link #submitCurrentDocument} gives. While a peer of an older version is in the cluster the precondition is withheld, and
+   * then nothing else keeps a node that lags from reverting a change with the whole document it submits. When the node cannot
+   * catch up in time the document is not submitted.
+   *
+   * @param documentKey the key of a document whose precondition is the one in force here, {@code null} for the groups: see
+   *                    {@link #awaitSupersededChange(HAServerPlugin, String, String, String, int)}
+   * @param change      reads the state in force and builds the payload, under this monitor, and returns the submit. A failure of
+   *                    the first leaves the document as it was, one of the second does not say, except a
+   *                    {@link ClusterCapabilityNotReadyException}, which is raised before anything is submitted
+   */
+  private void importClusterWide(final HAServerPlugin ha, final String what, final String document, final String documentKey,
+      final Supplier<BooleanSupplier> change) {
+    for (int attempt = 1; ; attempt++) {
+      final boolean applied;
+      ha.requireCurrentSecurityDocuments();
+      synchronized (this) {
+        ha.requireCurrentSecurityDocuments();
+        final BooleanSupplier submit = change.get();
+        try {
+          applied = submit.getAsBoolean();
+        } catch (final ClusterCapabilityNotReadyException e) {
+          throw e;
+        } catch (final RuntimeException e) {
+          throw new UnconfirmedChangeException(e);
+        }
+      }
+      if (applied)
+        return;
+      if (documentKey != null)
+        awaitSupersededChange(ha, what, document, documentKey, attempt);
+      else
+        awaitSupersededChange(ha, what, document, attempt);
+    }
+  }
+
+  private void importGroupsClusterWide(final HAServerPlugin ha, final JSONObject imported, final SecurityImportMode mode) {
+    importClusterWide(ha, "import the groups", "group document", null, () -> {
+      // Same order as saveGroupClusterWide(): the installed fingerprint first, then ONE read of the document
+      final String installed = replicatedFingerprints.get(ReplicatedSecurityFingerprintRepository.GROUPS);
+      final JSONObject current = groupRepository.getGroups();
+      final String payload = SecurityBackupDocument.groups(current, imported, mode).toString();
+      final String precondition = groupsPrecondition(installed, current);
+      return () -> ha.replicateSecurityGroups(payload, precondition);
+    });
+  }
+
+  private void importUsersClusterWide(final HAServerPlugin ha, final JSONArray imported, final SecurityImportMode mode,
+      final boolean includeRoot, final UserListChange userChange) {
+    importClusterWide(ha, "import the users", "user list", ReplicatedSecurityFingerprintRepository.USERS, () -> {
+      // ONE read of the volatile map, for the payload and the precondition
+      final Map<String, ServerSecurityUser> current = this.users;
+      final JSONArray list = SecurityBackupDocument.users(usersArrayOf(current), imported, mode, includeRoot);
+      final Map<String, ServerSecurityUser> next = toUsers(listOf(list));
+      final String payload = list.toString();
+      final String precondition = usersFingerprintOf(current);
+      return () -> {
+        final boolean applied;
+        try {
+          applied = ha.replicateSecurityUsers(payload, precondition);
+        } catch (final RuntimeException e) {
+          // Without an answer the list may be in force here all the same
+          userChange.before = current;
+          userChange.after = this.users;
+          throw e;
+        }
+        if (applied) {
+          userChange.before = current;
+          userChange.after = next;
+        }
+        return applied;
+      };
+    });
+  }
+
+  private void importApiTokensClusterWide(final HAServerPlugin ha, final JSONObject imported, final SecurityImportMode mode,
+      final long now) {
+    importClusterWide(ha, "import the API tokens", "API-token document", ReplicatedSecurityFingerprintRepository.API_TOKENS, () -> {
+      final ApiTokenConfiguration.DocumentChange change = apiTokenConfig.documentWithImported(imported, mode, now);
+      final String precondition = SecurityDocumentFingerprint.of(change.before());
+      return () -> ha.replicateSecurityApiTokens(change.after(), precondition);
+    });
+  }
+
+  private synchronized void importGroupsLocally(final JSONObject imported, final SecurityImportMode mode) {
+    // The repository's monitor too, so that the reload of an edited file does not land between the read and the save
+    synchronized (groupRepository) {
+      final JSONObject groups = SecurityBackupDocument.groups(groupRepository.getGroups(), imported, mode);
+      try {
+        persistGroups(groups);
+      } catch (final RuntimeException e) {
+        throw new UnconfirmedChangeException(e);
+      }
+    }
+  }
+
+  /**
+   * The whole-list form of {@link #persistAndPublishLocalChange}: saved before it is published, as one step under
+   * {@link #usersFileLock}. The reload of the users file publishes without that lock, so the list is built and saved again when
+   * the users in force are not the ones it was built from any more.
+   */
+  private synchronized void importUsersLocally(final JSONArray imported, final SecurityImportMode mode,
+      final boolean includeRoot, final UserListChange userChange) {
+    // Whether the file may hold the imported users already
+    boolean saving = false;
+    synchronized (usersFileLock) {
+      try {
+        while (true) {
+          final Map<String, ServerSecurityUser> current = this.users;
+          final List<JSONObject> list = listOf(SecurityBackupDocument.users(usersArrayOf(current), imported, mode, includeRoot));
+          // Before the save: it can refuse an entry
+          final Map<String, ServerSecurityUser> next = toUsers(list, current);
+          saving = true;
+          saveUsers(list);
+          if (afterLocalUsersSave != null)
+            afterLocalUsersSave.run();
+          if (USERS.compareAndSet(this, current, next)) {
+            userChange.before = current;
+            userChange.after = next;
+            break;
+          }
+        }
+      } catch (final RuntimeException e) {
+        throw saving ? new UnconfirmedChangeException(e) : e;
+      }
+    }
+    // In the same step, as in dropUserLocally()
+    for (final String name : userChange.before.keySet())
+      if (!userChange.after.containsKey(name))
+        rememberRemoval(name);
+  }
+
+  private synchronized void importApiTokensLocally(final JSONObject imported, final SecurityImportMode mode, final long now) {
+    final Exception failure = apiTokenConfig.importTokens(imported, mode, now);
+    if (failure != null)
+      throw new UnconfirmedChangeException(new ServerSecurityException(
+          "Error on saving the API tokens to file '" + ApiTokenConfiguration.FILE_NAME + "'", failure));
+  }
+
+  /**
+   * Stops the work of the users {@code change} removed, and closes the sessions of those and of the users whose password it
+   * changed. Must be called OUTSIDE the monitor, see {@link #invalidateHttpSessions}. A user that fails is logged, so that it does
+   * not leave the sessions of the others open, or hide the outcome of the import.
+   */
+  private void endSessionsOfReplacedUsers(final UserListChange change) {
+    for (final Map.Entry<String, ServerSecurityUser> entry : change.before.entrySet()) {
+      final String name = entry.getKey();
+      final ServerSecurityUser current = change.after.get(name);
+      if (current != null && Objects.equals(current.getPassword(), entry.getValue().getPassword()))
+        continue;
+
+      try {
+        // Before the sessions, and with the time of the removal the installation recorded: see dropUserClusterWide()
+        final Removal removal = current == null ? removedUsers.get(name) : null;
+        if (removal != null)
+          stopWorkOf(name, removal.atNanos());
+        invalidateHttpSessions(name);
+      } catch (final RuntimeException e) {
+        LogManager.instance().log(this, Level.SEVERE, "Error on closing the sessions of user '%s' after a security import", e, name);
+      }
+    }
+  }
+
+  private static List<JSONObject> listOf(final JSONArray array) {
+    final List<JSONObject> list = new ArrayList<>(array.length());
+    for (int i = 0; i < array.length(); i++)
+      list.add(array.getJSONObject(i));
+    return list;
   }
 
   /**
@@ -2904,6 +3389,46 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     // Clear failure count on successful authentication
     tokenFailures.remove(attemptKey);
 
+    return userOfApiToken(tokenJson);
+  }
+
+  /**
+   * The user {@code name} on {@code database} with the permissions it has now, one that works through an API token included, or
+   * {@code null} when there is no such user, or no such token or an expired one.
+   */
+  @Override
+  public SecurityDatabaseUser getDatabaseUser(final DatabaseInternal database, final String name) {
+    ServerSecurityUser user = getUser(name);
+    if (user == null && name.startsWith(UserNameCheck.RESERVED_NAME_PREFIX))
+      user = userOfApiTokenNamed(name);
+    return user != null ? user.getDatabaseUser(database) : null;
+  }
+
+  /**
+   * The user of the token in force under {@code name}, built once per token: a SQL trigger created through a token asks at every event.
+   * {@link #updateSchema} keeps its permissions up to date, as it does for {@link #users}.
+   */
+  private ServerSecurityUser userOfApiTokenNamed(final String name) {
+    final TokenUser known = tokenUsers.get(name);
+    if (known != null && apiTokenConfig.isInForce(known.token()))
+      return known.user();
+
+    final JSONObject tokenJson = apiTokenConfig.getTokenByName(name.substring(UserNameCheck.RESERVED_NAME_PREFIX.length()));
+    if (tokenJson == null) {
+      tokenUsers.remove(name);
+      return null;
+    }
+    final TokenUser built = new TokenUser(tokenJson, userOfApiToken(tokenJson));
+    // Reachable by updateSchema() before its permissions on a database are computed
+    tokenUsers.put(name, built);
+    return built.user();
+  }
+
+  /** A token, as the configuration holds it, and the user built from it. */
+  private record TokenUser(JSONObject token, ServerSecurityUser user) {
+  }
+
+  private ServerSecurityUser userOfApiToken(final JSONObject tokenJson) {
     final String database = tokenJson.getString("database");
     final String tokenName = tokenJson.getString("name");
     final String tokenHash = tokenJson.getString("tokenHash");
@@ -2933,7 +3458,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
 
     // Build synthetic user configuration
     final JSONObject userConfig = new JSONObject();
-    userConfig.put("name", "apitoken:" + tokenName);
+    userConfig.put("name", UserNameCheck.RESERVED_NAME_PREFIX + tokenName);
     userConfig.put("databases", new JSONObject().put(database, new JSONArray().put(syntheticGroupName)));
 
     final ServerSecurityUser user = new ServerSecurityUser(server, userConfig);
@@ -3012,6 +3537,11 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     @Override
     public void checkBucketDetach(final DatabaseInternal database, final String bucketName, final String typeName) {
       delegate.checkBucketDetach(database, bucketName, typeName);
+    }
+
+    @Override
+    public SecurityDatabaseUser getDatabaseUser(final DatabaseInternal database, final String name) {
+      return delegate.getDatabaseUser(database, name);
     }
 
     /**

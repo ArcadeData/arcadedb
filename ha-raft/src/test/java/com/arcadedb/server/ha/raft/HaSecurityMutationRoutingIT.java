@@ -35,7 +35,6 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.Base64;
 import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
@@ -546,15 +545,6 @@ class HaSecurityMutationRoutingIT extends SharedClusterRaftHATest {
     assertThat(response.body()).as("%s refusal must say why", route).contains("already forwarded");
   }
 
-  private void awaitOnEveryServer(final Predicate<ServerSecurity> condition, final String what) {
-    await().alias(what).atMost(30, TimeUnit.SECONDS).until(() -> {
-      for (int i = 0; i < getServerCount(); i++)
-        if (!condition.test(getServer(i).getSecurity()))
-          return false;
-      return true;
-    });
-  }
-
   /** #7380 and #8370: waits until every node holds the user, or until none does. */
   private void awaitUserOnEveryServer(final String user, final boolean present) {
     await().atMost(30, TimeUnit.SECONDS).pollInterval(100, TimeUnit.MILLISECONDS).untilAsserted(() -> {
@@ -570,7 +560,7 @@ class HaSecurityMutationRoutingIT extends SharedClusterRaftHATest {
    */
   private boolean canLogIn(final int serverIndex, final String user, final String password) throws Exception {
     return send(serverIndex, "POST", "/api/v1/login", null,
-        b -> b.header("Authorization", basic(user, password))).statusCode() == 200;
+        b -> b.header("Authorization", basicAuthorization(user, password))).statusCode() == 200;
   }
 
   private String passwordHashOn(final int serverIndex, final String name) {
@@ -580,7 +570,7 @@ class HaSecurityMutationRoutingIT extends SharedClusterRaftHATest {
   private HttpResponse<String> asRoot(final int serverIndex, final String method, final String path,
       final String body) throws Exception {
     return send(serverIndex, method, path, body,
-        b -> b.header("Authorization", basic("root", BaseGraphServerTest.DEFAULT_PASSWORD_FOR_TESTS)));
+        b -> b.header("Authorization", basicAuthorization("root", BaseGraphServerTest.DEFAULT_PASSWORD_FOR_TESTS)));
   }
 
   /**
@@ -608,10 +598,6 @@ class HaSecurityMutationRoutingIT extends SharedClusterRaftHATest {
     } else
       builder.method(method, HttpRequest.BodyPublishers.noBody());
     return HTTP.send(builder.build(), HttpResponse.BodyHandlers.ofString());
-  }
-
-  private static String basic(final String user, final String password) {
-    return "Basic " + Base64.getEncoder().encodeToString((user + ":" + password).getBytes(StandardCharsets.UTF_8));
   }
 
   // ------------------------------------------------------------------ helpers of #8370

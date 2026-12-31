@@ -214,6 +214,16 @@ public interface CommandContext {
   }
 
   /**
+   * Whether this context, or one above it, holds the row {@link #isUnderEnclosingRow()} looks for: what a context asks the one above
+   * it. Asked from context to context instead of walked with {@link #getParent()}, which does not always answer the context itself:
+   * a remembered subquery hands out a view of it, behind which the row was not seen, and which takes a walk through it for a read of
+   * the outer query (issue #15917).
+   */
+  default boolean holdsEnclosingRow() {
+    return isUnderEnclosingRow();
+  }
+
+  /**
    * Whether the statement that runs in this context belongs to a query, which only reads: the scripts it calls run in a
    * {@link com.arcadedb.database.ReadOnlyScope}. A context nested in one that is read-only is read-only too.
    */

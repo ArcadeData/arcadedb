@@ -59,7 +59,8 @@ import java.util.NoSuchElementException;
  * (b:T) WHERE b.y = a.x} with an index on {@code T.y} looks up, for every {@code a}, the {@code b} whose {@code y} is
  * {@code a.x}, instead of crossing every {@code a} with every {@code b} (issue #8584). Nothing is buffered: the memory
  * the join holds does not grow with either side, except for a statement that writes the key it seeks, see
- * {@link #setStatementWritesKey}.
+ * {@link #setStatementWritesKey}, and when several rows hold a value the index cannot be sought by, see
+ * {@link RereadLabelTable}.
  * <p>
  * The key columns cover a leading prefix of the index, each from a conjunct {@code b.p = expression}: an expression of
  * the left row, or a literal or a parameter. The rest of the WHERE is still evaluated above the join, and the
@@ -67,8 +68,8 @@ import java.util.NoSuchElementException;
  * accepts. An index converts a key to the type of its property, which the Cypher {@code =} does not: a key it could
  * convert into a value the comparison would not call equal only adds rows the WHERE drops, and a key whose equality
  * the conversion cannot follow - a number against a string property, which equals a string spelling a RID, a temporal,
- * a list - reads the whole label for that row, as a product would. A DOUBLE or a FLOAT against a DECIMAL property equals every
- * decimal that narrows to it, each under a key of its own: the keys around it are read, as a range of the ordered index (#15794).
+ * a list - reads the whole label for that row, as a product would, or the vertices of its key from the second such row on.
+ * A DOUBLE or a FLOAT against a DECIMAL property equals every decimal that narrows to it, each under a key of its own: the keys around it are read, as a range of the ordered index (#15794).
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -150,12 +151,14 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
 
       private Result                         currentLeft;
       private IndexCursor                    cursor;
-      private Iterator<? extends Identifiable> scan;
+      private Iterator<Identifiable>         scan;
       private Result                         pending;
       // The row handed on next, when the join decides its keys and so merged it to test them
       private Result                         pendingMerged;
       // The values the keys evaluated to on the current left row
-      private Object[]                       leftValues;
+      private final Object[]                 leftValues = new Object[keys.length];
+      // The label hashed by the keys, for the left rows the index cannot answer (#16132)
+      private RereadLabelTable               labelTable;
       // The last row the conjuncts on the node rejected, rebound to the next vertex instead of a new row (issue #10818)
       private ResultInternal                 rejectedRight;
 
@@ -286,13 +289,10 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
 
       private void openRight() {
         final Object[] key = new Object[keys.length];
-        if (keyComparisons != null && leftValues == null)
-          leftValues = new Object[keys.length];
         KeyUse use = KeyUse.SEEK;
         for (int i = 0; i < keys.length; i++) {
           key[i] = keys[i].evaluateLeft(currentLeft, context);
-          if (leftValues != null)
-            leftValues[i] = key[i];
+          leftValues[i] = key[i];
           key[i] = declaredKey(declared[i], key[i], context.getDatabase());
           final KeyUse keyUse = keyUse(key[i], keyTypes[i]);
           if (keyUse == KeyUse.NONE)
@@ -300,9 +300,9 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
             return;
           if (keyUse == KeyUse.SCAN)
             use = KeyUse.SCAN;
-          else if (key[i] instanceof Float f && keyTypes[i] != Type.DECIMAL)
-            // Cypher reads a float through its decimal form: the index would widen its bits instead. A DECIMAL key is sought around
-            // the float itself: the decimals that narrow to it spread wider than the ones that narrow to its double
+          else if (key[i] instanceof Float f && !FloatingKeyBound.canBeLoose(keyTypes[i]))
+            // Cypher reads a float through its decimal form: the index would widen its bits instead. A DECIMAL or a DOUBLE key is
+            // sought around the float itself: the keys that narrow to it spread wider than the ones that narrow to its double
             key[i] = Type.widenFloat(f);
         }
 
@@ -322,10 +322,16 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
               index = null;
           }
         }
-        @SuppressWarnings("unchecked")
-        final Iterator<? extends Identifiable> all = (Iterator<? extends Identifiable>) (Object) context.getDatabase()
-            .iterateType(label, true);
-        scan = all;
+        if (labelTable == null)
+          labelTable = new RereadLabelTable(context, variable, keys, this::readLabel);
+        scan = labelTable.candidates(leftValues);
+        if (scan == null)
+          scan = readLabel();
+      }
+
+      @SuppressWarnings("unchecked")
+      private Iterator<Identifiable> readLabel() {
+        return (Iterator<Identifiable>) (Object) context.getDatabase().iterateType(label, true);
       }
 
       // The index the planner chose, by name and properties: one dropped and created again with other properties since the plan
@@ -349,16 +355,17 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
       // guarded readers: an index a concurrent CREATE, REBUILD or DROP INDEX is changing answers short with no error otherwise
       // (issue #14062). Null when the index cannot answer the key and the label has to be read
       private IndexCursor seek(final Object[] key) {
-        // A DOUBLE or a FLOAT equals every decimal that narrows to it: the keys around it are read and the comparison keeps the equal
-        // ones (#15794). An index with no key order, one created again under the name of the one planned on, cannot read them
-        final boolean aroundDecimal = FloatingKeyBound.hasLossyDecimal(keyTypes, key);
-        if (aroundDecimal && !index.supportsOrderedIterations())
+        // A DOUBLE or a FLOAT equals every decimal that narrows to it, and a FLOAT every double (#15884): the keys around it are read and
+        // the comparison keeps the equal ones (#15794). An index with no key order, one created again under the name of the one planned on,
+        // cannot read them
+        final boolean aroundKey = FloatingKeyBound.hasLooseSlot(keyTypes, key);
+        if (aroundKey && !index.supportsOrderedIterations())
           return null;
-        if (wholeKey && !aroundDecimal)
+        if (wholeKey && !aroundKey)
           return ConsistentKeyLookup.getForQuery(context.getDatabase(), index, key);
-        final IndexCursor range = aroundDecimal ?
-            index.rangeForQuery(true, FloatingKeyBound.widenedDecimals(keyTypes, key, false), true,
-                FloatingKeyBound.widenedDecimals(keyTypes, key, true), true) :
+        final IndexCursor range = aroundKey ?
+            index.rangeForQuery(true, FloatingKeyBound.widenedKey(keyTypes, key, false), true,
+                FloatingKeyBound.widenedKey(keyTypes, key, true), true) :
             index.rangeForQuery(true, key, true, key, true);
         return statementWritesKey ? ReadFirstIndexCursor.of(context, "IndexNestedLoopJoin", range) : range;
       }
@@ -379,6 +386,8 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
         currentLeft = null;
         rejectedRight = null;
         closeRight();
+        if (labelTable != null)
+          labelTable.close();
         if (leftResults != null) {
           leftResults.close();
           leftResults = null;

@@ -54,7 +54,7 @@ public final class BoltWireConnection implements AutoCloseable {
 
   /**
    * Connects to {@code port} and authenticates as root. Pass the port the listener actually bound (see
-   * {@link BaseBoltServerTest#getServerBoltPort()}), never a fixed one: the tests run the listener on an ephemeral port
+   * {@link BaseBoltServerTest#getServerBoltPort()}), never a fixed one: the tests run the listener on a port of their own
    * (issue #8209).
    */
   public BoltWireConnection(final int port, final String database) throws IOException {

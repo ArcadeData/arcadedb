@@ -27,12 +27,14 @@ import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.RecordEventsRegistry;
+import com.arcadedb.database.RecordFactory;
 import com.arcadedb.database.RecordInternal;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.BrokenChunkChainException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.exception.ExternalBucketNotFoundException;
 import com.arcadedb.exception.PageCorruptionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.EdgeSegment;
@@ -176,6 +178,12 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * overflowed 2GB (issue #11286) or the JVM ran out of memory.
    */
   private static final   int                       MINIMUM_RECORD_AREA_IN_PAGE      = 4096;
+  /**
+   * The largest page a bucket can be created with, and the largest value of the default page size settings: 16 times the default
+   * page of a bucket and 4 times the one of an external-property bucket. Enforced where a size is chosen only: a bucket that
+   * already has larger pages is opened, read and written as before.
+   */
+  public static final    int                       MAXIMUM_PAGE_SIZE                = 1024 * 1024;
   /**
    * Bytes a {@link #RECORD_PLACEHOLDER_POINTER} takes in its slot: the marker plus the 8-byte position of the content
    * record. The same 1 + 8 every page walk charges a pointer slot ({@code getPageOccupiedInBytes}), and more than the
@@ -1311,17 +1319,33 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       for (int pageId = 0; pageId < txPageCount; ++pageId) {
         final TransactionContext transaction = database.getTransaction();
         final BasePage page = transaction.getPage(new PageId(database, file.getFileId(), pageId), pageSize);
+        // #15892: BEFORE the scan is recorded, see trackScanOfPage
+        final BasePage committedPage = committedPageHiddenByImage(page);
         final boolean ownImage = transaction.trackScanOfPage(page);
         // #12575: THE TRANSACTION THAT READ THE PAGE, HANDED TO EVERY RECORD OF IT AS ITS READ MARKER. A CALLBACK THAT COMMITS
         // MID-PAGE LEAVES THE REST OF THE PAGE MARKED WITH THE TRANSACTION THAT READ IT, WHICH IS WHAT THE MARKER SAYS
         final long readInTransaction = transaction.getBeginSequence();
-        final short recordCountInPage = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+        final int recordCountInPage = getSlotCountToScan(page, committedPage);
 
         if (recordCountInPage > 0) {
           for (int recordIdInPage = 0; recordIdInPage < recordCountInPage; ++recordIdInPage) {
             final RID rid = new RID(fileId, recordPosition(pageId, maxRecordsInPage, recordIdInPage));
 
             try {
+              if (committedPage != null && isSlotUnused(page, recordIdInPage)) {
+                // #15892: NOT A RECORD OF THE TRANSACTION'S OWN IMAGE: THE COMMITTED PAGE MAY HAVE ONE THE IMAGE HIDES
+                final int hiddenPosition = hiddenRecordPosition(committedPage, recordIdInPage);
+                if (hiddenPosition != 0) {
+                  final long hiddenSize = committedPage.readNumber(hiddenPosition);
+                  final Binary view = hiddenSize > 0 ?
+                      committedPage.getImmutableView(hiddenPosition + committedPage.readNumberSize(hiddenPosition), (int) hiddenSize) :
+                      getRecordFromCommittedPage(rid);
+                  if (view != null && !callback.onRecord(rid, view, false, readInTransaction))
+                    return;
+                }
+                continue;
+              }
+
               final int recordPositionInPage = getRecordPositionInPage(page, recordIdInPage);
               if (recordPositionInPage == 0)
                 // DELETED RECORD (>= 24.1.1, IT WAS CLEANED CORRUPTED RECORD BEFORE)
@@ -1357,7 +1381,10 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
               }
 
             } catch (final Exception e) {
-              final boolean reThrowException = e instanceof DatabaseIsReadOnlyException;
+              // A SCAN THAT GOES ON WITHOUT THE RECORDS WHOSE EXTERNAL VALUES ARE NOT THERE WOULD PASS FOR COMPLETE, A REBUILD
+              // FOR DONE (ISSUE #16270)
+              final boolean reThrowException =
+                  e instanceof DatabaseIsReadOnlyException || errorRecordCallback == null && e instanceof ExternalBucketNotFoundException;
 
               if (errorRecordCallback != null) {
                 if (!errorRecordCallback.onErrorLoading(rid, e))
@@ -1799,7 +1826,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * head chunk keep their body elsewhere, so it is assembled and compared whole (#8985), and the off-page fingerprint
    * ({@link #offPageContentFingerprint(RID, BasePage, boolean)}) covers what changes AFTER that. A placeholder's
    * content returns {@code false}: it is not a record of its own. A freed or deleted slot also returns {@code false}:
-   * the commit's own vanished-record check (#4959) is what reports that one.
+   * {@link #holdsRecordAt} tells that one.
    * <p>
    * Throws only the retryable {@link ConcurrentModificationException} of a multi-page record found moving while it was
    * assembled. A page that cannot be read where a record was is not a reason to fail a write that would otherwise
@@ -1846,6 +1873,26 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           .log(this, Level.FINE, "Unable to re-read record %s on page %s while taking it for update", e, rid,
               page.getPageId());
       return false;
+    }
+  }
+
+  /**
+   * Whether the slot of {@code rid} on {@code page} holds a record of its own: in place, in parts, or behind a placeholder pointer. A free
+   * slot does not, and neither does one that a part or the moved content of another record has taken. A slot that cannot be read answers
+   * true: that is left to whoever reads the record.
+   */
+  public boolean holdsRecordAt(final RID rid, final BasePage page) {
+    try {
+      final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
+      if (positionInPage >= page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
+        return false;
+      final int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
+      if (recordPositionInPage == 0)
+        return false;
+      final long marker = page.readNumber(recordPositionInPage);
+      return marker > 0 || marker == RECORD_PLACEHOLDER_POINTER || marker == FIRST_CHUNK;
+    } catch (final Exception e) {
+      return true;
     }
   }
 
@@ -1964,13 +2011,14 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       long total = 0;
       int undecodableSlots = 0;
 
-      final int txPageCount = getReadablePageCount();
+      // #15892: THE COMMITTED PAGES, NOT THE TRANSACTION'S OWN IMAGES OF THEM: AN IMAGE MISSES WHAT OTHERS COMMITTED TO THE PAGE SINCE IT
+      // WAS TAKEN, AND THE BASE DERIVED FROM IT WAS CACHED WITHOUT THOSE RECORDS, FOR EVERYBODY. THE TRANSACTION'S OWN WRITES ARE ITS DELTA,
+      // AS ON THE CACHED PATH ABOVE
+      final int committedPageCount = pageCount.get();
 
-      for (int pageId = 0; pageId < txPageCount; ++pageId) {
-        final PageId pageIdToLoad = new PageId(database, file.getFileId(), pageId);
-        final BasePage page = transaction != null ?
-                transaction.getPage(pageIdToLoad, pageSize) :
-                database.getPageManager().getImmutablePage(pageIdToLoad, pageSize, false, false);
+      for (int pageId = 0; pageId < committedPageCount; ++pageId) {
+        final BasePage page = database.getPageManager()
+            .getSharedImmutablePage(new PageId(database, file.getFileId(), pageId), pageSize);
 
         final short recordCountInPage = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
 
@@ -2010,14 +2058,11 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       // an enclosing transaction). On a lock-acquisition timeout (NO) the scan ran lock-free and may be drifted,
       // so leave the counter at -1 and return a best-effort value: a later call recomputes cleanly.
       if (lockStatus != LockManager.LOCK_STATUS.NO) {
-        // The scan reads the transaction's view (getPage returns its uncommitted pages first), so `total`
-        // already includes this transaction's pending delta. Cache the COMMITTED base (total - pending) so the
-        // commit-time fold adds the delta exactly once instead of double-counting it; the caller still gets the
-        // transaction-visible `total` below.
+        // The scan reads the committed pages, so `total` is the COMMITTED base: the commit-time fold adds this
+        // transaction's pending delta to it exactly once, and the caller gets base plus delta below.
         // #8649: the scan ran under the lock, so its length is what a replicated apply has to wait out to leave it alone
         lastRecountScanMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - scanStartNanos);
-        final long refusedInARow = publishRecomputedCountOrRefusalRun(
-            transaction != null ? total - transaction.getBucketRecordDelta(fileId) : total, stampAtScanStart);
+        final long refusedInARow = publishRecomputedCountOrRefusalRun(total, stampAtScanStart);
         if (refusedInARow > 0) {
           // #8649: one refusal is the expected cost of a catch-up, so it stays at FINE. A run of them means the
           // replication never leaves this bucket a quiet window and every count(*) is a full scan: WARNING on 4, 8,
@@ -2031,11 +2076,9 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         LogManager.instance().log(this, Level.FINE,
                 "count() recompute on bucket '%s' ran lock-free after a %dms lock-acquisition timeout; result not cached", componentName,
                 lockTimeout);
-      if (transaction == null)
-        return total;
-      // THE SCAN COUNTED THE TRANSACTION'S VIEW: ITS COMMITTED PART IS WHAT A REPEATABLE_READ TRANSACTION KEEPS (#10712)
-      final long pending = transaction.getBucketRecordDelta(fileId);
-      return transaction.getRepeatableCommittedCount(fileId, total - pending) + pending;
+      return transaction != null ?
+          transaction.getRepeatableCommittedCount(fileId, total) + transaction.getBucketRecordDelta(fileId) :
+          total;
 
     } catch (final IOException e) {
       throw new DatabaseOperationException("Cannot count bucket '" + componentName + "'", e);
@@ -3041,7 +3084,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * The flag lives on {@code DatabaseContextTL} rather than in a thread-local of its own so that it is scoped per
    * DATABASE as well as per thread; see the field's javadoc for why that distinction matters.
    */
-  boolean fireBeforeReadEvents(final RID rid) {
+  public boolean fireBeforeReadEvents(final RID rid) {
     final RecordEventsRegistry databaseEvents = (RecordEventsRegistry) database.getEvents();
     if (!databaseEvents.hasBeforeReadListenersInDatabase())
       // NOBODY LISTENS ON THIS DATABASE OR ON ANY OF ITS TYPES: NO NEED TO FIND THE TYPE OF THE RECORD TO FIND ITS
@@ -3066,12 +3109,46 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       // query, and firing again is the recursion this exists to stop.
       return true;
 
+    if (context.getDeferredReadEvents() != null)
+      // Asked once the lookup has settled on the records it returns
+      return true;
+
     context.setFiringReadEvents(true);
     try {
       return dispatchBeforeRead(rid, databaseEvents, typeEvents);
     } finally {
       context.setFiringReadEvents(false);
     }
+  }
+
+  /**
+   * {@link #fireBeforeReadEvents(RID)} for a caller that has the content of the record in hand: the listeners are not asked about the
+   * records of an edge list, which the engine keeps to link the graph (issue #14358). They are asked about the value of an EXTERNAL
+   * property, so a listener can hide it.
+   */
+  boolean fireBeforeReadEvents(final RID rid, final Binary content) {
+    if (!hasBeforeReadListenersInDatabase())
+      return true;
+    return isEdgeListRecordOfUnownedBucket(content) || fireBeforeReadEvents(rid);
+  }
+
+  /**
+   * Whether the content is a segment or the stripe directory of an edge list. Told by the type byte of the record and not by its bucket:
+   * a bucket that was the application's can be adopted for the edge lists with its records in it, and the edge lists of a detached
+   * vertex bucket belong to no type any more. A bucket a type owns holds none of them, so its records are not looked at.
+   */
+  private boolean isEdgeListRecordOfUnownedBucket(final Binary content) {
+    return database.getSchema().getTypeByBucketId(fileId) == null && content.size() > 0
+        && RecordFactory.isEdgeListRecordType(content.getByte(0));
+  }
+
+  /** Whether a BEFORE READ listener exists and no type owns this bucket: only the content tells whose its records are. */
+  boolean firesBeforeReadEventsByContent() {
+    return hasBeforeReadListenersInDatabase() && database.getSchema().getTypeByBucketId(fileId) == null;
+  }
+
+  private boolean hasBeforeReadListenersInDatabase() {
+    return ((RecordEventsRegistry) database.getEvents()).hasBeforeReadListenersInDatabase();
   }
 
   private boolean dispatchBeforeRead(final RID rid, final RecordEventsRegistry databaseEvents,
@@ -3097,15 +3174,21 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     return getRecordInternal(rid, readPlaceHolderContent, true);
   }
 
+  /** Whether the transaction reads the record from a page of its own: one it modified, or pinned under {@code REPEATABLE_READ}. */
+  public boolean isPageHeldInTransaction(final TransactionContext tx, final long position) {
+    return tx.getPinnedPage(new PageId(database, file.getFileId(), (int) (position / maxRecordsInPage))) != null;
+  }
+
   /**
    * The record as its slot holds it now, for the delete that is about to remove it and has to know which index entries and
    * EXTERNAL values go with it (#11733). Read without the before-read events: the delete was granted, the image is handed
    * to no caller and to no listener, and a listener hiding the record from users must not decide which entries the delete
-   * removes. Not a way to read a record: {@link #getRecord(RID)} is.
+   * removes. And for the MongoDB plugin, to correct the keys it derives from the content (#12592). Not a way to read a record:
+   * {@link #getRecord(RID)} is, and this one asks for no permission.
    *
    * @return {@code null} when the slot holds no record
    */
-  public Binary getRecordForDeleteCleanup(final RID rid) {
+  public Binary getRecordWithoutEvents(final RID rid) {
     return getRecordInternal(rid, false, false);
   }
 
@@ -3113,7 +3196,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * @param fireEvents {@code false} to read the content a placeholder points to: the before-read events are about the
    *                   record the caller asked for, under the RID it knows, and already ran for it. Firing them again for
    *                   the internal position of its content notified a listener twice, the second time with a RID no
-   *                   user ever sees (#8312). And for {@link #getRecordForDeleteCleanup(RID)}
+   *                   user ever sees (#8312). And for {@link #getRecordWithoutEvents(RID)}
    */
   Binary getRecordInternal(final RID rid, final boolean readPlaceHolderContent, final boolean fireEvents) {
     // A position that names no slot names no record: read as a slot, a negative one lands in the page header. Before the
@@ -3122,8 +3205,15 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       throw new RecordNotFoundException("Record " + rid + " not found", rid);
 
     // INVOKE EVENT CALLBACKS
-    if (fireEvents && !fireBeforeReadEvents(rid))
-      return null;
+    if (fireEvents && hasBeforeReadListenersInDatabase()) {
+      if (firesBeforeReadEventsByContent()) {
+        // Loaded first, and handed out only if the listeners agree
+        final Binary content = getRecordInternal(rid, readPlaceHolderContent, false);
+        return content != null && fireBeforeReadEvents(rid, content) ? content : null;
+      }
+      if (!fireBeforeReadEvents(rid))
+        return null;
+    }
 
     final int pageId = (int) (rid.getPosition() / maxRecordsInPage);
     final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
@@ -3143,7 +3233,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       final boolean headPrePinned = heldPage != null;
       // ONE LOOKUP OF THE TRANSACTION'S PAGES PER RECORD, NOT TWO: getPage() WOULD ASK THEM AGAIN (#11007). EVERY READ OF THE
       // PAGE BELOW IS AT AN ABSOLUTE POSITION, THE CONTENT IS HANDED OUT AS A VIEW OF ITS OWN: THE SHARED VIEW SERVES IT (#10820)
-      final BasePage page = heldPage != null ? heldPage : readTransaction.getPageNotHeldForAbsoluteReads(headPageId, pageSize);
+      final BasePage page = heldPage != null ? heldPage : readTransaction.getPageNotHeldForTransientReads(headPageId, pageSize);
 
       final short recordCountInPage = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
       final int recordPositionInPage = positionInPage < recordCountInPage ? getRecordPositionInPage(page, positionInPage) : 0;
@@ -3204,7 +3294,12 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
       final int recordContentPositionInPage = recordPositionInPage + recordHeaderSize;
 
-      return page.getImmutableView(recordContentPositionInPage, (int) recordSize);
+      final Binary content = page.getImmutableView(recordContentPositionInPage, (int) recordSize);
+      // #16310: THE RECORD IS A VIEW OF THE PAGE AND OUTLIVES THIS READ: A SCAN THAT READ THE PAGE MUST NOT USE ITS MEMORY AGAIN
+      final ScanBuffers scan = PageManager.currentScanOf(headPageId);
+      if (scan != null)
+        scan.keep(pageId, content.getContent());
+      return content;
 
     } catch (final IOException e) {
       throw new DatabaseOperationException("Error on lookup of record " + rid, e);
@@ -3252,6 +3347,9 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         && recentPageId.getDatabase() == database ? recentPageId : new PageId(database, file.getFileId(), pageId);
     final TransactionContext transaction = database.getTransaction();
     final BasePage page = transaction.getPageForAbsoluteReads(id, pageSize);
+    if (page instanceof MutablePage && isSlotUnused(page, positionInPage) && isHiddenFromReadCommittedByOwnPageImage(new RID(fileId, position)))
+      // #15892: the record is on the committed page only, where the read through the database finds it. No read of the image
+      return null;
     // #11590: see getRecordInternal
     transaction.trackReadFromPage(page, positionInPage);
     if (positionInPage >= page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
@@ -3284,11 +3382,18 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       for (int pageId = 0; pageId < txPageCount; ++pageId) {
         final TransactionContext transaction = database.getTransaction();
         final BasePage page = transaction.getPageForAbsoluteReads(new PageId(database, file.getFileId(), pageId), pageSize);
+        // #15892: see scan()
+        final BasePage committedPage = committedPageHiddenByImage(page);
         transaction.trackScanOfPage(page);
-        final short recordCountInPage = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+        final int recordCountInPage = getSlotCountToScan(page, committedPage);
         for (int recordIdInPage = 0; recordIdInPage < recordCountInPage; ++recordIdInPage) {
           final long recordSize;
           try {
+            if (committedPage != null && isSlotUnused(page, recordIdInPage)) {
+              if (hiddenRecordPosition(committedPage, recordIdInPage) != 0)
+                consumer.accept(recordPosition(pageId, maxRecordsInPage, recordIdInPage));
+              continue;
+            }
             final int recordPositionInPage = getRecordPositionInPage(page, recordIdInPage);
             if (recordPositionInPage == 0)
               continue;
@@ -4593,6 +4698,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     // first: an entry the transaction does not track would never be released
     tx.trackNewPageReservation(this, pageNumber);
     inFlightNewPages.put(pageNumber, tx);
+    tx.setLastAppendedPage(file.getFileId(), pageNumber);
     return page;
   }
 
@@ -4746,6 +4852,51 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
               page.getPageId());
       return null;
     }
+  }
+
+  /**
+   * The committed page a scan reads the slots without a record of {@code page} from, when {@code page} is the image this transaction took
+   * at its first write to it and another transaction committed to the page since (#15892): the image has no room for the records of that
+   * commit, which {@link #getRecordInternal} serves from the committed page one by one (#12644, {@link #isRecordHiddenByOwnPageImage}).
+   * {@code null} when the image hides nothing: not an image of the transaction's own, nobody committed to the page since, a page no commit
+   * has published yet, or a {@code REPEATABLE_READ} transaction, which asked for a snapshot. One look at the page cache per page of the
+   * transaction's own, none for any other page. The page answered is read at absolute positions only.
+   */
+  BasePage committedPageHiddenByImage(final BasePage page) throws IOException {
+    if (!(page instanceof MutablePage) || page.getPageId().getPageNumber() >= pageCount.get() || database.getTransaction()
+        .isRepeatableRead())
+      return null;
+    final BasePage committed = database.getPageManager().getSharedImmutablePage(page.getPageId(), pageSize);
+    return committed != null && committed.getVersion() > page.getVersion() ? committed : null;
+  }
+
+  /** The slots a scan of {@code page} goes through, the ones only {@code committedPage} has included, null when it hides none (#15892). */
+  int getSlotCountToScan(final BasePage page, final BasePage committedPage) {
+    final int slots = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
+    return committedPage == null ? slots : Math.max(slots, committedPage.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET));
+  }
+
+  /** Whether the record table of {@code page} has no entry for {@code slot}: past its end, or a hole in it (#15892). */
+  public boolean isSlotUnused(final BasePage page, final int slot) {
+    return slot >= page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET)
+        || page.readUnsignedInt(PAGE_RECORD_TABLE_OFFSET + slot * INT_SERIALIZED_SIZE) == 0;
+  }
+
+  /**
+   * Where {@code committedPage}, a page {@link #committedPageHiddenByImage} answered, holds the record of a slot that is
+   * {@link #isSlotUnused unused} in the transaction's own image, 0 when there is none to read: the rules of
+   * {@link #isRecordHiddenByOwnPageImage}, for a scan that has both pages in hand. A record the transaction deleted itself is gone for it,
+   * and a continuation chunk or the content behind a placeholder pointer is not a record of its own.
+   */
+  int hiddenRecordPosition(final BasePage committedPage, final int slot) throws IOException {
+    if (isSlotUnused(committedPage, slot) || database.getTransaction()
+        .isDeletedInTransaction(fileId, recordPosition(committedPage.getPageId().getPageNumber(), maxRecordsInPage, slot)))
+      return 0;
+    final int recordPositionInPage = getRecordPositionInPage(committedPage, slot);
+    if (recordPositionInPage == 0)
+      return 0;
+    final long marker = committedPage.readNumber(recordPositionInPage);
+    return marker > 0 || marker == RECORD_PLACEHOLDER_POINTER || marker == FIRST_CHUNK ? recordPositionInPage : 0;
   }
 
   /** The number of slots in the record table of {@code page}, free ones included (#11590). */
@@ -6986,6 +7137,18 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     return loadMultiPageRecord(originalRID, firstPage, recordPositionInPage, recordMarker, recordHeaderSize, false);
   }
 
+  /** The buffer a multi-page record is assembled in: a used one when a scan that gives its records back is reading it (issue #16310). */
+  private static Binary newRecordBuffer(final PageId headPageId, final int recordSize) {
+    final ScanBuffers scan = PageManager.currentScanOf(headPageId);
+    final byte[] array = scan != null ? scan.takeRecordBuffer(recordSize) : null;
+    if (array == null)
+      return new Binary(recordSize);
+    // THE LIMIT OF AN ARRAY LARGER THAN THE RECORD: A READ PAST THE RECORD FAILS, AS ON AN ARRAY OF ITS SIZE
+    final Binary buffer = new Binary(array, 0);
+    buffer.getByteBuffer().limit(recordSize);
+    return buffer;
+  }
+
   /**
    * What the walk of a multi-page record keeps of a chunk past the first {@link #UNCOPIED_CHUNK_VIEWS} of its chain, until it
    * assembles the record (issue #12370): the chunk's view as it is, or a copy of its bytes when the view holds an array more than
@@ -7165,7 +7328,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                   chunks, refreshableChunks);
 
           // A getPage that throws pins nothing: the transaction caches a page only once it has loaded it
-          final BasePage nextPage = database.getTransaction().getPage(nextPageId, pageSize);
+          // #16310: a view of the chunk lives until the record is assembled, below
+          final BasePage nextPage = database.getTransaction().getPageForTransientReads(nextPageId, pageSize);
           brokenHopPage = chunkPageId;
           brokenHopRefreshable = nextRefreshable;
 
@@ -7214,7 +7378,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         brokenChainCause = e;
       }
 
-      final Binary record = new Binary((int) recordSize);
+      final Binary record = newRecordBuffer(firstPageId, (int) recordSize);
       for (int i = 0; i < chunks; i++)
         record.append(chunkViews[i]);
 
@@ -7439,8 +7603,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       }
 
       final BasePage currentPage = database.getPageManager()
-              .getImmutablePage(new PageId(database, file.getFileId(), (int) chainTrace[trace + CHAIN_TRACE_PAGE_NUMBER]),
-                      pageSize, false, true);
+              .getSharedPageForTransientReads(
+                      new PageId(database, file.getFileId(), (int) chainTrace[trace + CHAIN_TRACE_PAGE_NUMBER]), pageSize);
 
       if (currentPage != null && currentPage.getVersion() != chainTrace[trace + CHAIN_TRACE_PAGE_VERSION]) {
         // The pointer this chunk carries is the NEXT chunk's own (page, slot), so the chain's shape is checked with
@@ -9834,6 +9998,16 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           return bestPageAnalysis;
         }
       }
+    }
+
+    // THE PAGE THE PREVIOUS TRANSACTION OF AN APPENDING SEQUENCE LEFT PARTLY FILLED. A page a rollback took back may not exist
+    final TransactionContext tx = database.getTransaction();
+    final int appendedPage = tx.getLastAppendedPage(file.getFileId());
+    if (appendedPage > -1 && appendedPage < txPageCounter - 1 && appendedPage != avoidPageNumber
+            && !isNewPageOfAnotherTransaction(appendedPage, tx)) {
+      final PageAnalysis appendedPageAnalysis = getAvailableSpaceInPage(appendedPage, spaceNeeded, multiPageRecord);
+      if (!appendedPageAnalysis.createNewPage)
+        return appendedPageAnalysis;
     }
 
     // CHECK IF THERE IS SPACE IN THE LAST PAGE

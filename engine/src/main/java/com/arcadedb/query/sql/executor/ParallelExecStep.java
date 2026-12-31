@@ -292,6 +292,14 @@ public class ParallelExecStep extends AbstractExecutionStep {
   }
 
   @Override
+  public boolean isStillValid(final CommandContext context) {
+    for (final InternalExecutionPlan plan : subExecutionPlans)
+      if (!plan.isStillValid(context))
+        return false;
+    return true;
+  }
+
+  @Override
   public ExecutionStep copy(final CommandContext context) {
     return new ParallelExecStep(subExecutionPlans.stream().map(x -> x.copy(context)).collect(Collectors.toList()), context);
   }

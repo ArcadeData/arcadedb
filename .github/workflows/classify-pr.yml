@@ -16,7 +16,8 @@ name: Classify Pull Requests
 # The model's JSON travels from classify to apply as an artifact, not as a job output. The runner
 # drops a job output whose value contains any string it has masked ("Skip output ... since it may
 # contain secret"), which is decided by the text of the review and left apply with nothing, so the
-# PR got `verdict=none` on every dispatch (#12492). Step outputs and files are not filtered.
+# PR got `verdict=none` on every dispatch (#12492). Files are not filtered. No step takes it as a
+# value either: the runner prints the environment and the inputs of a step in the log.
 #
 # Nothing from the PR head is ever checked out or executed: every checkout takes the base branch,
 # which is the default under pull_request_target, and the PR reaches the model only as files of
@@ -163,15 +164,18 @@ jobs:
       # pr-context.json, pr.diff and pr-meta.json. The model reads these instead of composing API
       # calls, so it needs no token and no shell.
       - name: Write the PR into the workspace
+        id: context
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           PR_NUMBER: ${{ needs.gate.outputs.number }}
           HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+          # As in apply: the branches whose review is limited to what the code does.
+          WITHHOLD_HEAD_REF: ${{ vars.CLASSIFY_PR_WITHHOLD_HEAD_REF }}
         with:
           script: |
             const fs = require("fs");
             const path = require("path");
-            const { isArea } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/pr-classify-apply.js`);
+            const { isArea, isLimited } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/pr-classify-apply.js`);
             const { owner, repo } = context.repo;
             const number = Number(process.env.PR_NUMBER);
             const headSha = process.env.HEAD_SHA;
@@ -187,6 +191,8 @@ jobs:
               core.setFailed(`classify-pr: head moved from ${headSha} to ${pr.head.sha}; the newer run owns it`);
               return;
             }
+
+            core.setOutput("withhold", String(isLimited(pr, `${owner}/${repo}`)));
 
             // GitHub refuses the diff of a very large PR (406); the model then works from the file list.
             let diff = "";
@@ -367,24 +373,23 @@ jobs:
 
       # Hands the model's JSON to apply. This is a no-model step that runs after the model, which
       # cannot reach it: the file is under RUNNER_TEMP, outside the workspace its tools are pinned to.
-      # Only the model's decision is written: no environment, no token. The runner filters job
-      # outputs through its secret masker and does not filter a step output, which is why the value
-      # is read here and not passed to the next job. The file stays as untrusted as the model's
-      # answer: apply validates it and redacts the review before anything is posted.
+      # Only the model's decision is written: no environment, no token. It is read from the result file
+      # of the action, never from its `structured_output`: the runner prints the environment and the
+      # inputs of a step in the log. The review is limited here, where the branch asks for it, as well
+      # as in apply. The file stays as untrusted as the model's answer: apply validates it and redacts
+      # the review before anything is posted.
       - name: Save the decision for the apply job
         id: save
         if: always()
-        shell: bash
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          DECISION: ${{ steps.classify.outputs.structured_output }}
-        run: |
-          saved=false
-          if [ -n "$DECISION" ]; then
-            mkdir -p "$RUNNER_TEMP/classify-decision"
-            printf '%s' "$DECISION" > "$RUNNER_TEMP/classify-decision/decision.json"
-            saved=true
-          fi
-          echo "saved=$saved" >> "$GITHUB_OUTPUT"
+          EXECUTION_FILE: ${{ steps.classify.outputs.execution_file }}
+          DECISION_FILE: ${{ runner.temp }}/classify-decision/decision.json
+          WITHHOLD: ${{ steps.context.outputs.withhold }}
+        with:
+          script: |
+            const { saveDecision } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/pr-classify-apply.js`);
+            core.setOutput("saved", String(saveDecision(process.env)));
 
       # Short retention: the file is read by apply seconds from now, and a re-run of apply is the
       # only reason it may be read again. The name carries the head the decision is for, so apply

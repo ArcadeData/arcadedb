@@ -19,9 +19,11 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.ast.ArithmeticExpression;
 import com.arcadedb.query.opencypher.ast.BooleanCoercionExpression;
@@ -151,7 +153,7 @@ final class AggregationShortcutPlanner {
       final AbstractExecutionStep currentStep,
       final CommandContext context,
       final Set<String> boundVariables) {
-    if (SecurityHelper.hasFineGrainedReadRules(database))
+    if (SecurityHelper.hasFineGrainedReadRules(database) || DatabaseLinks.hasLinks(database))
       return null;
     // 1. First OPTIONAL MATCH must have exactly one path pattern (single hop)
     if (!firstMatch.hasPathPatterns() || firstMatch.getPathPatterns().size() != 1)
@@ -451,7 +453,7 @@ final class AggregationShortcutPlanner {
       final AbstractExecutionStep currentStep,
       final CommandContext context,
       final Set<String> boundVariables) {
-    if (SecurityHelper.hasFineGrainedReadRules(database))
+    if (SecurityHelper.hasFineGrainedReadRules(database) || DatabaseLinks.hasLinks(database))
       return null;
 
     // 1. Must be OPTIONAL MATCH with exactly one path pattern
@@ -670,7 +672,7 @@ final class AggregationShortcutPlanner {
    */
   boolean tryFuseAggregationIntoChain(final List<ReturnClause.ReturnItem> items,
       final AbstractExecutionStep currentStep) {
-    if (SecurityHelper.hasFineGrainedReadRules(database))
+    if (SecurityHelper.hasFineGrainedReadRules(database) || DatabaseLinks.hasLinks(database))
       return false;
     if (physicalPlan == null || !(physicalPlan.getRootOperator() instanceof GAVFusedChainOperator chain)
         || !CypherExecutionPlan.isOptimizedMatchStep(currentStep))
@@ -726,7 +728,7 @@ final class AggregationShortcutPlanner {
    */
   AbstractExecutionStep tryCountDistinctEndpoints(final List<ReturnClause.ReturnItem> items,
       final AbstractExecutionStep currentStep, final CommandContext context) {
-    if (SecurityHelper.hasFineGrainedReadRules(database))
+    if (SecurityHelper.hasFineGrainedReadRules(database) || DatabaseLinks.hasLinks(database))
       return null;
     if (physicalPlan == null || !CypherExecutionPlan.isOptimizedMatchStep(currentStep) || items.size() != 1
         || statement.getWhereClause() != null || statement.getClausesInOrder() == null
@@ -785,7 +787,7 @@ final class AggregationShortcutPlanner {
    */
   AbstractExecutionStep tryCountDistinctEndpointsOfSteps(final List<ClauseEntry> clausesInOrder,
       final List<ReturnClause.ReturnItem> items, final AbstractExecutionStep currentStep, final CommandContext context) {
-    if (SecurityHelper.hasFineGrainedReadRules(database))
+    if (SecurityHelper.hasFineGrainedReadRules(database) || DatabaseLinks.hasLinks(database))
       return null;
     if (items.size() != 1 || clausesInOrder == null || clausesInOrder.size() != 2
         || clausesInOrder.getFirst().getType() != ClauseEntry.ClauseType.MATCH
@@ -848,7 +850,9 @@ final class AggregationShortcutPlanner {
    *   seek, which a selective predicate on the source is better served by;</li>
    *   <li>the view is ready, not stale, and covers every vertex type the two labels can match, so enumerating its nodes
    *   finds every source the label scan would; with no label on the far end, it covers every vertex type (a
-   *   transaction holding changes the view cannot see gets no view at all from the registry).</li>
+   *   transaction holding changes the view cannot see gets no view at all from the registry);</li>
+   *   <li>the statement is not a branch of a UNION next to one that writes, whose nodes come from the records
+   *   (issue #15997).</li>
    * </ul>
    * The walk always starts from the outgoing end of the relationship, where every edge type keeps its adjacency.
    *
@@ -856,9 +860,10 @@ final class AggregationShortcutPlanner {
    */
   AbstractExecutionStep tryGAVOneHopScan(final CommandContext context) {
     // A GRAPH ANALYTICAL VIEW HOLDS EVERY RECORD, NOT THE ONES A READ RULE LEAVES VISIBLE
-    if (SecurityHelper.hasFineGrainedReadRules(database))
+    if (SecurityHelper.hasFineGrainedReadRules(database) || DatabaseLinks.hasLinks(database))
       return null;
-    if (physicalPlan == null || statement.getWhereClause() != null || statement.getClausesInOrder() == null)
+    if (physicalPlan == null || statement.getWhereClause() != null || statement.getClausesInOrder() == null
+        || GraphViewPins.withholdsNodes(context))
       return null;
 
     MatchClause matchClause = null;
@@ -1033,6 +1038,8 @@ final class AggregationShortcutPlanner {
     if (SecurityHelper.hasFineGrainedReadRules(database))
       return null;
 
+    if (DatabaseLinks.hasLinks(database))
+      return null;
     if (returnClause == null || !returnClause.hasAggregations() || !returnClause.hasNonAggregations())
       return null;
     if (returnClause.isDistinct())

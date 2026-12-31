@@ -182,13 +182,47 @@ public final class PeerCapabilities {
   public static final String FINE_GRAINED_PRIVILEGES = "fine-grained-privileges";
 
   /**
+   * This node reads the RID of a record of a linked database (issue #15819), which carries the number of the link in the high bits of its
+   * bucket id.
+   * <p>
+   * Not a Raft section: the RIDs live in the bytes of the edges and of the edge lists, in the pages a transaction replicates, and a build
+   * that predates them applies the pages and then takes such a RID for one of a bucket that does not exist. So
+   * {@code CREATE DATABASE LINK} is refused while any peer has not advertised this token: without a link no such RID is ever written.
+   */
+  public static final String DATABASE_LINKS = "database-links";
+
+  /**
+   * This node knows the {@code backupDatabase} database permission (issue #11334).
+   * <p>
+   * Not an entry and not a section: the name lives inside the group and the API-token documents. A build that predates it installs
+   * the document, and then either ignores the name or, before issue #14077 was fixed, fails every request of the users it was
+   * granted to. So a change that adds a grant of it is refused while any peer has not advertised this token, and so is the
+   * seed of a joining peer when the documents in force grant it at all, see
+   * {@link SecurityEntryCapabilityGate#requireEveryPeerKnowsThePermissions}. A change that adds none is not affected, whatever
+   * the document already grants (issue #15977): a revocation, or the removal of access from a group, must not wait for a peer
+   * because another group or token holds the permission.
+   */
+  public static final String SECURITY_BACKUP_PERMISSION = "security-backup-permission";
+
+  /**
+   * This node accepts a cluster token derived from the configured root password only while that password is the root
+   * user's.
+   * <p>
+   * Not an entry and not a section: it is a rule every node has to apply together, because a node that applies it refuses
+   * the requests of one that still sends such a token. So no node applies it before every peer has advertised this token;
+   * until then the derived token is accepted as before. See {@link ClusterTokenProvider#isTokenInForce()}.
+   */
+  public static final String DERIVED_TOKEN_CHECK = "derived-token-check";
+
+  /**
    * Everything this build can decode. Immutable, and deliberately a whitelist written out by hand rather than
    * derived from anything: a capability is a promise about the wire format, and the only thing that can make it
    * true is a human having checked that the decoder is present.
    */
   public static final Set<String> LOCAL = Set.of(SCHEMA_DELTA, SECURITY_PRECONDITION, SECURITY_GROUPS_ENTRY,
       SECURITY_API_TOKENS_ENTRY, TX_PREPARED_AT_INDEX, SCHEMA_FILE_RENAMES, DATABASE_CONFIGURATION_ENTRY,
-      TX_FULLTEXT_CORPUS_DELTAS, FIXED_WIDTH_FLOAT_ARRAYS, RESTORE_FENCE, TS_DOWNSAMPLED_GRANULARITY, FINE_GRAINED_PRIVILEGES);
+      TX_FULLTEXT_CORPUS_DELTAS, FIXED_WIDTH_FLOAT_ARRAYS, RESTORE_FENCE, TS_DOWNSAMPLED_GRANULARITY,
+      SECURITY_BACKUP_PERMISSION, DATABASE_LINKS, DERIVED_TOKEN_CHECK, FINE_GRAINED_PRIVILEGES);
 
   private PeerCapabilities() {
     // utility class

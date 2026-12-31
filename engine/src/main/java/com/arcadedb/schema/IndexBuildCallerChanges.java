@@ -18,13 +18,16 @@
  */
 package com.arcadedb.schema;
 
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.CommittedReadScope;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentIndexer;
+import com.arcadedb.database.IndexMaintenanceReads;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
@@ -90,7 +93,7 @@ final class IndexBuildCallerChanges {
     final List<RID> written = tx.getWrittenRecordIdsIn(bucketIds);
     // Whatever the transaction wrote to the bucket up to here is queued by the pass below, and what it writes from here on is
     // queued as it is written: its commit owes this index nothing more
-    tx.indexReconciled(index.getName());
+    tx.indexReconciled(database.getTransactionManager().getIndexRegisteredAt(index.getName()));
     if (written.isEmpty())
       return;
 
@@ -116,21 +119,29 @@ final class IndexBuildCallerChanges {
         final Document before = committed[i - from];
         final Document pending = readDocument(database, tx, rid);
 
-        if (before == null) {
-          if (pending != null) {
-            indexer.addToIndex(index, rid, pending);
-            if (callback != null)
-              callback.onDocumentIndexed(pending, ++indexed);
-          }
-        } else if (pending == null)
-          indexer.removeFromIndex(index, rid, before);
-        else
-          indexer.updateDocument(before, pending, thisIndex);
+        try {
+          // The keys are read here, the ones of EXTERNAL values from another bucket
+          IndexMaintenanceReads.runWithoutPermissions(database, () -> {
+            if (before == null) {
+              if (pending != null)
+                indexer.addToIndex(index, rid, pending);
+            } else if (pending == null)
+              indexer.removeFromIndex(index, rid, before);
+            else
+              indexer.updateDocument(before, pending, thisIndex);
+          });
+        } catch (final IllegalArgumentException e) {
+          // A value the caller's transaction wrote that the key type cannot read is refused as the one of a committed record is,
+          // naming the record (issue #15035): the indexer hands the keys to the index, whose conversion raised it
+          throw IndexInternal.unreadableStoredKey(index, rid, e);
+        }
+        if (before == null && pending != null && callback != null)
+          callback.onDocumentIndexed(pending, ++indexed);
 
         // A record the caller wrote is updated again from here on against what the indexes hold for it now, not against what the
         // committed buffer says: the next update must remove the entry queued above, not the one the buffer implies
         if (pending != null)
-          indexer.snapshotAfterBuild(tx, pending, index);
+          IndexMaintenanceReads.runWithoutPermissions(database, () -> indexer.snapshotAfterBuild(tx, pending, index));
       }
     }
   }
@@ -139,8 +150,11 @@ final class IndexBuildCallerChanges {
    * The document at {@code rid} as the calling thread sees it, or null when there is none. With {@code tx} given the
    * transaction's own written copy comes first: an update is parked on it until the commit and the page still holds the old
    * content.
+   * <p>
+   * The engine reads it to index it and hands it to nobody, so neither a permission is asked nor a listener is told: who commits may
+   * not read what the body of a trigger wrote.
    */
-  private static Document readDocument(final DatabaseInternal database, final TransactionContext tx, final RID rid) {
+  static Document readDocument(final DatabaseInternal database, final TransactionContext tx, final RID rid) {
     if (tx != null) {
       final Record written = tx.getWrittenRecord(rid);
       if (written instanceof Document document)
@@ -149,7 +163,11 @@ final class IndexBuildCallerChanges {
     // THE INDEX IS SHARED: A RECORD A READ RULE HIDES FROM THE CALLER IS STILL ONE IT HOLDS AN ENTRY FOR
     final boolean previous = SecurityHelper.suspendReadPolicy(database);
     try {
-      return database.lookupByRID(rid, true) instanceof Document document ? document : null;
+      final Binary content = ((LocalBucket) database.getSchema().getBucketById(rid.getBucketId())).getRecordWithoutEvents(rid);
+      if (content == null)
+        return null;
+      final DocumentType type = database.getSchema().getTypeByBucketId(rid.getBucketId());
+      return database.getRecordFactory().newImmutableRecord(database, type, rid, content, null) instanceof Document document ? document : null;
     } catch (final RecordNotFoundException e) {
       // Only the absence of the record is read as "none": a record the caller created has no committed version, and one it
       // deleted has no pending one. Any other failure of the read is not caught and fails the build, which drops the index

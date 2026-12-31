@@ -107,6 +107,7 @@ public class AnchorSelector {
     AnchorSelection bestScan = null;
     double lowestScanCost = Double.MAX_VALUE;
     AnchorSelection firstUnlabelledScan = null;
+    AnchorSelection firstOfRowLabels = null;
 
     // Evaluate each node as a potential anchor. An index-backed anchor (equality/IN-list seek or
     // range scan) is a bounded, selective seed and is always preferred over an unfiltered full scan
@@ -121,6 +122,14 @@ public class AnchorSelector {
         continue;
       final AnchorSelection candidate = evaluateNode(node, plan);
 
+      // Which types the labels of the row name is known once the others are bound: to find this node first is to read, and to ask the
+      // user for, every type (#15593)
+      if (node.getRowLabels() != null && node.getLabels().isEmpty()) {
+        if (firstOfRowLabels == null || candidate.useIndex() && !firstOfRowLabels.useIndex())
+          firstOfRowLabels = candidate;
+        continue;
+      }
+
       // A scan of every vertex reads whatever a scan of a label reads, so it starts the pattern only when nothing else can; of two,
       // the one written first does (#15730)
       if (node.getLabels().isEmpty() && !candidate.useIndex()) {
@@ -131,15 +140,22 @@ public class AnchorSelector {
           lowestIndexedCost = candidate.getEstimatedCost();
           bestIndexed = candidate;
         }
-      } else if (candidate.getEstimatedCost() < lowestScanCost) {
-        lowestScanCost = candidate.getEstimatedCost();
-        bestScan = candidate;
+      } else {
+        // On a tie the one that reads less
+        final double cost = costAsAnchor(candidate);
+        if (bestScan == null || cost < lowestScanCost
+            || cost == lowestScanCost && candidate.getEstimatedCost() < bestScan.getEstimatedCost()) {
+          lowestScanCost = cost;
+          bestScan = candidate;
+        }
       }
     }
 
     if (bestIndexed != null)
       return bestIndexed;
-    return bestScan != null ? bestScan : firstUnlabelledScan;
+    if (bestScan != null)
+      return bestScan;
+    return firstOfRowLabels != null && (firstUnlabelledScan == null || firstOfRowLabels.useIndex()) ? firstOfRowLabels : firstUnlabelledScan;
   }
 
   /**
@@ -148,6 +164,15 @@ public class AnchorSelector {
    */
   static boolean isBoundedByAnIndex(final AnchorSelection anchor) {
     return anchor.useIndex() && !(anchor.isMultiTypeSeek() && anchor.getMultiTypeSeek().walked() > 0);
+  }
+
+  /**
+   * What the anchors of a pattern are compared by: the estimated cost, except for a scan, compared by the rows it hands on. Every
+   * row is expanded along the pattern, which costs more than reading the vertices the filter of the scan drops, so of two scans the
+   * one that keeps fewer rows starts the pattern though it may read more (#15736).
+   */
+  double costAsAnchor(final AnchorSelection anchor) {
+    return anchor.useIndex() ? anchor.getEstimatedCost() : costModel.estimateScanCostForRows(anchor.getEstimatedCardinality());
   }
 
   /**
@@ -309,6 +334,7 @@ public class AnchorSelector {
     // IN-list, list membership, range, OR of seeks - each in the order the query writes them, and only a strictly cheaper one
     // replaces the best so far, so a tie is decided by that order.
     AnchorSelection best = null;
+    final List<AnchorSelection> ranges = new ArrayList<>(rangePredicates.size());
 
     if (!allPredicates.isEmpty() || !inListPredicates.isEmpty() || !rangePredicates.isEmpty() || !textPredicates.isEmpty()
         || !membershipPredicates.isEmpty()) {
@@ -396,8 +422,12 @@ public class AnchorSelector {
             Collections.singletonList(value), cost, estimatedRows));
       }
 
-      for (final Map.Entry<String, List<RangePredicate>> rangeEntry : rangePredicates.entrySet())
-        best = cheaper(best, tryRangeScan(node, label, typeCount, indexes, rangeEntry.getKey(), rangeEntry.getValue()));
+      for (final Map.Entry<String, List<RangePredicate>> rangeEntry : rangePredicates.entrySet()) {
+        final AnchorSelection range = tryRangeScan(node, label, typeCount, indexes, rangeEntry.getKey(), rangeEntry.getValue());
+        if (range != null)
+          ranges.add(range);
+        best = cheaper(best, range);
+      }
 
       // after the range: a prefix both can answer is cheaper in key order, and a tie keeps the earlier candidate
       for (final Map.Entry<String, AnchorSelection.TextSearch> textEntry : textPredicates.entrySet())
@@ -409,8 +439,15 @@ public class AnchorSelector {
           trySingleOrSeek(node, label, typeCount, orBranches, allPredicates) :
           tryUnionIndexSeek(node, label, typeCount, orBranches));
 
-    if (best != null)
+    if (best != null) {
+      // The cost of a range is a fixed share of the label whatever its bounds, so it does not tell two ranges apart: the plan is
+      // kept for other bounds. The scan is given them all, and reads the one with the fewest entries when it runs (issue #16307)
+      if (best.isRangeScan() && ranges.size() > 1) {
+        ranges.remove(best);
+        return best.withRangeAlternatives(ranges);
+      }
       return best;
+    }
 
     if (!allPredicates.isEmpty()) {
       // FILTERED SCAN - ACCEPTABLE (no index available)
@@ -418,7 +455,8 @@ public class AnchorSelector {
       final Map.Entry<String, Object> firstProperty = allPredicates.entrySet().iterator().next();
       final double selectivity = 0.1; // Assume 10% selectivity for equality without index
       final long estimatedRows = (long) (typeCount * selectivity);
-      final double cost = costModel.estimateScanCost(label) * selectivity;
+      // The scan reads the whole type to keep them (#15736)
+      final double cost = costModel.estimateScanCost(label);
 
       return new AnchorSelection(
           variable,

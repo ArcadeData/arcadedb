@@ -18,10 +18,14 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Property;
@@ -43,6 +47,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.logging.Level;
 
 import static com.arcadedb.schema.Property.CAT_PROPERTY;
 import static com.arcadedb.schema.Property.RID_PROPERTY;
@@ -80,6 +85,8 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
 
   /** The mask of the record an {@link #unmasked()} copy stands for: used by {@link #toString()} only, so a message never prints it. */
   private   char                printMask;
+  // What the running transaction accounts this record for, see TransactionHeap: it means nothing once that transaction ended
+  int                           transactionHeap;
 
   protected MutableDocument(final Database database, final DocumentType type, final RID rid) {
     super(database, type, rid, null);
@@ -595,12 +602,15 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     requireNotHidden(name);
     if (isReservedName(name))
       setMetadata(name, value);
-    else
+    else {
+      // the value is converted to the type the property is declared as now (issue #16329)
+      useCurrentType();
       // a primitive array nested in a list or a map (what the HTTP params parser leaves at any depth) is stored as the list it
       // stands for, like the same value written as a literal or from Java (issue #10488); a query Result, as the value or nested
       // in it, as the record or the map it stands for, before the schema conversion sees it, so a declared property takes what an
       // undeclared one takes (issue #10737)
       map.put(name, convertValueToSchemaType(name, setTransformValue(Type.toRecordValue(value), name), type));
+    }
   }
 
   /**
@@ -854,6 +864,35 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     return this;
   }
 
+  /**
+   * This record as it is now, in an immutable record of the same identity that no later change of this one reaches: for who has to
+   * answer the content of this moment while the transaction goes on writing its working copy (issue #16124). The values of the EXTERNAL
+   * properties are in it too, not in a record of the paired bucket a later write can rewrite.
+   * <p>
+   * It is the same record to whoever compares identities, reads its edges or writes to it: {@link #modify()} on it answers the working
+   * copy of the transaction, and never builds on this content, which its bucket may never have held. It is neither cached by the
+   * transaction nor saved.
+   */
+  public ImmutableDocument snapshot() {
+    final boolean dirtyBefore = dirty;
+    final Binary content;
+    try {
+      if (type instanceof LocalDocumentType localType && localType.hasExternalProperties()) {
+        // The buffer names the records of the paired bucket: rendering the decoded properties writes the values instead
+        checkForLazyLoadingProperties();
+        dirty = true;
+      }
+      content = database.getSerializer().serializeForRead(database, this).getNotReusable();
+    } finally {
+      dirty = dirtyBefore;
+    }
+    content.rewind();
+    final ImmutableDocument snapshot = (ImmutableDocument) database.getRecordFactory()
+        .newImmutableRecord(database, type, rid, ListenerRewrittenBinary.of(content, null), null);
+    snapshot.markNotStoredContent();
+    return snapshot;
+  }
+
   @Override
   public void reload() {
     dirty = false;
@@ -907,8 +946,11 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    * @param readBuffer     the buffer the record held when the snapshot was taken, null if it held none
    * @param dirtyBefore    whether the record was dirty then
    * @param assignedBefore whether a property had been assigned or removed then
+   * @param assignedAfterSaveBefore whether that had happened since the last save. One that had not is as its save left it, and so are the
+   *                                indexes, which the statement gave back: the commit has nothing to compare
    */
-  void restoreQueuedContent(final Binary snapshot, final Binary readBuffer, final boolean dirtyBefore, final boolean assignedBefore) {
+  void restoreQueuedContent(final Binary snapshot, final Binary readBuffer, final boolean dirtyBefore, final boolean assignedBefore,
+      final boolean assignedAfterSaveBefore) {
     // The prefix (the heads of a vertex, the endpoints of an edge) and the properties are read from the snapshot
     restoreContent(snapshot, dirtyBefore, assignedBefore);
     if (readBuffer == null)
@@ -924,8 +966,10 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       map = null;
       return;
     }
-    if (map != null && undecodableContent == null)
+    if (map != null && undecodableContent == null) {
       buffer = readBuffer;
+      assignedAfterSave = assignedAfterSaveBefore;
+    }
   }
 
   protected void checkForLazyLoadingProperties() {
@@ -956,14 +1000,53 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    * Refuses to write back a record whose stored content did not fully decode (issue #10955): the properties that could not be
    * read are missing from this instance, so saving it would erase them for good, turning a read-time corruption that may be
    * recoverable from the stored bytes into silent data loss.
+   * <p>
+   * An EXTERNAL value that is gone because a concurrent transaction deleted the record, or removed the value, is no damage: the image
+   * this record was read as, from a page the transaction holds, still points to it. The caller can retry that one (issue #15897).
    *
-   * @throws SerializationException naming the record and the property that cannot be decoded
+   * @throws SerializationException          naming the record and the property that cannot be decoded
+   * @throws ConcurrentModificationException when the committed record is no longer the one that was read
    */
   void checkContentIsComplete() {
     final String damage = undecodableContent;
-    if (damage != null)
-      throw new SerializationException("Cannot save the record: " + damage
-          + ": saving would erase what could not be read. Restore the record from its source or overwrite its whole content");
+    if (damage == null)
+      return;
+    if (isCommittedRecordChanged())
+      throw new ConcurrentModificationException("Record " + rid + " was modified by a concurrent transaction after it was read ("
+          + damage + "). Please retry the operation");
+    throw new SerializationException("Cannot save the record: " + damage
+        + ": saving would erase what could not be read. Restore the record from its source or overwrite its whole content");
+  }
+
+  /**
+   * Whether another transaction deleted this record, or changed it, since it was read. The committed page is asked, not the one the
+   * transaction holds, which can be as old as the image. A slot this transaction wrote itself proves nothing about the others.
+   */
+  private boolean isCommittedRecordChanged() {
+    final Binary readImage = getStoredBuffer();
+    if (rid == null || readImage == null)
+      return false;
+    final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
+    if (tx != null && tx.isSlotWrittenInTransaction(rid))
+      return false;
+    final LocalBucket bucket = database.getSchema().getEmbedded().getBucketByIdIfExists(rid.getBucketId());
+    if (bucket == null)
+      return false;
+
+    final Binary committed;
+    try {
+      committed = bucket.getRecordFromCommittedPage(rid);
+    } catch (final ConcurrentModificationException e) {
+      throw e;
+    } catch (final RuntimeException e) {
+      // THE STORED RECORD CANNOT BE READ EITHER: THAT IS THE DAMAGE THE CALLER REPORTS
+      LogManager.instance().log(this, Level.FINE, "Cannot read the committed record %s", e, rid);
+      return false;
+    }
+    if (committed == null)
+      return true;
+    final int size = committed.size();
+    return size != readImage.size() || !readImage.isSameRegionAs(0, committed, 0, size);
   }
 
   protected Object convertValueToSchemaType(final String name, final Object value, final DocumentType type) {
@@ -1013,6 +1096,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    * declared type (issue #14979). Only the written element is converted, never the rest of the collection.
    */
   public Object convertCollectionElement(final String name, final Object element) {
+    useCurrentType();
     final Property property = type != null ? type.getPolymorphicPropertyIfExists(name) : null;
     if (element == null || property == null || property.getOfType() == null)
       return element;

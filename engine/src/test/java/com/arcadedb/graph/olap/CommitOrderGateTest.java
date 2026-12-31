@@ -28,6 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -179,20 +180,32 @@ class CommitOrderGateTest {
     final TxDelta second = new TxDelta();
     final CommitOrderGate.Place firstPlace = gate.takePlace();
     final CommitOrderGate.Place secondPlace = gate.takePlace();
-    final Consumer<TxDelta> view = delta -> {
-      if (delta == first)
-        throw new StackOverflowError("an error, not an exception");
-      delivered.add(delta);
-    };
+    final AtomicReference<Thread> waiter = new AtomicReference<>();
+    final CountDownLatch inSink = new CountDownLatch(1);
 
     final ExecutorService executor = Executors.newSingleThreadExecutor();
     try {
-      // Ready and waiting behind the first place, on a thread of its own
-      final Future<?> secondDelivery = executor.submit(() -> gate.deliver(secondPlace, second, view));
-      Thread.sleep(100);
+      // Reports only once the first change is being delivered: a thread already waiting looks at the line on its own from time to
+      // time, and could deliver the first change, and get its error, before the thread of the first place does
+      final Future<?> secondDelivery = executor.submit(() -> {
+        waiter.set(Thread.currentThread());
+        inSink.await();
+        gate.deliver(secondPlace, second, delivered::add);
+        return null;
+      });
 
       // The delivery of the first one ends in an Error before it reaches the second one: the waiting thread takes the line over
-      assertThatThrownBy(() -> gate.deliver(firstPlace, first, view)).isInstanceOf(StackOverflowError.class);
+      assertThatThrownBy(() -> gate.deliver(firstPlace, first, delta -> {
+        inSink.countDown();
+        // Ready and waiting behind the first place
+        while (waiter.get() == null || waiter.get().getState() != Thread.State.TIMED_WAITING) {
+          // the timeout of the test interrupts this thread
+          if (Thread.currentThread().isInterrupted())
+            throw new AssertionError("the second delivery does not wait behind the first one");
+          Thread.onSpinWait();
+        }
+        throw new StackOverflowError("an error, not an exception");
+      })).isInstanceOf(StackOverflowError.class);
 
       secondDelivery.get(1, TimeUnit.MINUTES);
     } finally {

@@ -28,6 +28,7 @@ import com.arcadedb.query.opencypher.executor.steps.DeleteStep;
 import com.arcadedb.query.opencypher.executor.steps.EagerStep;
 import com.arcadedb.query.opencypher.executor.steps.ForeachStep;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.ExecutionStep;
 import com.arcadedb.query.sql.executor.Result;
@@ -36,6 +37,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
@@ -427,6 +430,16 @@ class CypherDeleteEagerMaterializationRegressionTest {
     }
 
     // Regression: #12521
+    /** The clause in front keeps the statement on the steps; the optimizer plans the second MATCH of the forms without it. */
+    @Test
+    void unwindBeforeTheExpansionKeepsEveryRowOnTheSteps() {
+      createSingleRelationship();
+      assertThat(rowsOf(LegacySteps.FIRST_CLAUSE + "MATCH (a:V {k: 0}) UNWIND range(1, 500) AS i MATCH (a)-[r:F]->(b) DELETE r RETURN i"))
+          .isEqualTo(500);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
     @Test
     void detachDeleteAfterUnwindKeepsEveryRow() {
       createSingleRelationship();
@@ -444,10 +457,12 @@ class CypherDeleteEagerMaterializationRegressionTest {
 
     // Regression: #12521
     /** The walk of an earlier relationship pattern forwarded by a WITH starts the expansion of the next one for every row. */
-    @Test
-    void expansionAfterAWithForwardingAWalkKeepsEveryRow() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+    void expansionAfterAWithForwardingAWalkKeepsEveryRow(final String clauseBefore) {
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       createFan(50);
-      assertThat(rowsOf("MATCH (a:V {k: 0})-[:F]->(b) WITH a MATCH (a)-[s:F]->(c) DELETE s RETURN 1 AS one")).isEqualTo(2500);
+      assertThat(rowsOf(clauseBefore + "MATCH (a:V {k: 0})-[:F]->(b) WITH a MATCH (a)-[s:F]->(c) DELETE s RETURN 1 AS one")).isEqualTo(2500);
       assertThat(countEdges()).isZero();
     }
 
@@ -806,8 +821,10 @@ class CypherDeleteEagerMaterializationRegressionTest {
     }
 
     // Regression: #6631
-    @Test
-    void deleteOfADisconnectedMatchsOwnVariableForwardedThroughAPassthroughWithStillEagerlyMaterializes() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+    void deleteOfADisconnectedMatchsOwnVariableForwardedThroughAPassthroughWithStillEagerlyMaterializes(final String clauseBefore) {
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database = new DatabaseFactory("./target/databases/testopencypher-issue6631-delete-passthrough").create();
 
       database.transaction(() -> {
@@ -820,7 +837,7 @@ class CypherDeleteEagerMaterializationRegressionTest {
 
       database.transaction(() -> {
         try (ResultSet result = database.command("opencypher",
-            "PROFILE MATCH (o:Other), (n:Loop)<-[:SELF]-(n) WHERE n.tag IS NULL "
+            "PROFILE " + clauseBefore + "MATCH (o:Other), (n:Loop)<-[:SELF]-(n) WHERE n.tag IS NULL "
                 + "WITH n, o "
                 + "DETACH DELETE n RETURN o.id AS id")) {
           while (result.hasNext())
@@ -1146,6 +1163,17 @@ class CypherDeleteEagerMaterializationRegressionTest {
     }
 
     // Regression: #13673
+    /** The clause in front keeps the statement on the steps; the optimizer plans the MATCH of the forms without it. */
+    @Test
+    void detachDeleteAnswersEveryRowOnTheSteps() {
+      final List<String> rows = run(
+          LegacySteps.FIRST_CLAUSE + "UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DETACH DELETE n RETURN x");
+
+      assertThat(rows).isEqualTo(expectedRows());
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
     @Test
     void plainDeleteAnswersEveryRow() {
       final List<String> rows = run("UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DELETE n RETURN x");
@@ -1192,29 +1220,36 @@ class CypherDeleteEagerMaterializationRegressionTest {
     }
 
     // Regression: #13673
-    @Test
-    void matchForwardedByAWithBeforeTheDelete() {
-      final List<String> rows = run("UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) WITH x, n DETACH DELETE n RETURN x");
+    @ParameterizedTest
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+    void matchForwardedByAWithBeforeTheDelete(final String clauseBefore) {
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      final List<String> rows = run(
+          clauseBefore + "UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) WITH x, n DETACH DELETE n RETURN x");
 
       assertThat(rows).isEqualTo(expectedRows());
       assertOnlyUnmatchedLeft();
     }
 
     // Regression: #13673
-    @Test
-    void whereFormForwardedByAWithBeforeTheDelete() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+    void whereFormForwardedByAWithBeforeTheDelete(final String clauseBefore) {
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       final List<String> rows = run(
-          "UNWIND range(1, 200) AS x MATCH (n:l10) WHERE n.i = x % 33 + 1 WITH x, n DETACH DELETE n RETURN x");
+          clauseBefore + "UNWIND range(1, 200) AS x MATCH (n:l10) WHERE n.i = x % 33 + 1 WITH x, n DETACH DELETE n RETURN x");
 
       assertThat(rows).isEqualTo(expectedRows());
       assertOnlyUnmatchedLeft();
     }
 
     // Regression: #13673
-    @Test
-    void forwardedByTwoWithsBeforeTheDelete() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+    void forwardedByTwoWithsBeforeTheDelete(final String clauseBefore) {
+      // the clause in front keeps the statement on the steps; without it the optimizer plans the MATCH
       final List<String> rows = run(
-          "UNWIND range(1, 200) AS x MATCH (n:l10) WHERE n.i = x % 33 + 1 WITH x, n WITH x, n DELETE n RETURN x");
+          clauseBefore + "UNWIND range(1, 200) AS x MATCH (n:l10) WHERE n.i = x % 33 + 1 WITH x, n WITH x, n DELETE n RETURN x");
 
       assertThat(rows).isEqualTo(expectedRows());
       assertOnlyUnmatchedLeft();
@@ -1702,9 +1737,13 @@ class CypherDeleteEagerMaterializationRegressionTest {
       }
     }
 
-    /** Runs {@code query} for the rows k = 1..250 and checks it answers all of them, then puts the graph back. */
+    /**
+     * Runs {@code query} for the rows k = 1..250 and checks it answers all of them, then puts the graph back. The CALL in front keeps
+     * the statement on the steps; the optimizer plans the MATCH of the form without it (#15960).
+     */
     private void assertEveryRow(final String query) {
       assertRows("UNWIND range(1, 250) AS k " + query);
+      assertRows(LegacySteps.FIRST_CLAUSE + "UNWIND range(1, 250) AS k " + query);
     }
 
     /** Every query here matches the entities 0..6 of the type it deletes from: the others stay, and so does every other type. */

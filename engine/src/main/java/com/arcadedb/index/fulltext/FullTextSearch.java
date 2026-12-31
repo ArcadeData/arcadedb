@@ -455,9 +455,18 @@ public class FullTextSearch {
    */
   public static IndexCursor searchMoreLikeThis(final TypeIndex typeIndex, final Set<RID> sourceRids, final MoreLikeThisConfig config,
       final WorkGuard guard) {
+    return searchMoreLikeThis(typeIndex, sourceRids, config, guard, null);
+  }
+
+  /**
+   * {@link #searchMoreLikeThis(TypeIndex, Set, MoreLikeThisConfig, WorkGuard)} telling {@code check}, if any, the terms selected, so
+   * that a record read after the search can be held to them (issue #16121).
+   */
+  public static IndexCursor searchMoreLikeThis(final TypeIndex typeIndex, final Set<RID> sourceRids, final MoreLikeThisConfig config,
+      final WorkGuard guard, final MoreLikeThisRecordCheck check) {
     final DatabaseInternal database = typeIndex.getDatabase();
     SecurityHelper.checkIndexKeysReadable(database, typeIndex);
-    final IndexCursor cursor = LSMTreeFullTextIndex.searchMoreLikeThis(getBucketIndexes(typeIndex), sourceRids, config, guard);
+    final IndexCursor cursor = LSMTreeFullTextIndex.searchMoreLikeThis(getBucketIndexes(typeIndex), sourceRids, config, guard, check);
     if (!SecurityHelper.hasFineGrainedReadRules(database))
       return cursor;
     // a user with read rules gets the matches it may read
@@ -509,8 +518,9 @@ public class FullTextSearch {
       // back to the lookup below) so the per-property text analysis in getSimpleQueryTokenBoosts runs once, not twice.
       final LinkedHashMap<String, Float> unionScoringTokens = new LinkedHashMap<>();
       final Map<Object[], Map<String, Float>> tokensByProperty = new IdentityHashMap<>();
+      final LSMTreeFullTextIndex.LookupBudget budget = new LSMTreeFullTextIndex.LookupBudget();
       for (final Object[] propertyKey : perProperty) {
-        final Map<String, Float> propertyTokens = bucketIndexes.getFirst().getSimpleQueryTokenBoosts(propertyKey);
+        final Map<String, Float> propertyTokens = bucketIndexes.getFirst().getSimpleQueryTokenBoosts(propertyKey, budget);
         tokensByProperty.put(propertyKey, propertyTokens);
         for (final Map.Entry<String, Float> token : propertyTokens.entrySet())
           unionScoringTokens.merge(token.getKey(), token.getValue(), Math::max);
@@ -584,14 +594,15 @@ public class FullTextSearch {
     final JSONObject explain = new JSONObject()
         .put("similarity", FullTextIndexMetadata.SIMILARITY_BM25)
         .put("k1", metadata.getBm25K1())
-        .put("b", metadata.getBm25B())
+        .put("b", context.b())
         .put("totalDocs", context.totalDocs());
     if (wholeCorpus)
       explain.put("avgDocLength", context.avgDocLength());
     explain.put("bucketCount", bucketIndexes.size())
         .put("corpusScope", wholeCorpus ? "type" : "readable")
         .put("note", wholeCorpus ? "statistics are type-wide; BM25 scores are comparable across all bucket indexes" :
-            "statistics cover the buckets this user may read; BM25 scores are comparable across them");
+            "statistics cover the buckets this user may read, with no document length normalization; "
+                + "BM25 scores are comparable across them");
 
     if (allTokens.size() > shownTokens.size()) {
       explain.put("termsTruncated", true);
@@ -618,6 +629,8 @@ public class FullTextSearch {
    * bucket holds.
    */
   static List<LSMTreeFullTextIndex> getBucketIndexes(final TypeIndex typeIndex) {
+    // No scan answers a search, whose terms and scores are the index's (issue #14689)
+    typeIndex.requireVisibleToTransaction();
     final List<LSMTreeFullTextIndex> indexes = new ArrayList<>();
     for (final Index bucketIndex : typeIndex.getIndexesOnBuckets())
       if (bucketIndex instanceof final LSMTreeFullTextIndex ftIndex && ftIndex.isBucketReadable())
@@ -663,10 +676,12 @@ public class FullTextSearch {
     // otherwise be rejected by BM25ScoringContext; length normalization is meaningless for such a corpus anyway. The average
     // goes through the scorer's own rule and not a floor of 1.0: a corpus averaging less than one token per document (most of
     // them empty) normalizes by its real average here exactly as on the bucket-level path (issue #10735).
-    // A user who may not read the whole corpus counts the documents of the buckets it walks, as the frequencies it is handed do. The
-    // average stays the corpus': no counter keeps the lengths of one bucket, and it says nothing of how many documents there are
-    return new BM25ScoringContext(Math.max(1L, first.isCorpusReadable() ? first.getTypeWideDocumentCount() : documentsOf(bucketIndexes)),
-        BM25Scorer.lengthNormalizer(first.getTypeWideAverageDocumentLength()), documentFrequencies);
+    // A user who may not read the whole corpus counts the documents of the buckets it walks, as the frequencies it is handed do. No
+    // counter keeps the lengths of one bucket, so there is no average of those buckets: the documents are not normalized by length
+    final boolean wholeCorpus = first.isCorpusReadable();
+    return new BM25ScoringContext(Math.max(1L, wholeCorpus ? first.getTypeWideDocumentCount() : documentsOf(bucketIndexes)),
+        wholeCorpus ? BM25Scorer.lengthNormalizer(first.getTypeWideAverageDocumentLength()) : 1.0,
+        first.resolveLengthNormalization(wholeCorpus), documentFrequencies);
   }
 
   static long documentsOf(final List<LSMTreeFullTextIndex> bucketIndexes) {

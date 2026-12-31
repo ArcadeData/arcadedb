@@ -22,6 +22,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.server.http.ClusterAuthSessionResolver;
 import com.arcadedb.server.http.HttpAuthSession;
 import com.arcadedb.server.http.HttpAuthSessionManager;
+import com.arcadedb.server.http.RetryLaterException;
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityException;
@@ -131,8 +132,7 @@ class GrpcAuthInterceptor implements ServerInterceptor {
     this.security = security;
     this.authSessionManager = authSessionManager;
     this.clusterResolver = clusterResolver;
-    // Check if security is enabled by checking if it's not null and has users configured
-    this.securityEnabled = security != null && security.getUsers() != null && !security.getUsers().isEmpty();
+    this.securityEnabled = isSecurityEnabled(security);
     // Registered up front, so a dashboard or an alert sees a zero rather than a meter that does not exist yet
     this.adminCredentialReadFaults = faultCounter(meterRegistry, STAGE_ADMIN_CREDENTIAL_READ);
     this.authenticateFaults = faultCounter(meterRegistry, STAGE_AUTHENTICATE);
@@ -146,9 +146,19 @@ class GrpcAuthInterceptor implements ServerInterceptor {
         .register(meterRegistry);
   }
 
+  /** Whether calls have to be authenticated: there is a security, and it has users configured. */
+  static boolean isSecurityEnabled(final ServerSecurity security) {
+    return security != null && security.getUsers() != null && !security.getUsers().isEmpty();
+  }
+
   /** Whether the method belongs to the health service or to the reflection service, which ask for no credentials. */
   static boolean isHealthOrReflection(final String methodName) {
     return methodName.startsWith("grpc.health.") || methodName.startsWith("grpc.reflection.");
+  }
+
+  /** Whether the method of the administrative service is one of the container probes, which ask for no credentials. */
+  static boolean isUnauthenticatedAdminMethod(final String methodName) {
+    return UNAUTHENTICATED_ADMIN_METHODS.contains(methodName);
   }
 
   @Override
@@ -171,7 +181,7 @@ class GrpcAuthInterceptor implements ServerInterceptor {
     // Neither answer discloses anything an unauthenticated caller could not already establish by
     // opening the port: Health is constant, and Ready reports only whether this node is serving and,
     // when it is not, which of the three published readiness gates it is behind.
-    if (UNAUTHENTICATED_ADMIN_METHODS.contains(methodName))
+    if (isUnauthenticatedAdminMethod(methodName))
       return next.startCall(call, headers);
 
     // Admin service: enforce authentication centrally from the request-body credentials instead of
@@ -234,6 +244,7 @@ class GrpcAuthInterceptor implements ServerInterceptor {
                 failure == AUTHENTICATE_FAULT ? AUTHENTICATE_FAULT : AUTHENTICATION_REQUIRED), new Metadata());
             return;
           }
+          GrpcUnauthenticatedConnectionLimit.authenticated(call);
           super.onMessage(message);
         }
 
@@ -273,6 +284,7 @@ class GrpcAuthInterceptor implements ServerInterceptor {
           return new ServerCall.Listener<ReqT>() {
           };
         }
+        GrpcUnauthenticatedConnectionLimit.authenticated(call);
         // Add user to context from session, with the user the token stands for now (see AUTHENTICATED_USER_KEY)
         final String sessionUser = session.getUser().getName();
         final Context context = Context.current().withValue(USER_CONTEXT_KEY, sessionUser)
@@ -298,6 +310,7 @@ class GrpcAuthInterceptor implements ServerInterceptor {
             return new ServerCall.Listener<ReqT>() {
             };
           }
+          GrpcUnauthenticatedConnectionLimit.authenticated(call);
           // Add user to context
           final Context context = Context.current().withValue(USER_CONTEXT_KEY, username)
               .withValue(AUTHENTICATED_USER_KEY, authenticated[0]);
@@ -305,6 +318,11 @@ class GrpcAuthInterceptor implements ServerInterceptor {
         }
       }
 
+    } catch (final RetryLaterException e) {
+      // The token could not be verified now: not a refusal, so the client keeps it and retries
+      call.close(Status.UNAVAILABLE.withDescription(e.getMessage()), new Metadata());
+      return new ServerCall.Listener<ReqT>() {
+      };
     } catch (final VirtualMachineError e) {
       throw e;
     } catch (final Exception | Error e) {

@@ -513,9 +513,9 @@ class VectorGraphStalenessTest {
       final AtomicInteger fired = new AtomicInteger();
       final ExecutorService writer = Executors.newSingleThreadExecutor();
       try {
-        vectorIndex().setBeforeOrdinalWalkForTest(() -> {
+        vectorIndex().graphLoader().setBeforeOrdinalWalkForTest(() -> {
           fired.incrementAndGet();
-          vectorIndex().setBeforeOrdinalWalkForTest(null);
+          vectorIndex().graphLoader().setBeforeOrdinalWalkForTest(null);
           try {
             writer.submit(() -> database.transaction(
                 () -> database.command("sql", "UPDATE Doc SET embedding = ? WHERE id = ?", replacement, reEmbeddedId))).get(60, TimeUnit.SECONDS);
@@ -584,17 +584,17 @@ class VectorGraphStalenessTest {
       final AtomicInteger fired = new AtomicInteger();
       final int[] allocated = { -1 };
       try {
-        vectorIndex().setBeforeOrdinalWalkForTest(() -> {
+        vectorIndex().graphLoader().setBeforeOrdinalWalkForTest(() -> {
           fired.incrementAndGet();
-          vectorIndex().setBeforeOrdinalWalkForTest(null);
+          vectorIndex().graphLoader().setBeforeOrdinalWalkForTest(null);
           // The replay: the old id tombstoned, a new id allocated for the same record
           locations.markDeleted(replayedOut);
           allocated[0] = locations.getNextId();
           locations.addOrUpdate(allocated[0], VectorLocationIndex.isCompactedOf(offsetAndFlag), VectorLocationIndex.offsetOf(offsetAndFlag),
               record, false);
         });
-        vectorIndex().setAfterOrdinalWalkForTest(() -> {
-          vectorIndex().setAfterOrdinalWalkForTest(null);
+        vectorIndex().graphLoader().setAfterOrdinalWalkForTest(() -> {
+          vectorIndex().graphLoader().setAfterOrdinalWalkForTest(null);
           // The abort: the allocation forgotten, the tombstone lifted
           locations.forget(allocated[0]);
           locations.addOrUpdate(replayedOut, VectorLocationIndex.isCompactedOf(offsetAndFlag), VectorLocationIndex.offsetOf(offsetAndFlag),
@@ -616,8 +616,8 @@ class VectorGraphStalenessTest {
             .as("an id left the live set while the walk ran: the persisted graph can no longer be paired with the derived map")
             .isPositive();
       } finally {
-        vectorIndex().setBeforeOrdinalWalkForTest(null);
-        vectorIndex().setAfterOrdinalWalkForTest(null);
+        vectorIndex().graphLoader().setBeforeOrdinalWalkForTest(null);
+        vectorIndex().graphLoader().setAfterOrdinalWalkForTest(null);
       }
     }
 

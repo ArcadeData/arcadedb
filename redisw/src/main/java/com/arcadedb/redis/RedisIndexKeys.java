@@ -86,6 +86,8 @@ public class RedisIndexKeys {
         pause(attempt, e);
         continue;
       }
+      // Created after the transaction this runs in wrote to its type (issue #14689): no attempt made in it can answer, a retry of it does
+      TypeIndex.requireVisibleToTransaction(index);
       try {
         // inside the retry: the properties of an index a concurrent DDL has taken the sub-indexes of cannot be read for a moment, which
         // is a stale read like any other and not an error of the caller

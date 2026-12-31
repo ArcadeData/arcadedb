@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -29,6 +30,8 @@ import com.arcadedb.utility.StallAwareStopwatch;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -833,9 +836,11 @@ public class OpenCypherMatchEnhancementsTest {
     }
   }
 
-  // Issue #3216: UNWIND + MATCH (a),(b) WHERE ID-pair filter + MERGE must execute quickly per row.
-  @Test
-  void issue3216_unwindMatchMergeWithIdFilter() {
+  // Issue #3216: UNWIND + MATCH (a),(b) WHERE ID-pair filter + MERGE must execute quickly per row, on the optimizer and, behind
+  // LegacySteps.FIRST_CLAUSE, on the steps.
+  @ParameterizedTest
+  @ValueSource(strings = { "", LegacySteps.FIRST_CLAUSE })
+  void issue3216_unwindMatchMergeWithIdFilter(final String clauseBefore) {
     final Database db = new DatabaseFactory("./target/databases/issue-3216-unwind").create();
     try {
       db.getSchema().createVertexType("CHUNK_3216");
@@ -857,7 +862,7 @@ public class OpenCypherMatchEnhancementsTest {
 
       db.transaction(() -> {
         final ResultSet rs = db.command("opencypher",
-            """
+            clauseBefore + """
             UNWIND $batch as row \
             MATCH (a),(b) WHERE ID(a) = row.source_id and ID(b) = row.target_id \
             MERGE (a)-[r:`in_3216`]->(b) \

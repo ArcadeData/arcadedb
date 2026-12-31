@@ -21,6 +21,7 @@ package com.arcadedb.server.support;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.HAServerPlugin.ClusterPeer;
 import com.arcadedb.server.LeaderForwardContext;
@@ -77,7 +78,6 @@ public final class SupportPeerQuery {
   /** Rows asked of a peer: one more than Studio shows, so "truncated" can be told. */
   public static final int ROW_LIMIT = 1001;
 
-  private static final Pattern DATABASE = Pattern.compile("[A-Za-z0-9_.\\-]{1,128}");
   private static final Pattern LANGUAGE = Pattern.compile("sql|opencypher");
   private static final Pattern NODE_NAME = Pattern.compile("[^\\p{Cntrl}]{1,120}");
 
@@ -94,6 +94,11 @@ public final class SupportPeerQuery {
     HttpClient httpsClient() throws IOException;
 
     HttpClient plainClient();
+
+    /** Why this server cannot ask a peer in the name of a user, or null when it can: {@link HAServerPlugin#getForwardRefusal()}. */
+    default String forwardRefusal() {
+      return null;
+    }
   }
 
   private final Cluster cluster;
@@ -124,7 +129,9 @@ public final class SupportPeerQuery {
    */
   public JSONObject run(final String user, final String database, final String language, final String statement,
       final String nodes) {
-    if (database == null || !DATABASE.matcher(database).matches())
+    // The server's own rule and no stricter one (issue #15643): a database this server serves can be asked of its peers. The
+    // name goes into the peer's URL as one encoded path segment, and the peer checks it again before it resolves it
+    if (!ArcadeDBServer.isDatabaseNameWellFormed(database))
       throw new SupportException("bad_request", "the database name is not valid");
     if (language == null || !LANGUAGE.matcher(language).matches())
       throw new SupportException("bad_request", "the language must be 'sql' or 'opencypher'");
@@ -184,6 +191,9 @@ public final class SupportPeerQuery {
         return failed(peer.name(), "not reachable: " + (peer.refusal() == null ? "no address" : peer.refusal()));
       if (token == null || token.isBlank())
         return failed(peer.name(), "the cluster has no token, so a peer cannot be asked on behalf of a user");
+      final String forwardRefusal = cluster.forwardRefusal();
+      if (forwardRefusal != null)
+        return failed(peer.name(), "a peer cannot be asked on behalf of a user: " + forwardRefusal);
 
       String endpoint = peer.httpAddress();
       boolean https = false;
@@ -271,7 +281,7 @@ public final class SupportPeerQuery {
   }
 
   /** The supplier form of {@link Cluster#peers()} for the production wiring; kept here so the handler stays thin. */
-  public static Cluster clusterOf(final com.arcadedb.server.ArcadeDBServer server, final Supplier<HttpClient> plain) {
+  public static Cluster clusterOf(final ArcadeDBServer server, final Supplier<HttpClient> plain) {
     return new Cluster() {
       @Override
       public List<ClusterPeer> peers() {
@@ -298,6 +308,12 @@ public final class SupportPeerQuery {
       @Override
       public HttpClient plainClient() {
         return plain.get();
+      }
+
+      @Override
+      public String forwardRefusal() {
+        final HAServerPlugin ha = server.getHA();
+        return ha == null ? null : ha.getForwardRefusal();
       }
     };
   }

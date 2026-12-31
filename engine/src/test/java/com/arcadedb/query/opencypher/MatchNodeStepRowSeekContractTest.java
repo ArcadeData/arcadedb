@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.query.opencypher.paths.LegacySteps;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
@@ -48,7 +49,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class MatchNodeStepRowSeekContractTest extends TestHelper {
   private static final int          CHUNKS      = 20;
   private static final int          PLAIN       = 120;
-  private static final String       OPTIONAL    = " OPTIONAL MATCH (n)-[:LINKS]->(zz)";
+  private static final String       OPTIONAL    = " OPTIONAL MATCH /*steps*/ (n)-[:LINKS]->(zz)";
   private static final Pattern      MATCH_ROWS  = Pattern.compile("MATCH NODE \\(n[^\\n]*?(\\d[\\d,]*) rows");
 
   private final List<String>        chunkRids   = new ArrayList<>();
@@ -267,7 +268,7 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
       assertThat(seqs(query.replace(" RETURN", OPTIONAL + " RETURN"), params)).as(query + " + optional").containsExactlyElementsOf(expected);
       // looked up by the value of the row on the optimizer (#15778)
       assertThat(plan(query, params)).as(query).contains("IndexNestedLoopJoin(n:Chunk) [index=Chunk[external_id], external_id=eid]");
-      // the steps, which still answer it after an OPTIONAL MATCH, seek it per row too
+      // the steps seek it per row too
       assertThat(plan(withOptional(query), params)).as(query + " + optional").contains("[index: Chunk[external_id]]");
     }
   }
@@ -319,20 +320,19 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
       many.add("e" + i);
     final Map<String, Object> params = Map.of("many", many, "few", List.of("c1", "c2"), "xs", List.of(1));
 
-    // The choice between two fixed lists is the step's, which runs after a CALL (a MATCH after an UNWIND looks its node up on the
-    // optimizer, #15778)
+    // The choice between two fixed lists is the step's, which LegacySteps.FIRST_CLAUSE keeps
     // external_id IN (12 keys) AND code IN (2 keys): the index with 2 keys is the cheaper seek
-    final String fewer = "CALL { RETURN 1 AS x } MATCH (n:Chunk) WHERE n.external_id IN $many AND n.code IN $few RETURN n.seq AS seq";
+    final String fewer = LegacySteps.FIRST_CLAUSE + "MATCH (n:Chunk) WHERE n.external_id IN $many AND n.code IN $few RETURN n.seq AS seq";
     assertThat(plan(fewer, params)).contains("[index: Chunk[code]]");
     assertThat(seqs(fewer, params)).containsExactlyInAnyOrder(1, 2, 6, 7, 11);
 
-    final String fewerFirst = "CALL { RETURN 1 AS x } MATCH (n:Chunk) WHERE n.code IN $few AND n.external_id IN $many RETURN n.seq AS seq";
+    final String fewerFirst = LegacySteps.FIRST_CLAUSE + "MATCH (n:Chunk) WHERE n.code IN $few AND n.external_id IN $many RETURN n.seq AS seq";
     assertThat(plan(fewerFirst, params)).contains("[index: Chunk[code]]");
     assertThat(seqs(fewerFirst, params)).containsExactlyInAnyOrder(1, 2, 6, 7, 11);
 
     // equally long lists: the first one written is the one sought
     final Map<String, Object> equal = Map.of("a", List.of("e1", "e2"), "b", List.of("c1", "c2"), "xs", List.of(1));
-    final String tie = "CALL { RETURN 1 AS x } MATCH (n:Chunk) WHERE n.external_id IN $a AND n.code IN $b RETURN n.seq AS seq";
+    final String tie = LegacySteps.FIRST_CLAUSE + "MATCH (n:Chunk) WHERE n.external_id IN $a AND n.code IN $b RETURN n.seq AS seq";
     assertThat(plan(tie, equal)).contains("[index: Chunk[external_id]]");
     assertThat(seqs(tie, equal)).containsExactlyInAnyOrder(1, 2);
   }
@@ -376,7 +376,7 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
     // would visit 120 records for each of the 14 keys
     assertThat(plan(query, params)).contains("ValueHashJoin [on=k = n.key]");
     assertThat(recordsRead(query, params)).isLessThan(2 * PLAIN);
-    // the steps, which still answer it after an OPTIONAL MATCH: the first row scans the type, the second builds the hash, and the
+    // the steps: the first row scans the type, the second builds the hash, and the
     // others visit their own match only
     assertThat(candidates(plan(withOptional(query), params))).isLessThan(2 * PLAIN);
   }
@@ -439,7 +439,7 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
     assertThat(seqs(query, params)).containsExactlyInAnyOrderElementsOf(expected);
     // looked up by the value of the row on the optimizer, the prefix of the index once per row (#15778)
     assertThat(plan(query, params)).contains("IndexNestedLoopJoin(n:Comp) [index=Comp[tenant,ext], tenant=t]");
-    // the steps, which still answer it after an OPTIONAL MATCH, read the prefix per row
+    // the steps read the prefix per row
     assertThat(plan(withOptional(query), params)).contains("[index: Comp[tenant, ext], prefix: tenant]");
 
     final String whole = "UNWIND $ts AS t MATCH (n:Comp {tenant: t, ext: 'x4'}) RETURN t, n.n AS seq";
@@ -533,7 +533,7 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
 
   private List<Integer> seqs(final String cypher, final Map<String, Object> params) {
     final List<Integer> out = new ArrayList<>();
-    try (final ResultSet rs = database.query("opencypher", cypher, params)) {
+    try (final ResultSet rs = LegacySteps.queryAsMarked(database, cypher, params)) {
       while (rs.hasNext())
         out.add(((Number) rs.next().getProperty("seq")).intValue());
     }
@@ -541,7 +541,7 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
   }
 
   private String plan(final String cypher, final Map<String, Object> params) {
-    try (final ResultSet rs = database.query("opencypher", "PROFILE " + cypher, params)) {
+    try (final ResultSet rs = LegacySteps.queryAsMarked(database, "PROFILE " + cypher, params)) {
       while (rs.hasNext())
         rs.next();
       return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
@@ -562,7 +562,7 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
     return Integer.parseInt(matcher.group(1).replace(",", ""));
   }
 
-  /** The statement with an OPTIONAL MATCH in front of its RETURN, which runs it through the clause-by-clause executor. */
+  /** The statement on the steps, with an OPTIONAL MATCH in front of its RETURN. */
   private static String withOptional(final String query) {
     return query.replaceFirst(" RETURN ", OPTIONAL + " RETURN ");
   }

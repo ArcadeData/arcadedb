@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseRID;
 import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.RecordEventsRegistry;
 import com.arcadedb.exception.BrokenChunkChainException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -33,8 +34,10 @@ import com.arcadedb.graph.ImmutableVertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.ScanPressureReporter;
+import com.arcadedb.utility.WaitBound;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -72,7 +75,10 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
   // begin sequence (the context is reused): an iterator kept across a commit resolves the image of the next transaction
   private MutablePage currentPageImage;
   private long        currentPageImageTransaction = -1;
-  short    recordCountInCurrentPage;
+  // #15892: the committed page the slots without a record of the page in hand are read from, when that page is the transaction's own image
+  // and hides what others committed there since; null otherwise, see LocalBucket.committedPageHiddenByImage
+  private BasePage currentCommittedPage;
+  int      recordCountInCurrentPage;
   int      totalPages;
   int      currentRecordInPage;
   private int  writeIndex     = 0;
@@ -109,6 +115,10 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
   // per batch, not per iterator: an iterator kept across commit() and begin() reads its next batch in the new
   // transaction, and a record read there must be checked there
   private       long   readInTransaction = -1;
+  // #16310: THE MEMORY THE SCAN READS THROUGH, REUSED FROM A BATCH TO THE NEXT. NULL UNTIL THE FIRST BATCH AND ONCE THE SCAN IS OVER
+  private       ScanBuffers buffers;
+  private       boolean     recordsGivenBack;
+  private       WaitBound   refusalGuard;
 
   BucketIterator(final LocalBucket bucket, final boolean forwardDirection) {
     this(bucket, forwardDirection, 0, -1);
@@ -181,7 +191,6 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
     // stale image of it, which its commit has to know
     bindCurrentPageImage(database.getTransaction().getBeginSequence());
     database.getTransaction().trackScanOfPage(currentPageImage);
-    recordCountInCurrentPage = currentPage.readShort(LocalBucket.PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
   }
 
   /**
@@ -219,12 +228,13 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
   /**
    * Builds the record over its content and runs the after-read events on it.
    *
-   * @param pageVersion version of the page the content was read from when it was read whole from the record's own page,
-   *                    -1 otherwise
+   * @param pageVersion  version of the page the content was read from when it was read whole from the record's own page,
+   *                     -1 otherwise
+   * @param fromOwnImage whether the slot of the record was read from the transaction's own image of its page
    *
    * @return the record, or {@code null} if an after-read event filtered it away
    */
-  private Record newRecord(final RID rid, final Binary content, final long pageVersion) {
+  private Record newRecord(final RID rid, final Binary content, final long pageVersion, final boolean fromOwnImage) {
     final Record record = database.getRecordFactory().newImmutableRecord(recordDatabase, type, rid, content, null);
     if (record instanceof ImmutableDocument document) {
       if (pageVersion > -1)
@@ -232,9 +242,67 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
       document.setReadInTransaction(readInTransaction);
     }
     // #12320: a vertex read from the transaction's own image of its page carries the heads of that image
-    if (currentPageImage != null && record instanceof ImmutableVertex vertex)
+    if (fromOwnImage && record instanceof ImmutableVertex vertex)
       vertex.markReadFromOwnImage();
     return database.invokeAfterReadEvents(record);
+  }
+
+  /**
+   * The scan is the one of a query, which fails when the process has no memory left for it, see
+   * {@link QueryHeapBudget#checkMemoryPressure(WaitBound)}. Any other scan (an index build, a check) waits for the memory and goes on.
+   */
+  public void stopWhenOutOfMemory(final WaitBound guard) {
+    refusalGuard = guard;
+  }
+
+  /**
+   * Tells the scan that the consumer gives back with {@link #recycle} the records it does not keep, so that their memory is used for the
+   * next ones (issue #16310). To call before the first read.
+   */
+  public void expectRecycledRecords() {
+    recordsGivenBack = true;
+  }
+
+  /**
+   * Gives back a record this iterator returned: the caller, and whatever it called with the record, holds no reference to it nor to a
+   * value that is a view of it, like an embedded document. Its content is then overwritten by a record read later. Records the
+   * scan did not read from a page, or that a read listener has seen (see {@link #readSlot()}), are left alone.
+   */
+  public void recycle(final Record record) {
+    // NOTHING TO GIVE BACK FOR A SMALL RECORD OF A CACHED PAGE, WHICH IS WHAT MOST SCANS READ
+    if (buffers != null && buffers.hasMemoryInUse())
+      giveBack(record);
+  }
+
+  private void giveBack(final Record record) {
+    if (record instanceof ImmutableDocument document) {
+      final Binary content = document.getBuffer();
+      if (content != null)
+        buffers.recycle((int) (record.getIdentity().getPosition() / bucket.getMaxRecordsInPage()), content.getContent());
+    }
+  }
+
+  private boolean hasReadListeners() {
+    final RecordEventsRegistry events = (RecordEventsRegistry) database.getEvents();
+    return events.hasAfterReadListeners() || events.hasBeforeReadListenersInDatabase()
+        || type instanceof LocalDocumentType local && local.hasAfterReadListeners();
+  }
+
+  /**
+   * The buffers of the scan, or null when it has no use for them: a transaction that keeps the pages it reads leaves nothing to reuse,
+   * and an index range reads the pages it needs, not the bucket.
+   */
+  private ScanBuffers scanBuffers() {
+    if (positions != null || database.getTransaction().isRepeatableRead())
+      return null;
+    if (buffers == null) {
+      final boolean large = database.getPageManager().isLargeScan((long) bucket.getTotalPages() * bucket.pageSize);
+      if (!large && !recordsGivenBack)
+        return null;
+      buffers = new ScanBuffers(this, database, bucket.fileId, bucket.pageSize, large, recordsGivenBack);
+    }
+    buffers.startBatch();
+    return buffers;
   }
 
   @Override
@@ -269,12 +337,18 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
    */
   private void readSlot() {
     try {
-      final int recordPositionInPage;
+      // #15892: THE PAGE THE SLOT IS READ FROM: THE COMMITTED ONE FOR A RECORD THE TRANSACTION'S OWN IMAGE OF THE PAGE HIDES
+      BasePage slotPage = currentPage;
+      int recordPositionInPage;
       final long recordSize;
       final int recordHeaderSize;
       try {
-        recordPositionInPage = (int) currentPage.readUnsignedInt(
-            LocalBucket.PAGE_RECORD_TABLE_OFFSET + currentRecordInPage * INT_SERIALIZED_SIZE);
+        if (currentCommittedPage != null && bucket.isSlotUnused(currentPage, currentRecordInPage)) {
+          slotPage = currentCommittedPage;
+          recordPositionInPage = bucket.hiddenRecordPosition(currentCommittedPage, currentRecordInPage);
+        } else
+          recordPositionInPage = (int) currentPage.readUnsignedInt(
+              LocalBucket.PAGE_RECORD_TABLE_OFFSET + currentRecordInPage * INT_SERIALIZED_SIZE);
         if (recordPositionInPage == 0)
           // DELETED RECORD (>= 24.1.1; it was "cleaned corrupted record" before), not corruption - a plain
           // delete zeroes the slot. Skip it silently like RecordNotFoundException below, not counted by
@@ -283,9 +357,9 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
           return;
 
         // ALLOCATION-FREE: ONE long[2] PER SCANNED SLOT WAS 7.7% OF A FILTERED SCAN'S BYTES (#10656)
-        recordSize = currentPage.readNumber(recordPositionInPage);
-        recordHeaderSize = currentPage.readNumberSize(recordPositionInPage);
-      } catch (final RuntimeException e) {
+        recordSize = slotPage.readNumber(recordPositionInPage);
+        recordHeaderSize = slotPage.readNumberSize(recordPositionInPage);
+      } catch (final RuntimeException | IOException e) {
         // CORRUPTED SLOT-TABLE ENTRY OR RECORD HEADER: these two calls only ever touch raw page bytes (no
         // application/listener code runs here), so an out-of-bounds read (IndexOutOfBoundsException /
         // IllegalArgumentException / BufferUnderflowException depending on which Binary accessor caught it
@@ -296,6 +370,7 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
         return;
       }
 
+      final boolean hiddenByOwnImage = slotPage != currentPage;
       final boolean inPage = recordSize > 0;
       if (!inPage && recordSize != LocalBucket.FIRST_CHUNK && recordSize != LocalBucket.RECORD_PLACEHOLDER_POINTER)
         // DELETED, OR THE CONTENT/CHUNK OF ANOTHER RECORD: NOT A RECORD OF ITS OWN
@@ -321,18 +396,33 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
       // THE RECORD IS BUILT HERE, FROM THE PAGE ALREADY IN HAND, NOT HANDED OUT AS A LAZY SHELL THAT RE-READ IT
       // THROUGH A SECOND PAGE LOOKUP ON ITS FIRST PROPERTY ACCESS (#8312). THE READ EVENTS FIRE NOW, ONCE, AS FOR
       // ANY LOADED RECORD: A RECORD THE AFTER-READ EVENTS FILTER AWAY IS SKIPPED, AS lookupByRID(rid, true) DOES
+      // A LISTENER MAY KEEP THE RECORD, AND UNREGISTER ITSELF BEFORE IT IS GIVEN BACK (#16310): LOOKED AT BEFORE ANY LISTENER RUNS, ONCE PER
+      // RECORD WHOSE MEMORY COULD BE USED AGAIN
+      final boolean seenByListeners = buffers != null && (!inPage || buffers.hasMemoryInUse()) && hasReadListeners();
       final Binary content;
       final long pageVersion;
       if (inPage) {
-        if (!bucket.fireBeforeReadEvents(rid))
+        content = slotPage.getImmutableView(recordPositionInPage + recordHeaderSize, (int) recordSize);
+        if (seenByListeners)
+          buffers.keep(nextPageNumber, content.getContent());
+        if (!bucket.fireBeforeReadEvents(rid, content))
           return;
-        content = currentPage.getImmutableView(recordPositionInPage + recordHeaderSize, (int) recordSize);
-        // modify() CAN SKIP ITS RELOAD WHILE THIS PAGE VERSION IS STILL THE CURRENT ONE
-        pageVersion = currentPage.getVersion();
+        // modify() CAN SKIP ITS RELOAD WHILE THIS PAGE VERSION IS STILL THE CURRENT ONE. A RECORD THE TRANSACTION'S OWN IMAGE HIDES IS NOT
+        // ON THE PAGE modify() PINS
+        pageVersion = hiddenByOwnImage ? -1 : slotPage.getVersion();
       } else {
-        final Binary loaded;
+        Binary loaded = null;
+        final int lent = buffers != null ? buffers.getLentRecords() : 0;
         try {
-          if (recordSize == LocalBucket.FIRST_CHUNK)
+          if (hiddenByOwnImage) {
+            // EVERY PAGE OF IT FROM THE COMMITTED STATE, AS lookupByRID() READS IT
+            final boolean eventsByContent = bucket.firesBeforeReadEventsByContent();
+            if (!eventsByContent && !bucket.fireBeforeReadEvents(rid))
+              return;
+            loaded = bucket.getRecordFromCommittedPage(rid);
+            if (eventsByContent && loaded != null && !bucket.fireBeforeReadEvents(rid, loaded))
+              return;
+          } else if (recordSize == LocalBucket.FIRST_CHUNK)
             // MULTI-PAGE RECORD: THE LOADER FIRES THE BEFORE-READ EVENTS AND WALKS THE CHUNK CHAIN
             loaded = bucket.getRecordInternal(rid, false);
           else {
@@ -346,16 +436,23 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
               logSkippedRecord(e);
               return;
             }
-            if (!bucket.fireBeforeReadEvents(rid))
+            final boolean eventsByContent = bucket.firesBeforeReadEventsByContent();
+            if (!eventsByContent && !bucket.fireBeforeReadEvents(rid))
               return;
-            // THE EVENTS JUST RAN FOR THE RECORD ITSELF: NOT AGAIN FOR THE INTERNAL POSITION OF ITS CONTENT
+            // THE EVENTS RUN FOR THE RECORD ITSELF: NOT AGAIN FOR THE INTERNAL POSITION OF ITS CONTENT
             loaded = bucket.getRecordInternal(new RID(bucket.fileId, placeholderTargetPosition), true, false);
+            if (eventsByContent && loaded != null && !bucket.fireBeforeReadEvents(rid, loaded))
+              return;
           }
         } catch (final BrokenChunkChainException e) {
           // THE LOADER ITSELF SAYS SO (#6258): a chain the read could not parse, confirmed broken against the
           // newest committed image with the read's own chunks proven current. No second walk needed here.
           logSkippedRecord(e);
           return;
+        } finally {
+          if (buffers != null)
+            // THE ATTEMPTS THAT DID NOT BECOME THE RECORD: A LONG RUN OF BROKEN RECORDS MUST NOT PILE THEM UP (#16310)
+            buffers.forgetLentSince(lent, loaded != null ? loaded.getContent() : null);
         }
         // NO ConcurrentModificationException ARM, AND ITS REMOVAL IS THE POINT (#6282). Until #6258 this
         // exception was the only thing the loader could say about a chain it could not parse, so the scan
@@ -372,11 +469,15 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
           // FILTERED BY A BEFORE-READ EVENT, OR GONE
           return;
         content = loaded;
+        if (seenByListeners)
+          buffers.keep(nextPageNumber, content.getContent());
         // THE CONTENT IS NOT (ONLY) ON THE RECORD'S OWN PAGE, WHICH IS THE ONE modify() PINS: ALWAYS RELOAD THERE
         pageVersion = -1;
       }
 
-      final Record record = newRecord(rid, content, pageVersion);
+      final Record record = newRecord(rid, content, pageVersion, currentPageImage != null && !hiddenByOwnImage);
+      if (inPage && buffers != null && buffers.hasMemoryInUse())
+        buffers.addUser(nextPageNumber, content.getContent());
       if (record != null) {
         nextBatch[writeIndex++] = record;
         // A RECORD THE TRANSACTION ALREADY HOLDS IS ANSWERED FROM IT ABOVE AND COUNTS FOR NOTHING
@@ -427,13 +528,13 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
       nextPageNumber = pageNumber;
       currentPage = database.getTransaction().getPageForAbsoluteReads(new PageId(database, bucket.file.getFileId(), pageNumber), bucket.pageSize);
       bindCurrentPageImage(readInTransaction);
-      recordCountInCurrentPage = currentPage.readShort(LocalBucket.PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
     }
 
     ++positionIndex;
     currentRecordInPage = (int) (position % bucket.getMaxRecordsInPage());
-    // #11590: a record looked for in the transaction's own image of the page, found or not, see LocalBucket.getRecordInternal
-    if (currentPageImage != null)
+    // #11590: a record looked for in the transaction's own image of the page, found or not, see LocalBucket.getRecordInternal. Not one read
+    // from the committed page (#15892)
+    if (currentPageImage != null && !isHiddenByOwnImage(currentRecordInPage))
       database.getTransaction().trackReadFromPage(currentPageImage, currentRecordInPage);
     if (currentRecordInPage < recordCountInCurrentPage)
       readSlot();
@@ -458,6 +559,11 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
    * running takes its share of what is left, so the read-ahead of many scans together is bounded by the budget only roughly.
    */
   private long batchByteLimit() {
+    if (MemoryPressure.getLevel() >= MemoryPressure.HIGH) {
+      // THE PROCESS IS SHORT OF MEMORY (#16310): THE SMALLEST BATCH THERE IS
+      limitedByBudget = true;
+      return 0L;
+    }
     if (maxBatchBytes <= 0)
       return Long.MAX_VALUE;
     final long budgetShare = Math.min(QueryHeapBudget.getAvailableBytes() / BUDGET_SHARE,
@@ -475,6 +581,14 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
 
   @Override
   public void releaseReadAhead() {
+    releaseBatch();
+    // THE CALLER CAN BE ANOTHER THREAD THAN THE ONE THAT SCANS, WHICH IS THE ONLY ONE TO SET THE FIELD
+    final ScanBuffers current = buffers;
+    if (current != null)
+      current.release();
+  }
+
+  private void releaseBatch() {
     if (readAhead != null)
       readAhead.release();
   }
@@ -505,13 +619,30 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
       currentPageImage.markReadAtAnOlderVersion();
     if (positions == null)
       // a scan of the page: positions mode records each slot it reads instead
-      database.getTransaction().trackScanOfPage(currentPageImage);
+      database.getTransaction().trackScanOfKeptPage(currentPageImage);
   }
 
-  /** The page just taken is the transaction's own image when it is a written one (#11590). */
-  private void bindCurrentPageImage(final long transaction) {
+  /**
+   * The page just taken is the transaction's own image when it is a written one (#11590), and then the committed page may have records
+   * that image hides (#15892). Resolved once per page, and before the reads of the page are recorded, see
+   * {@code TransactionContext.trackScanOfPage}.
+   */
+  private void bindCurrentPageImage(final long transaction) throws IOException {
     currentPageImage = currentPage instanceof MutablePage image ? image : null;
     currentPageImageTransaction = transaction;
+    currentCommittedPage = bucket.committedPageHiddenByImage(currentPage);
+    recordCountInCurrentPage = bucket.getSlotCountToScan(currentPage, currentCommittedPage);
+  }
+
+  /** Whether the slot holds a record the page in hand, the transaction's own image, does not have and the committed page does (#15892). */
+  private boolean isHiddenByOwnImage(final int slot) {
+    try {
+      return currentCommittedPage != null && bucket.isSlotUnused(currentPage, slot)
+          && bucket.hiddenRecordPosition(currentCommittedPage, slot) != 0;
+    } catch (final RuntimeException | IOException e) {
+      // A CORRUPTED SLOT: readSlot() REPORTS IT
+      return false;
+    }
   }
 
   private void fetchNext() {
@@ -523,7 +654,7 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
     database.checkPermissionsOnFile(bucket.fileId, SecurityDatabaseUser.ACCESS.READ_RECORD);
 
     // THE BATCH BEFORE IS HANDED OVER: ITS BYTES GO BACK TO THE POOL, SO THAT THIS BATCH SEES WHAT IS REALLY LEFT
-    releaseReadAhead();
+    releaseBatch();
 
     // One lookup per batch: every record of the batch is read now, in this transaction
     readInTransaction = database.getTransaction().getBeginSequence();
@@ -535,8 +666,14 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
     countedArray = null;
     endedAtPage = false;
     limitedByBudget = false;
+    // #16310: BEFORE THE READ LOCK
+    MemoryPressure.relieve(refusalGuard);
+    if (refusalGuard != null)
+      QueryHeapBudget.checkMemoryPressure(refusalGuard);
     // READ ONCE FOR THE WHOLE BATCH, BEFORE ANY RECORD IS: THE METHOD OF THE SAME NAME ONLY COMPUTES IT
     final long batchLimit = batchByteLimit();
+    final ScanBuffers scan = scanBuffers();
+    final ScanBuffers outerScan = PageManager.enterScan(scan);
     try {
       database.executeInReadLock(() -> {
         prefetchIndex = 0;
@@ -566,12 +703,14 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
             if (endsBeforeNextPage(batchLimit))
               return null;
 
+            if (scan != null)
+              scan.moveTo(nextPageNumber);
+            // THE RECORDS OF THE PAGE THAT ARE VIEWS OF IT ARE COUNTED (addUser), SO IT IS A TRANSIENT READ FOR EVERYTHING ELSE
             currentPage = database.getTransaction()
-                .getPageForAbsoluteReads(new PageId(database, bucket.file.getFileId(), nextPageNumber), bucket.pageSize);
+                .getPageForTransientReads(new PageId(database, bucket.file.getFileId(), nextPageNumber), bucket.pageSize);
             // #11590: see setPosition
             bindCurrentPageImage(readInTransaction);
             database.getTransaction().trackScanOfPage(currentPageImage);
-            recordCountInCurrentPage = currentPage.readShort(LocalBucket.PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
 
             if (!forwardDirection && currentRecordInPage == Integer.MAX_VALUE)
               currentRecordInPage = recordCountInCurrentPage - 1;
@@ -590,7 +729,7 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
                 currentRecordInPage--;
             }
 
-          } else if (forwardDirection && currentRecordInPage == recordCountInCurrentPage) {
+          } else if (forwardDirection && currentRecordInPage >= recordCountInCurrentPage) {
             currentRecordInPage = 0;
             currentPage = null;
             nextPageNumber++;
@@ -608,6 +747,12 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
         return null;
       });
     } finally {
+      PageManager.exitScan(outerScan);
+      if (writeIndex == 0 && scan != null && currentPage == null) {
+        // NOTHING LEFT TO READ
+        scan.release();
+        buffers = null;
+      }
       if (recordsRead > 0)
         database.countRecordsRead(recordsRead);
       countedArray = null;
