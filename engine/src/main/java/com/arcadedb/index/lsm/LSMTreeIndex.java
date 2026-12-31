@@ -1216,7 +1216,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   @Override
   public void put(final Object[] keys, final RID[] rids) {
     checkIsValid();
-    putConverted(convertKeys(keys), rids);
+    putConverted(convertWrittenKeys(keys), rids);
   }
 
   private void putConverted(final Object[] convertedKeys, final RID[] rids) {
@@ -1235,7 +1235,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   @Override
   public void remove(final Object[] keys) {
     checkIsValid();
-    final Object[] convertedKeys = convertKeys(keys);
+    final Object[] convertedKeys = convertWrittenKeys(keys);
 
     if (getDatabase().getTransaction().getStatus() == TransactionContext.STATUS.BEGUN)
       // KEY REMOVED AT COMMIT TIME (IN A LOCK)
@@ -1256,7 +1256,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   @Override
   public void remove(final Object[] keys, final Identifiable rid) {
     checkIsValid();
-    final Object[] convertedKeys = convertKeys(keys);
+    final Object[] convertedKeys = convertWrittenKeys(keys);
     removeConverted(convertedKeys, rid);
 
     // #12160, #12233: the entry an older build wrote for this record's value goes too
@@ -1693,7 +1693,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   /** The keys of the stored record {@code rid} as a build writes them: a value the key type cannot read is refused naming the record. */
   Object[] normalizeKeysForBulkBuild(final Object[] keys, final RID rid) {
     try {
-      return convertKeys(keys);
+      return convertWrittenKeys(keys);
     } catch (final IllegalArgumentException e) {
       // the conversion to the key type (Type#convert) raises it for a value it cannot read and for nothing else
       throw IndexInternal.unreadableStoredKey(this, rid, e);
@@ -1703,6 +1703,12 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   @Override
   public Object[] convertLookupKeys(final Object[] keys) {
     return convertKeys(keys);
+  }
+
+  @Override
+  public Object[] convertWrittenKeys(final Object[] keys) {
+    // the array is the one convertKeys() has just allocated
+    return LSMTreeIndexAbstract.toWrittenKeys(convertKeys(keys), mutable.binaryKeyTypes);
   }
 
   protected RWLockContext getLock() {
