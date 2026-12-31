@@ -41,6 +41,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -327,9 +328,12 @@ class PageManagerFlushQueueAdmissionTest {
      * <p>
      * The bound is what the enqueue inside the page-manager lock rests on - a reservation is only worth holding if it
      * guarantees a free slot - and a time-of-check/time-of-use regression in that loop would break it while leaving
-     * every single-threaded test green. Phase 1 races reservations alone, so the assertion is exact: the number held at
-     * once can never exceed the capacity. Phase 2 then runs the whole path (reserve, enqueue, drain) concurrently to
-     * prove the accounting comes back to zero rather than drifting a slot per round.
+     * every single-threaded test green. Phase 1 races reservations alone, so the assertion is exact: all the threads
+     * reserve at once and nobody releases until everybody has tried, so every round must grant exactly the capacity,
+     * however the scheduler interleaves them (#16293: an overlap left to chance may never happen on a busy runner).
+     * Phase 2 lets the same threads reserve and release freely, which adds the parked callers and their wake-ups.
+     * Phase 3 then runs the whole path (reserve, enqueue, drain) concurrently to prove the accounting comes back to
+     * zero rather than drifting a slot per round.
      */
     @Test
     void theAdmissionBoundHoldsUnderContention() throws Exception {
@@ -338,13 +342,57 @@ class PageManagerFlushQueueAdmissionTest {
       final int threads = 12;
       final PageManagerFlushThread flush = smallQueueFlushThread(capacity);
 
+      final AtomicReference<Throwable> failure = new AtomicReference<>();
+
+      // PHASE 1: reservations only, held together. Nothing is ever enqueued, so the queue stays empty and the bound is
+      // exactly the number of reservations handed out in a round - anything above the capacity is an over-admission.
+      final int rounds = 500;
+      final AtomicInteger granted = new AtomicInteger();
+      final int[] grantedPerRound = new int[rounds];
+      final AtomicInteger arrived = new AtomicInteger();
+      final CyclicBarrier allTried = new CyclicBarrier(threads);
+      final List<Thread> holders = new ArrayList<>();
+      for (int t = 0; t < threads; t++) {
+        final Thread holder = new Thread(() -> {
+          try {
+            for (int i = 0; i < rounds; i++) {
+              // Spins rather than parks: threads woken from a barrier leave it one by one, too far apart to race the CAS.
+              arrived.incrementAndGet();
+              while (arrived.get() < (i + 1) * threads) {
+                if (failure.get() != null)
+                  return;
+                Thread.yield();
+              }
+              final boolean reserved = flush.tryReserveQueueSlot(db);
+              if (reserved)
+                granted.incrementAndGet();
+              if (allTried.await(ASSERTION_TIMEOUT_SEC, TimeUnit.SECONDS) == 0)
+                // One thread per round. The next round cannot start before this thread arrives at it.
+                grantedPerRound[i] = granted.getAndSet(0);
+              if (reserved)
+                flush.releaseQueueReservation(db);
+            }
+          } catch (final Throwable e) {
+            failure.compareAndSet(null, e);
+          }
+        }, "issue6259-holder-" + t);
+        holder.setDaemon(true);
+        holders.add(holder);
+        holder.start();
+      }
+      for (final Thread holder : holders)
+        holder.join(TimeUnit.SECONDS.toMillis(ASSERTION_TIMEOUT_SEC));
+
+      assertThat(failure.get()).isNull();
+      assertThat(grantedPerRound).as(
+          "the CAS loop must hand out as many reservations as the queue has slots and never one more: each one is a promise that the enqueue inside the page-manager lock will not block")
+          .containsOnly(capacity);
+      assertThat(flush.slotsUsedBy(db)).isZero();
+
+      // PHASE 2: the same reservations taken and released freely, through the blocking path.
       final AtomicInteger held = new AtomicInteger();
       final AtomicInteger maxHeld = new AtomicInteger();
-      final AtomicReference<Throwable> failure = new AtomicReference<>();
       final CountDownLatch start = new CountDownLatch(1);
-
-      // PHASE 1: reservations only. Nothing is ever enqueued, so the queue stays empty and the bound is exactly the
-      // number of reservations handed out at once - anything above the capacity is an over-admission.
       final List<Thread> racers = new ArrayList<>();
       for (int t = 0; t < threads; t++) {
         final Thread racer = new Thread(() -> {
@@ -371,12 +419,11 @@ class PageManagerFlushQueueAdmissionTest {
 
       assertThat(failure.get()).isNull();
       assertThat(maxHeld.get()).as(
-          "the CAS loop must never hand out more reservations than the queue has slots: each one is a promise that the enqueue inside the page-manager lock will not block")
+          "a reservation waiting for a released slot must not be granted beyond the bound either")
           .isLessThanOrEqualTo(capacity);
-      assertThat(maxHeld.get()).as("and the race must actually have contended, or this test proves nothing").isGreaterThan(1);
       assertThat(flush.slotsUsedBy(db)).isZero();
 
-      // PHASE 2: the whole path at once - producers reserving and enqueueing, a drainer polling - so the two halves of
+      // PHASE 3: the whole path at once - producers reserving and enqueueing, a drainer polling - so the two halves of
       // the sum (queue size and reservations) move against each other under contention rather than one at a time.
       final int batchesPerProducer = 200;
       final int producerCount = 6;

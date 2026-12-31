@@ -20,7 +20,9 @@ package com.arcadedb.server.grpc;
 
 import com.arcadedb.utility.StallAwareStopwatch;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -43,7 +45,7 @@ class GrpcWaitUntilReadyTimeoutTest {
     final long timeoutMs = 150;
 
     final StallAwareStopwatch clock = StallAwareStopwatch.start();
-    final boolean ready = ArcadeDbGrpcService.awaitTransportReady(() -> false, cancelled, timeoutMs);
+    final boolean ready = ArcadeDbGrpcService.awaitTransportReady(() -> false, cancelled::get, timeoutMs);
 
     // The wait must give up (return not-ready) instead of spinning forever.
     assertThat(ready).as("never-ready transport must time out, not block forever").isFalse();
@@ -58,7 +60,7 @@ class GrpcWaitUntilReadyTimeoutTest {
     final AtomicBoolean cancelled = new AtomicBoolean(false);
 
     final StallAwareStopwatch clock = StallAwareStopwatch.start();
-    final boolean ready = ArcadeDbGrpcService.awaitTransportReady(() -> true, cancelled, 60_000L);
+    final boolean ready = ArcadeDbGrpcService.awaitTransportReady(() -> true, cancelled::get, 60_000L);
 
     assertThat(ready).as("an already-ready transport must return ready").isTrue();
     clock.assertGaveUpWithin(1_000L, "returning at once when already ready from waiting");
@@ -69,9 +71,37 @@ class GrpcWaitUntilReadyTimeoutTest {
     final AtomicBoolean cancelled = new AtomicBoolean(true);
 
     final StallAwareStopwatch clock = StallAwareStopwatch.start();
-    final boolean ready = ArcadeDbGrpcService.awaitTransportReady(() -> false, cancelled, 60_000L);
+    final boolean ready = ArcadeDbGrpcService.awaitTransportReady(() -> false, cancelled::get, 60_000L);
 
     assertThat(ready).as("a cancelled stream must not report ready").isFalse();
     clock.assertGaveUpWithin(1_000L, "a cancelled stream aborting from waiting for the deadline");
+  }
+
+  // Regression: #15259
+  /**
+   * The wait ends as soon as the stream is abandoned while it waits, not only when it was abandoned before: a terminate of the
+   * statement arrives from another thread, after the wait has started. The deadline is far beyond the test's own timeout, so
+   * a wait that ignored the flip could only end by the test failing.
+   */
+  @Test
+  @Timeout(value = 60, unit = TimeUnit.SECONDS)
+  void endsWhenAbandonedWhileItWaits() throws Exception {
+    final AtomicBoolean terminated = new AtomicBoolean(false);
+    final AtomicBoolean polledWhileNotReady = new AtomicBoolean(false);
+    final Thread terminator = new Thread(() -> {
+      while (!polledWhileNotReady.get())
+        Thread.onSpinWait();
+      terminated.set(true);
+    });
+    terminator.start();
+
+    final boolean ready = ArcadeDbGrpcService.awaitTransportReady(() -> {
+      polledWhileNotReady.set(true);
+      return false;
+    }, terminated::get, 3_600_000L);
+    terminator.join();
+
+    assertThat(ready).as("a stream abandoned while it waits must not report ready").isFalse();
+    assertThat(terminated.get()).as("the wait ended because the stream was abandoned").isTrue();
   }
 }

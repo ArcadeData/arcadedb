@@ -655,7 +655,7 @@ public class TimeSeriesTagDictionary extends PaginatedComponent {
   private List<String> checkIntegrityUnderLock() throws IOException {
     final List<String> problems = new ArrayList<>();
 
-    final long fileSize = getComponentFile().getSize();
+    final long fileSize = getComponentFile().getSizeBetweenAppends();
     if (fileSize % pageSize != 0)
       problems.add("the file is " + fileSize + " bytes, which is not a whole number of " + pageSize
           + "-byte pages: it was written at a different page size, or its tail was truncated");

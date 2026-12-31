@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IteratorResultSet;
@@ -63,6 +64,11 @@ public final class DistinctEndpointCountStep extends AbstractExecutionStep {
 
     /** The name of the expansion, for the plan. */
     String getWalkName();
+
+    /** What the walk tests on each end vertex besides its label, for the plan, or null. */
+    default BooleanExpression getEndCondition() {
+      return null;
+    }
   }
 
   /**
@@ -110,6 +116,8 @@ public final class DistinctEndpointCountStep extends AbstractExecutionStep {
     builder.append(" [").append(expand.getWalkName()).append("(").append(expand.getSourceVariable()).append(")");
     if (excludeSource)
       builder.append(", ").append(expand.getTargetVariable()).append(" <> ").append(expand.getSourceVariable());
+    if (expand.getEndCondition() != null)
+      builder.append(", ").append(expand.getEndCondition().getText());
     builder.append("]");
     if (context.isProfiling())
       builder.append(" (").append(getCostFormatted()).append(")");

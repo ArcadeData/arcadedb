@@ -59,6 +59,7 @@ import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -387,6 +388,59 @@ class TimeSeriesEngineTest extends TestHelper {
     } finally {
       engine.close();
     }
+  }
+
+  /** Issue #15590: a type nobody uses holds no shard threads, and the next append and query start them again. */
+  @Test
+  void idleShardThreadsEndAndTheNextOperationStartsThemAgain() throws Exception {
+    final String typeName = "idle_threads";
+    final TimeSeriesEngine engine = createBatchEngine(typeName);
+    try {
+      engine.appendBatch(new long[] { 1000L, 2000L, 3000L, 4000L }, new Object[][] { { 1.0, 2.0, 3.0, 4.0 } });
+      assertThat(shardThreadsOf(typeName)).hasSize(APPEND_BATCH_SHARDS);
+
+      engine.setShardThreadIdleTimeout(50, TimeUnit.MILLISECONDS);
+      awaitNoShardThreads(typeName);
+
+      engine.appendBatch(new long[] { 5000L, 6000L }, new Object[][] { { 5.0, 6.0 } });
+      awaitNoShardThreads(typeName);
+
+      // The sealed part of an aggregate is what a query fans out over the shard threads
+      engine.compactAll();
+      awaitNoShardThreads(typeName);
+      engine.setShardThreadIdleTimeout(60, TimeUnit.SECONDS);
+      database.begin();
+      final MultiColumnAggregationResult sum = engine.aggregateMulti(Long.MIN_VALUE, Long.MAX_VALUE,
+          List.of(new MultiColumnAggregationRequest(1, AggregationType.SUM, "sum")), 3_600_000L, null);
+      assertThat(sum.getValue(0L, 0)).isEqualTo(21.0);
+      assertThat(engine.query(0L, 10_000L, null, null)).hasSize(6);
+      database.commit();
+      assertThat(shardThreadsOf(typeName)).as("the query ran on new shard threads").isNotEmpty();
+    } finally {
+      engine.close();
+    }
+  }
+
+  /** Issue #15590: closing and dropping wait for the shard threads to end, which is at once when they already have. */
+  @Test
+  void aTypeWhoseShardThreadsEndedClosesAndDrops() throws Exception {
+    for (final boolean drop : new boolean[] { false, true }) {
+      final String typeName = "idle_end_" + drop;
+      final TimeSeriesEngine engine = createBatchEngine(typeName);
+      engine.appendBatch(new long[] { 1000L, 2000L }, new Object[][] { { 1.0, 2.0 } });
+      engine.setShardThreadIdleTimeout(50, TimeUnit.MILLISECONDS);
+      awaitNoShardThreads(typeName);
+
+      if (drop)
+        engine.drop();
+      else
+        engine.close();
+      assertThat(shardThreadsOf(typeName)).isEmpty();
+    }
+  }
+
+  private static void awaitNoShardThreads(final String typeName) {
+    await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> assertThat(shardThreadsOf(typeName)).isEmpty());
   }
 
   private TimeSeriesEngine createBatchEngine(final String typeName) throws Exception {

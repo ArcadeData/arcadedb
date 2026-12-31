@@ -101,6 +101,10 @@ public final class MultiColumnAggregationResult {
   private int bucketCeiling;
   private int flatUsedBuckets;
 
+  // --- Heap of the query (see setReadAccount) ---
+  private TimeSeriesReadBounds.Account account;
+  private long                         bucketBytes;
+
   /**
    * Map-mode constructor (original behavior).
    */
@@ -340,6 +344,7 @@ public final class MultiColumnAggregationResult {
     }
     double[] vals = valuesByBucket.get(bucketTs);
     if (vals == null) {
+      chargeBucket();
       vals = newInitializedValues();
       valuesByBucket.put(bucketTs, vals);
       countsByBucket.put(bucketTs, new long[requestCount]);
@@ -576,6 +581,42 @@ public final class MultiColumnAggregationResult {
   }
 
   /**
+   * Charges every bucket created from now on to {@code account}, before its arrays are allocated: a bucket holds a value and a count for
+   * each request, so what the answer takes is the buckets TIMES the requests, which the ceiling on the buckets alone does not see.
+   *
+   * @param account may be {@code null}, which charges nothing
+   */
+  void setReadAccount(final TimeSeriesReadBounds.Account account) {
+    this.account = account;
+    // The two arrays of the bucket with their headers, the third one of the exact requests, and its timestamp as the answer lists it
+    long bytes = 32L + 2 * (16L + 8L * requestCount);
+    if (exact != null)
+      bytes += 16L + 16L * requestCount;
+    if (!flatMode)
+      bytes += (exact != null ? 3L : 2L) * TimeSeriesReadBounds.MAP_ENTRY_BYTES;
+    this.bucketBytes = bytes;
+    if (flatMode && account != null)
+      // The slots of the window, there whatever the number of buckets that get used
+      account.charge((exact != null ? 25L : 17L) * maxBuckets);
+  }
+
+  /** The account the buckets are charged to, {@code null} when they are not. */
+  TimeSeriesReadBounds.Account getReadAccount() {
+    return account;
+  }
+
+  /** The buckets were folded into another result and this one is dropped: what they took is given back. */
+  void releaseReadAccount() {
+    if (account != null)
+      account.release();
+  }
+
+  private void chargeBucket() {
+    if (account != null)
+      account.charge(bucketBytes);
+  }
+
+  /**
    * Whether this result has passed the ceiling {@link #setBucketCeiling(int)} declared, i.e. whether the scan
    * filling it is now doing work that can only end in a refusal. Always false when no ceiling was declared.
    */
@@ -719,6 +760,7 @@ public final class MultiColumnAggregationResult {
     }
     double[] vals = overflowValues.get(bucketTs);
     if (vals == null) {
+      chargeBucket();
       vals = newInitializedValues();
       overflowValues.put(bucketTs, vals);
       overflowCounts.put(bucketTs, new long[requestCount]);
@@ -740,6 +782,7 @@ public final class MultiColumnAggregationResult {
     if (idx < 0 || idx >= maxBuckets)
       return false;
     if (!bucketUsed[idx]) {
+      chargeBucket();
       bucketUsed[idx] = true;
       flatUsedBuckets++;
       flatValues[idx] = newInitializedValues();

@@ -19,7 +19,6 @@
 package com.arcadedb.query.facet;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.index.columnar.ColumnDefinition;
 import com.arcadedb.index.columnar.ColumnKind;
@@ -72,9 +71,8 @@ public final class RangeCollector implements FacetCollector {
    * @param database  converts the date literals of a date column
    * @param extractor the declaring type's extractor: converts a literal bound as stored values are converted
    *
-   * @throws CommandSQLParsingException when the column is not a number or date column, or a range is empty once its bounds are in the
-   *                                    column's encoding
-   * @throws CommandExecutionException  when a bound is not a value of the column
+   * @throws CommandSQLParsingException when the column is not a number or date column, a bound is not a value of the column, or a range
+   *                                    is empty once its bounds are in the column's encoding
    */
   RangeCollector(final RangeFacetSpec spec, final ColumnDefinition column, final long budgetWaitMs, final DatabaseInternal database,
       final ColumnConversion extractor) {

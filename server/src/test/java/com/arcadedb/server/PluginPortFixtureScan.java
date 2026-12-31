@@ -43,12 +43,17 @@ import java.util.stream.Stream;
  * A test class <i>starts the plugin</i> when its source carries the plugin's server-plugin entry, e.g.
  * {@code "GrpcServer:com.arcadedb.server.grpc.GrpcServerPlugin"}. Every such class must be one of:
  * <ul>
- *   <li>a single-server fixture: a subclass, direct or not, of one of the {@code ephemeralBases}, which start the
- *   plugin on port {@code 0} and expose the port it actually bound;</li>
+ *   <li>a single-server fixture: a subclass, direct or not, of one of the {@code singleServerBases}, which start the
+ *   plugin on a port drawn by {@code allocateFreePorts(...)} and expose the port it actually bound;</li>
  *   <li>a Raft cluster fixture: a subclass of {@code BaseRaftHATest} that calls {@code allocateFixturePorts(...)}.</li>
  * </ul>
  * and none of them may pin the port with a literal - neither a {@code int ...GRPC_PORT... = 50051} constant, nor the
- * setting assigned a non-zero number - nor dial {@code "localhost", <production default>}.
+ * setting assigned a number - nor dial {@code "localhost", <production default>}.
+ * <p>
+ * Port {@code 0} is a violation too (issue #16324): the operating system picks an ephemeral port, and on macOS another
+ * program may listen on {@code 127.0.0.1} on the same port as the plugin's wildcard listener and answer the test's
+ * client. It is allowed only in a class that also sets the plugin's host to {@code "localhost"} or {@code "127.0.0.1"}:
+ * the listener then owns the very address the client dials.
  */
 public final class PluginPortFixtureScan {
 
@@ -71,14 +76,14 @@ public final class PluginPortFixtureScan {
   }
 
   /**
-   * @param testSources     root of the test sources to walk
-   * @param pluginClassName fully qualified name of the plugin, as it appears in the server-plugin entry
-   * @param portSetting     the {@code GlobalConfiguration} constant name of the plugin's port, e.g. {@code GRPC_PORT}
-   * @param defaultPort     the production default of that setting, which no test may dial
-   * @param ephemeralBases  simple names of the base classes that start the plugin on an operating-system-assigned port
+   * @param testSources       root of the test sources to walk
+   * @param pluginClassName   fully qualified name of the plugin, as it appears in the server-plugin entry
+   * @param portSetting       the {@code GlobalConfiguration} constant name of the plugin's port, e.g. {@code GRPC_PORT}
+   * @param defaultPort       the production default of that setting, which no test may dial
+   * @param singleServerBases simple names of the base classes that start the plugin on a port from allocateFreePorts
    */
   public static Result scan(final Path testSources, final String pluginClassName, final String portSetting, final int defaultPort,
-      final Set<String> ephemeralBases) throws IOException {
+      final Set<String> singleServerBases) throws IOException {
     final Map<String, String> sources = new TreeMap<>();
     try (final Stream<Path> files = Files.walk(testSources)) {
       for (final Path file : files.filter(p -> p.toString().endsWith(".java")).toList())
@@ -102,9 +107,12 @@ public final class PluginPortFixtureScan {
     // `int BASE_GRPC_PORT = 51141`, `Integer GRPC_PORT = 50051`: a port picked by hand and kept in a constant.
     final Pattern literalConstant = Pattern.compile("\\b(?:int|Integer)\\s+\\w*" + Pattern.quote(portSetting) + "\\w*\\s*=\\s*\\d");
     // `GRPC_PORT.setValue(50051)`, `setValue(GlobalConfiguration.GRPC_PORT, 50081)`, `GRPC_PORT.getKey(), "50051"`.
-    // Zero is allowed: it is how the ephemeral bases ask the operating system for a free port.
-    final Pattern literalSetting = Pattern.compile(
-        "\\b" + Pattern.quote(portSetting) + "(?:\\.getKey\\(\\))?\\s*(?:\\.setValue\\(|,)\\s*\"?[1-9]");
+    final String assignsPort = "\\b" + Pattern.quote(portSetting) + "(?:\\.getKey\\(\\))?\\s*(?:\\.setValue\\(|,)\\s*\"?";
+    final Pattern literalSetting = Pattern.compile(assignsPort + "[1-9]");
+    final Pattern ephemeralSetting = Pattern.compile(assignsPort + "0\\b");
+    // `BOLT_HOST.setValue("localhost")`: the listener is bound to the address its client dials, not to the wildcard.
+    final Pattern loopbackHost = Pattern.compile("\\b" + Pattern.quote(portSetting.replace("_PORT", "_HOST"))
+        + "(?:\\.getKey\\(\\))?\\s*(?:\\.setValue\\(|,)\\s*\"(?:localhost|127\\.0\\.0\\.1)\"");
     final Pattern dialsDefault = Pattern.compile("\"localhost\"\\s*,\\s*" + defaultPort + "\\b");
 
     final List<String> fixtures = new ArrayList<>();
@@ -130,14 +138,16 @@ public final class PluginPortFixtureScan {
       if (inherits(parent, RAFT_HA_BASE, superclasses)) {
         if (!source.contains("allocateFixturePorts("))
           offenders.add(name + ": a Raft cluster fixture that does not take its ports from allocateFixturePorts");
-      } else if (ephemeralBases.stream().noneMatch(base -> inherits(parent, base, superclasses)))
-        offenders.add(name + ": starts the plugin outside " + ephemeralBases + " and " + RAFT_HA_BASE
+      } else if (singleServerBases.stream().noneMatch(base -> inherits(parent, base, superclasses)))
+        offenders.add(name + ": starts the plugin outside " + singleServerBases + " and " + RAFT_HA_BASE
             + ", so nothing assigns it a free port");
 
       if (literalConstant.matcher(source).find())
         offenders.add(name + ": keeps a hand-picked " + portSetting + " in a constant");
       if (literalSetting.matcher(source).find())
         offenders.add(name + ": sets " + portSetting + " to a hand-picked number");
+      if (ephemeralSetting.matcher(source).find() && !loopbackHost.matcher(source).find())
+        offenders.add(name + ": sets " + portSetting + " to 0 on a listener that is not bound to the loopback address");
       if (dialsDefault.matcher(source).find())
         offenders.add(name + ": dials the production default port " + defaultPort);
     }

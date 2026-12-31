@@ -351,7 +351,7 @@ public abstract class ExpressionRewriter {
     final List<Expression> list = rewriteExpressionList(expr.getList());
     if (expression == expr.getExpression() && list == expr.getList())
       return expr;
-    return new InExpression(expression, list);
+    return expr.withOperands(expression, list);
   }
 
   /**
@@ -547,8 +547,13 @@ public abstract class ExpressionRewriter {
       return expr;
 
     if (expr.getPredicate() != null)
-      return new LabelCheckExpression(newSubject, expr.getPredicate(), expr.getText());
-    return new LabelCheckExpression(newSubject, expr.getLabels(), newDynamicLabels, expr.getOperator(), expr.getText());
+      return keepOrigin(expr, new LabelCheckExpression(newSubject, expr.getPredicate(), expr.getText()));
+    return keepOrigin(expr,
+        new LabelCheckExpression(newSubject, expr.getLabels(), newDynamicLabels, expr.getOperator(), expr.getText()));
+  }
+
+  private static LabelCheckExpression keepOrigin(final LabelCheckExpression from, final LabelCheckExpression to) {
+    return from.isOfPattern() ? to.ofPattern() : to;
   }
 
   /**

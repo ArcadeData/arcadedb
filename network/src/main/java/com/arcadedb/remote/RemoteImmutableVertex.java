@@ -19,7 +19,6 @@
 package com.arcadedb.remote;
 
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Edge;
@@ -27,7 +26,6 @@ import com.arcadedb.graph.ImmutableLightEdge;
 import com.arcadedb.graph.IterableGraph;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.Vertex;
-import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -145,10 +143,8 @@ public class RemoteImmutableVertex extends RemoteImmutableDocument implements Ve
   @Deprecated
   public MutableEdge newEdge(final String edgeType, final Identifiable toVertex, final boolean bidirectional,
       final Object... properties) {
-    if (!bidirectional && ((EdgeType) database.getSchema().getType(edgeType)).isBidirectional())
-      throw new IllegalArgumentException(GraphEngine.unidirectionalEdgeOnBidirectionalTypeMessage(edgeType));
-
-    return internal.newEdge(edgeType, toVertex, properties);
+    // Only the wrapped RemoteVertex holds the connection the type check needs
+    return internal.newEdge(edgeType, toVertex, bidirectional, properties);
   }
 
   @Override
@@ -160,10 +156,7 @@ public class RemoteImmutableVertex extends RemoteImmutableDocument implements Ve
   @Override
   @Deprecated
   public ImmutableLightEdge newLightEdge(final String edgeType, final Identifiable toVertex, final boolean bidirectional) {
-    if (!bidirectional && ((EdgeType) database.getSchema().getType(edgeType)).isBidirectional())
-      throw new IllegalArgumentException(GraphEngine.unidirectionalEdgeOnBidirectionalTypeMessage(edgeType));
-
-    return internal.newLightEdge(edgeType, toVertex);
+    return internal.newLightEdge(edgeType, toVertex, bidirectional);
   }
 
   @Override

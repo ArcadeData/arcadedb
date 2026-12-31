@@ -18,14 +18,19 @@
  */
 package com.arcadedb.mongo;
 
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.engine.Bucket;
+import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.OwnTransaction;
+import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ErrorCategory;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
@@ -33,10 +38,12 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TimeSeriesType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeIndexBuilder;
+import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 import de.bwaldvogel.mongo.MongoCollection;
@@ -47,27 +54,67 @@ import de.bwaldvogel.mongo.backend.QueryParameters;
 import de.bwaldvogel.mongo.backend.QueryResult;
 import de.bwaldvogel.mongo.bson.Document;
 import de.bwaldvogel.mongo.bson.ObjectId;
+import de.bwaldvogel.mongo.exception.MongoServerError;
 import de.bwaldvogel.mongo.oplog.Oplog;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BiPredicate;
 import java.util.logging.Level;
 import java.util.stream.Stream;
 
 public class MongoDBCollectionWrapper implements MongoCollection<Long> {
   /** The records a key backfill updates per transaction. */
   static final int BACKFILL_BATCH = 10_000;
+
+  private static final Map<String, ReadWriteLock> ID_INDEX_LOCKS = new ConcurrentHashMap<>();
+
+  /**
+   * The collections whose {@code _id} index could not be built (they hold duplicates): they stay on the by-hand check, instead
+   * of retrying a failing full build, under the exclusive lock, on every insert.
+   */
+  private static final Set<String> ID_INDEX_GAVE_UP = ConcurrentHashMap.newKeySet();
+
+  private static final Set<String> ID_INDEX_SLOW_PATH_LOGGED = ConcurrentHashMap.newKeySet();
+
+  /**
+   * The collections whose unique indexes of the single text form built by 26.12.1 could not be replaced with the multikey ones (their
+   * documents hold duplicates under it, or parallel arrays): they keep the indexes they have, instead of retrying a failing build,
+   * under the exclusive lock, on every insert. A {@code createIndexes} of the index tries again.
+   */
+  private static final Set<String> MULTIKEY_UPGRADE_GAVE_UP = ConcurrentHashMap.newKeySet();
+
+  /**
+   * The custom value of a type whose stored records have been through {@link #reconcileKeys}: the properties of the key indexes there
+   * were when it began, so an index built since, of the type or of one it extends, is never taken for corrected. Kept with the type in
+   * the schema, so the scan runs once for an index and once for the whole cluster.
+   */
+  static final String KEYS_RECONCILED = "mongodbKeysReconciled";
+
+  /**
+   * The collections {@link #reconcileKeys} failed on, with the {@link System#nanoTime()} of the failure: not scanned again on every write,
+   * but once {@link #keysReconcileRetryMs} have passed, because most failures (a write conflict, a lock) do.
+   */
+  private static final Map<String, Long> KEYS_RECONCILE_FAILED = new ConcurrentHashMap<>();
+
+  /** Not final for the tests only. */
+  static volatile long keysReconcileRetryMs = TimeUnit.MINUTES.toMillis(10);
 
   private final Database database;
   //  private final int      collectionId;
@@ -78,6 +125,8 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     this.database = database;
     this.collectionName = collectionName;
     //this.collectionId = database.getSchema().getType(collectionName).getBuckets(false).get(0).getId();
+    // an insert leaves the keys of the unique indexes to the engine
+    MongoKeys.keepOnEveryWrite(database);
   }
 
 //  protected Document getDocument(final Long aLong) {
@@ -255,6 +304,7 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
   int insertDocumentsCountingStored(final List<Document> list) {
     // before the lock of the unique indexes is taken
     checkAccess(database, collectionName, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+    reconcileKeysIfNeeded(database, collectionName);
 
     // Inserts share the read lock; only the creation of the _id index (the first insert) takes the write lock, so no transaction
     // ever runs against an index that is being built
@@ -263,16 +313,17 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     try {
       if (!idIndexReady(database, collectionName)) {
         lock.readLock().unlock();
-        lock.writeLock().lock();
+        final List<Lock> build = lockToBuild(database, collectionName);
         try {
           ensureIdIndex(database, collectionName);
         } finally {
           // downgrade: take the read lock before releasing the write one
           lock.readLock().lock();
-          lock.writeLock().unlock();
+          unlock(build);
         }
       }
-      return insertInTransaction(list);
+      // a duplicated key of an insert is the client's: it is reported, never run again
+      return MongoWriteConflicts.retry(database, lock.readLock(), false, () -> insertInTransaction(list));
     } finally {
       lock.readLock().unlock();
     }
@@ -281,12 +332,11 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
   private int insertInTransaction(final List<Document> list) {
     final DocumentType type = database.getSchema().getType(collectionName);
     // a type whose unique index could not be built (it already holds duplicates) is checked by hand
-    final boolean checkByHand = !MongoKeys.hasIdKeyIndex(type);
+    final boolean checkByHand = !MongoKeys.isIdKeyIndexed(type);
     if (checkByHand && ID_INDEX_SLOW_PATH_LOGGED.add(idIndexKey(database, collectionName)))
       LogManager.instance().log(this, Level.WARNING,
           "Collection '%s' has no unique index on _id: every insert checks the _id with a query, which is slow on a big collection", null,
           collectionName);
-    final List<String[]> unique = MongoKeys.uniquePaths(type);
 
     // The insert's OWN transaction, nested in whatever the caller holds: an ArcadeDB nested transaction is independent, not a
     // savepoint, and the commit pops it. Asking database.isTransactionActive() afterwards answers for the CALLER's, which a
@@ -305,9 +355,9 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
           MongoKeys.checkNotKey(p.getKey());
           record.set(p.getKey(), MongoBsonValues.toStored(p.getKey(), p.getValue()));
         }
-        MongoKeys.setKeys(record, document, unique);
 
-        if (record.saveReportingVeto())
+        // the engine writes the keys of the unique indexes as it stores the record (issue #12592)
+        if (MongoKeys.save(record))
           ++stored;
       }
 
@@ -331,23 +381,13 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
    * not be built because it already holds duplicates.
    */
   private void checkIdIsFree(final Object id) {
-    try (final ResultSet rs = database.query("SQL",
-        "select @rid from " + Identifier.quote(collectionName) + " where " + Identifier.quote(MongoKeys.ID_KEY) + " = :key limit 1",
-        Map.of("key", MongoKeys.key(id)))) {
-      if (rs.hasNext())
-        throw new DuplicatedKeyException(collectionName + "[_id]", String.valueOf(id), rs.next().getIdentity().orElse(null));
-    }
+    // on the _id itself, not on its key: no record of a type without the index is given one
+    final MongoFilter sameId = new MongoFilter(database, new Document("_id", new Document("$eq", id)));
+    for (final RID rid : sameId.select(database, collectionName, id != null ? 1 : 0))
+      // a null _id also matches the records without one, which another protocol can write
+      if (id != null || rid.asDocument().has("_id"))
+        throw new DuplicatedKeyException(collectionName + "[_id]", String.valueOf(id), rid);
   }
-
-  private static final Map<String, ReadWriteLock> ID_INDEX_LOCKS = new ConcurrentHashMap<>();
-
-  /**
-   * The collections whose {@code _id} index could not be built (they hold duplicates): they stay on the by-hand check, instead
-   * of retrying a failing full build, under the exclusive lock, on every insert.
-   */
-  private static final Set<String> ID_INDEX_GAVE_UP = ConcurrentHashMap.newKeySet();
-
-  private static final Set<String> ID_INDEX_SLOW_PATH_LOGGED = ConcurrentHashMap.newKeySet();
 
   private static String idIndexKey(final Database database, final String collectionName) {
     return database.getDatabasePath() + "/" + collectionName;
@@ -361,6 +401,8 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     ID_INDEX_LOCKS.keySet().removeIf(key -> key.startsWith(prefix));
     ID_INDEX_GAVE_UP.removeIf(key -> key.startsWith(prefix));
     ID_INDEX_SLOW_PATH_LOGGED.removeIf(key -> key.startsWith(prefix));
+    MULTIKEY_UPGRADE_GAVE_UP.removeIf(key -> key.startsWith(prefix));
+    KEYS_RECONCILE_FAILED.keySet().removeIf(key -> key.startsWith(prefix));
   }
 
   /**
@@ -372,6 +414,8 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     ID_INDEX_LOCKS.remove(key);
     ID_INDEX_GAVE_UP.remove(key);
     ID_INDEX_SLOW_PATH_LOGGED.remove(key);
+    MULTIKEY_UPGRADE_GAVE_UP.remove(key);
+    KEYS_RECONCILE_FAILED.remove(key);
   }
 
   /**
@@ -381,6 +425,33 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
    */
   static ReadWriteLock idIndexLock(final Database database, final String collectionName) {
     return ID_INDEX_LOCKS.computeIfAbsent(idIndexKey(database, collectionName), k -> new ReentrantReadWriteLock());
+  }
+
+  /**
+   * Takes the exclusive locks to build a unique index of a collection: its own and the ones of its subtypes, whose records the index is
+   * on too, so no write of theirs relies on it before the keys are corrected. Always in the order of the names, and the caller holds no
+   * lock of a collection: two builds do not wait for each other. Released with {@link #unlock}.
+   */
+  static List<Lock> lockToBuild(final Database database, final String collectionName) {
+    final Set<String> names = new TreeSet<>();
+    names.add(collectionName);
+    final DocumentType type = database.getSchema().getTypeOrNull(collectionName);
+    if (type != null)
+      for (final DocumentType covered : withSubTypes(type))
+        names.add(covered.getName());
+    final List<Lock> locks = new ArrayList<>(names.size());
+    for (final String name : names) {
+      final Lock lock = idIndexLock(database, name).writeLock();
+      // noopengrep: lock-not-released-in-finally - returned to the caller, which releases them through unlock(List) in a finally
+      lock.lock();
+      locks.add(lock);
+    }
+    return locks;
+  }
+
+  static void unlock(final List<Lock> locks) {
+    for (final Lock lock : locks)
+      lock.unlock();
   }
 
   /**
@@ -404,21 +475,47 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
    * its own transaction afterwards).
    */
   static void ensureIdIndexLocked(final Database database, final String collectionName) {
-    final ReadWriteLock lock = idIndexLock(database, collectionName);
-    lock.writeLock().lock();
+    final List<Lock> build = lockToBuild(database, collectionName);
     try {
       ensureIdIndex(database, collectionName);
     } finally {
-      lock.writeLock().unlock();
+      unlock(build);
     }
   }
 
   /**
-   * Whether the {@code _id} index exists, or could not be built: the cheap check of the insert path.
+   * Whether the {@code _id} index exists, or could not be built, and no unique index of the single text form built by 26.12.1 is
+   * left to replace with its multikey form: the cheap check of the insert path.
    */
   static boolean idIndexReady(final Database database, final String collectionName) {
-    return ID_INDEX_GAVE_UP.contains(idIndexKey(database, collectionName)) || MongoKeys.hasIdKeyIndex(
-        database.getSchema().getType(collectionName));
+    // asked on every insert: one pass over the indexes, no field list decoded
+    final DocumentType type = database.getSchema().getType(collectionName);
+    boolean idKeyIndex = false;
+    boolean singleTextKeyIndex = false;
+    for (final TypeIndex index : type.getAllIndexes(false)) {
+      if (!index.isUnique() || index.getPropertyNames().size() != 1)
+        continue;
+      final String indexed = index.getPropertyNames().getFirst();
+      if (MongoKeys.ID_KEY.equals(indexed))
+        idKeyIndex = true;
+      else if (MongoKeys.isKeyProperty(indexed) && !MongoKeys.isMultikeyProperty(indexed))
+        singleTextKeyIndex = true;
+    }
+    final String key = idIndexKey(database, collectionName);
+    return (idKeyIndex || ID_INDEX_GAVE_UP.contains(key) || inheritsIdKeyIndex(type)) && (!singleTextKeyIndex || MULTIKEY_UPGRADE_GAVE_UP.contains(key));
+  }
+
+  private static boolean idKeyIndexReady(final Database database, final String collectionName) {
+    final DocumentType type = database.getSchema().getType(collectionName);
+    return ID_INDEX_GAVE_UP.contains(idIndexKey(database, collectionName)) || MongoKeys.hasIdKeyIndex(type) || inheritsIdKeyIndex(type);
+  }
+
+  /**
+   * Whether a subtype has nothing to build, because the index on the key of the {@code _id} it inherits is on its records: not while it
+   * has the one on the plain {@code _id} built before #12073, which has to go.
+   */
+  private static boolean inheritsIdKeyIndex(final DocumentType type) {
+    return MongoKeys.isIdKeyIndexed(type) && findUniqueIdIndex(type) == null;
   }
 
   /**
@@ -428,12 +525,38 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
    * one type and made {@code 1} and {@code "1"} the same key (issue #12073). A collection that already holds documents (written
    * before #12073, or through another protocol) gets the keys of its documents first, and loses the unique index on the plain
    * {@code _id} the plugin built before. A collection that holds duplicated {@code _id} values cannot get the index: it is left
-   * without and {@link #insertDocuments} checks by hand instead. The caller must hold the exclusive lock.
+   * without and {@link #insertDocuments} checks by hand instead. The unique indexes of {@code createIndexes} of the single text form
+   * built by 26.12.1 are replaced with their multikey form here too ({@link #ensureUniqueKeyIndex}). The caller must hold the
+   * exclusive lock.
    */
   static void ensureIdIndex(final Database database, final String collectionName) {
-    if (idIndexReady(database, collectionName))
-      return;
+    if (!idKeyIndexReady(database, collectionName))
+      ensureIdKeyIndex(database, collectionName);
+    if (!idIndexReady(database, collectionName))
+      upgradeSingleTextKeyIndexes(database, collectionName);
+  }
 
+  /**
+   * Replaces every unique index of {@code createIndexes} of the single text form with its multikey form. One that cannot be replaced
+   * stays as it was, and the collection is not tried again on every insert.
+   */
+  private static void upgradeSingleTextKeyIndexes(final Database database, final String collectionName) {
+    final List<MongoKeys.UniqueKey> singleText = new ArrayList<>();
+    for (final MongoKeys.UniqueKey key : MongoKeys.uniquePaths(database.getSchema().getType(collectionName)))
+      if (!key.multikey())
+        singleText.add(key);
+    LogManager.instance().log(MongoDBCollectionWrapper.class, Level.INFO,
+        "Replacing %d unique index(es) of collection '%s' with ones that key each element of an array: writes to it wait until it is done",
+        null, singleText.size(), collectionName);
+    boolean gaveUp = false;
+    for (final MongoKeys.UniqueKey key : singleText)
+      if (!ensureUniqueKeyIndex(database, collectionName, key.paths()))
+        gaveUp = true;
+    if (gaveUp)
+      MULTIKEY_UPGRADE_GAVE_UP.add(idIndexKey(database, collectionName));
+  }
+
+  private static void ensureIdKeyIndex(final Database database, final String collectionName) {
     if (database.countType(collectionName, false) > 0) {
       LogManager.instance().log(MongoDBCollectionWrapper.class, Level.INFO,
           "Building the unique index on _id of the existing collection '%s': writes to it wait until it is done", null, collectionName);
@@ -456,21 +579,95 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     final TypeIndex legacy = findUniqueIdIndex(database.getSchema().getType(collectionName));
     if (legacy != null)
       database.getSchema().dropIndex(legacy.getName());
+
+    reconcileKeys(database, collectionName);
   }
 
   /**
-   * The unique index of a {@code createIndexes} on the fields {@code paths}, on their derived key {@code property}: the keys of the
-   * records that exist are written, then the index is built, then the index the plugin built on the plain fields before #12073 is
-   * dropped, as it would go on refusing {@code 1} next to {@code "1"}. An index that already exists costs nothing, as on mongod:
-   * the keys of the records written since are the plugin's to keep. The caller must hold the exclusive lock.
+   * The unique index of a {@code createIndexes} on the fields {@code paths}, on the list of their multikey keys
+   * ({@link MongoKeys#multikeyPropertyOf}) keyed by item: the keys of the records that exist are written, then the index is built,
+   * then the indexes it replaces are dropped: the one on the single text key of the same fields built by 26.12.1, which takes an
+   * array as one value, and the one the plugin built on the plain fields before #12073, which would go on refusing {@code 1} next to
+   * {@code "1"}. An index that already exists costs nothing, as on mongod: the engine keeps the keys of the records written since. The
+   * caller must hold the exclusive lock.
+   * <p>
+   * A build that fails is the client's error, as on mongod (documents that hold duplicates, parallel arrays), unless the fields have
+   * the single text index: that one is left working as it did, so a {@code createIndexes} an application issues at every start does
+   * not start failing on documents it accepted, and the failure is logged.
+   *
+   * @return false when the single text index of the fields stays, because the documents cannot have the multikey one
    */
-  static void ensureUniqueKeyIndex(final Database database, final String collectionName, final String property, final String[] paths) {
-    if (keyIndexNames(database, collectionName, property).isEmpty()) {
-      if (database.countType(collectionName, false) > 0)
-        backfillKeys(database, collectionName, property, paths);
-      createKeyIndex(database, collectionName, property);
+  static boolean ensureUniqueKeyIndex(final Database database, final String collectionName, final String[] paths) {
+    final String property = MongoKeys.multikeyPropertyOf(paths);
+    final String indexProperty = MongoKeys.multikeyIndexPropertyOf(paths);
+    final String singleText = MongoKeys.propertyOf(paths);
+    final boolean hasSingleText = !keyIndexNames(database, collectionName, singleText).isEmpty();
+    final boolean missing = keyIndexNames(database, collectionName, indexProperty).isEmpty();
+    if (missing) {
+      try {
+        if (database.countType(collectionName, false) > 0)
+          backfillKeys(database, collectionName, property, paths);
+        createKeyIndex(database, collectionName, indexProperty);
+      } catch (final MongoServerError e) {
+        // the documents hold parallel arrays: permanent
+        if (!hasSingleText)
+          throw e;
+        return !keptSingleTextIndex(collectionName, paths, e, true);
+      } catch (final RuntimeException e) {
+        if (!hasSingleText)
+          throw e;
+        return !keptSingleTextIndex(collectionName, paths, e, ErrorCategory.of(e) == ErrorCategory.DUPLICATED_KEY);
+      }
     }
+    if (hasSingleText)
+      retireKeyProperty(database, collectionName, singleText);
     dropLegacyUniqueIndexes(database, database.getSchema().getType(collectionName), paths);
+    if (missing)
+      reconcileKeys(database, collectionName);
+    return true;
+  }
+
+  /**
+   * Logs that the single text index of {@code paths} stays, and answers whether it stays for good ({@code permanent}: the documents
+   * cannot have the multikey index), rather than until the next attempt.
+   */
+  private static boolean keptSingleTextIndex(final String collectionName, final String[] paths, final RuntimeException e,
+      final boolean permanent) {
+    LogManager.instance().log(MongoDBCollectionWrapper.class, Level.WARNING,
+        "Cannot replace the unique index on %s of collection '%s' with one that keys each element of an array: the index keeps taking an array as one value (%s)",
+        null, Arrays.toString(paths), collectionName, e.getMessage());
+    return permanent;
+  }
+
+  /**
+   * Drops the indexes on a key property the plugin no longer keeps, then takes the property off the records that hold it, in
+   * transactions of {@link #BACKFILL_BATCH} records as the backfill writes them.
+   */
+  private static void retireKeyProperty(final Database database, final String collectionName, final String property) {
+    for (final String name : keyIndexNames(database, collectionName, property))
+      database.getSchema().dropIndex(name);
+
+    final List<RID> batch = new ArrayList<>(BACKFILL_BATCH);
+    final Iterator<Record> scan = database.iterateType(collectionName, true);
+    while (scan.hasNext()) {
+      batch.add(scan.next().getIdentity());
+      if (batch.size() == BACKFILL_BATCH || !scan.hasNext()) {
+        final OwnTransaction tx = OwnTransaction.begin((DatabaseInternal) database);
+        try {
+          for (final RID rid : batch) {
+            final MutableDocument record = loadStored((DatabaseInternal) database, rid);
+            if (record.has(property)) {
+              record.remove(property);
+              ((DatabaseInternal) database).updateRecordWithoutEvents(record);
+            }
+          }
+          tx.commit();
+        } finally {
+          tx.rollbackIfMine();
+        }
+        batch.clear();
+      }
+    }
   }
 
   /**
@@ -497,9 +694,19 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
   /**
    * Builds the unique index on a derived key property; a failed build (a duplicate) leaves no partial index behind. Only an index
    * this call created is dropped on failure: one that already existed on the property is left as it was.
+   * <p>
+   * The mark of {@link #reconcileKeys} goes before the index is built, from the subtypes too since the index is on their records: it can
+   * name an index on the same property that was dropped, and records written since. The type is marked again when the caller corrects
+   * the keys after. A server that stops in between corrects them on the next write. An index that fails gives the type its mark back,
+   * and not the subtypes: their own indexes are under other locks.
    */
   static void createKeyIndex(final Database database, final String collectionName, final String property) {
     final List<String> before = keyIndexNames(database, collectionName, property);
+    final DocumentType type = database.getSchema().getType(collectionName);
+    final Object marked = type.getCustomValue(KEYS_RECONCILED);
+    for (final DocumentType covered : withSubTypes(type))
+      if (covered.getCustomValue(KEYS_RECONCILED) != null)
+        covered.setCustomValue(KEYS_RECONCILED, null);
     try {
       final TypeIndexBuilder builder = database.getSchema().buildTypeIndex(collectionName, new String[] { property });
       builder.withType(Schema.INDEX_TYPE.LSM_TREE);
@@ -511,6 +718,8 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
       for (final String name : keyIndexNames(database, collectionName, property))
         if (!before.contains(name))
           database.getSchema().dropIndex(name);
+      if (marked != null)
+        type.setCustomValue(KEYS_RECONCILED, marked);
       throw e;
     }
   }
@@ -525,7 +734,8 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
 
   /**
    * Writes a derived key on every record of a collection, in transactions of {@link #BACKFILL_BATCH} records: the key of the
-   * {@code _id} ({@code paths == null}, not for a record without one) or the key of {@code paths}. Each batch is its OWN
+   * {@code _id} ({@code paths == null}, not for a record without one) or the key of {@code paths}, the list of its multikey keys
+   * when {@code property} is a {@link MongoKeys#isMultikeyProperty list key property}. Each batch is its OWN
    * transaction, committed before the index is built on the keys whatever transaction the caller holds (issue #9977). The caller
    * holds the exclusive lock, so no write of the plugin runs meanwhile. One scan of the buckets feeds the batches, so the memory
    * held is one batch of RIDs whatever the size of the collection.
@@ -543,25 +753,282 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
   }
 
   private static void writeKeys(final Database database, final List<RID> rids, final String property, final String[] paths) {
+    final boolean multikey = MongoKeys.isMultikeyProperty(property);
     final OwnTransaction tx = OwnTransaction.begin((DatabaseInternal) database);
     try {
       for (final RID rid : rids) {
-        final MutableDocument record = rid.asDocument().modify();
-        final String key;
+        // as in the correction of the keys: only this key changes, the ones of the other indexes are not this build's to compute or refuse
+        final MutableDocument record = loadStored((DatabaseInternal) database, rid);
+        final Object key;
         if (paths == null) {
-          if (!record.has("_id"))
+          if (!record.has("_id")) {
+            // a key left from when the record had one
+            if (record.has(property)) {
+              record.remove(property);
+              ((DatabaseInternal) database).updateRecordWithoutEvents(record);
+            }
             continue;
+          }
           key = MongoKeys.key(MongoDBToSqlTranslator.convertIdToMongoDB(record.get("_id")));
-        } else
+        } else if (multikey)
+          key = MongoKeys.keys(MongoDBToSqlTranslator.convertDocumentToMongoDB(record), paths);
+        else
           key = MongoKeys.key(MongoDBToSqlTranslator.convertDocumentToMongoDB(record), paths);
         // a record that has its key is not written again: what a retry after a failed build (or an interrupted one) costs is the scan
-        if (!key.equals(record.getString(property)))
-          record.set(property, key).save();
+        if (!key.equals(record.get(property)))
+          ((DatabaseInternal) database).updateRecordWithoutEvents(record.set(property, key));
       }
       tx.commit();
     } finally {
       tx.rollbackIfMine();
     }
+  }
+
+  /**
+   * {@link #reconcileKeys} of a collection that has not been through it: the cheap check of every write command, asked before the lock
+   * of the unique indexes is taken. A read does not ask it: it would write. It is left to a later command when this one runs on an HA
+   * follower, or for a user who may not update the schema or read and update every record of the collection, those of the subtypes
+   * included.
+   */
+  static void reconcileKeysIfNeeded(final Database database, final String collectionName) {
+    if (areKeysReconciled(database, collectionName) || !mayReconcileKeys(database, collectionName))
+      return;
+    final ReadWriteLock lock = idIndexLock(database, collectionName);
+    lock.writeLock().lock();
+    try {
+      if (!areKeysReconciled(database, collectionName))
+        reconcileKeys(database, collectionName);
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  private static boolean mayReconcileKeys(final Database database, final String collectionName) {
+    if (!((DatabaseInternal) database).isLeader())
+      return false;
+    try {
+      ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+      final DocumentType type = database.getSchema().getType(collectionName);
+      SecurityHelper.checkReadOnTypeAndSubTypes((DatabaseInternal) database, type);
+      for (final int bucketId : type.getBucketIds(true))
+        ((DatabaseInternal) database).checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+      return true;
+    } catch (final RuntimeException e) {
+      // also a database that takes no write now: the write of the command itself is what reports it
+      return false;
+    }
+  }
+
+  /** Whether the keys of every unique index on the records of {@code type}, inherited ones included, have been corrected. */
+  static boolean areKeysMarked(final DocumentType type) {
+    return type.getCustomValue(KEYS_RECONCILED) instanceof Collection<?> corrected && MongoKeys.areKeyIndexesIn(type, corrected);
+  }
+
+  /** Whether there is nothing to correct in the collection, or nothing to try now. */
+  private static boolean areKeysReconciled(final Database database, final String collectionName) {
+    final DocumentType type = database.getSchema().getTypeOrNull(collectionName);
+    if (type == null || areKeysMarked(type) || MongoKeys.keysOf(type) == null)
+      return true;
+    final Long failedAt = KEYS_RECONCILE_FAILED.get(idIndexKey(database, collectionName));
+    return failedAt != null && System.nanoTime() - failedAt < TimeUnit.MILLISECONDS.toNanos(keysReconcileRetryMs);
+  }
+
+  /**
+   * Brings the keys of the records stored in a collection to what their content gives, once (issue #12592): the engine keeps them on
+   * every write since the index exists, but a record another protocol wrote before (between the backfill and the end of the build of the
+   * index, or on a release up to 26.12.1, where only this plugin wrote the keys) has none, or the ones of the values it had. A record
+   * that is right is only read. The caller must hold the exclusive lock.
+   * <p>
+   * The gap let such a record take the {@code _id} (or the unique value) of another one: the one written last cannot have the key, so
+   * it stays out of that index, and is logged for somebody to resolve. So is a record that cannot have a key at all (parallel arrays).
+   * Never fails the command that asked for it.
+   * <p>
+   * The records are read without the read listeners: one they hide is corrected too, since the collection is not scanned again. Nothing
+   * of a record is handed out.
+   */
+  private static void reconcileKeys(final Database database, final String collectionName) {
+    // the type the records are read of is the one marked, whatever takes its name meanwhile
+    final DocumentType type = database.getSchema().getTypeOrNull(collectionName);
+    if (type == null)
+      return;
+    final List<String> indexed = MongoKeys.keyIndexProperties(type);
+    try {
+      List<RID> refused = new ArrayList<>();
+      final List<RID> batch = new ArrayList<>(BACKFILL_BATCH);
+      for (final Bucket bucket : type.getBuckets(true)) {
+        final int bucketId = bucket.getFileId();
+        final List<RID> refusedOfBucket = refused;
+        ((LocalBucket) bucket).forEachRecordPosition(position -> {
+          batch.add(new RID(bucketId, position));
+          if (batch.size() == BACKFILL_BATCH) {
+            reconcileKeysOf(database, batch, MongoKeys.TypeKeys::update, refusedOfBucket);
+            batch.clear();
+          }
+        });
+      }
+      reconcileKeysOf(database, batch, MongoKeys.TypeKeys::update, refused);
+
+      // A key was refused because another record holds it. When it is an old key of that record (two records that exchanged their _id
+      // hold the key of each other), it has to go before either can have its own: nobody keeps a wrong one
+      for (int from = 0; from < refused.size(); from += BACKFILL_BATCH)
+        reconcileKeysOf(database, refused.subList(from, Math.min(from + BACKFILL_BATCH, refused.size())), MongoKeys.TypeKeys::removeWrong,
+            new ArrayList<>());
+      // what is still refused after a whole round is a value two records have, or a record that cannot have the keys
+      for (int before = Integer.MAX_VALUE; !refused.isEmpty() && refused.size() < before; ) {
+        before = refused.size();
+        final List<RID> again = new ArrayList<>();
+        for (final RID rid : refused)
+          reconcileKeysOf(database, List.of(rid), MongoKeys.TypeKeys::update, again);
+        refused = again;
+      }
+      if (!refused.isEmpty())
+        reconcileKeyByKey(database, collectionName, refused);
+
+      // not the subtypes, whose records were read too: an index of theirs built meanwhile, under their own lock, is not in the scan
+      if (isCurrentType(database, type) && !indexed.equals(type.getCustomValue(KEYS_RECONCILED)))
+        type.setCustomValue(KEYS_RECONCILED, indexed);
+      KEYS_RECONCILE_FAILED.remove(idIndexKey(database, collectionName));
+    } catch (final RuntimeException e) {
+      // what this user may not do another one may, and a type replaced meanwhile says nothing of the one that has its name now
+      if (ErrorCategory.of(e) == ErrorCategory.SECURITY || !isCurrentType(database, type))
+        return;
+      KEYS_RECONCILE_FAILED.put(idIndexKey(database, collectionName), System.nanoTime());
+      LogManager.instance().log(MongoDBCollectionWrapper.class, Level.WARNING,
+          "Cannot check the keys of the unique indexes of collection '%s': a record written through another protocol before this release may not be found by its _id until a later write tries again (%s)",
+          null, collectionName, e.getMessage());
+    }
+  }
+
+  /** {@code type} and every type under it, each once. */
+  private static Set<DocumentType> withSubTypes(final DocumentType type) {
+    final Set<DocumentType> types = new LinkedHashSet<>();
+    addWithSubTypes(type, types);
+    return types;
+  }
+
+  private static void addWithSubTypes(final DocumentType type, final Set<DocumentType> types) {
+    if (types.add(type))
+      for (final DocumentType subType : type.getSubTypes())
+        addWithSubTypes(subType, types);
+  }
+
+  /** Whether {@code type} is still in the schema, rather than dropped, or replaced by another type of the same name. */
+  private static boolean isCurrentType(final Database database, final DocumentType type) {
+    return database.getSchema().getTypeOrNull(type.getName()) == type; // NOPMD: identity is the point
+  }
+
+  /**
+   * Gives each record that cannot have all its keys the ones it can have, each in a transaction of its own, and logs the records left
+   * without one, apart for the two reasons there are.
+   */
+  private static void reconcileKeyByKey(final Database database, final String collectionName, final List<RID> rids) {
+    final Set<RID> duplicated = new LinkedHashSet<>();
+    final Set<RID> invalid = new LinkedHashSet<>();
+    for (final RID rid : rids) {
+      final MongoKeys.TypeKeys keys = MongoKeys.keysOf(database.getSchema().getTypeByBucketId(rid.getBucketId()));
+      if (keys != null)
+        for (final MongoKeys.TypeKeys key : keys.each())
+          try {
+            writeKeysOf(database, List.of(rid), (all, record) -> key.update(record));
+          } catch (final RuntimeException e) {
+            if (!isRefusedKey(e))
+              throw e;
+            (ErrorCategory.of(e) == ErrorCategory.DUPLICATED_KEY ? duplicated : invalid).add(rid);
+          }
+    }
+    if (!duplicated.isEmpty())
+      LogManager.instance().log(MongoDBCollectionWrapper.class, Level.WARNING,
+          "%d record(s) of collection '%s' hold an _id or a unique value another record has: the MongoDB protocol does not find them by it until they are changed or deleted (%s)",
+          null, duplicated.size(), collectionName, firstOf(duplicated));
+    if (!invalid.isEmpty())
+      LogManager.instance().log(MongoDBCollectionWrapper.class, Level.WARNING,
+          "%d record(s) of collection '%s' cannot have the key of a unique index (parallel arrays, or a content the type refuses): the index does not cover them until they are changed or deleted (%s)",
+          null, invalid.size(), collectionName, firstOf(invalid));
+  }
+
+  private static List<RID> firstOf(final Set<RID> rids) {
+    return rids.stream().limit(10).toList();
+  }
+
+  /** Whether {@code e} says that a record cannot have its keys, rather than that they could not be written now. */
+  private static boolean isRefusedKey(final RuntimeException e) {
+    if (e instanceof MongoServerError)
+      return true;
+    final ErrorCategory category = ErrorCategory.of(e);
+    return category == ErrorCategory.DUPLICATED_KEY || category == ErrorCategory.VALIDATION;
+  }
+
+  /**
+   * Applies {@code change} to the keys of {@code rids} in one transaction or, when a record cannot have its own, each in one, adding those
+   * to {@code refused}.
+   */
+  private static void reconcileKeysOf(final Database database, final List<RID> rids,
+      final BiPredicate<MongoKeys.TypeKeys, MutableDocument> change, final List<RID> refused) {
+    try {
+      writeKeysOf(database, rids, change);
+    } catch (final RuntimeException e) {
+      if (!isRefusedKey(e))
+        throw e;
+      if (rids.size() == 1)
+        refused.add(rids.getFirst());
+      else
+        for (final RID rid : rids)
+          reconcileKeysOf(database, List.of(rid), change, refused);
+    }
+  }
+
+  /**
+   * Writes the records whose keys {@code change} changes, in one transaction. No event is fired: nothing a listener or a trigger of the
+   * application looks at changes, and none of them can refuse the keys. The read listeners are not asked either: what they make of a
+   * record (a field decrypted) would be stored in place of what the record holds, with no update listener to turn it back.
+   */
+  private static void writeKeysOf(final Database database, final List<RID> rids,
+      final BiPredicate<MongoKeys.TypeKeys, MutableDocument> change) {
+    MongoWriteConflicts.retry(database, null, false, () -> {
+      final OwnTransaction tx = OwnTransaction.begin((DatabaseInternal) database);
+      try {
+        for (final RID rid : rids) {
+          final MutableDocument record;
+          try {
+            record = loadStored((DatabaseInternal) database, rid);
+          } catch (final RecordNotFoundException e) {
+            continue;
+          }
+          final MongoKeys.TypeKeys keys = MongoKeys.keysOf(record.getType());
+          if (keys != null && change.test(keys, record))
+            ((DatabaseInternal) database).updateRecordWithoutEvents(record);
+        }
+        tx.commit();
+        return null;
+      } finally {
+        tx.rollbackIfMine();
+      }
+    });
+  }
+
+  /**
+   * The record as it is stored, to be modified: {@code rid.asDocument().modify()} without the read listeners, neither those that hide it
+   * nor those that change it. The caller is in a transaction of its own that has not touched the record.
+   */
+  private static MutableDocument loadStored(final DatabaseInternal database, final RID rid) {
+    final LocalSchema schema = database.getSchema().getEmbedded();
+    final LocalBucket bucket = schema.getBucketById(rid.getBucketId(), false);
+    if (bucket == null)
+      throw new RecordNotFoundException("Record " + rid + " not found", rid);
+    database.checkPermissionsOnFile(rid.getBucketId(), SecurityDatabaseUser.ACCESS.READ_RECORD);
+    final DocumentType type = schema.getTypeByBucketId(rid.getBucketId());
+    if (type instanceof VertexType)
+      // modify() pins the page of a vertex, and reads the vertex again through the listeners unless the transaction holds it already
+      try {
+        bucket.fetchPageInTransaction(rid);
+      } catch (final IOException e) {
+        throw new DatabaseOperationException("Cannot read record " + rid, e);
+      }
+    final Binary stored = bucket.getRecordWithoutEvents(rid);
+    if (stored == null)
+      throw new RecordNotFoundException("Record " + rid + " not found", rid);
+    final DatabaseInternal instance = database.getWrappedDatabaseInstance();
+    return instance.getRecordFactory().newImmutableRecord(instance, type, rid, stored.copyOfContent(), null).asDocument().modify();
   }
 
   /**
@@ -769,8 +1236,6 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     if (numberToReturn > 0) {
       final int kept = (int) Math.min(Integer.MAX_VALUE, (long) skip + numberToReturn);
       final MongoSortOrder.TopEntries<Object> top = new MongoSortOrder.TopEntries<>(sortOrder, kept);
-      // every row is estimated: a row that leaves gives back what it was charged, whatever its size
-      heap.estimateEachElement();
       long position = 0;
       long held = 0;
       while (rows.hasNext()) {

@@ -38,8 +38,12 @@ public class SQLMethodAsShort extends AbstractSQLMethod {
   @Override
   public Object execute(final Object value, final Identifiable currentRecord, final CommandContext context,
       final Object[] params) {
+    if (value instanceof Short)
+      return value;
+    // The range convert('SHORT') holds, not the low 16 bits of the number: a number the type cannot hold answers null, as the
+    // same number spelled as a string does (issue #13933)
     if (value instanceof Number number)
-      return number.shortValue();
+      return convertOrNull(context, number, Short.class);
     return parseNumberOrNull(value, Short::valueOf);
   }
 }

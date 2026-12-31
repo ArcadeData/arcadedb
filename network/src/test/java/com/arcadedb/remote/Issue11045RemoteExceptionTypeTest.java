@@ -25,17 +25,23 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.CommandScriptException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ExceptionPackageCensus;
+import com.arcadedb.exception.LeaderNotAvailableException;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.exception.ReadConsistencyNotConfirmedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TypeAlreadyExistsException;
 import com.arcadedb.exception.VertexNotFoundException;
 import com.arcadedb.function.FunctionExecutionException;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexException;
+import com.arcadedb.index.InvalidIndexDefinitionException;
+import com.arcadedb.index.NullIndexKeyException;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.network.binary.QuorumNotReachedException;
 import com.arcadedb.query.opencypher.parser.FeatureNotImplementedException;
@@ -90,6 +96,7 @@ class Issue11045RemoteExceptionTypeTest {
     assertRebuiltAs(CommandSQLParsingException.class, 400, "SQL syntax error at line 1, column 0");
     assertRebuiltAs(CommandParsingException.class, 400, "Cannot parse the command");
     assertRebuiltAs(CommandSemanticException.class, 400, "Variable 'x' not defined");
+    assertRebuiltAs(CommandScriptException.class, 400, "Error on executing the script: ReferenceError: x is not defined");
     assertRebuiltAs(CommandExecutionException.class, 500, "Bucket 'bucket:nosuchbucket' does not exist");
     assertRebuiltAs(QueryNotIdempotentException.class, 500, "Query 'insert into Doc set a = 1' is not idempotent");
     // An ArcadeDB exception outside com.arcadedb.exception is rebuilt too
@@ -204,7 +211,9 @@ class Issue11045RemoteExceptionTypeTest {
         outside.add(name);
 
     assertThat(outside).containsExactlyInAnyOrder(FunctionExecutionException.class.getName(), IndexException.class.getName(),
-        StaleIndexException.class.getName(), QuorumNotReachedException.class.getName(),
+        StaleIndexException.class.getName(), IndexBuildRefusedException.class.getName(),
+        InvalidIndexDefinitionException.class.getName(), NullIndexKeyException.class.getName(),
+        QuorumNotReachedException.class.getName(),
         FeatureNotImplementedException.class.getName(), TriggerExecutionException.class.getName(), LockException.class.getName(),
         IllegalArgumentException.class.getName(), NoSuchElementException.class.getName(), SecurityException.class.getName());
   }
@@ -215,6 +224,12 @@ class Issue11045RemoteExceptionTypeTest {
     assertThat(component.manageException(503, body(LockTimeoutException.class.getName(), "Timeout on locking"), "command"))
         .isExactlyInstanceOf(LockTimeoutException.class);
     assertThat(component.manageException(503, body(CommandExecutionException.class.getName(), "Transient"), "command"))
+        .isExactlyInstanceOf(NeedRetryException.class);
+    // Issue #14300: a cluster with no leader or no quorum refused the request before running it. Not NeedRetryExceptions on the
+    // server, so its transaction loop does not repeat the wait, and retryable for the caller of the driver all the same
+    assertThat(component.manageException(503, body(LeaderNotAvailableException.class.getName(), "No leader"), "command"))
+        .isExactlyInstanceOf(NeedRetryException.class);
+    assertThat(component.manageException(503, body(ReadConsistencyNotConfirmedException.class.getName(), "No quorum"), "command"))
         .isExactlyInstanceOf(NeedRetryException.class);
   }
 

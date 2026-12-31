@@ -69,9 +69,9 @@ class NoCommonForkJoinPoolCensusTest {
       BULK_SORT,
       "Arrays.parallelSort of a bulk-load key array; a foreground operational task, not a per-query path, tagged NOTE "
           + "(concurrency) in source and listed in the engine-concurrency skill as the one common-pool caller pending migration",//
-      "index/vector/LSMVectorIndex#buildGraphFromScratchExclusively",
+      "index/vector/VectorGraphBuilder#insertAndOptimize",
       "the parallel insertion stream is started inside buildPool.submit(...), so it runs on the dedicated graph-build pool",//
-      "index/vector/LSMVectorIndex#encodeVectors",
+      "index/vector/VectorProductQuantization#encodeVectors",
       "the parallel encoding stream is started inside pool.submit(...), so it runs on the dedicated pool it was handed"));
 
   @Test

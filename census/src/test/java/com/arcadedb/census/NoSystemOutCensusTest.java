@@ -71,6 +71,7 @@ class NoSystemOutCensusTest {
       Map.entry("integration/importer/Neo4jImporter#log", "CLI importer output"),
       Map.entry("integration/importer/Neo4jImporter#error", "CLI importer output"),
       Map.entry("integration/importer/graph/GraphImporter#main", "usage and summary of a CLI tool"),
+      Map.entry("integration/importer/Neo4jAdminCsvImporter#main", "the summary of a CLI tool"),
       Map.entry("index/lsm/LSMTreeIndexCompactor#compactInternal",
           "the debug flag's before/after dump, printed next to LSMTreeIndexDebugger's")));
 

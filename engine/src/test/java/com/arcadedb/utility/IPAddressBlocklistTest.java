@@ -144,11 +144,65 @@ class IPAddressBlocklistTest {
     assertThat(bl.isBlocked(ip("2001:0000:0000:0000:0000:0000:f7f7:f7f7"))).isFalse();
   }
 
+  /**
+   * 168.63.129.16 is the virtual host address a cloud hypervisor answers on. It sits in public address space, so no
+   * private range covers it and it needs an entry of its own. Neighbouring addresses stay reachable.
+   */
+  @Test
+  void blocksCloudHostEndpointAddress() throws Exception {
+    final IPAddressBlocklist bl = IPAddressBlocklist.parse(DEFAULT);
+    assertThat(bl.isBlocked(ip("168.63.129.16"))).isTrue();
+    assertThat(bl.isBlocked(ip("168.63.129.15"))).isFalse();
+    assertThat(bl.isBlocked(ip("168.63.129.17"))).isFalse();
+    assertThat(bl.isBlocked(ip("168.63.128.16"))).isFalse();
+  }
+
+  @Test
+  void blocksCloudHostEndpointAddressInIPv6Encodings() throws Exception {
+    final IPAddressBlocklist bl = IPAddressBlocklist.parse(DEFAULT);
+    assertThat(bl.isBlocked(ip("::ffff:168.63.129.16"))).isTrue();        // IPv4-mapped
+    assertThat(bl.isBlocked(ip("::168.63.129.16"))).isTrue();             // IPv4-compatible
+    assertThat(bl.isBlocked(ip("64:ff9b::a83f:8110"))).isTrue();          // NAT64
+    assertThat(bl.isBlocked(ip("2002:a83f:8110::1"))).isTrue();           // 6to4
+    assertThat(bl.isBlocked(ip("2001:0:0:0:0:0:57c0:7eef"))).isTrue();    // Teredo: ~a8 ~3f ~81 ~10 = 57 c0 7e ef
+    assertThat(bl.isBlocked(ip("::ffff:168.63.129.17"))).isFalse();
+    assertThat(bl.isBlocked(ip("64:ff9b::a83f:8111"))).isFalse();
+  }
+
+  /**
+   * fec0::/10 is the deprecated IPv6 site-local range (RFC 3879): an internal address that is neither link-local
+   * (fe80::/10) nor unique-local (fc00::/7), so the ranges around it do not cover it.
+   */
+  @Test
+  void blocksDeprecatedIPv6SiteLocalRange() throws Exception {
+    final IPAddressBlocklist bl = IPAddressBlocklist.parse(DEFAULT);
+    assertThat(bl.isBlocked(ip("fec0::1"))).isTrue();
+    assertThat(bl.isBlocked(ip("fed0::254"))).isTrue();
+    assertThat(bl.isBlocked(ip("feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"))).isTrue();
+    assertThat(bl.isBlocked(ip("fe80::1"))).isTrue();
+    assertThat(bl.isBlocked(ip("fe7f::1"))).isFalse();
+    assertThat(bl.isBlocked(ip("2001:4860:4860::8888"))).isFalse();
+  }
+
+  /**
+   * 64:ff9b:1::/48 is the local-use NAT64 prefix (RFC 8215). It is not unwrapped to the IPv4 it translates to, so the
+   * whole prefix is listed instead.
+   */
+  @Test
+  void blocksLocalUseNat64Prefix() throws Exception {
+    final IPAddressBlocklist bl = IPAddressBlocklist.parse(DEFAULT);
+    assertThat(bl.isBlocked(ip("64:ff9b:1::a9fe:a9fe"))).isTrue();
+    assertThat(bl.isBlocked(ip("64:ff9b:1:ffff:ffff:ffff:ffff:ffff"))).isTrue();
+    assertThat(bl.isBlocked(ip("64:ff9b:2::1"))).isFalse();
+  }
+
   @Test
   void defaultReservedRangesFactoryMatchesConstant() throws Exception {
     final IPAddressBlocklist bl = IPAddressBlocklist.defaultReservedRanges();
     assertThat(bl.isBlocked(ip("169.254.169.254"))).isTrue();
     assertThat(bl.isBlocked(ip("64:ff9b::a9fe:a9fe"))).isTrue();
+    assertThat(bl.isBlocked(ip("168.63.129.16"))).isTrue();
+    assertThat(bl.isBlocked(ip("fec0::1"))).isTrue();
     assertThat(bl.isBlocked(ip("8.8.8.8"))).isFalse();
   }
 

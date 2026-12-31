@@ -22,13 +22,18 @@ import com.arcadedb.log.LogManager;
 import org.apache.ratis.conf.Parameters;
 import org.apache.ratis.proto.RaftProtos.AppendEntriesRequestProto;
 import org.apache.ratis.proto.RaftProtos.InstallSnapshotRequestProto;
+import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.proto.RaftProtos.RaftRpcRequestProto;
 import org.apache.ratis.proto.RaftProtos.ReadIndexRequestProto;
 import org.apache.ratis.proto.RaftProtos.RequestVoteRequestProto;
 import org.apache.ratis.proto.RaftProtos.StartLeaderElectionRequestProto;
+import org.apache.ratis.proto.RaftProtos.TermIndexProto;
+import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.server.RaftServer;
+import org.apache.ratis.server.raftlog.RaftLog;
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
+import org.apache.ratis.util.ProtoUtils;
 
 import java.io.IOException;
 import java.lang.reflect.InvocationHandler;
@@ -39,7 +44,7 @@ import java.util.logging.Level;
 
 /**
  * The {@link RaftServer} the Raft gRPC services are handed instead of the real one: it behaves exactly like it, except
- * for two checks on the inbound server RPCs that Apache Ratis does not make on its own.
+ * for three things it does on the inbound server RPCs that Apache Ratis does not do on its own.
  * <ul>
  * <li><b>A request addressed to another peer is refused</b> (issue #10016). Ratis routes an inbound server RPC by its
  * group alone and answers it under its own id, whoever the request was meant for. So when the address a node holds for
@@ -52,8 +57,10 @@ import java.util.logging.Level;
  * that answers only for itself turns all of that into a failed RPC, which every caller already handles.</li>
  * <li><b>A {@code StartLeaderElection} first waits for the commit it was sent to campaign on</b> (issue #8533, see
  * {@link TransfereeCatchUp}).</li>
+ * <li><b>An append of entries this node already committed is answered, not failed, when it names no previous entry</b>
+ * (issue #16107, see {@link #withPreviousIfAlreadyCommitted}).</li>
  * </ul>
- * Both hooks share one {@link Proxy} so the hot {@code appendEntriesAsync} path pays for one reflective dispatch, not
+ * The hooks share one {@link Proxy} so the hot {@code appendEntriesAsync} path pays for one reflective dispatch, not
  * one per hook. A request with no target id - nothing Ratis itself sends - is let through, since there is nothing to
  * compare.
  * <p>
@@ -110,6 +117,8 @@ public final class GuardedRaftServer {
           refuseIfMisdirected(server, method.getName(), header, listener);
           if (args[0] instanceof StartLeaderElectionRequestProto request)
             TransfereeCatchUp.beforeStartLeaderElection(server, request);
+          else if (args[0] instanceof AppendEntriesRequestProto request && !request.hasPreviousLog() && request.getEntriesCount() > 0)
+            args[0] = withPreviousIfAlreadyCommitted(server, request);
         }
       }
       try {
@@ -147,6 +156,41 @@ public final class GuardedRaftServer {
             "Error notifying a misdirected Raft %s addressed to %s: %s", rpc, target, e.toString());
       }
     throw new MisdirectedRaftRequestException(rpc, target, requestor, self);
+  }
+
+  /**
+   * Breaks the loop between a leader anchored on the snapshot this node installed (issue #8459) and this node, once it is past that
+   * snapshot (issue #16107).
+   * <p>
+   * An anchored leader sends the entries right after the snapshot without a previous entry, because it does not hold it. When it
+   * sends them again - the replies to the first ones were lost with their stream - this node may have committed them and taken a
+   * snapshot of its own. {@code ServerImplUtils.assertEntries} takes a missing previous entry only right after the LATEST snapshot,
+   * so it throws, before {@code RaftServerImpl.checkInconsistentAppendEntries} can answer with the index this node really needs. The
+   * leader takes the failure for a snapshot this node no longer holds and notifies an install; the answer is ALREADY_INSTALLED with
+   * the old boundary, since a node's own checkpoint does not move the snapshot index of its Raft log, and the leader is anchored on it
+   * again. Each round logs a stack trace on this node, and it goes on until the leader compacts its log further or this node restarts.
+   * <p>
+   * Naming the previous entry is enough: the request passes the assertion, and Ratis, under its own lock and after its own check of
+   * the leader's term, answers INCONSISTENCY with the index after its last committed entry, which every leader version follows. The
+   * term named here is never compared with the log: that answer comes first whenever the first entry is committed, and a commit
+   * index only grows. An append whose first entry is not committed here is left alone, so a node that lost its Raft storage still
+   * fails it and is still notified.
+   */
+  static AppendEntriesRequestProto withPreviousIfAlreadyCommitted(final RaftServer server, final AppendEntriesRequestProto request) {
+    final LogEntryProto first = request.getEntries(0);
+    if (first.getIndex() <= RaftLog.LEAST_VALID_LOG_INDEX)
+      return request;
+    try {
+      final RaftGroupId groupId = ProtoUtils.toRaftGroupId(request.getServerRequest().getRaftGroupId());
+      if (first.getIndex() > server.getDivision(groupId).getRaftLog().getLastCommittedIndex())
+        return request;
+    } catch (final Exception e) {
+      LogManager.instance().log(GuardedRaftServer.class, Level.FINE,
+          "Could not compare an append from index %d with the local log, passing it on as it is: %s", first.getIndex(), e.toString());
+      return request;
+    }
+    return request.toBuilder()
+        .setPreviousLog(TermIndexProto.newBuilder().setTerm(first.getTerm()).setIndex(first.getIndex() - 1)).build();
   }
 
   /**

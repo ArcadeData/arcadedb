@@ -93,7 +93,7 @@ public class RestoreEdgeStatement extends SimpleExecStatement {
     RestoreStatementSupport.applyBody(shell, insertBody, context);
 
     final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(rid.getBucketId());
-    final RID restoredRid = database.restoreRecord(shell, bucket, rid.getPosition());
+    final RID restoredRid = RestoreStatementSupport.restoreRecord(database, shell, bucket, rid.getPosition(), context);
 
     final ResultInternal result = new ResultInternal(database);
     result.setProperty("operation", "restore edge");

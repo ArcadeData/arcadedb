@@ -18,6 +18,8 @@
  */
 package com.arcadedb.database.async;
 
+import com.arcadedb.security.SecurityDatabaseUser;
+
 /**
  * Base of the engine's own async tasks: carries the {@link DatabaseAsyncTask#getRootEpoch() root epoch} the executor stamps on
  * a task when it is scheduled, so {@link DatabaseAsyncExecutorImpl#waitCompletion(long)} can tell the cascades it owes its
@@ -28,7 +30,9 @@ package com.arcadedb.database.async;
 public abstract class DatabaseAsyncAbstractTask implements DatabaseAsyncTask {
   // Written by the scheduling thread before the task reaches a queue, read by the worker after it polled it: the queue hand-off
   // orders the two, so a plain field is enough
-  private long rootEpoch;
+  private long                 rootEpoch;
+  // Same hand-off as above
+  private SecurityDatabaseUser submitter;
 
   @Override
   public long getRootEpoch() {
@@ -38,5 +42,22 @@ public abstract class DatabaseAsyncAbstractTask implements DatabaseAsyncTask {
   @Override
   public void setRootEpoch(final long rootEpoch) {
     this.rootEpoch = rootEpoch;
+  }
+
+  /** The user the worker binds while it runs this task and its callbacks, null when none was bound to the thread that scheduled it. */
+  final SecurityDatabaseUser getSubmitter() {
+    return submitter;
+  }
+
+  final void setSubmitter(final SecurityDatabaseUser submitter) {
+    this.submitter = submitter;
+  }
+
+  /**
+   * Whether the task is work of the user who scheduled it, and so runs with the permissions of that user. False only for the
+   * housekeeping of the engine itself, which a request may trigger but does not ask for.
+   */
+  boolean runsAsSubmitter() {
+    return true;
   }
 }
