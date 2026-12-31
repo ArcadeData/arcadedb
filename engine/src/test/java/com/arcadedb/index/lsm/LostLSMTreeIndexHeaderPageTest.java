@@ -65,6 +65,15 @@ class LostLSMTreeIndexHeaderPageTest extends TestHelper {
     return false;
   }
 
+  /**
+   * Issue #16320: the tests that compact do it themselves. A commit that leaves enough mutable pages schedules a compaction in the
+   * background, and the one of the test is refused while that runs. Set before any index is created: it reads the setting when built.
+   */
+  @Override
+  protected void beginTest() {
+    database.getConfiguration().setValue(GlobalConfiguration.INDEX_COMPACTION_MIN_PAGES_SCHEDULE, 0);
+  }
+
   @ParameterizedTest
   @CsvSource({ "1,true", "1,false", "3,true", "3,false" })
   void checkDatabaseReportsTheLostIndex(final int buckets, final boolean emptyFile) throws Exception {
@@ -519,8 +528,8 @@ class LostLSMTreeIndexHeaderPageTest extends TestHelper {
   }
 
   private static void compact(final LSMTreeIndex index) throws Exception {
-    index.scheduleCompaction();
-    assertThat(index.compact()).isTrue();
+    assertThat(index.scheduleCompaction()).as("compaction of '%s' scheduled", index.getName()).isTrue();
+    assertThat(index.compact()).as("compaction of '%s' done", index.getName()).isTrue();
   }
 
   private String[] compactedFiles() {
