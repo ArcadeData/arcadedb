@@ -675,8 +675,11 @@ public class CypherOptimizer {
   /**
    * The free parts in an order that has each one with a quantified group after the ones its conditions read, which prune its walk
    * then. In the order they are written otherwise, and where two read each other.
+   *
+   * @param bound the names the rows hold before the parts: no part has to come first for one of them
    */
-  private static List<PatternPart> whatIsReadFirst(final LogicalPlan logicalPlan, final List<PatternPart> freeParts) {
+  private static List<PatternPart> whatIsReadFirst(final LogicalPlan logicalPlan, final List<PatternPart> freeParts,
+      final Set<String> bound) {
     if (freeParts.size() < 2 || logicalPlan.getRelationships().stream().noneMatch(LogicalRelationship::isGroup))
       return freeParts;
     final List<PatternPart> left = new ArrayList<>(freeParts);
@@ -684,7 +687,7 @@ public class CypherOptimizer {
     while (!left.isEmpty()) {
       int next = 0;
       for (int i = 0; i < left.size(); i++)
-        if (!hasAGroupThatReads(logicalPlan, left.get(i), left)) {
+        if (!hasAGroupThatReads(logicalPlan, left.get(i), left, bound)) {
           next = i;
           break;
         }
@@ -693,13 +696,15 @@ public class CypherOptimizer {
     return ordered;
   }
 
-  /** Whether the conditions of a quantified group of {@code part} read a name another one of {@code parts} binds. */
-  private static boolean hasAGroupThatReads(final LogicalPlan logicalPlan, final PatternPart part, final List<PatternPart> parts) {
+  /** Whether the conditions of a quantified group of {@code part} read a name only another one of {@code parts} binds. */
+  private static boolean hasAGroupThatReads(final LogicalPlan logicalPlan, final PatternPart part, final List<PatternPart> parts,
+      final Set<String> bound) {
     if (part.relationships().stream().noneMatch(LogicalRelationship::isGroup))
       return false;
     final List<PatternPart> others = new ArrayList<>(parts);
     others.remove(part);
     final Set<String> names = namesOf(logicalPlan, others);
+    names.removeAll(bound);
     return part.relationships().stream().anyMatch(relationship -> relationship.isGroup() && groupReads(relationship, names));
   }
 
@@ -945,7 +950,7 @@ public class CypherOptimizer {
     final DisconnectedPatternJoinPlanner joinPlanner = new DisconnectedPatternJoinPlanner(database, logicalPlan, statisticsProvider,
         buffersMayReloadRecords());
     joinPlanner.setSubqueryBody(segment.seeded());
-    for (final PatternPart part : whatIsReadFirst(logicalPlan, parts)) {
+    for (final PatternPart part : whatIsReadFirst(logicalPlan, parts, bound)) {
       if (part == heldLater) {
         // Its nodes are on the rows already: nothing to join, and the chain goes on from them
         final PhysicalOperator chainStart = root;

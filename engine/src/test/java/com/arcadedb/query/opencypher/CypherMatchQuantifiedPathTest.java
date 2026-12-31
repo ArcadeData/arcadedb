@@ -378,6 +378,7 @@ class CypherMatchQuantifiedPathTest extends TestHelper {
     for (final String query : new String[] { "MATCH (a:P) WITH a MATCH (c:C)-[q:Q]->(d), " + group.formatted("q.w"),
         "MATCH (a:P) WITH a MATCH " + group.formatted("q.w") + ", (c:C)-[q:Q]->(d)",
         "MATCH (a:P), (c:C) WITH a, c MATCH " + group.formatted("q.w") + ", (c)-[q:Q]->(d)",
+        "MATCH (a:P) WITH a MATCH (c:C)((u)-[q:Q]->(v) WHERE u.x + a.id >= 0){1}(d:D), " + group.formatted("size(q)"),
         "MATCH p = (c:C)-[q:Q]->(d), " + pathRead, "MATCH " + pathRead + ", p = (c:C)-[:Q]->(d)",
         "MATCH " + pathRead + ", p = (c:C)-[:Q*1..1]->(d)", "UNWIND [1] AS k MATCH " + pathRead + ", p = (c:C)-[q:Q]->(d)",
         "MATCH (a:P) WITH a MATCH " + pathRead + ", p = (c:C)-[q:Q]->(d)",
