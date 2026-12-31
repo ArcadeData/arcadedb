@@ -336,11 +336,11 @@ public class BinaryComparator {
         // an infinity or NaN has no decimal form: ordered in double, the decimal clamped to the double range (issue #12694)
         if (!Type.isFinite((Float) value2))
           return compareDoubles(Type.finiteDoubleValue((BigDecimal) value1), ((Float) value2).doubleValue());
-        return ((BigDecimal) value1).compareTo(Type.floatToBigDecimal((Float) value2));
+        return ((BigDecimal) value1).compareTo(Type.floatingToBigDecimal((Float) value2));
       case BinaryTypes.TYPE_DOUBLE:
         if (!Type.isFinite((Double) value2))
           return compareDoubles(Type.finiteDoubleValue((BigDecimal) value1), (Double) value2);
-        return ((BigDecimal) value1).compareTo(BigDecimal.valueOf((Double) value2));
+        return ((BigDecimal) value1).compareTo(Type.floatingToBigDecimal((Double) value2));
       case BinaryTypes.TYPE_STRING:
         return ((BigDecimal) value1).compareTo(new BigDecimal((String) value2));
       }
@@ -1103,8 +1103,8 @@ public class BinaryComparator {
    * {@code BigInteger} against a floating operand follows the same finite-double clamp every other
    * {@code BigInteger} comparison in this class uses ({@link Type#finiteDoubleValue}) so an enormous-but-finite
    * value never compares equal to an infinity. Two floating operands ({@code Float}/{@code Double}/
-   * {@code BigDecimal}) meet in {@link BigDecimal} through {@link Type#floatingToBigDecimal} - exact for the
-   * shortest decimal each reads as - unless either is NaN or infinite, where only {@code double} has an ordering
+   * {@code BigDecimal}) meet in {@link BigDecimal} through {@link Type#floatingToBigDecimal} - the
+   * decimal each is compared as - unless either is NaN or infinite, where only {@code double} has an ordering
    * at all.
    */
   private static int compareMixedNumbers(final Number a, final Number b) {

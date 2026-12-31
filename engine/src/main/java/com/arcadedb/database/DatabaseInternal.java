@@ -663,6 +663,15 @@ public interface DatabaseInternal extends Database {
   }
 
   /**
+   * Whether a new index may keep every digit of its DATETIME_MICROS and DATETIME_NANOS keys under a setting with which a build before
+   * issue #16039 cut them to milliseconds. Every node of a cluster writes to the index, so a replicated database answers {@code true}
+   * only once each of them keeps the digits.
+   */
+  default boolean canKeepSubMillisKeys() {
+    return true;
+  }
+
+  /**
    * The configuration the replication layer sizes its entries against: where engine code that must fit its work into
    * one replicated entry reads the cap from, as {@code GlobalConfiguration.maxReplicatedRaftEntrySize(...)} and the
    * sealed-store helpers next to it (issue #9430).

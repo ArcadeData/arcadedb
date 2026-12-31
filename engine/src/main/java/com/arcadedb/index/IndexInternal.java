@@ -106,7 +106,8 @@ public interface IndexInternal extends Index {
    * The version of {@code scanned} a scan-based build must index: the transaction's own written copy when it has one,
    * the page image the scan handed over otherwise.
    * <p>
-   * A bucket scan reads bytes off pages, and an UPDATE inside a transaction does not touch the page until commit -
+   * {@code scanBucket()} answers the written copy itself since issue #16372, which makes this a second guard for a build.
+   * Why it matters: a bucket scan reads bytes off pages, and an UPDATE inside a transaction does not touch the page until commit -
    * it is parked as a deferred update and serialized in the first commit phase, precisely so that repeatedly updating
    * the same record does not rewrite the page each time. So a build sharing the caller's transaction (issue #6324,
    * item 1) sees the record's OLD content and would index a key the record no longer has, while the commit-time
@@ -177,6 +178,17 @@ public interface IndexInternal extends Index {
    */
   default Object[] convertLookupKeys(final Object[] keys) {
     return keys;
+  }
+
+  /**
+   * The keys under which a write of {@code keys}, the indexed values of a record, stores its entry: {@link #convertLookupKeys}, with a
+   * value finer than what the key type stores cut to it (issue #16356). A record is compared with the entries of the index through this
+   * one: a record the transaction wrote still answers the value as it was given.
+   *
+   * @throws IllegalArgumentException when a declared key type cannot read a value
+   */
+  default Object[] convertWrittenKeys(final Object[] keys) {
+    return convertLookupKeys(keys);
   }
 
   /**

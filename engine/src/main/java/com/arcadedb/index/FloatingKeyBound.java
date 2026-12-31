@@ -91,8 +91,9 @@ public final class FloatingKeyBound {
       // an overflow to an infinity holds no exact value either
       if (Double.isInfinite(key.doubleValue()))
         return true;
-      // The key as the scan reads it: the shortest decimal that round-trips it, not its binary expansion. A bound that is exactly
-      // the binary expansion of the key (new BigDecimal(0.1d)) is still not equal to the key the scan compares with
+      // The key as the scan reads it (Type.floatingToBigDecimal): below 2^53 the shortest decimal that round-trips it, not its binary
+      // expansion. A bound that is exactly the binary expansion of the key (new BigDecimal(0.1d)) is still not equal to the key the scan
+      // compares with
       return Type.floatingToBigDecimal(key).compareTo(value) != 0;
     }
     return false;

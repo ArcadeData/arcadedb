@@ -491,10 +491,10 @@ public final class DistinctFacetCollector implements FacetCollector, OrdinalCons
     values.add(key);
   }
 
-  /** A double as {@link Type#normalizeNumberForKey} keys it, without boxing below 2^53: an integral value there is its long. */
+  /** A double as {@link Type#normalizeNumberForKey} keys it, without boxing in the long range: an integral value there is its long. */
   private void addDouble(final double value) {
     if (Double.isFinite(value) && value == Math.rint(value)) {
-      if (Math.abs(value) <= MAX_EXACT_DOUBLE_INTEGER)
+      if (Math.abs(value) <= MAX_EXACT_DOUBLE_INTEGER || Type.isLargeIntegralDouble(value))
         addKey(NUMBERS, (long) value);
       else
         // keyed by its shortest decimal form, a long when that is one

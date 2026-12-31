@@ -87,6 +87,7 @@ import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexFactory;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.SubMillisKeys;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.columnar.ColumnarIndex;
 import com.arcadedb.index.columnar.ColumnarIndexFactoryHandler;
@@ -4208,6 +4209,8 @@ public class LocalSchema implements Schema {
     // HASH index predating #5713 can hold a page size that path refuses - which must not make copyType() fail.
     builder.withPageSize(index.getPageSizeForNewFile());
     builder.withNullStrategy(index.getNullStrategy());
+    // a property the source type indexes without declaring it is not declared on the copy either (issue #16374)
+    builder.withDefaultKeyTypesForUndeclaredProperties(index.getKeyTypes());
 
     final IndexMetadata sourceMetadata = index.getMetadataForNewFile();
     if (sourceMetadata != null) {
@@ -10732,6 +10735,8 @@ public class LocalSchema implements Schema {
       SecurityHelper.requireUnfilteredIndexBuild(database);
 
     final IndexInternal index = indexFactory.createIndex(builder);
+    // The type's own index only: it is the one the new bucket index joins, not the one of a super type
+    SubMillisKeys.choose(index, propIndex != null ? propIndex : type.getIndexByProperties(Arrays.asList(propertyNames), indexType), database);
 
     // Copy collation settings from builder metadata to the index
     if (metadata != null && metadata.collations != null)

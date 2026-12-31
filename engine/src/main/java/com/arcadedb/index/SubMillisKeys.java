@@ -19,6 +19,7 @@
 package com.arcadedb.index;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.index.hash.HashIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.log.LogManager;
@@ -35,7 +36,8 @@ import java.util.logging.Level;
  * {@code arcadedb.dateTimeImplementation} set to {@link java.util.Date} or {@link java.util.Calendar} an older build cut them to
  * milliseconds, and a file it wrote holds them so. Its schema entry has no {@link #MARKER}: under those settings the index keeps cutting
  * its keys as that build did, so its lookups, removals and uniqueness check agree with what it holds, until a {@code REBUILD INDEX}
- * writes every key again. An index this build creates keeps every digit, and no other setting ever cut a key.
+ * writes every key again. An index this build creates keeps every digit, but for one a node of an older build is going to write to as
+ * well (see {@link #choose}), and no other setting ever cut a key.
  *
  * @author robfrank (ro.franchini@gmail.com)
  */
@@ -45,6 +47,39 @@ public final class SubMillisKeys {
 
   private volatile boolean complete = true;
   private volatile boolean warned;
+
+  /**
+   * Issue #16367.
+   * <p>
+   * Decides, before its first key is written, whether a bucket index just created keeps every digit. Under a setting that cut the keys it
+   * does as the bucket indexes its type index already has, because the uniqueness check looks a key of one up in the others. The first one
+   * cuts its keys while a node of the cluster runs a build that would cut them, or one index would hold both forms.
+   *
+   * @param siblings the type index the new one is going to join, or {@code null}
+   */
+  public static void choose(final IndexInternal created, final TypeIndex siblings, final DatabaseInternal database) {
+    final SubMillisKeys keys = of(created);
+    if (keys == null || !hasSubMillisType(created.getBinaryKeyTypes()) || !isCutByOlderBuilds())
+      return;
+
+    if (siblings != null)
+      for (final IndexInternal sibling : siblings.getIndexesOnBuckets()) {
+        final SubMillisKeys siblingKeys = of(sibling);
+        if (siblingKeys != null) {
+          keys.complete = siblingKeys.complete;
+          keys.warned = siblingKeys.warned;
+          return;
+        }
+      }
+    keys.complete = database.getWrappedDatabaseInstance().canKeepSubMillisKeys();
+  }
+
+  /** The keys of an index of a kind that stores them by value, {@code null} for any other. */
+  private static SubMillisKeys of(final IndexInternal index) {
+    if (index instanceof LSMTreeIndex lsmTree)
+      return lsmTree.getSubMillisKeys();
+    return index instanceof HashIndex hash ? hash.getSubMillisKeys() : null;
+  }
 
   /** Reads the schema entry of the index. */
   public void load(final JSONObject indexJSON) {
@@ -88,15 +123,15 @@ public final class SubMillisKeys {
     final TypeIndex owner = index.getTypeIndex();
     if (owner != null)
       for (final IndexInternal sibling : owner.getIndexesOnBuckets()) {
-        if (sibling instanceof LSMTreeIndex lsmTree)
-          lsmTree.getSubMillisKeys().warned = true;
-        else if (sibling instanceof HashIndex hash)
-          hash.getSubMillisKeys().warned = true;
+        final SubMillisKeys siblingKeys = of(sibling);
+        if (siblingKeys != null)
+          siblingKeys.warned = true;
       }
     LogManager.instance().log(this, Level.WARNING,
-        "Index '%s' was written by an older version, which cut its DATETIME_MICROS and DATETIME_NANOS keys to milliseconds because "
-            + "'%s' is %s: a range can miss rows and a UNIQUE index refuses two values of one millisecond. Run REBUILD INDEX `%s` to key "
-            + "them with all their digits", owner != null ? owner.getName() : index.getName(),
+        "Index '%s' was written by an older version, or created while a server of the cluster ran one, which cuts its DATETIME_MICROS and "
+            + "DATETIME_NANOS keys to milliseconds because '%s' is %s: a range can miss rows and a UNIQUE index refuses two values of one "
+            + "millisecond. Once every server is upgraded, run REBUILD INDEX `%s` to key them with all their digits",
+        owner != null ? owner.getName() : index.getName(),
         GlobalConfiguration.DATE_TIME_IMPLEMENTATION.getKey(),
         ((Class<?>) GlobalConfiguration.DATE_TIME_IMPLEMENTATION.getValue()).getName(), owner != null ? owner.getName() : index.getName());
   }
