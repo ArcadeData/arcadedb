@@ -153,6 +153,20 @@ public class CSVImporterFormat extends AbstractImporterFormat {
   }
 
   /**
+   * A quoted value keeps its NUL characters. For a quote escaped by itself univocity leaves the character escaping the
+   * escape undefined, that is {@code '\0'}, and then drops every NUL of a value that also holds an escaped quote or crosses
+   * the end of its read buffer (issue #15964). Set to the quote, such a value reads the same and nothing is dropped. With
+   * another escape character it is already defined.
+   * <p>
+   * Only for the load, which knows the quote in force by then: the analysis sets its parser up before detecting it.
+   */
+  private static void keepNulCharacters(final CsvParserSettings parserSettings) {
+    final CsvFormat format = parserSettings.getFormat();
+    if (format.getQuote() == format.getQuoteEscape())
+      format.setCharToEscapeQuoteEscaping(format.getQuote());
+  }
+
+  /**
    * Configures {@code parserSettings} with the delimiter in force, the ONE way, so the schema analysis and the row
    * load cannot split the same file into different columns.
    * <p>
@@ -364,7 +378,8 @@ public class CSVImporterFormat extends AbstractImporterFormat {
         // inside that try it would be handled as the failure of the row that happened to trip the boundary. Left to escape
         // it reaches the catch below, which rolls back the batch and lets the real cause propagate, with the batches
         // committed before it counted and kept.
-        if (ownsTransaction && pendingDocuments > 0 && pendingDocuments >= settings.commitEvery) {
+        if (ownsTransaction && pendingDocuments > 0 && (pendingDocuments >= settings.commitEvery
+            || ImporterTransactions.isBatchLarge(ownTx[0]))) {
           ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
           context.createdDocuments.addAndGet(pendingDocuments);
           committedDocuments += pendingDocuments;
@@ -1063,7 +1078,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
             // active - LocalDatabase#commit() pops in its own finally and the begin() below never runs - turning
             // one failure into one more for every remaining row. Left to escape, it reaches the finally below,
             // which corrects the counter and lets the real cause propagate.
-            if (txCount >= settings.commitEvery) {
+            if (txCount >= settings.commitEvery || ImporterTransactions.isBatchLarge(ownTx[0])) {
               ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
               committedEdges = context.createdEdges.get();
               database.begin();
@@ -1561,6 +1576,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       // After setFormat() above, which brings the comment character of the detected format along.
       disableComments(csvParserSettings);
       keepLineBreaksInQuotes(csvParserSettings);
+      keepNulCharacters(csvParserSettings);
       return new CsvParser(csvParserSettings);
     }
 

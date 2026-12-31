@@ -21,6 +21,8 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.exception.ConfigurationException;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.security.ServerSecurity;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -566,6 +568,97 @@ class ClusterTokenProviderTest {
     final ClusterTokenProvider provider = new ClusterTokenProvider(config);
     provider.initClusterToken();
     return provider;
+  }
+
+  // ---- 4. a derived token goes with the root user's current password
+
+  @Test
+  void aDerivedTokenIsInForceWhileItsPasswordIsTheRootUsers(@TempDir final Path tmp) {
+    final ServerSecurity users = new ServerSecurity(null, new ContextConfiguration(), tmp.toString());
+    final File marker = tmp.resolve("raft/checked").toFile();
+    setRootPassword(users, "Secret-v1!");
+
+    final ClusterTokenProvider provider = derivedWithUsers(users, marker);
+    provider.review(true, false);
+    assertThat(marker).exists();
+    assertThat(provider.isTokenInForce()).isTrue();
+
+    setRootPassword(users, "Secret-v2!");
+    assertThat(provider.isTokenInForce()).isFalse();
+    assertThat(provider.clusterTokenRefusalReport("a peer")).contains("not in force").contains("arcadedb.ha.clusterToken");
+    assertThat(derivedWithUsers(users, marker).isTokenInForce()).as("the next start").isFalse();
+
+    setRootPassword(users, "Secret-v1!");
+    assertThat(provider.isTokenInForce()).isTrue();
+  }
+
+  @Test
+  void aDerivedTokenStaysInForceUntilEveryPeerAppliesTheRule(@TempDir final Path tmp) {
+    final ServerSecurity users = new ServerSecurity(null, new ContextConfiguration(), tmp.toString());
+    final File marker = tmp.resolve("checked").toFile();
+    setRootPassword(users, "Secret-v2!");
+    final ClusterTokenProvider provider = derivedWithUsers(users, marker);
+
+    provider.review(false, true);
+    assertThat(provider.isTokenInForce()).as("a peer is known not to apply it").isTrue();
+    provider.review(false, false);
+    assertThat(provider.isTokenInForce()).as("a peer could not be asked").isTrue();
+    provider.review(true, false);
+    assertThat(provider.isTokenInForce()).isFalse();
+    provider.review(false, false);
+    assertThat(provider.isTokenInForce()).as("a peer went down: what was learnt stays").isFalse();
+    provider.review(false, true);
+    assertThat(provider.isTokenInForce()).as("a peer came back on an older build").isTrue();
+    assertThat(marker).doesNotExist();
+  }
+
+  @Test
+  void aMarkerThatCouldNotBeWrittenIsWrittenByALaterRound(@TempDir final Path tmp) throws Exception {
+    final ServerSecurity users = new ServerSecurity(null, new ContextConfiguration(), tmp.toString());
+    setRootPassword(users, "Secret-v2!");
+    // A plain file where the directory of the marker should be: it cannot be created
+    final Path directory = tmp.resolve("raft");
+    Files.writeString(directory, "");
+    final File marker = directory.resolve("checked").toFile();
+    final ClusterTokenProvider provider = derivedWithUsers(users, marker);
+
+    provider.review(true, false);
+    assertThat(provider.isTokenInForce()).isFalse();
+    assertThat(marker).doesNotExist();
+
+    Files.delete(directory);
+    provider.review(true, false);
+    assertThat(marker).exists();
+  }
+
+  @Test
+  void anExplicitTokenIsInForceWhateverTheRootUsersPassword(@TempDir final Path tmp) {
+    final ServerSecurity users = new ServerSecurity(null, new ContextConfiguration(), tmp.toString());
+    setRootPassword(users, "Secret-v2!");
+    final ContextConfiguration config = new ContextConfiguration();
+    config.setValue(GlobalConfiguration.HA_CLUSTER_TOKEN, "explicit-token");
+    config.setValue(GlobalConfiguration.SERVER_ROOT_PASSWORD, "Secret-v1!");
+    final ClusterTokenProvider provider = new ClusterTokenProvider(config, () -> users, null);
+    provider.initClusterToken();
+    provider.review(true, false);
+    assertThat(provider.isTokenInForce()).isTrue();
+  }
+
+  private static ClusterTokenProvider derivedWithUsers(final ServerSecurity users, final File marker) {
+    final ContextConfiguration config = new ContextConfiguration();
+    config.setValue(GlobalConfiguration.HA_CLUSTER_NAME, "c1");
+    config.setValue(GlobalConfiguration.SERVER_ROOT_PASSWORD, "Secret-v1!");
+    final ClusterTokenProvider provider = new ClusterTokenProvider(config, () -> users, marker);
+    provider.initClusterToken();
+    return provider;
+  }
+
+  private static void setRootPassword(final ServerSecurity users, final String password) {
+    final JSONObject root = new JSONObject().put("name", "root").put("password", users.encodePassword(password));
+    if (users.existsUser("root"))
+      users.updateUser(root);
+    else
+      users.createUser(root);
   }
 
   // Regression for #9554: the cluster token outlives the plugins raft server

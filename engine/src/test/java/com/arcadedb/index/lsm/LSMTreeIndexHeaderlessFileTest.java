@@ -201,6 +201,9 @@ class LSMTreeIndexHeaderlessFileTest extends TestHelper {
     try (final ResultSet rs = database.query("sql", "SELECT FROM " + typeName + " WHERE id = 2500")) {
       assertThat(rs.stream().count()).isEqualTo(1L);
     }
+
+    // repaired, or the CHECK DATABASE run after every test reports it (issue #16253)
+    database.command("sql", "CHECK DATABASE FIX").close();
   }
 
   private void assertLookupsAnswer() {

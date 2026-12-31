@@ -21,9 +21,12 @@ package com.arcadedb.mcp.tools;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Record;
+import com.arcadedb.event.AfterRecordCreateListener;
 import com.arcadedb.event.AfterRecordUpdateListener;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.mcp.MCPConfiguration;
 import com.arcadedb.mcp.MCPPlugin;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
@@ -66,6 +69,7 @@ class Issue7904RetriedAttemptRowsTest extends BaseGraphServerTest {
   private ServerSecurityUser        user;
   private DatabaseInternal          embedded;
   private AfterRecordUpdateListener conflictOnFirstAttempt;
+  private AfterRecordCreateListener conflictOnFirstEdge;
 
   @BeforeEach
   void setupMCP() {
@@ -93,6 +97,8 @@ class Issue7904RetriedAttemptRowsTest extends BaseGraphServerTest {
   void cleanup() {
     if (conflictOnFirstAttempt != null)
       embedded.getEvents().unregisterListener(conflictOnFirstAttempt);
+    if (conflictOnFirstEdge != null)
+      embedded.getEvents().unregisterListener(conflictOnFirstEdge);
     if (embedded != null) {
       if (embedded.getSchema().existsType(EDGE_TYPE_NAME))
         embedded.getSchema().dropType(EDGE_TYPE_NAME);
@@ -170,9 +176,14 @@ class Issue7904RetriedAttemptRowsTest extends BaseGraphServerTest {
       embedded.command("sql", "INSERT INTO " + TYPE_NAME + " SET k = 2, n = 0");
     });
 
-    // The conflicting writer moves the SOURCE vertex, which the MERGE has already matched when the listener
-    // fires, so the attempt that created the edge is the one refused.
-    final AtomicInteger attempts = conflictOnTheFirstAttempt("UPDATE " + TYPE_NAME + " SET n = 99 WHERE k = 1");
+    // The conflicting writer commits the same edge while the attempt is creating its own, so the commit of that attempt is
+    // refused by the unique index and its replay matches the edge of the writer.
+    final EdgeType edgeType = embedded.getSchema().getOrCreateEdgeType(EDGE_TYPE_NAME);
+    edgeType.getOrCreateProperty("tag", Type.STRING);
+    edgeType.getOrCreateTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "tag");
+    final AtomicInteger created = conflictOnTheFirstEdge(
+        "CREATE EDGE " + EDGE_TYPE_NAME + " FROM (SELECT FROM " + TYPE_NAME + " WHERE k = 1) TO (SELECT FROM " + TYPE_NAME
+            + " WHERE k = 2) SET tag = 'upserted'");
 
     final JSONObject result = UpsertRelationshipTool.execute(getServer(0), user, new JSONObject()
         .put("database", getDatabaseName())
@@ -183,7 +194,7 @@ class Issue7904RetriedAttemptRowsTest extends BaseGraphServerTest {
         .put("relType", EDGE_TYPE_NAME)
         .put("relProperties", new JSONObject().put("tag", "upserted")), config);
 
-    assertThat(attempts.get()).isEqualTo(1);
+    assertThat(created.get()).as("the first attempt created an edge, its replay found the one of the writer").isEqualTo(1);
     assertThat(result.getJSONArray("records").length())
         .as("a MERGE between two resolved endpoints touches one edge, whatever the engine had to replay")
         .isEqualTo(1);
@@ -210,30 +221,49 @@ class Issue7904RetriedAttemptRowsTest extends BaseGraphServerTest {
           return;
         forced.incrementAndGet();
 
-        // A writer that dies silently would leave the attempt unconflicted, and the limit assertion would then
-        // pass against the very bug it exists to catch. Its failure has to reach the test thread.
-        final AtomicReference<Throwable> writerFailure = new AtomicReference<>();
-        final Thread conflicting = new Thread(() -> {
-          try {
-            final Database db = embedded;
-            db.transaction(() -> db.command("sql", command));
-          } catch (final Throwable t) {
-            writerFailure.set(t);
-          }
-        }, "issue7904-conflicting-writer");
-        conflicting.start();
-        try {
-          conflicting.join();
-        } catch (final InterruptedException e) {
-          Thread.currentThread().interrupt();
-          throw new AssertionError("interrupted while waiting for the conflicting writer", e);
-        }
-        if (writerFailure.get() != null)
-          throw new AssertionError("the conflicting writer failed, so no retry was forced", writerFailure.get());
+        commitFromAnotherThread(command);
       }
     };
     embedded.getEvents().registerListener(conflictOnFirstAttempt);
     return forced;
+  }
+
+  /**
+   * As {@link #conflictOnTheFirstAttempt}, for a statement that updates no record: fires on the first edge the calling thread
+   * creates. Returns the counter of the edges that thread created, those of a refused attempt included.
+   */
+  private AtomicInteger conflictOnTheFirstEdge(final String command) {
+    final AtomicInteger created = new AtomicInteger();
+    final Thread owner = Thread.currentThread();
+    conflictOnFirstEdge = record -> {
+      if (Thread.currentThread() == owner && record instanceof Edge && created.incrementAndGet() == 1)
+        commitFromAnotherThread(command);
+    };
+    embedded.getEvents().registerListener(conflictOnFirstEdge);
+    return created;
+  }
+
+  private void commitFromAnotherThread(final String command) {
+    // A writer that dies silently would leave the attempt unconflicted, and the limit assertion would then
+    // pass against the very bug it exists to catch. Its failure has to reach the test thread.
+    final AtomicReference<Throwable> writerFailure = new AtomicReference<>();
+    final Thread conflicting = new Thread(() -> {
+      try {
+        final Database db = embedded;
+        db.transaction(() -> db.command("sql", command));
+      } catch (final Throwable t) {
+        writerFailure.set(t);
+      }
+    }, "issue7904-conflicting-writer");
+    conflicting.start();
+    try {
+      conflicting.join();
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError("interrupted while waiting for the conflicting writer", e);
+    }
+    if (writerFailure.get() != null)
+      throw new AssertionError("the conflicting writer failed, so no retry was forced", writerFailure.get());
   }
 
   private int readCommittedN() {

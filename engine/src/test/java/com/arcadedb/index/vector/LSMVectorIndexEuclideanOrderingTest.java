@@ -307,8 +307,11 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
           if (productQuantized)
             assertThat(index.isPQSearchAvailable()).as("PQ codes at coordinate scale %s", scale).isTrue();
           else
+            // A build can leave a few rows unreachable in the graph and serves them from the delta (#7190): those, and
+            // nothing else, are left to the exact delta scan (#15718)
             assertThat(((Number) index.getStats().get("deltaVectorsCount")).intValue())
-                .as("no row is left to the exact delta scan at coordinate scale %s", scale).isZero();
+                .as("only the rows the graph left unreachable are left to the exact delta scan at coordinate scale %s", scale)
+                .isEqualTo(((Number) index.getStats().get("unreachableGraphNodes")).intValue());
         }
         assertThat(graphNodes).as("the graphs hold every row at coordinate scale %s", scale).isEqualTo(n);
       }

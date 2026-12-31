@@ -75,6 +75,7 @@ public class MutableEmbeddedDocument extends MutableDocument implements Embedded
   void applyDefaultValuesOnCreation() {
     if (defaultsPending) {
       defaultsPending = false;
+      useCurrentType();
       type.applyDefaultValues(this);
     }
   }
@@ -117,12 +118,17 @@ public class MutableEmbeddedDocument extends MutableDocument implements Embedded
   }
 
   @Override
+  protected boolean isEmbeddedContent() {
+    return true;
+  }
+
+  @Override
   public boolean equals(final Object o) {
     return ImmutableEmbeddedDocument.equals(this, o);
   }
 
   @Override
   public int hashCode() {
-    return ImmutableEmbeddedDocument.hashCode(this);
+    return ImmutableEmbeddedDocument.contentHashCode(this);
   }
 }

@@ -147,10 +147,10 @@ final class VariableScopeValidator {
             checkBooleanExpressionScope(matchClause.getWhereClause().getConditionExpression(), scope);
           break;
         case CREATE:
-          validateCreateClauseScope(entry.getTypedClause(), scope, shadowed, true);
+          validateCreateClauseScope(entry.getTypedClause(), scope, shadowed);
           break;
         case MERGE:
-          validateMergeClauseScope(entry.getTypedClause(), scope, shadowed, true);
+          validateMergeClauseScope(entry.getTypedClause(), scope, shadowed);
           break;
         case UNWIND:
           final UnwindClause unwindClause = entry.getTypedClause();
@@ -323,9 +323,7 @@ final class VariableScopeValidator {
                   // The star exports the variables in scope at the inner RETURN, when they are known without running
                   // (issue #11556: CALL { UNWIND [5] AS k RETURN *, k * 2 AS d } exports k as well as d). The branches of a
                   // UNION body return the same columns, under the names of the first one
-                  final CypherStatement body = subqueryClause.getInnerStatement();
-                  final Set<String> exported = ReturnScope.scopeAtReturn(
-                      body instanceof UnionStatement union ? union.getQueries().getFirst() : body);
+                  final Set<String> exported = ReturnScope.scopeAtReturn(subqueryClause.getInnerStatement());
                   if (exported != null) {
                     // The star cannot export an outer name the body declared afresh: one it did not import is a new
                     // variable there, and exporting it would overwrite the outer one on the rows the body answers only
@@ -375,8 +373,9 @@ final class VariableScopeValidator {
     checkExpressionScope(foreachClause.getListExpression(), outerScope);
     // The loop variable and whatever the body itself binds (a CREATE/MERGE pattern, a nested FOREACH's own
     // loop variable) live only inside the loop: a copy of the outer scope keeps the outer clauses from seeing
-    // them once this FOREACH is done.
-    final Set<String> bodyScope = new HashSet<>(outerScope);
+    // them once this FOREACH is done. A Scope copy keeps an open scope open (a CALL ... YIELD * of a call with no declared
+    // signature, issue #12124): a plain set dropped that, so a yielded column the body read was refused (issue #15404)
+    final Set<String> bodyScope = new Scope(outerScope);
     bodyScope.add(foreachClause.getVariable());
     validateForeachBodyScope(foreachClause, bodyScope, shadowed);
   }
@@ -387,6 +386,11 @@ final class VariableScopeValidator {
    * {@code SET}, {@code REMOVE}, {@code DELETE}, {@code CREATE}, {@code MERGE} and a nested
    * {@code FOREACH} - can appear, so this reuses the same per-clause checks the top-level statement runs
    * rather than the full {@link #validateVariableScope} switch (issue #8105).
+   * <p>
+   * A {@code CREATE} or {@code MERGE} of the body declares new names exactly as one of the statement does: a name of the
+   * statement, the loop variable or one an earlier pattern of the body declared can only be a bare endpoint there, never be
+   * written again with labels, properties or alone. The body was exempt, so {@code CREATE (n:Foo)-[:T1]->(), (n:Bar)-[:T2]->()}
+   * dropped the {@code :Bar} label instead of being refused as Neo4j refuses it (issue #15404).
    */
   private static void validateForeachBodyScope(final ForeachClause foreachClause, final Set<String> scope,
       final Set<String> shadowed) {
@@ -395,8 +399,8 @@ final class VariableScopeValidator {
         case SET -> validateSetClauseScope(entry.getTypedClause(), scope);
         case REMOVE -> validateRemoveClauseScope(entry.getTypedClause(), scope);
         case DELETE -> validateDeleteClauseScope(entry.getTypedClause(), scope);
-        case CREATE -> validateCreateClauseScope(entry.getTypedClause(), scope, shadowed, false);
-        case MERGE -> validateMergeClauseScope(entry.getTypedClause(), scope, shadowed, false);
+        case CREATE -> validateCreateClauseScope(entry.getTypedClause(), scope, shadowed);
+        case MERGE -> validateMergeClauseScope(entry.getTypedClause(), scope, shadowed);
         case FOREACH -> validateForeachClauseScope(entry.getTypedClause(), scope, shadowed);
         default -> {
           // The parser rejects any other clause kind inside a FOREACH body before this runs.
@@ -406,12 +410,11 @@ final class VariableScopeValidator {
   }
 
   /**
-   * @param declaresNew whether the clause may only declare names the scope does not hold yet (issue #14161): a clause of the
-   *                    statement or of a {@code CALL { }} body is, the body of a {@code FOREACH} is not, whose loop Neo4j lets
-   *                    write against a name of the statement
+   * A {@code CREATE} declares the names of its patterns: one the scope holds already, wherever the clause is written (the
+   * statement, a {@code CALL { }} body, a {@code FOREACH} body), can only be a bare endpoint (issues #14161, #15404).
    */
   private static void validateCreateClauseScope(final CreateClause createClause, final Set<String> scope,
-      final Set<String> shadowed, final boolean declaresNew) {
+      final Set<String> shadowed) {
     if (createClause == null || createClause.isEmpty())
       return;
     for (final PathPattern path : createClause.getPathPatterns()) {
@@ -424,7 +427,7 @@ final class VariableScopeValidator {
           checkPropertyValuesScope(rel.getProperties(), scope);
       // A node repeated with labels or properties in the path itself is refused whatever the scope (issue #14824)
       VariableBindingValidator.checkNoRepeatRedefinedInPath(path, "CREATE");
-      if (declaresNew && namesAreKnown(scope))
+      if (namesAreKnown(scope))
         VariableBindingValidator.checkCreateRebinding(path, scope);
       checkPatternVarsNotShadowed(path, scope, shadowed);
       VariableBindingValidator.addBoundVarsFromPattern(path, scope);
@@ -453,12 +456,12 @@ final class VariableScopeValidator {
   }
 
   private static void validateMergeClauseScope(final MergeClause mergeClause, final Set<String> scope,
-      final Set<String> shadowed, final boolean declaresNew) {
+      final Set<String> shadowed) {
     if (mergeClause == null)
       return;
     // A node repeated with labels or properties in the path itself is refused whatever the scope (issue #14824)
     VariableBindingValidator.checkNoRepeatRedefinedInPath(mergeClause.getPathPattern(), "MERGE");
-    if (declaresNew && namesAreKnown(scope))
+    if (namesAreKnown(scope))
       VariableBindingValidator.checkMergeRebinding(mergeClause.getPathPattern(), scope);
     checkPatternVarsNotShadowed(mergeClause.getPathPattern(), scope, shadowed);
     VariableBindingValidator.addBoundVarsFromPattern(mergeClause.getPathPattern(), scope);
@@ -556,7 +559,7 @@ final class VariableScopeValidator {
 
     final CypherStatement inner = clause.getInnerStatement();
     if (inner instanceof UnionStatement union) {
-      for (final CypherStatement branch : union.getQueries())
+      for (final CypherStatement branch : union.getLeafQueries())
         validateSubqueryBranchScope(branch, outerScope, outerShadowed, explicitSeed);
     } else
       validateSubqueryBranchScope(inner, outerScope, outerShadowed, explicitSeed);
@@ -650,7 +653,7 @@ final class VariableScopeValidator {
   private static boolean importedByEveryBranch(final SubqueryClause clause, final String name, final Set<String> outerScope) {
     final CypherStatement body = clause.getInnerStatement();
     if (body instanceof UnionStatement union) {
-      for (final CypherStatement branch : union.getQueries())
+      for (final CypherStatement branch : union.getLeafQueries())
         if (!keepsImportedBinding(branch, clause.getScopeVariables(), name, outerScope))
           return false;
       return true;
@@ -1044,7 +1047,7 @@ final class VariableScopeValidator {
       return;
     // The outer variables are global to the body: a WITH of the body that does not list them leaves them readable (issue #14315)
     if (parsedSubquery instanceof UnionStatement union) {
-      for (final CypherStatement branch : union.getQueries())
+      for (final CypherStatement branch : union.getLeafQueries())
         validateVariableScope(branch, new Scope(outerScope).keeping(outerScope), Set.of());
     } else
       validateVariableScope(parsedSubquery, new Scope(outerScope).keeping(outerScope), Set.of());

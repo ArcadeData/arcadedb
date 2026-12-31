@@ -21,11 +21,14 @@ package com.arcadedb.mongo;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.event.BeforeRecordUpdateListener;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeIndexBuilder;
@@ -51,13 +54,16 @@ import java.io.File;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -74,6 +80,9 @@ class Issue12073MongoTypedKeysTest {
   private static final String   DB_PATH = "./target/databases/issue12073";
   private static final String   HEX     = "5f0000000000000000000001";
   private static final ObjectId OID     = new ObjectId(HEX);
+  /** The property of the engine index of a unique index on {@code a}, and the property its keys are in. */
+  private static final String   A_INDEX = MongoKeys.multikeyIndexPropertyOf(new String[] { "a" });
+  private static final String   A_KEYS  = MongoKeys.multikeyPropertyOf(new String[] { "a" });
 
   private Database               database;
   private MongoDBDatabaseWrapper wrapper;
@@ -274,28 +283,240 @@ class Issue12073MongoTypedKeysTest {
   }
 
   @Test
-  void aRecordWrittenThroughSqlHasNoKeySoAnIdFilterDoesNotSeeIt() {
-    // the documented gap of MongoKeys: only the plugin writes the derived keys, and an _id filter selects through the key index
-    insert("Mixed", new Document("_id", 1).append("k", "mongo"));
-    database.transaction(() -> database.newDocument("Mixed").set("_id", 2).set("k", "sql").save());
-
-    assertThat(ks("Mixed", new Document())).containsExactlyInAnyOrder("mongo", "sql");
-    assertThat(ks("Mixed", new Document("_id", 1))).containsExactly("mongo");
-    assertThat(ks("Mixed", new Document("_id", 2))).isEmpty();
-    // nor is it checked for uniqueness
-    insert("Mixed", new Document("_id", 2).append("k", "mongo2"));
-    assertThat(ks("Mixed", new Document("_id", 2))).containsExactly("mongo2");
-  }
-
-  @Test
-  void anArrayIsOneKeyNotOneKeyPerElement() {
-    // the documented gap of MongoKeys: mongod's multikey unique index refuses the second document, this plugin accepts it
+  void anArrayIsOneKeyPerElement() {
+    // mongod's unique index is multikey: each element of an array is a key of its own, and one document may repeat one
     command("createIndexes", "Arr", new Document("indexes", List.of(new Document("key", new Document("a", 1)).append("name", "a_1")
         .append("unique", true))));
     insert("Arr", new Document("_id", 1).append("a", List.of(1, 2)));
-    insert("Arr", new Document("_id", 2).append("a", 2));
-    assertThatThrownBy(() -> insert("Arr", new Document("_id", 3).append("a", List.of(1, 2)))).isInstanceOf(DuplicatedKeyException.class);
-    assertThat(find("Arr", new Document())).hasSize(2);
+    assertThatThrownBy(() -> insert("Arr", new Document("_id", 2).append("a", 2))).isInstanceOf(DuplicatedKeyException.class);
+    assertThatThrownBy(() -> insert("Arr", new Document("_id", 3).append("a", List.of(2, 3)))).isInstanceOf(DuplicatedKeyException.class);
+    assertThatThrownBy(() -> insert("Arr", new Document("_id", 4).append("a", List.of(1, 2)))).isInstanceOf(DuplicatedKeyException.class);
+    assertThatThrownBy(() -> insert("Arr", new Document("_id", 5).append("a", 1.0))).isInstanceOf(DuplicatedKeyException.class);
+    insert("Arr", new Document("_id", 6).append("a", List.of(3, 3)), new Document("_id", 7).append("a", "2"));
+    assertThat(find("Arr", new Document())).extracting(d -> d.get("_id")).containsExactlyInAnyOrder(1, 6, 7);
+
+    // the reply of the insert command is mongod's E11000 write error
+    final Document reply = command("insert", "Arr", new Document("documents", List.of(new Document("_id", 8).append("a", List.of(9, 1)))));
+    assertThat(writeErrorCodes(reply)).containsExactly(ErrorCode.DuplicateKey.getValue());
+  }
+
+  @Test
+  void anEmptyArrayIsUndefinedAndANullElementIsTheMissingField() {
+    createUniqueIndex("Empty", new Document("a", 1));
+    // an empty array is mongod's undefined: one, and not the null of a missing field
+    insert("Empty", new Document("_id", 1).append("a", List.of()), new Document("_id", 2));
+    assertThatThrownBy(() -> insert("Empty", new Document("_id", 3).append("a", List.of()))).isInstanceOf(DuplicatedKeyException.class);
+    // a null element is the null a missing field is keyed with
+    assertThatThrownBy(() -> insert("Empty", new Document("_id", 4).append("a", Arrays.asList(5, null)))).isInstanceOf(
+        DuplicatedKeyException.class);
+    assertThatThrownBy(() -> insert("Empty", new Document("_id", 5).append("a", null))).isInstanceOf(DuplicatedKeyException.class);
+    assertThat(find("Empty", new Document())).hasSize(2);
+  }
+
+  @Test
+  void anArrayInsideAnArrayIsOneValue() {
+    createUniqueIndex("Nested", new Document("a", 1));
+    // only the outer array is expanded: [1, 2] inside it is one value, which is not 1 nor 2
+    insert("Nested", new Document("_id", 1).append("a", List.of(List.of(1, 2))), new Document("_id", 2).append("a", List.of(1, 2)));
+    assertThatThrownBy(() -> insert("Nested", new Document("_id", 3).append("a", List.of(List.of(1, 2), 7)))).isInstanceOf(
+        DuplicatedKeyException.class);
+    // an empty array inside the array is that value too, not the undefined of an empty field
+    insert("Nested", new Document("_id", 4).append("a", List.of(List.of())), new Document("_id", 5).append("a", List.of()));
+  }
+
+  @Test
+  void anUpdateOfAnArrayTakesAndFreesItsElements() {
+    createUniqueIndex("ArrUpd", new Document("a", 1));
+    insert("ArrUpd", new Document("_id", 1).append("a", List.of(1, 2)), new Document("_id", 2).append("a", 5));
+
+    assertThat(writeErrorCodes(command("update", "ArrUpd", new Document("updates",
+        List.of(new Document("q", new Document("_id", 1)).append("u", new Document("$set", new Document("a", List.of(1, 2, 5)))))))))
+        .containsExactly(ErrorCode.DuplicateKey.getValue());
+    command("update", "ArrUpd", new Document("updates",
+        List.of(new Document("q", new Document("_id", 1)).append("u", new Document("$set", new Document("a", List.of(1, 3)))))));
+    insert("ArrUpd", new Document("_id", 3).append("a", 2));
+    assertThatThrownBy(() -> insert("ArrUpd", new Document("_id", 4).append("a", 3))).isInstanceOf(DuplicatedKeyException.class);
+
+    // a replacement keys its own array
+    command("update", "ArrUpd", new Document("updates",
+        List.of(new Document("q", new Document("_id", 2)).append("u", new Document("a", List.of(8, 9))))));
+    insert("ArrUpd", new Document("_id", 5).append("a", 5));
+    assertThatThrownBy(() -> insert("ArrUpd", new Document("_id", 6).append("a", 9))).isInstanceOf(DuplicatedKeyException.class);
+
+    // an upsert too
+    command("update", "ArrUpd", new Document("updates", List.of(new Document("q", new Document("_id", 7)).append("u",
+        new Document("$set", new Document("a", List.of(20, 21)))).append("upsert", true))));
+    assertThatThrownBy(() -> insert("ArrUpd", new Document("_id", 8).append("a", 21))).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  @Test
+  void aCompoundIndexWithAnArrayKeysEveryCombinationAndRefusesParallelArrays() {
+    createUniqueIndex("CompArr", new Document("a", 1).append("b", 1));
+    insert("CompArr", new Document("_id", 1).append("a", List.of(1, 2)).append("b", 1));
+    assertThatThrownBy(() -> insert("CompArr", new Document("_id", 2).append("a", 2).append("b", 1))).isInstanceOf(
+        DuplicatedKeyException.class);
+    insert("CompArr", new Document("_id", 3).append("a", 2).append("b", 2), new Document("_id", 4).append("a", 1).append("b", List.of(2, 3)));
+
+    // two fields that are arrays: mongod cannot index parallel arrays, and answers code 171 as a write error
+    final Document reply = command("insert", "CompArr",
+        new Document("documents", List.of(new Document("_id", 5).append("a", List.of(7)).append("b", List.of(8)))));
+    assertThat(writeErrorCodes(reply)).containsExactly(ErrorCode.CannotIndexParallelArrays.getValue());
+    assertThat(writeErrorCodes(command("update", "CompArr", new Document("updates", List.of(new Document("q", new Document("_id", 3)).append("u",
+        new Document("$set", new Document("b", List.of(4, 5))))))))).as("the update leaves a scalar a").isEmpty();
+    assertThat(writeErrorCodes(command("update", "CompArr", new Document("updates", List.of(new Document("q", new Document("_id", 3)).append("u",
+        new Document("$set", new Document("a", List.of(4, 5))))))))).containsExactly(ErrorCode.CannotIndexParallelArrays.getValue());
+    assertThat(find("CompArr", new Document())).hasSize(3);
+  }
+
+  @Test
+  void fieldsThroughTheSameArrayAreKeyedElementByElement() {
+    // what the elements hold together, not the product of every element with every other
+    createUniqueIndex("Shared", new Document("r.score", 1).append("r.by", 1));
+    insert("Shared", new Document("_id", 1).append("r", List.of(new Document("score", 2).append("by", "x"), new Document("score", 9).append("by", "y"))));
+    insert("Shared", new Document("_id", 2).append("r", List.of(new Document("score", 2).append("by", "y"))));
+    assertThatThrownBy(() -> insert("Shared", new Document("_id", 3).append("r", new Document("score", 9).append("by", "y")))).isInstanceOf(
+        DuplicatedKeyException.class);
+  }
+
+  @Test
+  void aPathThroughAnArrayKeysEachElementAndAPositionTakesOne() {
+    createUniqueIndex("Through", new Document("items.sku", 1));
+    insert("Through", new Document("_id", 1).append("items", List.of(new Document("sku", 1), new Document("sku", 2))));
+    assertThatThrownBy(() -> insert("Through", new Document("_id", 2).append("items", new Document("sku", 2)))).isInstanceOf(
+        DuplicatedKeyException.class);
+    assertThatThrownBy(() -> insert("Through", new Document("_id", 3).append("items", List.of(new Document("sku", 7), new Document("sku", 1)))))
+        .isInstanceOf(DuplicatedKeyException.class);
+    // an element without the field holds a null there: once, like a missing field
+    insert("Through", new Document("_id", 4).append("items", List.of(new Document("sku", 3), new Document("other", 1))));
+    assertThatThrownBy(() -> insert("Through", new Document("_id", 5))).isInstanceOf(DuplicatedKeyException.class);
+
+    createUniqueIndex("Position", new Document("a.0", 1));
+    insert("Position", new Document("_id", 1).append("a", List.of(5, 6)), new Document("_id", 2).append("a", List.of(6, 5)));
+    assertThatThrownBy(() -> insert("Position", new Document("_id", 3).append("a", List.of(5)))).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  @Test
+  void theMultikeyKeysOfADocument() {
+    final String[] a = { "a" };
+    assertThat(MongoKeys.keys(new Document("a", List.of(1, 2, 1)), a)).containsExactly(MongoKeys.key(1), MongoKeys.key(2));
+    assertThat(MongoKeys.keys(new Document("a", 1), a)).containsExactly(MongoKeys.key(1));
+    assertThat(MongoKeys.keys(new Document(), a)).containsExactly(MongoKeys.key((Object) null));
+    assertThat(MongoKeys.keys(new Document("a", Arrays.asList(null, 1)), a)).containsExactly(MongoKeys.key((Object) null), MongoKeys.key(1));
+    assertThat(MongoKeys.keys(new Document("a", List.of()), a)).hasSize(1).doesNotContain(MongoKeys.key((Object) null));
+    assertThat(MongoKeys.keys(new Document("a", new Document("b", List.of())), new String[] { "a.b.c" })).containsExactly(
+        MongoKeys.key((Object) null));
+    assertThatThrownBy(() -> MongoKeys.keys(new Document("a", List.of(1)).append("b", List.of(2)), new String[] { "a", "b" })).isInstanceOf(
+        MongoServerError.class).hasMessageContaining("cannot index parallel arrays");
+  }
+
+  @Test
+  void aKeyPropertyNameReadsBackItsFields() {
+    for (final String[] paths : List.of(new String[] { "a" }, new String[] { "a.b", "c" }, new String[] { "a,b" }, new String[] { "a\\_b" },
+        new String[] { "x by item" }, new String[] { "*a" })) {
+      final String multikey = MongoKeys.multikeyPropertyOf(paths);
+      assertThat(multikey).as("%s", (Object) paths).doesNotContain(".").doesNotEndWith(MongoKeys.BY_ITEM);
+      assertThat(MongoKeys.pathsOf(multikey)).containsExactly(paths);
+      assertThat(MongoKeys.pathsOf(MongoKeys.multikeyIndexPropertyOf(paths))).containsExactly(paths);
+      assertThat(MongoKeys.isMultikeyProperty(MongoKeys.propertyOf(paths))).as("%s", (Object) paths).isFalse();
+      assertThat(MongoKeys.isKeyProperty(multikey)).isTrue();
+    }
+    assertThat(MongoKeys.multikeyPropertyOf(new String[] { "a.b" })).isNotEqualTo(MongoKeys.multikeyPropertyOf(new String[] { "a_b" }));
+
+    // a field whose name ends like the modifier of the engine index is that field, next to the one it would be read as
+    createUniqueIndex("Modifier", new Document("x by item", 1));
+    createUniqueIndex("Modifier", new Document("x", 1));
+    insert("Modifier", new Document("_id", 1).append("x by item", List.of(1, 2)).append("x", 1));
+    assertThatThrownBy(() -> insert("Modifier", new Document("_id", 2).append("x by item", 2).append("x", 2))).isInstanceOf(
+        DuplicatedKeyException.class);
+    insert("Modifier", new Document("_id", 3).append("x by item", 3).append("x", 2));
+    assertThat(MongoKeys.uniquePaths(database.getSchema().getType("Modifier"))).extracting(key -> key.paths()[0])
+        .containsExactlyInAnyOrder("x by item", "x");
+  }
+
+  @Test
+  void aSingleTextUniqueIndexOf26121IsReplacedOnTheNextInsert() {
+    // what createIndexes built in 26.12.1: a unique index on the single text key of the field, an array taken as one value
+    insert("Upgrade", new Document("_id", 1).append("a", List.of(1, 2)), new Document("_id", 2).append("a", 3));
+    buildSingleTextIndex("Upgrade", "a");
+    // it keeps working as it did until it is replaced: the update path writes its key
+    command("update", "Upgrade", new Document("updates",
+        List.of(new Document("q", new Document("_id", 2)).append("u", new Document("$set", new Document("a", 4))))));
+    assertThat(storedValue("Upgrade", 2, MongoKeys.propertyOf(new String[] { "a" }))).isEqualTo(MongoKeys.key(4));
+
+    insert("Upgrade", new Document("_id", 3).append("a", 5));
+
+    assertThat(uniqueIndexProperties("Upgrade")).containsExactlyInAnyOrder(MongoKeys.ID_KEY, MongoKeys.multikeyIndexPropertyOf(new String[] { "a" }));
+    assertThat(keyedRecords("Upgrade", MongoKeys.propertyOf(new String[] { "a" }))).as("the old keys are gone").isZero();
+    assertThat(keyedRecords("Upgrade", MongoKeys.multikeyPropertyOf(new String[] { "a" }))).isEqualTo(3L);
+    assertThatThrownBy(() -> insert("Upgrade", new Document("_id", 4).append("a", 2))).isInstanceOf(DuplicatedKeyException.class);
+    assertThatThrownBy(() -> insert("Upgrade", new Document("_id", 5).append("a", 4.0))).isInstanceOf(DuplicatedKeyException.class);
+    insert("Upgrade", new Document("_id", 6).append("a", 6));
+  }
+
+  @Test
+  void aSingleTextUniqueIndexOverDuplicateElementsStaysAsItWas() {
+    // documents the 26.12.1 index accepted and a multikey one refuses: the index stays, and the collection keeps working
+    insert("Kept12", new Document("_id", 1).append("a", List.of(1, 2)), new Document("_id", 2).append("a", 2));
+    buildSingleTextIndex("Kept12", "a");
+
+    insert("Kept12", new Document("_id", 3).append("a", 3));
+    final String singleText = MongoKeys.propertyOf(new String[] { "a" });
+    assertThat(uniqueIndexProperties("Kept12")).containsExactlyInAnyOrder(MongoKeys.ID_KEY, singleText);
+    assertThatThrownBy(() -> insert("Kept12", new Document("_id", 4).append("a", 3))).isInstanceOf(DuplicatedKeyException.class);
+    insert("Kept12", new Document("_id", 5).append("a", 4));
+
+    // a createIndexes an application issues at every start does not fail on it either
+    createUniqueIndex("Kept12", new Document("a", 1));
+    assertThat(uniqueIndexProperties("Kept12")).containsExactlyInAnyOrder(MongoKeys.ID_KEY, singleText);
+
+    // and once the duplicate is gone, it replaces it
+    command("delete", "Kept12", new Document("deletes", List.of(new Document("q", new Document("_id", 2)).append("limit", 0))));
+    createUniqueIndex("Kept12", new Document("a", 1));
+    assertThat(uniqueIndexProperties("Kept12")).containsExactlyInAnyOrder(MongoKeys.ID_KEY, MongoKeys.multikeyIndexPropertyOf(new String[] { "a" }));
+    assertThatThrownBy(() -> insert("Kept12", new Document("_id", 6).append("a", 2))).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  @Test
+  void aNewUniqueIndexOverDuplicateElementsIsRefused() {
+    insert("Refused", new Document("_id", 1).append("a", List.of(1, 2)), new Document("_id", 2).append("a", 2));
+    assertThatThrownBy(() -> createUniqueIndex("Refused", new Document("a", 1))).isInstanceOf(RuntimeException.class);
+    assertThat(uniqueIndexProperties("Refused")).containsExactly(MongoKeys.ID_KEY);
+
+    // and so is one over parallel arrays, with mongod's code
+    insert("RefusedParallel", new Document("_id", 1).append("a", List.of(1)).append("b", List.of(2)));
+    assertThatThrownBy(() -> createUniqueIndex("RefusedParallel", new Document("a", 1).append("b", 1))).isInstanceOf(MongoServerError.class)
+        .satisfies(e -> assertThat(((MongoServerError) e).getCode()).isEqualTo(ErrorCode.CannotIndexParallelArrays.getValue()));
+    assertThat(uniqueIndexProperties("RefusedParallel")).containsExactly(MongoKeys.ID_KEY);
+  }
+
+  @Test
+  void aSingleTextUniqueIndexOverParallelArraysStaysAsItWas() {
+    insert("KeptParallel", new Document("_id", 1).append("a", List.of(1)).append("b", List.of(2)));
+    buildSingleTextIndex("KeptParallel", "a", "b");
+
+    insert("KeptParallel", new Document("_id", 2).append("a", 1).append("b", 2));
+    final String singleText = MongoKeys.propertyOf(new String[] { "a", "b" });
+    assertThat(uniqueIndexProperties("KeptParallel")).containsExactlyInAnyOrder(MongoKeys.ID_KEY, singleText);
+    assertThatThrownBy(() -> insert("KeptParallel", new Document("_id", 3).append("a", 1).append("b", 2))).isInstanceOf(
+        DuplicatedKeyException.class);
+  }
+
+  /** Builds the unique index createIndexes built in 26.12.1, on the single text key of its fields. */
+  private void buildSingleTextIndex(final String collection, final String... fields) {
+    final String property = MongoKeys.propertyOf(fields);
+    MongoDBCollectionWrapper.backfillKeys(database, collection, property, fields);
+    MongoDBCollectionWrapper.createKeyIndex(database, collection, property);
+  }
+
+  private Object storedValue(final String collection, final Object id, final String property) {
+    try (final ResultSet rs = database.query("sql", "select from `" + collection + "`")) {
+      while (rs.hasNext()) {
+        final com.arcadedb.database.Document record = rs.next().getRecord().get().asDocument();
+        if (id.equals(record.get("_id")))
+          return record.get(property);
+      }
+    }
+    return null;
   }
 
   @Test
@@ -325,10 +546,10 @@ class Issue12073MongoTypedKeysTest {
     insert("Again", new Document("_id", 1).append("a", 1), new Document("_id", 2).append("a", 2), new Document("_id", 3).append("a", 3));
     createUniqueIndex("Again", new Document("a", 1));
 
-    final AtomicInteger updated = countUpdates("Again");
+    final LongSupplier updated = countUpdates();
     createUniqueIndex("Again", new Document("a", 1));
-    assertThat(updated.get()).isZero();
-    assertThat(uniqueIndexProperties("Again")).containsExactlyInAnyOrder("$unique:a", MongoKeys.ID_KEY);
+    assertThat(updated.getAsLong()).isZero();
+    assertThat(uniqueIndexProperties("Again")).containsExactlyInAnyOrder(A_INDEX, MongoKeys.ID_KEY);
     assertThatThrownBy(() -> insert("Again", new Document("_id", 4).append("a", 2.0))).isInstanceOf(DuplicatedKeyException.class);
   }
 
@@ -340,10 +561,10 @@ class Issue12073MongoTypedKeysTest {
     assertThat(uniqueIndexProperties("Retry")).containsExactly(MongoKeys.ID_KEY);
 
     command("delete", "Retry", new Document("deletes", List.of(new Document("q", new Document("_id", 2)).append("limit", 0))));
-    final AtomicInteger updated = countUpdates("Retry");
+    final LongSupplier updated = countUpdates();
     createUniqueIndex("Retry", new Document("a", 1));
-    assertThat(updated.get()).as("the keys the failed build wrote are not written again").isZero();
-    assertThat(uniqueIndexProperties("Retry")).containsExactlyInAnyOrder("$unique:a", MongoKeys.ID_KEY);
+    assertThat(updated.getAsLong()).as("the keys the failed build wrote are not written again").isZero();
+    assertThat(uniqueIndexProperties("Retry")).containsExactlyInAnyOrder(A_INDEX, MongoKeys.ID_KEY);
     assertThatThrownBy(() -> insert("Retry", new Document("_id", 4).append("a", 1))).isInstanceOf(DuplicatedKeyException.class);
   }
 
@@ -396,9 +617,9 @@ class Issue12073MongoTypedKeysTest {
 
     createUniqueIndex("OldUnique", new Document("a", 1));
 
-    assertThat(uniqueIndexProperties("OldUnique")).containsExactly("$unique:a");
+    assertThat(uniqueIndexProperties("OldUnique")).containsExactly(A_INDEX);
     insert("OldUnique", new Document("_id", 2).append("a", "1"));
-    assertThat(uniqueIndexProperties("OldUnique")).containsExactlyInAnyOrder("$unique:a", MongoKeys.ID_KEY);
+    assertThat(uniqueIndexProperties("OldUnique")).containsExactlyInAnyOrder(A_INDEX, MongoKeys.ID_KEY);
     assertThatThrownBy(() -> insert("OldUnique", new Document("_id", 3).append("a", 1.0))).isInstanceOf(DuplicatedKeyException.class);
   }
 
@@ -429,42 +650,27 @@ class Issue12073MongoTypedKeysTest {
         new Document("$set", new Document("a", 9))).append("upsert", true))));
     assertThatThrownBy(() -> insert("Paths", new Document("_id", "w").append("a", 9L))).isInstanceOf(DuplicatedKeyException.class);
     assertThatThrownBy(() -> insert("Paths", new Document("_id", "up"))).isInstanceOf(DuplicatedKeyException.class);
-    assertThat(keyedRecords("Paths", "$unique:a")).isEqualTo((long) find("Paths", new Document()).size());
+    assertThat(keyedRecords("Paths", A_KEYS)).isEqualTo((long) find("Paths", new Document()).size());
   }
 
   @Test
-  void anUpdateOfOtherFieldsLeavesTheKeysAsTheyAreAndOneOfTheirFieldsRewritesThem() {
+  void anUpdateKeepsTheKeysAtWhatTheFieldsGive() {
     createUniqueIndex("Skip", new Document("a", 1).append("b.c", 1));
     insert("Skip", new Document("_id", 1).append("a", 1).append("b", new Document("c", 2)).append("k", 0));
-    final String key = storedKey("Skip", "$unique:a,b.c");
-    assertThat(key).isEqualTo(MongoKeys.key(new Document("a", 1).append("b", new Document("c", 2)), new String[] { "a", "b.c" }));
+    final String[] paths = { "a", "b.c" };
+    final String property = MongoKeys.multikeyPropertyOf(paths);
+    final Object key = storedValue("Skip", 1, property);
+    assertThat(key).isEqualTo(MongoKeys.keys(new Document("a", 1).append("b", new Document("c", 2)), paths));
 
-    // a key this test put there is a key the update did not compute
-    database.transaction(() -> database.command("sql", "UPDATE Skip SET `$unique:a,b.c` = 'sentinel'"));
+    // an update of another field, and one of a field next to the one of the key, leave the key it has
     command("update", "Skip", new Document("updates", List.of(new Document("q", new Document("_id", 1)).append("u", new Document("$set", new Document("k", 1))))));
-    assertThat(storedKey("Skip", "$unique:a,b.c")).isEqualTo("sentinel");
-    // a field of the key, whether it is the first segment of a dotted one or not
+    assertThat(storedValue("Skip", 1, property)).isEqualTo(key);
     command("update", "Skip", new Document("updates", List.of(new Document("q", new Document("_id", 1)).append("u", new Document("$set", new Document("b.d", 1))))));
-    assertThat(storedKey("Skip", "$unique:a,b.c")).isEqualTo(key);
+    assertThat(storedValue("Skip", 1, property)).isEqualTo(key);
 
-    database.transaction(() -> database.command("sql", "UPDATE Skip SET `$unique:a,b.c` = 'sentinel'"));
     command("update", "Skip", new Document("updates", List.of(new Document("q", new Document("_id", 1)).append("u", new Document("$inc", new Document("a", 1))))));
-    assertThat(storedKey("Skip", "$unique:a,b.c")).isEqualTo(
-        MongoKeys.key(new Document("a", 2).append("b", new Document("c", 2).append("d", 1)), new String[] { "a", "b.c" }));
-
-    final List<String[]> unique = List.of(new String[] { "a" }, new String[] { "x.y", "z" });
-    assertThat(MongoKeys.affects(unique, new String[] { "k" })).isFalse();
-    assertThat(MongoKeys.affects(unique, new String[] {})).isFalse();
-    assertThat(MongoKeys.affects(unique, new String[] { "ab" })).as("a name that starts like a field is not the field").isFalse();
-    assertThat(MongoKeys.affects(unique, new String[] { "k", "a" })).isTrue();
-    assertThat(MongoKeys.affects(unique, new String[] { "x" })).as("the head of x.y").isTrue();
-    assertThat(MongoKeys.affects(unique, new String[] { "z" })).isTrue();
-  }
-
-  private String storedKey(final String collection, final String property) {
-    try (final ResultSet rs = database.query("sql", "select `" + property + "` as keyValue from `" + collection + "`")) {
-      return rs.next().getProperty("keyValue");
-    }
+    assertThat(storedValue("Skip", 1, property)).isEqualTo(
+        MongoKeys.keys(new Document("a", 2).append("b", new Document("c", 2).append("d", 1)), paths));
   }
 
   @Test
@@ -493,7 +699,7 @@ class Issue12073MongoTypedKeysTest {
 
     createUniqueIndex("Declared", new Document("a", 1));
 
-    assertThat(uniqueIndexProperties("Declared")).containsExactlyInAnyOrder("a", "$unique:a");
+    assertThat(uniqueIndexProperties("Declared")).containsExactlyInAnyOrder("a", A_INDEX);
   }
 
   @Test
@@ -598,11 +804,11 @@ class Issue12073MongoTypedKeysTest {
 
     // a createIndexes unique goes over the same batches, and doing it again costs nothing
     createUniqueIndex("Big", new Document("a", 1));
-    assertThat(keyedRecords("Big", "$unique:a")).isEqualTo(total + 2L);
-    final AtomicInteger updated = countUpdates("Big");
-    MongoDBCollectionWrapper.backfillKeys(database, "Big", "$unique:a", new String[] { "a" });
+    assertThat(keyedRecords("Big", A_KEYS)).isEqualTo(total + 2L);
+    final LongSupplier updated = countUpdates();
+    MongoDBCollectionWrapper.backfillKeys(database, "Big", A_KEYS, new String[] { "a" });
     MongoDBCollectionWrapper.backfillKeys(database, "Big", MongoKeys.ID_KEY, null);
-    assertThat(updated.get()).isZero();
+    assertThat(updated.getAsLong()).isZero();
   }
 
   @Tag("slow")
@@ -614,20 +820,24 @@ class Issue12073MongoTypedKeysTest {
       final int start = from;
       database.transaction(() -> {
         for (int i = start; i < Math.min(start + 5_000, total); i++)
-          database.newDocument("Half").set("_id", i).save();
+          database.newDocument("Half").set("_id", i).set("mark", 1).save();
       });
     }
 
     // the write of one record in the second batch fails: the first batch is committed, the second is not
-    final AtomicInteger writes = new AtomicInteger();
-    final BeforeRecordUpdateListener failing = record -> {
-      if (writes.incrementAndGet() == MongoDBCollectionWrapper.BACKFILL_BATCH + 5)
-        throw new IllegalStateException("the write failed");
-      return true;
-    };
-    database.getSchema().getType("Half").getEvents().registerListener(failing);
-    assertThatThrownBy(() -> insert("Half", new Document("_id", "new"))).isInstanceOf(RuntimeException.class);
-    database.getSchema().getType("Half").getEvents().unregisterListener(failing);
+    final Iterator<Record> scan = database.iterateType("Half", true);
+    for (int i = 0; i < MongoDBCollectionWrapper.BACKFILL_BATCH + 4; i++)
+      scan.next();
+    final RID invalid = scan.next().getIdentity();
+    database.transaction(() -> {
+      final MutableDocument record = invalid.asDocument().modify();
+      record.remove("mark");
+      record.save();
+    });
+    final Property mark = database.getSchema().getType("Half").createProperty("mark", Type.INTEGER);
+    mark.setMandatory(true);
+    assertThatThrownBy(() -> insert("Half", new Document("_id", "new").append("mark", 1))).isInstanceOf(RuntimeException.class);
+    mark.setMandatory(false);
 
     // no index yet, so nothing reads the keys that are there; the records are intact and the plugin still writes (by-hand check)
     assertThat(MongoKeys.hasIdKeyIndex(database.getSchema().getType("Half"))).isFalse();
@@ -635,9 +845,9 @@ class Issue12073MongoTypedKeysTest {
     assertThat(database.countType("Half", false)).isEqualTo(total);
 
     // the next insert finishes it: the committed batch is not written again
-    final AtomicInteger retried = countUpdates("Half");
+    final LongSupplier retried = countUpdates();
     insert("Half", new Document("_id", "new"));
-    assertThat(retried.get()).isEqualTo(total - MongoDBCollectionWrapper.BACKFILL_BATCH);
+    assertThat(retried.getAsLong()).isEqualTo(total - MongoDBCollectionWrapper.BACKFILL_BATCH);
     assertThat(keyedRecords("Half", MongoKeys.ID_KEY)).isEqualTo(total + 1L);
     assertThat(MongoKeys.hasIdKeyIndex(database.getSchema().getType("Half"))).isTrue();
     assertThatThrownBy(() -> insert("Half", new Document("_id", total - 1))).isInstanceOf(DuplicatedKeyException.class);
@@ -694,20 +904,23 @@ class Issue12073MongoTypedKeysTest {
     return properties;
   }
 
-  /** Counts the record updates of a collection from now on. */
-  private AtomicInteger countUpdates(final String collection) {
-    final AtomicInteger updated = new AtomicInteger();
-    database.getSchema().getType(collection).getEvents().registerListener((BeforeRecordUpdateListener) record -> {
-      updated.incrementAndGet();
-      return true;
-    });
-    return updated;
+  /** Counts the record updates of the database from now on: the ones of a key backfill fire no event. */
+  private LongSupplier countUpdates() {
+    final long before = updates();
+    return () -> updates() - before;
+  }
+
+  private long updates() {
+    return ((Number) ((DatabaseInternal) database).getStats().get("updateRecord")).longValue();
   }
 
   private long keyedRecords(final String collection, final String property) {
-    try (final ResultSet rs = database.query("sql", "select count(*) as c from `" + collection + "` where `" + property + "` is not null")) {
-      return rs.next().<Number>getProperty("c").longValue();
-    }
+    long keyed = 0;
+    final Iterator<Record> records = database.iterateType(collection, true);
+    while (records.hasNext())
+      if (records.next().asDocument().get(property) != null)
+        ++keyed;
+    return keyed;
   }
 
   private static boolean isRefused(final Runnable insert) {

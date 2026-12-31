@@ -20,6 +20,7 @@ package com.arcadedb.mcp;
 
 import com.arcadedb.query.OperationType;
 import com.arcadedb.mcp.tools.ExecuteCommandTool;
+import com.arcadedb.security.SecurityDatabaseUser;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -32,6 +33,52 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * Tests MCP permission checking using semantic operation types.
  */
 class MCPPermissionsTest {
+
+  /** The databases a scoped principal may access are the ones it may follow a link into, open or not. */
+  @Test
+  void aScopedPrincipalKnowsTheDatabasesItsLinksCanReach() {
+    final MCPConfiguration config = new MCPConfiguration("./target/test");
+    config.setAllowAdmin(false);
+
+    config.setAllowSchemaChange(true);
+    assertThat(MCPScopedDatabaseUser.of(new UserOfOneDatabase(), config).canAccessDatabase("mine")).isTrue();
+    assertThat(MCPScopedDatabaseUser.of(new UserOfOneDatabase(), config).canAccessDatabase("other")).isFalse();
+
+    config.setAllowSchemaChange(false);
+    assertThat(MCPScopedDatabaseUser.of(new UserOfOneDatabase(), config).canAccessDatabase("mine")).isFalse();
+  }
+
+  private static final class UserOfOneDatabase implements SecurityDatabaseUser {
+    @Override
+    public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
+      return true;
+    }
+
+    @Override
+    public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+      return true;
+    }
+
+    @Override
+    public boolean canAccessDatabase(final String databaseName) {
+      return "mine".equals(databaseName);
+    }
+
+    @Override
+    public String getName() {
+      return "user";
+    }
+
+    @Override
+    public long getResultSetLimit() {
+      return -1L;
+    }
+
+    @Override
+    public long getReadTimeout() {
+      return -1L;
+    }
+  }
 
   @Test
   void permissionCheckDeniesInsert() {

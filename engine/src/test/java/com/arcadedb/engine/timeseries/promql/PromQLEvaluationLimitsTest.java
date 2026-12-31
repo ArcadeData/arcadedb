@@ -29,6 +29,7 @@ import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.TimeSeriesQueryBounds;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import org.junit.jupiter.api.Test;
 
@@ -207,7 +208,7 @@ class PromQLEvaluationLimitsTest extends TestHelper {
     final BasicCommandContext context = new BasicCommandContext();
     context.setDatabase(getDatabaseInternal());
     final PromQLEvaluator evaluator = new PromQLEvaluator(getDatabaseInternal());
-    evaluator.setCommandContext(context);
+    evaluator.setCommandContext(context, TimeSeriesQueryBounds.forCommand(context));
 
     final InstantVector answer = (InstantVector) evaluator.evaluateInstant(
         new PromQLParser("count_over_time(limits_released[1d])").parse(), 12_000_000L);

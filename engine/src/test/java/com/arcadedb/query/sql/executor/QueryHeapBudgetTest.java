@@ -405,7 +405,6 @@ class QueryHeapBudgetTest {
     assertThat(HeapEstimator.estimate("0123456789")).isEqualTo(50);
     assertThat(HeapEstimator.estimate(42L)).isEqualTo(24);
 
-    // A large collection is extrapolated from its first elements
     final List<Object> strings = new ArrayList<>(Collections.nCopies(10_000, "0123456789"));
     assertThat(HeapEstimator.estimate(strings)).isEqualTo(40 + 10_000L * (HeapEstimator.REFERENCE_BYTES + 50));
 

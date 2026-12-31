@@ -23,10 +23,13 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.schema.CrashImages;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.IndexBuildMode;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.SortedIndexBuildRecoveryMarker;
 import com.arcadedb.schema.Type;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -127,6 +130,46 @@ class LSMTreeSortedBuildCrashTest {
     }
 
     assertThat(buildArtifacts(databasePath)).isEmpty();
+  }
+
+  /** The recovery of the build deletes the files it does not know, and the dropped ones are still in use by the schema on disk (#14339). */
+  // Copies the whole database at every hook of the build: tens of seconds
+  @Tag("slow")
+  @Test
+  void aSortedIndexBuildInterruptedAfterADropKeepsTheDroppedFilesUntilPublished() {
+    final String databasePath = tempDirectory.resolve("build-after-drop").toString();
+    final List<Path> images = new ArrayList<>();
+    prepare(databasePath);
+    try (DatabaseFactory factory = new DatabaseFactory(databasePath); Database database = factory.open()) {
+      database.getSchema().createDocumentType("Doomed").createProperty("id", Type.INTEGER);
+      database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "Doomed", "id");
+      database.transaction(() -> {
+        for (int i = 0; i < 100; i++)
+          database.newDocument("Doomed").set("id", i).save();
+      });
+      final String before = CrashImages.describe(CrashImages.now(database));
+
+      LSMTreeIndexBulkLoader.setBuildTestHook((phase, index, completedBuckets) -> images.add(CrashImages.now(database)));
+      try {
+        database.getSchema().bulkChange(() -> {
+          database.getSchema().dropType("Doomed");
+          database.getSchema().buildTypeIndex("CrashBuild", new String[] { "lookupKey" }).withType(Schema.INDEX_TYPE.LSM_TREE)
+              .withBuildMode(IndexBuildMode.SORTED).withBuildMemoryBudget(16L << 20).withUnique(true).create();
+        });
+      } finally {
+        LSMTreeIndexBulkLoader.setBuildTestHook(null);
+      }
+
+      assertThat(before).contains("type Doomed").contains("records=100");
+      assertThat(images).hasSizeGreaterThan(2);
+      for (final Path image : images) {
+        assertThat(CrashImages.files(image)).anyMatch(name -> name.startsWith(SortedIndexBuildRecoveryMarker.FILE_PREFIX));
+        assertThat(CrashImages.describe(image)).isEqualTo(before);
+      }
+      assertThat(CrashImages.describe(CrashImages.now(database))).doesNotContain("Doomed").contains("index CrashBuild[lookupKey]");
+    } finally {
+      CrashImages.deleteAll();
+    }
   }
 
   public static void main(final String[] args) {

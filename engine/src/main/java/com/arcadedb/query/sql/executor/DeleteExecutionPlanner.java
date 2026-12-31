@@ -21,7 +21,6 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.InvalidArgumentException;
-import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.query.sql.parser.AndBlock;
 import com.arcadedb.query.sql.parser.BooleanExpression;
@@ -33,6 +32,7 @@ import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.query.sql.parser.IndexIdentifier;
 import com.arcadedb.query.sql.parser.Limit;
 import com.arcadedb.query.sql.parser.Projection;
+import com.arcadedb.query.sql.parser.Timeout;
 import com.arcadedb.query.sql.parser.WhereClause;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
@@ -50,6 +50,7 @@ public class DeleteExecutionPlanner {
   private final Projection  returnProjection;
   private final Limit       limit;
   private final Batch       batch;
+  private final Timeout     timeout;
   private final boolean     unsafe;
   private final boolean     deleteVertex;
   private final DmlSourcePlanKey sourcePlanKey;
@@ -64,6 +65,7 @@ public class DeleteExecutionPlanner {
     this.returnProjection = stm.getReturnProjection() == null ? null : stm.getReturnProjection().copy();
     this.limit = stm.getLimit();
     this.batch = stm.getBatch();
+    this.timeout = stm.getTimeout() == null ? null : stm.getTimeout().copy();
     this.unsafe = stm.isUnsafe();
     this.deleteVertex = stm.isDeleteVertex();
   }
@@ -94,11 +96,15 @@ public class DeleteExecutionPlanner {
       if (returnBefore)
         throw new InvalidArgumentException("Cannot apply a RETURN BEFORE or a RETURNING on a delete from index");
 
+      if (timeout != null)
+        throw new InvalidArgumentException("Cannot apply a TIMEOUT on a delete from index");
+
       handleReturn(result, context, this.returnBefore);
     } else {
       // Taken from the statement as written, before the source plan is built from it (issue #12593)
       final SubquerySourceSelection sourceSelection = SubquerySourceSelection.of(fromClause, whereClause, context);
       handleTarget(result, context, this.fromClause, this.whereClause);
+      handleTimeout(result, context);
       handleUnsafe(result, context, this.unsafe);
       handleLimit(result, context, this.limit);
       handleDelete(result, context, sourceSelection);
@@ -146,6 +152,8 @@ public class DeleteExecutionPlanner {
     if (returnBefore)
       throw new InvalidArgumentException("Cannot apply a RETURN BEFORE or a RETURNING to a DELETE on the TIMESERIES type '" + tsType.getName()
           + "': a sample is not a record");
+    if (timeout != null)
+      throw new InvalidArgumentException("Cannot apply a TIMEOUT to a DELETE on the TIMESERIES type '" + tsType.getName() + "'");
 
     final SelectExecutionPlanner.TimeSeriesDeleteScope scope = SelectExecutionPlanner.timeSeriesDeleteScope(tsType, whereClause, context);
     if (scope == null)
@@ -164,10 +172,7 @@ public class DeleteExecutionPlanner {
       return false;
     }
     final String indexName = indexIdentifier.getIndexName();
-    final RangeIndex index = (RangeIndex) context.getDatabase().getSchema().getIndexByName(indexName);
-    if (index == null) {
-      throw new SchemaException("Index not found: " + indexName);
-    }
+    final RangeIndex index = SelectExecutionPlanner.indexTarget(indexName, context);
     final List<AndBlock> flattenedWhereClause = whereClause == null ? null : whereClause.flatten();
 
     switch (indexIdentifier.getType()) {
@@ -204,23 +209,14 @@ public class DeleteExecutionPlanner {
       result.chain(new DeleteFromIndexStep(index, keyCondition, null, ridCondition, context));
       return true;
     case VALUES:
-      result.chain(new FetchFromIndexValuesStep(index, true, context));
-      result.chain(new GetValueFromIndexEntryStep(context, null));
-      break;
     case VALUESASC:
-//      if (!index.supportsOrderedIterations()) {
-      throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
-//      }
-//      result.chain(new FetchFromIndexValuesStep(index, true, context));
-//      result.chain(new GetValueFromIndexEntryStep(context, null));
-//      break;
     case VALUESDESC:
-//      if (!index.supportsOrderedIterations()) {
-      throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
-//      }
-//      result.chain(new FetchFromIndexValuesStep(index, false, context));
-//      result.chain(new GetValueFromIndexEntryStep(context, null));
-//      break;
+      // The records are deleted, not the index entries: the statement goes on as a delete of the records of a SELECT from the
+      // same target, whose source plan walks the index and applies the WHERE. Nothing is chained here: a fetch of the index in
+      // front of that plan would open a cursor nobody reads, since the SubQueryStep answers from its own plan (issue #15030).
+      // The index is checked now, so an index that cannot be walked is refused the same way by every statement
+      SelectExecutionPlanner.checkIteratesOnValues(index, indexName);
+      break;
     }
     return false;
   }
@@ -271,11 +267,18 @@ public class DeleteExecutionPlanner {
       final CommandContext context,
       final FromClause fromClause,
       final WhereClause whereClause) {
-    result.chain(new SubQueryStep(SelectExecutionPlanner.createSourcePlan(fromClause, whereClause, null, sourcePlanKey, context), context, context));
+    result.chain(new SubQueryStep(SelectExecutionPlanner.createSourcePlan(fromClause, whereClause, timeout, sourcePlanKey, context), context, context));
     // #14870: a $parent sub-query of the WHERE reads the target: the records are chosen before the first one is deleted, or it
     // sees the deletes of the statement itself
     if (UpdateExecutionPlanner.holdsCorrelatedSubQuery(whereClause))
       result.chain(new MaterializeRecordsStep(context, limit != null ? limit.getPlanningValue(context) : 0));
+  }
+
+  /** The TIMEOUT clause bounds the whole statement, the scan of its source included, as it does for UPDATE (issue #14812). */
+  private void handleTimeout(final DeleteExecutionPlan result, final CommandContext context) {
+    final TimeoutStep step = StatementTimeouts.stepFor(timeout, context);
+    if (step != null)
+      result.chain(step);
   }
 
   private BooleanExpression getKeyCondition(final AndBlock andBlock) {

@@ -18,8 +18,12 @@
  */
 package com.arcadedb.server.http.handler.batch;
 
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONHeapEstimator;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.http.JsonHeapReservation;
 import com.arcadedb.server.http.handler.AbstractQueryHandler;
 import com.arcadedb.serializer.json.NonFiniteNumbers;
 
@@ -76,11 +80,16 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
   private static final String DOUBLE_MARKER = "$double";
   private static final String FLOAT_MARKER  = "$float";
 
-  private final BufferedReader reader;
-  private final BatchRecord    record;
-  private       int            lineNumber;
-  private       long           linesSkipped;
-  private       boolean        ready;
+  private final BufferedReader   reader;
+  private final BatchRecord      record;
+  private       int              lineNumber;
+  private       long             linesSkipped;
+  private       boolean          ready;
+  // The heap reserved for the large lines, created at the first one
+  private       QueryHeapTracker heap;
+  // Kept apart from the earlier ones: the record of the current line can still be held when those are written
+  private       long             currentCharge;
+  private       long             earlierCharge;
 
   public JsonlBatchRecordStream(final InputStream input) {
     this.reader = BatchInput.strictUtf8Reader(input);
@@ -134,12 +143,25 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
   }
 
   @Override
+  public void releaseEarlierRecords() {
+    if (earlierCharge > 0) {
+      heap.release(earlierCharge);
+      earlierCharge = 0;
+    }
+  }
+
+  @Override
   public void close() throws IOException {
+    if (heap != null)
+      heap.close();
     reader.close();
   }
 
   private void parseLine(final String line) {
     record.reset();
+    // The record of the previous line is no longer the current one
+    earlierCharge += currentCharge;
+    currentCharge = 0;
 
     // A JSON array is a common mistake (the format used by INSERT INTO ... CONTENT [...]).
     // Detect it early and surface the JSONL requirement instead of a confusing parse error.
@@ -152,6 +174,9 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
     if (first != '{')
       throw new MalformedBatchRecordException("Malformed JSONL at line " + lineNumber
           + ": expected a JSON object starting with '{'");
+
+    if (line.length() > JsonHeapReservation.UNCOUNTED_CHARS)
+      reserveHeap(line);
 
     final JSONObject json;
     try {
@@ -199,6 +224,16 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
       rejectReservedKey(key, value);
       record.addProperty(key, value);
     }
+  }
+
+  private void reserveHeap(final String line) {
+    if (!QueryHeapBudget.isEnabled())
+      return;
+    final long bytes = JSONHeapEstimator.estimateBytes(line);
+    if (heap == null)
+      heap = new QueryHeapTracker();
+    JsonHeapReservation.charge(heap, bytes);
+    currentCharge = bytes;
   }
 
   /**

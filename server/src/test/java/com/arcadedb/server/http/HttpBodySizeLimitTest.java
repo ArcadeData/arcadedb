@@ -81,6 +81,8 @@ class HttpBodySizeLimitTest extends BaseGraphServerTest {
       try {
         final int responseCode = connection.getResponseCode();
         assertThat(responseCode).isEqualTo(413);
+      assertThat(connection.getHeaderField("Cache-Control")).as("answered before the route, which may forbid storing its answers")
+          .isEqualTo("no-store");
 
         final String errorBody = readErrorStream(connection);
         assertThat(errorBody).contains("error");

@@ -53,6 +53,23 @@ public interface CypherStatement {
   }
 
   /**
+   * The nodes of the MATCH patterns whose dynamic labels read no row, in the order they are written: {@code (n:$($label))}. The
+   * parameters alone tell what these labels are, before the statement runs (#15593). Without the ones of the subquery bodies, which are
+   * statements of their own.
+   */
+  default List<NodePattern> getNodesWithRowIndependentLabels() {
+    return List.of();
+  }
+
+  /**
+   * Whether a node of the MATCH patterns has dynamic labels that read no row and that only the run of the statement tells: they read the
+   * clock, {@code (n:$(toString(date())))}, or a function that answers differently at each call. Without the ones of the subquery bodies.
+   */
+  default boolean hasLabelsOfTheRun() {
+    return false;
+  }
+
+  /**
    * Returns the list of MATCH clauses in this statement.
    * Defaults to an empty list for non-query (control/admin/DDL/session) statements.
    *

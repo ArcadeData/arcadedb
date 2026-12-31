@@ -127,6 +127,14 @@ public class CallClause {
     return yieldItems != null && yieldItems.isEmpty();
   }
 
+  /**
+   * A condition the procedure itself evaluates on the input row and on what it binds, the WHERE of a SEARCH: it reads names of the
+   * row as the arguments do. Null when there is none.
+   */
+  public BooleanExpression getFilter() {
+    return null;
+  }
+
   public WhereClause getYieldWhere() {
     return yieldWhere;
   }

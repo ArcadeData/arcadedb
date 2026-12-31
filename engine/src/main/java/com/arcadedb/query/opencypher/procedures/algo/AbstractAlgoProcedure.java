@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.procedures.algo;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.Bucket;
@@ -2070,6 +2071,8 @@ public abstract class AbstractAlgoProcedure implements CypherProcedure {
     }
 
     public int indexOf(final RID rid) {
+      if (rid.getBucketId() > RID.MAX_LINK_BUCKET)
+        throw DatabaseLinks.notInAlgorithms(rid);
       if (provider != null)
         return provider.getNodeId(rid);
       return ids.getGlobalId(rid);
@@ -2421,7 +2424,7 @@ public abstract class AbstractAlgoProcedure implements CypherProcedure {
       double bestWeight = Double.POSITIVE_INFINITY;
       // The edges joining the two, found from the end that stores each of them: the incoming side of a unidirectional
       // edge type is on the other end only (issue #8629), and no edge that does not reach the next vertex is loaded
-      for (final Iterator<Edge> edges = IncomingEdgeLookup.getEdgesConnectedTo((VertexInternal) from, dir, toRid,
+      for (final Iterator<Edge> edges = IncomingEdgeLookup.getEdgesConnecting(from, dir, toRid,
           edgeTypeFilter != null ? edgeTypeFilter : NO_EDGE_TYPES); edges.hasNext(); ) {
         final Edge edge = edges.next();
         try {

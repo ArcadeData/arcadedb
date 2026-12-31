@@ -22,12 +22,20 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.query.sql.parser.Identifier;
 
+import java.util.Collection;
+import java.util.Map;
+
 /**
  * Created by luigidellaquila on 03/08/16.
  */
 public class LetExpressionStep extends AbstractExecutionStep {
   private final Identifier varName;
   private final Expression expression;
+
+  // The value of the row being served, held on the budget: each row takes the place of the previous one, batch after batch
+  private OperationHeapLimit held;
+  // The value held charged, null for none: a list this row and the next one share stays charged, and is not walked again
+  private Object             heldValue;
 
   public LetExpressionStep(final Identifier varName, final Expression expression, final CommandContext context) {
     super(context);
@@ -46,6 +54,10 @@ public class LetExpressionStep extends AbstractExecutionStep {
 
     cost = 0L;
 
+    if (held == null)
+      held = OperationHeapLimit.of(context, "LET");
+    final OperationHeapLimit limit = held;
+
     return new ResultSet() {
       final ResultSet source = getPrev().syncPull(context, nRecords);
 
@@ -61,6 +73,7 @@ public class LetExpressionStep extends AbstractExecutionStep {
 
           final Result result = source.next();
           final Object value = expression.execute(result, context);
+          hold(limit, value);
           // Not every upstream Result is a ResultInternal (e.g. wrapper Results): guard the cast to avoid a
           // ClassCastException. When the row cannot carry per-row metadata, the LET value is still exposed through
           // the context variable below, so $varName keeps resolving.
@@ -77,9 +90,36 @@ public class LetExpressionStep extends AbstractExecutionStep {
 
       @Override
       public void close() {
+        letGo();
         source.close();
       }
     };
+  }
+
+  // Identity on purpose: the very same object is what is charged already
+  @SuppressWarnings("PMD.CompareObjectsWithEquals")
+  private void hold(final OperationHeapLimit limit, final Object value) {
+    if (!limit.isCharging())
+      return;
+    // A few short values are not worth accounting, as for every value an expression builds
+    final Object next = (value instanceof String || value instanceof Collection<?> || value instanceof Map<?, ?>)
+        && !ExpressionHeapLimit.isLight(value) ? value : null;
+    if (next == heldValue)
+      return;
+    limit.replace(heldValue, next);
+    heldValue = next;
+  }
+
+  private void letGo() {
+    if (held != null)
+      held.release();
+    heldValue = null;
+  }
+
+  @Override
+  public void close() {
+    letGo();
+    super.close();
   }
 
   @Override

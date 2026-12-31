@@ -20,6 +20,7 @@ package com.arcadedb.database.async;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.log.LogManager;
 
@@ -54,6 +55,8 @@ public class DatabaseAsyncCreateRecord extends DatabaseAsyncAbstractTask {
   @Override
   public void execute(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
     try {
+      if (database.getTransactionIfExists() instanceof TransactionContext tx)
+        tx.validatesOutsideTheLock();
       if (!database.createRecordNoLock(record, routeOnCreate ? null : bucket.getName(), onOkCallback == null))
         // VETOED BY A BEFORE-CREATE LISTENER: NOTHING WAS CREATED, SO THERE IS NO SUCCESS TO REPORT (issue #9974)
         return;
