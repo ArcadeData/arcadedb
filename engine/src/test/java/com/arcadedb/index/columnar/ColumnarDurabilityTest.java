@@ -515,17 +515,16 @@ class ColumnarDurabilityTest extends TestHelper {
     }
     // the replay cannot persist the recovery set: its WAL is retired, not dropped
     Files.write(recoveryFile(), "not a recovery set".getBytes(StandardCharsets.UTF_8));
+    // its temporary name is taken by a directory: no housekeeping pass of the reopened database can write the recovery set either, so none
+    // drops the replayed file ahead of the publish, which would leave it nothing to force
+    final Path blockedRecovery = recoveryFile().resolveSibling(RecoverySetFile.FILE_NAME + ColumnarStore.TMP_SUFFIX);
+    Files.createDirectories(blockedRecovery);
     final AtomicInteger forces = new AtomicInteger();
     ColumnarTransactionManagerTestAccess.onWALForce(forces::incrementAndGet);
-    // the rebuild waits until the housekeeping of the reopened database is stopped: its first pass, a second after the open, drops the
-    // replayed file, and leaves a later publish nothing to force
-    holdRebuildPermits();
     database = factory.open();
-    cancelHousekeeping();
-    assertThat(walFiles()).as("the replayed file is kept").isNotEmpty();
-    releaseRebuildPermits();
     assertEquivalent();
     assertThat(forces.get()).as("the rebuild's publish forced the replayed file").isPositive();
+    Files.delete(blockedRecovery);
   }
 
   /** Round 3 Minor 3: a dropped projection that never created its directory deletes nothing its successor created. */
