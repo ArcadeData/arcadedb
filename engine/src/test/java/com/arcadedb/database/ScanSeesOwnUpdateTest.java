@@ -28,8 +28,8 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Issue #16031: scanType() inside a transaction answers a record as this transaction updated it, as SELECT and
- * iterateType() do.
+ * Issues #16031 and #16372: scanType() and scanBucket() inside a transaction answer a record as this transaction updated it, as SELECT,
+ * iterateType() and iterateBucket() do.
  */
 class ScanSeesOwnUpdateTest extends TestHelper {
   @Override
@@ -154,6 +154,64 @@ class ScanSeesOwnUpdateTest extends TestHelper {
     database.commit();
 
     database.transaction(() -> assertThat(scanType()).containsExactly("new"));
+  }
+
+  @Test
+  void scanBucketAnswersTheUpdateOfTheTransaction() {
+    database.begin();
+    database.newDocument("T").set("k", 2).set("v", "inserted").save();
+    database.command("sql", "UPDATE T SET v = 'new'").close();
+
+    assertThat(scanBucket()).containsExactly("new", "new");
+    database.rollback();
+
+    database.transaction(() -> assertThat(scanBucket()).containsExactly("old"));
+  }
+
+  @Test
+  void scanBucketDoesNotAnswerARecordDeletedInTheTransaction() {
+    database.begin();
+    database.command("sql", "UPDATE T SET v = 'new' WHERE k = 1").close();
+    database.command("sql", "DELETE FROM T WHERE k = 1").close();
+
+    assertThat(scanBucket()).isEmpty();
+    database.rollback();
+
+    database.transaction(() -> assertThat(scanBucket()).containsExactly("old"));
+  }
+
+  @Test
+  void scanBucketOutsideATransaction() {
+    assertThat(database.isTransactionActive()).isFalse();
+    assertThat(scanBucket()).containsExactly("old");
+  }
+
+  @Test
+  void truncateBucketAfterAnUpdateOfTheIndexedProperty() {
+    database.begin();
+    database.command("sql", "UPDATE T SET k = 5 WHERE k = 1").close();
+    database.command("sql", "TRUNCATE BUCKET " + bucketName()).close();
+    database.commit();
+
+    database.transaction(() -> assertThat(scanBucket()).isEmpty());
+    // neither key may be left in the unique index
+    database.transaction(() -> {
+      database.newDocument("T").set("k", 1).save();
+      database.newDocument("T").set("k", 5).save();
+    });
+    try (final ResultSet result = database.query("sql", "SELECT FROM T WHERE k IN [1, 5]")) {
+      assertThat(result.stream().count()).isEqualTo(2);
+    }
+  }
+
+  private String bucketName() {
+    return database.getSchema().getType("T").getBuckets(false).getFirst().getName();
+  }
+
+  private List<String> scanBucket() {
+    final List<String> values = new ArrayList<>();
+    database.scanBucket(bucketName(), r -> values.add(r.asDocument().getString("v")));
+    return values;
   }
 
   private List<String> scanType() {
