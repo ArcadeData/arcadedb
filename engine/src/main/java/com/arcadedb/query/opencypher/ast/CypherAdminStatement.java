@@ -18,7 +18,11 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.query.OperationType;
+import com.arcadedb.utility.CollectionUtils;
+
 import java.util.List;
+import java.util.Set;
 
 /**
  * AST node for Cypher admin statements: user management, executed directly against the security manager,
@@ -116,7 +120,7 @@ public class CypherAdminStatement implements CypherStatement {
 
   /**
    * True for {@code SHOW/TERMINATE TRANSACTIONS}: they read and write no data, and each server lists and stops its own
-   * statements, so an HA replica runs them itself rather than forwarding it to the leader - the same rule the HTTP
+   * statements, so an HA replica runs them itself rather than forwarding them to the leader - the same rule the HTTP
    * {@code list queries} / {@code terminate query} commands follow.
    * <p>
    * {@code SHOW SETTINGS} reads the server's configuration and writes no data either, so it follows the same rule.
@@ -124,6 +128,16 @@ public class CypherAdminStatement implements CypherStatement {
   @Override
   public boolean isReadOnly() {
     return isTransactionsCommand() || isSettingsCommand();
+  }
+
+  /**
+   * Every one of them is an administration operation, the read-only {@code SHOW/TERMINATE TRANSACTIONS} included, except
+   * {@code SHOW SETTINGS}: it reads the server's configuration and writes no data, so it is a READ, and a client that only reads
+   * the server's settings does not need the administrative permission.
+   */
+  @Override
+  public Set<OperationType> getOperationTypes() {
+    return CollectionUtils.singletonSet(isSettingsCommand() ? OperationType.READ : OperationType.ADMIN);
   }
 
   // All structural query accessors (getMatchClauses, getReturnClause, hasCreate, ...) inherit the

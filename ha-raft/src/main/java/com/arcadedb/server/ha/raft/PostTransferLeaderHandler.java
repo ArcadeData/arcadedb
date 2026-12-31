@@ -101,6 +101,8 @@ public class PostTransferLeaderHandler extends AbstractServerHttpHandler {
       raftHAServer.transferLeadership(peerId, timeoutMs);
     } catch (final NotTheLeaderRefusalException e) {
       return ClusterLeadershipResponses.notTheLeader(e);
+    } catch (final LeadershipTransferTargetUnreachableException e) {
+      return ClusterLeadershipResponses.transferTargetUnreachable(e);
     }
     return new ExecutionResponse(200, new JSONObject().put("result", "Leadership transferred to " + peerId)
         .put("leaderId", peerId).toString());

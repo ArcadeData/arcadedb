@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
@@ -30,6 +31,7 @@ import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.LightEdge;
+import com.arcadedb.graph.LinkedVertex;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableLightEdge;
 import com.arcadedb.graph.Vertex;
@@ -123,19 +125,19 @@ public class CreateEdgesStep extends AbstractExecutionStep {
           if (currentTo == null)
             throw new CommandExecutionException("Invalid TO vertex for edge");
 
+          if (currentFrom instanceof LinkedVertex)
+            throw DatabaseLinks.readOnly("Creating an edge from", currentFrom.getIdentity());
+
           if (ifNotExists) {
-            if (context.getDatabase().getGraphEngine()
-                .isVertexConnectedTo((VertexInternal) currentFrom, currentTo, Vertex.DIRECTION.OUT, targetClass.getStringValue())) {
-
-              for (Edge existingEdge : context.getDatabase().getGraphEngine()
-                  .getEdges((VertexInternal) currentFrom, Vertex.DIRECTION.OUT, targetClass.getStringValue())) {
-
-                if (existingEdge.getIn().equals(currentTo)) {
-                  currentTo = null;
-                  currentBatch++;
-                  return new UpdatableResult(existingEdgeAsResult(existingEdge));
-                }
-              }
+            // getEdgesConnectedTo reads the edge list of the FROM vertex this transaction holds: currentFrom was loaded before the
+            // edges this statement created for the previous TO vertices, and when the first of them created the vertex's first
+            // edge-list chunk, currentFrom still has no OUT head and would hide it, so a repeated TO got a second edge (#14809)
+            final Iterator<Edge> existingEdges = context.getDatabase().getGraphEngine()
+                .getEdgesConnectedTo((VertexInternal) currentFrom, Vertex.DIRECTION.OUT, currentTo, targetClass.getStringValue());
+            if (existingEdges.hasNext()) {
+              currentTo = null;
+              currentBatch++;
+              return new UpdatableResult(existingEdgeAsResult(existingEdges.next()));
             }
           }
 
@@ -159,8 +161,7 @@ public class CreateEdgesStep extends AbstractExecutionStep {
               // The type says the edge lives inside the two vertices. The rest of the pipeline still works:
               // SaveElementStep's save() is a no-op on a record-less RID, and ConnectEdgeStep does the linking.
               if (properties != null && properties.length > 0)
-                throw new CommandExecutionException("Edge type '" + edgeType.getName()
-                    + "' is declared LIGHTWEIGHT, so its edges cannot have properties");
+                throw GraphEngine.lightweightEdgeCannotHaveProperties(edgeType.getName());
 
               context.getDatabase().getGraphEngine()
                   .checkLightEdgeUniqueness((VertexInternal) currentFrom, edgeType, currentTo.getIdentity());

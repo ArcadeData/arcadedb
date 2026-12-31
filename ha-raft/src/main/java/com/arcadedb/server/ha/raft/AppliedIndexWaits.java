@@ -21,6 +21,7 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.server.http.RetryLaterException;
 import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -29,6 +30,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
+import org.apache.ratis.client.RaftClient;
 import org.apache.ratis.protocol.Message;
 import org.apache.ratis.protocol.RaftClientReply;
 import org.apache.ratis.protocol.exceptions.NotLeaderException;
@@ -53,6 +55,9 @@ final class AppliedIndexWaits {
   // is not enforced by the compiler. This bound caps the cost of a future missed notification at this
   // interval instead of the full quorumTimeout.
   private static final long                  APPLY_WAIT_RECHECK_INTERVAL_MS = 1000L;
+
+  /** {@code deadlineNanos} of a ReadIndex that has no budget of its own. */
+  private static final long                  NO_DEADLINE                    = Long.MIN_VALUE;
 
   // Bumped on every Raft configuration change this node observes (issue #9606): a consistent read waiting in
   // awaitAppliedIndex() asks whether this node is still a member only when it moved, or once per recheck interval
@@ -301,13 +306,25 @@ final class AppliedIndexWaits {
    *                           a {@link ReplicationException} is thrown with leader info
    */
   public long fetchReadIndex(final boolean expectSelfIsLeader) {
+    final RaftClient client = ha.raftClient;
+    if (client == null)
+      throw notStartedYet();
     try {
-      return readIndexOf(ha.raftClient.io().sendReadOnly(Message.EMPTY), expectSelfIsLeader);
+      return readIndexOf(client.io().sendReadOnly(Message.EMPTY), expectSelfIsLeader, NO_DEADLINE);
     } catch (final ReplicationException e) {
       throw e;
     } catch (final IOException e) {
       throw new ReplicationException("ReadIndex RPC failed: " + e.getMessage(), e);
     }
+  }
+
+  /**
+   * The refusal of a read that needs the ReadIndex while the Raft client of this node is not started yet: retryable (HTTP 503 with a
+   * Retry-After), as the read gate of the HTTP layer answers the same window. Only this condition: the other failures of a ReadIndex
+   * keep being a {@link ReplicationException}.
+   */
+  private static RetryLaterException notStartedYet() {
+    return new RetryLaterException("ReadIndex unavailable: the Raft client of this node is not started yet", 1L);
   }
 
   /**
@@ -317,9 +334,13 @@ final class AppliedIndexWaits {
    * client back, and it is cancelled when the wait gives up.
    */
   public long fetchReadIndex(final boolean expectSelfIsLeader, final long timeoutMs) {
-    final CompletableFuture<RaftClientReply> request = ha.raftClient.async().sendReadOnlyUnordered(Message.EMPTY);
+    final RaftClient client = ha.raftClient;
+    if (client == null)
+      throw notStartedYet();
+    final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMs));
+    final CompletableFuture<RaftClientReply> request = client.async().sendReadOnlyUnordered(Message.EMPTY);
     try {
-      return readIndexOf(request.get(Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS), expectSelfIsLeader);
+      return readIndexOf(request.get(Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS), expectSelfIsLeader, deadlineNanos);
     } catch (final TimeoutException e) {
       request.cancel(true);
       throw new ReplicationException("ReadIndex gave up after " + timeoutMs + "ms: no leader answered");
@@ -332,9 +353,9 @@ final class AppliedIndexWaits {
     }
   }
 
-  private long readIndexOf(final RaftClientReply reply, final boolean expectSelfIsLeader) {
+  private long readIndexOf(final RaftClientReply reply, final boolean expectSelfIsLeader, final long deadlineNanos) {
     if (reply.isSuccess())
-      return extractLeaderCommitIndex(reply);
+      return extractLeaderCommitIndex(reply, deadlineNanos);
 
     final NotLeaderException nle = reply.getNotLeaderException();
     if (nle != null) {
@@ -355,14 +376,21 @@ final class AppliedIndexWaits {
    * {@code CommitInfoProto} list. See {@link #fetchReadIndex(boolean)} for why we cannot use
    * {@link RaftClientReply#getLogIndex()} on a read reply (it is always {@code 0} in Ratis 3.2.x).
    *
+   * @param deadlineNanos the {@link System#nanoTime()} the caller's budget ends at, or {@link #NO_DEADLINE}: the figure is
+   *                      checked against the replier's log (issue #15393), which can cost a call to it, and a budget that is
+   *                      already spent leaves the figure as it is, so the check never starts a call the caller has no time for
    * @throws ReplicationException if the reply does not carry a commit index for its own server,
    *                              which must NOT be silently treated as index 0 (that would
    *                              re-introduce the stale-read bug).
    */
-  private long extractLeaderCommitIndex(final RaftClientReply reply) {
+  private long extractLeaderCommitIndex(final RaftClientReply reply, final long deadlineNanos) {
     final long commitIndex = RaftHAServer.reportedCommitIndexOf(reply.getCommitInfos(), reply.getServerId());
-    if (commitIndex != RaftHAServer.NO_COMMIT_INFO)
-      return commitIndex;
+    if (commitIndex != RaftHAServer.NO_COMMIT_INFO) {
+      // The figure comes from a cache that never decreases: held to what the replier's log has committed (issue #15393)
+      final long remainingMs = deadlineNanos == NO_DEADLINE ? Long.MAX_VALUE
+          : TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+      return ha.boundReadIndex(commitIndex, reply.getServerId(), remainingMs);
+    }
     // The read succeeded but the leader's commit index is missing from the reply. We cannot
     // prove linearizability, so fail loudly rather than serve a possibly-stale read.
     throw new ReplicationException(

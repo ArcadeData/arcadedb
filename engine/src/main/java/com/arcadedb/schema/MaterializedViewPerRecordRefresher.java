@@ -26,6 +26,7 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.Projection;
@@ -84,7 +85,7 @@ final class MaterializedViewPerRecordRefresher {
    * the listener fires for the subtypes of the source too, which {@code INSTANCEOF} accepts.
    */
   static String buildDerivedQuery(final Database database, final String query, final boolean forRidList) {
-    final Statement parsed = ((DatabaseInternal) database).getStatementCache().get(query);
+    final Statement parsed = StatementLengthLimit.allowing(query, () -> ((DatabaseInternal) database).getStatementCache().get(query));
     if (!(parsed instanceof SelectStatement select))
       throw new SchemaException("The defining query of a per-record materialized view is not a SELECT: " + query);
 
@@ -115,7 +116,9 @@ final class MaterializedViewPerRecordRefresher {
       if (select.getWhereClause() != null)
         shape.append('(').append(select.getWhereClause()).append(") AND ");
       shape.append("@this INSTANCEOF '").append(sourceType.replace("\\", "\\\\").replace("'", "\\'")).append('\'');
-      final SelectStatement ridListShape = (SelectStatement) ((DatabaseInternal) database).getStatementCache().get(shape.toString());
+      final String shapeText = shape.toString();
+      final SelectStatement ridListShape = (SelectStatement) StatementLengthLimit.allowing(shapeText,
+          () -> ((DatabaseInternal) database).getStatementCache().get(shapeText));
       derived.setTarget(ridListShape.getTarget().copy());
       derived.setWhereClause(ridListShape.getWhereClause().copy());
     }
@@ -163,7 +166,7 @@ final class MaterializedViewPerRecordRefresher {
         // the greatest source this pass created a row for: a source past it cannot have one yet
         int createdBucket = Integer.MIN_VALUE;
         long createdPosition = Long.MIN_VALUE;
-        try (final ResultSet rs = database.query("sql", derivedQuery)) {
+        try (final ResultSet rs = StatementLengthLimit.query(database, "sql", derivedQuery, null)) {
           while (rs.hasNext()) {
             final Result row = rs.next();
             final RID source = sourceOf(row.getProperty(SOURCE_RID));
@@ -222,7 +225,7 @@ final class MaterializedViewPerRecordRefresher {
     try (final BackingTypeWriteScope ignored = BackingTypeWriteScope.open(view)) {
       database.transaction(() -> {
         final RecordIdentities produced = new RecordIdentities(rids.size());
-        try (final ResultSet rs = database.query("sql", derivedQuery, parameters)) {
+        try (final ResultSet rs = StatementLengthLimit.query(database, "sql", derivedQuery, parameters)) {
           while (rs.hasNext()) {
             final Result row = rs.next();
             final RID source = sourceOf(row.getProperty(SOURCE_RID));

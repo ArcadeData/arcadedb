@@ -22,6 +22,7 @@
 //   issue-classify-apply.js   labels and triage level for a newly opened issue
 //   issue-collect-related.js  which issues may be consolidated
 //   issue-merge-related.js    turning a proposed grouping into an umbrella issue
+//   issue-classify-select.js  which issues one ten-minute classify-issue.yml run works
 //
 // All three act on what a model returned after reading untrusted issue text, and the guards
 // that keep that safe - the label whitelist, the candidate whitelist, the single-level rule,
@@ -845,11 +846,137 @@ const loaderCases = () => {
   fs.rmSync(sandbox, { recursive: true, force: true });
 };
 
+
+// --------------------------------------------------------------------------------------------
+// issue-classify-select.js and the classifier step
+// --------------------------------------------------------------------------------------------
+
+const HOUR = 3600 * 1000;
+const hoursAgo = (h) => new Date(Date.now() - h * HOUR).toISOString();
+const issueOf = (number, opts = {}) => ({
+  number,
+  created_at: opts.created ?? hoursAgo(opts.age ?? 1),
+  user: { login: opts.login ?? "reporter", type: opts.type ?? "User" },
+  labels: (opts.labels ?? []).map((name) => ({ name })),
+  ...(opts.pr ? { pull_request: {} } : {}),
+});
+
+const runSelect = async (env, { issues = [], runs = [], events = [], runId = 900 } = {}) => {
+  for (const k of ["EVENT_NAME", "ISSUE_NUMBER", "LOOKBACK_HOURS"]) delete process.env[k];
+  Object.assign(process.env, env);
+  const { log, core } = recorder();
+  const asked = {};
+  const github = {
+    paginate: async (fn, params) => {
+      asked[fn.id] = params;
+      return fn.id === "listForRepo" ? issues : events;
+    },
+    rest: {
+      issues: { listForRepo: Object.assign(() => {}, { id: "listForRepo" }), listEventsForRepo: Object.assign(() => {}, { id: "listEventsForRepo" }) },
+      actions: { listWorkflowRuns: async (params) => { asked.listWorkflowRuns = params; return { data: { workflow_runs: runs } }; } },
+    },
+  };
+  const ctx = { repo: { owner: "ArcadeData", repo: "arcadedb" }, runId };
+  delete require.cache[require.resolve(path.join(SCRIPTS, "issue-classify-select.js"))];
+  await require(path.join(SCRIPTS, "issue-classify-select.js"))({ github, context: ctx, core });
+  return {
+    classify: JSON.parse(outputOf(log, "classify")),
+    sponsor: JSON.parse(outputOf(log, "sponsor")),
+    asked,
+    audit: auditOf(log).join(" "),
+  };
+};
+
+const selectCases = async () => {
+  console.log("issue-classify-select.js");
+
+  // A dispatch with an issue number is that one issue, for both jobs, exactly as before.
+  let r = await runSelect({ EVENT_NAME: "workflow_dispatch", ISSUE_NUMBER: "77" });
+  check("a dispatch with an issue works that issue", [r.classify, r.sponsor], [[77], [77]]);
+  r = await runSelect({ EVENT_NAME: "workflow_dispatch", ISSUE_NUMBER: "7; rm -rf ~" });
+  check("an issue number that is not a number is refused", [r.classify, r.sponsor], [[], []]);
+
+  // The batch: human, open, not a PR, no triage level yet, oldest first, capped.
+  const issues = [
+    issueOf(10, { age: 3 }),
+    issueOf(11, { age: 2, labels: ["severity:minor"] }),
+    issueOf(12, { age: 2, pr: true }),
+    issueOf(13, { age: 2, type: "Bot", login: "dependabot[bot]" }),
+    issueOf(14, { age: 30 }),
+    issueOf(15, { age: 1, labels: ["bug"] }),
+  ];
+  r = await runSelect({ EVENT_NAME: "schedule" }, { issues });
+  check("classifies the human issues with no level, oldest first", r.classify, [10, 15]);
+  check("not a PR, a bot, an issue that has a level or one older than the lookback", r.classify.some((n) => [11, 12, 13, 14].includes(n)), false);
+
+  const many = Array.from({ length: 45 }, (_, i) => issueOf(100 + i, { age: 20 - i * 0.4 }));
+  r = await runSelect({ EVENT_NAME: "schedule" }, { issues: many });
+  check("at most 30 per run", r.classify.length, 30);
+  check("the oldest first, so nothing is skipped for ever", r.classify[0], 100);
+  check("the leftover is the newest, picked by the next run", r.classify.includes(144), false);
+
+  // The sponsor check looks at what arrived since the last successful run, not at the cap.
+  const watermark = hoursAgo(0.5);
+  const runs = [
+    { id: 900, run_started_at: hoursAgo(0.01) },
+    { id: 899, run_started_at: watermark },
+    { id: 898, run_started_at: hoursAgo(5) },
+  ];
+  const fresh = [issueOf(20, { age: 0.2 }), issueOf(21, { age: 0.4 }), issueOf(22, { age: 0.9 }), issueOf(23, { age: 0.1, type: "Bot", login: "x[bot]" })];
+  const events = [
+    { event: "reopened", created_at: hoursAgo(0.3), issue: { number: 22 } },
+    { event: "reopened", created_at: hoursAgo(0.2), issue: { number: 5 } },
+    { event: "reopened", created_at: hoursAgo(2), issue: { number: 6 } },
+    { event: "closed", created_at: hoursAgo(0.1), issue: { number: 7 } },
+  ];
+  r = await runSelect({ EVENT_NAME: "schedule" }, { issues: fresh, runs, events });
+  check("the sponsor list is what arrived or reopened since the previous successful run", r.sponsor, [5, 20, 21, 22]);
+  check("a bot's issue is left to the sponsor job's own filter, not listed", r.sponsor.includes(23), false);
+  check("the run in progress is not taken for the previous one", r.asked.listWorkflowRuns.status, "success");
+  check("it asks for this workflow's runs", r.asked.listWorkflowRuns.workflow_id, "classify-issue.yml");
+
+  // No earlier successful run: a short fallback window rather than the whole history.
+  r = await runSelect({ EVENT_NAME: "schedule" }, { issues: [issueOf(30, { age: 1 }), issueOf(31, { age: 3 })], runs: [{ id: 900, run_started_at: hoursAgo(0.01) }] });
+  check("without a previous run the sponsor window is two hours", r.sponsor, [30]);
+
+  r = await runSelect({ EVENT_NAME: "schedule" }, { issues: [] });
+  check("nothing new lists nothing", [r.classify, r.sponsor], [[], []]);
+  check("and the audit says what it looked at", r.audit.includes("classify=-") && r.audit.includes("sponsor=-"), true);
+
+  r = await runSelect({ EVENT_NAME: "workflow_dispatch", LOOKBACK_HOURS: "72" }, { issues: [issueOf(40, { age: 60 })] });
+  check("a manual catch-up can widen the lookback", r.classify, [40]);
+  r = await runSelect({ EVENT_NAME: "workflow_dispatch", LOOKBACK_HOURS: "99999" }, { issues: [issueOf(41, { age: 500 })] });
+  check("but not beyond a week", r.classify, []);
+};
+
+const writeExec = (name, reply) => {
+  const file = path.join(tmp, name);
+  fs.writeFileSync(file, JSON.stringify([{ type: "result", result: reply }]));
+  return file;
+};
+
+const workflowCases = () => {
+  console.log("classify-issue.yml: the classifier step");
+  const text = fs.readFileSync(path.join(SCRIPTS, "..", "workflows", "classify-issue.yml"), "utf8");
+  const models = [...text.matchAll(/^\s+claude_args: .*--model (\S+)/gm)].map((m) => m[1]);
+  check("one model call per issue, on Haiku", models, ["claude-haiku-5-5"]);
+  // `gh label list` returns 30 labels unless told otherwise, which hides most of the area labels.
+  check("the labels are listed past gh's default of 30", text.match(/`gh label list[^`]*`/g), ["`gh label list --limit 500`"]);
+  check("a type label is asked for", /`bug`,\s+`enhancement`\s+or\s+`question`/.test(text), true);
+  check("and so are the area labels", /every area label/.test(text), true);
+  // The model reads the issue through a sandboxed shell, which ubuntu-slim could not run: every issue came out
+  // as severity:minor with no labels.
+  const job = text.slice(text.indexOf("\n  classify-issue:\n"));
+  check("the classifier runs on a full runner", /^ {4}runs-on: (\S+)/m.exec(job)?.[1], "ubuntu-latest");
+};
+
 (async () => {
   loaderCases();
   await classifyCases();
   await collectCases();
   await mergeCases();
+  await selectCases();
+  workflowCases();
   process.chdir(os.tmpdir());
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log(`\n${checks} checks, ${failures} failed`);

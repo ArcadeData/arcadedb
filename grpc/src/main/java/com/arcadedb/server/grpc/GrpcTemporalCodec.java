@@ -34,6 +34,7 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.Calendar;
 import java.util.Date;
 import java.util.logging.Level;
 
@@ -45,8 +46,8 @@ import java.util.logging.Level;
  * <p>
  * Two shapes travel:
  * <ul>
- *   <li>An instant - {@link Date}, {@link Instant}, {@link LocalDateTime} (UTC-anchored) and {@link LocalDate} (start of day
- *   at UTC) - as a proto {@link Timestamp} tagged {@value #DATETIME} or {@value #DATE} (issues #4149, #5045).</li>
+ *   <li>An instant - {@link Date}, {@link Calendar} (issue #13937), {@link Instant}, {@link LocalDateTime} (UTC-anchored) and
+ *   {@link LocalDate} (start of day at UTC) - as a proto {@link Timestamp} tagged {@value #DATETIME} or {@value #DATE} (issues #4149, #5045).</li>
  *   <li>A value that holds more than an instant - a {@link ZonedDateTime}, an {@link OffsetTime}, a {@link LocalTime} - as
  *   its ISO text tagged {@value #ZONED_DATETIME}, {@value #OFFSET_TIME} or {@value #LOCAL_TIME}. A {@code ZONED_DATETIME}
  *   compares by instant, then offset, then zone id, so a bare instant cannot be written back as a predicate that matches the
@@ -86,6 +87,12 @@ public final class GrpcTemporalCodec {
     final Object o = CypherTemporalValue.toJavaTime(value);
     if (o instanceof Date v)
       return timestamp(Math.floorDiv(v.getTime(), 1000L), (int) (Math.floorMod(v.getTime(), 1000L) * 1_000_000L), DATETIME);
+    if (o instanceof Calendar c) {
+      // The DATETIME the engine stores a Calendar as: its instant, whatever its zone. Without this arm the caller's fallback sent the
+      // "GregorianCalendar[time=...]" debug text of it as a string (issue #13937)
+      final long millis = c.getTimeInMillis();
+      return timestamp(Math.floorDiv(millis, 1000L), (int) (Math.floorMod(millis, 1000L) * 1_000_000L), DATETIME);
+    }
     if (o instanceof LocalDate ld)
       return timestamp(ld.toEpochDay() * 86_400L, 0, DATE);
     if (o instanceof LocalDateTime ldt)

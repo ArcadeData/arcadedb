@@ -41,6 +41,9 @@ public class TriggerImpl implements Trigger, TypeNameDependant {
   private volatile String actionCode;
   // the types the SQL body names, read off the body they were parsed from and parsed again only when the body changes
   private volatile SQLTriggerBodyTypes bodyTypes;
+  // Who created it: the body of a SQL trigger runs with the permissions of this user. Null when no user was bound, or for one stored by
+  // a version that did not record it. Volatile like the fields above: the listener reads it at every event
+  private volatile String creator;
 
   public TriggerImpl(final String name, final TriggerTiming timing, final TriggerEvent event,
                      final String typeName, final ActionType actionType, final String actionCode) {
@@ -169,6 +172,16 @@ public class TriggerImpl implements Trigger, TypeNameDependant {
   }
 
   @Override
+  public String getCreator() {
+    return creator;
+  }
+
+  /** Not public: the schema sets it, to the user who creates or imports the trigger. */
+  void setCreator(final String creator) {
+    this.creator = creator;
+  }
+
+  @Override
   public JSONObject toJSON() {
     final JSONObject json = new JSONObject();
     json.put("name", name);
@@ -177,6 +190,8 @@ public class TriggerImpl implements Trigger, TypeNameDependant {
     json.put("typeName", typeName);
     json.put("actionType", actionType.name());
     json.put("actionCode", actionCode);
+    if (creator != null)
+      json.put("creator", creator);
     return json;
   }
 
@@ -184,7 +199,7 @@ public class TriggerImpl implements Trigger, TypeNameDependant {
    * Create a TriggerImpl from JSON representation.
    */
   public static TriggerImpl fromJSON(final JSONObject json) {
-    return new TriggerImpl(
+    final TriggerImpl trigger = new TriggerImpl(
         json.getString("name"),
         TriggerTiming.valueOf(json.getString("timing")),
         TriggerEvent.valueOf(json.getString("event")),
@@ -192,6 +207,8 @@ public class TriggerImpl implements Trigger, TypeNameDependant {
         ActionType.valueOf(json.getString("actionType")),
         json.getString("actionCode")
     );
+    trigger.creator = json.getString("creator", null);
+    return trigger;
   }
 
   @Override

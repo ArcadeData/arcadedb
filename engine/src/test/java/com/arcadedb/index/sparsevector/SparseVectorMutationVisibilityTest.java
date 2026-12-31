@@ -1358,8 +1358,10 @@ class SparseVectorMutationVisibilityTest {
     void buildRefusesARowWhoseDimensionIsNotAWholeNumber() {
       final RID rid = storeRawRow("Frac", "frac", List.of(0, 2.5));
 
+      // The index builder wraps every failure; the reason under it is the caller's data, refused as such (issue #14526)
       assertThatThrownBy(() -> createIndex("Frac"))
           .isInstanceOf(IndexException.class)
+          .hasRootCauseInstanceOf(IllegalArgumentException.class)
           .hasMessageContaining(rid.toString())
           .hasMessageContaining("'tokens'")
           .hasMessageContaining("'2.5'");
@@ -1372,6 +1374,7 @@ class SparseVectorMutationVisibilityTest {
 
       assertThatThrownBy(() -> createIndex("Wide"))
           .isInstanceOf(IndexException.class)
+          .hasRootCauseInstanceOf(IllegalArgumentException.class)
           .hasMessageContaining("'5000000000'");
     }
 
@@ -1393,7 +1396,7 @@ class SparseVectorMutationVisibilityTest {
 
       database.transaction(() -> assertThatThrownBy(
           () -> index.put(new Object[] { List.of(0, 2.5), List.of(0.5f, 0.9f) }, new RID[] { rid }))
-          .isInstanceOf(IndexException.class)
+          .isInstanceOf(IllegalArgumentException.class)
           .hasMessageContaining(rid.toString()));
     }
 

@@ -77,6 +77,20 @@ public class RWLockContext {
     return rl;
   }
 
+  /**
+   * Takes the shared lock only if no other thread holds the exclusive one at this moment, and never waits: for a caller that holds
+   * something a writer may be waiting for. It goes ahead of a writer that is still waiting. Released by {@link #releaseReadLock()}.
+   */
+  protected boolean tryReadLock() {
+    return !enableLocking || stripes[(int) Thread.currentThread().threadId() & stripeMask].readLock().tryLock();
+  }
+
+  /** Releases what {@link #tryReadLock()} took, on the same thread. */
+  protected void releaseReadLock() {
+    if (enableLocking)
+      stripes[(int) Thread.currentThread().threadId() & stripeMask].readLock().unlock();
+  }
+
   protected void readUnlock(final ReentrantReadWriteLock.ReadLock rl) {
     if (rl != null)
       rl.unlock();
@@ -157,6 +171,12 @@ public class RWLockContext {
     } finally {
       writeUnlock(wl);
     }
+  }
+
+  /** Whether the calling thread holds the exclusive lock. {@code true} too while locking is disabled: nothing excludes anybody then. */
+  public boolean isWriteLockedByCurrentThread() {
+    // A WRITER HOLDS EVERY STRIPE, SO ANY OF THEM ANSWERS
+    return !enableLocking || stripes[0].isWriteLockedByCurrentThread();
   }
 
   protected void setLockingEnabled(final boolean enabled) {

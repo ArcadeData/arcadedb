@@ -46,6 +46,7 @@ import com.arcadedb.server.grpc.DeleteGroupRequest;
 import com.arcadedb.server.grpc.DeleteUserRequest;
 import com.arcadedb.server.grpc.DisconnectClusterRequest;
 import com.arcadedb.server.grpc.DropDatabaseRequest;
+import com.arcadedb.server.grpc.ExportSecurityRequest;
 import com.arcadedb.server.grpc.GetBackupConfigRequest;
 import com.arcadedb.server.grpc.GetBackupConfigResponse;
 import com.arcadedb.server.grpc.GetProgressRequest;
@@ -54,6 +55,8 @@ import com.arcadedb.server.grpc.GetServerEventsResponse;
 import com.arcadedb.server.grpc.HealthRequest;
 import com.arcadedb.server.grpc.ImportDatabaseRequest;
 import com.arcadedb.server.grpc.ImportProgress;
+import com.arcadedb.server.grpc.ImportSecurityRequest;
+import com.arcadedb.server.grpc.ImportSecurityResponse;
 import com.arcadedb.server.grpc.ListApiTokensRequest;
 import com.arcadedb.server.grpc.ListBackupsRequest;
 import com.arcadedb.server.grpc.ListDatabasesRequest;
@@ -737,6 +740,44 @@ public class RemoteGrpcServer implements AutoCloseable {
   public void deleteApiToken(final String tokenHash) {
     callWrite("delete api token", stub -> stub.deleteApiToken(DeleteApiTokenRequest.newBuilder()
         .setCredentials(buildCredentials()).setTokenHash(tokenHash).build()));
+  }
+
+  /**
+   * The users, groups and API tokens of the server as one document (root only, leader only, issue #15716). A database backup
+   * does not contain them. The document carries the password hashes, so it is a secret: like {@link #createApiToken}, this call
+   * is refused over a plaintext channel to a non-loopback host, and the server refuses a transport that does not protect it.
+   */
+  public JSONObject exportSecurity() {
+    return new JSONObject(call("export security", stub -> stub.exportSecurity(
+        ExportSecurityRequest.newBuilder().setCredentials(buildCredentials()).build())).getDocumentJson());
+  }
+
+  /**
+   * Installs a document {@link #exportSecurity()} returned (root only, leader only, issue #15716). A document that cannot be
+   * imported is refused with every reason, and changes nothing. An import the server could not complete raises a
+   * {@link NeedRetryException} whose message names what is in force: running the same import again is safe. A merge that the
+   * server's own groups cannot take, because their entry of a database of the document is not a JSON object, raises a
+   * {@link RemoteException} instead: nothing was changed, and the message names the databases to correct on the server.
+   * <p>
+   * A document over 1 MiB is refused by the request limit of the gRPC admin service: {@code RemoteServer} imports it.
+   *
+   * @param mode        {@code merge}: an imported entry wins over the one with the same name, the others stay. {@code replace}:
+   *                    only the imported entries stay, plus {@code root}
+   * @param includeRoot whether {@code root} is imported too, instead of being left as it is
+   *
+   * @return how many {@code users}, {@code groups} and {@code apiTokens} were imported
+   */
+  public JSONObject importSecurity(final JSONObject document, final String mode, final boolean includeRoot) {
+    if (document == null)
+      throw new IllegalArgumentException("Security document is required");
+    if (mode == null || mode.isBlank())
+      throw new IllegalArgumentException("Import mode is required");
+
+    final ImportSecurityRequest request = ImportSecurityRequest.newBuilder().setCredentials(buildCredentials())
+        .setDocumentJson(document.toString()).setMode(mode).setIncludeRoot(includeRoot).build();
+    final ImportSecurityResponse response = callWrite("import security", stub -> stub.importSecurity(request));
+    return new JSONObject().put("users", response.getUsers()).put("groups", response.getGroups())
+        .put("apiTokens", response.getApiTokens());
   }
 
   public GetBackupConfigResponse getBackupConfig() {

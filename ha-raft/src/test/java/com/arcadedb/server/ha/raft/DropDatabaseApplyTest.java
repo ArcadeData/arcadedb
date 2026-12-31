@@ -30,7 +30,10 @@ import com.arcadedb.server.CallLog;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.TestServerHelper;
 import com.arcadedb.server.backup.BackupCoordinator;
+import com.arcadedb.server.monitor.MicrometerQueryMetricsRecorder;
 import com.arcadedb.utility.FileUtils;
+import io.micrometer.core.instrument.Metrics;
+import io.micrometer.core.instrument.Timer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -45,6 +48,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -425,6 +429,35 @@ class DropDatabaseApplyTest {
     }
 
     /**
+     * Issue #15083: the meters tagged with the name of a database were never removed, so a node listed every database it ever
+     * had in each scrape. The apply of a replicated drop removes them, on every node. A deregistration alone does not: the
+     * snapshot installer deregisters a database it opens again under the same name, and its histograms must not be reset.
+     */
+    @Test
+    void aDropTakesTheMetricSeriesOfTheDatabaseWithItAndADeregistrationDoesNot() {
+      final ArcadeStateMachine sm = start();
+      try {
+        new MicrometerQueryMetricsRecorder(server).record("drop15083", DB_NAME, "sql", "query", 1_000L);
+        assertThat(querySeriesOfTheDatabase()).as("precondition: the database has a series").hasSize(1);
+
+        closeDatabaseLikeTheVerb();
+        assertThat(querySeriesOfTheDatabase()).as("deregistered, and still a database of this node: its series stay").hasSize(1);
+
+        applyDrop(sm, DB_NAME);
+
+        assertThat(Files.exists(databaseDirectory)).as("the dropped database's directory must be gone").isFalse();
+        assertThat(querySeriesOfTheDatabase()).as("the series go with the dropped database").isEmpty();
+      } finally {
+        MicrometerQueryMetricsRecorder.invalidateTimerCache();
+        new ArrayList<>(querySeriesOfTheDatabase()).forEach(Metrics.globalRegistry::remove);
+      }
+    }
+
+    private Collection<Timer> querySeriesOfTheDatabase() {
+      return Metrics.globalRegistry.find("arcadedb.query.duration").tag("protocol", "drop15083").tag("db", DB_NAME).timers();
+    }
+
+    /**
      * Issue #11739: {@code close database} also marks the database as closed on purpose, which keeps it a database of this
      * server (it exists, and its name is taken) while it is not registered. The drop ends that close, as a drop of an open
      * database does through {@code removeDatabase}: the apply that removed the files of a closed one left the mark, so
@@ -772,6 +805,42 @@ class DropDatabaseApplyTest {
           .hasCauseInstanceOf(ReplicationException.class);
 
       assertThat(raft.calls("waitForAppliedIndex")).isEmpty();
+    }
+
+    /** The entry IS committed when only the ALL confirmation is missing, so this node applies it and the drop waits for that. */
+    // Regression for #15760
+    @Test
+    void aDropTheMajorityCommittedIsAwaitedBeforeItIsReported() {
+      final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+      raft.localDropVerbs(new LocalDropVerbs());
+      final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+      raft.transactionBroker(broker);
+      final MajorityCommittedAllFailedException committed = new MajorityCommittedAllFailedException("ALL quorum not reached", null,
+          COMMITTED_LOG_INDEX);
+      broker.fails("replicateDropDatabase", committed);
+
+      assertThatThrownBy(() -> databaseWith(raft).dropInReplicas()).isSameAs(committed);
+
+      assertThat(raft.calls("waitForAppliedIndex")).containsExactly(List.of(DB_NAME, COMMITTED_LOG_INDEX, true));
+    }
+
+    /** The apply that is late does not turn a committed drop into one that failed. */
+    // Regression for #15760
+    @Test
+    void aDropTheMajorityCommittedStaysCommittedWhenItsLocalApplyIsLate() {
+      final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+      raft.localDropVerbs(new LocalDropVerbs());
+      final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+      raft.transactionBroker(broker);
+      final MajorityCommittedAllFailedException committed = new MajorityCommittedAllFailedException("ALL quorum not reached", null,
+          COMMITTED_LOG_INDEX);
+      final ReplicationException late = new ReplicationException("local apply did not catch up in time");
+      broker.fails("replicateDropDatabase", committed);
+      raft.fails("waitForAppliedIndex", late);
+
+      assertThatThrownBy(() -> databaseWith(raft).dropInReplicas()).isSameAs(committed);
+
+      assertThat(committed.getSuppressed()).containsExactly(late);
     }
 
     /**

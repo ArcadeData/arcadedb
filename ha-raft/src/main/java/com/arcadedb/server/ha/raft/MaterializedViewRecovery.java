@@ -66,13 +66,7 @@ final class MaterializedViewRecovery {
       return;
     final long term = raftHA.getCurrentTerm();
 
-    // Read under the registry lock (issue #11555): an open still between the HA wrapper, which found this node not leading yet,
-    // and its registration is then either finished, and listed here, or not started, and its wrapper finds this leader ready
-    final List<String> openNames;
-    synchronized (srv.getDatabasesLock()) {
-      openNames = new ArrayList<>(srv.getDatabaseNames());
-    }
-    for (final String dbName : openNames) {
+    for (final String dbName : openDatabaseNames(srv)) {
       if (ArcadeDBServer.isReservedDatabaseName(dbName) || sm.replacement.databasesBeingReplaced.containsKey(dbName))
         continue;
       try {
@@ -145,18 +139,38 @@ final class MaterializedViewRecovery {
 
   /** Whether this node became the READY leader within the quorum timeout: what every materialized view recovery waits for. */
   private boolean awaitLeaderReadyForMaterializedViewRecovery(final RaftHAServer raftHA) {
+    if (awaitLeaderReady(raftHA))
+      return true;
+    if (raftHA.isLeader() && !Thread.currentThread().isInterrupted())
+      LogManager.instance().log(sm, Level.WARNING,
+          "This leader did not become ready within %d ms: the INCREMENTAL materialized views are not recovered and may miss "
+              + "commits of the previous leader; run REFRESH MATERIALIZED VIEW on them (issue #11550)",
+          raftHA.getQuorumTimeout());
+    return false;
+  }
+
+  /**
+   * Whether this node became the READY leader within the quorum timeout: Ratis reports that only after this leader applied every
+   * entry committed before its term. The wait every leader-side recovery makes before it reads the databases (the materialized views
+   * here, the indexes a truncate dropped in {@link PendingIndexRebuildRecovery}). False on an interrupt too, with the flag restored.
+   */
+  static boolean awaitLeaderReady(final RaftHAServer raftHA) {
     try {
-      if (raftHA.awaitApplied(raftHA::isLeaderReady, raftHA.getQuorumTimeout()))
-        return true;
-      if (raftHA.isLeader())
-        LogManager.instance().log(sm, Level.WARNING,
-            "This leader did not become ready within %d ms: the INCREMENTAL materialized views are not recovered and may miss "
-                + "commits of the previous leader; run REFRESH MATERIALIZED VIEW on them (issue #11550)",
-            raftHA.getQuorumTimeout());
-      return false;
+      return raftHA.awaitApplied(raftHA::isLeaderReady, raftHA.getQuorumTimeout());
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
       return false;
+    }
+  }
+
+  /**
+   * The names of the databases open on {@code server}, read under the registry lock (issue #11555): an open still between the HA
+   * wrapper, which found this node not leading yet, and its registration is then either finished, and listed here, or not started,
+   * and its wrapper finds this leader ready.
+   */
+  static List<String> openDatabaseNames(final ArcadeDBServer server) {
+    synchronized (server.getDatabasesLock()) {
+      return new ArrayList<>(server.getDatabaseNames());
     }
   }
 }

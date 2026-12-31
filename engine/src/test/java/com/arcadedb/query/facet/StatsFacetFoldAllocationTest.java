@@ -73,8 +73,13 @@ class StatsFacetFoldAllocationTest {
     assertThat(StatsFacetCollector.fold(3, 7L, true)).isEqualTo(3L);
     assertThat(StatsFacetCollector.fold(3, new BigDecimal("2.5"), true)).isEqualTo(new BigDecimal("2.5"));
 
-    // a pair of decimals is still stripped of its trailing zeros
-    assertThat(StatsFacetCollector.fold(new BigDecimal("1.50"), new BigDecimal("1.750"), true)).isEqualTo(new BigDecimal("1.5"));
-    assertThat(StatsFacetCollector.fold(new BigDecimal("1.50"), new BigDecimal("1.750"), false)).isEqualTo(new BigDecimal("1.75"));
+    // a pair of decimals keeps the scale the value has (#14932)
+    assertThat(StatsFacetCollector.fold(new BigDecimal("1.50"), new BigDecimal("1.750"), true)).hasToString("1.50");
+    assertThat(StatsFacetCollector.fold(new BigDecimal("1.50"), new BigDecimal("1.750"), false)).hasToString("1.750");
+
+    // an integer widened to decimal keeps the scale of its conversion: 200, not 2E+2 (#14932)
+    assertThat(StatsFacetCollector.fold(new BigDecimal("1.50"), 200, false)).hasToString("200");
+    assertThat(StatsFacetCollector.fold(200, new BigDecimal("1.50"), true)).hasToString("1.50");
+    assertThat(StatsFacetCollector.fold(200, new BigDecimal("1.50"), false)).hasToString("200");
   }
 }

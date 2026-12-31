@@ -297,7 +297,7 @@ function peerCapabilitiesLine(peer) {
         escapeHtml(advertised[i]) +
         "</span>";
     if (advertised.length === 0)
-      badges = '<span style="color:orange;">none - this build decodes no negotiated entry</span>';
+      badges = '<span class="studio-text-warning">none - this build decodes no negotiated entry</span>';
 
     var version = peer.version ? ' <span style="color:var(--text-secondary);">(' + escapeHtml(peer.version) + ")</span>" : "";
     return (
@@ -311,7 +311,7 @@ function peerCapabilitiesLine(peer) {
 
   var reason = peer.capabilitiesUnknownReason || "no answer to the capability probe yet";
   return (
-    '<div style="font-size:0.72rem; color:orange; margin-top:4px;">' +
+    '<div class="studio-text-warning" style="font-size:0.72rem; margin-top:4px;">' +
     '<i class="fas fa-puzzle-piece" style="margin-right:4px;"></i>capabilities unknown: ' +
     escapeHtml(reason) +
     "</div>"
@@ -432,7 +432,7 @@ function renderBootstrapBaselines(data) {
     container.append(
       '<div class="d-flex align-items-center justify-content-between py-1 px-2 mb-1" '
       + 'style="font-size:0.82rem; background:var(--bg-main); border-radius:6px; border:1px solid var(--border-light);">'
-      + '<div><i class="fa fa-database" style="color:var(--color-brand); margin-right:6px;"></i>'
+      + '<div><i class="fa fa-database" style="color:var(--color-brand-text); margin-right:6px;"></i>'
       + escapeHtml(db.name)
       + ' <span class="badge bg-info" style="font-size:0.6rem;">lastTxId=' + db.bootstrapLastTxId + '</span>'
       + ' <span style="color:var(--text-secondary); font-size:0.75rem; font-family:monospace;">'
@@ -466,7 +466,7 @@ function renderResyncRecovery(data) {
     container.append(
       '<div class="d-flex align-items-center justify-content-between py-1 px-2 mb-1" '
       + 'style="font-size:0.82rem; background:var(--bg-main); border-radius:6px; border:1px solid var(--border-light);">'
-      + '<div><i class="fa fa-database" style="color:var(--color-brand); margin-right:6px;"></i>'
+      + '<div><i class="fa fa-database" style="color:var(--color-brand-text); margin-right:6px;"></i>'
       + escapeHtml(name) + '</div>'
       + '<div><button class="btn btn-sm btn-outline-danger" style="font-size:0.7rem; padding:1px 8px;" '
       + studioAction("resyncDatabase", [name]) + ' title="Drop this node\'s copy and re-acquire it from the leader">'
@@ -598,7 +598,7 @@ function renderVerifyConsistency(data) {
     container.append(
       '<div class="d-flex align-items-center justify-content-between py-1 px-2 mb-1" '
       + 'style="font-size:0.82rem; background:var(--bg-main); border-radius:6px; border:1px solid var(--border-light);">'
-      + '<div><i class="fa fa-database" style="color:var(--color-brand); margin-right:6px;"></i>'
+      + '<div><i class="fa fa-database" style="color:var(--color-brand-text); margin-right:6px;"></i>'
       + escapeHtml(name) + '</div>'
       + '<div><button class="btn btn-sm btn-outline-secondary" style="font-size:0.7rem; padding:1px 8px;" '
       + studioAction("verifyDatabase", [name]) + ' title="Compare this database\'s checksums across all nodes">'
@@ -642,7 +642,7 @@ function verifyDatabase(databaseName) {
       html += '</tbody></table>';
     }
     html += '</div>';
-    globalAlert("Consistency: " + escapeHtml(databaseName), html, ok ? "success" : "warning");
+    globalAlert("Consistency: " + databaseName, html, ok ? "success" : "warning");
   })
   .fail(function(jqXHR) { globalNotifyError(jqXHR.responseText); });
 }
@@ -694,7 +694,7 @@ function renderPresenceMatrix(data) {
   for (var d = 0; d < dbs.length; d++) {
     var db = dbs[d];
     var present = db.present || [];
-    html += '<tr><td><i class="fa fa-database" style="color:var(--color-brand); margin-right:6px;"></i>'
+    html += '<tr><td><i class="fa fa-database" style="color:var(--color-brand-text); margin-right:6px;"></i>'
       + escapeHtml(db.name) + '</td>';
     for (var c = 0; c < nodes.length; c++) {
       var has = present.indexOf(nodes[c]) >= 0;
@@ -777,8 +777,8 @@ function renderNodeCards(data) {
       // Only show a "lagging for" line once the node has actually been non-healthy for a while, so a
       // healthy follower's card stays clean.
       if (peer.laggingForMs != null && peer.laggingForMs > 0) {
-        var lagColor = peer.replicaStatus === "STALLED" ? "crimson" : "orange";
-        lagLine += '<div style="font-size:0.72rem; color:' + lagColor + '; margin-top:2px;">'
+        var lagClass = peer.replicaStatus === "STALLED" ? "studio-text-danger" : "studio-text-warning";
+        lagLine += '<div class="' + lagClass + '" style="font-size:0.72rem; margin-top:2px;">'
           + '<i class="fas fa-hourglass-half" style="margin-right:4px;"></i>lagging for '
           + escapeHtml(formatClusterDuration(peer.laggingForMs))
           + '</div>';
@@ -791,7 +791,7 @@ function renderNodeCards(data) {
     // (issue #6267).
     var addressWarning = "";
     if (peer.httpAddressAmbiguous) {
-      addressWarning = '<div style="font-size:0.72rem; color:orange; margin-top:2px;">'
+      addressWarning = '<div class="studio-text-warning" style="font-size:0.72rem; margin-top:2px;">'
         + '<i class="fas fa-exclamation-triangle" style="margin-right:4px;"></i>HTTP endpoint '
         + escapeHtml(peer.httpAddress || "")
         + " does not identify this peer alone: declare its 'http' port in arcadedb.ha.serverList"
@@ -857,7 +857,7 @@ function renderPeerManagement(data) {
     container.append(
       '<div class="d-flex align-items-center justify-content-between py-1 px-2 mb-1" '
       + 'style="font-size:0.82rem; background:var(--bg-main); border-radius:6px; border:1px solid var(--border-light);">'
-      + '<div><i class="fa fa-server" style="color:var(--color-brand); margin-right:6px;"></i>'
+      + '<div><i class="fa fa-server" style="color:var(--color-brand-text); margin-right:6px;"></i>'
       + escapeHtml(peer.id) + ' <span style="color:var(--text-secondary); font-size:0.75rem;">(' + escapeHtml(peer.address || "") + ')</span>'
       + localTag + ' ' + roleBadge + statusBadge + '</div>'
       + '<div>' + removeBtn + '</div>'

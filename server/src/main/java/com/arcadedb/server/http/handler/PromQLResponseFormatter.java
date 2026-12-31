@@ -42,23 +42,28 @@ final class PromQLResponseFormatter {
   private PromQLResponseFormatter() {
   }
 
-  static String formatSuccess(final PromQLResult result) {
+  /**
+   * @param rowLimit the most samples the answer may carry over all of its series, negative for no limit. The answer is cut there and
+   *                 says so, see {@link #markTruncated}
+   */
+  static String formatSuccess(final PromQLResult result, final long rowLimit) {
     final JSONObject response = new JSONObject();
     response.put("status", "success");
 
+    final Remaining remaining = new Remaining(rowLimit);
     final JSONObject data = new JSONObject();
     // A switch over the sealed result, so a kind without a branch is a compile error: a range vector - what an instant query of
     // `metric[5m]` answers - had none, and was answered as a success with an empty 'data' (issue #11982)
     switch (result) {
     case InstantVector iv -> {
       data.put("resultType", "vector");
-      data.put("result", formatVector(iv));
+      data.put("result", formatVector(iv, remaining));
     }
     case MatrixResult mr -> {
       data.put("resultType", "matrix");
       final JSONArray series = new JSONArray();
       for (final MatrixSeries s : mr.series())
-        series.put(formatSeries(s.labels(), s.values()));
+        addSeries(series, s.labels(), s.values(), remaining);
       data.put("result", series);
     }
     case RangeVector rv -> {
@@ -66,25 +71,58 @@ final class PromQLResponseFormatter {
       data.put("resultType", "matrix");
       final JSONArray series = new JSONArray();
       for (final RangeSeries s : rv.series())
-        series.put(formatSeries(s.labels(), s.values()));
+        addSeries(series, s.labels(), s.values(), remaining);
       data.put("result", series);
     }
     case ScalarResult sr -> {
-      data.put("resultType", "scalar");
       final JSONArray val = new JSONArray();
-      val.put(sr.timestampMs() / 1000.0);
-      val.put(doubleToString(sr.value()));
+      if (remaining.take(1) == 1) {
+        data.put("resultType", "scalar");
+        val.put(sr.timestampMs() / 1000.0);
+        val.put(doubleToString(sr.value()));
+      } else
+        // a scalar always has its value, so an answer that may carry none is an empty vector
+        data.put("resultType", "vector");
       data.put("result", val);
     }
     }
 
     response.put("data", data);
+    if (remaining.truncated)
+      markTruncated(response, rowLimit);
     return response.toString();
   }
 
-  private static JSONArray formatVector(final InstantVector iv) {
+  /** What an answer can still carry of its limit, and whether something was left out. */
+  private static final class Remaining {
+    private long    rows;
+    private boolean truncated;
+
+    private Remaining(final long rowLimit) {
+      this.rows = rowLimit < 0 ? Long.MAX_VALUE : rowLimit;
+    }
+
+    /** How many of the next {@code count} rows the answer carries. */
+    private int take(final int count) {
+      final int taken = (int) Math.min(count, rows);
+      rows -= taken;
+      truncated |= taken < count;
+      return taken;
+    }
+  }
+
+  /**
+   * An answer cut by the {@code resultSetLimit} of the user's groups says so: in {@code truncated}, as the other time-series endpoints
+   * spell it, and in {@code warnings}, the member of the Prometheus envelope its clients show.
+   */
+  private static void markTruncated(final JSONObject response, final long rowLimit) {
+    response.put("truncated", true);
+    response.put("warnings", new JSONArray().put("The result was truncated to the group resultSetLimit of " + rowLimit));
+  }
+
+  private static JSONArray formatVector(final InstantVector iv, final Remaining remaining) {
     final JSONArray result = new JSONArray();
-    for (final VectorSample sample : iv.samples()) {
+    for (final VectorSample sample : iv.samples().subList(0, remaining.take(iv.samples().size()))) {
       final JSONObject entry = new JSONObject();
       entry.put("metric", labelsToJson(sample.labels()));
       final JSONArray value = new JSONArray();
@@ -96,38 +134,54 @@ final class PromQLResponseFormatter {
     return result;
   }
 
-  /** One series of a matrix: its labels and its {@code [seconds, "value"]} pairs. */
-  private static JSONObject formatSeries(final Map<String, String> labels, final List<double[]> points) {
+  /** Adds one series of a matrix: its labels and its {@code [seconds, "value"]} pairs. A series cut to no sample at all is left out. */
+  private static void addSeries(final JSONArray series, final Map<String, String> labels, final List<double[]> points,
+      final Remaining remaining) {
+    final int taken = remaining.take(points.size());
+    if (taken == 0 && !points.isEmpty())
+      return;
     final JSONObject entry = new JSONObject();
     entry.put("metric", labelsToJson(labels));
     final JSONArray values = new JSONArray();
-    for (final double[] point : points) {
+    for (final double[] point : points.subList(0, taken)) {
       final JSONArray pair = new JSONArray();
       pair.put(point[0] / 1000.0);
       pair.put(doubleToString(point[1]));
       values.put(pair);
     }
     entry.put("values", values);
-    return entry;
+    series.put(entry);
   }
 
   static String formatLabelsResponse(final List<String> labels) {
+    return formatLabelsResponse(labels, -1L);
+  }
+
+  /** @param rowLimit the most values the answer may carry, negative for no limit */
+  static String formatLabelsResponse(final List<String> labels, final long rowLimit) {
     final JSONObject response = new JSONObject();
     response.put("status", "success");
+    final Remaining remaining = new Remaining(rowLimit);
     final JSONArray data = new JSONArray();
-    for (final String label : labels)
+    for (final String label : labels.subList(0, remaining.take(labels.size())))
       data.put(label);
     response.put("data", data);
+    if (remaining.truncated)
+      markTruncated(response, rowLimit);
     return response.toString();
   }
 
-  static String formatSeriesResponse(final List<Map<String, String>> seriesList) {
+  /** @param rowLimit the most series the answer may carry, negative for no limit */
+  static String formatSeriesResponse(final List<Map<String, String>> seriesList, final long rowLimit) {
     final JSONObject response = new JSONObject();
     response.put("status", "success");
+    final Remaining remaining = new Remaining(rowLimit);
     final JSONArray data = new JSONArray();
-    for (final Map<String, String> labels : seriesList)
+    for (final Map<String, String> labels : seriesList.subList(0, remaining.take(seriesList.size())))
       data.put(labelsToJson(labels));
     response.put("data", data);
+    if (remaining.truncated)
+      markTruncated(response, rowLimit);
     return response.toString();
   }
 

@@ -96,6 +96,19 @@ class SnapshotInvalidClusterTokenTest extends BaseRaftHATest {
     assertThat(snapshot(null, null).statusCode()).as("nothing at all").isEqualTo(401);
   }
 
+  // Regression for #14600: the scheme is case-insensitive (RFC 9110 11.1), and it is a whole token
+  @Test
+  @Timeout(120)
+  void anOperatorIsServedWhateverTheCaseOfTheBasicScheme() throws Exception {
+    final String credentials = ROOT_BASIC.substring("Basic ".length());
+
+    for (final String scheme : new String[] { "basic", "BASIC", "bAsIc" })
+      assertThat(snapshot(null, scheme + " " + credentials).statusCode()).as(scheme).isEqualTo(200);
+    assertThat(snapshot(null, "Basicx " + credentials).statusCode()).as("another scheme").isEqualTo(401);
+    assertThat(snapshot(null, "basic " + Base64.getEncoder().encodeToString("root:wrong-password".getBytes(StandardCharsets.UTF_8)))
+        .statusCode()).as("a wrong password").isEqualTo(401);
+  }
+
   private HttpResponse<String> snapshot(final String clusterToken, final String authorization) throws Exception {
     final HttpRequest.Builder builder = HttpRequest.newBuilder()
         .uri(URI.create("http://127.0.0.1:" + getServer(0).getHttpServer().getPort() + "/api/v1/ha/snapshot/" + getDatabaseName()))

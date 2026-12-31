@@ -53,17 +53,25 @@ public class SQLMethodTransform extends AbstractSQLMethod {
   @Override
   public Object execute(final Object value, final Identifiable currentRecord, final CommandContext context,
       final Object[] params) {
-    if (value == null || params == null || params.length == 0)
+    if (params == null || params.length == 0)
       return null;
 
+    // THE METHODS ARE RESOLVED AND VALIDATED BEFORE THE RECEIVER IS LOOKED AT, AS A DIRECT CALL IS (MethodCall): A MISTAKE IN THE
+    // CALL IS REFUSED WHATEVER THE ROW HOLDS, NOT ONLY ON THE ROWS WHERE THE VALUE IS NOT NULL (ISSUE #14646)
     final DefaultSQLMethodFactory methodFactory = ((SQLQueryEngine) context.getDatabase()
         .getQueryEngine("SQL")).getMethodFactory();
     final List<SQLMethod> transformers = new ArrayList<>(params.length);
-    for (Object o : params) {
+    for (final Object o : params) {
       if (o == null)
         throw new CommandSQLParsingException("Null argument in arguments for transform() method");
-      transformers.add(methodFactory.createMethod(o.toString()));
+      final SQLMethod method = methodFactory.createMethod(o.toString());
+      // EACH METHOD RUNS WITH NO ARGUMENTS: ONE THAT NEEDS AN ARGUMENT IS REFUSED AS A DIRECT CALL IS, NOT LEFT TO READ params[0]
+      method.checkArity(EMPTY_ARGS);
+      transformers.add(method);
     }
+
+    if (value == null)
+      return null;
 
     if (value instanceof Set set) {
       final Set<Object> newSet = new HashSet<>(set.size());

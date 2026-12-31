@@ -40,8 +40,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A regular expression in the {@code $match} of an aggregation sub-pipeline ({@code $facet}, {@code $lookup}) is a pattern bounded by
- * {@code arcadedb.command.regexTimeout} when it is spelled as one, and a {@code $regex} that sits anywhere else is refused before the
- * pipeline runs, where the {@code $match} stages of the top level compare it as a value, as they always did.
+ * {@code arcadedb.command.regexTimeout} when it is spelled as one. A {@code $regex} that sits anywhere else is refused before the
+ * pipeline runs in the pipeline of a {@code $lookup}, which the library runs, where the {@code $match} stages of the top level and of
+ * the branches of a {@code $facet} (issue #15101) compare it as a value.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -117,14 +118,49 @@ class MongoSubPipelineRegexWireTest extends BaseMongoServerTest {
         of("s", of("$in", List.of(of("$regex", SLOW)))),
         of("s", of("$all", List.of(of("$regex", SLOW)))),
         of("s", of("$elemMatch", of("x", 1, "$regex", SLOW))))) {
-      for (final List<Document> pipeline : List.of(facet(shape), lookup(shape)))
-        // 2 is BadValue
-        assertThatThrownBy(() -> run(c, pipeline)).as(pipeline.toString()).isInstanceOf(MongoException.class)
-            .satisfies(e -> assertThat(((MongoException) e).getCode()).isEqualTo(2));
+      final List<Document> pipeline = lookup(shape);
+      // 2 is BadValue
+      assertThatThrownBy(() -> run(c, pipeline)).as(pipeline.toString()).isInstanceOf(MongoException.class)
+          .satisfies(e -> assertThat(((MongoException) e).getCode()).isEqualTo(2));
     }
 
     // the connection and the collection are as they were
     assertThat(run(c, List.of(of("$match", of("s", "alpha"))))).hasSize(1);
+  }
+
+  /**
+   * The branch of a {@code $facet} is run with the matcher of the plugin, as a top-level {@code $match} is (issue #15101): the document
+   * is a value to compare with, which no stored document equals, and it is never searched as a pattern, whatever its text.
+   */
+  @Test
+  @Timeout(120)
+  void aFacetBranchComparesTheShapeAsAValueAsATopLevelMatchDoes() {
+    final MongoCollection<Document> c = collection(40);
+    for (final Document shape : List.of(of("s", of("x", 1, "$regex", SLOW)), of("s", of("$in", List.of(of("$regex", SLOW)))),
+        of("s", of("$all", List.of(of("$regex", SLOW))))))
+      assertThat(run(c, facet(shape)).getFirst().getList("f", Document.class)).as(shape.toString())
+          .isEqualTo(run(c, List.of(of("$match", shape)))).isEmpty();
+
+    // where the plugin refuses a shape at the top level it refuses it in a branch, with the same answer
+    for (final Document shape : List.of(of("s", of("$not", of("x", 1, "$regex", SLOW))),
+        of("s", of("$elemMatch", of("x", 1, "$regex", SLOW))))) {
+      final Object top = answerOrCode(c, List.of(of("$match", shape)));
+      final Object branch = answerOrCode(c, facet(shape));
+      assertThat(top).as(shape.toString()).isNotEqualTo(50);
+      if (top instanceof List<?>)
+        assertThat(((Document) ((List<?>) branch).getFirst()).get("f")).as(shape.toString()).isEqualTo(top);
+      else
+        assertThat(branch).as(shape.toString()).isEqualTo(top);
+    }
+  }
+
+  /** The documents a pipeline answers, or the code it is refused with. */
+  private static Object answerOrCode(final MongoCollection<Document> collection, final List<Document> pipeline) {
+    try {
+      return run(collection, pipeline);
+    } catch (final MongoException e) {
+      return e.getCode();
+    }
   }
 
   @Test

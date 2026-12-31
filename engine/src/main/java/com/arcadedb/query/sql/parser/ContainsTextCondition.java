@@ -35,7 +35,8 @@ import java.util.Map;
  * When a full-text index covers the property on the left, the planner pushes the whole condition down onto it and the
  * answer is analyzer-TOKEN matching: case-insensitive, whole tokens, stop words and stemming as the index's analyzer
  * defines them. That holds however the index is declared - one property or several - since issue #6414 gave the
- * multi-property index a per-property key.
+ * multi-property index a per-property key. A Cypher {@code TEXT} index is a FULL_TEXT index too, over case-sensitive trigrams,
+ * but it is not a full-text index for this operator: the planner never pushes the condition down onto it (issue #13934).
  * <p>
  * The {@link #evaluate} below is the fallback for everything else, and it is a plain case-sensitive
  * {@code String.contains}: substring matching, no analyzer involved. So the operator's meaning is decided by whether a

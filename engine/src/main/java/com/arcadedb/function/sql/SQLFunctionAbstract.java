@@ -20,6 +20,7 @@ package com.arcadedb.function.sql;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.query.sql.executor.SQLFunction;
 import com.arcadedb.serializer.BinaryComparator;
@@ -108,12 +109,13 @@ public abstract class SQLFunctionAbstract implements SQLFunction {
    *
    * @return the value as a {@link Number}, or {@code null}
    *
-   * @throws IllegalArgumentException if the value is neither null nor a number
+   * @throws TypeMismatchException if the value is neither null nor a number: a client error, reported as Neo4j's TypeError, the code of
+   *                                a value of the wrong type found while the query runs (issue #13892)
    */
   protected Number requireNumericOrNull(final Object value) {
     if (value == null || value instanceof Number)
       return (Number) value;
-    throw new IllegalArgumentException(
+    throw new TypeMismatchException(
         getName() + "() requires numeric input, but received a value of type " + value.getClass().getSimpleName());
   }
 
@@ -205,25 +207,27 @@ public abstract class SQLFunctionAbstract implements SQLFunction {
   }
 
   /**
-   * Reads a scalar CONFIGURATION argument as an int, saturating rather than wrapping: {@code Number.intValue()} on a
-   * value outside the int range silently returns an unrelated number, which for an offset or a window size drives a
-   * degenerate computation that still looks plausible. The {@link com.arcadedb.query.sql.method.AbstractSQLMethod}
-   * side of the same batch takes the same care with character indexes.
+   * Reads a scalar CONFIGURATION argument that counts rows or values - an offset, a limit - as an int, saturating rather
+   * than wrapping: {@code Number.intValue()} on a value outside the int range silently returns an unrelated number, which
+   * drives a degenerate computation that still looks plausible, while a saturated one still means "further than any row".
+   * A value that is not a whole number ({@code 2.5}, {@code -0.5}, NaN, an infinity) is refused rather than truncated into a
+   * different, plausible int (issue #13596); {@code 7.0} and {@code '7'} are accepted. Use
+   * {@link #requireWholeIntArgument(Object, String)} where a value past the int range must be refused too.
    *
    * @param value        the argument value
    * @param argumentName the argument's name, for the error message
    *
    * @return the value as an int, saturated to the int range
    *
-   * @throws IllegalArgumentException if the value is null or not a number
+   * @throws IllegalArgumentException if the value is null or is not a whole number
    */
   protected int requireIntArgument(final Object value, final String argumentName) {
-    final Integer number = NumberUtils.saturateToIntOrNull(value);
+    final Integer number = NumberUtils.saturateWholeToIntOrNull(value);
     if (number != null)
       return number;
 
     throw new IllegalArgumentException(
-        getName() + "() requires a numeric <" + argumentName + ">, but received " + NumberUtils.describeRejectedNumber(
+        getName() + "() requires a whole number <" + argumentName + ">, but received " + NumberUtils.describeRejectedNumber(
             value));
   }
 

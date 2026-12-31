@@ -592,6 +592,20 @@ public final class PeerCapabilityRegistry {
   }
 
   /**
+   * Whether a peer of {@code peerIds} is KNOWN not to support {@code capability}: its last answer did not list it, or it
+   * answered that it has no capability route at all. A peer that could not be asked is not counted, it proves nothing
+   * either way.
+   */
+  public boolean anyPeerKnownWithout(final Collection<String> peerIds, final String capability) {
+    for (final String peerId : peerIds) {
+      final Set<String> held = lastAnswered.get(peerId);
+      if (held != null ? !held.contains(capability) : unknownKindOf(peerId) == UnknownKind.ROUTE_MISSING)
+        return true;
+    }
+    return false;
+  }
+
+  /**
    * Whether nothing at all is recorded about {@code peerId}: no answer and no failed probe or refusal to dial (both are recorded in {@code unknownReasons} by the round), i.e. no round has
    * completed for it yet (issue #11196). Not the same as unknown: a peer that was asked and could not be reached is unknown and has
    * a reason, and asking it again on every call would only repeat a failure. Only this state is a cold registry.

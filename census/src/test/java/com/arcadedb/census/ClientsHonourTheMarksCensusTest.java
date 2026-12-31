@@ -70,8 +70,7 @@ class ClientsHonourTheMarksCensusTest {
       "server/ArcadeDBServer",
       "the registry itself: the entry point, its deprecated alias, the databases opened at startup and the startup restore",
       "server/ServerControlPlane",
-      "the operator's commands: open, close, drop, restore and import database, and the cluster-wide steps they replicate",
-      "server/security/ServerSecurity", "the security refresh, which updates the schema of every database the server holds");
+      "the operator's commands: open, close, drop, restore and import database, and the cluster-wide steps they replicate");
 
   /**
    * A listener that resolves a database through an entry point that sees past the marks inherits the exemption the operator's

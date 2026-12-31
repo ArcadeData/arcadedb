@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.ResultSet;
 
@@ -254,7 +255,7 @@ class CypherMissingFunctionsTest {
   @Test
   void collSumNonNumericElement() {
     assertThatThrownBy(() -> database.query("opencypher", "RETURN coll.sum([1, 2, 'x']) AS result").hasNext())
-        .isInstanceOf(CommandSemanticException.class);
+        .isInstanceOf(TypeMismatchException.class);
   }
 
   @Test
@@ -283,7 +284,7 @@ class CypherMissingFunctionsTest {
   @Test
   void collAvgNonNumericElement() {
     assertThatThrownBy(() -> database.query("opencypher", "RETURN coll.avg([1, 2, 'x']) AS result").hasNext())
-        .isInstanceOf(CommandSemanticException.class);
+        .isInstanceOf(TypeMismatchException.class);
   }
 
   @Test
@@ -437,10 +438,10 @@ class CypherMissingFunctionsTest {
   @Test
   void collToSetNonListArgument() {
     // A non-list argument is the caller's mistake, so since issue #6403 coll.* raises the same
-    // CommandSemanticException (HTTP 400) the Cypher list builtins do, with their "Type mismatch" wording,
+    // TypeMismatchException (HTTP 400) the Cypher list builtins do, with their "Type mismatch" wording,
     // rather than the CommandExecutionException (HTTP 500) it used to raise with its own wording.
     assertThatThrownBy(() -> database.query("opencypher", "RETURN coll.toSet('not a list') AS result").hasNext())
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("Type mismatch: coll.toSet() expects a LIST<ANY> argument but got STRING");
   }
 
@@ -541,7 +542,7 @@ class CypherMissingFunctionsTest {
   void collPairsMinNonListArgument() {
     // Same reclassification as coll.toSet above (issue #6403).
     assertThatThrownBy(() -> database.query("opencypher", "RETURN coll.pairsMin('not a list') AS result").hasNext())
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("Type mismatch: coll.pairsMin() expects a LIST<ANY> argument but got STRING");
   }
 

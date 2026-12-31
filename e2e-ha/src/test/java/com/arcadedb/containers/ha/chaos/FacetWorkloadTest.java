@@ -186,6 +186,8 @@ class FacetWorkloadTest {
     try (final FacetWorkload workload = workload(2)) {
       workload.start();
       await().atMost(Duration.ofSeconds(30)).until(() -> workload.stats().queries() >= 3);
+      // the counters are compared with each other below, so no writer may still be moving them
+      workload.close();
       assertThat(workload.stats().nonExact()).isGreaterThan(0L);
       assertThat(workload.stats().queryFailures()).isZero();
       // an inexact answer that reports its lag is consistent
