@@ -1336,7 +1336,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     executeInReadLock(() -> {
 
-      checkDatabaseIsOpen();
+      final DatabaseContext.DatabaseContextTL context = checkDatabaseIsOpenAndGetContext(false, null);
 
       // NULL FOR A BUCKET NO TYPE OWNS ANY MORE, WHOSE RECORDS ARE STILL THERE TO READ (ISSUE #11335)
       final Bucket bucket = schema.getBucketByName(bucketName);
@@ -1354,9 +1354,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
         @Override
         public boolean onRecord(final RID rid, final Binary view, final boolean fromOwnImage, final long readInTransaction) {
-          final Record record = recordFactory.newImmutableRecord(wrappedDatabaseInstance, type, rid, view, null);
-          markScanned(record, fromOwnImage, readInTransaction);
-          return callback.onRecord(record);
+          final Record written = writtenByTransaction(context, rid);
+          return callback.onRecord(written != null ? written : newScanned(type, rid, view, fromOwnImage, readInTransaction));
         }
       }, errorRecordCallback);
       return null;
