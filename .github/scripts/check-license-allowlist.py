@@ -151,6 +151,7 @@ ALLOWED_CLAUSES = {
     # GPL-2.0 WITH Classpath Exception specifically - never a bare GPL/AGPL/SSPL (see the
     # module docstring above).
     "GNU General Public License (GPL), version 2, with the Classpath exception",
+    "GNU General Public License, version 2, with the Classpath Exception",
     "GPL2 w/ CPE",
     "GPL-2.0-with-classpath-exception",
 }

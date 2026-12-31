@@ -48,7 +48,10 @@ npm test
 ## Test Files
 
 - `tests/create-database.spec.ts` - Tests database creation functionality
+- `tests/import-progress.spec.ts` - Checks that the progress of a sample import is readable in both themes and stays on the screen
+- `tests/login-layout.spec.ts` - Checks that users can scroll to Sign In on short screens, and that nothing overlaps there
 - `tests/query-beer-database.spec.ts` - Tests Beer database querying and graph visualization
+- `tests/theme.spec.ts` - Checks that Studio follows the system theme unless the user has chosen Light or Dark
 
 ## Configuration
 

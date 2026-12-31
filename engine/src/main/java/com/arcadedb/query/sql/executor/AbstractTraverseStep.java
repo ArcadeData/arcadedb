@@ -69,12 +69,14 @@ public abstract class AbstractTraverseStep extends AbstractExecutionStep {
   static final int DEPTH_TRACKED_ENTRY_BYTES = 2 * VISITED_ENTRY_BYTES + HeapEstimator.HASH_ENTRY_BYTES + 3 * HeapEstimator.OBJECT_BYTES;
 
   /**
-   * Whether the depth a record is reached at decides what the walk expands from it: a MAXDEPTH, or a WHILE that reads a
-   * variable ({@code $depth}, {@code $path}, {@code $stack}, or any other, to stay on the safe side). The entry points arrive
+   * Whether the depth a record is reached at decides what the walk expands from it: a MAXDEPTH, or a WHILE or a projection that
+   * reads a variable ({@code $depth}, {@code $path}, {@code $stack}, or any other, to stay on the safe side). Such a walk walks a
+   * record again whenever a shorter path reaches it (issue #5159). The entry points arrive
    * from the previous step in blocks, and a record an earlier block reached through a path of d hops is still an entry point of
    * its own block, where it starts at depth 0: in such a walk what lies within the bound of it but beyond the bound of the first
    * path is reached only if it is walked again (issue #15109). In any other walk the first visit of a record expanded everything
-   * it reaches, so walking it again finds nothing new and only costs: a later block's entry point visited already is skipped.
+   * it reaches, so walking it again finds nothing new and only costs: a record visited already is skipped, whether a path or a
+   * later block's entry point reaches it (issue #14763).
    */
   protected final boolean depthSensitive;
 
@@ -107,7 +109,17 @@ public abstract class AbstractTraverseStep extends AbstractExecutionStep {
     this.postFilter = postFilter;
     this.maxDepth = maxDepth;
     this.projections = projections.stream().map(TraverseProjectionItem::copy).collect(Collectors.toList());
-    this.depthSensitive = maxDepth != null || (whileClause != null && !SelectExecutionPlanner.variableNamesIn(whileClause.toString()).isEmpty());
+    this.depthSensitive = maxDepth != null || (whileClause != null && readsAVariable(whileClause.toString())) || readsAVariable(
+        this.projections.toString());
+  }
+
+  /**
+   * Whether the rendered SQL reads a variable. A back-tick quoted name that starts with the sigil counts too: it is a property
+   * name, which {@link SelectExecutionPlanner#variableNamesIn} skips, but {@link TraverseResult} answers {@code `$depth`} with the
+   * depth.
+   */
+  private static boolean readsAVariable(final String rendered) {
+    return rendered.indexOf('$') >= 0 && (rendered.contains("`$") || !SelectExecutionPlanner.variableNamesIn(rendered).isEmpty());
   }
 
   /**
@@ -116,7 +128,15 @@ public abstract class AbstractTraverseStep extends AbstractExecutionStep {
    * any other walk only from a record not visited yet.
    */
   protected final boolean startsAWalk(final RID rid) {
-    return depthSensitive ? improvesDepth(rid, 0) : !traversed.contains(rid);
+    return startsAHop(rid, 0);
+  }
+
+  /**
+   * Whether the record {@code rid}, reached at {@code depth}, is queued: in a depth-sensitive walk when no path reached it as near
+   * before, in any other one when it was not visited yet.
+   */
+  protected final boolean startsAHop(final RID rid, final int depth) {
+    return depthSensitive ? improvesDepth(rid, depth) : !traversed.contains(rid);
   }
 
   /**

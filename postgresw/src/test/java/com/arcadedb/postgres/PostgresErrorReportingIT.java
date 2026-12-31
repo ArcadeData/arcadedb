@@ -395,9 +395,15 @@ class PostgresErrorReportingIT extends PostgresWireProtocolTestBase {
     assertThat(error.get('M')).isEqualTo(ArcadeDBServer.CONCEALED_ERROR_MESSAGE);
   }
 
-  // Regression: #8931
+  // Regression: #8931, #15774
+  /**
+   * A statement that does not parse is refused with text built from the statement the client sent, never from a stored value, so
+   * production mode answers it in full, as every other surface does since issue #15765. It was concealed with the rest by the fix
+   * of #8931, which left the client to guess what to correct (issue #15774). The duplicated key and the failed commit above, which
+   * name what is stored, stay concealed.
+   */
   @Test
-  void syntaxErrorKeepsItsSqlStateButNotItsText() throws Exception {
+  void syntaxErrorKeepsItsSqlStateAndItsText() throws Exception {
     final Map<Character, String> error = withMode("production", (out, in) -> {
       prepare(out, in);
       sendSimpleQuery(out, "SELEC FROM WHERE");
@@ -405,7 +411,8 @@ class PostgresErrorReportingIT extends PostgresWireProtocolTestBase {
     });
 
     assertThat(error.get('C')).isEqualTo("42601");
-    assertThat(error.get('M')).isEqualTo(ArcadeDBServer.CONCEALED_ERROR_MESSAGE);
+    assertThat(error.get('M')).startsWith("Syntax error on executing query: ").contains("SELEC")
+        .isNotEqualTo(ArcadeDBServer.CONCEALED_ERROR_MESSAGE);
   }
 
   // Regression: #8931

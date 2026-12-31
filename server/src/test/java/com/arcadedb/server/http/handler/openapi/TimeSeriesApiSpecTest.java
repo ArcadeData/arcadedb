@@ -128,7 +128,7 @@ class TimeSeriesApiSpecTest {
     final Schema<?> aggregated = openAPI.getComponents().getSchemas()
         .get("TimeSeriesAggregatedResponse");
     assertThat(aggregated.getProperties().keySet())
-        .containsExactlyInAnyOrder("type", "aggregations", "buckets", "count");
+        .containsExactlyInAnyOrder("type", "aggregations", "buckets", "count", "truncated");
     assertThat(aggregated.getProperties().get("buckets").getItems().getProperties().keySet())
         .containsExactlyInAnyOrder("timestamp", "values");
   }

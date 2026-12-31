@@ -24,6 +24,7 @@ import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.function.CypherBuiltinFunctions;
 import com.arcadedb.function.CypherFunctionRegistry;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
@@ -75,6 +76,11 @@ public class Cypher25AntlrParser {
 
   public Cypher25AntlrParser(final Database database) {
     this.database = database;
+  }
+
+  /** The database this parser belongs to, or null for a syntax-only parse. */
+  Database getDatabase() {
+    return database;
   }
 
   /**
@@ -149,6 +155,7 @@ public class Cypher25AntlrParser {
   public ParsedTree parseQueryWithTree(final String query) {
     if (query == null || query.trim().isEmpty())
       throw new CommandParsingException("Query cannot be empty");
+    StatementLengthLimit.checkCypher(database, query);
 
     // CYPHER_MAX_EXPRESSION_DEPTH is SCOPE.DATABASE, so it is read off this parser's database rather than off the
     // enum (issue #7922), and bound for the whole parse: the guard installed on the ANTLR parser below is only
@@ -166,14 +173,14 @@ public class Cypher25AntlrParser {
     try {
       final Cypher25Lexer lexer = new Cypher25Lexer(CharStreams.fromString(query));
 
-      // Custom error handling, shared by lexer and parser (CypherErrorListener is stateless). Attached to the
+      // Custom error handling, shared by lexer and parser (CypherErrorListener holds only the text it is attached to). Attached to the
       // lexer BEFORE checkDeprecatedSyntax below, which calls tokens.fill() and so eagerly lexes the whole input
       // up front: without a listener here, a lexer-level error (an unterminated string, a malformed escape
       // sequence, an unrecognized character) is handled by ANTLR's default ConsoleErrorListener - prints to
       // stderr, never throws - and default lexer recovery drops the offending token and carries on, which can
       // silently produce a different CypherStatement instead of a clear syntax error (issue #5958, same failure
       // class fixed for the SQL engine in #5957/#5951).
-      final CypherErrorListener errorListener = new CypherErrorListener();
+      final CypherErrorListener errorListener = new CypherErrorListener(query);
       lexer.removeErrorListeners();
       lexer.addErrorListener(errorListener);
 
@@ -247,7 +254,7 @@ public class Cypher25AntlrParser {
           CypherFunctionFactory.collectCalledProcedures(rewritten) :
           List.of();
       return new ParsedTree(new ParsedQuery(rewritten, collectParameterNames(statementContext, query),
-          collectNamespacedFunctionCalls(statementContext), calledProcedures, holdsMoreLiteralsThanAShape(tokens)), statementContext);
+          collectNamespacedFunctionCalls(statementContext), calledProcedures, isKeptOutOfCaches(query, tokens)), statementContext);
 
     } catch (final CommandParsingException e) {
       // semantic-validation and explicit parse errors already carry a clear, actionable message
@@ -267,12 +274,13 @@ public class Cypher25AntlrParser {
   }
 
   /**
-   * Whether the query holds more literals than a shape records, counted as the openCypher literal scan counts them (see
-   * {@link LiteralParameterizer#holdsMoreLiteralsThanAShape}, issue #12605). Called once the parser has read the whole query, so
-   * every token is in the stream.
+   * Whether the query is longer than {@link LiteralParameterizer#MAX_CACHED_TEXT_LENGTH}, or holds more literals than a shape
+   * records, counted as the openCypher literal scan counts them (see {@link LiteralParameterizer#holdsMoreLiteralsThanAShape},
+   * issue #12605). Called once the parser has read the whole query, so every token is in the stream.
    */
-  private static boolean holdsMoreLiteralsThanAShape(final CommonTokenStream tokens) {
-    return LiteralParameterizer.holdsMoreLiteralsThanAShape(tokens.getTokens(), CypherLiteralParameterizer::isCandidate);
+  private static boolean isKeptOutOfCaches(final String query, final CommonTokenStream tokens) {
+    return query.length() > LiteralParameterizer.MAX_CACHED_TEXT_LENGTH
+        || LiteralParameterizer.holdsMoreLiteralsThanAShape(tokens.getTokens(), CypherLiteralParameterizer::isCandidate);
   }
 
   /**
@@ -285,11 +293,12 @@ public class Cypher25AntlrParser {
    * @throws CommandParsingException if the text is not that clause
    */
   public void checkShowCommandYield(final String tail) {
+    StatementLengthLimit.checkCypher(database, tail);
     final int maxExpressionDepth = ExpressionRewriter.maxExpressionDepth(database);
     final int maxClauses = maxClauses(database);
 
     try {
-      final CypherErrorListener errorListener = new CypherErrorListener();
+      final CypherErrorListener errorListener = new CypherErrorListener(tail);
       final Cypher25Lexer lexer = new Cypher25Lexer(CharStreams.fromString(tail));
       lexer.removeErrorListeners();
       lexer.addErrorListener(errorListener);
@@ -328,11 +337,12 @@ public class Cypher25AntlrParser {
    * @throws CommandParsingException if the text is not that command
    */
   public ShowDatabaseTarget parseShowDatabaseHead(final String head) {
+    StatementLengthLimit.checkCypher(database, head);
     final int maxExpressionDepth = ExpressionRewriter.maxExpressionDepth(database);
     final int maxClauses = maxClauses(database);
 
     try {
-      final CypherErrorListener errorListener = new CypherErrorListener();
+      final CypherErrorListener errorListener = new CypherErrorListener(head);
       final Cypher25Lexer lexer = new Cypher25Lexer(CharStreams.fromString(head));
       lexer.removeErrorListeners();
       lexer.addErrorListener(errorListener);

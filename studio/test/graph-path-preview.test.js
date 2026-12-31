@@ -100,6 +100,7 @@ var setGraphStyles = () => {
 };
 var $ = () => ({ val: () => "" });
 
+eval(extractFn(read("js/studio-utils.js"), "ownProperty"));
 for (const name of [
   "sqlRid",
   "getOrCreateStyleTypeAttrib",
@@ -112,6 +113,7 @@ for (const name of [
   "assignProperties",
   "assignStyles",
   "commitPathPreview",
+  "graphTypeClass",
 ])
   eval(extractFn(widget, name));
 for (const name of [

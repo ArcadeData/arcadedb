@@ -20,6 +20,7 @@ package com.arcadedb.server.http;
 
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.remote.RemoteDatabase;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityException;
@@ -160,6 +161,86 @@ class HttpBasicAuthTest {
     }
 
     private record Response(int status, String body) {
+    }
+  }
+
+  /**
+   * RFC 9110 11.1: the authentication scheme of an {@code Authorization} header is case-insensitive, and it is a whole token. The
+   * handler matched it with {@code startsWith("Basic")}, so {@code basic <credentials>} was refused as "Authentication not
+   * supported" and so was {@code bearer <token>}, while {@code Basicxyz} was taken for Basic.
+   */
+  @Nested
+  class SchemeIsCaseInsensitive extends BaseGraphServerTest {
+
+    private String credentials() {
+      return Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void basicIsRecognisedInAnyCase() throws Exception {
+      for (final String scheme : new String[] { "Basic", "basic", "BASIC", "bAsIc" })
+        assertThat(status("/api/v1/databases", scheme + " " + credentials())).as(scheme).isEqualTo(200);
+    }
+
+    @Test
+    void bearerIsRecognisedInAnyCase() throws Exception {
+      final HttpURLConnection login = (HttpURLConnection) new URI(getServerHttpUrl("/api/v1/login")).toURL().openConnection();
+      login.setRequestMethod("POST");
+      login.setRequestProperty("Authorization", "Basic " + credentials());
+      assertThat(login.getResponseCode()).isEqualTo(200);
+      final String token = new JSONObject(new String(login.getInputStream().readAllBytes(),
+          StandardCharsets.UTF_8)).getString("token");
+
+      for (final String scheme : new String[] { "Bearer", "bearer", "BEARER" })
+        assertThat(status("/api/v1/databases", scheme + " " + token)).as(scheme).isEqualTo(200);
+    }
+
+    @Test
+    void aSchemeIsAWholeToken() throws Exception {
+      assertThat(status("/api/v1/databases", "Basicx " + credentials())).isEqualTo(401);
+      assertThat(status("/api/v1/databases", "Basic" + credentials())).isEqualTo(401);
+      assertThat(status("/api/v1/databases", "Bearerx abc")).isEqualTo(401);
+    }
+
+    /** The logout handler reads the header by itself: a session sent as {@code bearer AU-...} was answered 204 and kept alive. */
+    @Test
+    void logoutRemovesASessionSentWithALowerCaseScheme() throws Exception {
+      for (final String scheme : new String[] { "bearer", "BEARER", "Bearer" }) {
+        final String token = login();
+        assertThat(status("/api/v1/databases", "Bearer " + token)).as(scheme).isEqualTo(200);
+
+        assertThat(status("POST", "/api/v1/logout", scheme + " " + token)).as(scheme).isEqualTo(204);
+
+        assertThat(getServer(0).getHttpServer().getAuthSessionManager().getSessionByToken(token)).as(scheme).isNull();
+        assertThat(status("/api/v1/databases", "Bearer " + token)).as(scheme).isEqualTo(401);
+      }
+    }
+
+    private String login() throws Exception {
+      final HttpURLConnection login = (HttpURLConnection) new URI(getServerHttpUrl("/api/v1/login")).toURL().openConnection();
+      login.setRequestMethod("POST");
+      login.setRequestProperty("Authorization", "Basic " + credentials());
+      try {
+        assertThat(login.getResponseCode()).isEqualTo(200);
+        return new JSONObject(new String(login.getInputStream().readAllBytes(), StandardCharsets.UTF_8)).getString("token");
+      } finally {
+        login.disconnect();
+      }
+    }
+
+    private int status(final String path, final String authorization) throws Exception {
+      return status("GET", path, authorization);
+    }
+
+    private int status(final String method, final String path, final String authorization) throws Exception {
+      final HttpURLConnection connection = (HttpURLConnection) new URI(getServerHttpUrl(path)).toURL().openConnection();
+      connection.setRequestMethod(method);
+      connection.setRequestProperty("Authorization", authorization);
+      try {
+        return connection.getResponseCode();
+      } finally {
+        connection.disconnect();
+      }
     }
   }
 

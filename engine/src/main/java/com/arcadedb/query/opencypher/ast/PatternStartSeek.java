@@ -25,6 +25,7 @@ import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.executor.DistinctKeySeek;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.DocumentType;
@@ -122,7 +123,8 @@ final class PatternStartSeek {
     if (!(type instanceof VertexType))
       return null;
 
-    final List<TypeIndex> indexes = TypeIndex.filterReadyForQueries(type.getAllIndexes(true));
+    // no key index on the last attempt of a statement whose index kept going away (issue #15397): the label is scanned
+    final List<TypeIndex> indexes = WithoutKeyIndexes.filterReadyForQueries(type.getAllIndexes(true));
     TypeIndex bestIndex = null;
     List<Object[]> bestKeys = null;
     final long[] labelCount = { -1L };

@@ -92,8 +92,9 @@ on:
   # `-amd64`/`-arm64` per-arch tag. Nightly rather than per push because a native build is far too
   # slow to run on every merge. See the `docker` job for the push gating.
   #
-  # 01:41 UTC is an otherwise empty slot: 00:00 already carries load-tests, ha-resilience-tests and
-  # the Sunday benchmark, 03:00 bolt-nightly, 04:17 meterian. Off the hour on purpose - GitHub
+  # 01:41 UTC is an otherwise empty slot: 00:00 already carries load-tests and the Sunday benchmark,
+  # 03:00 bolt-nightly, 03:11 ha-resilience-tests, which tests the image published here and has to
+  # stay after it, 04:17 meterian. Off the hour on purpose - GitHub
   # queues on-the-hour crons hardest, and a scheduled run is dropped rather than delayed when the
   # queue is long.
   schedule:

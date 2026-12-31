@@ -69,6 +69,9 @@ public final class Http2StreamReset {
   private static final VarHandle CHANNEL         = field("channel", Http2Channel.class);
   private static final VarHandle REQUEST_CHANNEL = field("requestChannel", Http2StreamSourceChannel.class);
 
+  /** The stream of a request that came as an {@code h2c} upgrade (RFC 7540, section 3.2). */
+  private static final int UPGRADED_STREAM_ID = 1;
+
   private Http2StreamReset() {
   }
 
@@ -101,6 +104,23 @@ public final class Http2StreamReset {
 
     // Http2ServerConnection.close() resets this stream alone, with CANCEL, and leaves the connection's other streams be
     IoUtils.safeClose(connection);
+  }
+
+  /**
+   * Ends the response of the exchange so that the client sees it as broken, for a failure once it has started: closes an HTTP/1.1
+   * connection, and resets an HTTP/2 stream with {@code CANCEL}, which leaves the connection's other streams be.
+   * <p>
+   * {@code Http2ServerConnection.close()} does not do it for a request that came as an {@code h2c} upgrade: that connection has no
+   * request channel, so it throws a {@code NullPointerException}, which {@code IoUtils.safeClose} only logs, and the response then
+   * ends as if it were complete.
+   */
+  public static void abortResponse(final HttpServerExchange exchange) {
+    final ServerConnection connection = exchange.getConnection();
+    final Http2Channel channel = channelOf(connection);
+    if (channel != null && REQUEST_CHANNEL != null && REQUEST_CHANNEL.get((Http2ServerConnection) connection) == null)
+      channel.sendRstStream(UPGRADED_STREAM_ID, Http2Channel.ERROR_CANCEL);
+    else
+      IoUtils.safeClose(connection);
   }
 
   private static VarHandle field(final String name, final Class<?> type) {

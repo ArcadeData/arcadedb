@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.executor;
 
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.function.graph.IdFunction;
@@ -124,7 +125,7 @@ public final class IdSeekValues {
   /**
    * The RIDs {@code ids} stands for in this execution, each once, in the order written. A value that addresses no stored record
    * is left out: null, a list compared whole by an equality, a text that is not {@code #bucket:position}, a negative position
-   * (the marker a lightweight edge carries) or a negative number. {@code IN} over a value that is not a list is refused as the
+   * (the marker a lightweight edge carries) or a negative number that names no linked record. {@code IN} over a value that is not a list is refused as the
    * evaluation of the {@code IN} refuses it.
    */
   public static List<RID> resolve(final InListValues ids, final CommandContext context) {
@@ -148,10 +149,10 @@ public final class IdSeekValues {
     if (value instanceof Identifiable identifiable)
       rid = identifiable.getIdentity();
     else if (value instanceof Number number) {
-      // id() packs a RID into a non-negative long; a fraction can still equal it (1.0 = 1), a negative number never does. A Float is
+      // id() packs a RID into a long, negative only for a record of a linked database (#15819); a fraction can still equal it (1.0 = 1). A Float is
       // compared with the long by the decimal it reads as, so the id it names is derived from that same widened value
       final long encoded = number instanceof Float f ? (long) Type.widenFloat(f) : number.longValue();
-      if (encoded < 0)
+      if (!IdFunction.isRecordId(context.getDatabase(), encoded))
         return;
       rid = IdFunction.decodeLongToRid(context.getDatabase(), encoded);
     } else if (value instanceof String text && RID.is(text)) {
@@ -182,6 +183,9 @@ public final class IdSeekValues {
     }
     for (final String name : types) {
       final DocumentType type = schema.getTypeOrNull(name);
+      if (type == null && DatabaseLinks.hasLinks(schema))
+        // A type of a linked database: the walk starts from the vertices of this one and would not meet it
+        continue;
       if (!(type instanceof EdgeType) || EdgeType.holdsLightweightEdges(type))
         return false;
     }

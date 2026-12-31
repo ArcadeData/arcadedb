@@ -345,6 +345,36 @@ class MongoBufferedResultsTest {
     assertThat(((Number) grouped.getFirst().get("n")).intValue()).isEqualTo(RECORDS);
   }
 
+  /** The groups are held until the last document is read, so they are counted as they are made, whatever is left of them after. */
+  @Test
+  void anAggregationKeepingMoreGroupsThanTheElementCapIsRefused() {
+    cap(CAP);
+    final Document group = new Document("$group", new Document("_id", "$k"));
+    assertThatThrownBy(() -> aggregate(group, new Document("$count", "n"))).hasRootCauseInstanceOf(HeapLimitExceededException.class);
+    assertThatThrownBy(() -> aggregate(new Document("$sortByCount", "$k"), new Document("$limit", 1))).hasRootCauseInstanceOf(
+        HeapLimitExceededException.class);
+
+    assertThat(firstBatch(aggregate(new Document("$match", new Document("k", new Document("$lte", 50))), group))).as(
+        "the groups within the cap are answered").hasSize(50);
+  }
+
+  @Test
+  void theValuesAPushGathersAreCountedAndHandedBack() {
+    cap(-1L);
+    final Document group = new Document("$group",
+        new Document("_id", null).append("all", new Document("$push", new Document("$concat", List.of("$payload", "x")))));
+    final long baseline = QueryHeapBudget.getReservedBytes();
+    assertThat(firstBatch(aggregate(group))).hasSize(1);
+    assertThat(QueryHeapBudget.getReservedBytes()).as("the budget is whole again once the answer is built").isLessThanOrEqualTo(baseline);
+
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+    try {
+      assertThatThrownBy(() -> aggregate(group, new Document("$count", "n"))).hasRootCauseInstanceOf(HeapLimitExceededException.class);
+    } finally {
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.reset();
+    }
+  }
+
   @Test
   void aFailureOfAStageIsAnsweredWithTheSameCodeWhetherOrNotThePipelineMatches() {
     final Document divideByZero = new Document("$project", new Document("x", new Document("$divide", List.of("$k", 0))));

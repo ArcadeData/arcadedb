@@ -18,10 +18,14 @@
  */
 package com.arcadedb.bolt;
 
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.SuspendedCursor;
 
 import java.util.List;
 import java.util.Map;
@@ -84,12 +88,40 @@ final class BoltQueryStream {
    */
   boolean materialized;
 
+  /** The statement commits batches of its own (CALL { ... } IN TRANSACTIONS): what they wrote stays, whatever its transaction does. */
+  boolean commitsBatches;
+
   /**
    * The registry entry of the statement (issue #9689): listed by {@code list queries} / {@code SHOW TRANSACTIONS} and
    * terminated through them from RUN to the last PULL, and bound to the connection's thread only while RUN, PULL or
    * DISCARD do its work. Closed by {@link #close}, last. Null for a synthetic stream.
    */
   RunningQuery runningQuery;
+
+  /** What the stream is to the other queries while it waits for its next PULL or DISCARD, null until it first does. */
+  private Suspension suspension;
+
+  /** The engine resources of the stream while no message is using them, see {@link SuspendedCursor}. */
+  private final class Suspension extends SuspendedCursor {
+    private final RunningQuery statement = runningQuery;
+
+    @Override
+    protected long getReservedBytes() {
+      return statement.getReservedHeap();
+    }
+
+    @Override
+    protected void closeResources(final boolean terminated) {
+      if (terminated)
+        try {
+          // The statement ends here for the request to stop: said to whoever asked
+          statement.checkNotTerminated("the stream");
+        } catch (final QueryTerminatedException e) {
+          // What the next PULL is answered, see closedFailure()
+        }
+      release(BoltQueryStream.this, terminated ? "termination" : "reclaim");
+    }
+  }
 
   BoltQueryStream(final long qid) {
     this.qid = qid;
@@ -105,6 +137,47 @@ final class BoltQueryStream {
     return firstResult != null || (resultSet != null && resultSet.hasNext());
   }
 
+  /** The message that used the stream is answered: what it holds may be closed until {@link #resume()} takes it back. */
+  void suspend() {
+    if (resultSet == null || runningQuery == null)
+      return;
+    if (suspension == null) {
+      suspension = new Suspension();
+      runningQuery.onTerminate(suspension::terminate);
+    }
+    // Read before the resources can change hands
+    final RunningQuery statement = runningQuery;
+    suspension.suspend(Thread.currentThread());
+    if (statement.isTerminated())
+      // Asked to stop while the stream was in use: nobody told the suspension
+      suspension.terminate();
+  }
+
+  /** Takes the stream back for a message, or answers false when it was closed meanwhile and must not be touched. */
+  boolean resume() {
+    return suspension == null || suspension.resume();
+  }
+
+  /** Whether another thread closed the stream because its statement was asked to stop. */
+  boolean wasTerminated() {
+    return suspension != null && suspension.isTerminated();
+  }
+
+  /**
+   * What a PULL or a DISCARD of a stream {@link #resume()} did not take back is answered.
+   *
+   * @param committed whether what the statement wrote, if it did, is committed already: a driver must not run it again
+   */
+  RuntimeException closedFailure(final boolean committed) {
+    if (wasTerminated())
+      return new QueryTerminatedException("the stream has been terminated (query " + suspension.statement.getId() + ", terminated by "
+          + suspension.statement.getTerminatedBy() + ")");
+    final String message = "The result stream was closed while it waited for its next PULL, as the queries running then needed the heap its "
+        + "rows held. " + (committed ? "What its statement wrote is committed" : "Run its statement again") + ". Set "
+        + GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey() + " to increase the budget the queries share";
+    return committed ? new QueryTerminatedException(message) : new QueryHeapBudgetExceededException(message);
+  }
+
   /**
    * Releases the engine resources behind this stream. Never throws for a failure to close the result set: it runs on the
    * teardown paths (PULL completion, DISCARD, RESET, ROLLBACK, LOGOFF, connection close) where a failure to close one stream
@@ -112,6 +185,12 @@ final class BoltQueryStream {
    * closed, an {@link Error} included, and closing a stream twice is harmless.
    */
   void close(final Object requester, final String phase) {
+    // Closed by another thread while it was suspended: nothing is left to release here
+    if (resume())
+      release(requester, phase);
+  }
+
+  private void release(final Object requester, final String phase) {
     final ResultSet toClose = resultSet;
     final RunningQuery entry = runningQuery;
     resultSet = null;

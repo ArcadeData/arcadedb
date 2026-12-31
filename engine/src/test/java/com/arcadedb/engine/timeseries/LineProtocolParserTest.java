@@ -490,6 +490,31 @@ class LineProtocolParserTest {
     assertThat(samples.get(2).getFields()).containsEntry("temp=x", 2.5).containsEntry("label", "a b");
   }
 
+  /**
+   * Issue #16151: a backslash was removed before any character, so a tag {@code C:\Users} was stored as {@code C:Users} behind a
+   * 204. It escapes only the characters that need it, and is an ordinary one before any other, as in InfluxDB.
+   */
+  @Test
+  void aBackslashThatEscapesNothingIsKept() {
+    final List<Sample> samples = LineProtocolParser.parse(
+        "win\\disk,drive\\path=C:\\Users\\foo,host=a free\\bytes=1i,note=\"C:\\Temp\" 1000", Precision.MILLISECONDS);
+
+    assertThat(samples).hasSize(1);
+    assertThat(samples.getFirst().getMeasurement()).isEqualTo("win\\disk");
+    assertThat(samples.getFirst().getTags()).containsExactly(Map.entry("drive\\path", "C:\\Users\\foo"), Map.entry("host", "a"));
+    assertThat(samples.getFirst().getFields()).containsExactly(Map.entry("free\\bytes", 1L), Map.entry("note", "C:\\Temp"));
+  }
+
+  /** Issue #16151: one to five backslashes in a string read as one, one, two, two and three, as the InfluxDB tutorial shows. */
+  @Test
+  void backslashesInAStringReadAsInTheInfluxDbTutorial() {
+    for (int sent = 1; sent <= 5; sent++) {
+      final String line = "weather temperature_str=\"too hot" + "\\".repeat(sent) + "cold\" 1000";
+      assertThat(LineProtocolParser.parse(line, Precision.MILLISECONDS).getFirst().getFields()).as(line)
+          .containsEntry("temperature_str", "too hot" + "\\".repeat((sent + 1) / 2) + "cold");
+    }
+  }
+
   @Nested
   class TemporalValueIngest extends TestHelper {
     // #9809

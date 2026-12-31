@@ -52,6 +52,7 @@ import com.arcadedb.remote.RemoteExceptionRebuilder;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.http.RequestStillInFlightException;
 import com.arcadedb.server.http.RetryLaterException;
+import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.utility.FileUtils;
 import java.io.File;
 import java.util.ArrayList;
@@ -73,6 +74,17 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * retryable and non-retryable outcomes, in-flight and snapshot-install refusals, and validation kinds.
  */
 class LeaderExceptionReconstructionTest {
+
+  /** A user the leader does not have is a refusal of the client (403), not a failure of the server. */
+  @Test
+  void aUserTheLeaderDoesNotKnowIsASecurityError() {
+    final String body = new JSONObject().put("error", AbstractServerHttpHandler.UNKNOWN_FORWARDED_USER).toString();
+    assertThat(RaftReplicatedDatabase.reconstructLeaderException(401, body)).isExactlyInstanceOf(SecurityException.class);
+
+    // Any other 401 is about the two servers, and stays a failure of the forward
+    assertThat(RaftReplicatedDatabase.reconstructLeaderException(401, new JSONObject().put("error", "Other").toString()))
+        .isExactlyInstanceOf(TransactionException.class);
+  }
   // ---- #8479 ----
   // Issue #8479: a follower that forwarded a write to the leader rebuilt the leader's refusal only when its exception class
   // was an exact key of {@code LEADER_EXCEPTION_FACTORIES}. A {@link ReplicatedPageConflictException} (issue #6965), which

@@ -19,10 +19,15 @@
 package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.engine.DroppedFilesManifest;
+import com.arcadedb.schema.CrashImages;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
+
+import java.nio.file.Path;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -94,5 +99,51 @@ class SchemaSaveOncePerDdlHATest extends BaseRaftHATest {
         assertThat(serverSchema.getType("Issue8635Tx" + i).getAllIndexes(false)).as("server %d", server).hasSize(1);
       assertThat(serverSchema.existsType("Issue8635Nested")).as("server %d", server).isTrue();
     }
+  }
+
+  /** Issue #14339: the manifest of the dropped files is local to a node, and the entry of a drop saved early is the one of before. */
+  @Test
+  void aDropReplicatesAndLeavesNoManifestOnAnyNode() {
+    final int leaderIndex = requireLeaderIndex();
+    final Database leader = getServerDatabase(leaderIndex, getDatabaseName());
+    leader.getSchema().createDocumentType("Doomed").createProperty("id", Type.LONG);
+    leader.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "Doomed", "id");
+    insertIntoDoomed(leader, "id", 100);
+    assertClusterConsistency();
+
+    // Published by its own statement, while the transaction around it is open
+    leader.transaction(() -> leader.command("sql", "DROP TYPE Doomed").close());
+    assertClusterConsistency();
+    for (int server = 0; server < getServerCount(); server++) {
+      assertThat(getServerDatabase(server, getDatabaseName()).getSchema().existsType("Doomed")).as("server %d", server).isFalse();
+      assertThat(filesOfTheDrop(server)).as("server %d", server).isEmpty();
+    }
+
+    leader.getSchema().createDocumentType("Doomed");
+    insertIntoDoomed(leader, "former", 10);
+    leader.transaction(() -> {
+      leader.command("sql", "DROP TYPE Doomed").close();
+      leader.command("sql", "CREATE DOCUMENT TYPE Doomed").close();
+      leader.newDocument("Doomed").set("fresh", 1L).save();
+    });
+    assertClusterConsistency();
+    for (int server = 0; server < getServerCount(); server++) {
+      assertThat(getServerDatabase(server, getDatabaseName()).countType("Doomed", false)).as("server %d", server).isEqualTo(1);
+      assertThat(filesOfTheDrop(server)).as("server %d", server).hasSize(
+          leader.getSchema().getType("Doomed").getBuckets(false).size()).doesNotContain(DroppedFilesManifest.FILE_NAME);
+    }
+  }
+
+  private static void insertIntoDoomed(final Database db, final String property, final int count) {
+    db.transaction(() -> {
+      for (int i = 0; i < count; i++)
+        db.newDocument("Doomed").set(property, (long) i).save();
+    });
+  }
+
+  /** The files of the type, of either generation, and the manifest, in the directory of the database on one node. */
+  private List<String> filesOfTheDrop(final int server) {
+    return CrashImages.files(Path.of(getServerDatabase(server, getDatabaseName()).getDatabasePath())).stream()
+        .filter(name -> name.startsWith("Doomed") || name.equals(DroppedFilesManifest.FILE_NAME)).toList();
   }
 }

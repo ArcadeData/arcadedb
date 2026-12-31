@@ -32,7 +32,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Regression test for issue #8209: the Redis tests used to start the plugin on, and connect to, the production default
  * port 6379, so anything already listening there failed the module or answered the tests' connections. This test holds
- * 6379 itself (when it is free) before the server starts, and checks the plugin still comes up on an OS-assigned port
+ * 6379 itself (when it is free) before the server starts, and checks the plugin still comes up on a free port
  * that the tests can reach, while the production default stays 6379.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
@@ -60,11 +60,12 @@ public class Issue8209RedisEphemeralPortIT extends BaseRedisServerTest {
   }
 
   @Test
-  void pluginStartsOnAnEphemeralPortWhileTheDefaultIsTaken() {
+  void pluginStartsOnAFreePortWhileTheDefaultIsTaken() {
     assertThat(getServer(0).isStarted()).isTrue();
 
     final int port = getServerRedisPort();
-    assertThat(port).isGreaterThan(0).isNotEqualTo(DEFAULT_PORT);
+    // Below the ephemeral range, where another program could share the port and answer (issue #16324)
+    assertThat(port).isBetween(FREE_PORT_RANGE_FIRST, FREE_PORT_RANGE_LAST).isNotEqualTo(DEFAULT_PORT);
 
     try (final Jedis jedis = new Jedis("localhost", port)) {
       assertThat(jedis.auth("root", DEFAULT_PASSWORD_FOR_TESTS)).isEqualTo("OK");

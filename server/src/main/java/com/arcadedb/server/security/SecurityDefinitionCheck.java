@@ -68,8 +68,13 @@ public final class SecurityDefinitionCheck {
    * group the token is evaluated as, so a type without it is the same document the evaluator could not read.
    */
   public static String tokenPermissionsProblem(final JSONObject permissions) {
+    return tokenPermissionsProblem(permissions, true);
+  }
+
+  /** @param nameValues false when the message is also logged: a refused value may be a secret that was put in the wrong place */
+  static String tokenPermissionsProblem(final JSONObject permissions, final boolean nameValues) {
     if (permissions.has("types")) {
-      final String problem = typesProblem(permissions.get("types"), "permissions.types");
+      final String problem = typesProblem(permissions.get("types"), "permissions.types", nameValues);
       if (problem != null)
         return problem;
     }
@@ -81,7 +86,8 @@ public final class SecurityDefinitionCheck {
       for (int i = 0; i < database.length(); i++) {
         final Object value = database.get(i);
         if (!(value instanceof String) || !DATABASE_ACCESS_NAMES.contains(value))
-          return "Invalid access value '" + value + "' in permissions.database. Valid values: " + DATABASE_ACCESS_NAMES;
+          return "Invalid access value " + describe(value, i, nameValues) + " in permissions.database. Valid values: "
+              + DATABASE_ACCESS_NAMES;
       }
     }
 
@@ -93,16 +99,21 @@ public final class SecurityDefinitionCheck {
    * carrying the {@code access} list of record-level verbs. Both keys are optional, a type entry's {@code access} is not.
    */
   public static String groupProblem(final JSONObject group) {
+    return groupProblem(group, true);
+  }
+
+  /** @param nameValues as for {@link #tokenPermissionsProblem(JSONObject, boolean)} */
+  static String groupProblem(final JSONObject group, final boolean nameValues) {
     if (group.has("access")) {
       if (!(group.get("access") instanceof final JSONArray access))
         return "'access' must be a JSON array";
 
-      final String problem = groupDatabaseAccessProblem(access);
+      final String problem = groupDatabaseAccessProblem(access, nameValues);
       if (problem != null)
         return problem;
     }
 
-    return group.has("types") ? typesProblem(group.get("types"), "types") : null;
+    return group.has("types") ? typesProblem(group.get("types"), "types", nameValues) : null;
   }
 
   /**
@@ -114,13 +125,14 @@ public final class SecurityDefinitionCheck {
    * The record-level accesses belong under the group's {@code types} key, and the database-level ones under {@code access}:
    * saying {@code "read"} under {@code access} is the natural mistake, so the message says where the name belongs.
    */
-  private static String groupDatabaseAccessProblem(final JSONArray access) {
+  private static String groupDatabaseAccessProblem(final JSONArray access, final boolean nameValues) {
     for (int i = 0; i < access.length(); i++) {
       // NOT getString(): it answers a JSON object or a null with a JSONException about the array position, and turns a
       // number into its text. Anything that is not one of the known names is the same mistake and gets the same message
       final Object value = access.get(i);
       if (!(value instanceof String) || !DATABASE_ACCESS_NAMES.contains(value))
-        return "Unknown database access '" + value + "': the allowed values are " + String.join(", ", DATABASE_ACCESS_NAMES)
+        return "Unknown database access " + describe(value, i, nameValues) + ": the allowed values are "
+            + String.join(", ", DATABASE_ACCESS_NAMES)
             + ". The record-level accesses (" + String.join(", ", RECORD_ACCESS_NAMES)
             + ") belong under the 'types' key of the group";
     }
@@ -150,7 +162,11 @@ public final class SecurityDefinitionCheck {
     return null;
   }
 
-  private static String typesProblem(final Object types, final String where) {
+  private static String describe(final Object value, final int index, final boolean nameValues) {
+    return nameValues ? "'" + value + "'" : "at item " + index;
+  }
+
+  private static String typesProblem(final Object types, final String where, final boolean nameValues) {
     if (!(types instanceof final JSONObject typesObject))
       return "'" + where + "' must be a JSON object";
 
@@ -167,7 +183,8 @@ public final class SecurityDefinitionCheck {
       for (int i = 0; i < access.length(); i++) {
         final Object value = access.get(i);
         if (!(value instanceof String) || !RECORD_ACCESS_NAMES.contains(value))
-          return "Invalid access value '" + value + "' in " + where + "." + typeName + ". Valid values: " + RECORD_ACCESS_NAMES;
+          return "Invalid access value " + describe(value, i, nameValues) + " in " + where + "." + typeName + ". Valid values: "
+              + RECORD_ACCESS_NAMES;
       }
     }
     return null;

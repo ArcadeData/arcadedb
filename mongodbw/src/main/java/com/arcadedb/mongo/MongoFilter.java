@@ -827,6 +827,8 @@ final class MongoFilter {
   private static final class BoundedRegex extends BsonRegularExpression {
     private final Pattern pattern;
     private final RegexBudget deadline;
+    // the pattern without MULTILINE, for the empty input: compiled on the first empty string, null until then and when 'm' is off
+    private       Pattern emptyInputPattern;
 
     BoundedRegex(final String regex, final String options, final RegexBudget deadline) {
       super(regex, options);
@@ -873,7 +875,22 @@ final class MongoFilter {
      */
     @Override
     public Matcher matcher(final String string) {
-      return (deadline.find(pattern, string) ? ALWAYS : NEVER).matcher(string);
+      return (deadline.find(string.isEmpty() ? emptyInputPattern() : pattern, string) ? ALWAYS : NEVER).matcher(string);
+    }
+
+    /**
+     * The pattern the empty input is searched with (issue #15093). Under MULTILINE java's {@code ^} matches "at the beginning of
+     * input and after any line terminator except at the end of input", and the start of the empty input is its end: {@code ^$}
+     * with the {@code m} option did not select {@code ''}, which PCRE, and so mongod, does. An empty input has no line to tell
+     * apart, so the same pattern without the flag gives the answer of mongod. It is compiled once per expression and searched
+     * through the same budget as the other one. An inline {@code (?m)} is not seen here.
+     */
+    private Pattern emptyInputPattern() {
+      if ((pattern.flags() & Pattern.MULTILINE) == 0)
+        return pattern;
+      if (emptyInputPattern == null)
+        emptyInputPattern = Pattern.compile(pattern.pattern(), pattern.flags() & ~Pattern.MULTILINE);
+      return emptyInputPattern;
     }
   }
 }

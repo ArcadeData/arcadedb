@@ -22,6 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandParameterMissingException;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
@@ -46,6 +47,11 @@ public class WhereClause extends SimpleNode {
   protected List<AndBlock>    flattened;
 
   public WhereClause() {
+  }
+
+  /** See {@link BooleanExpression#keepsNoReferenceToTheRow()}. */
+  public boolean keepsNoReferenceToTheRow() {
+    return baseExpression != null && baseExpression.keepsNoReferenceToTheRow();
   }
 
   public Boolean matchesFilters(final Identifiable currentRecord, final CommandContext context) {
@@ -201,9 +207,16 @@ public class WhereClause extends SimpleNode {
       throw new IllegalArgumentException("Cannot estimate from an index with zero keys");
 
     final List<String> definitionFields = index.getPropertyNames();
+    final Type[] keyTypes = ((IndexInternal) index).getKeyTypes();
     final Object[] key = new Object[nMatchingKeys];
+    for (int i = 0; i < nMatchingKeys; i++)
+      key[i] = conditions.get(definitionFields.get(i));
+    // A DOUBLE OR FLOAT EQUALS EVERY DECIMAL THAT NARROWS TO IT, A FLOAT EVERY DOUBLE: THE ENTRIES OF THE KEY IT CONVERTS TO ARE NO BOUND,
+    // AND A BOUND OF 0 EMPTIES A MATCH (ISSUES #15853 AND #15884)
+    if (FloatingKeyBound.hasLooseSlot(keyTypes, key))
+      return Long.MAX_VALUE;
     for (int i = 0; i < nMatchingKeys; i++) {
-      key[i] = convert(conditions.get(definitionFields.get(i)), ((IndexInternal) index).getKeyTypes()[i]);
+      key[i] = convert(key[i], keyTypes[i]);
       // A VALUE THAT DOES NOT CONVERT TO THE KEY TYPE (OR A LITERAL null) WOULD READ THE NULL ENTRIES, WHICH "= value" NEVER MATCHES
       if (key[i] == null)
         return Long.MAX_VALUE;

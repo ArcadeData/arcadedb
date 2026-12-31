@@ -25,12 +25,14 @@ import com.arcadedb.server.monitor.TimeSeriesReadMetrics;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -155,6 +157,7 @@ class ServerMetricsDroppedDatabaseIT extends BaseGraphServerTest {
   }
 
   private void httpQuery(final String database) throws Exception {
+    final long before = timerCount("arcadedb.http.requests", database);
     final HttpURLConnection c = (HttpURLConnection) new URL(getServerHttpUrl("/api/v1/query/" + database)).openConnection();
     c.setRequestMethod("POST");
     c.setDoOutput(true);
@@ -164,9 +167,8 @@ class ServerMetricsDroppedDatabaseIT extends BaseGraphServerTest {
     assertThat(c.getResponseCode()).isEqualTo(200);
     c.getInputStream().readAllBytes();
     c.disconnect();
-    // the request timer is recorded in the handler's finally block, after the response: wait for it
-    for (int attempt = 0; attempt < 200 && timerCount("arcadedb.http.requests", database) == 0; attempt++)
-      Thread.sleep(10);
+    // the request timer is recorded in the handler's finally block, after the response: wait for the sample of this request
+    Awaitility.await().atMost(60, TimeUnit.SECONDS).until(() -> timerCount("arcadedb.http.requests", database) > before);
   }
 
   private static int seriesOfTheTestDatabases() {

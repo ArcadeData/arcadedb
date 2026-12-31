@@ -922,11 +922,8 @@ class CypherLabelWriteRebindRegressionTest extends TestHelper {
    * pinning: an aggregating body emits a single row that carries none of the inner bindings, so the outer alias is
    * the only surviving reference to the moved node.
    * <p>
-   * Plan coverage: every {@code CALL { }} shape here is declined by {@code CypherOptimizer} today - {@code EXPLAIN}
-   * reports "Using Traditional Execution (Non-Optimized) / Reason: Query pattern not yet supported by optimizer" for
-   * all of them - so the legacy pipeline is the only path these queries can take, and {@code SubqueryStep} is the only
-   * place the redirect can live. Should the optimizer ever learn correlated subqueries, these assertions are what say
-   * whether the new path kept the guarantee.
+   * Plan coverage: the optimizer plans the MATCH clauses around a {@code CALL { }} (#15593) and {@code SubqueryStep} runs the body,
+   * so the step is the place the redirect lives.
    */
   // Regression: #7022
   @Test
@@ -1030,14 +1027,11 @@ class CypherLabelWriteRebindRegressionTest extends TestHelper {
 
   // Regression: #7022
   @Test
-  void theReportedShapeStillTakesTheLegacyPipeline() {
+  void theReportedShapeIsPlannedAndItsBodyIsRunByTheStep() {
     cypher("CREATE (:l11:l1 {id: 1})");
 
-    // A tripwire, not a requirement: nothing here wants the optimizer to keep declining correlated subqueries. It
-    // fires the day CypherOptimizer learns them, which is precisely when the four assertions above stop covering
-    // the path the reported query actually runs on - the redirect lives in SubqueryStep, and an optimized plan for
-    // a CALL { } body would need its own. Answering it means re-running this class against the new plan and then
-    // relaxing this assertion, never the other way round.
+    // The optimizer plans the OPTIONAL MATCH (#15593), and SubqueryStep still runs the body: the four assertions above cover the
+    // plan the reported query runs on, with the outer row pointed at the replacement vertex by the step
     final String plan = rowsScopedCall("""
         EXPLAIN OPTIONAL MATCH (n0)
         WITH * WHERE n0 IS NOT NULL
@@ -1047,12 +1041,7 @@ class CypherLabelWriteRebindRegressionTest extends TestHelper {
         }
         RETURN n0""", false, row -> String.valueOf(row.<Object>getProperty("executionPlanAsString"))).getFirst();
 
-    assertThat(plan)
-        .as("CypherOptimizer declines every correlated CALL { } today, so SubqueryStep is the only place the "
-            + "label-write redirect can live and the legacy pipeline is the only path this class covers. If this "
-            + "fails the optimizer has learnt the shape: check that the optimized plan still points the outer row "
-            + "at the replacement vertex, then update this assertion")
-        .contains("Non-Optimized");
+    assertThat(plan).contains("OPTIMIZED OPTIONAL MATCH").contains("CALL SUBQUERY");
   }
 
   private List<String> rowsScopedCall(final String query) {

@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -73,7 +74,7 @@ class ClusterAuthSessionResolverTest {
       }).when(plugin).lookupAuthSession(anyString(), anyString());
       doAnswer(invocation -> {
         revoked.add(invocation.getArgument(0));
-        return null;
+        return true;
       }).when(plugin).revokeAuthSession(anyString());
       return plugin;
     }
@@ -419,8 +420,8 @@ class ClusterAuthSessionResolverTest {
      * retry - which is handed off - is the one the issuer answers.
      */
     @Test
-    void anUnknownTokenOnAThreadThatMayNotDialIsRefusedWithoutBeingRemembered() {
-      assertThat(resolver.resolve(TOKEN_FROM_A, false)).isNull();
+    void anUnknownTokenOnAThreadThatMayNotDialIsNotJudgedNorRemembered() {
+      assertThatThrownBy(() -> resolver.resolve(TOKEN_FROM_A, false)).isInstanceOf(RetryLaterException.class);
       assertThat(peer.lookups()).isEmpty();
       assertThat(resolver.wouldDial(TOKEN_FROM_A)).as("not cached as a refusal").isTrue();
 

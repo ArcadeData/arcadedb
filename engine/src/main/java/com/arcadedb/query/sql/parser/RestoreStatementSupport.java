@@ -18,8 +18,12 @@
  */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
+import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.StatementDeadlineScope;
 
 /**
  * Shared SET/CONTENT application for the RESTORE DOCUMENT/VERTEX/EDGE statements. Mirrors the same evaluation calls
@@ -29,6 +33,17 @@ import com.arcadedb.query.sql.executor.CommandContext;
  */
 final class RestoreStatementSupport {
   private RestoreStatementSupport() {
+  }
+
+  /** Restores the record. The triggers this fires stay within the deadline of the statement. */
+  static RID restoreRecord(final DatabaseInternal database, final MutableDocument record, final LocalBucket bucket, final long position,
+      final CommandContext context) {
+    final StatementDeadlineScope.Scope outer = StatementDeadlineScope.enter(context);
+    try {
+      return database.restoreRecord(record, bucket, position);
+    } finally {
+      StatementDeadlineScope.exit(outer);
+    }
   }
 
   /**

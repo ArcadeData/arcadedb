@@ -629,6 +629,7 @@ public class MongoDBBackend extends AbstractMongoBackend {
     try {
       final ServerSecurityUser user = server.getSecurity().authenticate(userName, userPassword, authDatabase);
       authenticatedUsers.put(channel, user);
+      MongoConnectionAdmission.authenticated(channel);
     } catch (final ServerSecurityException e) {
       authenticatedUsers.remove(channel);
       throw new Refusal(AUTHENTICATION_FAILED, "AuthenticationFailed", "Authentication failed");

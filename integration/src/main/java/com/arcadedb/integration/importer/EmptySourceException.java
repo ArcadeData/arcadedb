@@ -18,6 +18,8 @@
  */
 package com.arcadedb.integration.importer;
 
+import com.arcadedb.utility.UrlRedaction;
+
 /**
  * A source of zero bytes, whatever its format. Its own type because {@link Importer} answers it by what else the import names:
  * beside a source that is not empty it is skipped with a warning, otherwise it fails the import (issue #11311).
@@ -26,6 +28,6 @@ package com.arcadedb.integration.importer;
  */
 public class EmptySourceException extends ImportException {
   public EmptySourceException(final String url) {
-    super("Cannot import the source '" + url + "': it is empty");
+    super("Cannot import the source '" + UrlRedaction.redact(url) + "': it is empty");
   }
 }

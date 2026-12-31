@@ -271,6 +271,42 @@ class ForwardedRequestIdContextTest {
     assertThat(ForwardedRequestIdContext.wholeRequestForward(1, "sql", CMD)).isNull();
   }
 
+  /** Issue #16079: a request with no id is forwarded whole too, with no key and no ordinal, and only its first forward is. */
+  @Test
+  void aRequestWithNoIdIsForwardedWholeWithoutAKey() {
+    ForwardedRequestIdContext.setWholeRequestWithoutId();
+    ForwardedRequestIdContext.declareWholeRequestCommand("sql", CMD, BODY);
+
+    final int ordinal = ForwardedRequestIdContext.nextForwardOrdinal();
+    assertThat(ordinal).isZero();
+    final ForwardedRequestIdContext.WholeRequest whole = ForwardedRequestIdContext.wholeRequestForward(ordinal, "sql", CMD);
+    assertThat(whole).isNotNull();
+    assertThat(whole.clientKey()).isNull();
+    assertThat(whole.clientBody()).isEqualTo(BODY);
+    assertThat(ForwardedRequestIdContext.requestId()).isNull();
+    assertThat(ForwardedRequestIdContext.clientKey()).isNull();
+
+    assertThat(ForwardedRequestIdContext.wholeRequestForward(ForwardedRequestIdContext.nextForwardOrdinal(), "sql", CMD))
+        .as("a second forward is a part of the request").isNull();
+
+    ForwardedRequestIdContext.restartOrdinals();
+    assertThat(ForwardedRequestIdContext.wholeRequestForward(ForwardedRequestIdContext.nextForwardOrdinal(), "sql", CMD))
+        .as("a retried attempt repeats the first forward").isNotNull();
+
+    ForwardedRequestIdContext.clear();
+    assertThat(ForwardedRequestIdContext.wholeRequestForward(ForwardedRequestIdContext.nextForwardOrdinal(), "sql", CMD)).isNull();
+  }
+
+  /** Issue #16079: once this node ran a command of the request itself, a forward is a part of it, with or without an id. */
+  @Test
+  void aRequestWithNoIdThatRanLocallyIsNotForwardedWhole() {
+    ForwardedRequestIdContext.setWholeRequestWithoutId();
+    ForwardedRequestIdContext.declareWholeRequestCommand("sql", CMD, BODY);
+    ForwardedRequestIdContext.markExecutedLocally();
+
+    assertThat(ForwardedRequestIdContext.wholeRequestForward(ForwardedRequestIdContext.nextForwardOrdinal(), "sql", CMD)).isNull();
+  }
+
   /** Only a value an idempotency key can be - a lower-case hex SHA-256 digest - is parsed or published. */
   @Test
   void onlyAValueAnIdempotencyKeyCanBeIsAccepted() {

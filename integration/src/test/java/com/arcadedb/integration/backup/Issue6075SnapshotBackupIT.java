@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.PageManager;
 import com.arcadedb.integration.TestHelper;
+import com.arcadedb.integration.backup.format.FullBackupFormat;
 import com.arcadedb.integration.restore.Restore;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.utility.FileUtils;
@@ -38,6 +39,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -88,6 +93,7 @@ class Issue6075SnapshotBackupIT {
     FileUtils.deleteRecursively(new File(DATABASE_PATH));
     FileUtils.deleteRecursively(new File(RESTORED_PATH));
     new File(BACKUP_FILE).delete();
+    new File(BACKUP_FILE + FullBackupFormat.DIGEST_SUFFIX).delete();
   }
 
   /**
@@ -213,6 +219,10 @@ class Issue6075SnapshotBackupIT {
             .contains("Point-in-time snapshot unusable");
 
         assertThat(new File(BACKUP_FILE)).exists();
+        // ISSUE #15629: THE DIGEST IS THE ONE OF THE SECOND ATTEMPT ALONE, NOT OF THE BYTES THE ABANDONED ONE WROTE TOO
+        assertThat(Files.readString(Path.of(BACKUP_FILE + FullBackupFormat.DIGEST_SUFFIX))).isEqualTo(
+            HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(Path.of(BACKUP_FILE)))) + "  "
+                + new File(BACKUP_FILE).getName() + "\n");
         new Restore(BACKUP_FILE, RESTORED_PATH).setVerboseLevel(0).restoreDatabase();
 
         try (final Database restored = new DatabaseFactory(RESTORED_PATH).open()) {

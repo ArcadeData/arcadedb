@@ -104,12 +104,16 @@ public class UpdateExecutionPlanner {
     liftSetSubQueries(result, context);
     handleTarget(result, context, this.target, this.whereClause, this.timeout, limitValue);
 
-    handleUpsert(result, context, this.target, this.whereClause, this.upsert);
+    final UpsertStep upsertStep = handleUpsert(result, context, this.target, this.whereClause, this.upsert);
     handleTimeout(result, context, this.timeout);
     convertToModifiableResult(result, context, sourceSelection);
     handleLimit(result, context, this.limit);
     handleReturnBefore(result, context, this.returnBefore);
+    if (upsertStep != null)
+      result.chain(new UpsertStep.RememberKeyStep(upsertStep, context));
     handleOperations(result, context, this.operations);
+    if (upsertStep != null)
+      result.chain(new UpsertStep.KeepKeyStep(upsertStep, context));
     handleApplyDefaults(result, context, this.applyDefaults);
     handleSave(result, target.getItem().getBucket(), context);
     handleBatch(result, context, this.batch);
@@ -199,12 +203,14 @@ public class UpdateExecutionPlanner {
       plan.chain(new BatchStep(batch, context));
   }
 
-  private void handleUpsert(final UpdateExecutionPlan plan, final CommandContext context, final FromClause target,
+  private UpsertStep handleUpsert(final UpdateExecutionPlan plan, final CommandContext context, final FromClause target,
       final WhereClause where,
       final boolean upsert) {
-    if (upsert) {
-      plan.chain(new UpsertStep(target, where, context));
-    }
+    if (!upsert)
+      return null;
+    final UpsertStep step = new UpsertStep(target, where, context);
+    plan.chain(step);
+    return step;
   }
 
   private void handleApplyDefaults(final UpdateExecutionPlan plan, final CommandContext context,
