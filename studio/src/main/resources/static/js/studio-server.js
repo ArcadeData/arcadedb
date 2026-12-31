@@ -370,6 +370,7 @@ function displayMetrics() {
   var executorRowLabels = { "query": "Query Parallelism", "sparse_vector": "Sparse Vector Scoring",
       "parallel_scan": "Parallel Scan Producers", "async_command": "Async DDL Commands",
       "security_refresh": "Security Permission Refresh", "security_seed": "HA Security Seed",
+      "security_user_removal": "Security User Removal",
       "security_catch_up": "HA Security Catch-Up", "snapshot_install": "HA Snapshot Install",
       "sm_lifecycle": "HA State Machine Lifecycle", "database_deleter": "HA Dropped Database Deleter",
       "channel_recovery": "HA Channel Recovery", "stalled_resync": "HA Stalled Replica Resync",
@@ -467,12 +468,10 @@ function updateServerSetting(key, value) {
         },
       })
       .done(function (data) {
-        if (data.error) {
-          $("#authorizationCodeMessage").html(data.error);
-          return false;
-        }
         displayServerSettings();
-        return true;
+      })
+      .fail(function (jqXHR) {
+        globalNotifyError(jqXHR.responseText);
       });
   });
 }
@@ -744,7 +743,7 @@ function terminateRunningQuery(id) {
       })
       .done(function (data) {
         const outcome = describeTerminateOutcome(data.result ? data.result.status : null);
-        globalNotify("Terminate Query", escapeHtml(outcome.text), outcome.type);
+        globalNotify("Terminate Query", outcome.text, outcome.type);
         loadRunningQueries();
       })
       .fail(function (jqXHR) {

@@ -171,7 +171,7 @@ public final class MultiTypeIndexes {
    */
   public static void drop(final Schema schema, final Entry entry) {
     for (final String owned : entry.owned())
-      if (schema.existsIndex(owned))
+      if (schema.existsIndex(owned) || schema.getEmbedded().isLostIndex(owned))
         schema.dropIndex(owned);
     remove(schema, entry.name());
   }

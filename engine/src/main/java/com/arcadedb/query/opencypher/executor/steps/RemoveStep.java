@@ -34,6 +34,7 @@ import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.HeldCollectionRefresher;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
+import com.arcadedb.query.opencypher.executor.MatchedContent;
 import com.arcadedb.query.opencypher.executor.SelectionPredicates;
 import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
@@ -72,6 +73,8 @@ public class RemoveStep extends AbstractExecutionStep {
   private final ExpressionEvaluator evaluator;
   // The predicates that selected the records the clause writes, evaluated again on a target reloaded with changed content (#11818)
   private final SelectionPredicates selection;
+  // What the records the statement writes held before, resolved for each row (issue #16158)
+  private       MatchedContent      matchedContent;
   // Lines up the records the row's lists and maps hold with what the statement wrote (issue #11754): the statement's own,
   // shared by every clause, resolved at the start of each row
   private HeldCollectionRefresher heldCollections;
@@ -230,6 +233,8 @@ public class RemoveStep extends AbstractExecutionStep {
     heldCollections = HeldCollectionRefresher.of(context);
     heldCollections.refresh(result);
 
+    matchedContent = selection.beforeWrites(result, context);
+
     // In the statement's transaction, which OpenCypherQueryEngine opens when the caller has none (issue #10190). One of
     // its own per row committed a relabelled node in its new type, where the scan of the label put back met it again,
     // forever
@@ -354,6 +359,7 @@ public class RemoveStep extends AbstractExecutionStep {
     final boolean propertyExisted = mutableDoc.has(property);
 
     // Remove the property (setting to null removes it)
+    matchedContent.beforeWrite(mutableDoc, selection);
     mutableDoc.remove(property);
 
     // Save the modified document
@@ -466,7 +472,9 @@ public class RemoveStep extends AbstractExecutionStep {
 
     // Rewrite the vertex under the reduced type. The record moves, so the replacement is recorded and every
     // alias of this node in the row - and in every later row - follows it.
-    replacements.replace(vertex, newTypeName);
+    matchedContent.beforeWrite(vertex, selection);
+    replacements.trackIn(matchedContent);
+    matchedContent.moved(vertex.getIdentity(), replacements.replace(vertex, newTypeName).getIdentity());
 
     context.getStatistics().addLabelsRemoved(removedLabelsCount);
 

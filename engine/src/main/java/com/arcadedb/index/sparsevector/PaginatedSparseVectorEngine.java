@@ -29,6 +29,9 @@ import com.arcadedb.engine.OwnTransaction;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.utility.IntHashSet;
@@ -258,6 +261,9 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
    */
   record PartitionPlan(RID[] boundaries, int reservedWorkers) {
   }
+
+  /** How the errors of the heap limits name what a search holds. */
+  private static final String CURSOR_HEAP_OPERATION = "sparse vector query dimensions";
 
   /**
    * Queries that took the partitioned path (issue #4085). Whether a query is split depends on how
@@ -547,6 +553,10 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     if (queryDims.length != queryWeights.length)
       throw new IllegalArgumentException("queryDims and queryWeights must have equal length");
 
+    final SparseQueryTerms terms = queryTerms(queryDims, queryWeights);
+    final int[] dims = terms.dims();
+    final float[] weights = terms.weights();
+
     refreshSegmentsFromFileManager();
 
     final MemSnapshot mtSnapshot = captureMemtables();
@@ -556,19 +566,19 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     // ThreadPoolExecutor that this JVM has just been told it will never use, which an embedded
     // deployment that disabled the feature should not be paying for.
     if (GlobalConfiguration.SPARSE_VECTOR_SCORING_MAX_PARTITIONS.getValueAsInteger() == 1)
-      return rangeTopK(queryDims, queryWeights, k, mtSnapshot, segSnapshot, null, null, guard);
+      return rangeTopK(dims, weights, k, mtSnapshot, segSnapshot, null, null, guard);
 
     // Registered for the whole call, split or not: the split decision is made against how many
     // queries are running, and a query that stays serial still occupies its caller's thread.
     final SparseVectorScoringPool pool = SparseVectorScoringPool.getInstance();
     pool.queryStarted();
     try {
-      final PartitionPlan plan = planPartitionBoundaries(queryDims, segSnapshot);
+      final PartitionPlan plan = planPartitionBoundaries(dims, segSnapshot);
       if (plan != null) {
         partitionedQueries.incrementAndGet();
         pool.querySplit();
         try {
-          return parallelTopK(queryDims, queryWeights, k, mtSnapshot, segSnapshot, plan.boundaries(), guard);
+          return parallelTopK(dims, weights, k, mtSnapshot, segSnapshot, plan.boundaries(), guard);
         } finally {
           // Hand back exactly what the pool recorded, not what the split asked for: leaking it would
           // permanently shrink what later queries believe is free, and over-releasing would let them
@@ -577,7 +587,7 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
         }
       }
 
-      return rangeTopK(queryDims, queryWeights, k, mtSnapshot, segSnapshot, null, null, guard);
+      return rangeTopK(dims, weights, k, mtSnapshot, segSnapshot, null, null, guard);
     } finally {
       pool.queryFinished();
     }
@@ -598,16 +608,55 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
       throws IOException {
     // A range that starts on a bound already reached opens no cursor at all
     guard.check();
+    final OperationHeapLimit heap = cursorHeap(guard);
     final DimCursor[] cursors = new DimCursor[queryDims.length];
     try {
-      for (int i = 0; i < queryDims.length; i++)
-        cursors[i] = openMergedCursor(queryDims[i], mtSnapshot, segSnapshot);
+      openCursors(cursors, queryDims, mtSnapshot, segSnapshot, heap, guard);
       return BmwScorer.topK(queryDims, queryWeights, cursors, k, startInclusive, endExclusive, guard);
     } finally {
-      for (final DimCursor c : cursors)
-        if (c != null)
-          c.close();
+      closeCursors(cursors);
+      heap.release();
     }
+  }
+
+  /**
+   * The dimensions a search opens cursors for: each one once, and no more of them than
+   * {@link GlobalConfiguration#QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP} allows.
+   */
+  private SparseQueryTerms queryTerms(final int[] queryDims, final float[] queryWeights) {
+    final SparseQueryTerms terms = SparseQueryTerms.of(queryDims, queryWeights);
+    OperationHeapLimit.of(database, CURSOR_HEAP_OPERATION).check(terms.dims().length);
+    return terms;
+  }
+
+  /**
+   * What the cursors of one traversal are charged to: the heap budget of the query {@code guard} belongs to, or one of its
+   * own for a call that runs outside a command.
+   */
+  private static OperationHeapLimit cursorHeap(final WorkGuard guard) {
+    QueryHeapTracker tracker = null;
+    if (QueryHeapBudget.isEnabled()) {
+      tracker = guard.getQueryHeapTracker();
+      if (tracker == null)
+        tracker = new QueryHeapTracker();
+    }
+    return OperationHeapLimit.ofBytes(tracker, CURSOR_HEAP_OPERATION);
+  }
+
+  private void openCursors(final DimCursor[] cursors, final int[] queryDims, final MemSnapshot mtSnapshot,
+      final PaginatedSegmentReader[] segSnapshot, final OperationHeapLimit heap, final WorkGuard guard) throws IOException {
+    for (int i = 0; i < queryDims.length; i++) {
+      guard.checkPeriodically(i);
+      cursors[i] = openMergedCursor(queryDims[i], mtSnapshot, segSnapshot);
+      if (cursors[i] != null)
+        heap.charge(cursors[i].estimatedHeapBytes(params.blockSize()));
+    }
+  }
+
+  private static void closeCursors(final DimCursor[] cursors) {
+    for (final DimCursor c : cursors)
+      if (c != null)
+        c.close();
   }
 
   /** Number of {@link #topK} calls that were split into parallel RID ranges. */
@@ -931,8 +980,9 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     if (queryDims.length != queryWeights.length)
       throw new IllegalArgumentException("queryDims and queryWeights must have equal length");
 
-    return groupedSearch(queryDims, cursors -> BmwScorer.topKGrouped(queryDims, queryWeights, cursors, limit, groupSize,
-        groupKeyResolver, allowedRIDs, excludedRIDs, guard));
+    final SparseQueryTerms terms = queryTerms(queryDims, queryWeights);
+    return groupedSearch(terms.dims(), guard, cursors -> BmwScorer.topKGrouped(terms.dims(), terms.weights(), cursors, limit,
+        groupSize, groupKeyResolver, allowedRIDs, excludedRIDs, guard));
   }
 
   /**
@@ -962,7 +1012,8 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     if (queryDims.length != queryWeights.length)
       throw new IllegalArgumentException("queryDims and queryWeights must have equal length");
 
-    return groupedSearch(queryDims, cursors -> BmwScorer.topKForGroups(queryDims, queryWeights, cursors,
+    final SparseQueryTerms terms = queryTerms(queryDims, queryWeights);
+    return groupedSearch(terms.dims(), guard, cursors -> BmwScorer.topKForGroups(terms.dims(), terms.weights(), cursors,
         new BmwScorer.FixedGroups(groupKeys, groupSize, floor), groupKeyResolver, allowedRIDs, excludedRIDs, guard));
   }
 
@@ -975,7 +1026,8 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
    * Runs a grouped search against one snapshot of the memtable and segments. The search may traverse more than once
    * (issue #8002), and every traversal must read the same snapshot, so the cursors are opened from it on demand.
    */
-  private List<RidScore> groupedSearch(final int[] queryDims, final GroupedSearch search) throws IOException {
+  private List<RidScore> groupedSearch(final int[] queryDims, final WorkGuard guard, final GroupedSearch search)
+      throws IOException {
     refreshSegmentsFromFileManager();
 
     final MemSnapshot mtSnapshot = captureMemtables();
@@ -991,21 +1043,22 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     if (pool != null)
       pool.queryStarted();
 
+    final OperationHeapLimit heap = cursorHeap(guard);
     try {
       return search.run(() -> {
+        // A second traversal opens its cursors after the first closed its own
+        heap.release();
         final DimCursor[] cursors = new DimCursor[queryDims.length];
         try {
-          for (int i = 0; i < queryDims.length; i++)
-            cursors[i] = openMergedCursor(queryDims[i], mtSnapshot, segSnapshot);
+          openCursors(cursors, queryDims, mtSnapshot, segSnapshot, heap, guard);
         } catch (final IOException | RuntimeException e) {
-          for (final DimCursor c : cursors)
-            if (c != null)
-              c.close();
+          closeCursors(cursors);
           throw e;
         }
         return cursors;
       });
     } finally {
+      heap.release();
       if (pool != null)
         pool.queryFinished();
     }

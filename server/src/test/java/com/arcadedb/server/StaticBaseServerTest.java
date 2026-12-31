@@ -122,8 +122,8 @@ public abstract class StaticBaseServerTest {
    * Ratis answers that bind failure with {@code System.exit(1)}, which kills the whole test fork. That is what the
    * first version of this helper, which asked the OS for port 0, ran into while verifying issue #7496.
    */
-  static final int FREE_PORT_RANGE_FIRST = 15000;
-  static final int FREE_PORT_RANGE_LAST  = 32767;
+  public static final int FREE_PORT_RANGE_FIRST = 15000;
+  public static final int FREE_PORT_RANGE_LAST  = 32767;
 
   /**
    * {@code count} distinct TCP ports free right now, for a listener that has no range to fall back on the way the HTTP
@@ -188,8 +188,11 @@ public abstract class StaticBaseServerTest {
     ServerSocket socket = null;
     try {
       socket = new ServerSocket();
-      // Deliberately no setReuseAddress(true): a port still in TIME_WAIT from a server that just stopped counts as
-      // busy here, so the probe prefers a port nothing has touched recently over one it would have to share.
+      // Off explicitly: Java turns SO_REUSEADDR on for every ServerSocket except on Windows. With it on, macOS lets this
+      // wildcard bind succeed on a port another process holds on 127.0.0.1 or ::1, and that process then answers the
+      // test's client (issue #16324). Off, a port still in TIME_WAIT from a server that just stopped also counts as
+      // busy, so the probe prefers a port nothing has touched recently.
+      socket.setReuseAddress(false);
       socket.bind(new InetSocketAddress(port));
       return socket;
     } catch (final IOException busy) {

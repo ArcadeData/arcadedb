@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.executor;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.Identifiable;
@@ -33,11 +34,14 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.exception.VertexNotFoundException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.EdgeLinkedList;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -49,11 +53,14 @@ import com.arcadedb.schema.EdgeType;
 import com.arcadedb.utility.LongRangeList;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.logging.Level;
 
@@ -113,6 +120,8 @@ public final class LabelReplacements {
    * {@code $CONTEXT} and fall back to the database's global variables when missing.
    */
   private static final String   CONTEXT_KEY   = "$cypher.labelReplacements";
+  // From this depth the lists and maps of a row value are remembered while it is redirected: they may be shared at every level
+  private static final int      REDIRECT_SHARED_DEPTH = 3;
   /** What the heap budget is charged for, as its refusal names it. */
   static final         String   HEAP_OPERATION = "label write";
   /**
@@ -133,8 +142,12 @@ public final class LabelReplacements {
   // THE SAME FOR A RE-ATTACHED LIGHTWEIGHT EDGE, BY THE OBJECT THE REDIRECT HANDS OUT: ITS IDENTITY IS THE (TYPE, OUT, IN)
   // TRIPLE, WHICH A PARALLEL TWIN CREATED LATER SHARES, SO KEYING IT BY RID WOULD MERGE TWO RELATIONSHIPS UNDER DISTINCT
   private final Map<Edge, Edge>        lightweightOrigins = new IdentityHashMap<>();
+  // The nested lists and maps of the value being redirected, each with its live form; null when there is none
+  private       Map<Object, Object>    redirected;
   // The context of the statement this map belongs to, which alone ends it (see endOfStatement); null for a private map
   private final CommandContext   owner;
+  // What the records the statement wrote held before, which follows a re-attached edge to its new identity (issue #16158)
+  private       MatchedContent   matchedContent;
   // The database the held positions live in, set by the first hold
   private       Database         database;
   // Set once the holds were given back: each one is released exactly once, since a hold is counted per holder in the bucket
@@ -579,6 +592,28 @@ public final class LabelReplacements {
    * anything moved - when nothing inside it was replaced.
    */
   private Object redirectValue(final Object value) {
+    try {
+      return redirectValue(value, 0);
+    } finally {
+      redirected = null;
+    }
+  }
+
+  /** The live form of a list or map met inside other ones, rebuilt once whatever the number of references the value holds to it. */
+  private Object redirectNested(final Object container, final int depth) {
+    if (depth < REDIRECT_SHARED_DEPTH)
+      return redirectContainer(container, depth);
+    if (redirected == null)
+      redirected = new IdentityHashMap<>();
+    final Object known = redirected.get(container);
+    if (known != null)
+      return known;
+    final Object live = redirectContainer(container, depth);
+    redirected.put(container, live);
+    return live;
+  }
+
+  private Object redirectValue(final Object value, final int depth) {
     if (value instanceof Vertex vertex)
       return resolve(vertex);
 
@@ -589,11 +624,18 @@ public final class LabelReplacements {
       return redirectPath(path);
 
     // A lazy range holds numbers only, and every row served after a label write is walked: it is not materialised for that
-    if (value instanceof List<?> list && !(value instanceof LongRangeList)) {
+    if (value instanceof List<?> && !(value instanceof LongRangeList) || value instanceof Map<?, ?>)
+      return redirectNested(value, depth);
+
+    return value;
+  }
+
+  private Object redirectContainer(final Object value, final int depth) {
+    if (value instanceof List<?> list) {
       List<Object> rebuilt = null;
       for (int i = 0; i < list.size(); i++) {
         final Object element = list.get(i);
-        final Object live = redirectValue(element);
+        final Object live = redirectValue(element, depth + 1);
         if (live != element && rebuilt == null)
           rebuilt = new ArrayList<>(list);
         if (rebuilt != null)
@@ -606,7 +648,7 @@ public final class LabelReplacements {
       Map<Object, Object> rebuilt = null;
       for (final Map.Entry<?, ?> entry : map.entrySet()) {
         final Object element = entry.getValue();
-        final Object live = redirectValue(element);
+        final Object live = redirectValue(element, depth + 1);
         if (live != element && rebuilt == null)
           rebuilt = new LinkedHashMap<>(map);
         if (rebuilt != null)
@@ -636,7 +678,7 @@ public final class LabelReplacements {
     }
     final List<Edge> liveEdges = new ArrayList<>(pathEdges.size());
     for (final Edge edge : pathEdges) {
-      final Object live = redirectValue(edge);
+      final Object live = resolveEdge(edge);
       moved |= live != edge;
       liveEdges.add((Edge) live);
     }
@@ -728,14 +770,28 @@ public final class LabelReplacements {
     final List<EdgeToMigrate> toMigrate = new ArrayList<>();
     // Outgoing first, so a self-loop is migrated exactly once: the incoming pass below skips it rather than
     // re-creating it as a second edge between the same pair.
-    for (final Edge edge : vertex.getEdges(Vertex.DIRECTION.OUT)) {
+    // #15729: the edges are read from pages already in the transaction, so a commit that changes one of them, or the lists, from
+    // here on refuses this one: what is re-created is what the delete below removes
+    final EdgeLinkedList outgoing = edgeListForRewrite((VertexInternal) vertex, Vertex.DIRECTION.OUT);
+    final EdgeLinkedList incoming = edgeListForRewrite((VertexInternal) vertex, Vertex.DIRECTION.IN);
+    for (final Iterator<Edge> it = edgesOf(outgoing); it.hasNext(); ) {
+      final Edge edge = it.next();
+      readListedEdge(database, edge, originalRid, Vertex.DIRECTION.OUT);
       final RID in = edge.getIn();
       toMigrate.add(new EdgeToMigrate(edge, edge.getTypeName(), null, originalRid.equals(in) ? null : in, propertiesOf(edge)));
     }
     final boolean anyUnidirectional = database.getSchema().hasUnidirectionalEdgeTypes();
-    for (final Edge edge : vertex.getEdges(Vertex.DIRECTION.IN)) {
+    for (final Iterator<Edge> it = edgesOf(incoming); it.hasNext(); ) {
+      final Edge edge = it.next();
       // A pointer a bulk load stored for a unidirectional type is migrated with the edges below, which answer for it
-      if (originalRid.equals(edge.getOut()) || (anyUnidirectional && isUnidirectional(database, edge)))
+      if (anyUnidirectional && isUnidirectional(database, edge))
+        continue;
+      if (RID.linkOf(edge.getIdentity().getBucketId()) != 0)
+        // The edge is stored in the linked database and has to be created again there (issue #15819): refused before anything is written
+        throw new UnsupportedOperationException("The label of " + originalRid + " cannot be changed: its edge " + edge.getIdentity()
+            + " is stored in a linked database. Delete the edge, change the label and create the edge again");
+      readListedEdge(database, edge, originalRid, Vertex.DIRECTION.IN);
+      if (originalRid.equals(edge.getOut()))
         continue;
       toMigrate.add(new EdgeToMigrate(edge, edge.getTypeName(), edge.getOut(), null, propertiesOf(edge)));
     }
@@ -754,8 +810,16 @@ public final class LabelReplacements {
     // The delete also deletes every edge collected above, on both of its endpoints. A step a listener or a trigger refuses fails
     // the statement (issue #14975): a refused delete would otherwise leave the original beside its copy, a refused create would
     // lose the vertex. The delete veto is checked before anything is touched; a create veto is rolled back with the statement
-    if (!((DatabaseInternal) database).deleteRecordReportingVeto(vertex))
-      throw RecordVetoedException.ofDelete(originalRid);
+    try {
+      if (!((DatabaseInternal) database).deleteRecordReportingVeto(vertex))
+        throw RecordVetoedException.ofDelete(originalRid);
+    } catch (final VertexNotFoundException e) {
+      // The content of the vertex was read before the commit that deleted it, and its page after: the conflict modify() reports above
+      if (!originalRid.equals(e.getRID()))
+        throw e;
+      throw new ConcurrentModificationException(
+          "Vertex " + originalRid + " was deleted by a concurrent transaction during its label write. Please retry the operation", e);
+    }
 
     // The records the statement created whose type has a READONLY property: a replacement of one is still being created by it (#14551)
     final CreatedReadonlyRecords createdRecords = CreatedReadonlyRecords.existing(owner);
@@ -783,6 +847,57 @@ public final class LabelReplacements {
           originalRid, originalTypeName, newTypeName, migratedEdges);
 
     return newVertex;
+  }
+
+  /**
+   * The edge list of the vertex {@link #replace} rewrites, with its pages in the transaction, or null when there is none. Every
+   * neighbour the list names is one the commit checks (issue #15729): the RID of an edge whose neighbour a concurrent label write
+   * moved can hold another edge by the time its record is read, which names other vertices, or none when the record is gone.
+   */
+  private static EdgeLinkedList edgeListForRewrite(final VertexInternal vertex, final Vertex.DIRECTION direction) {
+    final DatabaseInternal database = (DatabaseInternal) vertex.getDatabase();
+    final EdgeLinkedList edges = database.getGraphEngine().getEdgeListForRewrite(vertex, direction);
+    if (edges == null)
+      return null;
+    final RID vertexRid = vertex.getIdentity();
+    final TransactionContext tx = database.getTransaction();
+    for (final Iterator<RID> it = edges.ridIterator(); it.hasNext(); ) {
+      final RID neighbour = it.next();
+      // A dangling entry can name a bucket that was dropped, which the commit could not lock
+      if (!vertexRid.equals(neighbour) && database.getSchema().getBucketByIdIfExists(neighbour.getBucketId()) != null)
+        tx.requireVertexNotDeletedSinceBegin(neighbour);
+    }
+    return edges;
+  }
+
+  private static Iterator<Edge> edgesOf(final EdgeLinkedList edges) {
+    return edges != null ? edges.edgeIteratorKnowingEndpoints() : Collections.emptyIterator();
+  }
+
+  /**
+   * Reads the record of an edge reached through the {@code direction} list of {@code vertexRid}, and refuses one that does not join
+   * the two vertices the entry of the list does (issue #15729). The RID of a relationship a concurrent label write re-created is
+   * free, and another relationship can have taken it after the list was read: re-created from that record, the relationship became a
+   * self loop. Refused as a conflict, like a list the delete cannot read; one that stays after a retry is a damaged list, and the
+   * delete would remove a relationship of other vertices through it.
+   */
+  private static void readListedEdge(final Database database, final Edge edge, final RID vertexRid, final Vertex.DIRECTION direction) {
+    // What the list says, as long as the record was not loaded: the iterator hands the endpoints over
+    final RID listedOut = edge.getOut();
+    final RID listedIn = edge.getIn();
+    RecordNotFoundException missing = null;
+    try {
+      ((DatabaseInternal) database).getGraphEngine().readEdgeForRewrite(edge);
+    } catch (final RecordNotFoundException e) {
+      missing = e;
+    }
+    if (missing != null || !vertexRid.equals(direction == Vertex.DIRECTION.OUT ? edge.getOut() : edge.getIn())
+        || !Objects.equals(listedOut, edge.getOut()) || !Objects.equals(listedIn, edge.getIn()))
+      throw new ConcurrentModificationException("The " + direction + " edge list of vertex " + vertexRid + " names edge "
+          + edge.getIdentity() + " (" + listedOut + " -> " + listedIn + "), whose record "
+          + (missing != null ? "is gone" : "joins " + edge.getOut() + " -> " + edge.getIn())
+          + ": a concurrent transaction changed it. Please retry the operation. If it persists the list is damaged: run `CHECK DATABASE RECORD "
+          + vertexRid + " FIX`", missing);
   }
 
   /** Saves the replacement of a vertex that was just deleted and re-creates its edges on it, as {@link #replace} left them to do. */
@@ -864,8 +979,13 @@ public final class LabelReplacements {
   }
 
   private static boolean isUnidirectional(final Database database, final Edge edge) {
-    return database.getSchema().getTypeByBucketId(edge.getIdentity().getBucketId()) instanceof EdgeType type
+    return DatabaseLinks.typeOf(database, edge.getIdentity()) instanceof EdgeType type
         && !type.isBidirectional();
+  }
+
+  /** Tells {@code matchedContent} the identities the edges the next replacements re-attach are given. */
+  public void trackIn(final MatchedContent matchedContent) {
+    this.matchedContent = matchedContent;
   }
 
   private void track(final Edge original, final Edge replacement) {
@@ -882,6 +1002,8 @@ public final class LabelReplacements {
     final Identifiable origin = originOf(original);
     final Identifiable root = origin != null ? origin : original;
     final RID replacementRid = replacement.getIdentity();
+    if (matchedContent != null)
+      matchedContent.moved(rid, replacementRid);
     if (replacementRid instanceof LightEdgeRID)
       put(lightweightOrigins, replacement, (Edge) root);
     else if (replacementRid != null)

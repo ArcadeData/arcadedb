@@ -20,6 +20,7 @@ package com.arcadedb.index.vector;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.engine.Bucket;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
@@ -956,8 +957,11 @@ public final class VectorUtils {
    * @param bucketAllowed tests a bucket id the search covers; {@code null} covers every bucket
    *
    * @throws IndexException when a covered bucket with records has no usable bucket index
+   * @throws ConcurrentModificationException when the index was created after the transaction wrote to its type and misses its changes
+   * (issue #14689)
    */
   public static void requireBucketIndexes(final TypeIndex typeIndex, final Database database, final IntPredicate bucketAllowed) {
+    typeIndex.requireVisibleToTransaction();
     if (typeIndex.isComplete())
       return;
     List<String> missing = null;

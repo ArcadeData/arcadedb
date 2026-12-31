@@ -23,6 +23,7 @@ import org.apache.ratis.grpc.server.GrpcLogAppender;
 import org.apache.ratis.proto.RaftProtos.AppendEntriesRequestProto;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.server.RaftServer;
+import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.leader.FollowerInfo;
 import org.apache.ratis.server.leader.LeaderState;
 import org.apache.ratis.server.raftlog.RaftLog;
@@ -58,7 +59,10 @@ import java.util.logging.Level;
  * but a looser one that leaves this class's fallback for a follower that no longer holds its snapshot unreachable, so
  * the override still answers that question itself (issue #8548).
  * <p>
- * Once RATIS-2523 is fixed and Apache Ratis offers the #8459 fallback, drop this class, drop
+ * And it tells a follower of the last commit without waiting for the heartbeat when the leader does not record commits in the
+ * log ({@code arcadedb.ha.raftLogMetadata=false}, see {@link #owesCommitIndex()}).
+ * <p>
+ * Once RATIS-2523 is fixed and Apache Ratis offers the #8459 fallback and that commit notice, drop this class, drop
  * {@link FixedGrpcRpcType} / {@link FixedGrpcFactory}, and revert
  * {@code RaftPropertiesBuilder} to the stock {@code SupportedRpcType.GRPC}.
  *
@@ -95,11 +99,16 @@ public class FixedGrpcLogAppender extends GrpcLogAppender {
 
   /** Exponential moving average of the size of the entries this appender sent, 0 until the first batch (issue #11458). */
   private volatile long    averageEntryBytes;
+  /** Whether the leader records each commit in an entry of its own, which then carries the commit index to the followers. */
+  private final    boolean logMetadata;
+  /** The highest commit index sent to this follower. Read and written by the appender thread alone. */
+  private          long    sentCommitIndex = RaftLog.INVALID_LOG_INDEX;
   /** Whether the last decision was to hold entries back, so the transition is logged once rather than per iteration. */
   private volatile boolean heldBack;
 
   public FixedGrpcLogAppender(final RaftServer.Division server, final LeaderState leaderState, final FollowerInfo f) {
     super(server, leaderState, f);
+    logMetadata = RaftServerConfigKeys.Log.logMetadataEnabled(server.getRaftServer().getProperties());
     // Fail-loud startup self-check: verify the Ratis-internal matchIndex field is still present
     // and of the expected type. If a Ratis upgrade renamed/retyped the field, fail now (loudly)
     // instead of silently no-op'ing the RATIS-2523 workaround later and re-exposing the bug.
@@ -123,7 +132,11 @@ public class FixedGrpcLogAppender extends GrpcLogAppender {
   public AppendEntriesRequestProto newAppendEntriesRequest(final long callId, final boolean heartbeat) throws RaftLogIOException {
     // A heartbeat when held back: this is also reached through isFollowerCommitBehindLastCommitIndex(), which does not
     // consult hasAppendEntries()
-    final AppendEntriesRequestProto request = super.newAppendEntriesRequest(callId, heartbeat || holdBackEntries());
+    AppendEntriesRequestProto request = super.newAppendEntriesRequest(callId, heartbeat || holdBackEntries());
+    if (request == null && owesCommitIndex())
+      request = super.newAppendEntriesRequest(callId, true);
+    if (request != null)
+      sentCommitIndex = Math.max(sentCommitIndex, request.getLeaderCommit());
     if (request != null && request.getEntriesCount() > 0) {
       long bytes = 0;
       for (final LogEntryProto entry : request.getEntriesList())
@@ -131,6 +144,24 @@ public class FixedGrpcLogAppender extends GrpcLogAppender {
       averageEntryBytes = ApplyBackPressure.nextAverage(averageEntryBytes, bytes, request.getEntriesCount());
     }
     return request;
+  }
+
+  /**
+   * Whether this follower holds the whole log and has not been told of the last commit. Ratis wakes the appender for it
+   * ({@code isFollowerCommitBehindLastCommitIndex}) and then builds no request, since there is no entry to send: it counts on
+   * the entry that records the commit. Without that entry ({@code arcadedb.ha.raftLogMetadata=false}) the last commit would
+   * reach the followers with the next heartbeat, half the minimum election timeout later, and with it the reads and the
+   * {@code ALL} quorum that wait for it. The request sent instead has no entry, so it costs the follower no disk write.
+   * <p>
+   * Not while an append is in flight: a request without entries then names no previous entry and carries no usable commit
+   * index. Its reply wakes the appender again. A request that is lost is not repeated, the next heartbeat makes up for it.
+   */
+  private boolean owesCommitIndex() {
+    if (logMetadata || hasPendingDataRequests())
+      return false;
+    final FollowerInfo follower = getFollower();
+    return follower.getNextIndex() >= getRaftLog().getNextIndex()
+        && getRaftLog().getLastCommittedIndex() > Math.max(sentCommitIndex, follower.getCommitIndex());
   }
 
   private boolean holdBackEntries() {

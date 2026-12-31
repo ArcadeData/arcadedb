@@ -38,6 +38,8 @@ public class IndexSearchDescriptor {
   protected BooleanExpression keyCondition;
   protected BinaryCondition   additionalRangeCondition;
   protected BooleanExpression remainingCondition;
+  /** The ranges this one was chosen among, null when there was no such choice (issue #16336). */
+  RangeChoice                 rangeChoice;
 
   public IndexSearchDescriptor(final RangeIndex index, final AndBlock keyCondition, final BinaryCondition additional,
       final BooleanExpression remainingCondition) {

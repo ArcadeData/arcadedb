@@ -36,6 +36,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.FileUtils;
 
 import java.util.ArrayList;
@@ -134,6 +135,8 @@ public abstract class CreateTypeAbstractStatement extends DDLStatement {
    */
   @Override
   public ResultSet executeDDL(final CommandContext context) {
+    // The schema permission is required for the whole statement, IF [NOT] EXISTS included
+    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String typeName;
     if (name.getStringValue().startsWith("$")) {
       final Object resolved = context.getVariable(name.getStringValue());

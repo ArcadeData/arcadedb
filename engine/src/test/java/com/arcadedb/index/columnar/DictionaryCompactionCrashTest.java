@@ -25,6 +25,7 @@ import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.utility.CallableNoReturn;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -32,6 +33,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -45,7 +47,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class DictionaryCompactionCrashTest extends TestHelper {
   private static final String[] PROPERTIES = { "brand", "tags", "fileSize", "publishDate", "author" };
   private static final String   TYPE       = ColumnarTestData.TYPE;
-  private static final long     HANG_MS    = 10_000;
+  private static final long     HANG_MS    = 30_000;
 
   @Override
   protected void beginTest() {
@@ -129,7 +131,13 @@ class DictionaryCompactionCrashTest extends TestHelper {
     }
   }
 
-  /** Runs the compaction on its own thread until it reaches the point, kills the database there, ends it as crashed, closes it. */
+  /**
+   * Runs the compaction on its own thread until it reaches the point, kills the database there, ends it as crashed, closes it.
+   * <p>
+   * A job of the background pool holding the projection's maintenance slot (the first rank view rebuild) makes the compaction refuse at
+   * once (#16068). So the apply passes, which are what queue the pool's jobs, are held until the point is reached, and the jobs they
+   * queued already are waited for.
+   */
   private void crashAt(final KillPoint kill, final CallableNoReturn operation) throws Exception {
     final AtomicReference<Throwable> ended = new AtomicReference<>();
     final Thread worker = new Thread(() -> {
@@ -139,9 +147,15 @@ class DictionaryCompactionCrashTest extends TestHelper {
         ended.set(e);
       }
     }, "columnar-crash-compactor");
-    worker.start();
-    // a hang detector, not a latency bound
-    assertThat(kill.awaitReached(HANG_MS)).isTrue();
+    try (final AutoCloseable ignored = manager().suspendApply()) {
+      Awaitility.await("the maintenance jobs the background pool queued end").atMost(HANG_MS, TimeUnit.MILLISECONDS)
+          .pollInterval(5, TimeUnit.MILLISECONDS).until(manager()::isMaintenanceIdleForTesting);
+      worker.start();
+      // a hang detector, not a latency bound
+      if (!kill.awaitReached(HANG_MS))
+        throw new AssertionError("The compaction did not reach the kill point: it " + (worker.isAlive() ? "is still running" : "ended"),
+            ended.get());
+    }
     ((DatabaseInternal) database).kill();
     kill.releaseAsCrashed();
     worker.join(HANG_MS);

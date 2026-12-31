@@ -37,10 +37,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
@@ -51,6 +51,8 @@ import java.util.stream.Stream;
 public class TextEmbeddingsImporterLSM {
   public static final String DEFAULT_VECTOR_PROPERTY = "vector";
   public static final String DEFAULT_ID_PROPERTY     = "name";
+  /** How many embeddings are inserted per transaction, and the most that are held in memory at once. */
+  private static final int   BATCH_SIZE              = 1000;
 
   private final    InputStream      inputStream;
   private final    ImporterSettings settings;
@@ -108,83 +110,52 @@ public class TextEmbeddingsImporterLSM {
 
     beginTime = System.currentTimeMillis();
 
-    final List<TextFloatsEmbedding> texts = loadFromFile();
+    // THE EMBEDDINGS ARE INSERTED AS THEY ARE READ, ONE BATCH IN MEMORY AT A TIME: THE WHOLE SOURCE USED TO BE PARSED INTO A LIST
+    // BEFORE THE FIRST INSERT, SO THE HEAP GREW WITH THE SOURCE (ISSUE #14830)
+    long embeddings = 0;
+    final TextFloatsEmbedding[] batch = new TextFloatsEmbedding[BATCH_SIZE];
+    int batchLength = 0;
 
-    if (!texts.isEmpty()) {
-      final int dimensions = texts.getFirst().dimensions();
+    try (final BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream))) {
+      final Iterator<TextFloatsEmbedding> source = parse(reader).iterator();
 
-      logger.logLine(2, "- Parsed %,d embeddings with %,d dimensions in RAM", texts.size(), dimensions);
+      while (source.hasNext()) {
+        final TextFloatsEmbedding embedding = source.next();
 
-      // Normalize similarity function name for SQL
-      final String normalizedSimilarity = switch (similarityFunctionName) {
-        case "Cosine" -> "COSINE";
-        case "Euclidean" -> "EUCLIDEAN";
-        case "Dot_product", "Dotproduct" -> "DOT_PRODUCT";
-        default -> similarityFunctionName.toUpperCase(Locale.ENGLISH);
-      };
+        if (embeddings++ == 0) {
+          // THE DIMENSIONS OF THE INDEX ARE THOSE OF THE FIRST EMBEDDING
+          logger.logLine(2, "- Found embeddings with %,d dimensions", embedding.dimensions());
+          createSchema(embedding.dimensions());
+          logger.logLine(2, "- Created schema and LSM_VECTOR index");
+        }
 
-      // Create vertex type and LSM_VECTOR index
-      // Check if type exists first
-      if (!database.getSchema().existsType(settings.vertexTypeName))
-        database.getSchema().createVertexType(settings.vertexTypeName);
+        batch[batchLength++] = embedding;
+        if (batchLength == BATCH_SIZE) {
+          insert(batch, batchLength);
+          batchLength = 0;
 
-      // Create properties through the schema API: a name is a value there, never SQL text to be parsed
-      final var type = database.getSchema().getType(settings.vertexTypeName);
-      if (!type.existsProperty(idPropertyName))
-        type.createProperty(idPropertyName, Type.STRING);
-      if (!type.existsProperty(vectorPropertyName))
-        type.createProperty(vectorPropertyName, Type.ARRAY_OF_FLOATS);
-
-      // Create LSM_VECTOR index
-      final String indexName = settings.vertexTypeName + "[" + vectorPropertyName + "]";
-      try {
-        database.getSchema().getIndexByName(indexName);
-        // Index already exists
-      } catch (final Exception e) {
-        // Index doesn't exist, create it. Every name is escaped for the SQL context it lands in - an identifier, or a string
-        // literal in the metadata - so a name SQL reserves or cannot parse still works
-        database.command("sql", "CREATE INDEX ON " + Identifier.quote(settings.vertexTypeName) + " (" + Identifier.quote(
-            vectorPropertyName) + ") LSM_VECTOR " +
-            "METADATA {dimensions: " + dimensions + ", similarity: '" + normalizedSimilarity + "', " +
-            "maxConnections: " + maxConnections + ", beamWidth: " + beamWidth + ", idPropertyName: '" + Expression.encodeSingle(idPropertyName) + "'}").close();
-      }
-
-      logger.logLine(2, "- Created schema and LSM_VECTOR index");
-
-      // Insert all embeddings
-      final int batchSize = 1000;
-      for (int i = 0; i < texts.size(); i += batchSize) {
-        final int start = i;
-        final int end = Math.min(i + batchSize, texts.size());
-
-        database.transaction(() -> {
-          for (int j = start; j < end; j++) {
-            final TextFloatsEmbedding embedding = texts.get(j);
-            final MutableDocument vertex = database.newVertex(settings.vertexTypeName);
-            vertex.set(idPropertyName, embedding.id());
-            vertex.set(vectorPropertyName, embedding.vector());
-            vertex.save();
-          }
-        });
-
-        // COUNTED ONCE THE BATCH IS COMMITTED, NOT PER SAVE: transaction() RETRIES THE WHOLE BLOCK ON A CONFLICT, SO A
-        // PER-SAVE COUNT WOULD REPORT THE REPLAYED VERTICES TWICE. THE CONTEXT IS WHAT THE IMPORT REPORT CARRIES (#8174)
-        verticesCreated += end - start;
-        context.createdVertices.addAndGet(end - start);
-
-        if ((i / batchSize) % 10 == 0) {
-          logger.logLine(2, "- Inserted %,d / %,d vertices", verticesCreated, texts.size());
+          if ((verticesCreated / BATCH_SIZE) % 10 == 1)
+            logger.logLine(2, "- Inserted %,d vertices", verticesCreated);
         }
       }
 
-      logger.logLine(2, "- Inserted all %,d vertices with vector index", verticesCreated);
+      if (batchLength > 0)
+        insert(batch, batchLength);
+
+      // THE LINES SKIPPED IN FRONT ARE SKIPPED RECORDS, NO MORE OF THEM THAN THE SOURCE HAS LINES
+      final long skipEntries = settings.documentsSkipEntries != null ? settings.documentsSkipEntries : 0L;
+      if (skipEntries > 0)
+        context.skippedRecords.addAndGet(Math.min(skipEntries, embeddingsParsed));
     }
+
+    if (embeddings > 0)
+      logger.logLine(2, "- Inserted all %,d vertices with vector index", verticesCreated);
 
     logger.logLine(1, "***************************************************************************************************");
     logger.logLine(1, "Import of Text Embeddings database completed in %s with %,d errors and %,d warnings.",
         DateUtils.formatElapsed(System.currentTimeMillis() - beginTime), errors, warnings);
     logger.logLine(1, "\nSUMMARY\n");
-    logger.logLine(1, "- Embeddings.................................: %,d", texts.size());
+    logger.logLine(1, "- Embeddings.................................: %,d", embeddings);
     logger.logLine(1, "- Vertices created...........................: %,d", verticesCreated);
     logger.logLine(1, "***************************************************************************************************");
     logger.logLine(1, "");
@@ -248,70 +219,122 @@ public class TextEmbeddingsImporterLSM {
     return this;
   }
 
-  private List<TextFloatsEmbedding> loadFromFile() throws IOException {
-    try (BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream))) {
-      Stream<String> parser = reader.lines();
+  /** Creates what is missing of the vertex type, its two properties and the LSM_VECTOR index of {@code dimensions}. */
+  private void createSchema(final int dimensions) {
+    // Normalize similarity function name for SQL
+    final String normalizedSimilarity = switch (similarityFunctionName) {
+      case "Cosine" -> "COSINE";
+      case "Euclidean" -> "EUCLIDEAN";
+      case "Dot_product", "Dotproduct" -> "DOT_PRODUCT";
+      default -> similarityFunctionName.toUpperCase(Locale.ENGLISH);
+    };
 
-      if (settings.parsingLimitEntries > 0)
-        parser = parser.limit(settings.parsingLimitEntries);
+    // Create vertex type and LSM_VECTOR index
+    // Check if type exists first
+    if (!database.getSchema().existsType(settings.vertexTypeName))
+      database.getSchema().createVertexType(settings.vertexTypeName);
 
-      // EVERY LINE READ IS A PARSED RECORD, INCLUDING THE ONES SKIPPED BELOW, SO THE REPORT ADDS UP:
-      // parsedRecords = createdVertices + skippedRecords (#8174)
-      parser = parser.peek(line -> {
-        ++embeddingsParsed;
-        context.parsed.incrementAndGet();
-      });
+    // Create properties through the schema API: a name is a value there, never SQL text to be parsed
+    final var type = database.getSchema().getType(settings.vertexTypeName);
+    if (!type.existsProperty(idPropertyName))
+      type.createProperty(idPropertyName, Type.STRING);
+    if (!type.existsProperty(vectorPropertyName))
+      type.createProperty(vectorPropertyName, Type.ARRAY_OF_FLOATS);
 
-      // SKIP BEFORE PARSING: A SKIPPED LINE (E.G. THE WORD2VEC "<count> <dimensions>" HEADER) IS NOT AN EMBEDDING
-      final long skipEntries = settings.documentsSkipEntries != null ? settings.documentsSkipEntries : 0L;
-      if (skipEntries > 0)
-        parser = parser.skip(skipEntries);
-
-      // A BLANK LINE, THE EMPTY LAST LINE OF A TEXT FILE FIRST OF ALL, IS NO EMBEDDING: IT IS SKIPPED, AND COUNTED AS SKIPPED SO THE
-      // REPORT STILL ADDS UP (issue #12772)
-      parser = parser.filter(line -> {
-        if (!line.isBlank())
-          return true;
-        context.skippedRecords.incrementAndGet();
-        return false;
-      });
-
-      final AtomicInteger vectorSize = new AtomicInteger(301);
-
-      final List<TextFloatsEmbedding> texts = parser.map(line -> {
-        final List<String> tokens = CodeUtils.split(line, ' ', -1, vectorSize.get());
-
-        // THE WORD IS THE FIRST TOKEN WITH CONTENT: A LINE THAT STARTS WITH A SEPARATOR HAS AN EMPTY ONE IN FRONT OF IT. THE LINE
-        // IS NOT BLANK, SO THERE IS ONE
-        int first = 0;
-        while (tokens.get(first).isEmpty())
-          ++first;
-        final String word = tokens.get(first);
-
-        float[] vector = new float[tokens.size() - 1 - first];
-        int dimensions = 0;
-        for (int i = first + 1; i < tokens.size(); i++) {
-          final String token = tokens.get(i);
-          // TWO SEPARATORS IN A ROW LEAVE AN EMPTY TOKEN BETWEEN THEM, WHICH IS NO COMPONENT (issue #12772)
-          if (!token.isEmpty())
-            vector[dimensions++] = Float.parseFloat(token);
-        }
-        if (dimensions < vector.length)
-          vector = Arrays.copyOf(vector, dimensions);
-
-        vectorSize.set(vector.length);
-
-        if (normalizeVectors)
-          // FOR INNER PRODUCT SEARCH NORMALIZE VECTORS
-          vector = VectorUtils.normalize(vector);
-
-        return new TextFloatsEmbedding(word, vector);
-      }).collect(Collectors.toList());
-
-      if (skipEntries > 0)
-        context.skippedRecords.addAndGet(Math.min(skipEntries, embeddingsParsed));
-
-      return texts;
+    // Create LSM_VECTOR index
+    final String indexName = settings.vertexTypeName + "[" + vectorPropertyName + "]";
+    try {
+      database.getSchema().getIndexByName(indexName);
+      // Index already exists
+    } catch (final Exception e) {
+      // Index doesn't exist, create it. Every name is escaped for the SQL context it lands in - an identifier, or a string
+      // literal in the metadata - so a name SQL reserves or cannot parse still works
+      database.command("sql", "CREATE INDEX ON " + Identifier.quote(settings.vertexTypeName) + " (" + Identifier.quote(
+          vectorPropertyName) + ") LSM_VECTOR " +
+          "METADATA {dimensions: " + dimensions + ", similarity: '" + normalizedSimilarity + "', " +
+          "maxConnections: " + maxConnections + ", beamWidth: " + beamWidth + ", idPropertyName: '" + Expression.encodeSingle(idPropertyName) + "'}").close();
     }
+  }
+
+  /** Inserts the first {@code length} embeddings of {@code batch} in one transaction. */
+  private void insert(final TextFloatsEmbedding[] batch, final int length) {
+    database.transaction(() -> {
+      for (int i = 0; i < length; i++) {
+        final TextFloatsEmbedding embedding = batch[i];
+        final MutableDocument vertex = database.newVertex(settings.vertexTypeName);
+        vertex.set(idPropertyName, embedding.id());
+        vertex.set(vectorPropertyName, embedding.vector());
+        vertex.save();
+      }
+    });
+
+    // COUNTED ONCE THE BATCH IS COMMITTED, NOT PER SAVE: transaction() RETRIES THE WHOLE BLOCK ON A CONFLICT, SO A
+    // PER-SAVE COUNT WOULD REPORT THE REPLAYED VERTICES TWICE. THE CONTEXT IS WHAT THE IMPORT REPORT CARRIES (#8174)
+    verticesCreated += length;
+    context.createdVertices.addAndGet(length);
+  }
+
+  /**
+   * The embeddings of the source, parsed lazily: a line is read and parsed when the caller asks for the next embedding, and
+   * nothing is kept of the ones already handed over.
+   */
+  private Stream<TextFloatsEmbedding> parse(final BufferedReader reader) {
+    Stream<String> parser = reader.lines();
+
+    if (settings.parsingLimitEntries > 0)
+      parser = parser.limit(settings.parsingLimitEntries);
+
+    // EVERY LINE READ IS A PARSED RECORD, INCLUDING THE ONES SKIPPED BELOW, SO THE REPORT ADDS UP:
+    // parsedRecords = createdVertices + skippedRecords (#8174)
+    parser = parser.peek(line -> {
+      ++embeddingsParsed;
+      context.parsed.incrementAndGet();
+    });
+
+    // SKIP BEFORE PARSING: A SKIPPED LINE (E.G. THE WORD2VEC "<count> <dimensions>" HEADER) IS NOT AN EMBEDDING
+    final long skipEntries = settings.documentsSkipEntries != null ? settings.documentsSkipEntries : 0L;
+    if (skipEntries > 0)
+      parser = parser.skip(skipEntries);
+
+    // A BLANK LINE, THE EMPTY LAST LINE OF A TEXT FILE FIRST OF ALL, IS NO EMBEDDING: IT IS SKIPPED, AND COUNTED AS SKIPPED SO THE
+    // REPORT STILL ADDS UP (issue #12772)
+    parser = parser.filter(line -> {
+      if (!line.isBlank())
+        return true;
+      context.skippedRecords.incrementAndGet();
+      return false;
+    });
+
+    final AtomicInteger vectorSize = new AtomicInteger(301);
+
+    return parser.map(line -> {
+      final List<String> tokens = CodeUtils.split(line, ' ', -1, vectorSize.get());
+
+      // THE WORD IS THE FIRST TOKEN WITH CONTENT: A LINE THAT STARTS WITH A SEPARATOR HAS AN EMPTY ONE IN FRONT OF IT. THE LINE
+      // IS NOT BLANK, SO THERE IS ONE
+      int first = 0;
+      while (tokens.get(first).isEmpty())
+        ++first;
+      final String word = tokens.get(first);
+
+      float[] vector = new float[tokens.size() - 1 - first];
+      int dimensions = 0;
+      for (int i = first + 1; i < tokens.size(); i++) {
+        final String token = tokens.get(i);
+        // TWO SEPARATORS IN A ROW LEAVE AN EMPTY TOKEN BETWEEN THEM, WHICH IS NO COMPONENT (issue #12772)
+        if (!token.isEmpty())
+          vector[dimensions++] = Float.parseFloat(token);
+      }
+      if (dimensions < vector.length)
+        vector = Arrays.copyOf(vector, dimensions);
+
+      vectorSize.set(vector.length);
+
+      if (normalizeVectors)
+        // FOR INNER PRODUCT SEARCH NORMALIZE VECTORS
+        vector = VectorUtils.normalize(vector);
+
+      return new TextFloatsEmbedding(word, vector);
+    });
   }
 }

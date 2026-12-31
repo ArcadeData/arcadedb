@@ -317,3 +317,11 @@ test("the card button covers the whole card, with the info link above it", () =>
 test("a focused card is highlighted like a hovered one", () => {
   assert.ok(ruleFor(".quick-start-card:focus-within").some((r) => /border-color/.test(r)));
 });
+
+test("the sample import progress uses the modal background in both themes", () => {
+  const html = fs.readFileSync(path.join(STATIC_DIR, "index.html"), "utf8");
+  const overlay = html.match(/<div\b[^>]*\bid="importDatasetOverlay"[^>]*>/);
+  assert.ok(overlay, "missing sample import overlay");
+  assert.doesNotMatch(overlay[0], /background(?:-color)?\s*:/, "inline background overrides the theme");
+  assert.ok(ruleFor("#importDatasetOverlay").some((r) => /background(?:-color)?:\s*var\(--modal-bg\)/.test(r)));
+});

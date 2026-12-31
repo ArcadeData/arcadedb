@@ -21,6 +21,7 @@ package com.arcadedb.integration.importer;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
 
 /**
  * The protocol a row loop of an importer follows to resolve the transaction it pushed, and only that one: a flag that says
@@ -72,6 +73,21 @@ public final class ImporterTransactions {
     if (ownTransaction == null)
       return database.isTransactionActive();
     return ownTransaction.isActive() && currentTransaction(database) == ownTransaction;
+  }
+
+  /**
+   * Whether the loop's own transaction has to be committed before the {@code -commitEvery} count is reached, because the records it
+   * wrote are large, or spread on many pages: a count of rows alone does not bound what the transaction holds in heap.
+   */
+  public static boolean isBatchLarge(final TransactionContext ownTransaction) {
+    return ownTransaction != null && ownTransaction.isBatchLarge(TransactionContext.LOAD_BUDGET_PARTS);
+  }
+
+  /**
+   * The heap the parsed records of one batch may take, for an importer that collects a batch before it writes it in one transaction.
+   */
+  public static long maxCollectedBytes() {
+    return QueryHeapBudget.isEnabled() ? QueryHeapBudget.getLimitBytes() / TransactionContext.LOAD_BUDGET_PARTS : Long.MAX_VALUE;
   }
 
   /**

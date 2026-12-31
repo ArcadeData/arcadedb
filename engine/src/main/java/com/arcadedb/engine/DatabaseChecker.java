@@ -23,6 +23,7 @@ import com.arcadedb.database.BaseDocument;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.OutsideCallerTransaction;
@@ -46,10 +47,12 @@ import com.arcadedb.schema.InPlaceIndexRebuild;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalEdgeType;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.LocalVertexType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.UnavailableIndex;
 import com.arcadedb.serializer.BinarySerializer;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
@@ -78,6 +81,8 @@ public class DatabaseChecker {
   private final DatabaseInternal    database;
   // the type indexes checkIndexes() found lacking the bucket index of some bucket of their type
   private final List<TypeIndex>     incompleteTypeIndexes = new ArrayList<>();
+  // Issue #16253: the indexes of which no bucket index is left, the first page of every file being lost: only definitions
+  private final List<UnavailableIndex> unavailableIndexes = new ArrayList<>();
   private       int                 verboseLevel = 1;
   private       boolean             fix          = false;
   private       boolean             compress     = false;
@@ -174,6 +179,9 @@ public class DatabaseChecker {
   private long             stepTotal;
   private int              lastReportedPct;
 
+  /** Null when the database has no links (#15819). */
+  private GraphDatabaseChecker linkedEdges;
+
   /**
    * Builds a checker on the database's current wrapper, NOT on the instance passed in: the checker commits its fixes,
    * and under HA a commit on the inner instance applies its pages on this node only (issue #8292). The wrapper is
@@ -251,6 +259,13 @@ public class DatabaseChecker {
     result.put("edgesMissingOutReference", 0L);
     result.put("edgesMissingInReference", 0L);
     result.put("unreachableEdgeRecordsFound", new LinkedHashSet<RID>());
+    // Issue #15819: the edges between this database and its linked ones. An edge stored here is compared with the vertex it ends in, and an
+    // entry of an incoming list with the edge the other database stores. linkedEdgesNotChecked counts the ones whose other database cannot
+    // be asked: they are neither broken nor certified
+    result.put("linkedEdgesChecked", 0L);
+    result.put("linkedEdgesNotChecked", 0L);
+    result.put("brokenLinkedEdges", 0L);
+    result.put("repairedLinkedEdges", 0L);
     // Issue #6062: what the back-reference probes cost, seeded so a run always answers "why was this slow" rather
     // than answering it only when a graph pass happened to run. adjacencyProbes is how many times the check asked an
     // endpoint whether its adjacency list references an edge - structurally two per edge, per pass;
@@ -402,6 +417,8 @@ public class DatabaseChecker {
 
     final Set<Index> corruptMetadataIndexes;
 
+    linkedEdges = DatabaseLinks.hasLinks(database) ? new GraphDatabaseChecker(database).collectLinkedEdges(fix, this::addWarning) : null;
+
     if (recordScope) {
       // #5680: RECORD scope - visit the listed records only. The database-wide passes (buckets, external
       // properties, indexes) are deliberately skipped: they cannot be narrowed to a record, and paying for them
@@ -432,6 +449,7 @@ public class DatabaseChecker {
             "COMPRESS is not limited by the RECORD scope: the whole database will be compressed after the check");
 
       checkScopedRecords(scoped);
+      finishLinkedEdges();
 
       checkScopedConstraints(scoped, constrainedTypes);
 
@@ -457,6 +475,7 @@ public class DatabaseChecker {
       checkEdges(edgeTypes);
 
       checkVertices(vertexTypes);
+      finishLinkedEdges();
 
       if (reclaimOrphanedSegments) {
         // AFTER checkVertices: the chain rebuilds have already re-attached every recoverable segment, so what
@@ -620,7 +639,7 @@ public class DatabaseChecker {
               // LOCK_MAX_ATTEMPTS internal retries with their own backoff) before it either succeeds or falls
               // through to the outer catch below.
               database.getSchema().buildBucketIndex(declaringTypeName, bucketName, propNames.toArray(new String[propNames.size()]))
-                  .withType(indexType).withUnique(unique).withPageSize(pageSize).withNullStrategy(nullStrategy)
+                  .withType(indexType).withPuttingBack(true).withUnique(unique).withPageSize(pageSize).withNullStrategy(nullStrategy)
                   .withMetadata(rebuildMetadata)
                   .withIndexName(ownerTypeIndex != null ? ownerTypeIndex.getName() : null)
                   .withMaxAttempts(LOCK_MAX_ATTEMPTS)
@@ -697,6 +716,7 @@ public class DatabaseChecker {
               + "). A UNIQUE index refused here holds a key two records share: remove the duplicate and run CHECK DATABASE FIX again");
         }
       repairIncompleteTypeIndexes(rebuildIndexes);
+      repairUnavailableIndexes(rebuildIndexes);
       stepComplete();
     }
 
@@ -772,6 +792,25 @@ public class DatabaseChecker {
         addWarning("index '" + typeIndex.getName() + "' lacks the bucket index of some buckets of its type and could not be repaired "
             + "(error: " + e.getMessage() + "). It stays reported as not valid: run CHECK DATABASE FIX again, or `REBUILD INDEX `"
             + typeIndex.getName() + "``");
+      }
+    }
+  }
+
+  /**
+   * Creates again, from the definitions the schema keeps, the indexes {@link #checkIndexes} found without any bucket index because the
+   * first page of every file of theirs is lost (issue #16253). One that cannot be created keeps its definition.
+   */
+  private void repairUnavailableIndexes(final Set<String> rebuildIndexes) {
+    final LocalSchema schema = database.getSchema().getEmbedded();
+    for (final UnavailableIndex unavailable : unavailableIndexes) {
+      try {
+        rebuildIndexes.add(
+            schema.rebuildUnavailableIndex(unavailable, builder -> builder.withMaxAttempts(LOCK_MAX_ATTEMPTS)).getName());
+      } catch (final RuntimeException e) {
+        addWarning("index '" + unavailable.name() + "' lost the first page of its file and could not be rebuilt (error: " + e.getMessage()
+            + "). Its definition is kept" + (unavailable.unique() ?
+            " and its UNIQUE constraint is NOT enforced: when a key two records share is the cause, remove the duplicate" :
+            "") + ". Run CHECK DATABASE FIX again, or `REBUILD INDEX `" + unavailable.name() + "``");
       }
     }
   }
@@ -1332,7 +1371,7 @@ public class DatabaseChecker {
 
       final int currentWarnings = ((LinkedHashSet<String>) result.get("warnings")).size();
       final int currentCorrupted = ((LinkedHashSet<RID>) result.get("corruptedRecords")).size();
-      final GraphDatabaseChecker graphChecker = new GraphDatabaseChecker(database)
+      final GraphDatabaseChecker graphChecker = new GraphDatabaseChecker(database).setLinkedEdgesCollector(linkedEdges)
           .setProgress(progressCallback, "Checking records of '" + type.getName() + "'", currentStep, totalSteps);
 
       final Map<String, Object> stats;
@@ -1445,6 +1484,13 @@ public class DatabaseChecker {
     stepComplete();
   }
 
+  private void finishLinkedEdges() {
+    if (linkedEdges == null)
+      return;
+    result.putAll(linkedEdges.finishLinkedEdges());
+    linkedEdges = null;
+  }
+
   private void checkEdges(final List<DocumentType> edgeTypes) {
     if (verboseLevel > 0)
       LogManager.instance().log(this, Level.INFO, "Checking edges...");
@@ -1454,7 +1500,7 @@ public class DatabaseChecker {
 
       final int currentWarnings = ((LinkedHashSet<String>) result.get("warnings")).size();
       final int currentCorrupted = ((LinkedHashSet<RID>) result.get("corruptedRecords")).size();
-      final Map<String, Object> stats = new GraphDatabaseChecker(database)
+      final Map<String, Object> stats = new GraphDatabaseChecker(database).setLinkedEdgesCollector(linkedEdges)
           .setProgress(progressCallback, "Checking edges '" + type.getName() + "'", currentStep, totalSteps)
           .checkEdges(type.getName(), null, fix, deleteOrphanEdgeRecords, verboseLevel,
               Math.max(0, maxWarnings - currentWarnings), Math.max(0, maxWarnings - currentCorrupted));
@@ -1480,7 +1526,7 @@ public class DatabaseChecker {
 
       final int currentWarnings = ((LinkedHashSet<String>) result.get("warnings")).size();
       final int currentCorrupted = ((LinkedHashSet<RID>) result.get("corruptedRecords")).size();
-      final Map<String, Object> stats = new GraphDatabaseChecker(database)
+      final Map<String, Object> stats = new GraphDatabaseChecker(database).setLinkedEdgesCollector(linkedEdges)
           .setProgress(progressCallback, "Checking vertices '" + type.getName() + "'", currentStep, totalSteps)
           .checkVertices(type.getName(), fix, verboseLevel,
               Math.max(0, maxWarnings - currentWarnings), Math.max(0, maxWarnings - currentCorrupted));
@@ -1831,6 +1877,12 @@ public class DatabaseChecker {
     final LinkedHashSet<String> reclaimed = (LinkedHashSet<String>) result.get("reclaimedUnreferencedFiles");
     for (final UnreferencedFiles.UnreferencedFile file : unreferenced) {
       if (file.kind() != UnreferencedFiles.Kind.NO_SCHEMA_COMPONENT)
+        continue;
+
+      final ComponentFile unreferencedFile = database.getFileManager().getFileIfExists(file.fileId());
+      if (unreferencedFile != null && database.getSchema().getEmbedded().isFileOfLostIndex(unreferencedFile.getComponentName()))
+        // Issue #16253: the schema names it, the file of an index whose first page is lost. With the file gone the next open would
+        // forget the index. The repair of the index, or its drop, removes it
         continue;
 
       if (database.getSchema().getEmbedded().getFileByIdIfExists(file.fileId()) != null) {
@@ -2565,6 +2617,27 @@ public class DatabaseChecker {
             + ", the index is not valid and is not used by queries" + (fix ? "" : ". Run CHECK DATABASE FIX to repair it"));
       }
     }
+
+    // Issue #16253: an index whose first page is lost on every bucket is in no type and in no list of indexes
+    unavailableIndexes.clear();
+    final LocalSchema localSchema = database.getSchema().getEmbedded();
+    for (final UnavailableIndex unavailable : localSchema.getUnavailableIndexes()) {
+      if (types != null && !types.isEmpty() && !types.contains(unavailable.typeName()))
+        continue;
+      if (localSchema.servedPartOf(unavailable) != null)
+        // reported above with the buckets it lacks
+        continue;
+      unavailableIndexes.add(unavailable);
+      ((LinkedHashSet<String>) result.get("incompleteIndexes")).add(unavailable.name());
+      warnings.add("index '" + unavailable.name() + "' of type '" + unavailable.typeName() + "': the first page of its files "
+          + unavailable.definitionsByFile().keySet() + " is lost, the index is not served" + (unavailable.unique() ?
+          " and its UNIQUE constraint is not enforced" :
+          "") + (fix ? "" : ". Run CHECK DATABASE FIX to repair it"));
+    }
+    if (types == null || types.isEmpty())
+      for (final String manual : localSchema.getLostManualIndexNames())
+        warnings.add("manual index '" + manual + "': the first page of its file is lost and so are its entries, which no record can "
+            + "give back. Remove it with DROP INDEX `" + manual + "`, then create and populate it again");
 
     ((LinkedHashSet<String>) result.get("corruptedIndexes")).addAll(corruptedIndexNames);
     ((LinkedHashSet<String>) result.get("warnings")).addAll(warnings);

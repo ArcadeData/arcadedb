@@ -461,7 +461,8 @@ public class Neo4jImporter {
             // this method's to commit piecemeal, only to accumulate into and hand back to whoever owns it (issue
             // #8073), and gating on ownsTransaction alone would also skip this for a transaction the defensive
             // branch above pushed, which this method is nonetheless the only one able to commit or roll back.
-            if (pushedTransaction && context.createdVertices.get() > 0 && context.createdVertices.get() % batchSize == 0) {
+            if (pushedTransaction && context.createdVertices.get() > 0 && (context.createdVertices.get() % batchSize == 0
+                || ImporterTransactions.isBatchLarge(ownTx[0]))) {
               // Through the one commit protocol of this class, which restores the flag on failure (issues #8116,
               // #11046). Gated like the trailing commit: a parsingCallback that resolved this transaction leaves a
               // caller's on top, which is not this loop's to commit (issue #7328)

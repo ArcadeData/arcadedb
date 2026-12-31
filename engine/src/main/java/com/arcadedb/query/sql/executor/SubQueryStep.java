@@ -92,6 +92,11 @@ public class SubQueryStep extends AbstractExecutionStep {
     return subExecutionPlan.canBeCached();
   }
 
+  @Override
+  public boolean isStillValid(final CommandContext context) {
+    return subExecutionPlan.isStillValid(context);
+  }
+
   /**
    * A correlated FROM-subquery (a target that reads {@code $parent}, e.g. {@code TRAVERSE ... FROM (SELECT
    * $parent.x)}) is planned with its own child context, not the enclosing plan's own - see

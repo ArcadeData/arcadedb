@@ -22,25 +22,27 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.TypeIndex;
-import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
-import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.LocalTimeSeriesType;
+import com.arcadedb.schema.PendingIndexRebuild;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TypeHierarchy;
-import com.arcadedb.schema.TypeIndexBuilder;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.utility.FailPoints;
 
 import java.io.IOException;
 import java.util.*;
@@ -476,30 +478,68 @@ public class TruncateTypeStatement extends DDLStatement {
    * (infinite-loop iteration, spurious duplicate-key errors). Dropping the indexes, clearing the records and
    * recreating the (empty) indexes is both faster and safer - and it is only ever correct here, where no caller
    * transaction can be committed through.
+   * <p>
+   * The definitions of the dropped indexes are kept in the schema by the save that drops them, and each one leaves it with the save
+   * that creates its index again (issue #14339). A process death in between loses no definition: the next open creates the indexes
+   * over the records that are still there. While this runs, the definitions are claimed for this thread, so nothing else takes the
+   * truncate for one a crash ended.
    */
   private void truncateInOwnTransaction(final Database db, final Schema schema, final DocumentType typez) {
+    final LocalSchema localSchema = schema.getEmbedded();
+
     // Capture index definitions BEFORE truncating records: the drop below is a committed schema change and the
     // definitions are all that is left to rebuild from. An index a super type covers is not among them (see
-    // collectIndexDefinitions): it stays where it is, and is maintained by the deletes.
-    final List<IndexDefinition> indexDefs = collectIndexDefinitions(typez, polymorphic);
+    // collectIndexDefinitions): it stays where it is, and is maintained by the deletes. The definitions a previous truncate of
+    // these types kept are among them, their failure cleared: running the statement again creates them with the others
+    final List<PendingIndexRebuild> indexDefs = collectIndexDefinitions(localSchema, typez, polymorphic);
+    final Set<String> indexNames = new LinkedHashSet<>(indexDefs.size());
+    for (final PendingIndexRebuild def : indexDefs)
+      indexNames.add(def.name());
 
-    // One statement: the indexes go together or not at all (issue #10589). Dropped one after the other, a refusal from the second
-    // came after the first was gone, and the truncate was refused with its indexes half dropped
-    final List<String> indexNames = new ArrayList<>(indexDefs.size());
-    for (final IndexDefinition def : indexDefs)
-      indexNames.add(def.name);
-    schema.getEmbedded().dropIndexes(indexNames);
+    // One truncate, one leader (issue #14339): the statement is bound to the leadership session it drops the indexes in, until its last
+    // batch. A leader that stepped down while alive would otherwise go on committing deletes through the next leader, under the
+    // indexes that leader rebuilds from the definitions kept below (#4352). Taken BEFORE the drop, so a session that ended in
+    // between is seen by the first check
+    final DatabaseInternal served = ((DatabaseInternal) db).getEmbedded().getWrappedDatabaseInstance();
+    final long term = served.getLeadershipTerm();
+    if (term < 0)
+      throw new NeedRetryException("TRUNCATE TYPE '" + typeName.getStringValue() + "' was not run: this node does not lead the "
+          + "cluster, or its Raft term cannot be read. Nothing was deleted. Please retry");
 
-    final int batchSize = Math.max(1, db.getConfiguration().getValueAsInteger(GlobalConfiguration.TRUNCATE_BATCH_SIZE));
+    FailPoints.hit(FailPoints.TRUNCATE_BEFORE_CLAIM);
+    try (final LocalSchema.TruncateClaim claim = localSchema.truncateRunning(indexNames)) {
+      // One statement: the indexes go together or not at all (issue #10589). Dropped one after the other, a refusal from the second
+      // came after the first was gone, and the truncate was refused with its indexes half dropped
+      localSchema.dropIndexesKeepingDefinitions(indexDefs);
 
-    final RuntimeException failure = TruncateRecordDeleter.deleteAllInOwnTransaction(db, batchSize,
-        callback -> db.scanType(typeName.getStringValue(), polymorphic, callback::test),
-        deletionFailure -> rebuildIndexes(schema, indexDefs, deletionFailure),
-        "TYPE '" + typeName.getStringValue() + "'");
+      final int batchSize = Math.max(1, db.getConfiguration().getValueAsInteger(GlobalConfiguration.TRUNCATE_BATCH_SIZE));
 
-    // Report the failure rather than a partial truncate masquerading as success (issue #4817).
-    if (failure != null)
-      throw failure;
+      final RuntimeException failure = TruncateRecordDeleter.deleteAllInOwnTransaction(db, batchSize,
+          callback -> db.scanType(typeName.getStringValue(), polymorphic, callback::test),
+          // right after the drop, and before every batch commit: the leadership session is still the one the drop was made in
+          () -> checkStillLeading(served, term),
+          // a batch is committed and the next one has not begun
+          () -> FailPoints.hit(FailPoints.TRUNCATE_AFTER_BATCH),
+          deletionFailure -> rebuildIndexes(localSchema, indexDefs, deletionFailure),
+          "TYPE '" + typeName.getStringValue() + "'");
+
+      // Report the failure rather than a partial truncate masquerading as success (issue #4817).
+      if (failure != null)
+        throw failure;
+    }
+  }
+
+  /**
+   * Refuses the next batch once this node no longer leads in the term {@code term} the truncate started in (issue #14339): it stepped
+   * down, or it lost the leadership and won it back, and another leader may have started rebuilding the indexes meanwhile. Retryable:
+   * the statement run again on the leader deletes the rest.
+   */
+  private void checkStillLeading(final DatabaseInternal served, final long term) {
+    final long current = served.getLeadershipTerm();
+    if (current != term)
+      throw new NeedRetryException("TRUNCATE TYPE '" + typeName.getStringValue() + "' stopped: this node no longer leads the cluster in "
+          + "the Raft term it started in (" + term + ", now " + (current < 0 ? "not leading" : current) + "). The rest of the records "
+          + "were not deleted, and the leader rebuilds the indexes of the type. Run the statement again to delete them");
   }
 
   /**
@@ -514,14 +554,15 @@ public class TruncateTypeStatement extends DDLStatement {
    * The rebuild survives the rollback that a failure triggers, and has to: the {@code dropIndex} above is a committed
    * schema change that nothing later can undo, so a rebuild discarded with the failing transaction would leave the
    * type carrying an EMPTY index over records that are all still there.
+   * <p>
+   * A definition whose index cannot be created (duplicates written while the truncate ran) stays in the schema, marked as failed with
+   * its cause (issue #14339), until {@code REBUILD INDEX}, {@code DROP INDEX}, a {@code CREATE INDEX} that replaces it or the next
+   * truncate of the type handles it.
    *
    * @return the failure to carry on with: the one passed in, or the first rebuild failure when there was none.
    */
-  private RuntimeException rebuildIndexes(final Schema schema, final List<IndexDefinition> indexDefs,
+  private RuntimeException rebuildIndexes(final LocalSchema schema, final List<PendingIndexRebuild> indexDefs,
       RuntimeException deletionFailure) {
-    if (indexDefs.isEmpty())
-      return deletionFailure;
-
     // The deletion transaction is already closed, in whichever direction the outcome called for, by
     // TruncateRecordDeleter: committed when the deletes are good, so the build sees the empty buckets instead of
     // repopulating the index with records that are logically deleted but not yet flushed; rolled back when they are
@@ -530,43 +571,28 @@ public class TruncateTypeStatement extends DDLStatement {
     // #6324, item 1): a rebuild left in the failing one would be built and then thrown away with it.
 
     // Every definition is attempted, and one that cannot be recreated does not take the others with it. Each
-    // create() opens and commits its own transaction, so abandoning the loop at the first failure would leave the
+    // creation opens and commits its own transaction, so abandoning the loop at the first failure would leave the
     // type missing indexes that had nothing wrong with them - the opposite of what rebuilding on failure at all is for.
-    for (final IndexDefinition def : indexDefs) {
+    for (final PendingIndexRebuild indexDef : indexDefs) {
+      final String indexName = indexDef.name();
       try {
-        recreateIndex(schema, def);
-      } catch (final RuntimeException e) {
-        if (deletionFailure == null)
-          deletionFailure = e;
-        else
-          deletionFailure.addSuppressed(e);
+        RuntimeException e = schema.rebuildPendingIndexes(def -> def.name().equals(indexName));
+        // a definition discarded while this ran, with nothing in its place: reported, never a success without the index (issue #14339)
+        if (e == null && !schema.isPendingIndexRebuildAccountedFor(indexDef))
+          e = new SchemaException("The index '" + indexName + "' of type '" + indexDef.typeName() + "' was discarded while the TRUNCATE "
+              + "TYPE ran and is not created again: create it again with CREATE INDEX");
+        if (e != null) {
+          if (deletionFailure == null)
+            deletionFailure = e;
+          else
+            deletionFailure.addSuppressed(e);
+        }
+      } finally {
+        FailPoints.hit(FailPoints.TRUNCATE_AFTER_INDEX);
       }
     }
 
     return deletionFailure;
-  }
-
-  private void recreateIndex(final Schema schema, final IndexDefinition def) {
-    // withType() may swap the builder to a type-specific subclass (e.g. TypeLSMVectorIndexBuilder
-    // for LSM_VECTOR), so call it first and keep the returned reference instead of chaining.
-    final TypeIndexBuilder builder = schema.buildTypeIndex(def.typeName, def.propertyNames).withType(def.indexType);
-    builder.withUnique(def.unique);
-    builder.withPageSize(def.pageSize);
-    builder.withNullStrategy(def.nullStrategy);
-
-    // Type-specific metadata must be carried over, otherwise the recreated index loses its configuration: a vector
-    // index comes back with dimensions 0 and rejects every insert (issue #4359), a full-text one with a different
-    // analyzer and a different ranking, a geospatial one with a different cell size (issue #5742). withType() above
-    // has already swapped in the builder subclass that owns those settings, so the polymorphic withMetadata() call
-    // lands on the override that reinstates them - no per-index-type branch here to forget one.
-    //
-    // A copy - rather than the original reference - keeps the dropped index's per-index runtime state (notably the
-    // vector index's buildState and the full-text corpus counters, which describe records that are about to be gone)
-    // off the rebuilt one, and resets associatedBucketId so the per-bucket builder sets it during create().
-    if (def.metadata != null)
-      builder.withMetadata(def.metadata.copy(def.typeName, def.propertyNames, -1));
-
-    builder.create();
   }
 
   /**
@@ -580,20 +606,30 @@ public class TruncateTypeStatement extends DDLStatement {
    * An index that a super type covers (see {@link #isCoveredBySuperType}) is NOT collected: it is neither dropped nor rebuilt, and the
    * deletes maintain it, as they do the indexes a type inherits and as a truncate inside a transaction of the caller does (issue #14324).
    */
-  private static List<IndexDefinition> collectIndexDefinitions(final DocumentType typez, final boolean polymorphic) {
-    final List<IndexDefinition> defs = new ArrayList<>();
+  private static List<PendingIndexRebuild> collectIndexDefinitions(final LocalSchema schema, final DocumentType typez,
+      final boolean polymorphic) {
+    final List<PendingIndexRebuild> defs = new ArrayList<>();
     final Set<String> seen = new HashSet<>();
+    final Set<String> typeNames = new HashSet<>();
     collectIndexDefinitions(typez, seen, defs);
+    typeNames.add(typez.getName());
     if (polymorphic)
-      for (final DocumentType sub : TypeHierarchy.allSubTypes(typez))
+      for (final DocumentType sub : TypeHierarchy.allSubTypes(typez)) {
         collectIndexDefinitions(sub, seen, defs);
+        typeNames.add(sub.getName());
+      }
+
+    // the definitions an earlier truncate of these types kept, failed ones included, as the indexes they are of are gone
+    for (final PendingIndexRebuild pending : schema.getPendingIndexRebuilds())
+      if (typeNames.contains(pending.typeName()) && seen.add(pending.name()))
+        defs.add(pending.withoutFailure());
     return defs;
   }
 
-  private static void collectIndexDefinitions(final DocumentType type, final Set<String> seen, final List<IndexDefinition> defs) {
+  private static void collectIndexDefinitions(final DocumentType type, final Set<String> seen, final List<PendingIndexRebuild> defs) {
     for (final TypeIndex index : type.getAllIndexes(false))
       if (seen.add(index.getName()) && !isCoveredBySuperType(type, index))
-        defs.add(IndexDefinition.from(index));
+        defs.add(PendingIndexRebuild.of(index));
   }
 
   /**
@@ -615,41 +651,6 @@ public class TruncateTypeStatement extends DDLStatement {
     final Schema.INDEX_TYPE family = index.getType();
     return TypeHierarchy.anySuperType(type,
         superType -> superType instanceof LocalDocumentType local && local.getIndexByProperties(properties, family) != null);
-  }
-
-  private static final class IndexDefinition {
-    final String                              name;
-    final String                              typeName;
-    final String[]                            propertyNames;
-    final Schema.INDEX_TYPE                   indexType;
-    final boolean                             unique;
-    final int                                 pageSize;
-    final LSMTreeIndexAbstract.NULL_STRATEGY  nullStrategy;
-    final IndexMetadata                       metadata;
-
-    private IndexDefinition(final String name, final String typeName, final String[] propertyNames,
-        final Schema.INDEX_TYPE indexType, final boolean unique, final int pageSize,
-        final LSMTreeIndexAbstract.NULL_STRATEGY nullStrategy, final IndexMetadata metadata) {
-      this.name = name;
-      this.typeName = typeName;
-      this.propertyNames = propertyNames;
-      this.indexType = indexType;
-      this.unique = unique;
-      this.pageSize = pageSize;
-      this.nullStrategy = nullStrategy;
-      this.metadata = metadata;
-    }
-
-    static IndexDefinition from(final TypeIndex index) {
-      final List<String> props = index.getPropertyNames();
-      // getPageSizeForNewFile()/getMetadataForNewFile(), not getPageSize()/getMetadata(): this definition is replayed
-      // through the creation path after the index has been dropped, so the page size carried over has to be one that
-      // path accepts (#5713), and the configuration has to be the one the WRAPPER index types keep outside the
-      // underlying LSM-Tree - analyzers, geohash resolution, sparse dimensionality (#5742).
-      return new IndexDefinition(index.getName(), index.getTypeName(), props.toArray(new String[0]),
-          index.getType(), index.isUnique(), index.getPageSizeForNewFile(), index.getNullStrategy(),
-          index.getMetadataForNewFile());
-    }
   }
 
   @Override

@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Timeout;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -392,7 +393,75 @@ class TimeSeriesDownsampleLockingTest extends TestHelper {
     }
   }
 
+  // Regression: #12669
+  /**
+   * A rewrite prepared while every peer read the TSB5 record, and a peer that does not read it shown up before the install: the
+   * downsample, the merge and the compaction are dropped, nothing is shipped and no temp file is left. The next one writes the older
+   * record, which that peer reads.
+   */
+  @Test
+  void aRewriteAPeerCanNoLongerReadIsNotInstalledNorShipped() throws Exception {
+    final TimeSeriesEngine engine = engineWithSealedBlocks("ds_12669_peer");
+    final LocalDatabase local = (LocalDatabase) ((DatabaseInternal) database).getEmbedded();
+    final DatabaseInternal wrapped = local.getWrappedDatabaseInstance();
+    try {
+      final TimeSeriesShard shard = engine.getShard(0);
+      final TimeSeriesSealedStore sealed = shard.getSealedStore();
+      final AtomicInteger shipped = countShippedSealedFiles(local, wrapped);
+      final File file = new File(getDatabasePath(), sealed.getSealedFileName());
+
+      // yes for the one block the pass writes, no from then on
+      final AtomicInteger yes = new AtomicInteger(1);
+      sealed.setDownsampledGranularityWritable(() -> yes.getAndDecrement() > 0);
+      final long firstHalf = 2L * PER_BLOCK * 1000;
+      assertThat(shard.downsample(firstHalf, MINUTE, 0L, 0, List.of(1), List.of(2))).as("downsample").isFalse();
+      assertThat(yes.get()).as("asked for the block and again before the install").isEqualTo(-1);
+      assertThat(shipped.get()).isZero();
+      assertThat(sealed.getBlockCount()).isEqualTo(BLOCKS);
+      assertThat(new File(file.getPath() + ".downsample.tmp")).doesNotExist();
+
+      assertThat(shard.downsample(firstHalf, MINUTE, 0L, 0, List.of(1), List.of(2))).isTrue();
+      assertThat(shard.downsample(Long.MAX_VALUE / 2, MINUTE, 0L, 0, List.of(1), List.of(2))).isTrue();
+      assertThat(sealed.getBlockCount()).isEqualTo(2);
+      assertThat(shipped.get()).isEqualTo(2);
+      assertThat(versionOf(file)).isEqualTo(TimeSeriesSealedStore.OWNED_HEADER_VERSION);
+
+      yes.set(1);
+      assertThat(shard.mergeSmallBlocks(1)).as("merge").isFalse();
+      assertThat(yes.get()).isEqualTo(-1);
+      assertThat(sealed.getBlockCount()).isEqualTo(2);
+      assertThat(new File(file.getPath() + ".merge.tmp")).doesNotExist();
+
+      database.begin();
+      engine.appendSamples(new long[] { Long.MAX_VALUE / 4 }, new Object[] { "a" }, new Object[] { 1.0 });
+      database.commit();
+      yes.set(2);
+      // a compaction that throws over the crash-recovery flag it committed would quarantine the database of a leader
+      shard.compact();
+      assertThat(yes.get()).isEqualTo(-1);
+      assertThat(shard.getMutableBucket().isCompactionInProgress()).as("the crash-recovery flag is cleared").isFalse();
+      assertThat(sealed.getBlockCount()).isEqualTo(2);
+      assertThat(new File(file.getPath() + ".tmp")).doesNotExist();
+      assertThat(rows(engine)).as("the sample is still in the mutable pages").hasSize(BLOCKS * PER_BLOCK / 60 + 1);
+
+      shard.compact();
+      assertThat(sealed.getBlockCount()).isEqualTo(3);
+      assertThat(versionOf(file)).isEqualTo(TimeSeriesSealedStore.OWNED_HEADER_VERSION);
+      assertThat(rows(engine)).hasSize(BLOCKS * PER_BLOCK / 60 + 1);
+    } finally {
+      local.setWrappedDatabaseInstance(wrapped);
+      engine.close();
+    }
+  }
+
   // ---- Helpers ----
+
+  private static int versionOf(final File sealedFile) throws IOException {
+    try (final RandomAccessFile file = new RandomAccessFile(sealedFile, "r")) {
+      file.seek(4);
+      return file.readUnsignedByte();
+    }
+  }
 
   /** A sweep hook that closes {@code store} the first time it runs, and then does nothing. */
   private static Runnable closeOnce(final TimeSeriesSealedStore store) {

@@ -59,6 +59,9 @@ final class DatabaseReplacement {
    * Reentrant because the apply thread itself installs from two entry types (a forced-snapshot
    * {@code INSTALL_DATABASE_ENTRY} and a mismatched bootstrap baseline) while it already holds the lock. Never
    * removed: one small lock per database name this node has ever applied an entry for.
+   * <p>
+   * The close of a database nobody uses takes it too ({@link IdleDatabaseClose}, issue #15621), without waiting: no entry
+   * is then being applied to the instance it closes, and the next one reopens the database.
    */
   final ConcurrentHashMap<String, InstallApplyGate> installApplyGates = new ConcurrentHashMap<>();
 
@@ -95,8 +98,9 @@ final class DatabaseReplacement {
     final InstallApplyGate gate = installApplyGate(dbName);
     if (!gate.tryLock()) {
       LogManager.instance().log(sm, Level.INFO,
-          "Applying entry %d for database '%s' waits for the snapshot install replacing this node's copy of it: the "
-              + "copy the install replaces must not receive entries its replacement does not carry", index, dbName);
+          "Applying entry %d for database '%s' waits for the snapshot install replacing this node's copy of it (the "
+              + "copy the install replaces must not receive entries its replacement does not carry), or for its close for "
+              + "idleness to end", index, dbName);
       final Consumer<String> waiting = ArcadeStateMachine.applyWaitsForInstallForTesting;
       if (waiting != null)
         waiting.accept(dbName);
@@ -250,7 +254,7 @@ final class DatabaseReplacement {
         // entry up to this floor went to the copy being replaced.
         final long floor = Math.max(gate.appliedUnderGate(), sm.lastAppliedIndex.get());
         final ArcadeDBServer localServer = sm.server;
-        final boolean acquiring = localServer != null && !localServer.existsDatabase(dbName);
+        final boolean acquiring = localServer != null && !localServer.isDatabaseOpenOrIdle(dbName);
         final long servedAt = SnapshotInstaller.runRequiringSourceAppliedIndex(floor, install);
         // The install replaced the database's files, so no reservation taken against the previous copy can still hold
         // (issue #8022) - the rule applyDropDatabaseEntry already applies, here for every install path: the forced

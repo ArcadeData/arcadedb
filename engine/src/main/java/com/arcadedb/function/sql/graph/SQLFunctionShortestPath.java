@@ -348,7 +348,7 @@ public class SQLFunctionShortestPath extends SQLFunctionMathAbstract {
     } else if (IncomingEdgeLookup.isNeeded(commandContext, srcVertex.getDatabase(), direction, types)) {
       // The incoming side of a unidirectional edge type comes from the query's lookup (issue #8625)
       final List<Edge> edges = new ArrayList<>();
-      IncomingEdgeLookup.getEdges(commandContext, srcVertex, direction, types).forEachRemaining(edges::add);
+      IncomingEdgeLookup.getEdgesOfPath(commandContext, srcVertex, direction, types).forEachRemaining(edges::add);
       return new Pair<>(new EdgeToVertexIterable(edges, direction), edges);
     } else {
       final Iterable<Edge> edges1 = srcVertex.getEdges(direction, types);
@@ -547,7 +547,7 @@ public class SQLFunctionShortestPath extends SQLFunctionMathAbstract {
     }
     if (IncomingEdgeLookup.isNeeded(commandContext, vertex.getDatabase(), direction, edgeTypes)) {
       // The incoming side of a unidirectional edge type comes from the query's lookup (issue #8625)
-      final Iterator<Vertex> vertices = IncomingEdgeLookup.getVertices(commandContext, vertex, direction, edgeTypes);
+      final Iterator<Vertex> vertices = IncomingEdgeLookup.getVerticesOfPath(commandContext, vertex, direction, edgeTypes);
       return () -> vertices;
     }
     return edgeTypes != null ? vertex.getVertices(direction, edgeTypes) : vertex.getVertices(direction);

@@ -316,11 +316,11 @@ class GroupPermissionRefreshTest {
 
       // A mocked server that reports the database as open, which is what makes this a peer with something to
       // refresh: ServerSecurity resolves the principal's permissions through server.getSecurity(), and the refresh
-      // walks server.getDatabaseNames() / getDatabase(name). getHA() answers null, so this node is not itself
+      // walks server.getDatabaseNames() / getDatabase(name, false, false). getHA() answers null, so this node is not itself
       // submitting Raft entries - exactly the peer applying someone else's entry.
       final FakeArcadeDBServer server = FakeArcadeDBServer.create();
       server.databaseNames(DATABASE);
-      server.on("getDatabaseForOperator", args -> Objects.equals(args[0], DATABASE) ? database : null);
+      server.on("getDatabase", args -> Objects.equals(args[0], DATABASE) ? database : null);
 
       final ContextConfiguration configuration = new ContextConfiguration();
       configuration.setValue(GlobalConfiguration.SERVER_SECURITY_RELOAD_EVERY, RELOAD_EVERY_MS);
@@ -431,7 +431,7 @@ class GroupPermissionRefreshTest {
 
       final FakeArcadeDBServer server = FakeArcadeDBServer.create();
       server.databaseNames(DATABASE);
-      server.on("getDatabaseForOperator", args -> Objects.equals(args[0], DATABASE) ? database : null);
+      server.on("getDatabase", args -> Objects.equals(args[0], DATABASE) ? database : null);
 
       final ServerSecurity counting = new ServerSecurity(server, new ContextConfiguration(), path) {
         @Override
@@ -500,10 +500,9 @@ class GroupPermissionRefreshTest {
 
     /**
      * The sweep is guarded per database, not once around the loop: one database that cannot be handed over - dropped
-     * under the iteration, or still carrying the interrupted-snapshot marker {@code ArcadeDBServer.getDatabase()}
-     * refuses with {@code DatabaseNotAvailableException} - must cost only its own refresh. Aborting would leave
-     * every database after it in the iteration waiting for the reload tick, i.e. reintroduce this very issue for
-     * them.
+     * or closed under the iteration, which {@code ArcadeDBServer.getDatabase(name, false, false)} refuses with
+     * {@code DatabaseNotAvailableException} - must cost only its own refresh. Aborting would leave every database
+     * after it in the iteration waiting for the reload tick, i.e. reintroduce this very issue for them.
      */
     @Test
     void oneUnavailableDatabaseDoesNotStopTheOthersFromBeingRefreshed() {
@@ -517,7 +516,7 @@ class GroupPermissionRefreshTest {
       // A LinkedHashSet so the broken name is iterated FIRST: with the guard around the loop instead of inside it,
       // the healthy database that follows would never be reached.
       server.returns("getDatabaseNames", new LinkedHashSet<>(List.of("dropped-under-the-sweep", DATABASE)));
-      server.on("getDatabaseForOperator", args -> {
+      server.on("getDatabase", args -> {
         if (Objects.equals(args[0], "dropped-under-the-sweep"))
           throw new DatabaseNotAvailableException("Database 'dropped-under-the-sweep' is not available");
         return Objects.equals(args[0], DATABASE) ? healthy : null;
@@ -635,7 +634,7 @@ class GroupPermissionRefreshTest {
 
       final FakeArcadeDBServer server = FakeArcadeDBServer.create();
       server.databaseNames(DATABASE);
-      server.on("getDatabaseForOperator", args -> Objects.equals(args[0], DATABASE) ? database : null);
+      server.on("getDatabase", args -> Objects.equals(args[0], DATABASE) ? database : null);
 
       final ContextConfiguration configuration = new ContextConfiguration();
       configuration.setValue(GlobalConfiguration.SERVER_SECURITY_RELOAD_EVERY, RELOAD_EVERY_MS);
@@ -704,7 +703,8 @@ class GroupPermissionRefreshTest {
     /**
      * The direction the issue is about. A database the sweep cannot re-derive is counted, and the sweep still
      * completes - which is the distinction an operator needs: {@code databaseRefreshFailures} rising while
-     * {@code sweepsFailed} stays at 0 is one database, not a node that has stopped converging.
+     * {@code sweepsFailed} stays at 0 is one database, not a node that has stopped converging. A database that is
+     * not open is neither: it has nothing to re-derive until it is opened, and the sweep opens none (issue #16322).
      */
     @Test
     void aDatabaseTheSweepCannotRefreshIsCountedWithoutFailingTheSweep() {
@@ -716,10 +716,12 @@ class GroupPermissionRefreshTest {
       final ServerDatabase healthy = SERVED.open(DATABASE);
 
       final FakeArcadeDBServer server = FakeArcadeDBServer.create();
-      server.returns("getDatabaseNames", new LinkedHashSet<>(List.of("dropped-under-the-sweep", DATABASE)));
-      server.on("getDatabaseForOperator", args -> {
-        if (Objects.equals(args[0], "dropped-under-the-sweep"))
-          throw new DatabaseNotAvailableException("Database 'dropped-under-the-sweep' is not available");
+      server.returns("getDatabaseNames", new LinkedHashSet<>(List.of("closed-under-the-sweep", "refusing-the-sweep", DATABASE)));
+      server.on("getDatabase", args -> {
+        if (Objects.equals(args[0], "closed-under-the-sweep"))
+          throw new DatabaseNotAvailableException("Database 'closed-under-the-sweep' is not available");
+        if (Objects.equals(args[0], "refusing-the-sweep"))
+          throw new IllegalStateException("the registry cannot answer for 'refusing-the-sweep'");
         return Objects.equals(args[0], DATABASE) ? healthy : null;
       });
 
@@ -734,9 +736,13 @@ class GroupPermissionRefreshTest {
         final PermissionRefreshMetrics.Snapshot stats = mixed.getPermissionRefreshStats();
         assertThat(stats.sweepsCompleted()).isEqualTo(1);
         assertThat(stats.sweepsFailed()).as("one refused database is not a failed sweep").isZero();
-        assertThat(stats.databaseRefreshFailures()).isEqualTo(1);
-        assertThat(stats.databasesRefreshed()).as("the database after the refused one was still refreshed")
+        assertThat(stats.databaseRefreshFailures()).as("the database that is not open is no failure").isEqualTo(1);
+        assertThat(stats.databasesRefreshed()).as("the database after the refused one was still refreshed, the one not open was not")
             .isEqualTo(1);
+        assertThat(server.calls("getDatabaseForOperator")).as("the sweep never reaches for the lookup that opens").isEmpty();
+        assertThat(server.calls("getDatabase")).as("and asks for every name without loading it")
+            .containsExactly(List.of("closed-under-the-sweep", false, false), List.of("refusing-the-sweep", false, false),
+                List.of(DATABASE, false, false));
       } finally {
         mixed.stopService();
         FileUtils.deleteRecursively(dir);
@@ -847,7 +853,7 @@ class GroupPermissionRefreshTest {
         }
         return Set.of(DATABASE);
       });
-      server.on("getDatabaseForOperator", args -> Objects.equals(args[0], DATABASE) ? database : null);
+      server.on("getDatabase", args -> Objects.equals(args[0], DATABASE) ? database : null);
 
       final ContextConfiguration configuration = new ContextConfiguration();
       configuration.setValue(GlobalConfiguration.SERVER_SECURITY_RELOAD_EVERY, 600_000);

@@ -20,19 +20,25 @@ package com.arcadedb.integration.restore.format;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseConfigurationFile;
+import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.integration.importer.ConsoleLogger;
 import com.arcadedb.integration.restore.RestoreException;
 import com.arcadedb.integration.restore.RestoreSettings;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.ExternalBucketFiles;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SafeHttpFetcher;
+import com.arcadedb.utility.UrlRedaction;
 
 import java.io.*;
 
@@ -54,9 +60,11 @@ import java.nio.file.Path;
 import java.security.spec.KeySpec;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.logging.Level;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -80,6 +88,10 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
    */
   private static final Pattern BUCKET_FILE_NAME = Pattern.compile("(.+)\\.\\d+\\.\\d+(?:\\.v\\d+)?\\." + LocalBucket.BUCKET_EXT,
       Pattern.DOTALL);
+
+  /** The members of the schema that record who created them, and the property they record it in. */
+  private static final String[] SECTIONS_WITH_CREATOR = { "triggers", "materializedViews", "continuousAggregates" };
+  private static final String   CREATOR               = "creator";
 
   private interface RestoreCallback {
     ParallelZipExtractor.ExtractStats restore(ZipInputStream zipFile, ZipArchiveTail.TailCapturingInputStream archiveStream)
@@ -170,7 +182,10 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
     if (parentDirectory == null)
       // A FILESYSTEM ROOT HAS NO SIBLING TO STAGE IN, AND IS NOT A DATABASE DIRECTORY ANYWAY
       throw new RestoreException("Error on restoring database: '%s' is not a valid database directory".formatted(settings.databaseDirectory));
-    final File stagingDirectory = new File(parentDirectory, "." + databaseDirectory.getName() + ".restore-" + System.nanoTime());
+    // THE STAGED COPY IS OPENED UNDER THIS NAME (checkRestoredDirectoryOpens), AND A DATABASE NAME CANNOT HOLD "..": A TARGET THAT
+    // IS ITSELF DOT-PREFIXED, AS THE SERVER'S RESERVED TEMPORARY DIRECTORY IS, OR THAT ENDS WITH A DOT, WOULD MAKE ONE
+    final File stagingDirectory = new File(parentDirectory,
+        ("." + databaseDirectory.getName() + ".restore-" + System.nanoTime()).replaceAll("\\.{2,}", "."));
     try {
       Files.createDirectories(parentDirectory.toPath());
       Files.createDirectory(stagingDirectory.toPath());
@@ -183,6 +198,8 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       final long beginTime = System.currentTimeMillis();
       final ParallelZipExtractor.ExtractStats stats = extractAndCheck(inputSource, stagingDirectory);
       final long elapsedInSecs = (System.currentTimeMillis() - beginTime) / 1000;
+      removeFunctionCreators(stagingDirectory);
+      ExternalBucketFiles.forget(stagingDirectory);
 
       // THE FILES WERE SYNCED ONE BY ONE AS THEY WERE EXTRACTED; THEIR NAMES LIVE IN THE DIRECTORY, AND THE DIRECTORY ITSELF
       // IS RENAMED INTO ITS PARENT, SO BOTH ARE FORCED TOO OR A POWER LOSS CAN STILL LOSE THE RESTORE (ISSUE #8626)
@@ -241,26 +258,72 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
   }
 
   /**
+   * Takes the creators of the functions out of the restored schema, and out of the previous copy of it the open can fall back to: the
+   * names in an archive are of users of the server the backup was made on. Restored, the functions are as the ones defined before
+   * creators were recorded.
+   */
+  private void removeFunctionCreators(final File databaseDirectory) throws IOException {
+    final Set<String> libraries = new TreeSet<>();
+    for (final String fileName : new String[] { LocalSchema.SCHEMA_FILE_NAME, LocalSchema.SCHEMA_PREV_FILE_NAME }) {
+      final File file = new File(databaseDirectory, fileName);
+      if (!isUsable(file))
+        continue;
+      final JSONObject schema;
+      try {
+        // AS THE OPEN PARSES IT: ONE IT CANNOT PARSE IS NOT LOADED BY IT EITHER
+        schema = LocalSchema.parseSchemaJSON(FileUtils.readFileAsString(file));
+      } catch (final RuntimeException e) {
+        continue;
+      }
+      final Set<String> changed = LocalSchema.removeFunctionCreators(schema);
+      if (!changed.isEmpty()) {
+        FileUtils.atomicWriteSharedFile(file, schema.toString());
+        libraries.addAll(changed);
+      }
+    }
+
+    if (!libraries.isEmpty())
+      LogManager.instance().log(this, Level.WARNING,
+          "Restore of '%s': the creators recorded in the archive are not kept for the functions of %s. Replacing or deleting one needs the "
+              + "permission to update the security", null, settings.inputFileURL, libraries);
+  }
+
+  /**
    * Moves the staged restore to the target. Without {@code -o} it is one rename that fails if the target appeared while the
    * archive was extracted, rather than replacing it: this restore was accepted because there was nothing there. With {@code -o}
    * the database being replaced is renamed aside first and deleted only after the restored copy took its name, and put back
-   * if that rename fails, so there is no moment at which neither exists on disk.
+   * if that rename fails, so there is no moment at which neither exists on disk. The external buckets it keeps on another path
+   * ({@link ExternalBucketFiles}) go the same way: the restored copy has them all in its directory, and would not open with the old
+   * ones beside it (issue #16271).
    */
   private void moveIntoPlace(final File stagingDirectory, final File databaseDirectory) throws IOException {
     if (settings.overwriteDestination && databaseDirectory.exists()) {
       final File replaced = new File(databaseDirectory.getParentFile(),
           "." + databaseDirectory.getName() + ".replaced-" + System.nanoTime());
-      Files.move(databaseDirectory.toPath(), replaced.toPath());
+      final List<File> externalFiles = ExternalBucketFiles.list(databaseDirectory);
+      ExternalBucketFiles.checkNoneInTheWay(stagingDirectory, databaseDirectory, externalFiles);
+      final List<File> replacedExternalFiles = ExternalBucketFiles.rename(externalFiles, replaced.getName());
       try {
-        Files.move(stagingDirectory.toPath(), databaseDirectory.toPath());
+        Files.move(databaseDirectory.toPath(), replaced.toPath());
+        try {
+          Files.move(stagingDirectory.toPath(), databaseDirectory.toPath());
+        } catch (final IOException | RuntimeException e) {
+          try {
+            Files.move(replaced.toPath(), databaseDirectory.toPath());
+          } catch (final IOException | RuntimeException putBack) {
+            e.addSuppressed(putBack);
+          }
+          throw e;
+        }
       } catch (final IOException | RuntimeException e) {
         try {
-          Files.move(replaced.toPath(), databaseDirectory.toPath());
+          ExternalBucketFiles.rename(replacedExternalFiles, databaseDirectory.getName());
         } catch (final IOException | RuntimeException putBack) {
           e.addSuppressed(putBack);
         }
         throw e;
       }
+      ExternalBucketFiles.delete(replacedExternalFiles);
       FileUtils.deleteRecursively(replaced);
       if (replaced.exists())
         // THE RESTORE SUCCEEDED: WHAT IS LEFT IS ONLY DISK, HIDDEN FROM A SERVER SCAN, BUT NOTHING ELSE WILL EVER REMOVE IT
@@ -269,6 +332,8 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
             settings.databaseDirectory, replaced);
       return;
     }
+
+    ExternalBucketFiles.checkNoneInTheWay(stagingDirectory, databaseDirectory, Collections.emptyList());
 
     // NO REPLACE_EXISTING AND NO ATOMIC_MOVE: WITHOUT THE FIRST THE MOVE REFUSES AN EXISTING TARGET, AND ATOMIC_MOVE WOULD LET
     // rename(2) SILENTLY REPLACE AN EMPTY ONE ON POSIX (SEE ServerControlPlane.swapRestoredDatabase, ISSUE #7441)
@@ -294,7 +359,8 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
     final File randomAccessArchive = settings.encryptionKey == null ? inputSource.randomAccessArchive() : null;
     final boolean parallel = threads > 0 && randomAccessArchive != null;
 
-    logger.logLine(0, "Executing full restore of database from file '%s' to '%s' (%s)...", settings.inputFileURL,
+    logger.logLine(0, "Executing full restore of database from file '%s' to '%s' (%s)...",
+        UrlRedaction.redact(settings.inputFileURL),
         settings.databaseDirectory, parallel ? threads + " threads" : "single threaded");
 
     final ParallelZipExtractor.ExtractStats stats = parallel ?
@@ -305,7 +371,47 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       throw new RestoreException("Unable to perform restore");
 
     checkRestoredDirectoryIsADatabase(directory);
+    removeCreators(directory);
+    checkRestoredDirectoryOpens(directory);
     return stats;
+  }
+
+  /**
+   * Refuses a restore whose extracted copy does not open as a database (issue #14829). The checks above read the schema file and
+   * the names of the bucket files, which an archive can pass and still not open: one without its dictionary file, with a page
+   * file cut short or of a version this build does not read. Moved into place, such a copy was a directory under a database's name
+   * that every open refuses: the CLI reported success, the server failed at its first open, after the swap, and its next start
+   * aborted on the directory. With {@code -o} the database it replaced was gone by then.
+   * <p>
+   * Opened where it was extracted, before anything is moved or replaced, so the caller's cleanup of the staging directory is all a
+   * refusal needs. {@code READ_ONLY}, because that open writes nothing to the directory and takes no lock on it: the copy that
+   * lands is the one that was extracted, but for the creators {@link #removeCreators} takes out of its schema, and the open that
+   * follows the restore is still its first writable one.
+   * <p>
+   * The reason travels in the message and as a suppressed exception rather than as the cause: a {@code RestoreException} with no
+   * cause is how the server recognises an archive that is not a usable backup, the caller's bad input rather than its own fault.
+   */
+  private void checkRestoredDirectoryOpens(final File databaseDirectory) {
+    final Database opened;
+    try {
+      opened = new DatabaseFactory(databaseDirectory.getPath()).open(ComponentFile.MODE.READ_ONLY);
+    } catch (final RuntimeException e) {
+      // THE WHOLE CHAIN: THE OPEN WRAPS ITS FAILURE, AND THE OUTER MESSAGE ALONE ("Error on creating new database instance") NAMES
+      // NOTHING AN OPERATOR CAN ACT ON
+      final StringBuilder reason = new StringBuilder();
+      for (Throwable t = e; t != null && reason.length() < 2_000; t = t.getCause()) {
+        if (!reason.isEmpty())
+          reason.append(" -> ");
+        reason.append(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+      }
+      final RestoreException refusal = new RestoreException(
+          "Restore of '%s' aborted: the content of the archive cannot be opened as a database (%s)".formatted(
+              UrlRedaction.redact(settings.inputFileURL),
+              reason));
+      refusal.addSuppressed(e);
+      throw refusal;
+    }
+    opened.close();
   }
 
   /**
@@ -349,8 +455,52 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
     throw new RestoreException(
         ("Restore of '%s' aborted: the archive carries no usable '%s' (nor the '%s' ArcadeDB falls back to), so "
             + "the restored directory would not be recognised as a database. It was produced by a backup that "
-            + "skipped the file and reported success").formatted(settings.inputFileURL,
+            + "skipped the file and reported success").formatted(UrlRedaction.redact(settings.inputFileURL),
             LocalSchema.SCHEMA_FILE_NAME, LocalSchema.SCHEMA_PREV_FILE_NAME));
+  }
+
+  /**
+   * Takes the creators of the triggers, of the materialized views, of the continuous aggregates and of the default values out of the
+   * restored schema, and out of the previous copy of it the open can fall back to. A creator is recorded by name, and the name in an
+   * archive is of a user of the server the backup was made on. Restored, they are as the ones created before creators were recorded,
+   * and creating them again records the new one.
+   */
+  private void removeCreators(final File databaseDirectory) throws IOException {
+    final Set<String> names = new TreeSet<>();
+    final Set<String> defaults = new TreeSet<>();
+    for (final String fileName : new String[] { LocalSchema.SCHEMA_FILE_NAME, LocalSchema.SCHEMA_PREV_FILE_NAME }) {
+      final File file = new File(databaseDirectory, fileName);
+      final JSONObject schema = isUsable(file) ? readSchema(file) : null;
+      if (schema == null)
+        // THE OPEN DOES NOT LOAD IT EITHER
+        continue;
+
+      final Set<String> changedDefaults = LocalSchema.removeDefaultCreators(schema);
+      defaults.addAll(changedDefaults);
+      boolean changed = !changedDefaults.isEmpty();
+      for (final String section : SECTIONS_WITH_CREATOR) {
+        if (!(schema.get(section, null) instanceof JSONObject definitions))
+          continue;
+        for (final String name : definitions.keySet())
+          if (definitions.get(name, null) instanceof JSONObject definition && definition.has(CREATOR)) {
+            definition.remove(CREATOR);
+            names.add(name);
+            changed = true;
+          }
+      }
+      if (changed)
+        FileUtils.atomicWriteSharedFile(file, schema.toString());
+    }
+
+    if (!names.isEmpty())
+      LogManager.instance().log(this, Level.WARNING,
+          "Restore of '%s': the creators recorded in the archive are not kept for %s. Their triggers run as the user who fires them, and "
+              + "the scheduled refreshes of their views may only read records and write their own rows, until they are created again",
+          null, settings.inputFileURL, names);
+    if (!defaults.isEmpty())
+      LogManager.instance().log(this, Level.WARNING,
+          "Restore of '%s': the creators recorded in the archive are not kept for the default values of %s. They are evaluated as the user "
+              + "who creates the record, until they are set again", null, settings.inputFileURL, defaults);
   }
 
   /**
@@ -359,7 +509,8 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
    */
   private JSONObject readSchema(final File file) {
     try {
-      return new JSONObject(FileUtils.readFileAsString(file));
+      // AS THE OPEN PARSES IT
+      return LocalSchema.parseSchemaJSON(FileUtils.readFileAsString(file));
     } catch (final IOException | RuntimeException e) {
       LogManager.instance()
           .log(this, Level.FINE, "Restore: the schema file '%s' does not parse, its buckets are not checked: %s", null, file, e.toString());
@@ -373,11 +524,18 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
    * schema save makes the loss permanent, after a restore that reported success. The backup archives every registered page file, so
    * a bucket without its file means the archive was cut down, assembled by hand or damaged.
    * <p>
-   * Only a type's {@code buckets} are checked, the list the open resolves by name and prunes. The buckets of external properties
-   * are declared apart, under {@code externalBuckets}, and are not part of this check.
+   * A type declares the buckets of its records under {@code buckets}, and the ones holding the values of its EXTERNAL properties
+   * apart, under {@code externalBuckets} (issue #15249). Both are checked and each is reported for what it costs: without an
+   * external bucket the records are there and those values are not. The backup archives an external bucket flat, by its file name,
+   * also when it is kept in the directory of {@code arcadedb.externalPropertyBucketPath}, so the staged directory is the only
+   * place to look in.
+   * <p>
+   * Only the presence of the file is checked. While a property is EXTERNAL, an open of the source without that setting creates an
+   * empty bucket under the name of the one it does not find, and a backup taken then carries the empty file: it is not refused here.
    */
   private void checkEveryDeclaredBucketHasItsFile(final File databaseDirectory, final JSONObject schema) {
     final List<String> missing = new ArrayList<>();
+    final List<String> missingExternal = new ArrayList<>();
     try {
       final JSONObject types = schema.getJSONObject("types", null);
       if (types == null)
@@ -394,7 +552,17 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       }
 
       for (final String typeName : types.keySet()) {
-        final JSONArray buckets = types.getJSONObject(typeName).getJSONArray("buckets", null);
+        final JSONObject type = types.getJSONObject(typeName);
+        // PRIMARY BUCKET NAME -> EXTERNAL BUCKET NAME
+        final JSONObject externalBuckets = type.getJSONObject("externalBuckets", null);
+        if (externalBuckets != null)
+          for (final String primary : externalBuckets.keySet()) {
+            final String bucket = externalBuckets.getString(primary);
+            if (!present.contains(bucket))
+              missingExternal.add(bucket);
+          }
+
+        final JSONArray buckets = type.getJSONArray("buckets", null);
         if (buckets == null)
           continue;
         for (int i = 0; i < buckets.length(); i++) {
@@ -411,9 +579,21 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
               e.toString());
     }
 
+    if (missing.isEmpty() && missingExternal.isEmpty())
+      return;
+
+    final StringBuilder reason = new StringBuilder();
     if (!missing.isEmpty())
-      throw new RestoreException(("Restore of '%s' aborted: the archive carries no page file for the bucket(s) %s that its schema "
-          + "declares, so the restored database would lose their records").formatted(settings.inputFileURL, missing));
+      reason.append("the archive carries no page file for the bucket(s) ").append(missing)
+          .append(" that its schema declares, so the restored database would lose their records");
+    if (!missingExternal.isEmpty())
+      reason.append(reason.isEmpty() ? "" : "; ").append("the archive carries no page file for the external bucket(s) ")
+          .append(missingExternal)
+          .append(" that its schema declares, so the restored database would lose the values of the EXTERNAL properties kept there, ")
+          .append("not the records themselves. An external bucket in the directory of '")
+          .append(GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_PATH.getKey())
+          .append("' is in the backup only when the source database was opened with that setting");
+    throw new RestoreException("Restore of '%s' aborted: %s".formatted(UrlRedaction.redact(settings.inputFileURL), reason));
   }
 
   private static boolean isUsable(final File file) {
@@ -565,6 +745,11 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       throw new IOException("Bad zip entry");
     }
 
+    // configuration.json MAY HOLD A SECRET: NOBODY ELSE CAN OPEN IT UNTIL ITS CONTENT IS KNOWN TO HOLD NONE (ISSUE #15541)
+    final boolean configurationFile = DatabaseConfigurationFile.isConfigurationFile(fileName);
+    if (configurationFile)
+      DatabaseConfigurationFile.createForExtraction(uncompressedFile);
+
     try (final FileOutputStream fileOut = new FileOutputStream(uncompressedFile)) {
       int len;
       while ((len = inputFile.read(BUFFER)) > 0) {
@@ -573,6 +758,8 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       // DURABLE BEFORE THE RESTORE REPORTS SUCCESS: SEE ParallelZipExtractor, WHICH DOES THE SAME PER ENTRY (ISSUE #8626)
       FileUtils.sync(fileOut.getFD());
     }
+    if (configurationFile)
+      DatabaseConfigurationFile.shareExtractedFile(uncompressedFile);
 
     final long origSize = uncompressedFile.length();
     final long compressedSize = compressedFile.getCompressedSize();
@@ -609,7 +796,7 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
           database != null ? database.getConfiguration() : null;
 
       final HttpURLConnection connection = SafeHttpFetcher.open(settings.inputFileURL,
-          address -> !allowLocalUrls && RESERVED_ADDRESSES.isBlocked(address), "RESTORE DATABASE", configuration);
+          allowLocalUrls ? null : RESERVED_ADDRESSES::isBlocked, "RESTORE DATABASE", configuration);
 
       // body() and not getInputStream(): the read timeout the fetch applies is reported as a timeout naming the
       // setting that relaxes it, rather than as a bare "Read timed out" inside a restore failure (issue #7500).
@@ -625,7 +812,7 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
     final File file = new File(path);
     if (!file.exists())
       throw new RestoreException("The backup file '%s' does not exist (local path=%s)".formatted(//
-          settings.inputFileURL, new File(".").getAbsolutePath()));
+          UrlRedaction.redact(settings.inputFileURL), new File(".").getAbsolutePath()));
 
     return new RestoreInputSource(file, null, file.length());
   }

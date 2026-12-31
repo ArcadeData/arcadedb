@@ -134,6 +134,14 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
   private volatile int rolledBackPagesHorizon = 0;
 
   /**
+   * The page count a failed round could not roll back to, -1 when none is owed (issue #14339): its wait for the flush gave up, so a
+   * page of that round can still reach the file and raise the count again, and the next round would start past it and publish it.
+   * Settled by the next round once those writes are on disk ({@link #settleOwedRollback}). Only the compaction of the owning index
+   * writes it.
+   */
+  private volatile int owedRollbackTo = -1;
+
+  /**
    * Scratch buffer for the bloom key hash, one per THREAD and shared by every index - deliberately static.
    * <p>
    * A per-instance ThreadLocal would leave one Binary pinned in every worker thread's map for every compacted index
@@ -868,6 +876,50 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
   }
 
   /**
+   * The entries of every series in {@code range}, see {@link LSMTreeIndex#estimateRange}. The root of a series names the lowest key of
+   * each of its leaves, so only the leaves the two bounds fall in are read; each leaf between them counts as the fuller of the two.
+   */
+  long estimateRange(final ProbeRange range) throws IOException {
+    long total = 0L;
+    for (int pageNumber = Math.min(getCompactedPageNumberOfSeries(getHeaderPage()), getTotalPages()) - 1; pageNumber > 0; --pageNumber) {
+      final int leaves = getCompactedPageNumberOfSeries(getSeriesPage(pageNumber));
+      if (leaves == 0 || leaves > pageNumber)
+        // EMPTY OR INVALID SERIES MARKER: SKIP THE PAGE (same tolerance as newIterators)
+        continue;
+      pageNumber -= leaves;
+      total += estimateRangeInSeries(pageNumber, leaves, range);
+    }
+    return total;
+  }
+
+  private long estimateRangeInSeries(final int rootPageNumber, final int leaves, final ProbeRange range) throws IOException {
+    final Binary root = new Binary(getSeriesPage(rootPageNumber).slice());
+    // The leaf a bound falls in is the last one whose lowest key comes before it
+    final int first = range.lower() == null ? 0 :
+        Math.max(0, entriesBefore(rootPageNumber, leaves, root, range.lower(), !range.lowerInclusive()) - 1);
+    final int last = range.upper() == null ? leaves - 1 :
+        Math.max(0, entriesBefore(rootPageNumber, leaves, root, range.upper(), range.upperInclusive()) - 1);
+    if (last < first)
+      return 0L;
+
+    final BasePage firstLeaf = getSeriesPage(rootPageNumber + 1 + first);
+    if (first == last)
+      return estimateRangeInPage(firstLeaf, range);
+
+    final BasePage lastLeaf = getSeriesPage(rootPageNumber + 1 + last);
+    long entries = estimateRangeInPage(firstLeaf, range) + estimateRangeInPage(lastLeaf, range);
+    if (last - first > 1) {
+      final ProbeRange wholeLeaf = new ProbeRange(null, true, null, true);
+      entries += (last - first - 1) * Math.max(estimateRangeInPage(firstLeaf, wholeLeaf), estimateRangeInPage(lastLeaf, wholeLeaf));
+    }
+    return entries;
+  }
+
+  private BasePage getSeriesPage(final int pageNumber) throws IOException {
+    return database.getTransaction().getPage(new PageId(database, file.getFileId(), pageNumber), pageSize);
+  }
+
+  /**
    * The header page of the file, which says how many pages hold published series. It is the only page of the file that changes
    * once written: an incremental compaction round appends its series after the published ones and then rewrites the header to
    * name them, together with the swap that puts in the new, empty mutable file. A {@code REPEATABLE_READ} transaction must not
@@ -1260,6 +1312,30 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
   void rollbackPageCountTo(final int pages) {
     rolledBackPagesHorizon = Math.max(rolledBackPagesHorizon, pageCount.get());
     pageCount.set(pages);
+  }
+
+  /**
+   * Records that a failed round could not roll the page count back to {@code pages} yet (issue #14339): the count stays as it is, and
+   * nothing appends to the file until {@link #settleOwedRollback} has run. The pages the round wrote are its rolled-back horizon from
+   * now on, as with {@link #rollbackPageCountTo}.
+   */
+  void oweRollbackTo(final int pages) {
+    rolledBackPagesHorizon = Math.max(rolledBackPagesHorizon, pageCount.get());
+    owedRollbackTo = pages;
+  }
+
+  /** The page count a failed round still owes the file a rollback to, -1 when none. */
+  int getOwedRollback() {
+    return owedRollbackTo;
+  }
+
+  /** Makes the owed rollback, once no write of the round that owes it can reach the file any more. */
+  void settleOwedRollback() {
+    final int pages = owedRollbackTo;
+    if (pages < 0)
+      return;
+    rollbackPageCountTo(pages);
+    owedRollbackTo = -1;
   }
 
   protected MutablePage setCompactedTotalPages() throws IOException {

@@ -27,6 +27,7 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
@@ -34,6 +35,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -44,7 +46,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * A user who may read a type but not one of its subtypes searches, and reads the statistics of, the buckets it may read: the
  * corpus counters stay whole, because they are the index's own, but nothing the user is answered is derived from what it may
- * not read. Every title has two tokens, so the average document length is the same with and without the subtype.
+ * not read. Every title has two tokens, so the average document length is the same with and without the subtype until a test
+ * inserts a longer one.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -125,6 +128,7 @@ class FullTextCorpusStatisticsPerTypeAclTest {
     assertThat(whole.getJSONArray("terms").getJSONObject(0).getLong("df")).isEqualTo(4L);
     assertThat(whole.getString("corpusScope")).isEqualTo("type");
     assertThat(whole.has("avgDocLength")).isTrue();
+    assertThat(whole.getFloat("b")).isEqualTo(BM25Scorer.DEFAULT_B);
 
     bindUserDenying(Set.of("Image"));
 
@@ -134,6 +138,22 @@ class FullTextCorpusStatisticsPerTypeAclTest {
     assertThat(readable.getInt("bucketCount")).isEqualTo(2);
     assertThat(readable.getString("corpusScope")).isEqualTo("readable");
     assertThat(readable.has("avgDocLength")).isFalse();
+    assertThat(readable.getFloat("b")).isZero();
+  }
+
+  @Test
+  void theExplanationOfOneBucketReportsTheAverageLengthOnlyToWhoMayReadTheWholeCorpus() {
+    final FullTextQueryExecutor executor = new FullTextQueryExecutor((LSMTreeFullTextIndex) typeIndex().getIndexesOnBuckets()[0]);
+
+    final JSONObject whole = executor.explainScoring("confidential");
+    assertThat(whole.getDouble("avgDocLength")).isEqualTo(2.0);
+    assertThat(whole.getFloat("b")).isEqualTo(BM25Scorer.DEFAULT_B);
+
+    bindUserDenying(Set.of("Image"));
+
+    final JSONObject readable = executor.explainScoring("confidential");
+    assertThat(readable.has("avgDocLength")).isFalse();
+    assertThat(readable.getFloat("b")).isZero();
   }
 
   @Test
@@ -159,6 +179,58 @@ class FullTextCorpusStatisticsPerTypeAclTest {
 
     bindUserDenying(Set.of("Image"));
     assertThat(scoreOf("confidential")).isEqualTo(readableBefore);
+  }
+
+  @Test
+  void aScoreDoesNotMoveWithTheLengthOfTheDocumentsOfAnUnreadableBucket() {
+    final RID memo = ridOf("confidential memo");
+    final Map<String, Float> wholeBefore = scoresOfEveryPath(memo);
+    bindUserDenying(Set.of("Image"));
+    final Map<String, Float> readableBefore = scoresOfEveryPath(memo);
+    unbind();
+
+    insertLongImage();
+
+    // control: the average length moved, and with it every score of whoever may read the whole corpus
+    final Map<String, Float> wholeAfter = scoresOfEveryPath(memo);
+    assertThat(wholeAfter).hasSameSizeAs(wholeBefore);
+    wholeBefore.forEach((path, score) -> assertThat(wholeAfter.get(path)).as(path).isNotEqualTo(score));
+
+    bindUserDenying(Set.of("Image"));
+    assertThat(scoresOfEveryPath(memo)).isEqualTo(readableBefore);
+  }
+
+  @Test
+  void aScoreOfTheOneReadableBucketDoesNotMoveWithTheLengthOfTheOthers() {
+    final RID memo = ridOf("confidential memo");
+    final Set<Integer> otherBuckets = new HashSet<>();
+    for (final IndexInternal bucketIndex : typeIndex().getIndexesOnBuckets())
+      if (bucketIndex.getAssociatedBucketId() != memo.getBucketId())
+        otherBuckets.add(bucketIndex.getAssociatedBucketId());
+
+    bindUserDeniedBuckets(Set.of("Image"), otherBuckets);
+    final Map<String, Float> readableBefore = searchScores(memo);
+    unbind();
+
+    insertLongImage();
+
+    bindUserDeniedBuckets(Set.of("Image"), otherBuckets);
+    assertThat(searchScores(memo)).isEqualTo(readableBefore);
+  }
+
+  @Test
+  void theLengthOfADocumentWeighsOnlyInTheScoresOfWhoMayReadTheWholeCorpus() {
+    database.transaction(() -> database.command("sql", "INSERT INTO Asset SET title = ?", "memo about one two three four five"));
+    final RID shorter = ridOf("confidential memo");
+    final RID longer = ridOf("memo about one two three four five");
+
+    final Map<RID, Float> whole = FullTextSearch.search(typeIndex(), "memo", -1);
+    assertThat(whole.get(shorter)).isGreaterThan(whole.get(longer));
+
+    bindUserDenying(Set.of("Image"));
+
+    final Map<RID, Float> readable = FullTextSearch.search(typeIndex(), "memo", -1);
+    assertThat(readable.get(shorter)).isPositive().isEqualTo(readable.get(longer));
   }
 
   @Test
@@ -245,11 +317,59 @@ class FullTextCorpusStatisticsPerTypeAclTest {
     }
   }
 
+  /** Moves the average length of the corpus, and holds no term any test searches. */
+  private void insertLongImage() {
+    database.transaction(() -> database.command("sql", "INSERT INTO Image SET title = ?", "landscape ".repeat(50).trim()));
+  }
+
+  private RID ridOf(final String title) {
+    try (final ResultSet rs = database.query("sql", "SELECT @rid AS rid FROM Asset WHERE title = ?", title)) {
+      return rs.next().getProperty("rid");
+    }
+  }
+
+  /** The score of 'confidential memo' by each way a search over the type computes it. */
+  private Map<String, Float> searchScores(final RID memo) {
+    final Map<String, Float> scores = new HashMap<>();
+    scores.put("sql", scoreOf("memo"));
+    scores.put("terms", FullTextSearch.search(typeIndex(), "memo", -1).get(memo));
+    scores.put("best terms", FullTextSearch.search(typeIndex(), "memo", 1).get(memo));
+    scores.put("phrase", FullTextSearch.search(typeIndex(), "\"confidential memo\"", -1).get(memo));
+    scores.put("wildcard", FullTextSearch.search(typeIndex(), "mem*", -1).get(memo));
+    scores.put("literal", scoreIn(FullTextSearch.searchSimple(typeIndex(), new Object[] { "memo" }, -1), memo));
+    scores.put("record", FullTextRecordScorer.prepare(typeIndex(), "memo", null, WorkGuard.forCommandDeadline(null))
+        .score(memo.asDocument(), new long[1]));
+    return scores;
+  }
+
+  /** {@link #searchScores(RID)} and the lookup in the index of the one bucket that holds the document. */
+  private Map<String, Float> scoresOfEveryPath(final RID memo) {
+    final Map<String, Float> scores = searchScores(memo);
+    for (final IndexInternal bucketIndex : typeIndex().getIndexesOnBuckets())
+      if (bucketIndex.getAssociatedBucketId() == memo.getBucketId()) {
+        scores.put("bucket", scoreIn(bucketIndex.get(new Object[] { "memo" }), memo));
+        scores.put("bucket query", scoreIn(new FullTextQueryExecutor((LSMTreeFullTextIndex) bucketIndex).search("memo", -1), memo));
+      }
+    return scores;
+  }
+
+  private static float scoreIn(final IndexCursor cursor, final RID rid) {
+    try (cursor) {
+      while (cursor.hasNext())
+        if (cursor.next().getIdentity().equals(rid))
+          return cursor.getFloatScore();
+    }
+    throw new IllegalStateException("The lookup does not return " + rid);
+  }
+
   private SecurityDatabaseUser bindUserDenying(final Set<String> deniedTypes) {
     final Set<Integer> deniedBucketIds = new HashSet<>();
     for (final String typeName : deniedTypes)
       deniedBucketIds.addAll(database.getSchema().getType(typeName).getBucketIds(false));
+    return bindUserDeniedBuckets(deniedTypes, deniedBucketIds);
+  }
 
+  private SecurityDatabaseUser bindUserDeniedBuckets(final Set<String> deniedTypes, final Set<Integer> deniedBucketIds) {
     final SecurityDatabaseUser user = new SecurityDatabaseUser() {
       @Override
       public String getName() {

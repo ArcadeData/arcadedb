@@ -24,7 +24,11 @@ authors:
     family-names: Garulli
 repository-code: "https://github.com/ArcadeData/arcadedb"
 url: "https://arcadedb.com"
-abstract: Play With Data!
+abstract: >-
+  ArcadeDB is an open source multi-model DBMS with ACID transactions,
+  supporting graph, document, key/value, search, time series, vector and
+  geospatial models, and queryable with SQL, Cypher, Gremlin, GraphQL and
+  the MongoDB query language.
 license: Apache-2.0
 keywords:
   - Multi-Model

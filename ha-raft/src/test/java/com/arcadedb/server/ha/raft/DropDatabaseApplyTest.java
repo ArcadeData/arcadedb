@@ -807,6 +807,42 @@ class DropDatabaseApplyTest {
       assertThat(raft.calls("waitForAppliedIndex")).isEmpty();
     }
 
+    /** The entry IS committed when only the ALL confirmation is missing, so this node applies it and the drop waits for that. */
+    // Regression for #15760
+    @Test
+    void aDropTheMajorityCommittedIsAwaitedBeforeItIsReported() {
+      final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+      raft.localDropVerbs(new LocalDropVerbs());
+      final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+      raft.transactionBroker(broker);
+      final MajorityCommittedAllFailedException committed = new MajorityCommittedAllFailedException("ALL quorum not reached", null,
+          COMMITTED_LOG_INDEX);
+      broker.fails("replicateDropDatabase", committed);
+
+      assertThatThrownBy(() -> databaseWith(raft).dropInReplicas()).isSameAs(committed);
+
+      assertThat(raft.calls("waitForAppliedIndex")).containsExactly(List.of(DB_NAME, COMMITTED_LOG_INDEX, true));
+    }
+
+    /** The apply that is late does not turn a committed drop into one that failed. */
+    // Regression for #15760
+    @Test
+    void aDropTheMajorityCommittedStaysCommittedWhenItsLocalApplyIsLate() {
+      final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+      raft.localDropVerbs(new LocalDropVerbs());
+      final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+      raft.transactionBroker(broker);
+      final MajorityCommittedAllFailedException committed = new MajorityCommittedAllFailedException("ALL quorum not reached", null,
+          COMMITTED_LOG_INDEX);
+      final ReplicationException late = new ReplicationException("local apply did not catch up in time");
+      broker.fails("replicateDropDatabase", committed);
+      raft.fails("waitForAppliedIndex", late);
+
+      assertThatThrownBy(() -> databaseWith(raft).dropInReplicas()).isSameAs(committed);
+
+      assertThat(committed.getSuppressed()).containsExactly(late);
+    }
+
     /**
      * Issue #8035: the local apply of the drop must know this node's verb holds the maintenance slot for it, so the
      * verb is registered for the whole wait - and withdrawn afterwards, so a later peer-style apply reserves the slot.

@@ -590,6 +590,7 @@ public class DatabaseReconciler {
         // served by this node again, and is kept like a registered one (issue #8588).
         // Otherwise it is kept, and marked unverified so a follower does not reopen it (issue #8589). A mark that
         // cannot be written fails the install: the copy would otherwise stay reopenable with nothing retrying it.
+        // One this node closed because nobody used it is kept like a registered one too: the mark leaves it alone (issue #15621)
         if (!server.existsDatabase(dbName))
           SnapshotInstaller.markUnverifiedClosedCopy(server, dbName);
         markLeaderMissing(dbName);

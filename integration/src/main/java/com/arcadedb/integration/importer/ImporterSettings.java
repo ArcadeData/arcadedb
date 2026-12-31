@@ -19,6 +19,8 @@
 package com.arcadedb.integration.importer;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.StringUtils;
 
@@ -27,6 +29,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.logging.Level;
 
 public class ImporterSettings {
   /**
@@ -360,7 +363,15 @@ public class ImporterSettings {
     case "commitEvery" -> commitEvery = (int) parseNumber(name, value, Integer.MIN_VALUE, Integer.MAX_VALUE);
     // IT IS THE NUMBER OF BUCKETS OF EVERY TYPE THE IMPORT CREATES AND THE SIZE OF THE ASYNC POOL: 0 OR LESS CREATED A TYPE WITH NO
     // BUCKET AND THEN FAILED ON THE FIRST RECORD, "Cannot retrieve a bucket for type"
-    case "parallel" -> parallel = (int) parseNumber(name, value, 1, Integer.MAX_VALUE);
+    case "parallel" -> {
+      parallel = (int) parseNumber(name, value, 1, Integer.MAX_VALUE);
+      if (parallel > DatabaseAsyncExecutorImpl.MAX_WORKER_THREADS) {
+        LogManager.instance().log(this, Level.WARNING, "Value %d of -parallel is above its maximum: using %d", null, parallel,
+            DatabaseAsyncExecutorImpl.MAX_WORKER_THREADS);
+        parallel = DatabaseAsyncExecutorImpl.MAX_WORKER_THREADS;
+        optionValue = Integer.toString(parallel);
+      }
+    }
     // THESE HAVE NO FIELD: THEY ARE READ LATER BY NAME (getIntValue), SO A VALUE THAT IS NOT A NUMBER ONLY FAILED THERE, AS AN UNNAMED
     // NumberFormatException OR A NegativeArraySizeException FROM THE PARSER, OR WAS NEVER READ AT ALL. What is read later is the number
     // that was checked here, not the text it was written as (" 10 " is 10)

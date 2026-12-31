@@ -23,6 +23,7 @@ import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.NodePattern;
+import com.arcadedb.query.opencypher.ast.PathMode;
 import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
@@ -80,6 +81,11 @@ final class ParenthesizedPathLowering {
     if (inner.getRelationshipCount() < 1)
       throw new CommandParsingException(
           "InvalidSyntax: a quantified path pattern must contain at least one relationship");
+    // Neither form below checks the vertices of one repetition on their own: named rather than dropped (issue #14826). WALK and
+    // TRAIL add nothing to the relationship uniqueness the whole clause already has
+    if (inner.getPathMode() == PathMode.ACYCLIC)
+      throw new FeatureNotImplementedException(
+          "the ACYCLIC path mode inside a quantified path pattern is not supported; write it before the whole pattern");
 
     final BooleanExpression innerWhere = pCtx.WHERE() != null ? booleans.parsePredicate(pCtx.expression()) : null;
 
@@ -169,10 +175,11 @@ final class ParenthesizedPathLowering {
     if (inner instanceof ShortestPathPattern)
       throw new FeatureNotImplementedException(
           "shortestPath() / allShortestPaths() inside a parenthesized path pattern is not supported");
-    if (inner.hasPathVariable())
-      throw new FeatureNotImplementedException("a path variable inside a parenthesized path pattern is not supported");
+    // The mode first: an unnamed ACYCLIC pattern carries a path variable the query did not write (issue #14826)
     if (inner.getPathMode() != null)
       throw new FeatureNotImplementedException("a path mode inside a parenthesized path pattern is not supported");
+    if (inner.hasPathVariable())
+      throw new FeatureNotImplementedException("a path variable inside a parenthesized path pattern is not supported");
 
     final List<NodePattern> innerNodes = new ArrayList<>(inner.getNodes());
     if (pCtx.WHERE() != null) {
