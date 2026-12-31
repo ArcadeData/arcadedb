@@ -108,6 +108,27 @@ class CypherShowSettingsTest extends TestHelper {
     }
   }
 
+  /** An embedded database has no user, and no user but the server administrator reads the server's databases and users. */
+  @Test
+  void theDefaultDatabasesAreMaskedWholeForAUserNotTheServerAdministrator() {
+    final GlobalConfiguration setting = GlobalConfiguration.SERVER_DEFAULT_DATABASES;
+    final Object previous = setting.getValue();
+    final boolean wasChanged = setting.isChanged();
+    setting.setValue("shop[alice:secret:admin]");
+    try (final ResultSet rs = database.command("opencypher",
+        "SHOW SETTINGS YIELD name, value, startupValue WHERE name = 'server.defaultDatabases'")) {
+      assertThat(rs.hasNext()).isTrue();
+      final var row = rs.next();
+      assertThat((String) row.getProperty("value")).isEqualTo("*****");
+      assertThat((String) row.getProperty("startupValue")).isEqualTo("*****");
+    } finally {
+      if (wasChanged)
+        setting.setValue(previous);
+      else
+        setting.reset();
+    }
+  }
+
   private boolean explicitlySet(final String query) {
     try (final ResultSet rs = database.command("opencypher", query)) {
       assertThat(rs.hasNext()).isTrue();

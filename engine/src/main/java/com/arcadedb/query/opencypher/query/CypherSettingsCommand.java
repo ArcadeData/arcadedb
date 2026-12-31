@@ -24,6 +24,8 @@ import com.arcadedb.query.opencypher.ast.CypherAdminStatement;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.LocalSourceAccess;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -43,7 +45,9 @@ import java.util.Map;
  * with must answer it the way Neo4j does, in the columns a Neo4j client expects.
  * <p>
  * A setting whose value is a secret is published the way the server's own configuration dump publishes it, so reading the
- * settings cannot leak what the dump would not.
+ * settings cannot leak what the dump would not. Every user may run it, but {@code server.defaultDatabases} reads as
+ * {@code "*****"} for anyone but the server administrator, as the server's own settings dump publishes it: it names the
+ * server's databases, their users and groups.
  */
 final class CypherSettingsCommand {
   /** The columns a bare {@code SHOW SETTINGS} answers, in Neo4j's order. */
@@ -69,9 +73,12 @@ final class CypherSettingsCommand {
     final boolean yielded = ShowCommandTail.hasYield(query);
     final List<String> columns = yielded ? SHOW_ALL_COLUMNS : SHOW_DEFAULT_COLUMNS;
 
+    final SecurityDatabaseUser user = LocalSourceAccess.currentUser(database);
+    final boolean administrator = user != null && user.isServerAdministrator();
+
     final List<List<Object>> rows = new ArrayList<>();
     for (final GlobalConfiguration setting : GlobalConfiguration.values()) {
-      final List<Object> all = allColumns(setting);
+      final List<Object> all = allColumns(setting, administrator);
       rows.add(yielded ? all : all.subList(0, SHOW_DEFAULT_COLUMNS.size()));
     }
 
@@ -90,14 +97,14 @@ final class CypherSettingsCommand {
    * {@code arcadedb.} prefix the engine declares it with, so a client that filters on a name finds the setting it is
    * looking for by the name it knows.
    */
-  private List<Object> allColumns(final GlobalConfiguration setting) {
+  private static List<Object> allColumns(final GlobalConfiguration setting, final boolean administrator) {
     final String name = setting.getKey();
     final String key = name.startsWith(GlobalConfiguration.PREFIX) ? name.substring(GlobalConfiguration.PREFIX.length()) : name;
 
     // The value is published the way the server's own configuration dump publishes it, so a setting that holds a secret
     // reads as "*****" here rather than handing the secret out to a reader of the settings.
-    final String published = String.valueOf(setting.publishableValue(setting.getValue()));
-    final String publishedDefault = String.valueOf(setting.publishableValue(setting.getDefValue()));
+    final String published = String.valueOf(publishable(setting, setting.getValue(), administrator));
+    final String publishedDefault = String.valueOf(publishable(setting, setting.getDefValue(), administrator));
     final String description = setting.getDescription() != null ? setting.getDescription() : "";
     final String validValues = setting.getAllowed() != null ?
         String.join(", ", setting.getAllowed().stream().map(String::valueOf).toList()) : "";
@@ -111,5 +118,12 @@ final class CypherSettingsCommand {
         setting.isChanged(),
         validValues,
         Boolean.FALSE);
+  }
+
+  /** The value as the server publishes it to this user: the same rule as {@code ServerControlPlane.publishableSettingValue}. */
+  private static Object publishable(final GlobalConfiguration setting, final Object value, final boolean administrator) {
+    if (setting == GlobalConfiguration.SERVER_DEFAULT_DATABASES && !administrator && value != null && !value.toString().isEmpty())
+      return "*****";
+    return setting.publishableValue(value);
   }
 }
