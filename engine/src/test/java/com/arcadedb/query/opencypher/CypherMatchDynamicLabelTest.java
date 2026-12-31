@@ -34,9 +34,13 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -334,6 +338,34 @@ class CypherMatchDynamicLabelTest extends TestHelper {
       final String statement = query.formatted(label);
       assertThat(count(statement, "")).as(statement).isEqualTo(count(query.formatted("A"), ""));
       assertThat(plan(statement)).as(statement).contains("MATCH NODE");
+    }
+  }
+
+  /** The name a comprehension binds is none of the row's: the label is known when the statement is planned, unless it reads the clock. */
+  @Test
+  void aLabelThatBindsItsOwnName() {
+    assertAgree(List.of("MATCH (n:$(head([x IN [$a] | x]))) RETURN n.id AS i", "MATCH (n:$([x IN $ls WHERE x <> 'A' | x])) RETURN n.id AS i",
+        "MATCH (a:A)-[:R]->(n:$(reduce(s = '', x IN ['A'] | s + x))) RETURN a.id AS i, n.id AS j"));
+    assertThat(plan("MATCH (n:$(head([x IN ['A'] | x])) {id: 3}) RETURN n")).contains("NodeIndexSeek");
+
+    final String clock = "MATCH (n:$(head([x IN [toString(date())] | CASE WHEN x IS NULL THEN 'B' ELSE 'A' END]))) RETURN count(n) AS c";
+    assertThat(count(clock, "")).isEqualTo(count("MATCH (n:A) RETURN count(n) AS c", ""));
+    assertThat(plan(clock)).contains("MATCH NODE");
+  }
+
+  /** The file and the line of a LOAD CSV belong to the row, though the functions that give them name no variable. */
+  @ParameterizedTest
+  @ValueSource(strings = { "linenumber()", "file()" })
+  void aLabelReadFromTheLineOfACsv(final String function, @TempDir final Path directory) throws IOException {
+    final Path csv = Files.writeString(directory.resolve("rows.csv"), "x\ny\n");
+    final String load = "LOAD CSV FROM '" + csv.toUri() + "' AS row ";
+    final String label = "$(CASE WHEN " + function + " IS NULL THEN 'Nope' ELSE 'B' END)";
+    final int expected = 2 * count("MATCH (n:B) RETURN count(n) AS c", "");
+    for (final String query : List.of("MATCH (n:%s) RETURN count(n) AS c", "MATCH (n:%s) WHERE n.id >= 0 RETURN count(n) AS c",
+        "OPTIONAL MATCH (n:%s) RETURN count(n) AS c",
+        "WITH row MATCH (n:%s) RETURN count(n) AS c", "MATCH (n) WITH row, n MATCH (n:%s) RETURN count(n) AS c")) {
+      final String statement = load + query.formatted(label);
+      assertThat(count(statement, "")).as(statement).isEqualTo(expected);
     }
   }
 

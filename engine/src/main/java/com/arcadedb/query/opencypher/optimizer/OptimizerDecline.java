@@ -35,8 +35,8 @@ public enum OptimizerDecline {
    */
   VALUE_THAT_IS_NO_LABEL,
   /**
-   * A dynamic label reads the clock or a random value, {@code (n:$(toString(date())))}: only the run of the statement tells it. The steps
-   * resolve it then and read its type, where a plan would read every vertex (#15593).
+   * A dynamic label reads the clock, a random value or the line of a LOAD CSV, {@code (n:$(toString(date())))}: only the run of the
+   * statement tells it. The steps resolve it then and read its type, where a plan would read every vertex (#15593).
    */
   LABEL_KNOWN_ONLY_AS_IT_RUNS
 }

@@ -91,5 +91,10 @@ public enum LegacyRoute {
    * {@code UNWIND $rows AS lo MATCH (n:T) WHERE n.id > lo}. The steps read the range in the index for each input row (#15778). It
    * is the only route of a part that holds no node of the input rows: every other such part is joined onto them by the optimizer.
    */
-  RANGE_FROM_THE_INPUT_ROW
+  RANGE_FROM_THE_INPUT_ROW,
+  /**
+   * A run of MATCH clauses that calls {@code linenumber()} or {@code file()} (#15593). They answer for the row of the LOAD CSV and name no
+   * variable of it, so a plan takes a filter with one for a filter that reads no row, and tests it where the row is not at hand.
+   */
+  LINE_OF_A_CSV
 }
