@@ -684,7 +684,7 @@ public class CypherOptimizer {
     while (!left.isEmpty()) {
       int next = 0;
       for (int i = 0; i < left.size(); i++)
-        if (!hasAGroupThatReads(left.get(i), left)) {
+        if (!hasAGroupThatReads(logicalPlan, left.get(i), left)) {
           next = i;
           break;
         }
@@ -694,25 +694,75 @@ public class CypherOptimizer {
   }
 
   /** Whether the conditions of a quantified group of {@code part} read a name another one of {@code parts} binds. */
-  private static boolean hasAGroupThatReads(final PatternPart part, final List<PatternPart> parts) {
-    Set<String> others = null;
-    for (final LogicalRelationship relationship : part.relationships())
-      if (relationship.isGroup()) {
-        if (others == null) {
-          others = new HashSet<>();
-          for (final PatternPart other : parts)
-            if (other != part) {
-              others.addAll(other.nodes());
-              for (final LogicalRelationship ofAnother : other.relationships())
-                others.addAll(ofAnother.getBoundNames());
-            }
-        }
-        final QuantifiedPathPattern group = (QuantifiedPathPattern) relationship.getPattern();
-        if (CypherReferencedVariables.of(group.getInnerPattern()).referencesAny(others)
-            || group.getInnerWhere() != null && CypherReferencedVariables.freeOf(group.getInnerWhere()).referencesAny(others))
-          return true;
+  private static boolean hasAGroupThatReads(final LogicalPlan logicalPlan, final PatternPart part, final List<PatternPart> parts) {
+    if (part.relationships().stream().noneMatch(LogicalRelationship::isGroup))
+      return false;
+    final List<PatternPart> others = new ArrayList<>(parts);
+    others.remove(part);
+    final Set<String> names = namesOf(logicalPlan, others);
+    return part.relationships().stream().anyMatch(relationship -> relationship.isGroup() && groupReads(relationship, names));
+  }
+
+  /** Every name {@code parts} bind: nodes, relationships and paths. */
+  private static Set<String> namesOf(final LogicalPlan logicalPlan, final List<PatternPart> parts) {
+    final Set<String> names = new HashSet<>();
+    final Set<String> nodes = new HashSet<>();
+    for (final PatternPart part : parts) {
+      nodes.addAll(part.nodes());
+      for (final LogicalRelationship relationship : part.relationships())
+        bindRelationship(relationship, names, nodes);
+    }
+    names.addAll(nodes);
+    for (final LogicalPlan.NamedPath path : logicalPlan.getNamedPaths())
+      if (nodes.containsAll(path.nodes()))
+        names.add(path.variable());
+    return names;
+  }
+
+  /** Whether a condition of the quantified group reads one of {@code names}. */
+  private static boolean groupReads(final LogicalRelationship relationship, final Set<String> names) {
+    final QuantifiedPathPattern group = (QuantifiedPathPattern) relationship.getPattern();
+    return CypherReferencedVariables.of(group.getInnerPattern()).referencesAny(names)
+        || group.getInnerWhere() != null && CypherReferencedVariables.freeOf(group.getInnerWhere()).referencesAny(names);
+  }
+
+  /**
+   * Takes out of {@code held}, the relationships joined to the nodes of the input rows, the quantified groups that read a name of
+   * {@code freeParts}, with the hops that only they lead to: the parts they read come first, and prune their walk (#16375).
+   *
+   * @return what was taken out, with the nodes only it binds, or null when no group reads one
+   */
+  private static PatternPart takeOutWhatReads(final LogicalPlan logicalPlan, final List<LogicalRelationship> held,
+      final Collection<String> boundNodes, final List<PatternPart> freeParts) {
+    if (freeParts.isEmpty() || held.stream().noneMatch(LogicalRelationship::isGroup))
+      return null;
+    final Set<String> names = namesOf(logicalPlan, freeParts);
+    final List<LogicalRelationship> later = new ArrayList<>(held);
+    if (later.stream().noneMatch(relationship -> relationship.isGroup() && groupReads(relationship, names)))
+      return null;
+
+    final Set<String> reached = new HashSet<>(boundNodes);
+    for (boolean goesOn = true; goesOn; ) {
+      goesOn = false;
+      for (final Iterator<LogicalRelationship> iterator = later.iterator(); iterator.hasNext(); ) {
+        final LogicalRelationship relationship = iterator.next();
+        if (!reached.contains(relationship.getSourceVariable()) && !reached.contains(relationship.getTargetVariable())
+            || relationship.isGroup() && groupReads(relationship, names))
+          continue;
+        reached.add(relationship.getSourceVariable());
+        reached.add(relationship.getTargetVariable());
+        iterator.remove();
+        goesOn = true;
       }
-    return false;
+    }
+    held.removeAll(later);
+    final Set<String> nodes = new LinkedHashSet<>();
+    for (final LogicalRelationship relationship : later) {
+      nodes.add(relationship.getSourceVariable());
+      nodes.add(relationship.getTargetVariable());
+    }
+    nodes.removeAll(reached);
+    return new PatternPart(new ArrayList<>(nodes), later);
   }
 
   /**
@@ -866,6 +916,8 @@ public class CypherOptimizer {
 
     // The parts that hold a node of the input rows: one chain from them, as when every part holds one
     AnchorSelection anchor = null;
+    final List<PatternPart> parts = new ArrayList<>(freeParts);
+    PatternPart heldLater = null;
     if (!boundNodes.isEmpty()) {
       final String first = boundNodes.iterator().next();
       anchor = new AnchorSelection(first, logicalPlan.getPatternNode(first), root.getEstimatedCost(), root.getEstimatedCardinality());
@@ -873,6 +925,9 @@ public class CypherOptimizer {
       boundRelationships.removeAll(heldRelationships);
       for (final PatternPart part : freeParts)
         boundRelationships.removeAll(part.relationships());
+      heldLater = takeOutWhatReads(logicalPlan, boundRelationships, boundNodes, freeParts);
+      if (heldLater != null)
+        parts.addFirst(heldLater);
       if (!boundRelationships.isEmpty()) {
         final PhysicalOperator chainStart = root;
         final Set<String> boundAtChainStart = new HashSet<>(bound);
@@ -890,7 +945,22 @@ public class CypherOptimizer {
     final DisconnectedPatternJoinPlanner joinPlanner = new DisconnectedPatternJoinPlanner(database, logicalPlan, statisticsProvider,
         buffersMayReloadRecords());
     joinPlanner.setSubqueryBody(segment.seeded());
-    for (final PatternPart part : whatIsReadFirst(logicalPlan, freeParts)) {
+    for (final PatternPart part : whatIsReadFirst(logicalPlan, parts)) {
+      if (part == heldLater) {
+        // Its nodes are on the rows already: nothing to join, and the chain goes on from them
+        final PhysicalOperator chainStart = root;
+        final Set<String> boundAtChainStart = new HashSet<>(bound);
+        final ExpansionPlan expansion = buildExpansionChain(logicalPlan, part.relationships(), anchor, root, needsEdgeTracking,
+            gavTracked, syntheticEdgeCounter, null, new ArrayList<>(boundNodes), bound, relVarsPerClause);
+        root = expansion.root();
+        expansion.postponed().forEach(condition -> postponedConditions.add(condition.condition()));
+        expansion.relationshipVariablesByClause().forEach((clause, variables) ->
+            relVarsPerClause.computeIfAbsent(clause, ignored -> new LinkedHashSet<>()).addAll(variables));
+        for (final LogicalRelationship relationship : part.relationships())
+          bindRelationship(relationship, bound, boundNodes);
+        root = filterWhatIsBound(root, pending, bound, logicalPlan, anchor.getVariable(), chainStart, boundAtChainStart);
+        continue;
+      }
       final List<DisconnectedPatternJoinPlanner.Unit> candidates = new ArrayList<>(part.nodes().size());
       for (final String node : nodesToStartFrom(logicalPlan, part))
         candidates.add(nodeUnit(logicalPlan.getPatternNode(node), logicalPlan));
@@ -959,6 +1029,26 @@ public class CypherOptimizer {
   /** The MATCH clauses the plan is for: those of the segment, or all of the statement. */
   private List<MatchClause> matches() {
     return segment != null ? segment.matches() : statement.getMatchClauses();
+  }
+
+  /**
+   * Binds the named paths a condition of the quantified group reads that are whole already, so that they prune its walk (#16375). The
+   * names their hops hand over stay on the rows, which later hops compare their relationships with: {@link #bindNamedPaths} takes them
+   * off, as it does for every path.
+   */
+  private PhysicalOperator bindPathsReadBy(final LogicalRelationship group, final LogicalPlan logicalPlan, final PhysicalOperator root,
+      final Set<String> boundNames) {
+    final List<LogicalPlan.NamedPath> read = new ArrayList<>(0);
+    for (final LogicalPlan.NamedPath path : logicalPlan.getNamedPaths())
+      if (!boundNames.contains(path.variable()) && groupReads(group, Set.of(path.variable())) && boundNames.containsAll(path.nodes())
+          && path.hops().stream().allMatch(
+          hop -> boundNames.contains(hop.isVariableLength() ? hop.getPathVariable() : hop.getVariable())))
+        read.add(new LogicalPlan.NamedPath(path.variable(), path.nodes(), path.hops(), path.acyclic(), List.of()));
+    if (read.isEmpty())
+      return root;
+    read.forEach(path -> boundNames.add(path.variable()));
+    return new BindPath(root, read, root.getEstimatedCost() + root.getEstimatedCardinality() * costModel.FILTER_COST_PER_ROW,
+        root.getEstimatedCardinality());
   }
 
   /** Adds what a relationship of the pattern binds: its two ends, its variable and its path variable. */
@@ -2415,6 +2505,9 @@ public class CypherOptimizer {
       relVarsPerClause.computeIfAbsent(seeded.relationship().getClauseIndex(), k -> new HashSet<>()).add(seeded.relationshipVariable());
 
     for (final LogicalRelationship rel : orderedRels) {
+      if (rel.isGroup())
+        currentOp = bindPathsReadBy(rel, logicalPlan, currentOp, boundNames);
+
       // A hop that can share its relationship with no other one has nothing to compare it with
       final Set<String> sameClausePreceding = needsEdgeTracking.contains(rel) ?
           relVarsPerClause.getOrDefault(rel.getClauseIndex(), Collections.emptySet()) : Collections.emptySet();

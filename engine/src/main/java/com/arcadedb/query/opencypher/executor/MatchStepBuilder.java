@@ -213,6 +213,7 @@ final class MatchStepBuilder {
     List<PathPattern> pathPatterns = matchClause.getPathPatterns().size() > 1
         ? reorderIndependentComponents(matchClause.getPathPatterns(), stepBeforeMatch == null && !isOptional ? null : boundVariables)
         : matchClause.getPathPatterns();
+    pathPatterns = whatAGroupReadsFirst(pathPatterns, boundVariables);
     // Issue #15819: the checks taken out of the patterns that are not walked in the order written, and the prefixes of the split ones
     final List<DeferredPatternChecks> deferredChecks = new ArrayList<>(0);
     final Set<PathPattern> reversedPrefixes = Collections.newSetFromMap(new IdentityHashMap<>(0));
@@ -2119,6 +2120,54 @@ final class MatchStepBuilder {
     });
 
     return rebuild(pathPatterns, ordered);
+  }
+
+  /**
+   * Puts the parts a quantified group reads before the part of the group (#16375): its conditions prune the walk then, which may have no
+   * upper bound, and are judged on every trail of the graph otherwise. Only parts no node joins to the group are moved, together with
+   * the ones they are joined to, and only when they read nothing that is not bound there yet.
+   */
+  private static List<PathPattern> whatAGroupReadsFirst(final List<PathPattern> pathPatterns, final Set<String> boundVariables) {
+    if (pathPatterns.size() < 2)
+      return pathPatterns;
+    List<PathPattern> ordered = pathPatterns;
+    // From the last, so that what a part needs stands before it when the part is moved itself
+    for (int i = pathPatterns.size() - 2; i >= 0; i--) {
+      final PathPattern reader = pathPatterns.get(i);
+      if (reader.getRelationships().stream().noneMatch(QuantifiedPathPattern.class::isInstance))
+        continue;
+      final CypherReferencedVariables read = CypherReferencedVariables.of(reader);
+      if (!read.isComplete())
+        continue;
+      for (final PathPattern other : CypherExecutionPlanner.patternsApartFrom(reader, ordered, boundVariables)) {
+        final int position = ordered.indexOf(reader);
+        final Set<String> names = new HashSet<>();
+        CypherExecutionPlanner.addNamesOf(other, names);
+        names.removeAll(boundVariables);
+        if (ordered.indexOf(other) < position || !read.referencesAny(names))
+          continue;
+
+        final List<PathPattern> moved = new ArrayList<>(ordered.subList(position, ordered.size()));
+        moved.removeAll(CypherExecutionPlanner.patternsApartFrom(other, ordered, boundVariables));
+        final Set<String> known = new HashSet<>(boundVariables);
+        for (final PathPattern before : ordered.subList(0, position))
+          CypherExecutionPlanner.addNamesOf(before, known);
+        for (final PathPattern part : moved)
+          CypherExecutionPlanner.addNamesOf(part, known);
+        boolean readsOnlyKnown = true;
+        for (final PathPattern part : moved) {
+          final CypherReferencedVariables ofPart = CypherReferencedVariables.of(part);
+          readsOnlyKnown &= ofPart.isComplete() && known.containsAll(ofPart.getNames());
+        }
+        if (!readsOnlyKnown)
+          continue;
+        final List<PathPattern> reordered = new ArrayList<>(ordered);
+        reordered.removeAll(moved);
+        reordered.addAll(position, moved);
+        ordered = reordered;
+      }
+    }
+    return ordered;
   }
 
   private static List<PathPattern> rebuild(final List<PathPattern> pathPatterns,

@@ -214,22 +214,33 @@ public class CypherExecutionPlanner {
     for (final PathPattern pattern : patterns) {
       if (pattern.getRelationships().stream().noneMatch(QuantifiedPathPattern.class::isInstance))
         continue;
-      final List<PathPattern> apart = new ArrayList<>(patterns);
-      apart.remove(pattern);
-      final Set<String> joined = pathVariables(pattern);
-      for (int i = 0; i < apart.size(); i++)
-        if (!Collections.disjoint(joined, pathVariables(apart.get(i)))) {
-          joined.addAll(pathVariables(apart.remove(i)));
-          // One passed over before may be joined through this one
-          i = -1;
-        }
       final Set<String> names = new HashSet<>();
-      for (final PathPattern other : apart)
+      for (final PathPattern other : patternsApartFrom(pattern, patterns, Set.of()))
         addNamesOf(other, names);
       if (!names.isEmpty() && CypherReferencedVariables.of(pattern).referencesAny(names))
         return true;
     }
     return false;
+  }
+
+  /**
+   * Those of {@code patterns} that no node joins to {@code pattern}, be it through others of them, in their order.
+   *
+   * @param bound the names the rows hold before the patterns: a node they give joins nothing
+   */
+  public static List<PathPattern> patternsApartFrom(final PathPattern pattern, final List<PathPattern> patterns, final Set<String> bound) {
+    final List<PathPattern> apart = new ArrayList<>(patterns);
+    apart.remove(pattern);
+    final Set<String> joined = pathVariables(pattern);
+    joined.removeAll(bound);
+    for (int i = 0; i < apart.size(); i++)
+      if (!Collections.disjoint(joined, pathVariables(apart.get(i)))) {
+        joined.addAll(pathVariables(apart.remove(i)));
+        joined.removeAll(bound);
+        // One passed over before may be joined through this one
+        i = -1;
+      }
+    return apart;
   }
 
   /** Runs the optimizer: null when it has no plan for the statement. A test overrides it to make the optimizer fail. */

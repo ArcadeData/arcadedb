@@ -373,6 +373,20 @@ class CypherMatchQuantifiedPathTest extends TestHelper {
         assertThat(rows(database.query("opencypher", match + " RETURN count(*) AS c"))).as(match).containsExactly("c=" + rows.size() + " ");
       }
 
+    // The group starts from a node an earlier clause bound, or reads a path
+    final String pathRead = group.formatted("length(p)");
+    for (final String query : new String[] { "MATCH (a:P) WITH a MATCH (c:C)-[q:Q]->(d), " + group.formatted("q.w"),
+        "MATCH (a:P) WITH a MATCH " + group.formatted("q.w") + ", (c:C)-[q:Q]->(d)",
+        "MATCH (a:P), (c:C) WITH a, c MATCH " + group.formatted("q.w") + ", (c)-[q:Q]->(d)",
+        "MATCH p = (c:C)-[q:Q]->(d), " + pathRead, "MATCH " + pathRead + ", p = (c:C)-[:Q]->(d)",
+        "MATCH " + pathRead + ", p = (c:C)-[:Q*1..1]->(d)", "UNWIND [1] AS k MATCH " + pathRead + ", p = (c:C)-[q:Q]->(d)",
+        "MATCH (a:P) WITH a MATCH " + pathRead + ", p = (c:C)-[q:Q]->(d)",
+        "MATCH (a:P), (c:C) WITH a, c MATCH " + pathRead + ", p = (c)-[q:Q]->(d)",
+        "MATCH " + group.formatted("q.w") + ", (c:C)-[q:Q]->(d), s = shortestPath((c)-[:Q]->(d))" }) {
+      assertThat(rows(database.query("opencypher", query + " RETURN a, b"))).as(query).isEqualTo(rows);
+      assertThat(rows(LegacySteps.query(database, query + " RETURN a, b"))).as("%s on the steps", query).isEqualTo(rows);
+    }
+
     final String write = "MATCH (c:C)-[q:Q]->(d), " + group.formatted("q.w") + " SET b.seen = true RETURN count(*) AS c";
     database.transaction(() -> assertThat(rows(database.command("opencypher", write))).containsExactly("c=" + rows.size() + " "));
     assertThat(rows(database.query("opencypher", "MATCH (b:P {seen: true}) RETURN count(b) AS c"))).containsExactly("c=39 ");
