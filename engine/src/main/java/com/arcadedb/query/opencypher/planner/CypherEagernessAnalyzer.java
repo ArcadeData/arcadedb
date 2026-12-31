@@ -1069,8 +1069,8 @@ public final class CypherEagernessAnalyzer {
       return false;
     final PathPattern pathPattern = mergeClause.getPathPattern();
     final boolean upsert = pathPattern.isSingleNode() && !mergeClause.hasOnCreateSet() && !mergeClause.hasOnMatchSet();
-    return readsCreated(created, pathPattern, boundVariables, upsert)
-        || batchCreated != null && readsCreated(batchCreated, pathPattern, boundVariables, upsert)
+    return readsCreated(created, pathPattern, boundVariables, upsert, false)
+        || batchCreated != null && readsCreated(batchCreated, pathPattern, boundVariables, upsert, false)
         || createsSubtypeOfLookedUp(pathPattern, boundVariables);
   }
 
@@ -1095,6 +1095,8 @@ public final class CypherEagernessAnalyzer {
     if (matchClause == null || entities.isEmpty())
       return false;
     final List<PathPattern> patterns = new ArrayList<>();
+    // The patterns a quantified path pattern repeats: their nodes are reached by walking relationships, not by a scan
+    final Set<PathPattern> repeated = Collections.newSetFromMap(new IdentityHashMap<>());
     final CypherExpressionWalker.Visitor collector = new CypherExpressionWalker.Visitor() {
       @Override
       public void visit(final Expression expression) {
@@ -1104,6 +1106,9 @@ public final class CypherEagernessAnalyzer {
       @Override
       public void visitPattern(final PathPattern pattern) {
         patterns.add(pattern);
+        for (final RelationshipPattern relationship : pattern.getRelationships())
+          if (relationship instanceof QuantifiedPathPattern group && group.getInnerPattern() != null)
+            repeated.add(group.getInnerPattern());
       }
     };
     for (final PathPattern pathPattern : matchClause.getPathPatterns())
@@ -1111,7 +1116,7 @@ public final class CypherEagernessAnalyzer {
     if (matchClause.hasWhereClause() && matchClause.getWhereClause().getConditionExpression() != null)
       CypherExpressionWalker.walk(matchClause.getWhereClause().getConditionExpression(), collector);
     for (final PathPattern pathPattern : patterns)
-      if (readsCreated(entities, pathPattern, boundVariables, false))
+      if (readsCreated(entities, pathPattern, boundVariables, false, repeated.contains(pathPattern)))
         return true;
     return false;
   }
@@ -1292,11 +1297,10 @@ public final class CypherEagernessAnalyzer {
     case SUBQUERY -> {
       final SubqueryClause nested = clause.getTypedClause();
       walkSubquery(nested, bound, visitor);
-      final ReturnClause returned = nested.getInnerStatement() != null ? nested.getInnerStatement().getReturnClause() : null;
-      if (returned != null)
-        for (final ReturnClause.ReturnItem item : returned.getReturnItems())
-          if (!item.isStar())
-            bindName(item.getOutputName(), bound, own);
+      final Set<String> returned = new HashSet<>();
+      MatchSegment.addColumnsOf(clause, returned);
+      for (final String name : returned)
+        bindName(name, bound, own);
     }
     case CALL -> bindYielded(clause.getTypedClause(), bound, own);
     case UNWIND -> bindName(((UnwindClause) clause.getClause()).getVariable(), bound, own);
@@ -1363,10 +1367,11 @@ public final class CypherEagernessAnalyzer {
    * of a label or a type the pattern names, or of a subtype of one.
    *
    * @param upsert whether the pattern is the single node of a MERGE with no action, the one shape the same-key exemption applies to
+   * @param walked whether the pattern is repeated inside another one, so its first node is reached by walking relationships
    */
   private boolean readsCreated(final CreatedEntities entities, final PathPattern pathPattern, final Set<String> boundVariables,
-      final boolean upsert) {
-    boolean startsPattern = true;
+      final boolean upsert, final boolean walked) {
+    boolean startsPattern = !walked;
     for (final NodePattern node : pathPattern.getNodes()) {
       final boolean starts = startsPattern;
       startsPattern = false;
@@ -1392,7 +1397,8 @@ public final class CypherEagernessAnalyzer {
       }
     }
     for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
-      if (isBound(relationship.getVariable(), boundVariables))
+      // a quantified path pattern is one untyped placeholder hop here: what it reads is the pattern it repeats, weighed on its own
+      if (relationship instanceof QuantifiedPathPattern || isBound(relationship.getVariable(), boundVariables))
         continue;
       if (entities.anyRelationshipType)
         return true;

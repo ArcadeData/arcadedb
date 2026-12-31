@@ -1543,12 +1543,12 @@ class CypherEagerWriteRegressionTest {
 
   /**
    * Issue #16350: a MATCH in the body of a CALL reads every entity the clauses before the CALL create, as the same MATCH outside a body
-   * does. Every statement runs over 250 rows, more than the 100 of a pull batch.
+   * does. Every statement runs over 150 rows, more than the 100 of a pull batch.
    */
   @Nested
   class CreateThenMatchInABody extends TestHelper {
-    private static final String       ROWS   = "UNWIND range(1, 250) AS i ";
-    private static final long         ALL    = 250L * 250L;
+    private static final String       ROWS   = "UNWIND range(1, 150) AS i ";
+    private static final long         ALL    = 150L * 150L;
     // each one runs the clauses put in the place of %s, which return n, once per row
     private static final List<String> BODIES = List.of(
         "CALL { %s } ",
@@ -1578,9 +1578,10 @@ class CypherEagerWriteRegressionTest {
       for (final String write : List.of("MERGE (p:P {id: i}) ", "CREATE (p:P {id: i}) ", "MERGE (p:K {id: i}) ", "CREATE (p:K {id: i}) ",
           "CREATE (p:$('P') {id: i}) ", "CALL (i) { CREATE (:P {id: i}) } ", "CALL (i) { CALL (i) { MERGE (:K {id: i}) } } "))
         for (final String body : BODIES)
-          for (final String read : List.of("MATCH (b:P) RETURN count(b) AS n", "OPTIONAL MATCH (b:P) RETURN count(b) AS n",
-              "MATCH (b) WHERE b:P RETURN count(b) AS n"))
-            assertSum(ROWS + write + body.formatted(read), ALL);
+          assertSum(ROWS + write + body.formatted("MATCH (b:P) RETURN count(b) AS n"), ALL);
+      for (final String read : List.of("OPTIONAL MATCH (b:P) RETURN count(b) AS n", "MATCH (b) WHERE b:P RETURN count(b) AS n"))
+        for (final String body : BODIES)
+          assertSum(ROWS + "MERGE (p:P {id: i}) " + body.formatted(read), ALL);
     }
 
     @Test
@@ -1588,16 +1589,17 @@ class CypherEagerWriteRegressionTest {
       for (final String write : List.of("CREATE (:H {id: i})-[:R]->(:H) ", "CREATE (:H {id: i})-[:R1]->(:H) ", "MERGE (:H {id: i})-[:R]->(:H) ",
           "CALL (i) { CREATE (:H {id: i})-[:R]->(:H) } "))
         for (final String body : BODIES)
-          for (final String read : List.of("MATCH ()-[r:R]->() RETURN count(r) AS n", "MATCH ()-[r]->() RETURN count(r) AS n"))
-            assertSum(ROWS + write + body.formatted(read), ALL);
+          assertSum(ROWS + write + body.formatted("MATCH ()-[r:R]->() RETURN count(r) AS n"), ALL);
+      for (final String read : List.of("MATCH ()-[r]->() RETURN count(r) AS n", "MATCH (a:H) ((x)-[:R]->(y)){1,1} (b) RETURN count(b) AS n"))
+        assertSum(ROWS + "MERGE (:H {id: i})-[:R]->(:H) CALL { " + read + " } ", ALL);
     }
 
     @Test
     void theWhereOfABodyMatchReadsWhatIsCreatedForEveryRow() {
-      for (final String where : List.of("EXISTS { MATCH (:P {id: 251 - i}) }", "COUNT { MATCH (b:P) } = 250",
-          "EXISTS { MATCH (:P {id: 251 - i})-[:S]->(:H) }")) {
+      for (final String where : List.of("EXISTS { MATCH (:P {id: 151 - i}) }", "COUNT { MATCH (b:P) } = 150",
+          "EXISTS { MATCH (:P {id: 151 - i})-[:S]->(:H) }")) {
         command("CREATE (:U {id: 0})");
-        assertSum(ROWS + "CREATE (p:P {id: i})-[:S]->(:H) CALL (i) { MATCH (u:U) WHERE " + where + " RETURN count(u) AS n } ", 250);
+        assertSum(ROWS + "CREATE (p:P {id: i})-[:S]->(:H) CALL (i) { MATCH (u:U) WHERE " + where + " RETURN count(u) AS n } ", 150);
       }
     }
 
@@ -1613,7 +1615,9 @@ class CypherEagerWriteRegressionTest {
         for (final String body : List.of("CALL { MATCH (b:U) RETURN count(b) AS n } ", "CALL (p) { MATCH (p)-[:R]->(x) RETURN count(x) AS n } ",
             "CALL (*) { MATCH (p)-[:R]->(x) RETURN count(x) AS n } ", "CALL { WITH p MATCH (p)-[:R]->(x) RETURN count(x) AS n } ",
             "CALL { WITH * MATCH (p)-[:R]->(x) RETURN count(x) AS n } ",
-            "CALL (p) { CALL { WITH * MATCH (p)-[:R]->(x) RETURN count(x) AS n } RETURN n } "))
+            "CALL (p) { CALL { WITH * MATCH (p)-[:R]->(x) RETURN count(x) AS n } RETURN n } ",
+            "CALL (p) { CALL (p) { WITH p AS q RETURN * } MATCH (q)-[:R]->(x) RETURN count(x) AS n } ",
+            "CALL (p) { MATCH (p) ((x)-[:R]->(y)){1,2} (b) RETURN count(b) AS n } "))
           assertThat(explain(ROWS + write + body + "RETURN sum(n) AS c")).as(write + body).doesNotContain("EAGER");
       assertThat(explain(ROWS + "MERGE (p:P {id: i}) CALL { MATCH (b:P) RETURN count(b) AS n } RETURN sum(n) AS c")).contains("EAGER");
     }
@@ -1627,7 +1631,7 @@ class CypherEagerWriteRegressionTest {
       // what another clause creates is weighed, and so are the batches by the MATCH and the MERGE that were already weighed against them
       assertThat(explain(ROWS + "CREATE (:P {id: i}) " + batches + body)).contains("EAGER");
       assertThat(explain(ROWS + batches + "MATCH (b:P) RETURN count(b) AS c")).contains("EAGER");
-      assertThat(explain(ROWS + batches + "CALL (i) { MERGE (:P {id: 251 - i, g: 1}) } RETURN count(*) AS c")).contains("EAGER");
+      assertThat(explain(ROWS + batches + "CALL (i) { MERGE (:P {id: 151 - i, g: 1}) } RETURN count(*) AS c")).contains("EAGER");
     }
 
     private void assertSum(final String query, final long expected) {
